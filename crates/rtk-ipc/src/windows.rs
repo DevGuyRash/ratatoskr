@@ -38,7 +38,7 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use widestring::U16CString;
 use windows_permissions::{
-    LocalBox, Sid,
+    LocalBox, Sid, Trustee,
     constants::{SeObjectType, SecurityInformation, SidNameUse},
     utilities::current_process_sid,
     wrappers::{ConvertSidToStringSid, GetSecurityInfo, LookupAccountName},
@@ -94,6 +94,34 @@ pub fn account_named(name: &str) -> io::Result<(String, bool)> {
     }
     let (sid, _, kind) = LookupAccountName(None::<&str>, name)?;
     Ok((sid_text(&sid)?, kind == SidNameUse::SidTypeUser))
+}
+
+/// Whether programs of `account` can become an administrator's without asking anybody else, so
+/// that no service account is out of their reach. Membership counts, also where User Account
+/// Control holds it back until it is used: Windows elevates some of its own programs for a member
+/// without a question, and does not call that a boundary. A container may not ask this:
+/// [`door::administers`](super::door::administers) does it there.
+pub fn administers(account: &str) -> io::Result<bool> {
+    // Server operators change every service, backup operators read every file, and Hyper-V
+    // administrators every disk.
+    let powerful = [
+        ADMINISTRATORS_SID,
+        "S-1-5-32-549",
+        "S-1-5-32-551",
+        "S-1-5-32-578",
+    ];
+    let listed: String = powerful
+        .iter()
+        .map(|group| format!("(A;;{FILE_GENERIC_READ:#x};;;{group})"))
+        .collect();
+    let policy: LocalBox<windows_permissions::SecurityDescriptor> =
+        format!("D:{listed}").parse()?;
+    let account: LocalBox<Sid> = account.parse()?;
+    let rights = policy
+        .dacl()
+        .ok_or_else(invalid)?
+        .effective_rights(&Trustee::from(&*account))?;
+    Ok(!rights.is_empty())
 }
 
 fn sid_of(authority: &str, digest: &[u8]) -> String {

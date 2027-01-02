@@ -94,6 +94,17 @@ async fn contained_part() {
         .to_string();
     assert!(error.contains(r"server\open"), "{error}");
 
+    // Who administers the computer is told by the process outside: a container may not ask.
+    for (name, expected) in [("administrator", true), ("standard", false)] {
+        let account = std::fs::read_to_string(place.join("server").join(name)).unwrap();
+        println!("asked here: {:?}", rtk_ipc::administers(&account));
+        assert_eq!(
+            rtk_ipc::door::administers(&account).await.unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+
     // Its own broker is a process of its own, which starts in the same container.
     let mut broker = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "contained_part"])
@@ -129,6 +140,19 @@ fn permit(path: &Path, grants: &[String]) {
     let mut command = Command::new("icacls.exe");
     command.arg(path).args(["/inheritance:r", "/grant"]);
     assert!(command.args(grants).output().unwrap().status.success());
+}
+
+/// The SID of this computer's built-in account with the last number `number`.
+fn builtin(number: u32) -> String {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "(Get-LocalUser | Where-Object {{ $_.SID.Value.EndsWith('-{number}') }}).SID.Value"
+        ))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn start(profile: &AppContainerProfile, job: &Job, program: &Path, place: &Path) -> Contained {
@@ -210,6 +234,12 @@ async fn contained_service(reached: bool) {
         &place.join("server").join("open"),
         &[administrators, own.clone(), all],
     );
+    // Two accounts that every Windows has, by their last number: the built-in administrator and guest.
+    for (name, number) in [("administrator", 500), ("standard", 501)] {
+        let account = builtin(number);
+        assert_eq!(rtk_ipc::administers(&account).unwrap(), number == 500);
+        std::fs::write(place.join("server").join(name), account).unwrap();
+    }
     let only = format!("*{}:(OI)(CI)F", server.sid_string().unwrap());
     permit(&place.join("server").join("closed"), &[own, only]);
 

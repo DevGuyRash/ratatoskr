@@ -46,8 +46,8 @@ use tokio::net::UnixListener as Listener;
 pub use tokio::net::UnixStream as LocalStream;
 #[cfg(windows)]
 pub use windows::{
-    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, connect_stream, contained,
-    container_sid, current_account, peer_credentials,
+    ADMINISTRATORS, LocalStream, account_id, account_named, account_sid, administers,
+    connect_stream, contained, container_sid, current_account, peer_credentials,
 };
 #[cfg(windows)]
 use windows::{Listener, accept as accept_transport};

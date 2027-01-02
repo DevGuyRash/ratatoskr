@@ -4,6 +4,9 @@
 //! listens on, and an operator's own proxy does just that. So the process outside that started the
 //! contained one listens in its place ([`serve`]) and hands every connection over by a pipe that
 //! only that account and its container can open. It reads nothing of what it passes on.
+//!
+//! Windows also tells a container nothing about the members of a group, so the same process asks
+//! whether the operator administers the computer ([`administers`]).
 use super::{IpcError, LocalStream, PeerListener, connect_stream, read_frame, write_frame};
 use std::{
     collections::HashMap,
@@ -16,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// Names the door to the contained program and to what it starts.
 pub const DOOR: &str = "RTK_LOOPBACK_DOOR";
-const FRAME: usize = 64;
+const FRAME: usize = 256;
 /// Connections of one service that are open at once.
 const CONNECTIONS: usize = 256;
 
@@ -78,6 +81,22 @@ async fn checked(path: &std::path::Path) -> io::Result<LocalStream> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(pipe)
+}
+
+/// [`rtk_ipc::administers`](super::administers), asked by the process outside the container.
+pub async fn administers(account: &str) -> io::Result<bool> {
+    let asked = async {
+        let mut pipe = checked(&path()?).await?;
+        say(&mut pipe, &format!("administers {account}")).await?;
+        match hear(&mut pipe).await?.as_str() {
+            "yes" => Ok(true),
+            "no" => Ok(false),
+            _ => Err(unavailable()),
+        }
+    };
+    tokio::time::timeout(super::HANDSHAKE_TIMEOUT, asked)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
 /// rtk-net calls this only after its usual validation and address pinning.
@@ -221,6 +240,25 @@ pub async fn serve(door: PeerListener) {
                 if let (Some(socket), Ok(_room)) = (socket, room.try_acquire()) {
                     pass(stream, socket).await;
                 }
+            } else if let Some(account) = order.strip_prefix("administers ") {
+                let account = account.to_owned();
+                let answer = tokio::task::spawn_blocking(move || super::administers(&account))
+                    .await
+                    .unwrap_or_else(|_| Err(unavailable()));
+                let text = match answer {
+                    Ok(true) => "yes",
+                    Ok(false) => "no",
+                    Err(error) => {
+                        rtk_crypto::log::note!(
+                            Warn,
+                            rtk_crypto::log::Step::Ipc,
+                            "Windows did not tell the service supervisor whether an account administers this computer",
+                            os_error = error.raw_os_error().unwrap_or_default()
+                        );
+                        "unknown"
+                    }
+                };
+                let _ = say(&mut stream, text).await;
             } else if let Some(address) = order.strip_prefix("listen ")
                 && let Err(error) = attend(stream, address, first, &waiting).await
             {

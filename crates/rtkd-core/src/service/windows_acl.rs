@@ -13,7 +13,7 @@ use std::{
     path::Path,
 };
 use windows_permissions::{
-    LocalBox, SecurityDescriptor, Sid, Trustee,
+    LocalBox, SecurityDescriptor, Sid,
     constants::{AceType, SeObjectType, SecurityInformation},
     wrappers::{ConvertSidToStringSid, GetSecurityInfo, SetSecurityInfo},
 };
@@ -252,28 +252,20 @@ pub(super) fn open_handed(path: &Path, owner: &str) -> Result<File> {
     Ok(file)
 }
 
-/// Whether programs of `account` can become an administrator's without asking anybody else, so
-/// that no service account is out of their reach. Membership counts, also where User Account
-/// Control holds it back until it is used: Windows elevates some of its own programs for a member
-/// without a question, and does not call that a boundary.
+/// [`rtk_ipc::administers`], also from inside a service's container, where the process outside asks.
 pub(super) fn administers(account: &str) -> Result<bool> {
-    // Server operators change every service, backup operators read every file, and Hyper-V
-    // administrators every disk.
-    let powerful = [
-        ADMINISTRATORS,
-        "S-1-5-32-549",
-        "S-1-5-32-551",
-        "S-1-5-32-578",
-    ];
-    let listed: String = powerful
-        .iter()
-        .map(|group| format!("(A;;{FILE_GENERIC_READ:#x};;;{group})"))
-        .collect();
-    let policy: LocalBox<SecurityDescriptor> = format!("D:{listed}").parse()?;
-    let account: LocalBox<Sid> = account.parse()?;
-    let rights = policy
-        .dacl()
-        .ok_or_else(denied)?
-        .effective_rights(&Trustee::from(&*account))?;
-    Ok(!rights.is_empty())
+    if !rtk_crypto::private_fs::in_container() {
+        return Ok(rtk_ipc::administers(account)?);
+    }
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                Ok(runtime.block_on(rtk_ipc::door::administers(account))?)
+            })
+            .join()
+            .unwrap_or_else(|_| Err(Error::refused(rtk_types::Outcome::Failed, "operator check")))
+    })
 }

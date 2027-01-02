@@ -531,8 +531,20 @@ impl Installation {
         if current.progress != Progress::Complete {
             return Err(damaged("the installation is not complete"));
         }
-        // Not every service account may ask, and then the installer's answer holds.
-        if current.operator_administers || acl::administers(&current.operator).unwrap_or(false) {
+        let administers = current.operator_administers
+            || acl::administers(&current.operator).map_err(|error| {
+                note!(
+                    Refused,
+                    Step::Process,
+                    "Windows did not say whether the operator administers this computer",
+                    outcome = rtk_types::HasOutcome::outcome(&error),
+                    development_detail = error.to_string()
+                );
+                damaged(
+                    "Windows did not say whether the operator's account administers this computer",
+                )
+            })?;
+        if administers {
             return Err(damaged(super::windows_install::ADMINISTERING_OPERATOR));
         }
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
