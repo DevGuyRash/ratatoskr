@@ -893,7 +893,13 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
 
     let words = "lantern orbit canyon velvet harbor meadow";
     phrase(&home, words);
-    let saved = home.done(&[
+    // The code was registered away from this device, so its person names it once (§7.9).
+    let named = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+        .unwrap()
+        .bind_backup_key(human.principal)
+        .unwrap();
+    let named = data_encoding::BASE64.encode(&rtk_codec::to_vec(&named).unwrap());
+    let create = [
         "backup",
         "create",
         "--at-authority",
@@ -901,7 +907,9 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
         "words",
         "--output-dir",
         "local",
-    ]);
+    ];
+    assert_eq!(home.run(&create)["outcome"], "capability-absent");
+    let saved = home.done(&[&create[..], &["--recovery-key", &named]].concat());
     assert!(
         saved["notices"].to_string().contains("host path"),
         "{saved}"
