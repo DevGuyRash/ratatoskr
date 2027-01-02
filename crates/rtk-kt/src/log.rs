@@ -147,17 +147,25 @@ impl KtEntry {
         let rtk_proto::CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
             return None;
         };
+        self.touch_controller(confirmed.device, presence.key, now)
+    }
+
+    /// Another key that signed a grant on the same channel needs its own live binding (§4.11).
+    pub fn touch_controller(
+        &self,
+        device: rtk_types::DeviceId,
+        id: rtk_proto::ControllerKeyId,
+        now: Timestamp,
+    ) -> Option<&rtk_proto::KeyMaterial> {
         let holds = |role: &ExternalKeyRoleBinding| {
-            role.key_fingerprint == presence.key.0
+            role.key_fingerprint == id.0
                 && role.role == rtk_proto::BindingRole::Controller.kt_name()
                 && role.revoked_at.is_none()
                 && role.compromised_since.is_none()
                 && role.valid_from <= now
                 && role.expires_at.is_some_and(|expiry| now < expiry)
         };
-        if !self
-            .attributes
-            .contains(&KtAttribute::TouchDevice(confirmed.device))
+        if !self.attributes.contains(&KtAttribute::TouchDevice(device))
             || !self
                 .attributes
                 .iter()
@@ -169,7 +177,7 @@ impl KtEntry {
             .as_ref()?
             .keys()
             .iter()
-            .find(|key| key.id().is_ok_and(|id| id == presence.key))
+            .find(|key| key.id().is_ok_and(|other| other == id))
     }
 
     /// An ambiguous or missing enrollment confirmation cannot establish first admission.

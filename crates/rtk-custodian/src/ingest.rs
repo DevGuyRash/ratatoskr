@@ -22,7 +22,6 @@ use rtk_env::log::{Step, note};
 use rtk_proto::{
     CeremonyConfirmation, CustodianRecipient, IngestOrigin, IngestRequest, SecretPayload, Signed,
 };
-use rtk_secrets::policy::ControllerGrant;
 use rtk_secrets::registry::{Fingerprint, Registration, RegistrationResult};
 use rtk_secrets::{VersionId, machine::UseState};
 use rtk_types::HasOutcome;
@@ -63,7 +62,7 @@ pub struct Delivery {
 pub struct CreationApproval {
     pub confirmation: Signed<CeremonyConfirmation>,
     pub device_key: rtk_crypto::VerifyingKey,
-    pub grants: Vec<Signed<ControllerGrant>>,
+    pub grants: Vec<rtk_secrets::policy::SignedGrant>,
     pub delivery: Delivery,
 }
 
@@ -879,7 +878,7 @@ impl Custodian {
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
-        grants: &[Signed<ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
     ) -> IngestAnswer {
         self.activate_named(creator, handle, confirmation, device_key, grants, &[])
             .await
@@ -895,7 +894,7 @@ impl Custodian {
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
-        grants: &[Signed<ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         evidence: &[crate::KeyEvidence],
     ) -> IngestAnswer {
         self.activate_delivery(
@@ -922,7 +921,7 @@ impl Custodian {
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
-        grants: &[Signed<ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         delivery: &Delivery,
         admitted: Option<&ImportDevice>,
     ) -> IngestAnswer {
@@ -946,7 +945,7 @@ impl Custodian {
         handle: SecretHandleId,
         confirmation: &Signed<CeremonyConfirmation>,
         device_key: &rtk_crypto::VerifyingKey,
-        grants: &[Signed<ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         delivery: &Delivery,
         entry: Entry<'_>,
     ) -> Result<IngestAnswer> {
@@ -1094,7 +1093,7 @@ impl Custodian {
         recipients: &[CustodianRecipient],
         statement: &CeremonyConfirmation,
         device_key: &rtk_crypto::VerifyingKey,
-        grants: &[Signed<ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         delivery: &Delivery,
         entry: Entry<'_>,
     ) -> Result<Vec<CustodianRecipient>> {
@@ -1142,17 +1141,24 @@ impl Custodian {
                 )
                 .await?
             };
-            if remote_entry || own_import {
-                if statement.class != rtk_proto::CeremonyClass::SecretActivation
-                    || statement.proposal != proposal_id(policy)?
-                {
-                    return Err(Outcome::CeremonyRequired.into());
-                }
+            if (remote_entry || own_import)
+                && (statement.class != rtk_proto::CeremonyClass::SecretActivation
+                    || statement.proposal != proposal_id(policy)?)
+            {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+            if remote_entry || own_import || crate::named::touches(statement) {
                 for grant in grants {
-                    if !named.controllers.iter().any(|material| {
-                        matches!(material, rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok())
-                    }) {
-                        return Err(Error::policy("grant not signed by a controller of the deciding device"));
+                    if !grant.covers(policy)
+                        || !named.controllers.iter().any(|key| {
+                            (crate::named::touches(statement)
+                                || matches!(key, rtk_proto::KeyMaterial::Ed25519(_)))
+                                && grant.verify(key).is_ok()
+                        })
+                    {
+                        return Err(Error::policy(
+                            "grant not signed by a controller of the deciding device",
+                        ));
                     }
                 }
             }
@@ -1710,7 +1716,7 @@ fn claims_separation(confirmed: &CeremonyConfirmation) -> bool {
 pub(crate) fn activates(
     confirmed: &CeremonyConfirmation,
     policy: &rtk_secrets::policy::UsePolicy,
-    grants: &[Signed<ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> bool {
     let pass_through = policy
         .uses
@@ -1753,7 +1759,7 @@ pub fn activation_digest(
 /// this digest attests both the activation and the grants.
 pub fn activation_grant_digest(
     policy: &rtk_secrets::policy::UsePolicy,
-    grants: &[Signed<ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> rtk_proto::RenderedDigest {
     rtk_proto::RenderedDigest(
         rtk_proto::tagged_digest(

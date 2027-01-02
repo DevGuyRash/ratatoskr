@@ -402,6 +402,7 @@ pub async fn by_key(
 ) -> rtkd_core::Result<serde_json::Value> {
     let touched = rtkd_core::security_key::Touched {
         presence: Rce::new(presence).unwrap(),
+        secret_grants: vec![],
         confirmed_at: statement.confirmed_at,
     };
     let answer = rtkd_core::ceremony::KeyAnswer::Touched(touched);

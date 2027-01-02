@@ -701,7 +701,7 @@ pub async fn confirm_with(
         }))
         .flat_map(|recipient| policy.uses.iter().map(move |clause| (recipient, clause)))
         .map(|(recipient, clause)| {
-            Signed::sign(
+            rtk_secrets::policy::SignedGrant::sign(
                 ControllerGrant {
                     kind: ControllerGrantKind::PassThrough,
                     creator: policy.creator,
@@ -718,9 +718,9 @@ pub async fn confirm_with(
             .unwrap()
         })
         .chain(ControllerGrant::top_up(&policy).iter().flat_map(|top_up| {
-            controllers
-                .iter()
-                .map(|controller| Signed::sign(top_up.clone(), controller).unwrap())
+            controllers.iter().map(|controller| {
+                rtk_secrets::policy::SignedGrant::sign(top_up.clone(), controller).unwrap()
+            })
         }))
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
@@ -753,7 +753,7 @@ async fn agreed(
     phone: &sdk::Member,
     proposal: &rtk_proto::Proposal,
     rendered: rtk_proto::RenderedDigest,
-    secret_grants: Vec<Rce<Signed<ControllerGrant>>>,
+    secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
 ) -> Reply<Committed> {
     let key = phone
         .keystore

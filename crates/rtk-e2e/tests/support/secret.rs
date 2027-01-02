@@ -918,17 +918,14 @@ impl Fixture {
         .unwrap()
     }
     /// The grants the confirming device's controller signs for the uses of `proposal`.
-    pub fn grants(
-        &self,
-        proposal: &rtk_proto::Proposal,
-    ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
+    pub fn grants(&self, proposal: &rtk_proto::Proposal) -> Vec<rtk_secrets::policy::SignedGrant> {
         let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
         policy
             .uses
             .iter()
             .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
             .map(|(clause, kind)| {
-                rtk_proto::Signed::sign(
+                rtk_secrets::policy::SignedGrant::sign(
                     rtk_secrets::policy::ControllerGrant {
                         acknowledgment: kind.acknowledgment().into(),
                         kind,
@@ -957,7 +954,7 @@ impl Fixture {
         channel: rtk_proto::CeremonyChannel,
         decision: rtk_proto::CeremonyDecision,
         confirmed_at: Timestamp,
-        grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
     ) -> ConfirmRequest {
         let confirmation = rtk_proto::Signed::sign(
             rtk_proto::CeremonyConfirmation {

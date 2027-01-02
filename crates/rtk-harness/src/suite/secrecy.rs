@@ -459,7 +459,7 @@ pub(super) fn pass_through(
             };
         }
         let clause = &test.uses[0];
-        let signed = Signed::sign(
+        let signed = rtk_secrets::policy::SignedGrant::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::PassThrough,
                 creator: p(1),
@@ -477,7 +477,7 @@ pub(super) fn pass_through(
             &signed,
             &ControllerEvidence {
                 creator: p(1),
-                key: controller.verifying_key(),
+                key: rtk_proto::KeyMaterial::Ed25519(controller.verifying_key()),
                 human: true,
                 separation: ControllerSeparation::Cc1,
                 user_verified: true,

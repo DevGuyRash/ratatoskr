@@ -112,7 +112,7 @@ pub(crate) struct Exchanging {
 pub(crate) struct Activation {
     pub confirmation: Signed<CeremonyConfirmation>,
     /// The controllers' grants it was confirmed with.
-    pub signed: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
+    pub signed: Vec<rtk_secrets::policy::SignedGrant>,
     /// One verified controller statement per recipient and clause. Older
     /// pending exchanges kept only the grants to this principal here.
     #[serde(rename = "own")]

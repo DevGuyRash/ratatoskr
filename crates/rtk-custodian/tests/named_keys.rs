@@ -292,7 +292,7 @@ impl Reveals<'_> {
         evidence: Option<KeyEvidence>,
     ) -> RevealCall {
         let recipient = self.policy.recipients[0].principal;
-        let grant = Signed::sign(
+        let grant = rtk_secrets::policy::SignedGrant::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::Reveal,
                 creator: self.creator.principal,
@@ -332,7 +332,8 @@ impl Reveals<'_> {
             facts,
             grants: vec![GrantFacts {
                 grant,
-                key: controller.verifying_key(),
+                key: Some(controller.verifying_key()),
+                passkey: None,
                 human: true,
                 separation: rtk_types::ControllerSeparation::Cc1,
                 user_verified: true,
@@ -526,8 +527,9 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let newer = org.names(me, &phone, &[&controller, &org.second], now);
     let mut quorum = on_phone(Some(newer.clone()));
     let mut second = quorum.grants[0].clone();
-    second.key = org.second.verifying_key();
-    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    second.key = Some(org.second.verifying_key());
+    second.grant =
+        rtk_secrets::policy::SignedGrant::sign(second.grant.statement, &org.second).unwrap();
     quorum.grants.push(second);
     let mut confirmation = quorum.confirmation.statement;
     let signed: Vec<_> = quorum
@@ -1309,8 +1311,9 @@ async fn a_recipients_reveal_is_sealed_to_their_phone_and_recorded_for_the_giver
         Outcome::CeremonyRequired
     );
     let mut second = call.grants[0].clone();
-    second.key = org.second.verifying_key();
-    second.grant = Signed::sign(second.grant.statement, &org.second).unwrap();
+    second.key = Some(org.second.verifying_key());
+    second.grant =
+        rtk_secrets::policy::SignedGrant::sign(second.grant.statement, &org.second).unwrap();
     call.grants.push(second);
     let grants: Vec<_> = call.grants.iter().map(|g| g.grant.clone()).collect();
     let mut confirmation = call.confirmation.statement;
@@ -1622,7 +1625,7 @@ async fn remote_entry_requires_the_creators_deciding_device() {
         "{pending:?}"
     );
 
-    let activate = async |key: &SigningKey, grants: Vec<Signed<ControllerGrant>>| {
+    let activate = async |key: &SigningKey, grants: Vec<rtk_secrets::policy::SignedGrant>| {
         let mut statement = creator
             .confirm_with_grants(key, &policy, &grants, now)
             .statement;
@@ -1648,7 +1651,7 @@ async fn remote_entry_requires_the_creators_deciding_device() {
         activate(&device_key(), vec![]).await,
         IngestAnswer::Refused(Outcome::PolicyDenied)
     );
-    let unrelated = Signed::sign(
+    let unrelated = rtk_secrets::policy::SignedGrant::sign(
         ControllerGrant {
             kind: ControllerGrantKind::PassThrough,
             creator: creator.principal,
@@ -2434,7 +2437,21 @@ async fn an_import_is_activated_by_a_security_key_where_no_agent_reaches_its_per
     let id = passkey.material().id().unwrap();
     let mut org = Org::new();
     let now = env.now();
-    let policy = own_policy(&creator, own, now);
+    let mut policy = own_policy(&creator, own, now);
+    policy.uses[0].class = rtk_types::UseClass::Mediated(MraClass::Mra4);
+    policy.acknowledgments.reveal_equivalent = true;
+    let mut statement = grant(&creator, &policy, &policy.uses[0], now)
+        .grant
+        .statement;
+    statement.recipient = creator.principal;
+    let digest = policy.digest().unwrap();
+    use rtk_secrets::policy::SignedGrant;
+    let bytes = SignedGrant::for_touch(&statement, digest, id).unwrap();
+    let grants = [SignedGrant::touched(
+        statement,
+        digest,
+        passkey.touched(&bytes),
+    )];
     let value = token();
     let mut request = creator.request(&policy, IngestOrigin::Import, own, value.len(), now);
     request.recipients[0].principal = creator.principal;
@@ -2458,7 +2475,7 @@ async fn an_import_is_activated_by_a_security_key_where_no_agent_reaches_its_per
         compromised_since: None,
     };
     let confirmed = creator
-        .confirm_with_grants(&laptop.key, &policy, &[], now)
+        .confirm_with_grants(&laptop.key, &policy, &grants, now)
         .statement;
     let mut confirmed = rtk_proto::CeremonyConfirmation {
         class: CeremonyClass::SecretActivation,
@@ -2607,7 +2624,7 @@ async fn an_import_is_activated_by_a_security_key_where_no_agent_reaches_its_per
                 policy.handle,
                 &Signed::sign(confirmed.clone(), &laptop.key).unwrap(),
                 &laptop.key.verifying_key(),
-                &[],
+                &grants,
                 &[org.names(creator.principal, &laptop, &[], now)],
             )
             .await;
@@ -2618,4 +2635,53 @@ async fn an_import_is_activated_by_a_security_key_where_no_agent_reaches_its_per
             }
         }
     }
+}
+
+/// Old grants still round-trip byte for byte. A stored passkey grant needs no authenticator
+/// at use time and never verifies for another destination or a different set of limits.
+#[test]
+fn stored_grants_bind_the_signer_and_limits_across_versions() {
+    use rtk_secrets::policy::SignedGrant;
+    let creator = Creator::new(1);
+    let policy = own_policy(
+        &creator,
+        X25519Secret::generate(&mut OsRng).public_key(),
+        START,
+    );
+    let mut facts = grant(&creator, &policy, &policy.uses[0], START);
+    let old = rtk_codec::to_vec(&facts.grant).unwrap();
+    let signed: Signed<ControllerGrant> = rtk_codec::from_slice(&old).unwrap();
+    signed.verify(&facts.key.unwrap()).unwrap();
+    assert_eq!(old, rtk_codec::to_vec(&signed).unwrap());
+    assert_eq!(
+        rtk_codec::from_slice::<SignedGrant>(&old).unwrap(),
+        facts.grant
+    );
+
+    let passkey = passkey::Passkey::new();
+    let key = passkey.material();
+    let digest = policy.digest().unwrap();
+    let bytes = SignedGrant::for_touch(&signed.statement, digest, key.id().unwrap()).unwrap();
+    facts.grant = SignedGrant::touched(signed.statement, digest, passkey.touched(&bytes));
+    assert!(
+        rtk_codec::from_slice::<Signed<ControllerGrant>>(&rtk_codec::to_vec(&facts.grant).unwrap())
+            .is_err()
+    );
+    facts.key = None;
+    facts.passkey = Some(Box::new(key));
+    facts.separation = rtk_types::ControllerSeparation::Cc2;
+    let saved = rtk_codec::to_vec(&facts).unwrap();
+    let mut restored: GrantFacts = rtk_codec::from_slice(&saved).unwrap();
+    restored.verify(&policy, START).unwrap();
+    let mut changed = policy.clone();
+    changed.budget.count = Some(42);
+    assert!(restored.verify(&changed, START).is_err());
+    restored.separation = rtk_types::ControllerSeparation::Cc3;
+    assert!(restored.verify(&policy, START).is_err());
+    restored.separation = rtk_types::ControllerSeparation::Cc2;
+    restored.grant.statement.destination = Destination::Origin {
+        origin: "https://other.example".into(),
+        identity_pin: [4; 32],
+    };
+    assert!(restored.verify(&policy, START).is_err());
 }

@@ -9,7 +9,7 @@ use rtk_policy::{
     Attenuation, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
     OperationRegistry, OperationRequest, Right,
 };
-use rtk_proto::{RelayTarget, Signed, Statement};
+use rtk_proto::{KeyMaterial, RelayTarget, Signed, Statement};
 use rtk_types::{
     ControllerSeparation, DurationMs, EffectClass, Generation, HasOutcome, MraClass, Outcome,
     Param, PrincipalId, SecretHandleId, Timestamp, UseClass, defaults,
@@ -968,10 +968,120 @@ impl Statement for ControllerGrant {
         StatementClass::new("ratatoskr.secret.controller-grant", KeyClass::Controller)
     }
 }
+/// §4.11, §25 D3/D4. Existing grants retain the exact Signed<ControllerGrant> encoding.
+/// A passkey signs the individual grant and the whole policy (including rates and budgets).
+/// No Ed25519 signature field is emitted for this form, so an old reader must refuse it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedGrant {
+    pub statement: ControllerGrant,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rtk_codec::present"
+    )]
+    signature: Option<rtk_crypto::Signature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    touch: Option<Box<GrantTouch>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GrantTouch {
+    policy: [u8; 32],
+    signature: rtk_proto::ControllerSignature,
+}
+
+impl SignedGrant {
+    pub fn sign(
+        statement: ControllerGrant,
+        key: &rtk_crypto::SigningKey,
+    ) -> std::result::Result<Self, rtk_proto::ProtoError> {
+        let signed = Signed::sign(statement, key)?;
+        Ok(Self {
+            statement: signed.statement,
+            signature: Some(signed.signature),
+            touch: None,
+        })
+    }
+
+    pub fn for_touch(
+        statement: &ControllerGrant,
+        policy: [u8; 32],
+        id: rtk_proto::ControllerKeyId,
+    ) -> Result<Vec<u8>> {
+        rtk_crypto::signed_bytes(statement.statement_class(), &(statement, policy, id))
+            .map_err(|_| Error::malformed("controller grant"))
+    }
+
+    pub fn touched(
+        statement: ControllerGrant,
+        policy: [u8; 32],
+        signature: rtk_proto::ControllerSignature,
+    ) -> Self {
+        Self {
+            statement,
+            signature: None,
+            touch: Some(Box::new(GrantTouch { policy, signature })),
+        }
+    }
+
+    /// Compare with the original activation, before any subsequent relay restrictions.
+    pub fn covers(&self, policy: &UsePolicy) -> bool {
+        self.touch
+            .as_ref()
+            .is_none_or(|touch| policy.digest().is_ok_and(|digest| digest == touch.policy))
+    }
+
+    pub fn verify(&self, key: &KeyMaterial) -> Result<&ControllerGrant> {
+        let invalid = || Error::from(Outcome::SignatureInvalid);
+        let grant = &self.statement;
+        match (key, &self.signature, self.touch.as_deref()) {
+            (KeyMaterial::Ed25519(key), Some(signature), None) => {
+                key.verify(grant.statement_class(), grant, signature)
+                    .map_err(|_| invalid())?;
+            }
+            (
+                KeyMaterial::Passkey {
+                    credential_id,
+                    cose_key,
+                },
+                None,
+                Some(GrantTouch {
+                    policy,
+                    signature:
+                        rtk_proto::ControllerSignature::WebAuthn {
+                            authenticator_data,
+                            client_data_json,
+                            signature,
+                        },
+                }),
+            ) if grant.kind != ControllerGrantKind::Reveal => {
+                let bytes = Self::for_touch(grant, *policy, key.id().map_err(|_| invalid())?)?;
+                rtk_crypto::WebAuthnRelyingParty::new(
+                    rtk_crypto::SECURITY_KEY_PARTY,
+                    rtk_crypto::SECURITY_KEY_ORIGIN,
+                )
+                .and_then(|party| {
+                    party.verify_assertion(
+                        credential_id,
+                        cose_key,
+                        &rtk_crypto::sha256(&bytes),
+                        authenticator_data,
+                        client_data_json,
+                        signature,
+                    )
+                })
+                .map_err(|_| invalid())?;
+            }
+            _ => return Err(invalid()),
+        }
+        Ok(grant)
+    }
+}
+
 /// Trust facts supplied by identity/ceremony evaluation, bound to the verifying key below.
 pub struct ControllerEvidence {
     pub creator: PrincipalId,
-    pub key: VerifyingKey,
+    pub key: KeyMaterial,
     pub human: bool,
     pub separation: ControllerSeparation,
     pub user_verified: bool,
@@ -983,7 +1093,7 @@ pub struct VerifiedControllerGrant {
 }
 impl VerifiedControllerGrant {
     pub fn verify(
-        signed: &Signed<ControllerGrant>,
+        signed: &SignedGrant,
         evidence: &ControllerEvidence,
         now: Timestamp,
     ) -> Result<Self> {

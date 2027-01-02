@@ -199,7 +199,8 @@ pub fn objection_window_end(
         .ok_or(IdentityError::Invalid("objection window end"))
 }
 
-fn external_binding_is_live(
+/// Whether this external controller still holds its role at the given journal position (§4.11).
+pub fn external_binding_is_live(
     principal: PrincipalId,
     key: &KeyMaterial,
     bindings: &[ExternalRoleBinding],

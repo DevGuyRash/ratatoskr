@@ -330,10 +330,9 @@ A touch proves that somebody was there. It does not prove what they read (PRD §
 
 What remains: a program that controls the screen you read can show one thing and have you sign another. Touch the key only in your own session, never when something in your agents' account asks for it. Anybody who administers the computer can change what every account sees. Where you share an account with your agents, one of them could enroll a key of its own before you do, because Ratatoskr does not check who made a key. Compare `rtk controller get` with your key after enrolling.
 
-What a touch cannot do anywhere:
+When your session is separate from your agents, use `rtk confirm PROPOSAL --security-key` to grant pass-through, authorize a high-value write, issue a cloud token from a held key or increase a use count. Check the recipient, destination, limits and expiry. Each connected controller key signs each grant with a separate touch. One final touch confirms the activation and all the grants together. If two signatures are required, touching the same key twice counts only once.
 
-- **Show a stored secret.** Every program of this computer could read the screen. Run `rtkd device reveal` on another device of yours.
-- **Sign a controller grant.** Passing a secret through to an agent, making a high-value write that requires a grant, issuing a cloud token with a held key and increasing a use count enough to need a second signature all require a controller grant. Give the proposal to `rtkd device confirm` on a separate device.
+To see a stored secret, run `rtkd device reveal` on another device of yours. A touch cannot authorize showing it on this computer.
 
 To approve a headless agent from the installed person’s session, run `rtk --service endpoint enroll --approve-device-code TICKET --args @approval.json --security-key`. Enter the short code and compare the agent’s device, principal and plan before touching the key. The daemon signs the certificate with your enrolled device key. The authority also checks the touch and your session’s separation.
 

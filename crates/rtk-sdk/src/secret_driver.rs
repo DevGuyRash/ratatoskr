@@ -237,8 +237,8 @@ fn names_only(
     rows.peek().is_some() && rows.all(|named| named.principal == me)
 }
 
-/// The creator's activation and its pass-through grants to this principal, where the message
-/// carries them and the creator's identity bears them out (§25 D4, §20.1). A grant without that
+/// The creator's activation and its use grants to this principal, where the message
+/// carries them and the creator's identity bears them out (§25 D3/D4, §20.1). A grant without that
 /// evidence is none: the use it names then asks for one.
 async fn confirmed(
     endpoint: &Endpoint,
@@ -249,9 +249,18 @@ async fn confirmed(
         return Ok((None, Vec::new()));
     };
     let root = bundle.root.as_ref().unwrap_or(&bundle.policy);
-    let (device_key, controllers) = endpoint
+    let (device_key, entry) = endpoint
         .check_creator_ceremony(root.creator, confirmation, source)
         .await?;
+    let controllers = entry
+        .controller_set
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+    let confirmed = &confirmation.statement;
+    let touched = matches!(
+        confirmed.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    );
     let activation = DeviceActivation {
         confirmation: confirmation.clone(),
         device_key,
@@ -266,61 +275,76 @@ async fn confirmed(
     for clause in &bundle.policy.uses {
         let mut signers = std::collections::BTreeSet::new();
         let mut first = None;
+        let Some(kind) = root.needed_grant(clause) else {
+            continue;
+        };
         for grant in bundle.grants.iter().filter(|grant| {
-            grant.statement.kind == rtk_secrets::policy::ControllerGrantKind::PassThrough
-                && grant.statement.recipient == me
-                && grant.statement.use_name == clause.name
+            let statement = &grant.statement;
+            statement.kind == kind
+                && statement.acknowledgment == kind.acknowledgment()
+                && statement.creator == root.creator
+                && statement.handle == root.handle
+                && statement.generation == root.generation
+                && statement.expires == root.expires
+                && statement.recipient == me
+                && statement.use_name == clause.name
+                && statement.destination == clause.destination
         }) {
+            if !grant.covers(root) {
+                continue;
+            }
             let Some(key) = controllers
                 .keys()
                 .iter()
-                .find_map(|material| match material {
-                    rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok() => Some(*key),
-                    _ => None,
-                })
+                .find(|key| grant.verify(key).is_ok())
             else {
                 continue;
             };
-            signers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            let id = key.id().map_err(domain)?;
+            if matches!(key, rtk_proto::KeyMaterial::Passkey { .. })
+                && (!touched
+                    || entry
+                        .touch_controller(confirmed.device, id, endpoint.now())
+                        .is_none())
+            {
+                continue;
+            }
+            signers.insert(id);
             first.get_or_insert((grant, key));
         }
         if let Some((grant, key)) = first
             && signers.len() >= usize::from(controllers.use_threshold())
         {
-            granted.push(confirmed_grant(grant, key));
+            granted.push(grant_facts(grant, key, true, touched));
         }
     }
     Ok((Some(activation), granted))
 }
 
-/// A creator controller's grant whose separate-device ceremony this endpoint checked against the
-/// creator's identity (§25 D4).
-fn confirmed_grant(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-) -> rtk_custodian::protocol::GrantFacts {
-    grant_facts(grant, key, true, rtk_types::ControllerSeparation::Cc1)
-}
-
-/// The identity facts a controller grant earned, taken from what verified it. A grant inside
-/// the digest a separate, active device of this principal signed was decided by a human on a
-/// channel the agent cannot drive, in a completed ceremony (the CC-1 condition, §20.1). Any
-/// other grant has only this host's reported controller class, and rtk-secrets refuses a CC-3
-/// one as `ceremony-required`: a reachable controller key alone is not a separated decision.
+/// The controller and channel checked for a grant. A security key on a host
+/// with a separated session earns CC-2, never the CC-1 of a separate device.
 pub fn grant_facts(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
+    grant: &rtk_secrets::policy::SignedGrant,
+    key: &rtk_proto::KeyMaterial,
     separated: bool,
-    host: rtk_types::ControllerSeparation,
-) -> rtk_custodian::protocol::GrantFacts {
-    rtk_custodian::protocol::GrantFacts {
+    touched: bool,
+) -> GrantFacts {
+    use rtk_types::ControllerSeparation;
+    let (key, passkey) = match key {
+        rtk_proto::KeyMaterial::Ed25519(key) => (Some(*key), None),
+        key => (None, Some(Box::new(key.clone()))),
+    };
+    GrantFacts {
         grant: grant.clone(),
         key,
+        passkey,
         human: separated,
-        separation: if separated {
-            rtk_types::ControllerSeparation::Cc1
+        separation: if !separated {
+            ControllerSeparation::Cc3
+        } else if touched {
+            ControllerSeparation::Cc2
         } else {
-            host
+            ControllerSeparation::Cc1
         },
         user_verified: separated,
         ceremony_completed: separated,

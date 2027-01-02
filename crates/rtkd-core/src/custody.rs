@@ -903,7 +903,7 @@ enum Command {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
-        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
         evidence: rtk_custodian::ingest::Delivery,
     },
     Generate {
@@ -1271,7 +1271,7 @@ impl CustodianPeer {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
-        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
         evidence: rtk_custodian::ingest::Delivery,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
         #[cfg(feature = "remote-custodian")]
