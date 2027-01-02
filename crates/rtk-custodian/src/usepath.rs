@@ -62,6 +62,9 @@ pub(crate) struct Prepared {
     pub(crate) clause: UseClause,
     pub(crate) domain: String,
     pub(crate) decryption: Option<(DecryptionFormat, bool, bool)>,
+    /// The request whose change of authority a person said yes to, where it makes one, and the
+    /// digest of that change.
+    change: Option<((rtk_types::SpaceId, rtk_types::RequestId), [u8; 32])>,
     pub(crate) opened: Option<SecretValue>,
     pub(crate) plaintext: Option<zeroize::Zeroizing<Vec<u8>>>,
     pub(crate) network_allowed: bool,
@@ -284,6 +287,25 @@ fn request_digest(
             &request.use_name,
             &request.parameters,
             content,
+            policy,
+        ),
+    )?)
+}
+
+/// [`request_digest`] of a request that changes who may do what: what the person said yes to. An SDK
+/// adds something of its own to each attempt of it, and a repeated one is still the same use.
+fn change_digest(request: &UseRequest, change: [u8; 32], policy: [u8; 32]) -> Result<[u8; 32]> {
+    let mut parameters: crate::adapter::ParamMap =
+        rtk_codec::from_slice_with_limits(&request.parameters, PARAM_LIMITS)
+            .map_err(|_| outside())?;
+    parameters.remove("content_sha256");
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.secret.change-binding",
+        &(
+            &request.handle,
+            &request.use_name,
+            &parameters,
+            change,
             policy,
         ),
     )?)
@@ -790,6 +812,7 @@ impl Custodian {
             content: None,
             plan: None,
             plan_error: None,
+            change: None,
             domain: String::new(),
             decryption: None,
             opened: None,
@@ -925,18 +948,35 @@ impl Custodian {
                     });
                     prepared.plan = Some(Plan::Platform(plan));
                 }
-                // Each such request runs on a person's word about it, and on no other.
-                #[cfg(feature = "adapter-aws")]
-                Ok(Plan::Aws(plan))
-                    if match &plan.change {
-                        Some(change) => facts.confirmed != Some(change.digest()?),
-                        None => false,
-                    } =>
-                {
-                    prepared.plan_error = Some(Outcome::CeremonyRequired.into());
-                }
                 Ok(plan) => prepared.plan = Some(plan),
                 Err(error) => prepared.plan_error = Some(error),
+            }
+        }
+        // A request that changes who may do what runs on a person's word about it, and on no other.
+        #[cfg(feature = "adapter-aws")]
+        if let Some(Plan::Aws(plan)) = &prepared.plan
+            && let Some(change) = &plan.change
+        {
+            match self
+                .change_ceremony(
+                    change,
+                    record,
+                    principal,
+                    request,
+                    &destination_label(&prepared.clause.destination),
+                    facts.confirmed.as_deref(),
+                    now,
+                )
+                .await
+            {
+                Ok(()) => {
+                    prepared.change =
+                        Some(((request.space, request.request_id), change.digest()?));
+                }
+                Err(error) => {
+                    prepared.plan = None;
+                    prepared.plan_error = Some(error);
+                }
             }
         }
         // A person decides about each token before anything is spent on it.
@@ -1178,7 +1218,10 @@ impl Custodian {
                 return Err(Error::denied("token names another policy"));
             }
             let policy = verified.policy();
-            let digest = request_digest(request, content, policy.digest()?)?;
+            let digest = match prepared.change {
+                Some((_, change)) => change_digest(request, change, policy.digest()?)?,
+                None => request_digest(request, content, policy.digest()?)?,
+            };
             let reflection = txn.reflection().clone();
             let twin = record.twin.and_then(|_| txn.twin(&request.handle).cloned());
             if let Some(pair) = &record.bundle.pair
@@ -1455,6 +1498,15 @@ impl Custodian {
                 });
             }
 
+            if let Some((change, _)) = prepared.change
+                && (bound(request).is_none() || txn.changed(change))
+            {
+                return Err(Error::new(
+                    Outcome::CeremonyRequired,
+                    "the yes to this change was given for another call",
+                ));
+            }
+
             let reserve = internal.filter(|_| {
                 !reserve_only && preflighted.as_ref().and_then(|p| p.internal).is_none()
             });
@@ -1619,6 +1671,7 @@ impl Custodian {
                                 issued_versions: Vec::new(),
                                 settlement_client: None,
                                 pair: None,
+                                change: prepared.change.map(|(change, _)| change),
                                 created: None,
                             },
                         );

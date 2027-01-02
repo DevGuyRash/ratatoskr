@@ -319,7 +319,7 @@ pub(crate) fn render_standing(
         (top_up.scope(space), top_up.render(space))
     } else if op == CHANGE_OP {
         let change: SecretChangeAsk = rtk_codec::from_slice(args)?;
-        (change.scope(space), change.render(space))
+        (change.scope(), render_change(&change, space))
     } else {
         let webhook: EgressWebhook = rtk_codec::from_slice(args)?;
         (webhook.scope(space), webhook.render(space)?)
@@ -871,96 +871,56 @@ impl Standing for SecretTopUpAsk {
     }
 }
 
-/// The registry operation that confirming one [`SecretChangeAsk`] is.
-pub const CHANGE_OP: &str = "secret:change-approval";
+pub use rtk_custodian::change::SecretChangeAsk;
+pub(crate) use rtk_custodian::change::CHANGE_OP;
 
-/// One request that somebody's tool wants to make with a secret, and that changes who may do what at
-/// its destination (PRD §7.11 ORP (b), AF1 to AF5). It is the whole request, so a yes to it counts for
-/// no other one, and for this one once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretChangeAsk {
-    pub handle: rtk_types::SecretHandleId,
-    pub generation: Generation,
-    pub creator: PrincipalId,
-    pub requester: PrincipalId,
-    /// The agent whose tool asks through `requester`.
-    pub on_behalf_of: Option<PrincipalId>,
-    pub origin: String,
-    pub change: rtk_custodian::protocol::AuthorityChange,
-    /// The journaled request that makes it.
-    pub request: RequestId,
-    pub expires: Timestamp,
-}
-impl SecretChangeAsk {
-    /// Everything of the tool's own is shown escaped, so none of it can pass for this text.
-    fn render(&self, space: SpaceId) -> String {
-        use std::fmt::Write as _;
-        let mut text = format!(
-            "Let {} make this one request to {} with secret {} (policy generation {}) of space {space}. It changes who may do what there, for longer than this request lasts, and nothing here takes it back.\n",
-            self.requester, self.origin, self.handle, self.generation.0
-        );
-        if let Some(agent) = self.on_behalf_of {
-            let _ = writeln!(text, "It is asked for by the agent {agent}.");
-        }
-        let change = &self.change;
+/// Everything of the tool's own is shown escaped, so none of it can pass for this text.
+fn render_change(ask: &SecretChangeAsk, space: SpaceId) -> String {
+    use std::fmt::Write as _;
+    let mut text = format!(
+        "Let {} make this one request to {} with secret {} (policy generation {}) of space {space}. It changes who may do what there or where its data goes, for longer than this request lasts, and nothing here takes it back.\n",
+        ask.requester, ask.origin, ask.handle, ask.generation.0
+    );
+    if let Some(agent) = ask.on_behalf_of {
+        let _ = writeln!(text, "It is asked for by the agent {agent}.");
+    }
+    let change = &ask.change;
+    let _ = writeln!(
+        text,
+        "Operation: {}\nRequest: {} {}",
+        change.operation.escape_debug(),
+        change.method.escape_debug(),
+        change.path.escape_debug()
+    );
+    for (name, value) in &change.headers {
         let _ = writeln!(
             text,
-            "Operation: {}\nRequest: {} {}",
-            change.operation.escape_debug(),
-            change.method.escape_debug(),
-            change.path.escape_debug()
+            "Header: {}: {}",
+            name.escape_debug(),
+            value.escape_debug()
         );
-        for (name, value) in &change.headers {
-            let _ = writeln!(
-                text,
-                "Header: {}: {}",
-                name.escape_debug(),
-                value.escape_debug()
-            );
-        }
-        if change.body.is_empty() {
-            text.push_str("It has no body.\n");
-        } else {
-            text.push_str("Body:\n");
-            for line in change.body.split('\n') {
-                let _ = writeln!(text, "  | {}", line.escape_debug());
-            }
-        }
-        text
     }
+    if change.body.is_empty() {
+        text.push_str("It has no body.\n");
+    } else {
+        text.push_str("Body:\n");
+        for line in change.body.split('\n') {
+            let _ = writeln!(text, "  | {}", line.escape_debug());
+        }
+    }
+    text
 }
 impl Standing for SecretChangeAsk {
     const OP: &'static str = CHANGE_OP;
     const ONE_DECIDES: bool = true;
     fn registration(&self) -> RegistrationId {
-        // Not the journaled request's own ID: an approval that the space wants of every use is
-        // given under that one, and is no answer to this.
-        let digest = rtk_crypto::sha256(
-            &[
-                &b"ratatoskr.secret.change-ask/1"[..],
-                self.request.as_bytes(),
-            ]
-            .concat(),
-        );
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        RegistrationId::from_bytes(id)
+        RegistrationId::from_bytes(*self.approved_as().as_bytes())
     }
     fn scope(&self, _: SpaceId) -> ApprovalScope {
-        ApprovalScope::Standing {
-            selector: format!("one request with secret {} to {}", self.handle, self.origin),
-            reach_bound: 1,
-            expiry: self.expires,
-        }
+        SecretChangeAsk::scope(self)
     }
-    /// Whoever's tool asks does not confirm it, unless the credential is their own: then it is the
-    /// same person at a device that asks for them.
     fn excluded(&self) -> Vec<PrincipalId> {
-        (self.requester != self.creator)
-            .then_some(self.requester)
-            .into_iter()
-            .chain(self.on_behalf_of)
-            .collect()
+        SecretChangeAsk::excluded(self)
     }
     fn asked_by(&self, who: PrincipalId) -> bool {
         who == self.requester
@@ -978,6 +938,15 @@ pub enum SecretApproval {
     /// The approvers were asked, now or before.
     Asked,
 }
+impl SecretApproval {
+    fn of(standing: Option<&StandingApproval>) -> Result<Self> {
+        let Some(standing) = standing else {
+            return Ok(Self::Asked);
+        };
+        let by = standing.approvers().into_iter().next();
+        Ok(Self::Approved(by.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?))
+    }
+}
 
 impl Endpoint {
     /// Ask those `relay` names to approve it, once, or spend their approval at its commit point. A
@@ -990,8 +959,10 @@ impl Endpoint {
         wait: std::time::Duration,
     ) -> Result<SecretApproval> {
         let relayer = relay.relayer;
-        self.secret_approval(client, space, relayer, relay, wait)
-            .await
+        let standing = self
+            .secret_approval(client, space, relayer, relay, wait)
+            .await?;
+        SecretApproval::of(standing.as_ref())
     }
 
     /// As [`Self::secret_relay_approval`], of the people who may share secrets in `space`.
@@ -1003,22 +974,55 @@ impl Endpoint {
         wait: std::time::Duration,
     ) -> Result<SecretApproval> {
         let creator = top_up.creator;
-        self.secret_approval(client, space, creator, top_up, wait)
-            .await
+        let standing = self
+            .secret_approval(client, space, creator, top_up, wait)
+            .await?;
+        SecretApproval::of(standing.as_ref())
     }
 
     /// As [`Self::secret_relay_approval`], of the secret's creator and the people who may share
-    /// secrets in `space`. `policy-denied` where there is nobody to ask.
+    /// secrets in `space`. Returns their yes for the custodian, which checks it itself, without the
+    /// evidence of whose device it was given on; `None` while they are asked. `policy-denied` where
+    /// there is nobody to ask.
     pub async fn secret_change_approval(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
         change: SecretChangeAsk,
         wait: std::time::Duration,
-    ) -> Result<SecretApproval> {
+    ) -> Result<Option<(PrincipalId, rtk_custodian::change::ChangeApproval)>> {
         let requester = change.requester;
-        self.secret_approval(client, space, requester, change, wait)
-            .await
+        let Some(standing) = self
+            .secret_approval(client, space, requester, change.clone(), wait)
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A person decides this, so what was judged to count was confirmed in a ceremony.
+        let given = standing
+            .approvals
+            .into_iter()
+            .find_map(|carried| carried.ceremony)
+            .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+        self.run(move |ctx| {
+            let approval = given.signed_approval.statement;
+            let person = approval.approver_principal;
+            let device = given.confirmation.statement.device;
+            let device_key =
+                crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, person, device)?;
+            Ok(Some((
+                person,
+                rtk_custodian::change::ChangeApproval {
+                    ask: change,
+                    approval,
+                    schema: schema::<SecretChangeAsk>(ctx),
+                    confirmation: given.confirmation,
+                    device_key,
+                    evidence: Vec::new(),
+                },
+            )))
+        })
+        .await
     }
 
     /// Whether somebody besides `creator` could sign a large top-up in `space`.
@@ -1039,16 +1043,11 @@ impl Endpoint {
         me: PrincipalId,
         relay: S,
         wait: std::time::Duration,
-    ) -> Result<SecretApproval> {
+    ) -> Result<Option<StandingApproval>> {
         match self.standing_approval(space, &relay).await {
             Ok(standing) => {
-                let by = standing
-                    .approvers()
-                    .into_iter()
-                    .next()
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
                 self.consume_standing(space, &relay, &standing).await?;
-                Ok(SecretApproval::Approved(by))
+                Ok(Some(standing))
             }
             Err(SdkError::Outcome(Outcome::CeremonyRequired)) => {
                 let request = self.standing_request(space, &relay).await?;
@@ -1070,7 +1069,7 @@ impl Endpoint {
                     let ask = self.request_approval(request).await?;
                     client.wait_accepted(ask, wait).await?;
                 }
-                Ok(SecretApproval::Asked)
+                Ok(None)
             }
             Err(error) => Err(error),
         }

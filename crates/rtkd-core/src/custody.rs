@@ -2581,9 +2581,10 @@ impl Calls {
                 }
             },
             Ok(Command::Gate(call)) => {
-                #[cfg(feature = "adapter-cloud")]
+                #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
                 if matches!(&*call, rtk_custodian::protocol::GateCall::Use(asked)
-                    if asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
+                    if asked.facts.confirmed.is_some()
+                        || asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
                 {
                     self.custodian.admit_import_device(self.admitted()?);
                 }

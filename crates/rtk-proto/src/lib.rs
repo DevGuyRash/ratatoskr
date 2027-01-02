@@ -143,7 +143,7 @@ pub mod sign;
 
 pub use annotation::{DeliveryAnnotation, SignedAnnotation, WAKE_WINDOW, WakeJoin};
 pub use approval::{
-    Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, args_digest, operation_digest,
+    Approval, ApprovalDecision, ApprovalDigest, ApprovalScope, HumanApprovalDecision, args_digest, operation_digest,
 };
 pub use authority::{
     AuthorityCategory, AuthorityEvent, LinkEnd, RegistrationKind, RevocationTarget,

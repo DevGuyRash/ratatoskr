@@ -344,14 +344,7 @@ pub struct IntroductionDecision {
     pub space: SpaceId,
 }
 
-/// Exact typed inputs behind a human approval, checked against all three signed digests.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HumanApprovalDecision {
-    pub approval: Approval,
-    pub schema: String,
-    pub args: Vec<u8>,
-    pub scope: ApprovalScope,
-}
+pub use rtk_proto::HumanApprovalDecision;
 
 /// Acknowledging a contradicted space.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
