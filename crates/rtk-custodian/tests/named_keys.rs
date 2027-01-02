@@ -367,17 +367,20 @@ async fn refused(custodian: &Custodian, call: RevealCall) -> Outcome {
 #[tokio::test]
 async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let env = Env::new();
-    let mut config = env.config();
-    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
-    // Half of what `kt-max-staleness` allows where the deployment states nothing.
-    config
-        .bounds
-        .set(
-            rtk_types::Param::KtMaxStaleness,
-            rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
-        )
-        .unwrap();
-    let custodian = Custodian::open(config).await.unwrap();
+    let config = || {
+        let mut config = env.config();
+        config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+        // Half of what `kt-max-staleness` allows where the deployment states nothing.
+        config
+            .bounds
+            .set(
+                rtk_types::Param::KtMaxStaleness,
+                rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
+            )
+            .unwrap();
+        config
+    };
+    let custodian = Custodian::open(config()).await.unwrap();
     let creator = Creator::new(1);
     let me = creator.principal;
     let now = env.now();
@@ -511,9 +514,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     );
     drop(custodian);
     env.closed().await;
-    let mut config = env.config();
-    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
-    let custodian = Custodian::open(config).await.unwrap();
+    let custodian = Custodian::open(config()).await.unwrap();
     custodian.pin_keys(org.pins());
     assert_eq!(
         refused(&custodian, on_phone(Some(good))).await,
