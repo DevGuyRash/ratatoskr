@@ -66,7 +66,9 @@ struct Decision<'a> {
     void_codes: &'a [rtk_crypto::VerifyingKey],
 }
 
-pub(crate) fn encode(state: &Result<IdentityState>) -> rtk_codec::Result<Vec<u8>> {
+pub(crate) fn encode(
+    state: &Result<IdentityState>,
+) -> std::result::Result<Vec<u8>, rtk_codec::Error> {
     let refused = |error: &IdentityError| Standing::Refused(error.outcome());
     let decision = state
         .as_ref()
