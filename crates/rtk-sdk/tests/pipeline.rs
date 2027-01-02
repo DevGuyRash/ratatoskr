@@ -1514,6 +1514,16 @@ async fn typed_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authority_and_consent_failures_are_refused_before_injection_and_the_sender_told() {
     let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let _ = rtk_testkit::logged();
+    let refused = |message: rtk_types::MessageRef, step: u8| {
+        let space = serde_json::to_value(message.space).unwrap();
+        assert!(rtk_testkit::logged().iter().any(|row| {
+            row["event"] == "refused"
+                && row["fields"]["space"] == space
+                && row["fields"]["seq"]["seq"] == message.seq.0
+                && row["fields"]["check"] == step
+        }));
+    };
     // Step 4: the token does not cover the operation.
     let message = typed_request(
         &alice,
@@ -1533,6 +1543,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
     })
     .await;
 
+    refused(message, 4);
     // Step 5: the recipient's consent declines dispatch from Alice.
     let now = pki.now();
     let deny = rtk_proto::ConsentRule::new(
@@ -1601,6 +1612,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
         entry.status,
         HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
+    refused(message, 5);
     eventually(&alice.endpoint, || async {
         alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
     })

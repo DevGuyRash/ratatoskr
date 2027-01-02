@@ -131,6 +131,16 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
     .decode()
     .unwrap();
     assert!(before.current().is_some());
+    // Only space.get includes the local undeclared-egress hint. Compare
+    // that same response on both sides of the crash.
+    let mut expected = completed(
+        daemon
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: first.solo.space,
+            })
+            .await,
+    );
+    assert!(expected.undeclared.is_some());
     #[cfg(target_os = "linux")]
     {
         let parent = daemon.process.as_ref().unwrap().child.id();
@@ -179,7 +189,6 @@ async fn up_and_space_metadata_survive_an_endpoint_process_kill() {
     // persisted metadata is stable, and earlier history records remain an exact prefix.
     let mut stable = space.clone();
     stable.label_text.clear();
-    let mut expected = first.solo.clone();
     expected.label_text.clear();
     assert_eq!(stable, expected);
     assert!(

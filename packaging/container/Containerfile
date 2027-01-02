@@ -12,7 +12,7 @@ ARG BASE=docker.io/library/debian:trixie-slim
 
 FROM ${BASE} AS base
 USER 0
-RUN id operator >/dev/null 2>&1 || useradd --uid 1000 --create-home operator
+RUN id operator >/dev/null 2>&1 || useradd --uid 1000 --gid operator --create-home operator
 RUN test -e /etc/ssl/certs/ca-certificates.crt \
     || { apt-get update && apt-get install --yes --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*; }
 

@@ -55,6 +55,7 @@ impl Installation {
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            .env("RTK_LOG_DIRECTORY", self.work.path().join("diagnostics"))
             // The workspace check looks upwards from here: no identity of the checkout applies.
             .current_dir(work)
             .args(["--json", "--timeout-seconds", &seconds, "--state-dir"])
@@ -153,8 +154,8 @@ impl Installation {
         let mut child = self
             .command(agent, args)
             .stdin(slave.try_clone().unwrap())
-            .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
+            .stdout(slave)
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let mut master = std::fs::File::from(terminal.master);
@@ -297,6 +298,27 @@ impl Drop for Installation {
     fn drop(&mut self) {
         // Asked to stop, `rtk daemon run` also ends the daemon it started.
         self.stop_daemon();
+        if std::thread::panicking() {
+            use rtk_crypto::log;
+            let filter = log::Filter {
+                level: Some("warn"),
+                ..Default::default()
+            };
+            if let Ok(rows) = log::read(log::PRIVATE, &self.work.path().join("diagnostics"), filter)
+            {
+                let mut seen = std::collections::BTreeSet::new();
+                for row in rows.iter().rev() {
+                    let key = (
+                        row["file"].as_str(),
+                        row["line"].as_u64(),
+                        row["outcome"].as_str(),
+                    );
+                    if seen.insert(key) {
+                        eprintln!("{}", log::human(row));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -317,42 +339,72 @@ fn clean_restarts_do_not_wait_for_the_previous_device_owner() {
     let mut machine = Installation::new();
     let first = machine.done(None, &["up"]);
     // The foreground daemon also lets an agent stop and start just the broker.
-    machine.run_daemon();
+    let logs = rtk_testkit::private_tempdir().unwrap();
+    machine.daemon = Some(
+        machine
+            .command(None, &["daemon", "run"])
+            .env("RTK_LOG_DIRECTORY", logs.path())
+            .spawn()
+            .unwrap(),
+    );
+    machine.eventually("the daemon answers", || {
+        (machine.rtk(None, &["daemon", "status"])["status"] == "completed").then_some(())
+    });
     machine.done(None, &["daemon", "stop", "--role", "broker"]);
     machine.done(None, &["daemon", "start", "--role", "broker"]);
     assert_eq!(machine.done(None, &["up"])["principal"], first["principal"]);
     machine.done(None, &["daemon", "stop", "--role", "endpoint"]);
     machine.daemon.take().unwrap().wait().unwrap();
-    // What this installation's broker logged of the device. Other cases share the directory.
-    let logged = |sentence: &str| {
-        rtk_crypto::log::read(
-            rtk_crypto::log::PRIVATE,
-            &rtk_testkit::test_logs(),
-            Default::default(),
-        )
-        .unwrap()
-        .iter()
-        .filter(|row| row["sentence"] == sentence && row["fields"]["device"] == first["device"])
-        .count()
-    };
-    let acquired = || logged("device ownership acquired");
-    let mut before = acquired();
-    assert!(before >= 2, "{before}");
-
-    for restart in 1..=3 {
-        let answer = machine.rtk(None, &["--start-daemon", "daemon", "status"]);
-        let roles = answer["result"]["running"].as_array().unwrap();
-        assert!(roles.iter().any(|role| role == "broker"));
-        // The daemon of one command ends with it, and the writer may still be at its last lines.
-        machine.eventually("the endpoint's session", || {
-            (acquired() > before).then_some(())
+    let check = |directory: &Path, sessions: usize| {
+        // A one-command daemon may still be flushing its last entries.
+        machine.eventually("the endpoint's authenticated sessions", || {
+            let rows =
+                rtk_crypto::log::read(rtk_crypto::log::PRIVATE, directory, Default::default())
+                    .unwrap();
+            let ownership = |sentence: &str| {
+                rows.iter()
+                    .filter(|row| {
+                        row["sentence"] == sentence && row["fields"]["device"] == first["device"]
+                    })
+                    .count()
+            };
+            assert_eq!(
+                ownership("waiting for the previous owner of a device"),
+                0,
+                "a clean stop left a device lease behind"
+            );
+            let completed = |step: &str| {
+                rows.iter()
+                    .filter(|row| {
+                        row["event"] == "stop" && row["step"] == step && row["outcome"].is_null()
+                    })
+                    .count()
+            };
+            (ownership("device ownership acquired") >= sessions
+                && completed("challenge") >= sessions
+                && completed("proof") >= sessions)
+                .then_some(())
         });
-        before = acquired();
-        eprintln!("restart {restart}: {before} sessions");
-    }
+    };
+    check(logs.path(), 2);
 
-    let waits = logged("waiting for the previous owner of a device");
-    assert_eq!(waits, 0, "a clean stop left a device lease behind");
+    for _ in 1..=3 {
+        let logs = rtk_testkit::private_tempdir().unwrap();
+        let output = machine
+            .command(None, &["--start-daemon", "daemon", "status"])
+            .env("RTK_LOG_DIRECTORY", logs.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let roles = answer["reply"]["result"]["running"].as_array().unwrap();
+        assert!(roles.iter().any(|role| role == "broker"));
+        check(logs.path(), 1);
+    }
 }
 
 #[test]
@@ -401,9 +453,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         let device = &reply["detail"]["device"];
         device["declared"].is_object().then(|| device.clone())
     });
-    assert_eq!(device["declared"]["enforcement"], "X1");
-    let scope = text(&device, "enforcement_scope");
-    assert!(scope.contains("mediated paths only") && scope.contains("hook"));
+    // A CLI without an adapter is tier E (§17.1). The local API gate
+    // does not mediate this agent's other tools.
+    assert_eq!(device["declared"]["wake_tier"], "E");
+    assert_eq!(device["declared"]["enforcement"], "X0");
+    assert!(device["enforcement_scope"].is_null());
     let paths = device["declared"]["unmediated_paths"].as_array().unwrap();
     for path in ["network", "filesystem", "process execution", "credentials"] {
         assert!(paths.contains(&json!(format!("{path} outside the gate"))));
@@ -1564,7 +1618,15 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
             .unwrap()
     };
     let off = |machine: &Installation, name: &str, args: &[&str], path: &Path| {
-        let reply = machine.rtk(Some(name), args);
+        // Ask from an unbound directory. A workspace bound to an identity
+        // that cannot be read refuses locally before contacting the daemon.
+        let work = rtk_testkit::private_tempdir().unwrap();
+        let output = machine
+            .command(Some(name), args)
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        let reply = serde_json::from_slice::<Value>(&output.stdout).unwrap()["reply"].take();
         assert_eq!(reply["outcome"], "target-unavailable", "{reply}");
         let reason = text(&reply, "reason");
         assert!(reason.contains(path.to_str().unwrap()), "{reason}");
@@ -1606,6 +1668,7 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     machine.stop_daemon();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     machine.run_daemon();
+    assert_eq!(machine.refused(Some("kim"), &["up"]), "policy-denied");
     off(&machine, "kim", &["up"], &home);
     off(&machine, "kim", &["inbox"], &home);
     off(&machine, "new", &["up"], &home);
@@ -1880,7 +1943,8 @@ fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
     let command = format!("rtk egress declare --space {id} --model PROVIDER");
     assert!(hint.contains(&command), "{hint}");
     // What the device adds itself is in the hint, so that nobody has to look for it.
-    assert!(hint.contains(rtk_env::log::NOTICE), "{hint}");
+    // The daemon built by bin_path has dev-logs, independently of this test process.
+    assert!(hint.contains("RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account"), "{hint}");
     let answer = || {
         let guarantee = ["--guarantee", "host-confidentiality"];
         let asked = [&["security", "guarantee", id][..], &guarantee].concat();

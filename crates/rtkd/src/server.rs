@@ -589,7 +589,7 @@ async fn check(dir: &Path) -> Result<()> {
             upkeep::State::Notable => "look at ",
             upkeep::State::Broken => "BROKEN  ",
         };
-        println!("{mark} {}", finding.text);
+        println!("{mark}{}", finding.text);
     }
     if let Ok(lines) = rtk_broker::BrokerConfig::load(&Layout::new(dir)?.broker_configuration())
         .and_then(|config| rtk_broker::mirror::progress(&config))

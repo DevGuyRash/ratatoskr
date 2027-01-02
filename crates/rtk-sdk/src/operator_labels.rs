@@ -457,7 +457,7 @@ pub(crate) fn observations(
 }
 
 /// Information visible during guest ticket redemption (§13.8, §18.7).
-pub const GUEST_ROUTE: &str = "For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server.";
+pub const GUEST_ROUTE: &str = "For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server together with your identity card.";
 
 /// What the operators and the people they invite are told before
 /// sharing a space (§18.7), also shown on the space label.

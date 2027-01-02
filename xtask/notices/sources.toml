@@ -192,3 +192,85 @@ packages = ["cranelift-assembler-x64-meta@0.138.2", "cranelift-assembler-x64@0.1
 file = "winapi-rs-LICENSE-MIT.txt"
 source = "https://raw.githubusercontent.com/retep998/winapi-rs/5b1829956ef645f3c2f8236ba18bb198ca4c2468/LICENSE-MIT"
 packages = ["winapi-i686-pc-windows-gnu@0.4.0", "winapi-x86_64-pc-windows-gnu@0.4.0"]
+
+# Encrypted Matrix dependencies. Identical texts share a file, with each origin pinned.
+
+[[text]]
+file = "MPL-2.0.txt"
+source = "https://raw.githubusercontent.com/jplatte/eyeball/01594bb93fc7029b1ba0a2097080cfebf9ad1655/LICENSE"
+packages = ["eyeball@0.8.8"]
+
+[[text]]
+file = "MPL-2.0.txt"
+source = "https://codeberg.org/jplatte/eyeball/raw/commit/a821688be67c7573a19b6b145ff8678fece4d41b/LICENSE"
+packages = ["eyeball-im@0.9.1"]
+
+[[text]]
+file = "asn1-rs-LICENSE-APACHE.txt"
+source = "https://raw.githubusercontent.com/rustwasm/gloo/74e5ff6cb542a1d63200d8dea77c88926b203eb7/LICENSE-APACHE"
+packages = ["gloo-timers@0.4.1"]
+
+[[text]]
+file = "gloo-LICENSE-MIT.txt"
+source = "https://raw.githubusercontent.com/rustwasm/gloo/74e5ff6cb542a1d63200d8dea77c88926b203eb7/LICENSE-MIT"
+packages = ["gloo-timers@0.4.1"]
+
+[[text]]
+file = "matrix-LICENSE.txt"
+source = "https://raw.githubusercontent.com/matrix-org/matrix-pickle/3eb007eae1ca87e3a3683c99a58fd19289abae52/LICENSE"
+packages = ["matrix-pickle@0.2.3", "matrix-pickle-derive@0.2.3"]
+
+[[text]]
+file = "matrix-LICENSE.txt"
+source = "https://raw.githubusercontent.com/matrix-org/matrix-rust-sdk/4ce4c515b1787025136c77560eba33748c002984/LICENSE"
+packages = ["matrix-sdk-common@0.21.0", "matrix-sdk-crypto@0.21.0", "matrix-sdk-test@0.21.0", "matrix-sdk-test-macros@0.21.0"]
+
+[[text]]
+file = "MPL-2.0.txt"
+source = "https://codeberg.org/jplatte/readlock/raw/commit/4c54a425444b826a7c8b687a53cad547a1b5f20b/LICENSE"
+packages = ["readlock@0.1.11"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/cc0bdeae8043f07d8c2232a4e8a3d6030f3255e1/LICENSE"
+packages = ["ruma@0.18.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/9ceda7b2ca0dfa3cdf8ded06e43342df6863715d/LICENSE"
+packages = ["ruma-client-api@0.26.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/dac7be206b95ee0bb103e156c490908c4354d4b9/LICENSE"
+packages = ["ruma-common@0.21.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/94200a9f6db48a55a235259c3de455942c2f9a5f/LICENSE"
+packages = ["ruma-events@0.36.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/cdcdc05a44dde5a7d282be9d803013d7cae84e54/LICENSE"
+packages = ["ruma-federation-api@0.17.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/b2cea7fbbb14f92b88c906b403a28e8a11373458/LICENSE"
+packages = ["ruma-html@0.10.0"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/dfbd1f78b4b6f119684d185ca50bf2f4cdf35e4f/LICENSE"
+packages = ["ruma-identifiers-validation@0.14.1"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/15e80ec778407db997365bb6faf26ef9353c733b/LICENSE"
+packages = ["ruma-macros@0.20.3"]
+
+[[text]]
+file = "ruma-LICENSE.txt"
+source = "https://raw.githubusercontent.com/ruma/ruma/0794b7da2ed15824fbe529427068d6e5fa0c60b1/LICENSE"
+packages = ["ruma-signatures@0.23.0"]

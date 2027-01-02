@@ -22,6 +22,36 @@ use rtk_testkit::TestCa;
 use rtk_types::{DurationMs, HasOutcome, Outcome, RequestId, Seq, SpaceId, WakeLevel};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_different_broker_is_identified_at_the_challenge() {
+    let pki = common::system_pki();
+    let other = pki.separate_org(72);
+    let broker = other.sqlite_broker();
+    let alice = Member::enroll(&pki, 101, PrincipalKind::Human).await;
+    let _ = rtk_testkit::logged();
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let mut status = client.status();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match &*status.borrow_and_update() {
+                ClientStatus::Disconnected(Some(Outcome::SignatureInvalid)) => break,
+                ClientStatus::Connected { .. } => panic!("connected to a different broker"),
+                _ => {}
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    client.close().await;
+    assert!(rtk_testkit::logged().iter().any(|row| {
+        row["step"] == "challenge"
+            && row["event"] == "refused"
+            && row["outcome"] == "signature-invalid"
+            && row["fields"]["same_broker"] == false
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sessions_over_wss_on_loopback_carry_a_woken_message_to_an_embedded_agent() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
