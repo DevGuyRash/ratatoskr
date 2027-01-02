@@ -135,6 +135,10 @@ fn active_record(
     now: Timestamp,
 ) -> std::result::Result<Record, StoreError> {
     let record = get_record(tx, key)?.ok_or(StoreError::Refused(Outcome::PolicyDenied))?;
+    check_active(tx, record, now)
+}
+
+fn check_active(tx: &rusqlite::Transaction<'_>, record: Record, now: Timestamp) -> std::result::Result<Record, StoreError> {
     if record.revoked || record.expired(now) {
         return Err(StoreError::Refused(Outcome::PolicyDenied));
     }
@@ -850,8 +854,10 @@ impl AuthStore {
     pub(crate) async fn admit(
         &self,
         headers: &http::HeaderMap,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        let raw = parse_authorization(headers)?;
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let Ok(raw) = parse_authorization(headers) else {
+            return Ok(None);
+        };
         let key = credential_key(&raw);
         let private = self.private.clone();
         let clock = self.endpoint.clock();
@@ -860,11 +866,23 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     let now = clock.now();
-                    let record = active_record(tx, &key, now)?;
-                    Ok(record.registration.principal)
+                    let Some(record) = get_record(tx, &key)? else {
+                        // Issued capabilities always carry a root hint. Keep them local even
+                        // after expiry has swept the hash. This hint never grants access.
+                        if CapabilityToken::from_bytes(raw.to_vec())
+                            .is_ok_and(|t| t.root_hint().is_some())
+                        {
+                            return Err(StoreError::Refused(Outcome::PolicyDenied));
+                        }
+                        return Ok(None);
+                    };
+                    Ok(Some(check_active(tx, record, now)?.registration.principal))
                 })
             })?
             .await??;
+        let Some(principal) = principal else {
+            return Ok(None);
+        };
         let limit = {
             let mut inflight = self
                 .inflight
@@ -882,6 +900,7 @@ impl AuthStore {
         };
         limit
             .try_acquire_owned()
+            .map(Some)
             .map_err(|_| Outcome::Overloaded.into())
     }
     /// Recheck the exact credential after waits, including before dispatch and release.

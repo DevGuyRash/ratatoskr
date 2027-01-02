@@ -2237,6 +2237,18 @@ async fn scenario(mut env: Env) {
     .await;
     assert_eq!(revoked["reply"]["status"], "completed", "{revoked}");
     assert_eq!(revoked["reply"]["result"]["state"], "revoked");
+    let queries = || issuer.queries.load(std::sync::atomic::Ordering::SeqCst);
+    let before = queries();
+    let denied = http(
+        &network,
+        format!("{origin}/mcp"),
+        Some(list.clone()),
+        Some(&created_header),
+        None,
+    )
+    .await;
+    assert_ne!(denied.status, 200);
+    assert_eq!(queries(), before, "a local denial must stay local");
     let denied = http(
         &network,
         format!("{origin}/v1/operations/message.read"),
