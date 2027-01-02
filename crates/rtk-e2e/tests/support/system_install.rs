@@ -2394,6 +2394,7 @@ fn random_value() -> String {
 }
 /// A policy whose one use leaves the computer for nowhere: the custodian judges a signature.
 fn judges_webhooks(policy: &mut Value) {
+    policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
     policy["bound_uses"] = json!([{
         "adapter": "webhook-verify",
         "operation": "verify",
@@ -2888,6 +2889,10 @@ fn put_with(
     metadata["policy"]["q_l"] = 16.into();
     metadata["policy"]["require_charged"] = false.into();
     uses(&mut metadata["policy"]);
+    // Only a shared key judges what was signed with it.
+    if metadata["policy"]["bound_uses"][0]["adapter"] == "webhook-verify" {
+        metadata["kind"] = "mac-key".into();
+    }
     rtk(
         OPERATOR,
         &[
