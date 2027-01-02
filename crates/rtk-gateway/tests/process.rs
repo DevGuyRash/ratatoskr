@@ -932,31 +932,45 @@ async fn scenario(mut env: Env) {
     })
     .await
     .unwrap();
-    // The OAuth worker provisions the connector independently of startup.
-    // All three authors review the full declaration before renewing consent.
+    // Stop publication before checking that the authors see exactly what the
+    // gateway signed, including the independently provisioned OAuth connector.
+    stop(child).await;
     let connector = issuer.config.clients[0].principal;
+    rtk_testkit::logged();
     for (author, connection) in [
         (&sender, &sender_client),
         (&second, &second_client),
         (&third, &third_client),
     ] {
-        sdk::eventually(&author.endpoint, || async {
-            author
-                .endpoint
-                .gateway_inventories(space)
-                .await
-                .unwrap()
+        let read = connection.read_through(space, WAIT).await;
+        let seen = author.endpoint.gateway_inventories(space).await.unwrap();
+        if read.is_err()
+            || !seen.iter().any(|inventory| {
+                inventory
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .any(|d| d.name == "scripted connector")
+            })
+        {
+            for row in rtk_testkit::logged()
                 .iter()
-                .any(|inventory| {
-                    inventory
-                        .declaration
-                        .statement
-                        .destinations
-                        .iter()
-                        .any(|d| d.name == "scripted connector")
-                })
-        })
-        .await;
+                .rev()
+                .filter(|row| row["level"] == "warn" || row["level"] == "error")
+                .take(20)
+            {
+                eprintln!("{} {} {}", row["step"], row["sentence"], row["outcome"]);
+            }
+            panic!(
+                "connector absent for {} after {read:?}, client {:?}, counts {:?}",
+                author.principal,
+                connection.status().borrow(),
+                seen.iter()
+                    .map(|i| i.declaration.statement.destinations.len())
+                    .collect::<Vec<_>>()
+            );
+        }
         let proposal = author
             .endpoint
             .propose_egress_acknowledgment(space)
@@ -970,7 +984,6 @@ async fn scenario(mut env: Env) {
             .unwrap();
         connection.wait_accepted(ack, WAIT).await.unwrap();
     }
-    stop(child).await;
     let inventory_reader = state.path().join("inventory-reader");
     broker_directory(&inventory_reader);
     std::fs::copy(
