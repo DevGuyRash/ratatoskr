@@ -775,6 +775,9 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     }).await;
     let replacement = s.bridge.registration(next).await.unwrap();
     assert!(s.bridge.serving(&replacement).await);
+    let event = s.slack_event("renewed", "U-human", "channel", "ts-2", "new attachment").await;
+    assert!(s.bridge.ingest_event(&replacement, Inbound::Event(event), &NoFiles, &*s.m).await.unwrap());
+    assert!(s.member.endpoint.ingest_receipt(next, "renewed".into()).await.unwrap().is_some());
     s.bridge.mirror_pass(&replacement).await.unwrap();
     assert_eq!(s.texts(), ["before renewal"]);
     s.says(&s.carol, &s.c, "new message without opt-in").await;
