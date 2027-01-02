@@ -547,7 +547,15 @@ impl<T> Bridge<T> {
             })
             .await?;
         if let Some(lapsed) = lapsed {
-            tracing::warn!(%registration, lapsed, "a typed operation lapsed: too many wait for the approvers");
+            note!(
+                Refused,
+                Step::Bridge,
+                "a typed operation lapsed: too many wait for the approvers",
+                registration,
+                lapsed,
+                limit = MAX_WAITING,
+                limit_one = MAX_WAITING_ONE
+            );
             return Ok(None);
         }
         Ok(Some(ask))

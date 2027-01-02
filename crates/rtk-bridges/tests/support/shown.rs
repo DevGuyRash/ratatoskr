@@ -1,22 +1,17 @@
-//! The service notices shown to a bridge operator (PRD §17.6).
-use std::sync::Arc;
+//! The refusals a bridge leaves in its log (PRD §17.6).
 
-/// Counts what an installed service shows its operator.
-#[allow(dead_code)]
-#[derive(Clone, Default)]
-pub struct Shown(pub Arc<std::sync::atomic::AtomicUsize>);
-impl tracing::Subscriber for Shown {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "rtk_service" && *metadata.level() <= tracing::Level::WARN
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {
-        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
+/// How many refusals that begin with `said` name `id`, a space or a registration.
+pub fn refusals(id: impl std::fmt::Display, said: &str) -> usize {
+    let id = id.to_string();
+    let logged = rtk_testkit::logged();
+    let refused = logged.iter().filter(|row| {
+        row["event"] == "refused"
+            && row["sentence"]
+                .as_str()
+                .is_some_and(|sentence| sentence.starts_with(said))
+            && row["fields"]
+                .as_object()
+                .is_some_and(|fields| fields.values().any(|v| *v == id))
+    });
+    refused.count()
 }

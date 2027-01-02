@@ -1,11 +1,3 @@
-crates/rtk-bridges/src/attach.rs 2
-crates/rtk-bridges/src/bridge.rs 7
-crates/rtk-bridges/src/callback.rs 3
-crates/rtk-bridges/src/inbound.rs 1
-crates/rtk-bridges/src/principal.rs 1
-crates/rtk-bridges/src/service.rs 2
-crates/rtk-bridges/src/start.rs 1
-crates/rtk-bridges/src/transport/poll.rs 3
 crates/rtk-broker/src/authority.rs 4
 crates/rtk-broker/src/blob.rs 5
 crates/rtk-broker/src/broker.rs 13

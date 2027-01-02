@@ -10,6 +10,7 @@ use crate::identity::{Account, ConfirmedOperation, EnrolledDevice, Operation, co
 use crate::outbound::{CopyFiles, CopyState};
 use crate::store::{BridgeStore, key};
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_proto::{CeremonyConfirmation, Proposal, Signed};
 use rtk_sdk::{BridgeAttachment, BrokerClient, ControlRecord, Endpoint};
 use rtk_types::{
@@ -694,7 +695,15 @@ pub async fn accept_pair_welcomes(
             Ok(_) => joined.push(pair),
             // A stale welcome never blocks the pair joins after it.
             Err(error) if !crate::bridge::transient(&error.0) => {
-                tracing::debug!(outcome = %error.0, "pair welcome refused");
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "pair welcome refused; the next one is tried",
+                    space,
+                    pair,
+                    bridge,
+                    outcome = error.0
+                );
             }
             Err(error) => return Err(error),
         }

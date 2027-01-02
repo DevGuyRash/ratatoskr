@@ -181,6 +181,30 @@ pub fn test_logs() -> PathBuf {
     test_root().join("diagnostics")
 }
 
+/// Every entry this test process has written to its diagnostic log. The first call starts that log:
+/// make one before what is to be seen in it.
+pub fn logged() -> Vec<serde_json::Value> {
+    use rtk_crypto::log::{PRIVATE, Program, Step, note, read, start};
+    use std::sync::{
+        Once,
+        atomic::{AtomicU64, Ordering},
+    };
+    static START: Once = Once::new();
+    START.call_once(|| start(Program::Daemon, Some(test_logs()), PRIVATE));
+    // The writer keeps the order, so once this entry is there all before it are.
+    static MARK: AtomicU64 = AtomicU64::new(0);
+    let mark = MARK.fetch_add(1, Ordering::Relaxed);
+    note!(Debug, Step::Process, "log read by a test", mark);
+    loop {
+        let mut rows = read(PRIVATE, &test_logs(), Default::default()).expect("test log");
+        rows.retain(|row| row["pid"] == std::process::id());
+        if rows.iter().any(|row| row["fields"]["mark"] == mark) {
+            return rows;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 fn print_tails(logs: &Path) {
     use std::io::Write;
     let mut stderr = std::io::stderr().lock();

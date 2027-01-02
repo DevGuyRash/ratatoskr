@@ -13,6 +13,7 @@ use crate::ingest::AttachmentSource;
 use crate::mirror::MirrorReport;
 use crate::outbound::PlatformTransport;
 use crate::start::StartReport;
+use rtk_env::log::{Step, note};
 use rtk_types::{PrincipalId, RegistrationId, SpaceId};
 use std::sync::Arc;
 
@@ -64,8 +65,18 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
     async fn reader(&self, attachments: &[RegistrationId]) -> Option<RegistrationId> {
         let mut pair = None;
         for id in attachments {
-            let Ok(registration) = self.bridge.registration(*id).await else {
-                continue;
+            let registration = match self.bridge.registration(*id).await {
+                Ok(registration) => registration,
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "attachment cannot be opened to choose the platform reader",
+                        registration = id,
+                        outcome = error.0
+                    );
+                    continue;
+                }
             };
             if !registration.is_live(self.bridge.clock.now()).await {
                 continue;
@@ -73,7 +84,13 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             match registration.is_pair().await {
                 Ok(false) => return Some(*id),
                 Ok(true) => pair = pair.or(Some(*id)),
-                Err(_) => {}
+                Err(error) => note!(
+                    Warn,
+                    Step::Bridge,
+                    "attachment passed over as the platform reader",
+                    registration = id,
+                    outcome = error.0
+                ),
             }
         }
         pair
@@ -96,7 +113,15 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         round.media = self.bridge.sweep_media().await;
         let attachments = match self.bridge.attachments().await {
             Ok(attachments) => attachments,
-            Err(_) => return round,
+            Err(error) => {
+                note!(
+                    Error,
+                    Step::Bridge,
+                    "round ends: held attachments not readable",
+                    outcome = error.0
+                );
+                return round;
+            }
         };
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
@@ -146,7 +171,13 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                             let _ = registration.put("matrix-ended", true).await;
                         }
                         Err(error) => {
-                            tracing::warn!(outcome=%error.0,"Matrix device retirement deferred")
+                            note!(
+                                Warn,
+                                Step::Bridge,
+                                "Matrix device of an ended attachment not retired; tried again next round",
+                                registration = id,
+                                outcome = error.0
+                            )
                         }
                     }
                 }
@@ -168,7 +199,13 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             };
             let mirror = self.bridge.mirror_pass(&registration).await;
             if let Err(error) = self.bridge.serve_updates(&registration).await {
-                tracing::debug!(registration = %id, outcome = %error.0, "a summary waits");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "summary update waits for the next round",
+                    registration = id,
+                    outcome = error.0
+                );
             }
             let dialogue = self.bridge.serve_dialogue(&registration).await;
             // Platform users' requests to start talking were taken by the inbound pass; they are
