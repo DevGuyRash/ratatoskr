@@ -797,20 +797,26 @@ where
             None => None,
         };
         // Bind both listeners before launching tasks, so a bind failure leaves nothing
-        // running. Failures after task startup cancel and await the tracked tasks.
-        let mut listener = TcpListener::bind(self.listen)
-            .await
-            .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
-        let local_addr = listener
-            .local_addr()
-            .map_err(|e| BrokerError::Config(e.to_string()))?;
-        let (mut peer_listener, federation_addr) = match &federation {
-            Some(federation) => {
-                let (listener, addr) = crate::federation::bind(federation).await?;
-                (Some(listener), Some(addr))
-            }
-            None => (None, None),
+        // running. Failures after task startup cancel and await the tracked tasks. A node that
+        // may have to stand by has no claim to the server's addresses before it leads.
+        let listen = self.listen;
+        let bind = async || {
+            TcpListener::bind(listen)
+                .await
+                .map_err(|e| BrokerError::Config(format!("cannot listen on {listen}: {e}")))
         };
+        let stands_by = self.leases.needs_lead();
+        let mut bound = None;
+        if !stands_by {
+            bound = Some(bind().await?);
+        }
+        let (mut peer_listener, mut federation_addr) = (None, None);
+        if let Some(federation) = &federation
+            && (!stands_by || self.leases.is_cluster())
+        {
+            let (listener, addr) = crate::federation::bind(federation).await?;
+            (peer_listener, federation_addr) = (Some(listener), Some(addr));
+        }
         let sources = crate::projection::Sources::new(self.replacements, &self.clock)?;
         let shared = Arc::new(Shared {
             sources,
@@ -897,39 +903,36 @@ where
         }
         // Whoever gives this start up while it waits for a majority ends its links too.
         let given_up = shared.cancel.clone().drop_guard();
-        if shared.leases.needs_lead() {
+        let led = async {
+            if let Some(listener) = bound {
+                return Ok(listener);
+            }
             // Only the node that leads has a listener, so whatever stands in front of the nodes
             // finds the one that serves. The links between them carry their agreement meanwhile.
-            drop(listener);
-            let peers = peer_listener.take();
-            if shared.leases.is_cluster()
-                && let Some(peers) = peers
-            {
+            if let Some(peers) = peer_listener.take() {
                 crate::federation::link_members(&shared, peers);
             }
-            let led = async {
-                shared.leases.take_lead().await?;
-                let listener = TcpListener::bind(local_addr).await.map_err(|e| {
-                    BrokerError::Config(format!("cannot listen on {local_addr}: {e}"))
-                })?;
-                let peers = match &shared.federation {
-                    Some(federation) if !shared.leases.is_cluster() => {
-                        Some(crate::federation::bind(federation).await?.0)
-                    }
-                    _ => None,
-                };
-                BrokerResult::Ok((listener, peers))
-            };
-            match led.await {
-                Ok(bound) => (listener, peer_listener) = bound,
-                Err(error) => {
-                    shared.cancel.cancel();
-                    shared.tracker.close();
-                    shared.tracker.wait().await;
-                    return Err(error);
-                }
+            shared.leases.take_lead().await?;
+            if let Some(federation) = &shared.federation
+                && !shared.leases.is_cluster()
+            {
+                let (listener, addr) = crate::federation::bind(federation).await?;
+                (peer_listener, federation_addr) = (Some(listener), Some(addr));
             }
-        }
+            bind().await
+        };
+        let listener = match led.await {
+            Ok(listener) => listener,
+            Err(error) => {
+                shared.cancel.cancel();
+                shared.tracker.close();
+                shared.tracker.wait().await;
+                return Err(error);
+            }
+        };
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
         if let Some(interval) = shared.leases.renew_interval() {
             let (renewer, ends) = (shared.clone(), sessions.clone());
             shared.tracker.spawn(async move {
