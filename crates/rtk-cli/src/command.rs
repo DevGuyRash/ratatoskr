@@ -6463,7 +6463,19 @@ where
                 client
             }
             Err(error) => {
-                let value = reported(operation, error.outcome(), Some(&error.to_string()));
+                let value = match &error {
+                    SurfaceError::AgentRefused(outcome, reason) => {
+                        rtkd_core::api::reported(operation, outcome.clone(), None, Some(reason))
+                            .unwrap_or_else(|_| {
+                                reported(
+                                    operation,
+                                    Outcome::Malformed,
+                                    Some("agent ticket refusal"),
+                                )
+                            })
+                    }
+                    _ => reported(operation, error.outcome(), Some(&error.to_string())),
+                };
                 emit_line(render(&value, cli.json));
                 return response_exit_code(&value);
             }

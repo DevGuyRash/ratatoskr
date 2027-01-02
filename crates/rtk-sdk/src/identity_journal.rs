@@ -1630,12 +1630,12 @@ fn replay(
     let shown =
         crate::identity_recovery::with_waiting(ctx.tx, trust, ctx.now, &facts, &entries, through)?;
     let trace = ctx.inner.trace.get();
-    let listening =
-        (trace.and(Some(ctx.inner.webauthn()))).map(crate::controller_trace::Listening::new);
-    let verifier = match &listening {
-        Some(listening) => Some(listening as &dyn rtk_identity::WebAuthnVerifier),
-        None => Some(ctx.inner.webauthn()),
-    };
+    let verifier = ctx.inner.webauthn();
+    let listening = trace.map(|_| crate::controller_trace::Listening::new(verifier));
+    let verifier = Some(match &listening {
+        Some(listening) => listening as &dyn rtk_identity::WebAuthnVerifier,
+        None => verifier,
+    });
     // Only a principal with a controller set has statements that a binding could count for.
     let (bindings, recorded) = match facts.credential.statement.controller_set {
         Some(_) => (

@@ -29,6 +29,9 @@ pub struct JournalReport {
     pub authority: JournalSeen,
     pub evidence: JournalSeen,
     pub mode: ServingMode,
+    /// The running server's §3.9 setting. External sinks make their own promises.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_retention: Option<rtk_types::DurationMs>,
     pub at: Timestamp,
 }
 
@@ -41,6 +44,7 @@ impl Statement for JournalReport {
 pub(crate) async fn report<P, J: JournalStore>(
     journals: &Journals<P, J>,
     mode: ServingMode,
+    bounds: &rtk_types::SecurityBounds,
     at: Timestamp,
 ) -> JournalReport {
     async fn seen<J: JournalStore>(journal: &J) -> JournalSeen {
@@ -53,6 +57,7 @@ pub(crate) async fn report<P, J: JournalStore>(
         authority: seen(&journals.authority).await,
         evidence: seen(&journals.evidence).await,
         mode,
+        dedup_retention: Some(bounds.dedup_retention()),
         at,
     }
 }

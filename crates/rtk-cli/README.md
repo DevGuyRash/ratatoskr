@@ -88,7 +88,7 @@ A `secret-use` grant names one secret and one of its uses. The extension decides
 
 `rtk operator show KIND` prints one of this machine's provisioning files as JSON: its `value`, in which a byte string is `base64:…`, and the `digest` of the file. Save that, edit `value` and give it back with `rtk operator write KIND --from FILE`. It replaces the file once the program that reads it accepts it. If somebody changed the file since you read it, the answer is `cas-conflict` and nothing is written. For a file that does not exist yet `digest` is `null`. For one that the programs cannot read `value` is `null` and `unreadable` says so: put a whole new `value` beside its `digest` and write it. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the `value` of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
 
-A custodian reaches public servers on port 443 alone. To open more for mail, SSH or PostgreSQL, write a `custodian-network` file whose `value` is `{"ports": ["smtps:465", "imaps:993"]}`; each port is open to the protocol it is named with. A file that names `destinations` reaches those servers alone and takes no `ports`.
+A custodian reaches public servers on port 443 alone. To open more for mail, SSH or PostgreSQL, write a `custodian-network` file whose `value` is `{"ports": ["smtps:465", "imaps:993"]}`; each port is open to the protocol it is named with. A file that names `destinations` reaches those servers alone and takes no `ports`. Only such a file opens a private, loopback or link-local address. Without one, a secret that names such an address is refused when it is made.
 
 ## Waking a local agent
 
@@ -136,6 +136,8 @@ Run `rtk request submit --args @work.json --json` or pass the same object to loc
 A wake asks to start each distinct named member. Use `"wake": "none"` to send quietly to those members. An empty `targets` list addresses thread subscribers and requires `none`. Check `reply.result.wake.granted` and `reply.result.wake.outcome` when asking for a wake. The grant is the lowest across the targets. For each target the strongest admission reported by any of its devices counts. A reduction on any device appears as `recipient-policy`, even when another device woke or the server refused another target. `rtk explain` shows each device’s decision, with the time it received the message. If the broker also gave a different reason, see `detail.broker_wake_outcome`. For example, `wake-denied: no-right` means the request was delivered without permission to wake at least one target. Ask the space administrator about `wake:normal` before sending more work.
 
 The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
+
+Members who keep waking each other in a loop are stopped in that space, and nobody else is. Their messages still arrive, without a wake, and their senders read `wake-downgraded: rate-limit`. They can wake again once none of them has tried to wake another for two minutes.
 
 ### Limit which agents a role can wake
 

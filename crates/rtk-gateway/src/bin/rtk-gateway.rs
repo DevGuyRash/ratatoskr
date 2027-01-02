@@ -86,9 +86,8 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
         ["--version"] => println!(
-            "rtk-gateway {}\n{}",
-            env!("CARGO_PKG_VERSION"),
-            rtk_sdk::services::env::evidence_reference()
+            "{}",
+            rtk_sdk::services::env::build_description("rtk-gateway", env!("CARGO_PKG_VERSION"))
         ),
         ["notices"] => println!("{}", rtk_sdk::services::env::notices()),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

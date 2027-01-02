@@ -89,15 +89,16 @@ pub(crate) fn facts(
         if let Some(posture) =
             crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
         {
-            facts.s2_recipient_unsupported |=
+            facts.controller_unseparated |=
                 posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;
         }
     }
     for destination in &input.plaintext_services {
         match &destination.kind {
-            DestinationKind::Gateway | DestinationKind::Delegate { .. } => {
-                facts.l3_gateway_or_delegate = true
-            }
+            DestinationKind::Gateway
+            | DestinationKind::Delegate {
+                class: rtk_types::DelegateClass::Gd,
+            } => facts.l3_gateway_or_delegate = true,
 
             DestinationKind::Bridge {
                 mode: rtk_proto::BridgeMode::Mirror | rtk_proto::BridgeMode::RelaySealed,
@@ -139,11 +140,35 @@ pub(crate) fn facts(
                         && v.placement == gateway.placement
                 })
                 && destinations.iter().any(|v| {
-                    matches!(v.kind, DestinationKind::Delegate { .. })
-                        && v.placement == gateway.placement
+                    matches!(
+                        v.kind,
+                        DestinationKind::Delegate {
+                            class: rtk_types::DelegateClass::Gd
+                        }
+                    ) && v.placement == gateway.placement
                 })
         })
     });
+    if !facts.witnesses_independent {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Policy,
+            "host confidentiality needs independent witnesses",
+            space,
+            observed = input.kt.independent_witnesses,
+            required = input.kt.required_witnesses
+        );
+    }
+    if facts.controller_unseparated || facts.s2_recipient_unsupported {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Policy,
+            "space reports members without controller or custody separation",
+            space,
+            cc3 = facts.controller_unseparated,
+            sc3 = facts.s2_recipient_unsupported
+        );
+    }
     refresh(ctx, space, &mut facts)?;
     Ok(facts)
 }

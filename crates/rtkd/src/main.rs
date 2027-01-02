@@ -1296,7 +1296,15 @@ fn entry() -> Result<()> {
     rtk_api::register_diagnostics();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         rtk_crypto::log::init(Program::Daemon, None);
+        let version = error.kind() == clap::error::ErrorKind::DisplayVersion;
         log::exit(error.exit_code() == 0);
+        if version {
+            println!(
+                "{}",
+                rtk_env::build_description("rtkd", env!("CARGO_PKG_VERSION"))
+            );
+            std::process::exit(0);
+        }
         error.exit()
     });
     #[cfg(windows)]

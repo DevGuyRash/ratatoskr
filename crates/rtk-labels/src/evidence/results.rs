@@ -45,19 +45,29 @@ impl EvidenceKind {
             Self::OperationalDrill => EvidenceStatus::OperationallyTested,
         }
     }
-    fn complete(&self, capability: &CapabilityId, case: &str) -> bool {
+    fn well_formed(&self) -> bool {
         match self {
             Self::IndependentReview {
-                reviewer,
+                reviewer, scope, ..
+            } => valid_reference(reviewer) && valid_reference(scope),
+            _ => true,
+        }
+    }
+    /// §23.2: whether a passed run of this kind is the exercise its status asks for. An adapter's
+    /// canonical-scenario rehearsal or definition-of-done review (§23.5) is good evidence that
+    /// shows nothing about reflection, so it neither earns the status nor takes it away.
+    fn establishes(&self, capability: &CapabilityId, case: &str) -> bool {
+        let adapter = capability.as_str().starts_with("secret.adapter.");
+        match self {
+            Self::IndependentReview {
                 scope,
                 usability_record,
+                ..
             } => {
-                valid_reference(reviewer)
-                    && valid_reference(scope)
-                    && (!capability.as_str().starts_with("secret.adapter.")
-                        || scope
-                            .strip_prefix("adapter-and-reflection:")
-                            .is_some_and(valid_reference))
+                (!adapter
+                    || scope
+                        .strip_prefix("adapter-and-reflection:")
+                        .is_some_and(valid_reference))
                     && (!matches!(
                         capability.as_str(),
                         "ceremony.cli" | "ceremony.frontend" | "identity.device-code"
@@ -65,7 +75,7 @@ impl EvidenceKind {
                         .as_ref()
                         .is_some_and(|r| valid_reference(r)))
             }
-            Self::Rehearsal if capability.as_str().starts_with("secret.adapter.") => case
+            Self::Rehearsal if adapter => case
                 .strip_prefix("reflecting-fake:")
                 .is_some_and(valid_reference),
             _ => true,
@@ -170,6 +180,45 @@ fn valid_reference(value: &str) -> bool {
     !value.trim().is_empty() && value.len() <= 1024 && !value.chars().any(char::is_control)
 }
 
+/// NG-21 is a matrix, unlike the single-scenario groups. An incomplete
+/// export must not give credit for the cells the collector never saw.
+pub fn platform_cases() -> BTreeSet<String> {
+    let mut cells = BTreeSet::new();
+    for row in crate::platform::PLATFORM_TABLE
+        .iter()
+        .filter(|row| row.tier_one)
+    {
+        for arch in ["x86-64", "AArch64"] {
+            for sc in 1..=3 {
+                for x in 0..=2 {
+                    for cc in 1..=3 {
+                        let case = format!(
+                            "{:?}/{arch}/{:?}/SC-{sc}/X{x}/CC-{cc}",
+                            row.platform, row.install
+                        );
+                        cells.insert(case);
+                    }
+                }
+            }
+        }
+    }
+    cells
+}
+
+fn platform_matrix_complete(results: &[ResultRecord]) -> bool {
+    let mut missing = platform_cases();
+    for record in results {
+        let run = record.run();
+        if matches!(&run.target, ResultTarget::Group(id) if id == "NG-21")
+            && run.kind == EvidenceKind::Rehearsal
+            && let Some((_, cell)) = run.case.split_once("/simulated/")
+        {
+            missing.remove(cell);
+        }
+    }
+    missing.is_empty()
+}
+
 impl EvidenceManifest {
     /// Generate the complete obligation set, retaining all uncovered pairs/groups and every
     /// failed/skipped result. Failure or skip of any case in an evidence category prevents that
@@ -183,7 +232,8 @@ impl EvidenceManifest {
         let mut manifest = Self::new(build_hash, configuration.clone());
         results.sort_by(|a, b| a.source.cmp(&b.source));
         let mut sources = BTreeSet::new();
-        let mut statuses = BTreeMap::<(CapabilityId, EvidenceStatus), bool>::new();
+        // Every run of a kind passed, and one of them is the exercise the status asks for.
+        let mut statuses = BTreeMap::<(CapabilityId, EvidenceStatus), (bool, bool)>::new();
         let mut required = BTreeMap::new();
         let mut observed = BTreeMap::<CapabilityId, BTreeSet<String>>::new();
         let mut coverage = BTreeMap::<ResultTarget, bool>::new();
@@ -228,15 +278,18 @@ impl EvidenceManifest {
                             implementations.len() == 1
                                 && implementations.iter().all(|name| valid_reference(name))
                         };
-                        *statuses
+                        let (all_passed, established) = statuses
                             .entry((id.clone(), EvidenceStatus::InteropTested))
-                            .or_insert(true) &= passed && valid;
+                            .or_insert((true, false));
+                        *all_passed &= passed && valid;
+                        *established = true;
                         continue;
                     }
-                    *statuses
+                    let (all_passed, established) = statuses
                         .entry((id.clone(), record.run.kind.status()))
-                        .or_insert(true) &=
-                        passed && record.run.kind.complete(id, &record.run.case);
+                        .or_insert((true, false));
+                    *all_passed &= passed && record.run.kind.well_formed();
+                    *established |= record.run.kind.establishes(id, &record.run.case);
                 }
                 ResultTarget::Pair {
                     first,
@@ -287,20 +340,20 @@ impl EvidenceManifest {
         // An ordinary implementation-test failure also prevents stronger runtime evidence.
         let failed_implementation: Vec<_> = statuses
             .iter()
-            .filter_map(|((id, status), passed)| {
+            .filter_map(|((id, status), (passed, _))| {
                 (*status == EvidenceStatus::ImplementedUnproven && !passed).then_some(id.clone())
             })
             .collect();
         for id in failed_implementation {
-            statuses.insert((id, EvidenceStatus::ImplementationTested), false);
+            statuses.insert((id, EvidenceStatus::ImplementationTested), (false, false));
         }
-        for ((id, status), passed) in statuses {
+        for ((id, status), (passed, established)) in statuses {
             if status == EvidenceStatus::InteropTested
                 && (required.get(&id).copied() != observed.get(&id) || !required.contains_key(&id))
             {
                 continue;
             }
-            if passed {
+            if passed && established {
                 manifest.set_status(&id, status)?;
             }
         }
@@ -319,7 +372,8 @@ impl EvidenceManifest {
             group.covered = coverage
                 .get(&ResultTarget::Group(group.id.clone()))
                 .copied()
-                .unwrap_or(false);
+                .unwrap_or(false)
+                && (group.id != "NG-21" || platform_matrix_complete(&results));
         }
         manifest.results = results;
         Ok(manifest)
@@ -330,6 +384,16 @@ impl EvidenceManifest {
             self.configuration.clone(),
             self.results.clone(),
         )?;
+        if !valid_reference(&self.configuration)
+            || self.bound_parameters != expected.bound_parameters
+            || self.security_relevant_set != expected.security_relevant_set
+            || self.outside_security_relevant_set != expected.outside_security_relevant_set
+            || self.parameter_partitions != expected.parameter_partitions
+        {
+            return Err(Error::invalid(
+                "manifest differs from the build's obligation set",
+            ));
+        }
         if self.capabilities != expected.capabilities
             || self.pairs != expected.pairs
             || self.groups != expected.groups

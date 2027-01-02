@@ -10,12 +10,12 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::kind;
 use crate::{Result, SdkError};
-use rtk_crypto::{KeyClass, StatementClass, X25519Public};
+use rtk_crypto::X25519Public;
+pub use rtk_identity::{AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents};
 use rtk_identity::{EnrollmentTicketId, TicketGrant, TicketIssuer};
-use rtk_proto::{PrincipalKind, Signed, Statement};
-use rtk_types::{DeviceId, DurationMs, HasOutcome, KeyCustody, Outcome, PrincipalId, Timestamp};
+use rtk_proto::{PrincipalKind, Signed};
+use rtk_types::{DurationMs, KeyCustody, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 /// The tickets an authority issued to a family, by family and recipient, until they lapse.
 const ISSUED: &str = "parent-ticket";
@@ -23,80 +23,6 @@ const ISSUED: &str = "parent-ticket";
 const ADDS: &str = "agent-ticket-adds";
 /// Which members of an organization may add agents.
 const RULES: &[u8] = b"agent-ticket-rules";
-/// How old a request may be. Shorter than any ticket's lifetime, so a repeated one is still known.
-const FRESH: DurationMs = DurationMs::from_mins(10);
-
-/// Which members add agents of their own without the operator, and how many (§4.2). The operator of
-/// the organization's identity authority sets it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
-pub struct AgentTicketRules {
-    pub from: MayAddAgents,
-    /// The most tickets a family gets in the lifetime of one, which is a day.
-    pub per_day: u32,
-    /// The most agents a family has at once, tickets it can still use included.
-    pub live: u32,
-}
-impl Default for AgentTicketRules {
-    fn default() -> Self {
-        Self {
-            from: MayAddAgents::PeopleAndAllowedAgents,
-            per_day: 16,
-            live: 64,
-        }
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MayAddAgents {
-    /// Nobody but the operator.
-    Operator,
-    People,
-    /// Of the agents, those whose parent allowed it when it added them.
-    PeopleAndAllowedAgents,
-}
-
-/// Why a member gets no ticket for an agent, and who can change that.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AgentTicketRefusal {
-    OperatorAdds,
-    PeopleAdd,
-    NotAllowed,
-    Day(u32),
-    Live(u32),
-}
-impl HasOutcome for AgentTicketRefusal {
-    fn outcome(&self) -> Outcome {
-        match self {
-            Self::OperatorAdds | Self::PeopleAdd | Self::NotAllowed => Outcome::PolicyDenied,
-            Self::Day(_) | Self::Live(_) => Outcome::Overloaded,
-        }
-    }
-}
-impl std::fmt::Display for AgentTicketRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::OperatorAdds => f.write_str(
-                "in this organization only its operator adds agents. Ask the operator for an invitation. They can change this with `from` under `[agent-tickets]` in the daemon.toml of their daemon",
-            ),
-            Self::PeopleAdd => f.write_str(
-                "in this organization people add agents and agents do not. The operator can change this with `from` under `[agent-tickets]` in the daemon.toml of their daemon",
-            ),
-            Self::NotAllowed => f.write_str(
-                "this agent may not add agents. Only whoever adds an agent allows that, with `rtk enroll --issue-ticket --may-add-agents`. A person or the operator can add the new agent instead",
-            ),
-            Self::Day(limit) => write!(
-                f,
-                "you and all agents that came in through you got {limit} invitations within a day, which is the limit. The operator can change it with `per-day` under `[agent-tickets]` in the daemon.toml of their daemon",
-            ),
-            Self::Live(limit) => write!(
-                f,
-                "{limit} agents came in through you and your agents, which is the limit. The operator can expel some or change the limit with `live` under `[agent-tickets]` in the daemon.toml of their daemon",
-            ),
-        }
-    }
-}
 
 /// What a ticket makes of its agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,53 +38,19 @@ pub(crate) fn added(ctx: &Ctx<'_>, id: EnrollmentTicketId) -> Result<AddedAgent>
     Ok(added)
 }
 
-/// `principal` and whoever it came in through, up to the one its organization let in.
-fn ancestry(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<PrincipalId>> {
-    let (mut line, mut seen) = (vec![principal], BTreeSet::from([principal]));
-    let mut next = principal;
-    while let Some(parent) =
-        crate::facts::load(ctx.tx, next)?.and_then(|facts| facts.credential.statement.agent_of)
-        && seen.insert(parent)
-    {
-        line.push(parent);
-        next = parent;
-    }
-    Ok(line)
-}
-
-/// The agents that came in through `principal`, over all generations, and are still members.
-fn descendants(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<(PrincipalId, Timestamp)>> {
+fn families(ctx: &Ctx<'_>) -> Result<rtk_identity::AgentFamilies> {
     let authority = ctx.identity()?.authority.key;
     let roster = crate::org_reissue::credentials(ctx, authority, true)?;
-    let mut agents = Vec::new();
+    let mut families = rtk_identity::AgentFamilies::default();
+    // Even a removed agent connects its children to the original family.
+    for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
+        families.record(&facts.credential.statement, None);
+    }
     for member in roster.issued.into_iter().chain(roster.strangers) {
-        let id = member.credential.principal_id;
-        if id != principal
-            && member.credential.expiry > ctx.now
-            && ancestry(ctx, id)?.contains(&principal)
-        {
-            agents.push((id, member.enrolled_at));
-        }
+        let since = (member.credential.expiry > ctx.now).then_some(member.enrolled_at);
+        families.record(&member.credential, since);
     }
-    Ok(agents)
-}
-
-/// A device of `parent` asks its organization for a ticket for one agent.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AgentTicketRequest {
-    pub parent: PrincipalId,
-    pub device: DeviceId,
-    /// The bearer token is sealed to this key. Each request brings a new one.
-    pub recipient: X25519Public,
-    /// Whether the agent may add agents of its own.
-    pub may_add_agents: bool,
-    pub asked_at: Timestamp,
-}
-impl Statement for AgentTicketRequest {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sdk.agent-ticket-request/1", KeyClass::Device)
-    }
+    Ok(families)
 }
 
 impl Endpoint {
@@ -222,8 +114,8 @@ impl Endpoint {
         since: Option<Timestamp>,
     ) -> Result<Vec<PrincipalId>> {
         self.run(move |ctx| {
-            Ok(descendants(ctx, principal)?
-                .into_iter()
+            Ok(families(ctx)?
+                .live(principal)
                 .filter(|(_, added)| since.is_none_or(|since| *added >= since))
                 .map(|(agent, _)| agent)
                 .collect())
@@ -261,25 +153,15 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            if !asked.asked_at.is_fresh(ctx.now, FRESH) {
+            if !asked.is_fresh(ctx.now) {
                 return Err(Outcome::PolicyInputStale.into());
             }
             let rules: AgentTicketRules = ctx.tx.get(kind::SINGLETON, RULES)?.unwrap_or_default();
-            let person = parent.kind == PrincipalKind::Human;
-            let refusal = match rules.from {
-                MayAddAgents::Operator => Some(AgentTicketRefusal::OperatorAdds),
-                _ if person => None,
-                MayAddAgents::People => Some(AgentTicketRefusal::PeopleAdd),
-                MayAddAgents::PeopleAndAllowedAgents if parent.may_add_agents => None,
-                MayAddAgents::PeopleAndAllowedAgents => Some(AgentTicketRefusal::NotAllowed),
-            };
-            if let Some(refusal) = refusal {
+            if let Err(refusal) = rules.permits(&parent) {
                 return Ok(Err(refusal));
             }
-            let family = ancestry(ctx, asked.parent)?
-                .last()
-                .copied()
-                .unwrap_or(asked.parent);
+            let families = families(ctx)?;
+            let family = families.root(asked.parent);
             let at = [family.as_bytes().as_slice(), &asked.recipient.to_bytes()].concat();
             if ctx.tx.exists(ISSUED, &at)? {
                 return Err(Outcome::CasConflict.into());
@@ -297,11 +179,8 @@ impl Endpoint {
                     unused += usize::from(ctx.tx.exists(ADDS, &ticket.0)?);
                 }
             }
-            if today >= rules.per_day as usize {
-                return Ok(Err(AgentTicketRefusal::Day(rules.per_day)));
-            }
-            if descendants(ctx, family)?.len() + unused >= rules.live as usize {
-                return Ok(Err(AgentTicketRefusal::Live(rules.live)));
+            if let Err(refusal) = rules.capacity(today, unused, families.live(family).count()) {
+                return Ok(Err(refusal));
             }
             let mut grant = crate::identity_ticket::issue(
                 ctx,

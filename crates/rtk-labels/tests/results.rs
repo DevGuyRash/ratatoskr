@@ -448,7 +448,7 @@ fn runtime_evidence_requires_the_selected_engines_full_suites_and_both_compariso
 
 #[test]
 fn adapters_and_franking_have_independent_review_and_pair_obligations() {
-    let manifest = EvidenceManifest::new([1; 32], "release");
+    let mut manifest = EvidenceManifest::new([1; 32], "release");
     let jwt: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
     let reporting: rtk_types::CapabilityId = "reporting.franking".parse().unwrap();
     for id in [&jwt, &reporting] {
@@ -460,7 +460,15 @@ fn adapters_and_franking_have_independent_review_and_pair_obligations() {
             .iter()
             .any(|pair| pair.first == reporting && pair.second == jwt && !pair.covered)
     );
-    manifest.validate().unwrap();
+    assert_eq!(
+        manifest.validate().unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(503), KeyClass::ReleaseSigner);
+    sign(&mut manifest, &signer);
+    manifest
+        .verify(&signer.verifying_key(), &[1; 32], "release")
+        .unwrap();
 }
 
 #[test]
@@ -526,6 +534,11 @@ fn claims_require_their_own_measurement_drill_and_reflection_review() {
         )
         .unwrap();
         assert_eq!(view.assurance.is_some(), measured);
+        let id = "core.verification-states".parse().unwrap();
+        assert_eq!(
+            verified.claim(&id, "verified").unwrap().label == "verified",
+            measured
+        );
         let storage: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
         assert_eq!(
             manifest.capabilities[&storage].meets_requirement(),
@@ -533,6 +546,53 @@ fn claims_require_their_own_measurement_drill_and_reflection_review() {
         );
         let adapter: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
         assert!(!manifest.capabilities[&adapter].meets_requirement());
+    }
+}
+
+/// PRD §23.2 and §23.5 together. The reflection exercise earns an adapter its status; the
+/// canonical scenario and the review of its definition of done stand beside it, and a failed one
+/// of any kind still counts.
+#[test]
+fn an_adapter_keeps_its_reflection_evidence_beside_its_other_runs() {
+    let id: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+    let run = |case: &str, kind, outcome| {
+        artifact(
+            "test",
+            case,
+            ResultTarget::Capability(id.clone()),
+            kind,
+            outcome,
+        )
+    };
+    let review = |scope: &str| EvidenceKind::IndependentReview {
+        reviewer: "external".into(),
+        scope: scope.into(),
+        usability_record: None,
+    };
+    let meets = |records| {
+        EvidenceManifest::from_results([1; 32], "test", records)
+            .unwrap()
+            .capabilities[&id]
+            .meets_requirement()
+    };
+    use RunOutcome::{Failed, Passed};
+    let beside = |outcome| {
+        vec![
+            run("canonical scenario", EvidenceKind::Rehearsal, outcome),
+            run("claim", review("claims.toml:sha256:00"), Passed),
+        ]
+    };
+    let reflection = [
+        run("reflecting-fake:jwt", EvidenceKind::Rehearsal, Passed),
+        run("adapter", review("adapter-and-reflection:jwt"), Passed),
+    ];
+    assert!(!meets(beside(Passed)));
+    assert!(meets([beside(Passed), reflection.to_vec()].concat()));
+    assert!(!meets([beside(Failed), reflection.to_vec()].concat()));
+    for missing in 0..2 {
+        let mut records = [beside(Passed), reflection.to_vec()].concat();
+        records.remove(2 + missing);
+        assert!(!meets(records));
     }
 }
 
@@ -565,4 +625,89 @@ fn the_peer_list_must_be_independent_of_observations_and_complete() {
     assert!(!proven(vec![record("self", &["a"], &["a"])]));
     assert!(!proven(vec![first.clone(), roster.clone()]));
     assert!(proven(vec![first, roster, record("second", &["b"], &[])]));
+}
+
+#[test]
+fn signers_cannot_change_the_coverage_axes_or_make_operational_defaults_mandatory() {
+    let key = SigningKey::generate(&mut SeededRng::from_u64(502), KeyClass::ReleaseSigner);
+    let baseline = EvidenceManifest::new([1; 32], "sqlite");
+    let mut changed = baseline.clone();
+    changed
+        .parameter_partitions
+        .get_mut(&"secret.s2.bound".parse().unwrap())
+        .unwrap()
+        .pop();
+    let mut extra = baseline;
+    let default = rtk_types::defaults::all()
+        .find(|spec| spec.kind == rtk_types::defaults::BoundKind::Operational)
+        .unwrap();
+    assert!(extra.bound_parameters.insert(default.param));
+    for mut manifest in [changed, extra] {
+        sign(&mut manifest, &key);
+        assert_eq!(
+            manifest
+                .verify(&key.verifying_key(), &[1; 32], "sqlite")
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed
+        );
+    }
+}
+
+#[test]
+fn a_drill_or_a_ceremony_review_alone_cannot_establish_an_enforced_guarantee() {
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(504), KeyClass::ReleaseSigner);
+    let mut records = Vec::new();
+    for id in ["store.restore", "store.succession", "tls.renewal"] {
+        records.push(artifact(
+            "test",
+            id,
+            ResultTarget::Capability(id.parse().unwrap()),
+            EvidenceKind::OperationalDrill,
+            RunOutcome::Passed,
+        ));
+    }
+    records.push(artifact(
+        "test",
+        "review",
+        ResultTarget::Capability("ceremony.cli".parse().unwrap()),
+        EvidenceKind::IndependentReview {
+            reviewer: "external".into(),
+            scope: "CLI confirmation".into(),
+            usability_record: Some("flow report".into()),
+        },
+        RunOutcome::Passed,
+    ));
+    let mut manifest = EvidenceManifest::from_results([1; 32], "test", records).unwrap();
+    sign(&mut manifest, &signer);
+    let verified = manifest
+        .verify(&signer.verifying_key(), &[1; 32], "test")
+        .unwrap();
+    for id in [
+        "store.restore",
+        "store.succession",
+        "secret.s1",
+        "bridge.notify.fixed",
+        "bridge.platforms/1",
+        "wake.join",
+    ] {
+        let evidence = &manifest.capabilities[&id.parse().unwrap()];
+        assert!(evidence.records(EvidenceStatus::Unreviewed), "{id}");
+        assert!(!evidence.meets_requirement());
+    }
+    for id in ["ceremony.cli", "tls.renewal"] {
+        let id = id.parse().unwrap();
+        assert!(manifest.capabilities[&id].meets_requirement());
+        for label in ["enforced", "enforced-conditional", "verified"] {
+            assert_eq!(
+                verified.claim(&id, label).unwrap().label,
+                "unproven in this build"
+            );
+        }
+    }
+    let id = "bridge.notify".parse().unwrap();
+    assert_eq!(
+        verified.claim(&id, "enforced").unwrap_err().outcome(),
+        Outcome::CapabilityWithdrawn { id }
+    );
 }

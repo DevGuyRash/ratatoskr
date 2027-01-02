@@ -612,12 +612,28 @@ pub(crate) fn backup_key(
     target_os = "freebsd",
     windows
 ))]
-fn given_broker(bytes: Vec<u8>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+fn given_broker(
+    bytes: Vec<u8>,
+    service: Service,
+    supplying_log: bool,
+    held: impl FnOnce(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let Some(connection) = std::str::from_utf8(&bytes)
         .ok()
         .and_then(|text| rtk_sdk::provision::Connection::from_toml(text).ok())
     else {
         crate::endpoint::decode_remote_provision(&bytes)?;
+        if !supplying_log && held(&service.configured("kt-trust", "rce"))?.is_none() {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Process,
+                "installing a separate broker pin without supplied or retained trust in its key log"
+            );
+            let name = service.name();
+            eprintln!(
+                "rtkd: warning: {name} has no key log pin for this broker. Introductions and independent device checks need --kt-trust {name}=FILE or --broker {name}=connection.toml."
+            );
+        }
         return Ok((bytes, None));
     };
     Ok((

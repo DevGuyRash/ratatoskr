@@ -1207,6 +1207,7 @@ where
             let report = crate::journal_report::report(
                 &server.shared.journals,
                 server.shared.journals.mode(),
+                &server.shared.bounds,
                 server.shared.now(),
             )
             .await;

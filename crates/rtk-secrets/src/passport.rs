@@ -31,6 +31,11 @@ impl VerifiedPassport<'_> {
     }
 }
 impl PassportBook {
+    /// Retained replay records. A new attestation can name the same key and nonce.
+    pub fn retained_nonces(&self) -> usize {
+        self.used.len()
+    }
+
     /// Whether this passport was redeemed here before.
     pub fn holds(&self, request: &UseRequest) -> bool {
         self.used

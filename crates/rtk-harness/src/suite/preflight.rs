@@ -69,7 +69,10 @@ fn snapshot(now: Timestamp) -> std::result::Result<PolicySnapshot, Error> {
                 host_readable_disclosures: 0,
             },
         },
-        combinations: rtk_labels::ConfigFacts::default(),
+        combinations: rtk_labels::ConfigFacts {
+            witnesses_independent: true,
+            ..Default::default()
+        },
         bounds: rtk_labels::Bounds::ok(),
         observations: Default::default(),
         approvals: rtk_delivery::ApprovalBook::default(),

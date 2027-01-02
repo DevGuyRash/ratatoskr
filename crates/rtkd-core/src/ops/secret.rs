@@ -1358,7 +1358,10 @@ async fn plan_record(
         }
         return Err(closed.refusal());
     }
-    if let Some(provision) = crate::custody::network_provision(provisioned)? {
+    // A file that only opens ports names no destination that a secret would have to be among.
+    let named = crate::custody::network_provision(provisioned)?
+        .filter(|provision| !provision.destinations.is_empty());
+    if let Some(provision) = named {
         for clause in &mut policy.uses {
             if sent_to(clause).is_none() {
                 continue;
@@ -1391,6 +1394,25 @@ async fn plan_record(
                     }
                     None => {}
                 }
+            }
+        }
+    } else if *local && !matches!(&context.custodian, Some(peer) if peer.names_own_network()) {
+        // The operator named no destination, so no internal one either (PC-76).
+        for origin in policy.uses.iter().filter_map(sent_to) {
+            let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+            if target.is_internal_address() {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "the secret's destination is an internal address the operator did not name",
+                    port = target.port()
+                );
+                return Err(Error::refused(
+                    Outcome::ProhibitedCombination {
+                        rule: "PC-76".parse().map_err(domain)?,
+                    },
+                    "a secret goes to no internal address that the operator did not allow in the custodian's network file (`rtk operator show custodian-network`)",
+                ));
             }
         }
     }

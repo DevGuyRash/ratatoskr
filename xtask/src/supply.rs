@@ -9,10 +9,11 @@ use std::process::{Command, Output};
 
 /// SHA-256 of artifact bytes, encoded as lowercase hex.
 pub fn digest(bytes: &[u8]) -> String {
-    rtk_crypto::sha256(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&rtk_crypto::sha256(bytes))
+}
+
+pub(crate) fn hex(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Execute a specific subprocess and preserve its failure diagnostic. Failed Cargo JSON

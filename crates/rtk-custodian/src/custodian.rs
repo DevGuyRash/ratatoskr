@@ -1043,7 +1043,26 @@ impl Custodian {
         }
         // The pending write, full snapshot and quorum futures would otherwise
         // occupy space in every nested read, including local-only operations.
-        Box::pin(self.refresh_snapshot(durable)).await?;
+        // The installed caller waits ten seconds. Bound the whole refresh, including
+        // repeated reads and the vote to finish another member's prepared write.
+        let limit = std::time::Duration::from_secs(8);
+        let refresh = Box::pin(self.refresh_snapshot(durable));
+        match tokio::time::timeout(limit, refresh).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // Dropping the wait cannot recall a COMMIT. Serialize the next read
+                // with it before trusting anything in memory. This call never began.
+                durable.uncertain = true;
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "deployment snapshot refresh exceeded its total wait, retry after reading the committed head",
+                    limit = limit,
+                    outcome = Outcome::Overloaded
+                );
+                return Err(Error::new(Outcome::Overloaded, "deployment snapshot wait"));
+            }
+        }
         if durable.handover.is_some() {
             return Err(Outcome::EpochStale.into());
         }

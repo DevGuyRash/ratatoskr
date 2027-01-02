@@ -171,6 +171,7 @@ async fn decisions_follow_from_their_records(store: Option<rtk_custodian::StoreC
     policy.relay = Some(RelayPolicy {
         targets: vec![RelayTarget::Principal(principal(3))],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
     let IngestAnswer::Sealed { payload, .. } = custodian
@@ -208,6 +209,7 @@ async fn decisions_follow_from_their_records(store: Option<rtk_custodian::StoreC
     }];
     child.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(1),
         slices: vec![SliceGrant {
@@ -218,6 +220,7 @@ async fn decisions_follow_from_their_records(store: Option<rtk_custodian::StoreC
     };
     let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = RelayCall {
+        approved_by: None,
         intent: [0; 32],
         after: rtk_types::Seq(1),
         evidence: None,

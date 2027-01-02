@@ -461,8 +461,32 @@ async fn whoever_joins_a_transparent_space_is_told_first() {
         .await
         .unwrap();
     let invitation = alice.endpoint.invite(team, bob.principal).await.unwrap();
-    let sealed = bob.endpoint.consider_invitation(invitation).await.unwrap();
+    let sealed = bob
+        .endpoint
+        .consider_invitation(invitation.clone())
+        .await
+        .unwrap();
     assert!(matches!(sealed, JoinDecision::Offer(_)), "{sealed:?}");
+    // The same invitation into a sealed space that outsiders could follow is refused (PC-71).
+    let mut followed = invitation.statement;
+    followed.policy.policy.forum_feeds = true;
+    followed.policy_statement = alice
+        .endpoint
+        .sign_policy_regardless(team, followed.policy.clone())
+        .await
+        .unwrap();
+    let followed = Signed::sign(followed, &device_key(&alice)).unwrap();
+    let refused = bob
+        .endpoint
+        .consider_invitation(followed)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.outcome(),
+        Outcome::ProhibitedCombination {
+            rule: "PC-71".parse().unwrap()
+        }
+    );
     let forum = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Forum), SpaceKind::Group)

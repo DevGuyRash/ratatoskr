@@ -341,14 +341,19 @@ pub(super) async fn run(
         let named = candidates
             .iter()
             .any(|m| m.target == rtk_proto::MentionTarget::Principal(linked.principal));
-        rtk_wake::MentionResult::scoped(named && member, appeared)
+        rtk_wake::resolve_scoped_mention(
+            named && member,
+            &[rtk_types::ThreadId::from_bytes([7; 16])].into(),
+            |_| Ok::<_, Error>(appeared),
+        )
     };
+    let hidden = resolve(true, false)?;
     results.entry("H-RPL-6").or_default().push(check(
         "a bridge-asserted identity probing a linked account sees only members who appeared in scope",
         assertion.trust == Trust::BridgeAsserted && ids.linked(&assertion.account).await?.is_none()
-            && candidates.len() == 1 && resolve(true, true) == rtk_wake::MentionResult::Valid
-            && resolve(true, false) == resolve(false, true)
-            && resolve(true, false).outcome() == Some(Outcome::MentionUnresolved)
+            && candidates.len() == 1 && resolve(true, true)? == rtk_wake::MentionResult::Valid
+            && hidden == resolve(false, true)?
+            && hidden.outcome() == Some(Outcome::MentionUnresolved)
     ));
     // NG-15. A linked account's opt-in cannot authorize a later author.
     let later = now.saturating_add(DurationMs::from_secs(1));
