@@ -855,7 +855,7 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error) if error.0 == Outcome::JournalUnavailable => {
+                Err(error) if crate::bridge::transient(&error.0) => {
                     return Err(error);
                 }
                 Err(error) => {
@@ -880,8 +880,8 @@ impl Ingest {
             {
                 Ok(attachment) => attachment,
                 Err(error) => {
-                    let error = mapped(error);
-                    if error.0 == Outcome::JournalUnavailable {
+                    let error = crate::bridge::read_error(error);
+                    if crate::bridge::transient(&error.0) {
                         return Err(error);
                     }
                     message.attachment_refusals.push(AttachmentRefusal {
