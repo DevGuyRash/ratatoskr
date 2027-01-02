@@ -1014,10 +1014,12 @@ pub(crate) async fn stands(
     if registration.is_pair().await? {
         // A bridged pair has no administrator to detach it: it ends when the bridge is no longer a
         // live party of the locked space.
-        return Ok(endpoint
-            .space_info(config.space)
-            .await
-            .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active));
+        use rtk_sdk::SpaceState;
+        return match endpoint.space_info(config.space).await.map_err(read_error)?.state {
+            SpaceState::Active => Ok(true),
+            SpaceState::Removed | SpaceState::Closed => Ok(false),
+            _ => Err(Outcome::PolicyInputStale.into()),
+        };
     }
     if !endpoint
         .attachment_stands(config.space, config.id)
@@ -1054,11 +1056,28 @@ pub async fn journal_ended(
     Ok(status.removed || status.registrant != attacher)
 }
 
+/// A local fault says nothing about the item. Preserve a more specific retry
+/// outcome when the SDK has one, before losing the SDK error type.
+pub(crate) fn read_error(error: rtk_sdk::SdkError) -> Error {
+    use rtk_types::HasOutcome;
+    let outcome = error.outcome();
+    if rtk_sdk::item_error(&error) || transient(&outcome) {
+        Error(outcome)
+    } else {
+        Error(Outcome::TargetUnavailable)
+    }
+}
+
 /// Faults that say nothing about the declaration or message itself: a later pass retries.
 pub fn transient(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::JournalUnavailable
+            | Outcome::EpochStale
+            | Outcome::VerificationStale
+            | Outcome::OfflineStale
+            | Outcome::Fenced
+            | Outcome::QuoteHiddenSyncRequired
             | Outcome::TargetUnavailable
             | Outcome::DurablyQueued
             | Outcome::TimedOut
