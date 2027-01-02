@@ -71,6 +71,7 @@ impl GatewayService {
 
     /// Have the gateway serve the L3 link `created` from its next start: its operator keeps what
     /// `rtk link create` printed in two files, and names them in the configuration.
+    #[cfg(target_os = "linux")]
     pub fn add_link(&self, created: &Value) {
         let mut config: Value =
             serde_json::from_slice(&std::fs::read(self.config()).unwrap()).unwrap();
@@ -322,6 +323,7 @@ impl Curl {
     }
 
     /// Leave `content` at `path`, under an idempotency key if there is one.
+    #[cfg(target_os = "linux")]
     pub fn deposit(
         &self,
         path: &str,
