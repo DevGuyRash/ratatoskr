@@ -184,39 +184,59 @@ impl MachineKey {
     /// because a reset takes the protection's keys with it.
     #[cfg(windows)]
     pub fn load_or_create_protected(path: &Path) -> Result<Self, KeyStoreError> {
-        use windows_dpapi::{Scope, decrypt_data, encrypt_data};
-        const PURPOSE: Option<&[u8]> = Some(b"ratatoskr.machine-key");
+        match Self::unprotected(path) {
+            Ok(key) => Ok(MachineKey(key)),
+            Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut key = Zeroizing::new([0u8; 32]);
+                OsRng.fill_bytes(key.as_mut());
+                Self::protect(path, &key)?;
+                Ok(MachineKey(key))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The key in the protected file at `path`, out of this account's protection. Another account
+    /// cannot open that file, so what hands a key store over to one gives it the key itself, and
+    /// that account [protects](Self::protect) it as its own.
+    #[cfg(windows)]
+    pub fn unprotected(path: &Path) -> Result<Zeroizing<[u8; 32]>, KeyStoreError> {
         // More than any protected form of 32 bytes.
         const LIMIT: u64 = 4096;
-        let refused = |_| {
-            KeyStoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "this account's data protection refused the machine key",
-            ))
-        };
         private_files_supported(path)?;
+        let mut held = Vec::new();
+        open_private(path)?.take(LIMIT).read_to_end(&mut held)?;
+        let opened = windows_dpapi::decrypt_data(&held, windows_dpapi::Scope::User, PURPOSE)
+            .map(Zeroizing::new)
+            .map_err(protection_refused)?;
         let mut key = Zeroizing::new([0u8; 32]);
-        match open_private(path) {
-            Ok(file) => {
-                let mut held = Vec::new();
-                file.take(LIMIT).read_to_end(&mut held)?;
-                let opened =
-                    Zeroizing::new(decrypt_data(&held, Scope::User, PURPOSE).map_err(refused)?);
-                if opened.len() != key.len() {
-                    return Err(KeyStoreError::Malformed);
-                }
-                key.copy_from_slice(&opened);
-            }
-            Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                OsRng.fill_bytes(key.as_mut());
-                let held = encrypt_data(key.as_ref(), Scope::User, PURPOSE).map_err(refused)?;
-                let (directory, name) = placed(path)?;
-                write_atomically(&directory, &name, &held)?;
-            }
-            Err(error) => return Err(error),
+        if opened.len() != key.len() {
+            return Err(KeyStoreError::Malformed);
         }
-        Ok(MachineKey(key))
+        key.copy_from_slice(&opened);
+        Ok(key)
     }
+
+    /// Write `key` to the file at `path` under this account's protection.
+    #[cfg(windows)]
+    pub fn protect(path: &Path, key: &[u8; 32]) -> Result<(), KeyStoreError> {
+        private_files_supported(path)?;
+        let held = windows_dpapi::encrypt_data(key, windows_dpapi::Scope::User, PURPOSE)
+            .map_err(protection_refused)?;
+        let (directory, name) = placed(path)?;
+        write_atomically(&directory, &name, &held)
+    }
+}
+
+/// What a protected machine key is for, which Windows checks when it opens one.
+#[cfg(windows)]
+const PURPOSE: Option<&[u8]> = Some(b"ratatoskr.machine-key");
+#[cfg(windows)]
+fn protection_refused(_: impl std::fmt::Display) -> KeyStoreError {
+    KeyStoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "this account's data protection refused the machine key",
+    ))
 }
 
 /// The secret a key file is wrapped under.

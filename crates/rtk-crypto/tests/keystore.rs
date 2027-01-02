@@ -653,6 +653,12 @@ fn windows_protected_machine_key_opens_again_and_is_never_in_its_file() {
     drop(FileKeyStore::create(&key_file, Unlock::MachineKey(&wrap), AT_BOUND, &machine).unwrap());
     let wrap = MachineKey::load_or_create_protected(&wrap_file).unwrap();
     drop(FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap());
+    // Handed over, it opens the same store from a file under the other account's protection.
+    let handed = root.join("handed.key");
+    MachineKey::protect(&handed, &MachineKey::unprotected(&wrap_file).unwrap()).unwrap();
+    assert!(fs::metadata(&handed).unwrap().len() > 32);
+    let wrap = MachineKey::load_or_create_protected(&handed).unwrap();
+    drop(FileKeyStore::open(&key_file, Unlock::MachineKey(&wrap), &machine).unwrap());
     // The plain form of the key is exactly 32 bytes, so nobody can take this file for one.
     let mut held = fs::read(&wrap_file).unwrap();
     assert!(held.len() > 32);

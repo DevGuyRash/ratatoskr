@@ -5,7 +5,8 @@
 use crate::{Error, Result, control, launch};
 use rtk_sdk::services::{
     api::{OperationId, Request},
-    crypto::private_fs,
+    crypto::{self, private_fs},
+    env::log::{Step, note},
     ipc,
     types::{Outcome, ProposalId},
 };
@@ -27,10 +28,41 @@ const FILES: [&str; 8] = [
     "server.crt",
     "server.key",
 ];
+/// The one of them that is under the protection of the account it belongs to. So it goes over the
+/// pipe as the key itself, and the service puts it under its own account's.
+const PROTECTED: &str = FILES[0];
 const LIMIT: usize = 64 * 1024 * 1024;
 
 fn denied(_: impl std::fmt::Display) -> Error {
     Outcome::PolicyDenied.into()
+}
+/// The error of a step, which the log names together with the place of the file in [`FILES`] that it
+/// was about. Never what was read or sent.
+macro_rules! during {
+    ($step:literal $(, file = $file:expr)?) => {
+        |error| {
+            let os_error = os_error(&error);
+            note!(
+                Warn,
+                Step::Gateway,
+                $step,
+                os_error
+                $(, file = $file)?,
+                development_detail = error.to_string()
+            );
+            let about = None::<usize>$(.or(Some($file)))?.map(|file| FILES[file]);
+            Error::new(
+                Outcome::PolicyDenied,
+                format!("{} ({}): {error}", $step, about.unwrap_or("installed gateway")),
+            )
+        }
+    };
+}
+/// The number of the operating system's refusal behind `error`, if that is its cause.
+fn os_error(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    std::iter::successors(Some(error), |error| error.source())
+        .take(8)
+        .find_map(|error| error.downcast_ref::<std::io::Error>()?.raw_os_error())
 }
 fn account(root: &Path) -> Result<u32> {
     let (sid, _) = ipc::account_named(r"NT SERVICE\rtk-gateway").map_err(denied)?;
@@ -63,11 +95,15 @@ async fn upload(pipe: &mut ipc::LocalStream, path: &Path) -> Result<()> {
         return Err(Outcome::UnsupportedForReachClass.into());
     }
     let state = &config.state;
-    private_fs::check_directory(state).map_err(denied)?;
+    private_fs::check_directory(state).map_err(during!(
+        "the state directory of the gateway to provision was refused"
+    ))?;
     let lock = std::fs::OpenOptions::new()
         .write(true)
         .open(state.join("gateway.lock"))
-        .map_err(denied)?;
+        .map_err(during!(
+            "the gateway to provision has no lock that opens, as enrolling makes one"
+        ))?;
     lock.try_lock().map_err(|_| Outcome::CasConflict)?;
     if state
         .join("endpoint.db-wal")
@@ -83,16 +119,31 @@ async fn upload(pipe: &mut ipc::LocalStream, path: &Path) -> Result<()> {
     )
     .await?;
     let mut bytes = Zeroizing::new(vec![0; 65536]);
-    for name in FILES {
+    for (index, name) in FILES.into_iter().enumerate() {
+        if name == PROTECTED {
+            let key = crypto::MachineKey::unprotected(&state.join(name)).map_err(during!(
+                "a file of the gateway to provision did not open",
+                file = index
+            ))?;
+            send(pipe, key.as_slice()).await?;
+            send(pipe, &[]).await?;
+            continue;
+        }
         let path = match name {
             "connection.toml" => config.connection.clone(),
             "server.crt" => config.tls_certificate.clone(),
             "server.key" => config.tls_key.clone(),
             _ => state.join(name),
         };
-        let mut file = private_fs::open(path).map_err(denied)?;
+        let mut file = private_fs::open(path).map_err(during!(
+            "a file of the gateway to provision did not open",
+            file = index
+        ))?;
         loop {
-            let n = file.read(&mut bytes).map_err(denied)?;
+            let n = file.read(&mut bytes).map_err(during!(
+                "a file of the gateway to provision could not be read",
+                file = index
+            ))?;
             send(pipe, &bytes[..n]).await?;
             if n == 0 {
                 break;
@@ -111,12 +162,32 @@ async fn provision(pipe: &mut ipc::LocalStream, root: &Path) -> Result<()> {
         serde_json::from_slice(&read(pipe).await?).map_err(denied)?;
     let stage = root.join("provisioning");
     if stage.try_exists().map_err(denied)? {
-        std::fs::remove_dir_all(&stage).map_err(denied)?;
+        std::fs::remove_dir_all(&stage).map_err(during!(
+            "an earlier, unfinished provisioning could not be removed"
+        ))?;
     }
-    private_fs::directory(&stage).map_err(denied)?;
-    private_fs::directory(stage.join("endpoint-keys")).map_err(denied)?;
-    for name in FILES {
-        let mut file = private_fs::create(stage.join(name)).map_err(denied)?;
+    for directory in [stage.clone(), stage.join("endpoint-keys")] {
+        private_fs::directory(&directory).map_err(during!(
+            "a directory for the provisioned gateway could not be made"
+        ))?;
+    }
+    for (index, name) in FILES.into_iter().enumerate() {
+        if name == PROTECTED {
+            let key = read(pipe).await?;
+            let key = key.as_slice().try_into().map_err(|_| Outcome::Malformed)?;
+            if !read(pipe).await?.is_empty() {
+                return Err(Outcome::Malformed.into());
+            }
+            crypto::MachineKey::protect(&stage.join(name), key).map_err(during!(
+                "a file of the provisioned gateway could not be written",
+                file = index
+            ))?;
+            continue;
+        }
+        let mut file = private_fs::create(stage.join(name)).map_err(during!(
+            "a file of the provisioned gateway could not be made",
+            file = index
+        ))?;
         let mut left = LIMIT;
         loop {
             let block = read(pipe).await?;
@@ -124,18 +195,36 @@ async fn provision(pipe: &mut ipc::LocalStream, root: &Path) -> Result<()> {
                 break;
             }
             left = left.checked_sub(block.len()).ok_or(Outcome::Malformed)?;
-            file.write_all(&block).map_err(denied)?;
+            file.write_all(&block).map_err(during!(
+                "a file of the provisioned gateway could not be written",
+                file = index
+            ))?;
         }
-        file.sync_all().map_err(denied)?;
+        file.sync_all().map_err(during!(
+            "a file of the provisioned gateway could not be written",
+            file = index
+        ))?;
     }
     let config = serde_json::json!({"state":active,"listen":listen,"origin":origin,
         "connection":active.join("connection.toml"),"tls_certificate":active.join("server.crt"),"tls_key":active.join("server.key")});
-    let mut file = private_fs::create(stage.join("gateway.json")).map_err(denied)?;
-    serde_json::to_writer(&file, &config).map_err(denied)?;
-    file.flush().map_err(denied)?;
-    file.sync_all().map_err(denied)?;
+    let mut file = private_fs::create(stage.join("gateway.json")).map_err(during!(
+        "the provisioned gateway's configuration could not be written"
+    ))?;
+    serde_json::to_writer(&file, &config)
+        .map_err(std::io::Error::from)
+        .map_err(during!(
+            "the provisioned gateway's configuration could not be written"
+        ))?;
+    file.flush().map_err(during!(
+        "the provisioned gateway's configuration could not be written"
+    ))?;
+    file.sync_all().map_err(during!(
+        "the provisioned gateway's configuration could not be written"
+    ))?;
     drop(file);
-    std::fs::rename(stage, active).map_err(denied)
+    std::fs::rename(stage, active).map_err(during!(
+        "the provisioned gateway could not be put in its place"
+    ))
 }
 
 async fn handle(root: &Path, mut pipe: ipc::LocalStream) -> Result<()> {
@@ -185,22 +274,30 @@ pub async fn run(root: &Path) -> Result<()> {
             "the installed gateway runs only in its service's own container and account",
         ));
     }
-    let refused = |error: String| Error::new(Outcome::PolicyDenied, error);
-    private_fs::check_directory(root).map_err(|error| refused(error.to_string()))?;
-    let pipe = root.join(PIPE);
-    let listener = ipc::PeerListener::bind(&pipe, ipc::ADMINISTRATORS)
+    private_fs::check_directory(root)
+        .map_err(during!("the installed gateway's directory was refused"))?;
+    let listener = ipc::PeerListener::bind(&root.join(PIPE), ipc::ADMINISTRATORS)
         .await
-        .map_err(|error| {
-            refused(format!(
-                "listening for the administrators at {}: {error}",
-                pipe.display()
-            ))
-        })?;
+        .map_err(during!(
+            "the installed gateway could not listen for the administrators"
+        ))?;
     let active = root.join("active");
     let serve = async {
         loop {
             if let Ok((pipe, _)) = listener.accept().await {
-                let _ = tokio::time::timeout(Duration::from_secs(90), handle(root, pipe)).await;
+                let handled = tokio::time::timeout(Duration::from_secs(90), handle(root, pipe))
+                    .await
+                    .unwrap_or_else(|_| Err(Outcome::TimedOut.into()));
+                // The administrator sees only that the pipe closed.
+                if let Err(error) = handled {
+                    note!(
+                        Refused,
+                        Step::Gateway,
+                        "an administrator's request to the installed gateway was not carried out",
+                        outcome = error.outcome.clone(),
+                        development_detail = error.reason.to_string()
+                    );
+                }
             }
         }
     };
@@ -213,7 +310,9 @@ pub async fn run(root: &Path) -> Result<()> {
 
 pub async fn admin(root: &Path, args: &[&str]) -> Result<()> {
     let uid = account(root)?;
-    let mut pipe = ipc::connect_stream(root.join(PIPE)).await.map_err(denied)?;
+    let mut pipe = ipc::connect_stream(root.join(PIPE))
+        .await
+        .map_err(during!("the installed gateway could not be reached"))?;
     if ipc::peer_credentials(&pipe).map_err(denied)?.uid != uid {
         return Err(Outcome::PolicyDenied.into());
     }

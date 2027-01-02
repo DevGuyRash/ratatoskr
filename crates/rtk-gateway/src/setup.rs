@@ -57,7 +57,19 @@ impl Installation {
         let keys: Arc<dyn KeyStore> = Arc::new(
             pool.submit(move || crypto::FileKeyStore::open_device(&path.join("keys")))?
                 .await?
-                .map_err(|error| Error::new(error.outcome(), "gateway device unlock"))?,
+                .map_err(|error| {
+                    use rtk_sdk::services::env::log::{Step, note};
+                    note!(
+                        Error,
+                        Step::Gateway,
+                        "the gateway could not open its own keys in endpoint-keys",
+                        outcome = error.outcome()
+                    );
+                    Error::new(
+                        error.outcome(),
+                        format!("opening the gateway's own keys in `endpoint-keys`: {error}"),
+                    )
+                })?,
         );
         let endpoint = trust
             .endpoint(&config.state, keys.clone(), pool.clone(), clock.clone())

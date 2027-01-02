@@ -114,6 +114,7 @@ fn provision(
         chown(&keys, Some(owner.uid()), Some(owner.gid())).unwrap();
     }
     for (source, dest) in [
+        #[cfg(unix)]
         ("machine-key", "endpoint-keys/machine.key"),
         ("keys", "endpoint-keys/keys"),
         ("keys.params", "endpoint-keys/keys.params"),
@@ -123,6 +124,16 @@ fn provision(
             dest,
             &Zeroizing::new(fs::read(snapshot.path().join(source)).unwrap()),
         );
+    }
+    // A gateway that this account enrolled has the key under this account's protection.
+    #[cfg(windows)]
+    {
+        let key = Zeroizing::new(fs::read(snapshot.path().join("machine-key")).unwrap());
+        rtk_crypto::MachineKey::protect(
+            &state.join("endpoint-keys/machine.key"),
+            key.as_slice().try_into().unwrap(),
+        )
+        .unwrap();
     }
     let connection = group::broker_enrollment::connection(env, broker, pki);
     stage("connection.toml", connection.to_toml().unwrap().as_bytes());
@@ -262,6 +273,9 @@ impl Agent<'_> {
             "--include",
             "--max-time",
             "75",
+            // Windows' own TLS asks for a revocation list, which the test's authority doesn't keep.
+            #[cfg(windows)]
+            "--ssl-no-revoke",
             "--cacert",
             self.ca.to_str().unwrap(),
             "--header",
