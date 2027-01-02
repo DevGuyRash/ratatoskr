@@ -357,7 +357,7 @@ struct Asked {
     device: DeviceId,
     key: X25519Public,
     /// Whose device it is. Records from before this field have none.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sender: Option<PrincipalId>,
 }
 /// Where an introduction this principal received stands here.
