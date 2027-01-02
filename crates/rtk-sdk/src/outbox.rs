@@ -1734,6 +1734,7 @@ pub(crate) fn send_gate(
     let grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     if !crate::egress::posture_allows(ctx, &record, thread)? {
+        note!(Debug, Step::Outbox, "space posture prevents sending", space);
         return Ok(SendGate::Waiting(None));
     }
     if !human {
@@ -1746,12 +1747,19 @@ pub(crate) fn send_gate(
         return Ok(SendGate::Open);
     }
     if let Some(id) = crate::egress::hold(ctx, space)? {
+        note!(
+            Debug,
+            Step::Outbox,
+            "destination growth awaits confirmation",
+            space
+        );
         return Ok(SendGate::Paused(id));
     }
     let membership = if grew || crate::transparent::went_public(ctx, space)? {
         let changes = space::changes(ctx, &record)?;
         if let Some(proposal) = changes.proposal {
             crate::ceremony::keep(ctx.tx, &proposal)?;
+            note!(Debug, Step::Outbox, "membership awaits confirmation", space);
             return Ok(SendGate::Paused(proposal.id));
         }
         Some(changes.rendered)
@@ -1759,7 +1767,16 @@ pub(crate) fn send_gate(
         None
     };
     Ok(match crate::egress::notice(ctx, &record, membership)? {
-        Some(text) => SendGate::Waiting(Some(text)),
+        Some(text) => {
+            note!(
+                Debug,
+                Step::Outbox,
+                "audience notice awaits display",
+                space,
+                grew
+            );
+            SendGate::Waiting(Some(text))
+        }
         None => SendGate::Open,
     })
 }
@@ -2987,17 +3004,16 @@ pub(crate) fn for_release(
         note!(Debug, Step::Outbox, "start abandoned", space = entry.space);
         return Ok(None);
     }
-    if space::load(ctx.tx, entry.space)?.state == space::SpaceState::Removed
-        || crate::transmission::settling(ctx.tx, entry.id)?
-        || crate::contradiction::lost(ctx.tx, entry.space)?
-        || crate::receive::waiting_at_cursor(ctx.tx, entry.space)?
-    {
-        note!(
-            Debug,
-            Step::Outbox,
-            "release blocked by removal, settlement, regression or cursor",
-            space = entry.space
-        );
+    let space = entry.space;
+    if space::load(ctx.tx, space)?.state == space::SpaceState::Removed {
+        note!(Debug, Step::Outbox, "removed from space", space);
+        return Ok(None);
+    }
+    if crate::transmission::settling(ctx.tx, entry.id)? {
+        note!(Debug, Step::Outbox, "settlement pending at release", space);
+        return Ok(None);
+    }
+    if read_blocked(ctx, space)? {
         return Ok(None);
     }
     let mut declaration = None;
@@ -3471,6 +3487,18 @@ pub(crate) struct Reading {
     pub reserved: BTreeSet<OutboxId>,
 }
 
+fn read_blocked(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    if crate::contradiction::lost(ctx.tx, space)? {
+        note!(Debug, Step::Outbox, "broker record regressed", space);
+        return Ok(true);
+    }
+    let waiting = crate::receive::waiting_at_cursor(ctx.tx, space)?;
+    if waiting {
+        note!(Debug, Step::Outbox, "waiting at delivery cursor", space);
+    }
+    Ok(waiting)
+}
+
 /// The next frames to send: per space, the first entry not yet accepted, once prepared. Sends
 /// in one space go one at a time in their sender-chain order, so a refusal never strands a
 /// later message whose `prev_link` names a message that was never sequenced (§8.6).
@@ -3542,14 +3570,23 @@ fn sendable<T>(
             continue;
         }
         // Only the session that resumed this destination may send it.
-        let closed =
-            |ctx: &Ctx<'_>| -> Result<bool> {
-                Ok(session
-                    .is_some_and(|read| read.applied.get(&space.space) != Some(&space.joined_at))
-                    || unread.contains(&space.space)
-                    || crate::contradiction::lost(ctx.tx, space.space)?
-                    || crate::receive::waiting_at_cursor(ctx.tx, space.space)?)
-            };
+        let closed = |ctx: &Ctx<'_>| -> Result<bool> {
+            let applied =
+                session.is_none_or(|read| read.applied.get(&space.space) == Some(&space.joined_at));
+            let unread = unread.contains(&space.space);
+            if !applied || unread {
+                note!(
+                    Debug,
+                    Step::Outbox,
+                    "session still catching up",
+                    space = space.space,
+                    applied,
+                    unread
+                );
+                return Ok(true);
+            }
+            read_blocked(ctx, space.space)
+        };
         let before_read = session.and_then(|read| read.before_read.get(&space.space).copied());
         if ctx.tx.any_with_prefix(UNANSWERED, space.space.as_bytes())? {
             let before_read = if closed(ctx)? { None } else { before_read };
@@ -3569,15 +3606,6 @@ fn sendable<T>(
             continue;
         }
         if closed(ctx)? {
-            note!(
-                Debug,
-                Step::Outbox,
-                "session cannot send yet",
-                space = space.space,
-                applied = session
-                    .is_none_or(|read| read.applied.get(&space.space) == Some(&space.joined_at)),
-                unread = unread.contains(&space.space)
-            );
             continue;
         }
         // What waits for a burn is not tried again, so only this read shows that its last try did not

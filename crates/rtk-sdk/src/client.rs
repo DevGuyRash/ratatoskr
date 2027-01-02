@@ -3151,6 +3151,12 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "submission admitted to transport batch",
+            space
+        );
         inflight.sends.insert(corr, admission);
         inflight.sent_through = Some(space);
         inflight.ids.insert(id);
@@ -3614,6 +3620,13 @@ async fn handle_frame(
             frame.open::<Refused>()?.outcome
         };
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Outbox,
+                "broker refused submission",
+                space = admission.space(),
+                outcome
+            );
             let id = admission.id;
             if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
                 inflight.ids.remove(&id);
