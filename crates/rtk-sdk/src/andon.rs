@@ -117,9 +117,10 @@ pub(crate) fn apply(
     // Read in the log, a stop or its end is no longer one member's word.
     keep(tx, record.space, &kept)?;
     let key = key(record.space, scope);
-    // Only a member's work can be stopped: one for anybody else would stay in the state for good.
+    // Only the work of a member, or of somebody agreed who is still to enter, can be stopped: one for
+    // anybody else would stay in the state for good.
     if let AndonScope::Principal(principal) = scope
-        && !record.policy.rights.contains_key(&principal)
+        && !record.policy.concerns(principal)
     {
         return tx.delete(kind::ANDON, &key);
     }
@@ -448,11 +449,11 @@ impl Endpoint {
             let scopes: Vec<_> = match target {
                 AndonTarget::Space => vec![AndonScope::Space],
                 AndonTarget::Principals(principals) => {
-                    // Nobody applies a stop of somebody who is no member.
+                    // Nobody applies a stop of somebody whom the space doesn't concern.
                     if principals.is_empty()
                         || principals
                             .iter()
-                            .any(|principal| !record.policy.rights.contains_key(principal))
+                            .any(|principal| !record.policy.concerns(*principal))
                     {
                         return Err(Outcome::TargetUnavailable.into());
                     }

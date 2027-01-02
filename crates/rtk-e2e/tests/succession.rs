@@ -3829,6 +3829,11 @@ async fn late_entry(removed: bool) {
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     c.sees(space, seq, &["what all have"]).await;
     if removed {
+        // The server answers the change of rules with its own new ones.
+        sdk::eventually(third, || async {
+            third.space_info(space).await.unwrap().cursor > seq
+        })
+        .await;
         let id = third
             .remove_member_device(space, b.member.principal, b.member.device)
             .await
@@ -3956,12 +3961,10 @@ async fn late_entry(removed: bool) {
         assert_eq!(members, [a.member.principal].into());
     } else {
         // An ordinary change of rules doesn't shut out whoever agreed under the earlier ones.
+        let mut role = deputies(1, &["space:admin", "invite"]);
+        role.holders = [b.member.principal].into();
         let id = owner
-            .write_role(
-                next,
-                deputies(1, &["space:admin", "invite"]),
-                rtk_sdk::RoleMutation::Edit,
-            )
+            .write_role(next, role, rtk_sdk::RoleMutation::Edit)
             .await
             .unwrap();
         let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
