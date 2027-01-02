@@ -555,6 +555,9 @@ impl Custodian {
                         self.inner.bounds.orp_monitor_cadence(),
                         now,
                     )?;
+                    if !restored {
+                        self.check_named_server(&durable.state, &facts)?;
+                    }
                     let existing = txn.handle(&policy.handle).cloned();
                     // The register says which lineage a value is of, and the policy only proposes
                     // one (CI-3′): a value held here before stays one secret, with one budget.

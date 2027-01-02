@@ -148,6 +148,8 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             cancellation.clone(),
         )
         .await?;
+    } else {
+        super::administration::pin_own_broker(service, &custodian)?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
@@ -494,7 +496,7 @@ impl ServicePeer {
 
     /// Tell the custodian the key of the broker that this service runs itself, if it does and no
     /// administrator pinned another. The broker's key lies in this account's own files, so this
-    /// word is worth what a feed signed with it is. The custodian forgets it when it restarts.
+    /// word is worth what a feed signed with it is. The custodian keeps the first key it was told.
     pub(super) async fn name_own_broker(&self) -> Result<bool> {
         let state = self.service.state();
         if crate::service::feed_broker(self.service)?.is_some()
@@ -659,6 +661,18 @@ impl ServicePeer {
             #[cfg(not(target_os = "macos"))]
             Ok(_) => {}
         }
+        let named = match self.describe().await.map(|info| info.feed_named_by) {
+            Ok(Some(super::FeedNamedBy::Administrator)) => {
+                "An administrator named the server whose revocations the custodian reads."
+            }
+            Ok(Some(super::FeedNamedBy::Service)) => {
+                "The custodian reads the revocations of this service's own server, whose key the service itself named. They count only for that server's spaces."
+            }
+            Ok(None) => "Nobody named a server whose revocations the custodian reads yet.",
+            Err(_) => "The custodian did not say who named the server whose revocations it reads.",
+        };
+        let guidance = report.s2_guidance.take().unwrap_or_default();
+        report.s2_guidance = Some(format!("{guidance} {named}").trim_start().to_owned());
         #[cfg(not(target_os = "linux"))]
         if crate::sandbox::machine::Runtime::of_daemon().is_err() {
             // Nothing here starts the machine `rtk run` confines its program in.

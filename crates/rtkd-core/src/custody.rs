@@ -979,7 +979,7 @@ enum Command {
         standing: rtk_custodian::backup::Standing,
     },
     /// Whose feed of revocations to read, from an endpoint that runs its own broker: nobody else
-    /// could say. What an administrator pinned stays.
+    /// could say. What an administrator pinned stays, and so does the first key told.
     OwnBroker(rtk_crypto::VerifyingKey),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -999,6 +999,15 @@ pub struct CustodianInfo {
     /// not mounted the same (§17.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volume: Option<String>,
+    /// In an installed service: who named the broker whose feed of revocations it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_named_by: Option<FeedNamedBy>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedNamedBy {
+    Administrator,
+    /// The service, for the broker it runs itself.
+    Service,
 }
 impl CustodianInfo {
     /// Why veiled use is unavailable here, when it is.
@@ -2206,6 +2215,7 @@ impl RemoteCustodian {
             },
             cell_cores: Vec::new(),
             volume: None,
+            feed_named_by: None,
         })
     }
 }
@@ -2438,6 +2448,7 @@ fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
         volume: crate::service::container::custody_volume(),
         #[cfg(not(target_os = "linux"))]
         volume: None,
+        feed_named_by: None,
     })
 }
 
@@ -2541,12 +2552,11 @@ impl Calls {
                     target_os = "freebsd",
                     windows
                 ))]
-                if self
-                    .installed
-                    .as_ref()
-                    .is_some_and(|installed| installed.agents_apart())
-                {
-                    info.apart = self.custodian.agents_apart().ok();
+                if let Some(installed) = &self.installed {
+                    if installed.agents_apart() {
+                        info.apart = self.custodian.agents_apart().ok();
+                    }
+                    info.feed_named_by = installed.feed_named_by()?;
                 }
                 Answer::Description(Box::new(info))
             }
@@ -2578,20 +2588,21 @@ impl Calls {
                 }
             }
             Ok(Command::OwnBroker(key)) => {
+                let installed: Option<()> = None;
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "macos",
                     target_os = "freebsd",
                     windows
                 ))]
-                if let Some(installed) = &self.installed
-                    && installed.names_broker()?
-                {
-                    return Ok(Answer::Refused(Outcome::PolicyDenied));
-                }
-                match self.custodian.pin_feed(key) {
-                    Ok(()) => Answer::Description(Box::new((*self.info()).clone())),
-                    Err(error) => Answer::Refused(error.outcome),
+                let installed = installed.or(self
+                    .installed
+                    .as_ref()
+                    .map(|installed| installed.take_own_broker(&self.custodian, key))
+                    .transpose()?);
+                match installed {
+                    Some(()) => Answer::Description(Box::new((*self.info()).clone())),
+                    None => Answer::Refused(Outcome::PolicyDenied),
                 }
             }
             Ok(Command::NextKey) => match self.custodian.next_key().await {

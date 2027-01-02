@@ -141,7 +141,21 @@ impl Contained {
 }
 
 #[tokio::test]
-async fn a_contained_service_makes_its_directories_and_is_reached_by_another_and_from_outside() {
+async fn a_contained_service_makes_its_directories_and_reaches_the_process_outside() {
+    contained_service(false).await;
+}
+
+/// The proof of the system install shows the same with the installed services. This one is quicker to
+/// try, where a program can be started as a service is.
+#[tokio::test]
+#[ignore = "has to run in session 0, where services are"]
+async fn a_contained_service_is_reached_by_another_and_from_outside() {
+    let own = win_custody::Process::open(std::process::id(), ProcessAccess::QueryLimited).unwrap();
+    assert_eq!(own.session_id().unwrap(), 0);
+    contained_service(true).await;
+}
+
+async fn contained_service(reached: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let place = private_fs::canonical(tmp.path()).unwrap();
     let place = PathBuf::from(place.to_str().unwrap().trim_start_matches(r"\\?\"));
@@ -197,17 +211,14 @@ async fn a_contained_service_makes_its_directories_and_is_reached_by_another_and
     }
     door.await.unwrap();
 
-    let services = win_custody::Process::open(std::process::id(), ProcessAccess::QueryLimited)
-        .and_then(|own| own.session_id())
-        .unwrap()
-        == 0;
-    assert!(
-        services,
-        "services are in session 0, and this test has to be too"
-    );
-    assert_eq!(hear(&socket(&place)).await, b"served");
-    start(&client, &job, &program("client.exe", &client), &place).finish();
-    running.finish();
+    if reached {
+        assert_eq!(hear(&socket(&place)).await, b"served");
+        start(&client, &job, &program("client.exe", &client), &place).finish();
+        running.finish();
+    } else {
+        running.process.terminate(1).unwrap();
+        running.process.wait(Some(LIMIT)).unwrap();
+    }
     server.delete().unwrap();
     client.delete().unwrap();
 }

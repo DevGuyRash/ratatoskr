@@ -33,6 +33,37 @@ impl Custodian {
         key
     }
 
+    /// Where the endpoint itself named the broker whose feed counts ([`Custodian::pin_own_feed`]), a
+    /// secret comes in only with its space's server named, and as the one known for that space.
+    pub(crate) fn check_named_server(
+        &self,
+        state: &crate::state::State,
+        facts: &crate::protocol::AcceptFacts,
+    ) -> Result<()> {
+        if !self.feed_is_own() {
+            return Ok(());
+        }
+        let named = facts.sequencer.ok_or_else(|| {
+            Error::new(
+                Outcome::PolicyInputStale,
+                "nobody named the server of the secret's space",
+            )
+        })?;
+        let named = self.newest_key(named);
+        let mut held = state.handles.values();
+        if held.any(|record| {
+            record.space == facts.space
+                && record
+                    .sequencer
+                    .is_some_and(|known| self.newest_key(known) != named)
+        }) {
+            return Err(Error::policy(
+                "the secret's space is known here with another server",
+            ));
+        }
+        Ok(())
+    }
+
     /// Follow a server this custodian knows to the key it uses now. What its old key signs from
     /// here on is refused like anybody else's.
     pub(crate) async fn follow_keys(&self, news: &[u8]) -> Result<GateAnswer> {

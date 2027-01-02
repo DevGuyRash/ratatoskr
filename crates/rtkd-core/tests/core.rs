@@ -726,11 +726,18 @@ fn sandboxed_launchd_services_start_by_their_own_signed_program_and_reach_only_t
                     service.name()
                 )
             };
-            after.text.contains(&format!(
-                "<key>UserName</key><string>{}</string>",
+            // macOS ends a sandboxed program that launchd starts under another account than root's,
+            // so the starter changes to it.
+            let account = format!(
+                "<key>UserName</key><string>{0}</string>\n<key>GroupName</key><string>{0}</string>\n",
                 starter.account
-            )) && after.text.replace(&of(&starter.account), &of("rtkd")) == before.text
-                && before.text != after.text
+            );
+            before.text.contains(&account)
+                && after.text
+                    == before
+                        .text
+                        .replace(&account, "")
+                        .replace(&of("rtkd"), &of(&starter.account))
         });
         assert!(started, "{}", after.text);
     }

@@ -57,6 +57,9 @@ struct Daemon<'a> {
     group: &'a str,
     home: PathBuf,
     arguments: Vec<&'a str>,
+    /// Its signed starter changes to the account itself, because macOS ends a sandboxed program that
+    /// launchd starts under another account than root's (`packaging/macos/start.rs`).
+    sandboxed: bool,
 }
 impl Daemon<'_> {
     fn file(&self, service: Option<Service>) -> InstallFile {
@@ -77,13 +80,21 @@ impl Daemon<'_> {
             group,
             home,
             arguments,
+            sandboxed,
         } = self;
+        let account = if *sandboxed {
+            String::new()
+        } else {
+            format!(
+                "<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n"
+            )
+        };
         let arguments: String = arguments
             .iter()
             .map(|argument| format!("<string>{argument}</string>"))
             .collect();
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n<key>UserName</key><string>{user}</string>\n<key>GroupName</key><string>{group}</string>\n<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string><key>{LOG_FILE}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{label}</string>\n<key>ProgramArguments</key><array>{arguments}</array>\n{account}<key>EnvironmentVariables</key><dict><key>CREDENTIALS_DIRECTORY</key><string>{}</string><key>HOME</key><string>{}</string><key>{LOG_FILE}</key><string>{}</string></dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>ExitTimeOut</key><integer>20</integer>\n<key>ProcessType</key><string>Interactive</string>\n<key>Umask</key><integer>63</integer>\n<key>SoftResourceLimits</key><dict><key>Core</key><integer>0</integer><key>NumberOfFiles</key><integer>8192</integer></dict>\n<key>HardResourceLimits</key><dict><key>Core</key><integer>0</integer></dict>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
             handed(label).display(),
             home.display(),
             log(label).display(),
@@ -111,6 +122,7 @@ pub(super) fn definitions(
                 group: "wheel",
                 home: "/var/root".into(),
                 arguments: vec![executable, "sandbox-launcher"],
+                sandboxed: false,
             }
             .file(None),
         );
@@ -140,6 +152,7 @@ pub(super) fn definitions(
                 group: &account,
                 home: service.custodian_state(),
                 arguments: vec![&custody, "custodian", "--service", &name],
+                sandboxed,
             },
             Daemon {
                 label: service.launchd_label(),
@@ -147,6 +160,7 @@ pub(super) fn definitions(
                 group: &user,
                 home: service.state(),
                 arguments: own,
+                sandboxed,
             },
         ] {
             files.push(daemon.file(Some(*service)));
@@ -168,7 +182,8 @@ const PLIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist
 impl Service {
     /// What the sandbox leaves the service and its custodian: the network, and the files below that
     /// each needs. macOS wants real paths, without the links `/etc` and `/var`, and a directory to
-    /// end in a slash. File permissions still decide within that.
+    /// end in a slash. Sockets need a rule of their own beside the one for files. File permissions
+    /// still decide within that.
     pub fn sandbox_starters(self) -> [SandboxStarter; 2] {
         let (user, custodian) = (self.user(), self.custody_account());
         let runtime = "/private/var/lib/rtk-run";
@@ -196,9 +211,12 @@ impl Service {
                     "<key>com.apple.security.temporary-exception.files.absolute-path.{access}</key><array>\n{paths}</array>\n"
                 )
             };
+            let path = |path: &String| format!("(subpath \"{}\")", path.trim_end_matches('/'));
+            let own: String = write[..2].iter().map(path).collect();
+            let others: String = write[2..3].iter().chain(talks_to).map(path).collect();
             SandboxStarter {
                 entitlements: format!(
-                    "{PLIST}<key>com.apple.security.app-sandbox</key><true/>\n<key>com.apple.security.network.client</key><true/>\n<key>com.apple.security.network.server</key><true/>\n{}{}</dict></plist>\n",
+                    "{PLIST}<key>com.apple.security.app-sandbox</key><true/>\n<key>com.apple.security.network.client</key><true/>\n<key>com.apple.security.network.server</key><true/>\n{}{}<key>com.apple.security.temporary-exception.sbpl</key><array>\n<string>(allow network-bind network-inbound network-outbound {own})</string>\n<string>(allow network-outbound {others})</string>\n</array>\n</dict></plist>\n",
                     list("read-only", [&read, reads]),
                     list("read-write", [&write, talks_to]),
                 ),

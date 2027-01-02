@@ -91,6 +91,8 @@ pub(crate) struct Inner {
     pub(crate) import_device: std::sync::RwLock<Option<crate::ingest::ImportDevice>>,
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
+    /// The endpoint itself named `feed_key` ([`Custodian::pin_own_feed`]).
+    pub feed_is_own: std::sync::atomic::AtomicBool,
     pub partners: std::sync::OnceLock<crate::feed::Partners>,
     pub partner_refusal: Mutex<Option<Outcome>>,
     /// Whether it serves a bridge, and which one alone where its operator named it.
@@ -299,6 +301,7 @@ impl Custodian {
                     followed: Default::default(),
                     server_keys: Default::default(),
                     feed_key: Default::default(),
+                    feed_is_own: Default::default(),
                     partners: Default::default(),
                     partner_refusal: Default::default(),
                     #[cfg(feature = "test-support")]
@@ -385,6 +388,7 @@ impl Custodian {
             followed,
             server_keys,
             feed_key: Default::default(),
+            feed_is_own: Default::default(),
             partners: Default::default(),
             partner_refusal: Default::default(),
             #[cfg(feature = "test-support")]

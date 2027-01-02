@@ -158,6 +158,9 @@ impl Custodian {
     // The delivery's asserted sequencer is only a selector. A partner cannot
     // advance even the first cursor without the completed admission below.
     fn reader_key(&self, record: &HandleRecord, home: VerifyingKey) -> Result<VerifyingKey> {
+        if record.sequencer.is_none() && self.feed_is_own() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         let key = self.newest_key(record.sequencer.unwrap_or(home));
         // Of a space that moved, only the successor speaks, and nobody else for the successor.
         if let Some(followed) = self.followed(&record.space) {
@@ -219,6 +222,22 @@ impl Custodian {
             return Err(Error::denied("conflicting authority feed keys"));
         }
         Ok(())
+    }
+
+    /// As [`Self::pin_feed`], on the word of the endpoint, for the broker that the endpoint runs
+    /// itself. It speaks only for spaces named as its own when their secrets came in.
+    pub fn pin_own_feed(&self, key: VerifyingKey) -> Result<()> {
+        self.pin_feed(key)?;
+        self.inner
+            .feed_is_own
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn feed_is_own(&self) -> bool {
+        self.inner
+            .feed_is_own
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn feed_key(&self) -> Result<Option<VerifyingKey>> {

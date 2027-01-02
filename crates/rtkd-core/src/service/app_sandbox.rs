@@ -2,7 +2,7 @@
 //!
 //! macOS applies it to a program whose signature carries the entitlements, and a process keeps it
 //! when it becomes another program. So launchd starts a small signed program for each account, which
-//! becomes the installed `rtkd` (`packaging/macos/start.rs`). `rtkd` itself stays the program it is
+//! changes to that account and becomes the installed `rtkd` (`packaging/macos/start.rs`). `rtkd` itself stays the program it is
 //! in a user install, in the operator's hands and as the sandbox launcher. The starters are part of
 //! its bytes, so what the release signers signed covers them too.
 //!
@@ -10,20 +10,12 @@
 use super::{
     Service,
     install::{accounts, remove_tree},
-    plain::{account, command, directory, tool},
+    installation::{MAX_FILE, read_root_owned},
+    plain::command,
 };
 use crate::{Error, Result};
 use rtk_env::log::{Step, note};
-use std::{
-    fs,
-    os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
-};
-
-/// The home directories of the confined accounts. macOS puts a program's container into the home
-/// directory of its account, and lets other programs, root's too, neither copy nor delete one
-/// without asking. So it must not lie in a service's state, which an upgrade copies.
-const HOMES: &str = "/var/lib/rtk-containers";
+use std::path::Path;
 
 /// The starters for `service` and its custodian, named by their accounts.
 #[cfg(signed_services)]
@@ -62,8 +54,8 @@ pub(super) fn starters(_: Service) -> Result<Vec<(String, &'static [u8])>> {
     Ok(Vec::new())
 }
 
-/// Before launchd is told of the starters: that macOS accepts their signatures with the sandbox in
-/// them, and that each account has a home directory for its container.
+/// Before launchd is told of the starters, which it starts as root: that root alone can change each
+/// and every directory above it, and that macOS accepts their signatures with the sandbox in them.
 pub(super) fn prepare(service: Service) -> Result<()> {
     if !cfg!(signed_services) {
         note!(
@@ -74,10 +66,12 @@ pub(super) fn prepare(service: Service) -> Result<()> {
         return Ok(());
     }
     for (name, _) in accounts(service) {
+        let starter = service.directory().join(&name);
+        read_root_owned(&starter, MAX_FILE)?;
         let signed = command("/usr/bin/codesign")
             .args(["--verify", "--strict"])
             .arg("-R=entitlement[\"com.apple.security.app-sandbox\"] exists")
-            .arg(service.directory().join(&name))
+            .arg(&starter)
             .status()?;
         if !signed.success() {
             note!(
@@ -90,42 +84,19 @@ pub(super) fn prepare(service: Service) -> Result<()> {
                 "macOS does not accept the signature of a service's starter",
             ));
         }
-        give_home(&name)?;
     }
     Ok(())
 }
 
-fn home(name: &str) -> PathBuf {
-    Path::new(HOMES).join(name)
-}
-
-fn give_home(name: &str) -> Result<()> {
-    let (uid, gid) = account(name)?;
-    let home = home(name);
-    // An account of an earlier installation had another number.
-    if fs::symlink_metadata(&home).is_ok_and(|found| found.uid() != 0 && found.uid() != uid) {
-        remove_tree(&home)?;
-    }
-    directory(Path::new(HOMES), 0o755, (0, 0))?;
-    directory(&home, 0o700, (uid, gid))?;
-    let home = home
-        .to_str()
-        .ok_or_else(|| Error::malformed("service home directory"))?;
-    let user = format!("/Users/{name}");
-    tool(
-        "/usr/bin/dscl",
-        [".", "-create", &user, "NFSHomeDirectory", home],
-    )?;
-    tool("/usr/bin/dscacheutil", ["-flushcache"])
-}
-
-/// Delete what the container of a removed account left. It holds temporary files only, so one that
-/// macOS keeps stops no removal.
+/// Delete the container that macOS made for the starter of a removed account. launchd starts it as
+/// root, so it is among root's. It holds nothing of ours, and one that macOS keeps stops no removal.
 pub(super) fn forget(name: &str) {
-    if let Err(error) = remove_tree(&home(name)) {
+    let container =
+        Path::new("/private/var/root/Library/Containers").join(format!("org.ratatoskr.{name}"));
+    if let Err(error) = remove_tree(&container) {
         eprintln!(
-            "rtkd: macOS keeps the container of the removed account {name} ({error}); delete {HOMES} in the Finder"
+            "rtkd: macOS keeps the empty container of the removed account {name} ({error}); delete {} in the Finder",
+            container.display()
         );
     }
-    let _ = fs::remove_dir(HOMES);
 }

@@ -204,6 +204,7 @@ impl Custodian {
             .await?;
         match named {
             Some(key) => Ok(self.newest_key(key)),
+            None if self.feed_is_own() => Err(Outcome::PolicyInputStale.into()),
             None => self
                 .feed_key()?
                 .ok_or_else(|| Outcome::PolicyInputStale.into()),

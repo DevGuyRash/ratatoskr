@@ -8,7 +8,8 @@ use crate::{
     service::{Installation, Service},
 };
 use rtk_crypto::{VerifyingKey, X25519Public};
-use rtk_custodian::{backup::HeldSecret, protocol::IngestAnswer};
+use rtk_custodian::{Custodian, backup::HeldSecret, protocol::IngestAnswer};
+use rtk_env::log::{Step, note};
 use rtk_identity::{BackupKeyBinding, RecoveryKeyRotation};
 use rtk_ipc::AuthenticatedStream;
 use rtk_proto::{CustodyBackup, Signed};
@@ -16,6 +17,7 @@ use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
+    path::Path,
     sync::Mutex,
 };
 use zeroize::Zeroizing;
@@ -51,6 +53,32 @@ pub(super) struct Administered {
     pub updating: Mutex<()>,
 }
 
+fn save(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&encode(value)?)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(name)).map_err(|e| e.error)?;
+    rtk_crypto::private_fs::sync_directory(directory)?;
+    Ok(())
+}
+
+/// The key that the service told first for the broker it runs itself.
+const OWN_BROKER: &str = "own-broker.rce";
+fn own_broker(service: Service) -> Result<Option<VerifyingKey>> {
+    match std::fs::read(service.custodian_state().join(OWN_BROKER)) {
+        Ok(bytes) => decode(&bytes).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+/// At the start of a custodian whose administrator named no broker.
+pub(super) fn pin_own_broker(service: Service, custodian: &Custodian) -> Result<()> {
+    match own_broker(service)? {
+        Some(key) => custodian.pin_own_feed(key).map_err(super::domain),
+        None => Ok(()),
+    }
+}
+
 impl Administered {
     /// What the installation says now: an administrator may have given the operator's account more
     /// power since this custodian started.
@@ -58,9 +86,38 @@ impl Administered {
         crate::service::Installation::load().is_ok_and(|installation| installation.agents_apart())
     }
 
-    /// Whether an administrator pinned the broker whose feed of revocations counts.
-    pub fn names_broker(&self) -> Result<bool> {
-        Ok(crate::service::feed_broker(self.service)?.is_some())
+    /// Who named the broker whose feed of revocations counts.
+    pub fn feed_named_by(&self) -> Result<Option<super::FeedNamedBy>> {
+        Ok(if crate::service::feed_broker(self.service)?.is_some() {
+            Some(super::FeedNamedBy::Administrator)
+        } else {
+            own_broker(self.service)?.map(|_| super::FeedNamedBy::Service)
+        })
+    }
+
+    /// The service's word on the broker it runs itself. The first key told stays, also through a
+    /// restart: another counts only after that broker's own signed change, or once an administrator
+    /// names one.
+    pub fn take_own_broker(&self, custodian: &Custodian, key: VerifyingKey) -> Result<()> {
+        let _guard = self
+            .updating
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::service::feed_broker(self.service)?.is_some() {
+            return Err(Error::denied(
+                "an administrator names this custodian's broker",
+            ));
+        }
+        if own_broker(self.service)?.is_none() {
+            save(&self.service.custodian_state(), OWN_BROKER, &key)?;
+            note!(
+                Info,
+                Step::Custodian,
+                "took the key of the service's own broker, on the service's word"
+            );
+        }
+        pin_own_broker(self.service, custodian)?;
+        custodian.pin_own_feed(key).map_err(super::domain)
     }
 
     fn read(&self) -> Result<Option<Pin>> {
@@ -72,14 +129,7 @@ impl Administered {
     }
 
     fn save(&self, pin: &Pin) -> Result<()> {
-        let directory = self.service.custodian_state();
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(&encode(pin)?)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join("backup-signer.rce"))
-            .map_err(|e| e.error)?;
-        rtk_crypto::private_fs::sync_directory(directory)?;
-        Ok(())
+        save(&self.service.custodian_state(), "backup-signer.rce", pin)
     }
 
     fn compare(&self, signer: VerifyingKey, binding: Signed<BackupKeyBinding>) -> Result<()> {
