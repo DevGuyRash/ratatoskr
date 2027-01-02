@@ -481,7 +481,7 @@ impl Endpoint {
                 SdkError::Outcome(Outcome::NotVisible) => SdkError::Outcome(Outcome::NotFound),
                 other => other,
             })?;
-            let own = held.header.statement.sender_device == ctx.inner.device;
+            let own = crate::receive::ours(ctx, &held.header)?;
             let roles = held
                 .roles
                 .as_ref()

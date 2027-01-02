@@ -498,15 +498,16 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         let ReceiptSubject::Message(message) = receipt.statement.subject() else {
             continue;
         };
-        let own = receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
-            held.reference() == *message
-                && held.header.statement.sender_device == ctx.inner.device
-                && matches!(
-                    held.status,
-                    receive::MessageStatus::Own | receive::MessageStatus::Burned
-                )
-        });
-        if !own {
+        let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+            continue;
+        };
+        if held.reference() != *message
+            || !matches!(
+                held.status,
+                receive::MessageStatus::Own | receive::MessageStatus::Burned
+            )
+            || !receive::ours(ctx, &held.header)?
+        {
             continue;
         }
         let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {

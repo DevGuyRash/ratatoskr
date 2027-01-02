@@ -1057,7 +1057,7 @@ fn record_hide(
     };
     retire_later(ctx.tx, message)?;
     let held = receive::held(ctx.tx, message)?;
-    if held.has_content() && held.sender != ctx.principal()? {
+    if held.has_content() && !receive::ours(ctx, &held.header)? {
         let receipt = rtk_proto::Receipt::new(
             ReceiptKind::Burned,
             rtk_proto::ReceiptSubject::Message(message),
@@ -1082,7 +1082,7 @@ fn burned(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Outcome> {
     let header = &held.header.statement;
     let never_came = held.sender_certificate.is_none()
         && held.refused_at.is_none()
-        && header.sender_device != ctx.inner.device
+        && !receive::ours(ctx, &held.header)?
         && crate::ops::addressed(
             ctx.tx,
             &space::load(ctx.tx, header.space)?,
