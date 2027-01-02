@@ -79,7 +79,6 @@ serde.workspace = true
 serde_bytes.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-tracing.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 rusqlite.workspace = true

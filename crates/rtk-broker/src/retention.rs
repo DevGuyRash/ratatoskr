@@ -1,5 +1,6 @@
 //! Broker deadline recovery, sequenced time/ceiling burns and retained trigger proofs (PRD §8.1, §8.3–§8.6).
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_retention::{
     copy::RecipientCopy,
     policy::{BurnCause, BurnDecision, Envelope, TriggerFacts},
@@ -37,16 +38,44 @@ where
             continue;
         }
         if let Err(error) = crate::partner_hook::recover(shared, space).await {
-            tracing::warn!(%space,%error,"owners of webhooks at a partner deferred");
+            note!(
+                Warn,
+                Step::Maintenance,
+                "owners of webhooks at a partner deferred",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
-            tracing::warn!(%space,%error,"member transport recovery deferred");
+            note!(
+                Warn,
+                Step::Maintenance,
+                "member transport recovery deferred",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
         if let Err(error) = crate::ingest_hook::recover(shared, space).await {
-            tracing::warn!(%space,%error,"ingest recovery deferred");
+            note!(
+                Warn,
+                Step::Maintenance,
+                "ingest recovery deferred",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
         if let Err(error) = crate::ping_hook::recover(shared, space).await {
-            tracing::warn!(%space,%error,"ping recovery deferred");
+            note!(
+                Warn,
+                Step::Maintenance,
+                "ping recovery deferred",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     }
     let worker = shared.clone();
@@ -176,7 +205,14 @@ where
     J: JournalStore + Clone + 'static,
 {
     let outcome = rtk_types::HasOutcome::outcome(error);
-    tracing::warn!(%space, %outcome, "retention maintenance refused");
+    note!(
+        Warn,
+        Step::Maintenance,
+        "retention maintenance refused",
+        space,
+        outcome,
+        development_detail = rtk_env::log::causes(error)
+    );
     // A deposed sequencer leaves maintenance to its successor; transient load/store
     // failures retain a deadline instead of losing the only dormant-space wakeup.
     if outcome != Outcome::Fenced {

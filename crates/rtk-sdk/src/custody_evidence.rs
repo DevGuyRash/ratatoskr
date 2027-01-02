@@ -674,6 +674,19 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
         .is_none_or(|head| head.anchor != signed || !head.members.keys().eq(members.iter())))
 }
 
+/// The spaces with work, and a word in the log where they could not be read.
+fn readable<T: Default>(found: Result<T>) -> T {
+    found.unwrap_or_else(|error| {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Worker,
+            "which spaces need their grants or pages kept could not be read",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
+        T::default()
+    })
+}
+
 /// A page names grants or a control that this device cannot show.
 pub(crate) struct Unknown;
 
@@ -699,14 +712,26 @@ impl crate::BrokerClient {
                 self.align_rights().await;
                 aligned = tokio::time::Instant::now();
             }
-            for space in self.grants_due().await.unwrap_or_default() {
+            for space in readable(self.grants_due().await) {
                 if let Err(error) = self.endpoint.align_broker_rights(self, space).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published yet");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Worker,
+                        "grants not published yet",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
-            for space in self.pages_due().await.unwrap_or_default() {
+            for space in readable(self.pages_due().await) {
                 if let Err(error) = self.keep_page(space).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "no page kept for a move of the space");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Worker,
+                        "no page kept for a move of the space",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             // A right can also run out by itself.

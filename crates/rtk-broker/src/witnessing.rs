@@ -1,5 +1,6 @@
 //! Periodic journal-head witnessing, independent retention and peer mirrors (PRD §19).
 use crate::{BrokerError, BrokerResult};
+use rtk_env::log::{Step, note};
 use rtk_kt::{CheckpointNote, JournalKind, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome};
@@ -229,7 +230,7 @@ where
     let checkpoint = checkpoint.log_only(log_key)?;
     let mut combined = checkpoint.clone();
     let mut signed = std::collections::BTreeSet::new();
-    for witness in &policy.witnesses {
+    for (index, witness) in policy.witnesses.iter().enumerate() {
         running()?;
         if signed.contains(&witness.public_key.to_bytes()) {
             continue;
@@ -244,6 +245,12 @@ where
         let old = match old {
             Ok(response) if response.status == http::StatusCode::OK => {
                 let Ok(note) = CheckpointNote::from_note(response.body.to_vec()) else {
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "a witness answers with no checkpoint; it does not count",
+                        witness = index
+                    );
                     continue;
                 };
                 // The last head may predate a key change. The witness's
@@ -259,6 +266,12 @@ where
                             )
                             .is_none())
                 {
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "a witness holds a checkpoint of another log or key; it does not count",
+                        witness = index
+                    );
                     continue;
                 }
                 note.head().clone()
@@ -277,15 +290,51 @@ where
                 running()?;
                 if !matches!(request(network, &format!("{endpoint}/register"), registration).await, Ok(response) if response.status == http::StatusCode::OK)
                 {
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "a witness does not register the log; it does not count",
+                        witness = index
+                    );
                     continue;
                 }
                 LogHead::empty(checkpoint.head().origin.clone())?
             }
-            _ => continue,
+            Ok(response) => {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a witness refuses to show its checkpoint; it does not count",
+                    witness = index,
+                    status = response.status.as_u16()
+                );
+                continue;
+            }
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a witness is not reached; it does not count",
+                    witness = index,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
         };
         let old_size = old.size;
-        let Ok(proof) = consistency(old).await else {
-            continue;
+        let proof = match consistency(old).await {
+            Ok(proof) => proof,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "the log does not prove its growth to a witness; it does not count",
+                    witness = index,
+                    size = old_size,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
         };
         let body = rtk_kt::AddCheckpointRequest {
             old_size,
@@ -296,14 +345,36 @@ where
         running()?;
         let response = match request(network, &format!("{endpoint}/add-checkpoint"), body).await {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a witness does not answer a new checkpoint; it does not count",
+                    witness = index,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
         };
         if response.status != http::StatusCode::OK {
+            note!(
+                Warn,
+                Step::Journal,
+                "a witness refuses a new checkpoint; it does not count",
+                witness = index,
+                status = response.status.as_u16()
+            );
             continue;
         }
         let mut bytes = checkpoint.as_bytes().to_vec();
         bytes.extend_from_slice(&response.body);
         let Ok(observed) = CheckpointNote::from_note(bytes) else {
+            note!(
+                Warn,
+                Step::Journal,
+                "a witness answers with no signature; it does not count",
+                witness = index
+            );
             continue;
         };
         if let Some(signature) =
@@ -311,6 +382,13 @@ where
         {
             combined = combined.with_signature(signature.clone())?;
             signed.insert(witness.public_key.to_bytes());
+        } else {
+            note!(
+                Warn,
+                Step::Journal,
+                "a witness has no timely signature of its key on the checkpoint; it does not count",
+                witness = index
+            );
         }
     }
     rtk_kt::evaluate_freshness(
@@ -655,7 +733,12 @@ impl Publisher {
             federation.mirror_heads();
         }
         if let Err(error) = self.witness_keys(shared).await {
-            tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+            note!(
+                Warn,
+                Step::Journal,
+                "KT witnessing unavailable",
+                outcome = error.outcome()
+            );
         }
         Ok(retained)
     }
@@ -766,7 +849,7 @@ where
                     if let Err(error) = publisher.witness_keys(&owner).await
                         && !owner.cancel.is_cancelled()
                     {
-                        tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+                        note!(Warn, Step::Journal, "KT witnessing unavailable", outcome = error.outcome());
                     }
                     continue;
                 }
@@ -782,7 +865,7 @@ where
                     |old| std::future::ready(local.consistency(&old)),
                 ).await.and_then(|note| owner.operator.publish(note));
                 if let Err(error) = result {
-                    tracing::warn!(outcome = %error.outcome(), "operator statement witnessing unavailable");
+                    note!(Warn, Step::Journal, "operator statement witnessing unavailable", outcome = error.outcome());
                 }
             }
             // The collector checks shutdown between pages. Never detach an in-flight write.
@@ -799,7 +882,7 @@ where
                 break;
             }
             if let Err(error) = result {
-                tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable");
+                note!(Warn, Step::Journal, "journal witnessing unavailable", outcome = error.outcome());
             }
         }
     });

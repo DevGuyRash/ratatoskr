@@ -194,6 +194,12 @@ impl Clone for SigningKey {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VerifyingKey(ed25519_dalek::VerifyingKey);
 
+impl rtk_types::BrokerKey for VerifyingKey {
+    fn digest(&self) -> [u8; 32] {
+        crate::sha256(&self.to_bytes())
+    }
+}
+
 impl VerifyingKey {
     /// Parse a public key, refusing encodings that are not valid curve points.
     pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, CryptoError> {

@@ -402,7 +402,12 @@ async fn carry(
     if crate::identity::maintain(runtime).await.is_err()
         && let Err(error) = crate::identity::maintain(runtime).await
     {
-        tracing::warn!(target: "rtk_service", %error, "the controllers' new class waits for the next maintenance round");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "the controllers' new class waits for the next maintenance round",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     rtk_env::log::note!(
         Info,

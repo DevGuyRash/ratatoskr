@@ -274,8 +274,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     sender_daemon.stop();
     // Startup reads the signed burn head while the old server still has the suffix.
     erin_daemon.stop();
-    let warnings = erin.disk.path().join("daemon-warnings");
-    let erin_daemon = erin.daemon_with_stderr(std::fs::File::create(&warnings).unwrap().into());
+    let erin_daemon = erin.daemon();
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
     let (_absent, absent_daemon, absent_id, _) = old.enroll_person();
@@ -449,14 +448,17 @@ fn a_server_comes_back_after_its_machine_is_lost() {
             .find(|loss| loss["scope"] == "space")
             .cloned()
     });
+    let logged = rtk_crypto::log::read(
+        rtk_crypto::log::PRIVATE,
+        &rtk_testkit::test_logs(),
+        Default::default(),
+    )
+    .unwrap();
     assert!(
-        std::fs::read_to_string(warnings)
-            .unwrap()
-            .lines()
-            .any(
-                |line| line.contains("broker-record-regressed: shorter signed burn coverage")
-                    && line.contains(&shortened)
-            ),
+        logged.iter().any(|row| {
+            row["sentence"] == "broker-record-regressed: shorter signed burn coverage"
+                && row["fields"]["space"] == shortened
+        }),
         "no shorter signed head for {shortened}"
     );
     let end = loss["broker"].as_u64().unwrap();

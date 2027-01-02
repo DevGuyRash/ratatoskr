@@ -323,7 +323,7 @@ pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 #[doc(hidden)]
-pub use store::watch_decodes;
+pub use store::{Work, watch_work};
 mod trust;
 mod verification;
 mod who;

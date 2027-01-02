@@ -540,10 +540,18 @@ impl BrokerClient {
                     Ok(spaces)
                 })
                 .await;
-            if let Ok(spaces) = pending
-                && !spaces.is_empty()
-            {
-                let _ = self.synchronize_burns_in(spaces).await;
+            let refreshed = match pending {
+                Ok(spaces) if spaces.is_empty() => Ok(()),
+                Ok(spaces) => self.synchronize_burns_in(spaces).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = refreshed {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Journal,
+                    "the burns of quoted messages could not be read",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
             tokio::select! {
                 () = self.endpoint.inner.quote_sync.notified() => {}
@@ -969,8 +977,14 @@ impl BrokerClient {
                 .await?
                 .map_err(SdkError::Outcome)?;
             if let Some(loss) = loss {
-                tracing::warn!(target: "rtk_sdk", %space, held = loss.held, broker = loss.broker,
-                    "broker-record-regressed: shorter signed burn coverage");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Journal,
+                    "broker-record-regressed: shorter signed burn coverage",
+                    space,
+                    held = loss.held,
+                    shown = loss.broker
+                );
                 if let Some(status) = self.status_tx.upgrade() {
                     crate::client::publish_regression(&status, space, loss);
                 }

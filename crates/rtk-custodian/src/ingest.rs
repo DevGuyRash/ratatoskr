@@ -549,7 +549,12 @@ impl Custodian {
                 ) {
                     return error;
                 }
-                tracing::warn!(outcome = %error.outcome, "an issued credential was not kept");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "an issued credential was not kept",
+                    outcome = error.outcome
+                );
                 Error::unknown("a credential was issued and is not held here")
             })
     }

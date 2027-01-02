@@ -446,7 +446,12 @@ where
         {
             // Whoever replaced the root and its authority key pins them at each server by hand, and
             // a server that was left out refuses every member who has them.
-            tracing::warn!(org = %presented.org, "a device was certified with an authority key this server does not know: if the organization replaced its root, install the new one here with `rtkd org-root install --anchor <file>` and restart");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Authentication,
+                "a device was certified with an authority key this server does not know: if the organization replaced its root, install the new one here with `rtkd org-root install --anchor <file>` and restart",
+                org = presented.org
+            );
             return Ok(());
         }
         let now = self.now();

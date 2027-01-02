@@ -27,6 +27,11 @@ macro_rules! fields {
             Timestamp { unix_ms: u64 },
             Seq { seq: u64 },
             Generation { generation: u64 },
+            Broker {
+                #[serde(serialize_with = "hex")]
+                broker: BrokerId,
+            },
+            Absent,
             $($number($primitive),)*
         }
         $(impl Field for $primitive {
@@ -44,11 +49,28 @@ fields!(
     Param, Step, OpClass, EffectClass, E3Stance, WakeLevel, Discoverability, Confidentiality,
     EnforcementClass, CustodianClass, ControllerSeparation, DelegateClass, WakeTier,
     ReachClass, LinkLevel, MraClass, ClientClass, SecretKind, ConfidentialityLabel,
-    EvidenceStatus, MeterAxis, UnknownReason, WakeReason, SecretUseDeniedReason;
+    EvidenceStatus, MeterAxis, UnknownReason, WakeReason, SecretUseDeniedReason,
+    Contradiction, X2Withheld, SandboxLayer;
     Bool(bool), I8(i8), I16(i16), I32(i32), I64(i64), I128(i128), Size(isize),
     U8(u8), U16(u16), U32(u32), U64(u64), U128(u128), Usize(usize), F32(f32), F64(f64),
 );
 
+/// The form in which operators see and configure a broker's identifier.
+fn hex<S: serde::Serializer>(broker: &BrokerId, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&data_encoding::HEXLOWER.encode_display(broker.as_bytes()))
+}
+
+impl Field for BrokerId {
+    fn value(&self) -> Value {
+        Value::Broker { broker: *self }
+    }
+}
+/// An entry names only what is there.
+impl<T: Field> Field for Option<T> {
+    fn value(&self) -> Value {
+        self.as_ref().map_or(Value::Absent, Field::value)
+    }
+}
 impl Field for Outcome {
     fn value(&self) -> Value {
         Value::Outcome(self.diagnostic_name())
@@ -90,6 +112,7 @@ impl Entry<'_> {
     pub fn field(&mut self, name: &'static str, field: &impl Field) {
         match field.value() {
             Value::Outcome(value) if name == "outcome" => self.0.outcome = Some(value),
+            Value::Absent => {}
             value => {
                 self.0.fields.insert(name, value);
             }

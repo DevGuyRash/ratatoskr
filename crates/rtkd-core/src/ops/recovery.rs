@@ -1303,7 +1303,13 @@ pub(super) async fn confirm(
             .propose_reinitialization(space, None, Vec::new(), template)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "recovery proposal unavailable after acknowledgment");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Control,
+                "recovery proposal unavailable after acknowledgment",
+                space,
+                outcome = error.outcome()
+            );
         }
     }
     crate::api::completed(
@@ -1530,6 +1536,19 @@ async fn make_late(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Resu
     }
 }
 
+/// The spaces with work, and a word in the log where they could not be read.
+fn late<T: Default>(found: rtk_sdk::Result<T>) -> T {
+    found.unwrap_or_else(|error| {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Control,
+            "what is still to do after a move could not be read",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
+        T::default()
+    })
+}
+
 /// Make in the background what counts and nobody made yet, as long as the daemon runs.
 pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -1539,7 +1558,7 @@ pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>)
         let Ok(runtime) = context.endpoint() else {
             continue;
         };
-        for space in runtime.endpoint().tell_late().await.unwrap_or_default() {
+        for space in late(runtime.endpoint().tell_late().await) {
             match runtime.sequencer_for(space).await {
                 Ok(client) => client.flush(),
                 Err(error) => rtk_env::log::note!(
@@ -1551,9 +1570,15 @@ pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>)
                 ),
             }
         }
-        for space in runtime.endpoint().late_due().await.unwrap_or_default() {
+        for space in late(runtime.endpoint().late_due().await) {
             if let Err(error) = make_late(&runtime, space).await {
-                tracing::debug!(outcome = %error.outcome(), "late restrictions deferred");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Control,
+                    "late restrictions deferred",
+                    space,
+                    outcome = error.outcome()
+                );
             }
         }
     }

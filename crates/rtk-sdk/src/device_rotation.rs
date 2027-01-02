@@ -219,7 +219,13 @@ pub(crate) fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             if !crate::receive::item_error(&error) {
                 return Err(error);
             }
-            tracing::info!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a device-key rotation step waits");
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "a device-key rotation step waits",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
             Ok(())
         }
     }
@@ -566,7 +572,7 @@ impl Endpoint {
         self.inner.replace_keys(next);
         self.run_changed(|ctx| ctx.tx.delete(kind::SINGLETON, PENDING))
             .await?;
-        tracing::info!(target: "rtk_sdk", "device key rotated");
+        rtk_env::log::note!(Info, rtk_env::log::Step::Admission, "device key rotated");
         Ok(())
     }
 

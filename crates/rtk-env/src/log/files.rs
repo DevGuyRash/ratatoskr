@@ -219,7 +219,7 @@ fn mentions(value: &Value, id: &str) -> bool {
         return false;
     };
     object.iter().any(|(key, v)| match key.as_str() {
-        "header_digest" | "space" => v.as_str() == Some(id),
+        "header_digest" | "space" | "broker" => v.as_str() == Some(id),
         "seq" | "generation" => id.split_once(':').is_some_and(|(kind, number)| {
             kind == key && v.as_u64().is_some_and(|n| number.parse() == Ok(n))
         }),
