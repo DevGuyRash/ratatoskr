@@ -3611,6 +3611,40 @@ pub fn envelope_frame(
     }
 }
 
+pub async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
+    upload_ciphertext(a, space).await.ciphertext_hash
+}
+
+pub async fn upload_ciphertext(
+    a: &mut Client,
+    space: rtk_types::SpaceId,
+) -> rtk_crypto::SealedAttachment {
+    let (chunks, file) =
+        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
+    let blob = file.ciphertext_hash;
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobPut {
+            cards: None,
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        })
+        .await,
+    )
+    .unwrap();
+    file
+}
+
 pub async fn attach(
     client: &mut Client,
     send: &mut rtk_proto::SendMessage,

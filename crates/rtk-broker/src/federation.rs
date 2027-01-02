@@ -1038,6 +1038,16 @@ impl Federation {
         keys
     }
 
+    /// Whether `org` is a partner's and no peer that speaks for it is linked.
+    pub(crate) fn is_cut_off(&self, org: OrgId) -> bool {
+        let peers = self.peers.keys();
+        let mut links = peers
+            .filter(|peer| self.speaks_for(**peer, org))
+            .map(|peer| self.is_linked(*peer))
+            .peekable();
+        links.peek().is_some() && !links.any(|linked| linked)
+    }
+
     /// The peer that homes `org`, if any.
     pub(crate) fn home_of(&self, org: OrgId) -> Option<BrokerId> {
         self.peers

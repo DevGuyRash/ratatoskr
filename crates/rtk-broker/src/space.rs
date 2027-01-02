@@ -3132,6 +3132,7 @@ where
         let mut tx = self.begin(lease).await?;
         let state = self.sync(&mut tx).await?;
         self.member(&caller)?;
+        let quorum = self.succession_quorum();
         // Older stores without the watermark require a fully caught-up issuer.
         let head = tx
             .get(StateTable::Registers, grant_head_key())
@@ -3139,10 +3140,70 @@ where
             .map(|bytes| decode::<Seq>(&bytes))
             .transpose()?
             .unwrap_or(Seq(state.next_seq.0.saturating_sub(1)));
-        self.machine(lease, state.next_seq)?
-            .check_grant(applied, head)?;
+        let mut machine = self.machine(lease, state.next_seq)?;
+        machine.set_quorum(quorum);
+        machine.check_grant(applied, head)?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether enough of those who can appoint a successor are on this side of a partition between
+    /// organizations. If they aren't, the others may have appointed one already, so this server issues
+    /// no claim and no grant until it hears from them again (§18.4). Messages go on: what came after the
+    /// agreed position is not part of the history then.
+    fn succession_quorum(&self) -> QuorumStatus {
+        let Some(plan) = self.policy.succession.as_ref() else {
+            return QuorumStatus::Established;
+        };
+        let Ok((named, required)) = plan
+            .quorum(&self.policy.lock)
+            .map_err(|_| ())
+            .and_then(|quorum| quorum.required().map_err(|_| ()))
+        else {
+            // Nobody can appoint a successor by such a rule.
+            return QuorumStatus::Established;
+        };
+        // The k is published with the rule. Who votes are those who hold the right now (§12.2).
+        let voters: BTreeSet<_> = if plan.group.is_some() {
+            let members = self.roster.members.values().map(|entry| entry.principal);
+            members
+                .filter(|principal| holds(&self.rights_of(*principal), rights::ADMIN))
+                .collect()
+        } else {
+            named
+        };
+        if voters.len() < required {
+            return QuorumStatus::Established;
+        }
+        let reached = voters.iter().filter(|voter| self.is_reached(**voter));
+        let reached = reached.count();
+        if reached >= required {
+            return QuorumStatus::Established;
+        }
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "too few of those who can appoint a successor are in reach for claims and grants",
+            reached,
+            required
+        );
+        QuorumStatus::Lost
+    }
+
+    /// Whether the server that homes `principal` is this one or linked to it. Somebody whose server is
+    /// this one counts also when they are away: no other server speaks for them.
+    fn is_reached(&self, principal: PrincipalId) -> bool {
+        let (Some(federation), Some(org)) = (&self.shared.federation, self.partner_org(principal))
+        else {
+            return true;
+        };
+        // In a cluster the partner can be linked to another of its servers than this one, which
+        // passes on the sessions of the partner's people.
+        !federation.is_cut_off(org)
+            || self
+                .roster
+                .devices_of(principal)
+                .any(|device| self.shared.hub.is_online((principal, device)))
     }
 
     async fn require_open_at(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
@@ -4942,7 +5003,7 @@ where
             eligible,
             record.declined.clone(),
         )?;
-        coordinator.set_quorum(QuorumStatus::Established);
+        coordinator.set_quorum(self.succession_quorum());
         if lease.as_millis() > self.shared.limits.claim_lease_ms {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }

@@ -16,7 +16,7 @@ Anybody can read the signed changes and the log's head at `GET /v1/kt/key-change
 
 ## Partners
 
-A server files what it knows of a partner under the oldest key it met the partner by, so a change moves nothing. What it followed is kept in `peer-heads/partner-keys.rce`. The greeting between two servers carries each one's changes, and a partner that was away catches up over several at once. A second change away from the same key is refused with `fenced`. Where the partner's organization has independent witnesses, the log's head has to confirm the change.
+A server files what it knows of a partner under the oldest key it met the partner by, so a change moves nothing. What it followed is kept in `peer-heads/partner-keys.rce`. The greeting between two servers carries each one's changes, and a partner that was away catches up over several at once. A second change away from the same key is refused with `fenced`. Where the partner's organization has independent witnesses, the log's head has to confirm the change. A request can name a parent that was ordered under an earlier key of another server. Its proof then also carries what the parent's server signed with the present key to say that the position is older than the change. Without that it is refused.
 
 ## A server that members appointed
 

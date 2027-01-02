@@ -342,6 +342,13 @@ impl Route {
         let id = BrokerId::from_key(&self.sequencer);
         let home = BrokerId::from_key(&self.home);
         let origin = self.origin.as_deref().unwrap_or("");
+        let shared = !self.others.is_empty() || !self.forwarders.is_empty();
+        // The lines on a server of the space's own don't say what the partners' servers see.
+        if shared && (self.dedicated || self.appointed) {
+            lines.push(format!(
+                "You share this space with another organization. {PARTNER_EXPOSURE} {GUEST_ROUTE}"
+            ));
+        }
         if self.dedicated {
             let role = if self.appointed {
                 "Member-appointed replacement"
@@ -367,8 +374,7 @@ impl Route {
                 "Your home broker {home:?} is retired from this space."
             ));
         } else {
-            if self.home != self.sequencer || !self.others.is_empty() || !self.forwarders.is_empty()
-            {
+            if self.home != self.sequencer || shared {
                 lines.push(exposure(self.home != self.sequencer, id));
             }
             let role = if self.home == self.sequencer {

@@ -2642,6 +2642,10 @@ async fn colleague_invitation() {
     let host = &alice.member.endpoint;
     let label = host.space_info(space).await.unwrap().label_text;
     assert!(label.contains("Member home broker"), "control: {label}");
+    assert!(
+        label.contains(rtk_sdk::PARTNER_EXPOSURE),
+        "the space itself says who sees what of it: {label}"
+    );
     let invitation = host.invite(space, dora.member.principal).await.unwrap();
     let endpoint = &dora.member.endpoint;
     let decision = endpoint.consider_invitation(invitation).await.unwrap();
