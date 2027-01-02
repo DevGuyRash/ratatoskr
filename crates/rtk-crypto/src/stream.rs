@@ -7,11 +7,8 @@
 //! truncating chunks fails authentication. The message body carries the key and the SHA-256 of
 //! the concatenated ciphertext chunks; the broker stores only the chunks.
 
+use aead_stream::{DecryptorBE32, EncryptorBE32, NewStream, StreamBE32, StreamPrimitive};
 use chacha20poly1305::ChaCha20Poly1305;
-use chacha20poly1305::aead::generic_array::GenericArray;
-use chacha20poly1305::aead::stream::{
-    DecryptorBE32, EncryptorBE32, NewStream, StreamBE32, StreamPrimitive,
-};
 use zeroize::Zeroizing;
 
 use crate::aead::AEAD_TAG_LEN;
@@ -46,9 +43,9 @@ pub struct SealedAttachment {
     pub ciphertext_hash: [u8; 32],
 }
 
-fn stream_nonce() -> GenericArray<u8, chacha20poly1305::aead::consts::U7> {
+fn stream_nonce() -> aead_stream::Nonce<ChaCha20Poly1305, StreamBE32<ChaCha20Poly1305>> {
     // The key is single-use, so the STREAM nonce prefix is fixed, as in `age`.
-    GenericArray::default()
+    Default::default()
 }
 
 /// Seals one attachment, chunk by chunk.

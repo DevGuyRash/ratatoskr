@@ -114,7 +114,7 @@ impl DropBox {
     /// What `depositor` sends to put `value` into this secret box.
     fn secret(&self, depositor: &Identity, value: &[u8]) -> Vec<u8> {
         let receiver = self.declaration.receiver.as_ref().unwrap();
-        let key: age::x25519::Recipient = receiver.age_recipient.parse().unwrap();
+        let key: rtk_crypto::ClassicAgeRecipient = receiver.age_recipient.parse().unwrap();
         let ciphertext = age::encrypt(&key, value).unwrap();
         let deposit =
             Deposit::from_custodian(&self.declaration, depositor.principal, ciphertext).unwrap();

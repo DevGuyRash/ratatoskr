@@ -52,7 +52,7 @@ async fn waiting_secrets(
     space: SpaceId,
     count: usize,
 ) -> (LinkId, Vec<SecretDeposit>) {
-    let custodian = age::x25519::Identity::generate().to_public();
+    let custodian = rtk_crypto::classic_age_identity().to_public();
     let input = LinkCreate {
         space,
         level: LinkLevel::L1,

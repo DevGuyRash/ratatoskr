@@ -1,6 +1,5 @@
 //! `xtask layouts` accepts exactly the changes after which a build reads what the release wrote.
 
-use std::collections::BTreeMap;
 use xtask::layouts::{self, Change, Layouts};
 use xtask::workspace;
 
@@ -203,25 +202,74 @@ fn the_predicate_must_omit_the_default_and_both_must_stay_the_same() {
 }
 
 #[test]
-fn an_exception_is_for_one_change_only() {
-    let accepted = BTreeMap::from([(
-        "lib.rs rtk-example::Record.at: Timestamp -> u64".to_owned(),
-        "never stored".to_owned(),
-    )]);
-    let judge = |fields| layouts::judge(&changes(RELEASED, &with(fields, STATE)), &accepted);
-    assert!(judge("name: String, at: u64").is_empty());
-    assert!(!judge("name: String, at: u32").is_empty());
-    assert!(!judge("name: String").is_empty());
-    assert!(!judge(RECORD).is_empty());
-    let found = changes(RELEASED, &with("name: String, at: u64", STATE));
-    let location_only = BTreeMap::from([(
-        "rtk-example::Record.at".to_owned(),
-        "never stored".to_owned(),
-    )]);
-    assert!(!layouts::judge(&found, &location_only).is_empty());
-    let mut blank = accepted;
-    blank.values_mut().next().unwrap().clear();
-    assert!(!layouts::judge(&found, &blank).is_empty());
+fn manual_codecs_aliases_callbacks_and_macro_inputs_are_pinned() {
+    for (source, before, after) in [
+        (
+            "type Tag = u8; #[derive(Serialize)] struct File(Tag);",
+            "u8",
+            "u16",
+        ),
+        (
+            "impl Serialize for Token { fn serialize(&self) { put(1) } }",
+            "put(1)",
+            "put(2)",
+        ),
+        (
+            "impl<'de> Deserialize<'de> for Token { fn deserialize() { read(1) } }",
+            "read(1)",
+            "read(2)",
+        ),
+        (
+            "#[derive(Serialize, Deserialize)] struct Item(u8);",
+            ", Deserialize",
+            "",
+        ),
+        (
+            r#"#[derive(Serialize)] struct Item { #[serde(skip_serializing_if="blank")] n: u8 } fn blank(n: &u8) -> bool { *n == 0 }"#,
+            "== 0",
+            "== 1",
+        ),
+        (
+            "macro_rules! row { ($n:ident) => { #[derive(Serialize)] struct $n(u8); } } row!(First);",
+            "First",
+            "Other",
+        ),
+        (
+            "macro_rules! row { ($n:ident) => { #[derive(Serialize)] struct $n(u8); } } row!(First);",
+            "u8",
+            "u32",
+        ),
+    ] {
+        assert!(changes(source, source).is_empty(), "{source}");
+        assert!(
+            !changes(source, &source.replace(before, after)).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn published_steps_are_append_only_and_a_new_representation_can_coexist() {
+    let source = r#"const PRIMARY_STEPS: &[&str] = &["first","second"];"#;
+    for bad in [
+        r#"&["first"]"#,
+        r#"&["second","first"]"#,
+        r#"&["first","different"]"#,
+    ] {
+        let now = format!("const PRIMARY_STEPS: &[&str] = {bad};");
+        assert!(!changes(source, &now).is_empty());
+    }
+    assert!(
+        changes(
+            source,
+            r#"const PRIMARY_STEPS: &[&str] = &["first","second","third"];"#
+        )
+        .is_empty()
+    );
+    let v1 = "#[derive(Serialize,Deserialize)] enum Value { Days(u64) }";
+    let v2 = "#[derive(Serialize,Deserialize)] enum Value { Days(u64), Millis(u64) }";
+    assert!(changes(v1, v2).is_empty());
+    assert!(!changes(v1, &v2.replace("Days(u64), ", "")).is_empty());
 }
 
 /// The gate itself: this tree reads what the last release wrote.

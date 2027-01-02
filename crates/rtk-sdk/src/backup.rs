@@ -91,6 +91,8 @@ pub struct CreatedBackup {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEnvelope {
+    /// Authenticated together with the plan and every key wrap.
+    pub format: rtk_codec::FormatV1,
     pub plan: BackupPlan,
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
@@ -208,7 +210,10 @@ impl RestoredBackup {
     }
 }
 fn bound(envelope: &BackupEnvelope) -> Result<Vec<u8>> {
-    Ok(rtk_codec::to_vec(&envelope.plan)?)
+    backup_aad(envelope.format, &envelope.plan)
+}
+fn backup_aad(format: rtk_codec::FormatV1, plan: &BackupPlan) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(format, plan))?)
 }
 fn decode(
     envelope: BackupEnvelope,
@@ -1161,7 +1166,8 @@ fn seal_backup(
 ) -> Result<BackupEnvelope> {
     let key = AeadKey::generate(rng);
     let nonce = AeadNonce::random(rng);
-    let aad = rtk_codec::to_vec(&plan)?;
+    let format = rtk_codec::FormatV1;
+    let aad = backup_aad(format, &plan)?;
     let recovery_wrap = plan
         .recovery
         .map(|recovery| {
@@ -1184,6 +1190,7 @@ fn seal_backup(
         })
         .transpose()?;
     Ok(BackupEnvelope {
+        format,
         plan,
         nonce: nonce.0,
         ciphertext: key.seal(&nonce, &aad, output)?,

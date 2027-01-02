@@ -558,6 +558,40 @@ impl BrokerConfig {
                 ));
             }
         }
+        // An unavailable journal still follows the existing recovery policy.
+        // A known newer journal must stop startup before any primary is upgraded.
+        if let JournalTargets::Separate {
+            authority,
+            evidence,
+        } = self.journal.targets()?
+        {
+            for target in [authority, evidence] {
+                let check = match target {
+                    JournalTarget::Sqlite { path } => {
+                        SqliteJournalStore::check_layout(&self.state_path(path))
+                    }
+                    #[cfg(feature = "postgres")]
+                    JournalTarget::Postgres {
+                        conninfo,
+                        ca,
+                        client,
+                    } => {
+                        let Ok(pool) =
+                            crate::pg::open(&self.state.dir, conninfo, ca, client.as_ref(), 1)
+                                .await
+                        else {
+                            continue;
+                        };
+                        rtk_store_pg::PostgresJournalStore::check_layout(&pool).await
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    JournalTarget::Postgres { .. } => continue,
+                };
+                if let Err(error @ rtk_store::StoreError::Newer(_)) = check {
+                    return Err(error.into());
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -832,6 +866,7 @@ async fn lost_journal(
             ..
         } => {
             let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 1).await?;
+            rtk_store_pg::PostgresJournalStore::check_layout(&pool).await?;
             read_journal(
                 &rtk_store_pg::PostgresJournalStore::of_lost_server(pool),
                 report,

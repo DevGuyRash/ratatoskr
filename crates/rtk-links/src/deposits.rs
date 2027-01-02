@@ -180,7 +180,7 @@ pub struct SecretDepositSubmission {
 pub struct ReceiverIdentity(age::x25519::Identity);
 impl ReceiverIdentity {
     pub fn generate() -> Self {
-        Self(age::x25519::Identity::generate())
+        Self(rtk_crypto::classic_age_identity())
     }
     /// The identity a custodian derives for one box from its own key material, so that it keeps
     /// no key per box.

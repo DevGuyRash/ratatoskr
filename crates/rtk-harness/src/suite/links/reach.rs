@@ -305,7 +305,7 @@ pub(super) async fn run(
         principal: gateway_id,
         ..certificate(signer, now)
     };
-    let receiver = age::x25519::Identity::generate();
+    let receiver = rtk_crypto::classic_age_identity();
     let uri = http::Uri::from_static("/r/opaque");
     let page = pages::serve_locator(&http::Method::GET, &uri).ok_or(Error::Malformed)?;
     let upgrade = |bytes: &[u8]| {

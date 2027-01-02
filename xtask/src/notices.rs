@@ -67,6 +67,13 @@ pub fn render(metadata: &Metadata, supplement: &Path) -> Result<String, String> 
             .ok_or_else(|| format!("{id}: manifest without a directory"))?;
         let mut texts = Vec::new();
         let licensed = published(directory, directory, &mut texts)?;
+        // r-efi now ships the attribution list itself. Include it with the
+        // permissive license text, without copying personal data into Git.
+        if package.name == "r-efi" && directory.join("AUTHORS").is_file() {
+            let authors = std::fs::read_to_string(directory.join("AUTHORS"))
+                .map_err(|error| error.to_string())?;
+            texts.push(("its file AUTHORS".into(), authors));
+        }
         let extra = supplied.remove(id.as_str());
         if !licensed && extra.is_none() {
             problems.push(format!(

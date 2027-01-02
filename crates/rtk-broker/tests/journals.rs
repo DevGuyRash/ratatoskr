@@ -609,12 +609,22 @@ async fn older_layout(env: Env) {
 
     let path = write_config(&env, &env.path("broker"), "");
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let future = format!("format_version = 2\n{original}");
+    let error = rtk_broker::BrokerConfig::parse(&future).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert!(error.to_string().contains("newer version"));
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     broker.shutdown().await;
     let destination = env.path("replacement");
     let mut replacement =
         rtk_broker::BrokerConfig::load(&write_config(&env, &destination, "")).unwrap();
     replacement.state.successor = std::num::NonZeroU32::new(1);
+    env.execute(Db::Primary, "UPDATE rtk_primary_layout SET version=99", &[])
+        .await;
+    let error = rtk_broker::launch(&config, false).await.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert!(error.to_string().contains("newer version"));
     // An otherwise current primary can also carry an incompatible revision.
     for change in [
         "UPDATE rtk_primary_layout SET version=0",

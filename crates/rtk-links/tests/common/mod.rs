@@ -229,7 +229,7 @@ pub fn source(n: u64) -> SnapshotSource {
     }
 }
 pub fn cipher() -> Vec<u8> {
-    let identity = age::x25519::Identity::generate();
+    let identity = rtk_crypto::classic_age_identity();
     age::encrypt(&identity.to_public(), b"ciphertext fixture").unwrap()
 }
 pub fn row(n: u8, level: LinkLevel, mode: RetrievalMode) -> (NewLink, Option<GatewayCredential>) {
@@ -275,12 +275,10 @@ pub fn ready_facts(facts: &ActionFacts) -> std::future::Ready<rtk_links::Result<
 }
 
 pub fn drop_identity() -> age::x25519::Identity {
-    use bech32::ToBase32;
     let text = zeroize::Zeroizing::new(
-        bech32::encode(
-            "age-secret-key-",
-            [81u8; 32].to_base32(),
-            bech32::Variant::Bech32,
+        bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse("age-secret-key-").unwrap(),
+            &[81u8; 32],
         )
         .unwrap()
         .to_uppercase(),

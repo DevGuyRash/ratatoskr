@@ -159,3 +159,54 @@ fn malformed_and_wrong_group_frames_are_rejected_even_without_storage() {
         Err(Error::AadMismatch)
     ));
 }
+
+#[test]
+fn deleting_all_epochs_is_group_local_and_transactional() {
+    use openmls::prelude::{GroupEpoch, GroupId};
+    use openmls_traits::storage::{CURRENT_VERSION, Entity, StorageProvider, traits};
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+    struct Sample(u32);
+    impl Entity<CURRENT_VERSION> for Sample {}
+    impl traits::HpkeKeyPair<CURRENT_VERSION> for Sample {}
+
+    let w = World::new();
+    let mut alice = w.device(1);
+    let a = GroupId::from_slice(&[1]);
+    let b = GroupId::from_slice(&[2]);
+    {
+        let tx = alice.store.transaction();
+        let db = KvStorage::new(&tx);
+        for group in [&a, &b] {
+            for i in [1, 2] {
+                db.write_encryption_epoch_key_pairs(
+                    group,
+                    &GroupEpoch::from(u64::from(i)),
+                    i,
+                    &[Sample(i)],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit();
+    }
+    {
+        let tx = alice.store.transaction();
+        KvStorage::new(&tx)
+            .delete_all_encryption_epoch_key_pairs(&a)
+            .unwrap();
+        // Drop without commit.
+    }
+    let tx = alice.store.transaction();
+    let db = KvStorage::new(&tx);
+    let read = |group: &GroupId, i: u32| -> Vec<Sample> {
+        db.encryption_epoch_key_pairs(group, &GroupEpoch::from(u64::from(i)), i)
+            .unwrap()
+    };
+    assert_eq!(read(&a, 1), [Sample(1)]);
+    db.delete_all_encryption_epoch_key_pairs(&a).unwrap();
+    for i in [1, 2] {
+        assert!(read(&a, i).is_empty());
+        assert_eq!(read(&b, i), [Sample(i)]);
+    }
+}

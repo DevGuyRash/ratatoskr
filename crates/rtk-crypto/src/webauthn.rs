@@ -233,13 +233,11 @@ impl WebAuthnRelyingParty {
             client_data_json: encode(client_data_json),
             user_handle: None,
         };
-        let credential = passkey_auth::PasskeyCredential {
+        let credential = passkey_auth::PasskeyCredential::new(
             id,
-            public_key_cose: passkey_auth::CosePublicKey(cose_key.to_vec()),
-            counter: 0,
-            transports: Vec::new(),
-            aaguid: [0; 16],
-        };
+            passkey_auth::CosePublicKey(cose_key.to_vec()),
+            0,
+        );
         self.verifier
             .finish_authentication(&state, &response, &credential)
             .map(|_| ())

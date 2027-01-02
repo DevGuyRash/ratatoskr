@@ -639,17 +639,7 @@ impl AddCheckpointResponse {
             )),
             WitnessHttpStatus::Ok => {
                 let signature = self.cosignature.as_ref().ok_or(KtError::Storage)?;
-                let mut payload = signature.key_id.to_be_bytes().to_vec();
-                payload.extend(&signature.payload);
-                Ok((
-                    "text/plain; charset=utf-8",
-                    format!(
-                        "— {} {}\n",
-                        signature.name,
-                        data_encoding::BASE64.encode(&payload)
-                    )
-                    .into_bytes(),
-                ))
+                Ok(("text/plain; charset=utf-8", signature.line()?))
             }
             WitnessHttpStatus::TooManyRequests if self.refusal_clause.is_none() => {
                 Err(KtError::Storage)

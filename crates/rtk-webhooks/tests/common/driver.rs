@@ -280,7 +280,7 @@ impl TestHost {
             declarations: Mutex::new(Vec::new()),
             receipts: Mutex::new(Vec::new()),
             controls: Mutex::new(Vec::new()),
-            seal_key: age::x25519::Identity::generate(),
+            seal_key: rtk_crypto::classic_age_identity(),
             evidence,
             authority,
             lease,

@@ -118,13 +118,9 @@ impl SigningKey {
     }
     /// A fresh key of class `class`.
     pub fn generate(rng: &mut dyn Rng, class: KeyClass) -> Self {
-        let mut rng = rng;
-        SigningKey {
-            inner: Box::new(SigningMaterial::Local(ed25519_dalek::SigningKey::generate(
-                &mut rng,
-            ))),
-            class,
-        }
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self::from_seed(&seed, class)
     }
 
     /// Rebuild a key from its 32-byte seed (used by key stores).

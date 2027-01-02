@@ -6,7 +6,15 @@
 - **Why:** xtask parses Rust source for the tier-1 sans-I/O gate, resolving import aliases and excluding test-only items without matching comments or strings. The e2e wording lint visits shipped string literals while excluding documentation comments.
 - **Alternatives considered:** text matching misses aliases and matches documentation; compiler-private APIs require nightly and do not cover inactive platform code.
 - **Attack surface:** privileged position — build-time source parsing only; unsafe/native — no native code; reachable code — syntax parser over repository files, property tested; publisher count — the existing dtolnay macro ecosystem; maintenance health — actively maintained; ownership — dtolnay.
-- **Features:** default features disabled; full, parsing, visit. Tooling only, not a shipped dependency.
+- **Features:** default features disabled; full, parsing, visit, printing for layout comparisons. Tooling only, not a shipped dependency.
+
+### `quote`
+
+- **Version · license:** 1.0.47 · MIT OR Apache-2.0, already locked.
+- **Why:** compare the Rust tokens of hand-written encodings and ordered migrations in `xtask layouts`.
+- **Alternatives considered:** source text comparisons also flag formatting changes.
+- **Attack surface:** build tooling over repository sources only. The maintained Rust macro library shares the publishers and token machinery already used by syn. No native code or runtime input.
+- **Features:** defaults disabled.
 
 ### `proc-macro2`
 
@@ -21,13 +29,13 @@ The SDK's optional `calls` feature links `rtk-calls` so the endpoint can keep se
 
 ### `bech32`
 
-- **Version · license:** 0.9 · MIT.
+- **Version · license:** 0.12.0 · MIT.
 - **Why:** encode the Argon2id-derived X25519 identity for the adopted age implementation, which has no public raw-key constructor. The encoded identity is held in a zeroizing buffer.
 - **Alternatives considered:** age's scrypt recipient does not satisfy the required Argon2id floor; a custom age stanza would break standard-tool interoperability.
 - **Attack surface:** privileged position — encodes secret key material; unsafe/native — none in this path; reachable code — bounded 32-byte encoding; publishers — the existing age dependency family; maintenance — maintained Rust Bitcoin component; ownership — rust-bitcoin.
-- **Features:** default features disabled; shares age 0.11’s encoder version. The streaming writer encodes directly into a zeroizing string, avoiding an intermediate key-bearing five-bit vector.
+- **Features:** default features disabled, with `alloc`. Shares the encoder with age 0.13. The streaming writer encodes directly into a zeroizing string, avoiding an intermediate key-bearing five-bit vector.
 
-rtk-links uses the existing age 0.11.5 pin with armor. The age 0.12.0/0.12.1 recommendation in `docs/notes/age-linkbox.md` was attempted, but its ml-kem 0.2 dependency requires kem 0.3.0-pre.0 while the adopted hpke-rs-rust-crypto 0.7 requires the incompatible kem 0.3 release API. Cargo cannot resolve both semver-compatible versions; the older ml-kem 0.2.1 resolves but does not compile with kem 0.3.0. Updating another owner's HPKE implementation or vendoring cryptography is outside this crate's scope. Consequently the existing age pin retains the build-time, unmaintained proc-macro-error2 advisory RUSTSEC-2026-0173. The exception in `deny.toml` applies to the required age localization macros. Its localization macros also require unmaintained basic-toml through i18n-config 0.4.8, covered by the maintenance-only RUSTSEC-2026-0374 exception documented under age below. The direct bech32 encoder uses age’s 0.9 version. Exact-version duplicate exceptions cover rustc-hash 1.1.0 (required by Fluent at runtime) and toml 0.5.11 (find-crate at build time); these mandatory age 0.11 dependencies cannot converge with current consumers. The exceptions do not permit a third version. The age X25519 plus inner Argon2id composition remains unreviewed. rtk-links calls the existing checked `rtk_crypto::Argon2Params::derive_key` wrapper for the inner identity. It has no direct Argon2 dependency or duplicate primitive implementation. All large serving/deposit/ticket digests and signature checks run on the bounded ComputePool.
+The X25519 link format and its inner Argon2id composition remain unreviewed. The workspace uses age 0.13 with armor and the same ML-KEM 0.3.8 as HPKE, which consolidates SHA3 on 0.12. The direct encoder writes uppercase Bech32 straight into a zeroizing string.
 
 [COMPONENTS.md](COMPONENTS.md) assesses the first-party crates on the same dimensions.
 
@@ -124,26 +132,26 @@ The lockfile keeps transitive `ctutils` at 0.4.4, which fixes RUSTSEC-2026-0385'
 
 ### `openmls`
 
-- **Version · license:** 0.9.0 · `MIT`
+- **Version · license:** 0.10.0 · `MIT`
 - **Why:** group E2EE (§22.6 A-01, `rtk-mls`): RFC 9420 MLS with a staged-commit API that lets Ratatoskr run its own checks before merging.
 - **Alternatives considered:** `mls-rs` (AWS; also mature, Apache-2.0/MIT — OpenMLS was chosen for its provider/storage traits that the endpoint store implements inside one SQLite transaction); a first-party MLS (rejected by P16).
 - **Attack surface:** privileged position — parses MLS messages relayed by the untrusted broker and holds group secrets; unsafe/native — no `unsafe` sites in its own source; `rayon` is reachable for parallel tree hashing; reachable code — the full TLS-presentation decoder and tree validation; publishers — 23 crates beneath it; maintenance — active, with protocol interop testing; ownership — OpenMLS project (Phoenix R&D and Cryspen maintainers).
-- **Features:** none (its defaults are empty). `rtk-mls` enables no draft, debug, test-utils, or SQLite-storage features. The PQ feature on `openmls` conflicts with the workspace SQLite version and is not enabled; no hybrid suite is selectable.
+- **Features:** none (its defaults are empty). `rtk-mls` enables no draft, debug, test-utils, or SQLite-storage features. No hybrid suite is selectable.
 - **Integration:** `rtk-mls` implements `StorageProvider<1>` over its three-method `MlsKv` transaction trait; OpenMLS state is reloaded for each operation and excluded from endpoint backups. The wrapper fixes `max_past_epochs = 0` and keeps no resumption PSKs. An OpenMLS upgrade requires storage migration and rerunning the integration evidence.
 
 ### `openmls_rust_crypto`
 
-- **Version · license:** 0.6.0 · `MIT`
+- **Version · license:** 0.7.0 · `MIT`
 - **Why:** OpenMLS's RustCrypto-based crypto provider; `rtk-mls` wraps it so OpenMLS core randomness is injected through `rtk-crypto::Rng`. HPKE encapsulation still draws OS entropy inside hpke-rs; MLS is outside the deterministic harness domain. Upstream lifetime checks also use system time; the wrapper constructs lifetimes with `Lifetime::init` and makes its own admission expiry checks with injected `Timestamp`.
 - **Alternatives considered:** `openmls_libcrux_crypto` (formally verified primitives, but a younger provider); a first-party provider over `rtk-crypto` (rejected for now: the provider is security-relevant glue better taken from the MLS project).
 - **Attack surface:** privileged position — performs every MLS cryptographic operation and holds keys; unsafe/native — none in its own source; RustCrypto and libcrux code beneath; reachable code — AEAD, HPKE, signatures on attacker-supplied ciphertexts; publishers — 129 crates beneath it in the unified graph; maintenance — released with OpenMLS; ownership — OpenMLS project.
 - **Features:** none.
 
-The pinned provider forces duplicate crate versions that cannot converge within the adopted releases: ML-DSA 0.1 in `openmls_rust_crypto` requires the newer PKCS#8 0.11, SPKI 0.8, DER 0.8 and `signature` 3 generation beside the 0.10, 0.7, 0.7 and 2 that `ed25519-dalek` 2 and the adopted classical curve crates use; X-Wing 0.1 under its HPKE provider requires `x25519-dalek` 3, `curve25519-dalek` 5 and SHA3 0.12, while ML-KEM 0.3 uses SHA3 0.11 and PGP uses 0.10. `deny.toml` skips the older version of each pair with its reason (`pkcs8`, `signature` and `spki` for ML-DSA; the others are shared with the `rtk-net` entries), so a third version still fails; the deny policy, licenses and advisories are unchanged. None of these is a selectable hybrid profile in `rtk-mls`.
+OpenMLS 0.10 uses the synchronous storage traits with storage version 1. The first release starts here. Changes to OpenMLS and its provider require rerunning the full MLS evidence, including wire vectors, hostile peers, group lifecycle and transactional reload. No previous evidence carries over. The 0.8 HPKE line stays unmodified under the existing per-crate MPL exceptions. Its optional libcrux backend now takes libcrux-kem 0.0.12, removing the 0.0.9 exceptions.
 
 ### `openmls_traits`
 
-- **Version · license:** 0.6.0 · `MIT`
+- **Version · license:** 0.7.0 · `MIT`
 - **Why:** the provider, storage and crypto traits that `rtk-mls` implements (the generic `StorageProvider<1>` implementation over `MlsKv` inside the endpoint's SQLite transaction).
 - **Alternatives considered:** none; it is the interface of the adopted MLS library.
 - **Attack surface:** privileged position — none (traits); unsafe/native — none; reachable code — type definitions; publishers — 12 crates beneath it; maintenance — released with OpenMLS; ownership — OpenMLS project.
@@ -151,15 +159,15 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `hpke-rs`
 
-- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Version · license:** 0.8.3 · `MPL-2.0` (allowed by the recorded exception)
 - **Why:** HPKE (RFC 9180) from the MLS provider (§22.6 A-03), used by `rtk-crypto` for custodian envelopes and link-adjacent sealing so there is one HPKE implementation in the tree, and directly by `rtk-custodian`'s HPKE decryption adapter (feature `adapter-decrypt`).
 - **Alternatives considered:** the `hpke` crate (MIT/Apache, used by `ohttp`, but a second HPKE implementation beside the MLS one); a first-party HPKE (rejected by P16).
 - **Attack surface:** privileged position — opens attacker-supplied encapsulations and holds private keys; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); `libcrux-sha3` beneath it; reachable code — KEM decapsulation and AEAD open; publishers — 121 crates beneath it in the unified graph; maintenance — active (Cryspen); ownership — Cryspen (libcrux repository).
-- **Features:** `default-features = false`; none (its defaults are empty). OpenMLS's provider enables `serialization`, `std` and `rustcrypto` when `rtk-mls` lands.
+- **Features:** `default-features = false`; none (its defaults are empty). OpenMLS's provider enables `serialization`, `std` and `rustcrypto`.
 
 ### `hpke-rs-crypto`
 
-- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Version · license:** 0.8.1 · `MPL-2.0` (allowed by the recorded exception)
 - **Why:** the crypto-provider trait of `hpke-rs`, needed to name the provider types that `rtk-crypto` wraps.
 - **Alternatives considered:** none; it comes with `hpke-rs`.
 - **Attack surface:** privileged position — none (traits and algorithm identifiers); unsafe/native — none; reachable code — small; publishers — 22 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
@@ -167,23 +175,23 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `hpke-rs-rust-crypto`
 
-- **Version · license:** 0.7.0 · `MPL-2.0` (allowed by the recorded exception)
+- **Version · license:** 0.8.1 · `MPL-2.0` (allowed by the recorded exception)
 - **Why:** the RustCrypto backend of `hpke-rs`, the same one `openmls_rust_crypto` uses.
 - **Alternatives considered:** the libcrux backend (`hpke-rs-libcrux`), kept as an option when the hybrid post-quantum profile needs it.
 - **Attack surface:** privileged position — runs the HPKE primitives on attacker-supplied input; unsafe/native — none in its own source; reachable code — X25519/P-256 KEMs, AES-GCM and ChaCha20-Poly1305; publishers — 94 crates beneath it; maintenance — Cryspen; ownership — Cryspen.
-- **Features:** `default-features = false`; none. OpenMLS enables `std` and `experimental` (X-Wing) when `rtk-mls` lands.
+- **Features:** `default-features = false`; none. OpenMLS enables `std` and `experimental` (X-Wing).
 
 ### `ed25519-dalek`
 
-- **Version · license:** 2.2.0 · `BSD-3-Clause`
+- **Version · license:** 3.0.0 · `BSD-3-Clause`
 - **Why:** Ed25519 signatures with domain-separated statement classes (`rtk-crypto`), the same major version OpenMLS's provider uses. `rtk-identity` also uses the pinned implementation to sign locally derived recovery statements because `rtk-crypto` intentionally keeps seed reconstruction private.
 - **Alternatives considered:** `ring` (no batch verification, opaque key handling); `ed25519-zebra` (consensus-oriented validation rules).
 - **Attack surface:** privileged position — holds device and controller signing keys, verifies attacker-supplied signatures; unsafe/native — no `unsafe` sites in its own source; `curve25519-dalek` beneath uses SIMD backends; reachable code — verification of untrusted signatures (strict verification available); publishers — 36 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
-- **Features:** `default-features = false`; `rand_core`, `zeroize`. The default `fast` (precomputed tables) and `std` are unused.
+- **Features:** `default-features = false`; `zeroize`. The caller fills the seed with its injected RNG.
 
 ### `x25519-dalek`
 
-- **Version · license:** 2.0.1 · `BSD-3-Clause`
+- **Version · license:** 3.0.0 · `BSD-3-Clause`
 - **Why:** X25519 key agreement in `rtk-crypto` (e.g., ephemeral exchanges outside HPKE), aligned with the MLS provider's version.
 - **Alternatives considered:** `ring`'s agreement API (ephemeral-only keys; Ratatoskr needs static secrets).
 - **Attack surface:** privileged position — holds static Diffie-Hellman secrets; unsafe/native — none in its own source; reachable code — scalar multiplication on attacker-chosen points; publishers — 26 crates beneath it; maintenance — active; ownership — dalek-cryptography organization.
@@ -191,11 +199,27 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `chacha20poly1305`
 
-- **Version · license:** 0.10.1 · `Apache-2.0 OR MIT`
+- **Version · license:** 0.11.0 · `Apache-2.0 OR MIT`
 - **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
 - **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
 - **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`), `stream` (STREAM chunks). The default `getrandom` is unused: `rtk-crypto` draws nonces and keys from its injected RNG.
+- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`). The caller draws nonces and keys from its injected RNG.
+
+### `aead-stream`
+
+- **Version · license:** 0.6.0 · `Apache-2.0 OR MIT`
+- **Why:** RustCrypto moved STREAM out of `aead`. Preserve the BE32 chunk counter and final flag using the maintained implementation instead of implementing nonce framing here.
+- **Alternatives considered:** keeping the older AEAD stack would duplicate ChaCha20 and Poly1305.
+- **Attack surface:** first-party callers supply single-use keys and bounded ciphertext chunks. This RustCrypto crate processes chunk counters and authentication tags in Rust, with the same AEAD provider.
+- **Features:** only `alloc` for the chunk API.
+
+### `generic-array`
+
+- **Version · license:** 0.14.7 · MIT
+- **Why:** the OPAQUE 3 stretching trait requires these arrays. This replaces an indirect import through the old AEAD library.
+- **Alternatives considered:** the current array API cannot implement the older trait.
+- **Attack surface:** already present under OPAQUE. The generic-array project maintains this type-level fixed storage, with unsafe array conversions and no protocol parser. Remove the direct pin when the trait changes.
+- **Features:** no defaults, only under `opaque`.
 
 ### `hkdf`
 
@@ -280,13 +304,12 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `age`
 
-- **Version · license:** 0.11.5 · `MIT OR Apache-2.0`
+- **Version · license:** 0.13.0 · `MIT OR Apache-2.0`
 - **Why:** link boxes (§22.6 A-12, `rtk-links`): L1/L2 boxes are `age` files that R2 readers open with stock tools. `rtk-webhooks` encrypts the complete CloudEvents envelope to a sink's X25519 age recipient before freezing and signing the resulting ciphertext (§17.3). The `rtk-custodian` decryption adapter (`adapter-decrypt`) opens X25519-recipient files with a sealed identity and refuses passphrase (scrypt) files.
 - **Alternatives considered:** `age-core` alone plus first-party recipient code (smaller tree, but the recipient and passphrase handling is the security-relevant part); a custom box format (breaks the R2 reach contract).
-- **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; publishers — 122 crates beneath it, including the localization stack (`i18n-embed`, `fluent`) that the library always pulls; maintenance — age is active, but its build-time `proc-macro-error2` 2.0.1 dependency is unmaintained (RUSTSEC-2026-0173); ownership — str4d (rage).
-- **Features:** `default-features = false`; none (its defaults are empty).
-- **Integration:** age 0.11.5's unavoidable localization dependencies introduce `rustc-hash` 1.1.0 beside 2.1.3 and build-time `toml` 0.5.11 beside 0.9.12. `deny.toml` records these two exact-version exceptions with their age/i18n-embed cause; additional versions still fail the duplicate-version policy.
-- **Advisory exception:** RUSTSEC-2026-0173 has no patched release. The only active path is `age 0.11.5 → i18n-embed-fl 0.9.4 → proc-macro-error2 2.0.1`; both localization dependencies are mandatory, so disabling optional age features cannot remove it. The exception accepts this build-time maintenance risk for the adopted age format, not a runtime security finding. Remove it when age drops or updates the path; other advisories remain enforced.
+- **Attack surface:** privileged position — parses boxes fetched from the internet and derives keys from passphrases (hostile scrypt work factors must be refused before use, H-LNK-3); unsafe/native — none in its own source; reachable code — header parsing, STREAM decryption; the localization stack includes Fluent. The rage project maintains age.
+- **Features:** defaults disabled, `legacy` for the existing X25519 link, drop-box and webhook formats, `armor` for link boxes. Age 0.13 deprecates classic recipient creation in favor of post-quantum identities. The optional `rtk-crypto/age` interface limits that choice to the recipient type and identity constructor. Changing the key shape would change the fragment grammar, passphrase derivation and stock-tool interoperability. These formats make no post-quantum claim (§7.1).
+- **Build tools:** age 0.11.5 brought in the future-incompatible `proc-macro-error2` 2.0.1 via `i18n-embed-fl` 0.9.4. Age 0.13 uses 0.10.1 with `proc-macro-error3` 3.2.0. The old macro remains in the lockfile only under `cfg(hax)` via `hpke-rs → libcrux-sha3 → libcrux-intrinsics → core-models 0.0.7 → hax-lib 0.3.7 → hax-lib-macros 0.3.7`. The 0.4.2 macros drop that dependency, but core-models still requires 0.3. The normal workspace tree no longer includes it. Compare `cargo tree --locked --workspace --all-features -i proc-macro-error2` with the same query adding `--target all`.
 - **Localization maintenance exception:** RUSTSEC-2026-0374 marks `basic-toml` 0.1.10 unmaintained, with no patched release. Age's mandatory `i18n-embed-fl` and `i18n-embed-impl` macros use `i18n-config` 0.4.8, whose latest published version still requires `basic-toml`. These macros parse dependency-owned localization configuration during compilation; this parser is not linked into the shipped runtime. `deny.toml` accepts this exact maintenance advisory until `i18n-config` replaces the parser. Runtime vulnerability advisories remain enforced.
 
 ### `pgp`
@@ -300,7 +323,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `ssh-key`
 
-- **Version · license:** 0.6.7 · `Apache-2.0 OR MIT`
+- **Version · license:** 0.7.1 · `Apache-2.0 OR MIT`
 - **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter; `rtk-custodian`'s signing adapters (feature `adapter-crypto`) produce `sshsig` signatures and git commit signatures with it, and `rtkd-core`'s identity tests sign the external direction of an SSH key's attestation with it (dev-dependency).
 - **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
 - **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
@@ -316,13 +339,13 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `passkey-auth`
 
-- **Version · license:** 0.1.3 · `MIT OR Apache-2.0`; new crates beneath it: `ciborium` 0.2.2, `ciborium-io` 0.2.2 and `ciborium-ll` 0.2.2 (`Apache-2.0`), `half` 2.7.1 (`MIT OR Apache-2.0`) and `crunchy` 0.2.4 (`MIT`).
+- **Version · license:** 0.3.2 · `MIT OR Apache-2.0`; new crates beneath it: `ciborium` 0.2.2, `ciborium-io` 0.2.2 and `ciborium-ll` 0.2.2 (`Apache-2.0`), `half` 2.7.1 (`MIT OR Apache-2.0`) and `crunchy` 0.2.4 (`MIT`).
 - **Why:** the adopted WebAuthn verifier (§4.11, §22.6 "Passkeys") that authenticates a human to the identity authority for first-device enrollment (§4.2): `rtk-crypto` feature `webauthn` wraps it as `WebAuthnRelyingParty`, which checks a passkey assertion's client data (type, challenge, exact origin), relying-party ID hash, user-presence and user-verification flags, COSE key and ES256 signature; `rtkd-core` installs it for the relying party in the daemon configuration's `[webauthn]` table. The wrapper keeps the profile's allowed list to ES256 keys in their canonical COSE encoding, always requires user verification, refuses authenticator data that is not a complete assertion envelope (its extension map is read with `ciborium`, below; `passkey-auth` reads the extension data only when bytes follow the fixed part) and passes no ceremony state or clock in (the challenge is the enrollment statement's digest).
 - **Approval pending** under §22.6. Before accepting this substitution, require independent review of the integration and interoperability evidence from real authenticators, including user verification, origin and relying-party checks, replay and malformed assertion refusals. The vectors in `rtk-crypto/tests/webauthn.rs` are part of that evidence. They cannot establish hardware interoperability or provide an independent review.
 - **Substitution:** §22.6 names `webauthn-rs` for passkeys. This build adopts `passkey-auth` in its place for the reasons below; the substitution is a flagged decision for the owner, recorded with the adopted components in docs/ARCHITECTURE.md and docs/notes/misc-protocols.md.
 - **Alternatives considered:** `webauthn-rs` 0.5, which §22.6 names, needs OpenSSL through `webauthn-rs-core` (no OpenSSL license decision exists, `deny.toml`) and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free 0.6 line is unreleased. `webauthn_rp` 0.3 has `unsafe` code of its own and brings `rsa` and `p384`. A first-party verifier is excluded by §4.11 ("Ratatoskr writes no ... WebAuthn ... code of its own").
-- **Attack surface:** privileged position — verifies attacker-supplied assertions for the identity authority, holds no secret; unsafe/native — `#![forbid(unsafe_code)]` in its own source; `half` beneath it has 84 `unsafe` sites (bit-level float conversions, used by `ciborium` for CBOR half floats); no native code; reachable code — base64url and JSON client data, the binary authenticator data, CBOR COSE keys (the wrapper accepts only the canonical ES256 encoding before CBOR parsing), DER ECDSA signatures through `p256`; publishers — 104 crates beneath it, nearly all already in the tree (`p256` and `ed25519-dalek`, `x509-cert`, `url`, `serde_json`, `base64`, `rand` 0.8, `sha2` 0.10); maintenance — a young single-author project in its 0.1 series, small and focused; ownership — Sriram (marirs). It is unvetted under §22.4.
-- **Features:** `default-features = false` (it declares none). Its `x509-cert` (default features) and attestation-statement code are compiled but unused: the wrapper verifies assertions only, never registrations or attestation. Its relaxed base64 decoding and its clock-based ceremony expiry are not used (`strict_base64`, no `created_at`). `Cargo.lock` also records `tls_codec` 0.4.2 and `tls_codec_derive` 0.4.2 beside OpenMLS's 0.5: Cargo's resolver lists them for `x509-cert`'s weak `tls_codec?/std` feature, but no feature enables `x509-cert`'s `sct`, so they are never built and are not in `cargo-deny`'s graph; `cargo vet` exempts them with the other new crates.
+- **Attack surface:** privileged position — verifies attacker-supplied assertions for the identity authority, holds no secret; unsafe/native — `#![forbid(unsafe_code)]` in its own source; `half` beneath it has 84 `unsafe` sites (bit-level float conversions, used by `ciborium` for CBOR half floats); no native code; reachable code — base64url and JSON client data, the binary authenticator data, CBOR COSE keys (the wrapper accepts only the canonical ES256 encoding before CBOR parsing), DER ECDSA signatures through `p256`; publishers — 104 crates beneath it, nearly all already in the tree (including `p256`, `ed25519-dalek`, `x509-cert` and `sha2`); maintenance — a young single-author project in its 0.3 series, small and focused; ownership — Sriram (marirs). It is unvetted under §22.4.
+- **Features:** `default-features = false`. The wrapper verifies registration responses and ES256 assertions.
 
 ### `ciborium`
 
@@ -342,34 +365,19 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ## Advisory review: RUSTSEC-2026-0387 and RUSTSEC-2026-0620
 
-The remaining affected paths were reviewed on 2026-12-23. The OpenPGP upgrade removes its dependency on the affected integer implementation. Both advisories still apply to other locked packages.
+The remaining affected paths were reviewed on 2026-12-23. The OpenPGP upgrade removes its dependency on the affected integer implementation. Only the integer advisory still applies.
 
 ### Findings on RUSTSEC-2026-0387 (`crypto-bigint` before 0.7.6)
 
 The advisory is about secret integers: the compiler can turn subtraction, zero counting, division and Montgomery multiplication into code that branches on their operands. The other locked version, 0.7.12, is patched and serves the newer curve crates (under `ohttp`'s `hpke` and `biscuit-auth`); 0.5.5 is not. Only `elliptic-curve` 0.13 depends on 0.5.5, through the paths below. OpenPGP and RSA use 0.7.12.
 
-The NIST curves and secp256k1 (`p256`, `p384`, `k256` 0.13) have field multiplication of their own; they use its subtraction to check that a private or random scalar is in range each time one is loaded or drawn, to decode coordinates, and in scalar reduction and subtraction. Curve25519 (`curve25519-dalek`) does not use it.
+Only `opaque-ke` 3 and its `voprf` 0.5 still require `elliptic-curve` 0.13. The suite in `rtk-crypto/src/opaque.rs` selects Ristretto255 for both groups and uses hash expansion without instantiating the generic NIST arithmetic. The reviewed exception depends on those choices. The bans restrict the path up to the wrapper. Recheck before any change of suite or call site. The stable 4.x release still needs this generation. Wait for a stable successor with patched dependencies before removing the exception.
 
-| Path | What runs on 0.5.5 | On which value | Secret? | Who could time it |
-|---|---|---|---|---|
-| MLS and HPKE (`rtk-mls`, `rtk_crypto::hpke_*`, custodian `hpke-decrypt`) | Nothing on our keys. The suite is fixed in our source: MLS suite 0x0001 (X25519, Ed25519) and DHKEM(X25519). A Welcome of another suite is refused before it is processed, and a KeyPackage of another suite after its signature is checked | A foreign KeyPackage's P-256 or P-384 public key and signature | No | |
-| Passkeys (`rtk_crypto::webauthn`) | P-256 ECDSA verification (`passkey-auth` `finish_authentication`; registration and attestation are not called) | Public key, signature, hash of the authenticator and client data | No | |
-| SSH keys (`ssh-key` 0.6) | Nothing. `ecdsa` without `p256`, `p384` or `p521` only decodes bytes, and only Ed25519 keys are used to verify or sign | | | |
-| OPAQUE (`opaque-ke`, `voprf`) | Nothing. Both groups are Ristretto255; from `elliptic-curve` it takes only the hash expansion of `hash2curve`, which does no integer arithmetic. The generic implementation over the NIST curves is never instantiated | | | |
+The passkey, SSH, MLS and HPKE paths now share the newer curve stack. The remaining DER and X.509 split follows CMS 0.2.3 on DER 0.7 and X.509 0.2 alongside passkey-auth on DER 0.8 and X.509 0.3. The newer DER line moves from 0.8.2 to 0.8.3 (Apache-2.0 OR MIT). The older AEAD traits remain under CCM, the older signature API under dimpl. The separate HPKE crate is split between OHTTP and age/Matrix. The precise exceptions in `deny.toml` allow only the recorded duplicates.
 
-**What would make this false:** a new dependant of these crates; an MLS or HPKE suite other than X25519; passkey registration or attestation with a key of ours; a feature `p256`, `p384` or `p521` on `ssh-key` 0.6; another OPAQUE group. `cargo deny check bans` fails when a crate starts to depend on any package on these paths, up to the crates of ours that choose the algorithm, and on another affected version, pre-releases included (`[bans].deny` in `deny.toml`, checked by `xtask/tests/deny.rs`). It does not see a new call inside a crate that is already listed. The other conditions, and new calls, are for review.
+### RUSTSEC-2026-0620
 
-### Findings on RUSTSEC-2026-0620 (`curve25519-dalek` 1.1.0 to 5.0.0)
-
-The AVX-512 backend gives wrong results for scalar multiplication of attacker-chosen points on x86-64. The lockfile has 4.1.3, which is affected, and 5.1.0, which is patched. 4.1.3 compiles that backend only under `cfg(nightly)`, which its build script sets when `$RUSTC` is a nightly. The pinned 1.98.1 is stable, so the backend is not compiled and cannot be chosen at run time; this is the advisory's own workaround.
-
-`rtk-crypto`'s build script enforces it. Every program links that crate, and it refuses to build with a nightly compiler, with `--cfg nightly`, or with a `curve25519_dalek_backend` that names AVX-512. `xtask/tests/toolchain.rs` checks each refusal, and `[bans].deny` refuses 4.2.0 to 5.0.0. Of those, 4.2.0 to 5.0.0-rc.1 need a nightly and a flag for the backend; 5.0.0 can select it on a stable compiler, by a flag or by the target features.
-
-**What would make this false:** a program that does not link `rtk-crypto`, or a build that skips its build script.
-
-### When to look again
-
-At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them this section, the bans and the build-script check. Before that: whenever one of the conditions above changes, when either advisory is amended, and before the first release.
+Both lines of `curve25519-dalek` now include the [upstream fix](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) for incorrect AVX-512 results. The updates from 4.1.3 to 4.1.4 and 5.1.0 to 5.1.1 retain BSD-3-Clause. The compiler workaround and advisory exception are gone. The bans and their regression test guard against reintroducing affected releases.
 
 ## Async runtime, HTTP, WebSocket, TLS
 
@@ -798,14 +806,9 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 - **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
 - **Features:** `default-features = false`; the crate has no default runtime features. It is compiled only for the `pty` feature, which `rtkd` turns on for Linux and macOS; no terminal parser or shell is enabled by the dependency itself.
 
-### `signed_note`
+### C2SP checkpoint framing
 
-- **Why:** Adopted C2SP signed-note parsing and serialization for tlog checkpoints and witness signatures (§7.6, docs/notes/kt-witness.md). The crate validates note text and canonical base64; `rtk-kt` verifies each witness separately so one forged cosignature cannot discard valid independent signatures.
-- **Alternatives considered:** a first-party port of Go `x/mod/sumdb/note` (rejected while the frozen permissively licensed crate remains available).
-- **Attack surface:** parses attacker-supplied signed notes and verifies Ed25519 signatures; no native code; upstream is small and frozen, so the format is pinned and covered by integration tests.
-- **Features:** `default-features = false`.
-- **License:** BSD-3-Clause.
-- **Duplicate versions:** thiserror 1 and base64 0.21 are forced by this frozen C2SP implementation; `deny.toml` records those exact paths.
+`rtk-kt` replaces frozen `signed_note` 0.2.0 with the three-line checkpoint grammar and a bounded signature block. The log and witness share one line encoder over `data-encoding`. The key identifier uses the adopted SHA-256 wrapper and verification stays with strict Ed25519. This removes base64 0.21 and the last direct need for Dalek 2. The first-party parser owns untrusted UTF-8, names, canonical base64, the 16 KiB and 100-line limits and preservation of foreign signatures. See the `log-note` fuzz target and `rtk-kt/tests/kt.rs`.
 
 ### `ct-merkle`
 
@@ -925,11 +928,11 @@ The `cell-hypervisor` feature constructs T-CELL (§7.11) on Linux x86-64 hosts w
 
 ### `russh`
 
-- **Version · license:** 0.66.1 · `Apache-2.0`.
+- **Version · license:** 0.67.1 · `Apache-2.0`.
 - **Why:** adopted SSH transport, host-key verification and channel framing for the custodian's proxying MRA-1 client (DEC-E1-SSH), with no agent socket or forwarding interface.
 - **Alternatives considered:** launching OpenSSH with a credential file or agent socket would expand the credential boundary; a local SSH protocol implementation would be less reviewable.
 - **Attack surface:** remote SSH packets and unencrypted Ed25519 private-key parsing. The custodian pins the host key before authentication, caps channel buffers and bytes, owns the transport bridge, and signs the user-authentication transcript on ComputePool. Russh's own protocol task terminates when that bridge closes. Maintained by the russh project; adopted native crypto is aws-lc-rs, already used by rtk-net.
-- **Features:** `default-features = false`; `aws-lc-rs`. Optional under `adapter-ssh`; no RSA, DSA or legacy cipher feature. Russh 0.66 requires ssh-key 0.7 and its RustCrypto generation; exact unavoidable older-version exceptions are recorded in `deny.toml`.
+- **Features:** `default-features = false`; `aws-lc-rs`. Optional under `adapter-ssh`; no RSA, DSA or legacy cipher feature. Russh and the SSH signature adapter share ssh-key 0.7.1.
 
 ### `pbkdf2`
 
