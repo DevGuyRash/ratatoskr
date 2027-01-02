@@ -1410,6 +1410,7 @@ pub(crate) fn result(runtime: &EndpointRuntime) -> EnrollmentResult {
         admission: None,
         handover: None,
         handover_next: None,
+        open_tickets: None,
         note: None,
     }
 }
@@ -1469,6 +1470,7 @@ pub(crate) async fn enroll_agent(
                     rtk_sdk::AddedAgent {
                         agent_of: Some(owner.principal()),
                         may_add_agents: false,
+                        asked_by: None,
                     },
                 )
                 .await
@@ -2755,6 +2757,7 @@ pub(crate) async fn enroll_link(
                     let added = rtk_sdk::AddedAgent {
                         agent_of: None,
                         may_add_agents,
+                        asked_by: None,
                     };
                     endpoint
                         .issue_operators_agent_ticket(recipient, lifetime, added)
@@ -3237,7 +3240,33 @@ pub(crate) async fn enroll_link(
             } else {
                 Vec::new()
             };
+            // Whoever holds a ticket the thief got could still come in. Ending one takes back
+            // nothing that anybody has, so it waits for no confirmation.
+            let withdrawn = if with_agents || stolen_since.is_some() {
+                let since = stolen_since.filter(|_| !with_agents);
+                endpoint
+                    .withdraw_tickets_for(principal, since)
+                    .await
+                    .map_err(domain)?
+            } else {
+                0
+            };
+            let tickets = match withdrawn {
+                0 => String::new(),
+                n => format!(
+                    " Open invitations for agents of {principal} that nobody can use any more: {n}."
+                ),
+            };
             if keep_principal && agents.is_empty() {
+                if withdrawn > 0 {
+                    return completed(
+                        operation,
+                        EnrollmentResult {
+                            note: Some(format!("Nobody had to be expelled.{tickets}")),
+                            ..result(runtime)
+                        },
+                    );
+                }
                 return Err(Error::refused(
                     Outcome::NotFound,
                     "no agent came in through this principal in that time that is still a member",
@@ -3271,7 +3300,7 @@ pub(crate) async fn enroll_link(
                     Outcome::CeremonyRequired,
                     Some(proposal),
                     Some(&format!(
-                        "Nobody is expelled yet. Read what will happen with `rtk confirm {proposal}` and confirm it with the code that prints. If a device of yours decides for this installation, confirm it there."
+                        "Nobody is expelled yet.{tickets} Read what will happen with `rtk confirm {proposal}` and confirm it with the code that prints. If a device of yours decides for this installation, confirm it there."
                     )),
                 );
             }
@@ -3291,7 +3320,7 @@ pub(crate) async fn enroll_link(
                 ids.join(", ")
             };
             let mut note = format!(
-                "Expelled: {}. The server takes nothing from them and gives them nothing any more. They keep what they received before. In each of their spaces a member who may remove them does so by itself, within minutes of being online. `rtk space get` lists who still has to leave.",
+                "Expelled: {}.{tickets} The server takes nothing from them and gives them nothing any more. They keep what they received before. In each of their spaces a member who may remove them does so by itself, within minutes of being online. `rtk space get` lists who still has to leave.",
                 named(&expelled)
             );
             if !left.is_empty() {
@@ -3368,10 +3397,27 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
+        EnrollLink::Tickets { withdraw } => {
+            let withdraw = withdraw
+                .map(|id| {
+                    data_encoding::HEXLOWER_PERMISSIVE
+                        .decode(id.as_bytes())
+                        .ok()
+                        .and_then(|id| id.try_into().ok())
+                        .map(rtk_identity::EnrollmentTicketId)
+                        .ok_or_else(|| Error::malformed("invitation ID"))
+                })
+                .transpose()?;
+            open_tickets(runtime, withdraw).await
+        }
         EnrollLink::CancelTicket { ticket } => {
             let ticket = ticket
                 .decode()
                 .map_err(|_| Error::malformed("enrollment ticket"))?;
+            // A member's ticket is held by the organization that issued it.
+            if org_authority(runtime).await.is_err() {
+                return open_tickets(runtime, Some(ticket.id)).await;
+            }
             let reissue = endpoint.reissued_by(ticket.id).await.map_err(domain)?;
             match endpoint
                 .cancel_enrollment_ticket(ticket.id)
@@ -3419,6 +3465,49 @@ pub(crate) async fn enroll_link(
             install(runtime, shutdown, approval).await
         }
     }
+}
+
+/// The invitations still open, after `withdraw` ended.
+async fn open_tickets(
+    runtime: &EndpointRuntime,
+    withdraw: Option<rtk_identity::EnrollmentTicketId>,
+) -> Result<Value> {
+    let answer = crate::parent_ticket::open(runtime, withdraw).await?;
+    if let Some(principal) = answer.used_by {
+        return reported(
+            OperationId::Enroll,
+            Outcome::PolicyDenied,
+            None,
+            Some(&format!(
+                "{principal} enrolled with this invitation already"
+            )),
+        );
+    }
+    let open: Vec<_> = answer
+        .open
+        .into_iter()
+        .map(|ticket| rtk_api::dto::OpenInvitation {
+            id: data_encoding::HEXLOWER.encode(&ticket.id.0),
+            human: ticket.mode == rtk_identity::EnrollmentMode::HumanFirstDevice,
+            parent: ticket.parent,
+            issued_at: ticket.issued_at,
+            expires: ticket.expires,
+            usable: ticket.stands,
+        })
+        .collect();
+    let note = match (withdraw.is_some(), open.is_empty()) {
+        (true, _) => "Nobody can enroll with this invitation any more.",
+        (false, true) => "No invitation is open.",
+        (false, false) => "Cancel one with `rtk enroll --cancel-ticket ID`.",
+    };
+    completed(
+        OperationId::Enroll,
+        EnrollmentResult {
+            open_tickets: Some(open),
+            note: Some(note.into()),
+            ..result(runtime)
+        },
+    )
 }
 
 /// Take on the identity `approval` returns.

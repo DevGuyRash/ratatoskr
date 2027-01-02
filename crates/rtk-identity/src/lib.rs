@@ -31,6 +31,7 @@ mod admission;
 mod agent_tickets;
 pub use agent_tickets::{
     AgentFamilies, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+    OpenTicket, OpenTickets, OpenTicketsRequest,
 };
 mod controller;
 mod controller_recovery;

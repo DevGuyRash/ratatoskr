@@ -1071,3 +1071,183 @@ async fn expulsion_ends_both_pending_requests_and_unused_agent_tickets() {
     );
     client.stop().await.unwrap();
 }
+
+/// An agent asks `authority` for its identity with the ticket in `grant`, which `key` opens.
+async fn redeems(
+    pki: &common::Pki,
+    authority: &rtk_sdk::Endpoint,
+    grant: rtk_identity::TicketGrant,
+    key: &rtk_crypto::X25519Secret,
+    seed: u64,
+) -> Result<rtk_types::PrincipalId, Outcome> {
+    let handoff = rtk_sdk::TicketHandoff::open(grant, key).unwrap();
+    let agent = common::NewDevice::create(pki, seed).await;
+    let id = handoff.ticket.principal.unwrap();
+    let presented = agent
+        .endpoint
+        .present_enrollment_ticket(handoff.ticket, common::controllers(id), None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    authority
+        .redeem_enrollment_ticket(claim, pki.authority.clone())
+        .await
+        .map(|_| id)
+        .map_err(|error| error.outcome())
+}
+
+/// §4.2, §4.7: a ticket for an agent rests on the device that asked for it. Others of the same
+/// member stay. Until it is used, the member and the authority's operator read it and end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_for_an_agent_ends_with_the_device_that_asked_for_it() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.keep_journal(vec![]);
+    let operator = Member::enroll(&pki, 9411, PrincipalKind::Human).await;
+    let mut parent = Member::enroll(&pki, 9412, PrincipalKind::Human).await;
+    let second = parent.link_device(&pki, 9413).await;
+    let stranger = Member::enroll(&pki, 9414, PrincipalKind::Human).await;
+    introduce(&operator, &parent).await;
+    introduce(&operator, &stranger).await;
+    let authority = &operator.endpoint;
+    let mut rng = SeededRng::from_u64(9415);
+    let mut granted = Vec::new();
+    for device in [&parent, &parent, &parent, &second] {
+        let key = rtk_crypto::X25519Secret::generate(&mut rng);
+        let asked = device
+            .endpoint
+            .request_agent_ticket(key.public_key(), false)
+            .await
+            .unwrap();
+        let grant = authority.issue_agent_ticket(asked).await.unwrap();
+        granted.push((grant.unwrap(), key));
+    }
+    let id = |at: usize| granted[at].0.ticket.id;
+    let (kept, withdrawn, by_operator, by_second) = (id(0), id(1), id(2), id(3));
+    let ids = |open: &[rtk_sdk::OpenTicket]| -> std::collections::HashSet<_> {
+        open.iter().map(|ticket| ticket.id).collect()
+    };
+    let asks = async |member: &Member, withdraw| {
+        let asked = member.endpoint.request_open_tickets(withdraw).await;
+        authority
+            .answer_open_tickets(asked.unwrap())
+            .await
+            .map_err(|error| error.outcome())
+    };
+
+    let all = asks(&parent, None).await.unwrap().open;
+    assert_eq!(ids(&all), [kept, withdrawn, by_operator, by_second].into());
+    assert!(all.iter().all(|ticket| ticket.stands));
+    // A stranger reads of none of them and ends none.
+    assert!(asks(&stranger, None).await.unwrap().open.is_empty());
+    let refused = asks(&stranger, Some(kept)).await;
+    assert_eq!(refused.err(), Some(Outcome::NotFound));
+    let left = asks(&parent, Some(withdrawn)).await.unwrap().open;
+    assert_eq!(ids(&left), [kept, by_operator, by_second].into());
+    let ended = authority.cancel_enrollment_ticket(by_operator).await;
+    assert_eq!(ended.unwrap(), None);
+
+    let client = BrokerClient::start(authority.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let access = AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: pki.org,
+                principal: parent.principal,
+                issued_at: pki.now(),
+            },
+            &pki.authority,
+        )
+        .unwrap(),
+        authority: pki.authority_cert.clone(),
+    };
+    let expulsion = rtk_identity::Expulsion {
+        org: pki.org,
+        principal: parent.principal,
+        device: Some(second.device),
+        at: pki.now(),
+    };
+    let record = rtk_identity::IdentityRecord::Expulsion {
+        expulsion: Signed::sign(expulsion, &pki.authority).unwrap(),
+        authority: pki.authority_cert.clone(),
+    };
+    authority
+        .authority_submit(&client, access, record)
+        .await
+        .unwrap();
+    let open = authority.open_tickets().await.unwrap();
+    let stands = |id| open.iter().find(|held| held.id == id).unwrap().stands;
+    assert!(stands(kept) && !stands(by_second));
+
+    let mut outcomes = Vec::new();
+    for (seed, (grant, key)) in (9416..).zip(granted) {
+        outcomes.push(redeems(&pki, authority, grant, &key, seed).await);
+    }
+    let agent = outcomes[0].clone().unwrap();
+    for refused in &outcomes[1..] {
+        assert_eq!(*refused, Err(Outcome::NotAdmitted));
+    }
+    // Whoever used it is named when somebody wants it back.
+    assert_eq!(
+        asks(&parent, Some(kept)).await.unwrap().used_by,
+        Some(agent)
+    );
+    // What a thief asked for lately ends, and nothing else.
+    let key = rtk_crypto::X25519Secret::generate(&mut rng);
+    let asked = parent
+        .endpoint
+        .request_agent_ticket(key.public_key(), false);
+    let late = authority.issue_agent_ticket(asked.await.unwrap()).await;
+    let late = late.unwrap().unwrap();
+    let after = pki.now().saturating_add(DurationMs::from_mins(1));
+    let ends = async |since| {
+        authority
+            .withdraw_tickets_for(parent.principal, since)
+            .await
+            .unwrap()
+    };
+    assert_eq!(ends(Some(after)).await, 0);
+    assert!(ends(None).await >= 1);
+    assert_eq!(
+        redeems(&pki, authority, late, &key, 9421).await,
+        Err(Outcome::NotAdmitted)
+    );
+    client.stop().await.unwrap();
+}
+
+/// §4.7, §13.3: whoever ends a family reads of an agent whose credential ran out too, since it can
+/// renew it. The authority holds no record about this parent's probation, so the agent begins on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_family_names_lapsed_agents_and_begins_on_probation_where_nobody_knows() {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let operator = Member::enroll(&pki, 9431, PrincipalKind::Human).await;
+    let parent = Member::enroll(&pki, 9432, PrincipalKind::Human).await;
+    introduce(&operator, &parent).await;
+    let authority = &operator.endpoint;
+    let key = rtk_crypto::X25519Secret::generate(&mut SeededRng::from_u64(9433));
+    let asked = parent
+        .endpoint
+        .request_agent_ticket(key.public_key(), false);
+    let grant = authority.issue_agent_ticket(asked.await.unwrap()).await;
+    let grant = grant.unwrap().unwrap();
+    let agent = redeems(&pki, authority, grant, &key, 9434).await.unwrap();
+    let probation = authority.members_on_probation().await.unwrap();
+    assert!(probation.contains_key(&agent));
+    assert!(!probation.contains_key(&parent.principal));
+
+    let through = async || {
+        let agents = authority.agents_through(parent.principal, None).await;
+        agents.unwrap()
+    };
+    assert_eq!(through().await, [agent]);
+    let expiry = authority.identity_facts(agent).await.unwrap();
+    let expiry = expiry.credential.statement.expiry;
+    clock.advance(expiry.saturating_since(pki.now()));
+    clock.advance(DurationMs::from_mins(1));
+    assert_eq!(through().await, [agent]);
+}

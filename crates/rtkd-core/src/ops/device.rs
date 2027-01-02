@@ -82,6 +82,7 @@ pub(super) async fn dispatch(
                     admission: None,
                     handover: None,
                     handover_next: None,
+                    open_tickets: None,
                     note,
                 },
             )

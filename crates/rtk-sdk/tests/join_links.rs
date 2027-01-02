@@ -835,6 +835,7 @@ async fn enroll_by_code() {
     let added = rtk_sdk::AddedAgent {
         agent_of: Some(principal),
         may_add_agents: false,
+        asked_by: None,
     };
     let grant = alice
         .issue_operators_agent_ticket(recipient.public_key(), None, added)

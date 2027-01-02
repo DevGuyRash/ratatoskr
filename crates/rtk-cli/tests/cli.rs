@@ -307,6 +307,32 @@ fn inbox_and_watch_start_with_an_immediate_bounded_page() {
 }
 
 #[test]
+fn open_invitations_are_listed_and_cancelled_by_their_id() {
+    use clap::Parser;
+    use rtk_cli::command::{Cli, invocation};
+    use serde_json::json;
+
+    let id = "0123456789abcdef".repeat(2);
+    for (args, link) in [
+        (vec!["--tickets"], json!({ "step": "tickets" })),
+        (
+            vec!["--cancel-ticket", &id],
+            json!({ "step": "tickets", "withdraw": id }),
+        ),
+    ] {
+        let args = [vec!["rtk", "enroll"], args].concat();
+        let request = invocation(Cli::try_parse_from(args).unwrap().command)
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.operation, rtk_api::OperationId::Enroll);
+        let body: serde_json::Value = serde_json::from_slice(&request.arguments).unwrap();
+        assert_eq!(body["link"], link);
+    }
+    let both = ["rtk", "enroll", "--tickets", "--expel", "somebody"];
+    assert!(Cli::try_parse_from(both).is_err());
+}
+
+#[test]
 fn guided_link_needs_the_same_server_and_directs_automation_to_enroll() {
     let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
     let empty = tempfile::tempdir().unwrap();
