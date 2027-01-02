@@ -816,6 +816,7 @@ impl Endpoint {
             .run(|ctx| crate::contradiction::held(ctx.tx))
             .await?;
         endpoint.set_regressed(regressed);
+        endpoint.resume_server_keys().await?;
         endpoint.recover().await?;
         Ok(endpoint)
     }

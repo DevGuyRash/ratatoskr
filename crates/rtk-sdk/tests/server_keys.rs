@@ -82,7 +82,7 @@ async fn an_endpoint_follows_a_server_once_and_keeps_to_it() {
 
     // The installed pin is still the first one. The endpoint goes on from what it followed.
     drop(endpoint);
-    let endpoint = Endpoint::create(EndpointStore::open(&database).unwrap(), config())
+    let endpoint = Endpoint::open(EndpointStore::open(&database).unwrap(), config())
         .await
         .unwrap();
     assert_eq!(endpoint.server_key_line().await.unwrap(), line);
