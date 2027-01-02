@@ -155,6 +155,9 @@ pub enum AuthorityResponse {
     },
     ApprovalKey(rtk_crypto::VerifyingKey),
     Controllers(Box<rtk_proto::ControllerSet>),
+    AgentTicket(
+        Box<std::result::Result<rtk_identity::TicketGrant, rtk_identity::AgentTicketRefusal>>,
+    ),
     Ticket(Box<EnrollmentTicket>),
     HumanInvitation(Box<EnrollmentTicket>, rtk_crypto::X25519Public),
     Members(rtk_authority::MemberPage),

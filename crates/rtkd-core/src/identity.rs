@@ -1331,6 +1331,9 @@ pub(crate) async fn redeem_remotely(
     runtime: &EndpointRuntime,
     claim: &rtk_identity::TicketClaim,
 ) -> Result<rtk_identity::LinkApproval> {
+    if crate::parent_ticket::separate(runtime) {
+        return crate::roles::enrollment::enroll_agent(runtime, claim.clone()).await;
+    }
     let step = EnrollLink::RedeemTicket {
         claim: artifact(claim, "ticket claim")?,
     };

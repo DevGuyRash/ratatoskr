@@ -365,6 +365,7 @@ pub struct Authority<P, J, K> {
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
+    agent_tickets: rtk_identity::AgentTicketRules,
     pub(crate) objection_window: DurationMs,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
@@ -516,6 +517,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             verifier_keys: None,
             keys,
             authority_key,
+            agent_tickets: Default::default(),
             objection_window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
             clock,
             compute,
@@ -541,6 +543,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
     /// credentials it issues and renews from now on (§3.9).
     pub fn held_to(mut self, bounds: rtk_types::SecurityBounds) -> Self {
         self.objection_window = bounds.controller_objection_window();
+        self
+    }
+    pub fn with_agent_tickets(mut self, rules: rtk_identity::AgentTicketRules) -> Self {
+        self.agent_tickets = rules;
         self
     }
     pub fn configuration(&self) -> &OrgConfiguration {
@@ -791,6 +797,197 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             token,
         })
     }
+    // Under the writer fence. An invitation consumes a place until redemption or expiry.
+    // The membership feed identifies descendants, including those admitted by device code.
+    async fn reserve_agent(
+        &self,
+        parent: &PrincipalCredential,
+        ticket: &EnrollmentTicket,
+        tx: &mut Transaction,
+    ) -> Result<std::result::Result<(), rtk_identity::AgentTicketRefusal>> {
+        if let Err(reason) = self.agent_tickets.permits(parent) {
+            return Ok(Err(reason));
+        }
+        let now = self.clock.now();
+        let mut families = rtk_identity::AgentFamilies::default();
+        let mut from = 1;
+        loop {
+            let page = self.db.notifications(from, 128).await?;
+            for (_, notice) in page.notifications {
+                if let AuthorityNotification::Enrolled(enrollment) = notice
+                    && enrollment.credential.statement.agent_of.is_some()
+                {
+                    let id = enrollment.credential.statement.principal_id;
+                    let record: PrincipalRecord = self
+                        .db
+                        .read(key("principal", &id)?)
+                        .await?
+                        .ok_or_else(missing)?;
+                    let member = &record.enrollment.credential.statement;
+                    let active = !record.revoked && member.expiry > now;
+                    families.record(member, active.then_some(member.issued_at));
+                }
+            }
+            if page.next_cursor <= from {
+                break;
+            }
+            from = page.next_cursor;
+        }
+        let family = families.root(parent.principal_id);
+        let issued = key("agent-tickets", &family)?;
+        let held: Vec<(Timestamp, EnrollmentTicketId)> =
+            self.db.read(issued).await?.unwrap_or_default();
+        let (mut today, mut unused) = (0, 0);
+        let day = DurationMs::from_days(1);
+        let mut keep = Vec::new();
+        for (date, id) in held {
+            let recent = date.saturating_add(day) > now;
+            let prior: TicketRecord = self
+                .db
+                .read(key("ticket", &id)?)
+                .await?
+                .ok_or_else(missing)?;
+            let pending = prior.ticket.expiry > now && !prior.ticket.is_used();
+            today += usize::from(recent);
+            unused += usize::from(pending);
+            if recent || pending {
+                keep.push((date, id));
+            }
+        }
+        let live = families.live(family).count();
+        if let Err(reason) = self.agent_tickets.capacity(today, unused, live) {
+            return Ok(Err(reason));
+        }
+        keep.push((ticket.issued_at, ticket.id));
+        tx.changes.push(self.db.change(issued, &keep).await?);
+        Ok(Ok(()))
+    }
+
+    /// §4.2. The parent's signed request names the key that can open the invitation.
+    pub async fn issue_agent_ticket(
+        &self,
+        request: Signed<rtk_identity::AgentTicketRequest>,
+        rng: &mut dyn Rng,
+    ) -> Result<std::result::Result<rtk_identity::TicketGrant, rtk_identity::AgentTicketRefusal>>
+    {
+        let r = &request.statement;
+        request.verify(&self.active_device(r.device).await?)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &r.device)?)
+            .await?
+            != Some(r.parent)
+        {
+            return Err(denied());
+        }
+        self.require_high_risk_identity(r.parent).await?;
+        self.charge_device_write(r.device).await?;
+        let mut tx = self.begin_write().await?;
+        request.verify(&self.active_device(r.device).await?)?;
+        let parent = self.current_parent(r.parent, r.device).await?;
+        let now = self.clock.now();
+        if !r.asked_at.is_fresh(now, DurationMs::from_mins(10)) {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        let nonce = key("agent-recipient", &(r.parent, r.recipient))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let (mut ticket, token) = EnrollmentTicket::issue(
+            TicketIssuer::Principal(r.parent),
+            self.config.org,
+            None,
+            EnrollmentMode::AgentTicket,
+            now,
+            rtk_types::defaults::TICKET_LIFETIME,
+            rng,
+        )?;
+        let mut opening = [0; 16];
+        rng.fill_bytes(&mut opening);
+        let principal = PrincipalCredential::id_for_home(self.config.org, opening);
+        ticket.principal = Some(principal);
+        if let Err(reason) = self.reserve_agent(&parent, &ticket, &mut tx).await? {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Operator,
+                "family cannot add another agent",
+                parent = r.parent,
+                outcome = rtk_types::HasOutcome::outcome(&reason)
+            );
+            return Ok(Err(reason));
+        }
+        let tk = key("ticket", &ticket.id)?;
+        if self.db.raw(tk).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let record = TicketRecord {
+            admitting_device: None,
+            ticket,
+            plan: EnrollmentPlan {
+                principal,
+                home_nonce: Some(opening),
+                kind: PrincipalKind::Agent,
+                controllers: None,
+                recovery_key: None,
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                credential_expiry: now
+                    .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
+                    .min(self.config.authority.expiry),
+            },
+        };
+        tx.changes.push(self.db.change(tk, &record).await?);
+        let grant = rtk_identity::TicketGrant {
+            claim_key: self.storage_public().await?,
+            sealed_token: rtk_crypto::hpke_seal(
+                &r.recipient,
+                rtk_identity::TICKET_GRANT_CONTEXT,
+                &record.ticket.id.0,
+                token.expose(),
+            )?,
+            ticket: record.ticket,
+        };
+        tx.changes.push(self.db.change(nonce, &true).await?);
+        tx.changes.push(
+            self.db
+                .change(
+                    key("agent-parent", &grant.ticket.id)?,
+                    &(r.parent, r.device, r.may_add_agents),
+                )
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Operator,
+            "issued agent ticket under family limits",
+            parent = r.parent,
+            principal
+        );
+        Ok(Ok(grant))
+    }
+
+    async fn current_parent(
+        &self,
+        parent: PrincipalId,
+        device: DeviceId,
+    ) -> Result<PrincipalCredential> {
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &parent)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.active_device(device).await?;
+        if self.db.read::<PrincipalId>(key("device", &device)?).await? != Some(parent)
+            || record
+                .high_risk_withheld_until
+                .is_some_and(|end| self.clock.now() < end)
+        {
+            return Err(denied());
+        }
+        Ok(record.enrollment.credential.statement)
+    }
+
     pub async fn issue_parent_ticket(
         &self,
         request: Signed<ParentTicketRequest>,
@@ -867,6 +1064,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .is_some_and(|device| device != r.device)
         {
             return Err(denied());
+        }
+        if let Err(reason) = self
+            .reserve_agent(&parent.enrollment.credential.statement, &ticket, &mut tx)
+            .await?
+        {
+            return Err(Error::Refused(rtk_types::HasOutcome::outcome(&reason)));
         }
         let record = TicketRecord {
             admitting_device: Some(r.device),
@@ -1185,6 +1388,37 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         rendering: String,
         verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
     ) -> Result<EnrollmentResult> {
+        self.enroll_presentation(claim, Some(rendering), verifier)
+            .await
+    }
+
+    /// Determine whose current journal must authorize a sealed enrollment.
+    pub async fn agent_parent(
+        &self,
+        ticket: EnrollmentTicketId,
+    ) -> Result<(PrincipalId, DeviceId)> {
+        let (parent, device, _): (PrincipalId, DeviceId, bool) = self
+            .db
+            .read(key("agent-parent", &ticket)?)
+            .await?
+            .ok_or_else(denied)?;
+        Ok((parent, device))
+    }
+
+    pub async fn enroll_agent(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
+        self.enroll_presentation(claim, None, verifier).await
+    }
+
+    async fn enroll_presentation(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        rendering: Option<String>,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
         let presentation = claim.presentation;
         let digest = presentation.digest()?;
         let id = presentation.proof.ticket;
@@ -1203,10 +1437,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let tk = key("ticket", &id)?;
         let mut record: TicketRecord = self.db.read(tk).await?.ok_or_else(missing)?;
-        if record.ticket.mode != EnrollmentMode::HumanFirstDevice
-            || record.plan.kind != PrincipalKind::Human
-        {
-            return Err(denied());
+        match (rendering.is_some(), record.ticket.mode, record.plan.kind) {
+            (true, EnrollmentMode::HumanFirstDevice, PrincipalKind::Human) => {}
+            (false, EnrollmentMode::AgentTicket, PrincipalKind::Agent) => {
+                let (parent, device) = self.agent_parent(id).await?;
+                self.current_parent(parent, device).await?;
+            }
+            _ => return Err(denied()),
         }
         let now = self.clock.now();
         let keys = self.keys.clone();
@@ -1226,7 +1463,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 let checked = ticket.redeem_presentation(
                     &EnrollmentToken::from_bytes(&token)?,
                     &presentation,
-                    Some(&rendering),
+                    rendering.as_deref(),
                     Some(&verifier),
                     now,
                 )?;
@@ -1329,7 +1566,17 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?;
         // An agent that a member's device let in is that member's.
+        let parent: Option<(PrincipalId, DeviceId, bool)> = if plan.kind == PrincipalKind::Agent {
+            self.db.read(key("agent-parent", &ticket)?).await?
+        } else {
+            None
+        };
         let agent_of = match (plan.kind, &certificate.statement.admitted_by) {
+            (PrincipalKind::Agent, Admitter::Device(device))
+                if *device == certificate.statement.device =>
+            {
+                parent.map(|(id, _, _)| id)
+            }
             (PrincipalKind::Agent, Admitter::Device(device)) => {
                 self.db.read::<PrincipalId>(key("device", device)?).await?
             }
@@ -1338,7 +1585,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let credential = self
             .sign(PrincipalCredential {
                 agent_of,
-                may_add_agents: false,
+                may_add_agents: parent.is_some_and(|(_, _, allowed)| allowed),
                 recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey,
