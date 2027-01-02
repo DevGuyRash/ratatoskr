@@ -1862,6 +1862,13 @@ impl MentionRateLimiter {
             role_budget: budget,
         }
     }
+
+    /// Whether anything taken from it still counts at `now`. If not, it is as good as a new one.
+    pub fn counts_at(&self, now: Timestamp) -> bool {
+        [&self.group_budget, &self.role_budget]
+            .iter()
+            .any(|budget| budget.active_start(now).is_some())
+    }
 }
 
 /// What a gateway delegate or a bridge-asserted identity learns about a principal (§6.8). It gets
