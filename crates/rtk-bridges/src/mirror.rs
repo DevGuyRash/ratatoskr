@@ -194,6 +194,44 @@ type RelayKey = crate::email::BoundEncryptionKey;
 #[cfg(not(any(feature = "openpgp", feature = "smime")))]
 type RelayKey = std::convert::Infallible;
 
+impl<T> Bridge<T> {
+    /// Switch the conversation at its sequenced announcement. An older registration
+    /// may already have crossed that point while this one waited for approval or a
+    /// declaration. Leave even an unresolved post to its original effect journal.
+    pub(crate) async fn begin_mirroring(&self, registration: &Registration) -> Result<()> {
+        use crate::store::get;
+        let (id, space) = (registration.config().id, registration.config().space);
+        let pair = registration.is_pair().await?;
+        self.store.transaction(move |tx| {
+            let ready = key("bridge-ready", &id)?;
+            if get::<bool>(tx, &ready)?.unwrap_or(false) { return Ok(()); }
+            if !pair {
+                let begun: Seq = get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
+                let current = key("mirror-current", &space)?;
+                let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
+                let mut after = begun;
+                if let Some((start, old)) = previous {
+                    if start >= begun {
+                        // A later adoption finished first.
+                        put(tx, &key("mirror-cursor", &id)?, &begun)?;
+                        put(tx, &key("mirror-until", &id)?, &begun)?;
+                        return put(tx, &ready, &true);
+                    }
+                    let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
+                    after = after.max(cursor.unwrap_or(start));
+                    if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?.flatten().filter(|f| !f.deletion) {
+                        after = after.max(post.message.seq);
+                    }
+                    put(tx, &key("mirror-until", &old)?, &begun)?;
+                }
+                put(tx, &current, &(begun, id))?;
+                put(tx, &key("mirror-cursor", &id)?, &after)?;
+            }
+            put(tx, &ready, &true)
+        }).await
+    }
+}
+
 impl<T: PlatformTransport> Bridge<T> {
     /// The key relay-sealed mail goes to on this pass, or `None` in any other mode: the one the
     /// attacher's mail-encryption binding names, read live at a fresh head now (PRD §4.11), in the
@@ -471,11 +509,18 @@ impl<T: PlatformTransport> Bridge<T> {
             .statement
             .principal;
         let cursor = self.cursor(id).await?;
-        let rows = self
+        let until: Option<Seq> = self.store.get(key("mirror-until", &id)?).await?;
+        if until.is_some_and(|end| cursor >= end) {
+            return Ok(report);
+        }
+        let mut rows = self
             .endpoint
             .deliverable_after(space, cursor, SCAN_LIMIT)
             .await
             .map_err(mapped)?;
+        if let Some(end) = until {
+            rows.retain(|row| row.message.seq <= end);
+        }
         // What waits here is posted once the repository is private again.
         if rows.iter().any(|row| self.bridged(row, me))
             && let Err(error) = self.still_private(registration).await

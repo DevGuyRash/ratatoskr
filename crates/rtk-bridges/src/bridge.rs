@@ -423,6 +423,7 @@ impl<T> Bridge<T> {
         self.store
             .put(key("standing-grant", &id)?, approved.reach_bound)
             .await?;
+        retry(self.store.put(key("mirror-begun", &id)?, held.begun).await)?;
         self.store.put(key("adopted-at", &id)?, now).await?;
         let registration = match Registration::adopt(
             &declaration,
@@ -559,7 +560,7 @@ impl<T> Bridge<T> {
             .await
             .map_err(mapped)?;
         boundary("bridge.ready.accepted")?;
-        self.store.put(key("bridge-ready", &config.id)?, true).await
+        self.begin_mirroring(registration).await
     }
 
     /// Whether this bridge may act for `registration` now: it is live, declared to the space, and

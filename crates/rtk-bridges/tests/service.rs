@@ -757,7 +757,10 @@ async fn a_bridge_that_was_off_joins_by_the_last_welcome() {
 async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
-    s.adopted().await;
+    let original = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "before renewal").await;
+    assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
     let alice = &s.alice.endpoint;
     let second = another(&s, 40).await;
     let epoch = async || alice.space_info(s.space).await.unwrap().epoch;
@@ -772,6 +775,12 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     }).await;
     let replacement = s.bridge.registration(next).await.unwrap();
     assert!(s.bridge.serving(&replacement).await);
+    s.bridge.mirror_pass(&replacement).await.unwrap();
+    assert_eq!(s.texts(), ["before renewal"]);
+    s.says(&s.carol, &s.c, "new message without opt-in").await;
+    s.bridge.mirror_pass(&original).await.unwrap();
+    assert_eq!(s.bridge.mirror_pass(&replacement).await.unwrap().withheld, 1);
+    assert_eq!(s.texts().len(), 2);
     for (attachment, leaves) in [(&s.attacher, false), (&second, true)] {
         let id = attachment.config().id;
         attach::detach(alice, &s.a, attachment).await.unwrap();
