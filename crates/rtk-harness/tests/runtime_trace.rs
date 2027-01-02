@@ -565,3 +565,71 @@ proptest::proptest! {
         }
     }
 }
+
+#[path = "../../rtk-authority/tests/support/fixture.rs"]
+mod authority_fixture;
+
+/// §15.4. The separate authority changes a controller, then sees the
+/// same journal through the deployment's binding evaluator.
+#[tokio::test]
+async fn authority_controller_history_replays_from_signed_changes() {
+    use rtk_env::Clock;
+    use rtk_identity::{IdentityEvent, JournaledIdentity};
+    use rtk_proto::{
+        ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+        PrincipalKind, SignedControllerStatement,
+    };
+    let mut fixture = authority_fixture::Fixture::new();
+    let service = fixture
+        .open(
+            Arc::new(rtk_store::SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(rtk_store::SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (person, _) = fixture.enroll(&service, 2, PrincipalKind::Human).await;
+    let principal = person.credential.statement.principal_id;
+    let initial = person.credential.statement.controller_set.unwrap();
+    let old = fixture.controllers.remove(&principal).unwrap();
+    let next = rtk_crypto::SigningKey::generate(&mut fixture.rng, rtk_crypto::KeyClass::Controller);
+    let new = KeyMaterial::Ed25519(next.verifying_key());
+    let now = fixture.clock.now();
+    let change = ControllerStatement {
+        principal,
+        signed_at: now,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: initial.version(),
+            proposed_at: now,
+            change: ControllerSetChange::ReplaceKey {
+                old: KeyMaterial::Ed25519(old[0].verifying_key()).id().unwrap(),
+                new: new.clone(),
+            },
+        },
+    };
+    let signed = SignedControllerStatement::sign_ed25519(change, &[&old[0], &old[1]]).unwrap();
+    let journal = [JournaledIdentity {
+        position: 1,
+        sequenced_at: now,
+        event: IdentityEvent::Statement(signed),
+    }];
+    let sink = Arc::new(MemorySink::new());
+    assert!(service.trace_decisions(sink.clone()));
+    let standing = service
+        .follow_journal(principal, &journal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(standing.controllers.unwrap().keys().contains(&new));
+    service
+        .follow_journal_with(principal, &journal, |entries, context, at| {
+            rtk_sdk::replay_authority(entries, context, at)
+                .map_err(|e| rtk_authority::Error::Refused(e.outcome()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let mut records = sink.take();
+    let expected = [rtk_authority::CONTROLLER_MACHINE; 2];
+    check_runtime_trace(&records, &expected).unwrap();
+    records[1].decision.clear();
+    assert!(check_runtime_trace(&records, &expected).is_err());
+}

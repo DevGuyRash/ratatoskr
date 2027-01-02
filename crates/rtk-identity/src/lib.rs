@@ -34,6 +34,7 @@ pub use agent_tickets::{
 };
 mod controller;
 mod controller_recovery;
+pub mod controller_trace;
 mod core;
 mod enrollment;
 mod error;
