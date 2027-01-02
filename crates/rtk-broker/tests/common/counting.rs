@@ -124,6 +124,7 @@ pub struct Counting<S> {
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
     begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
     refused_fences: Arc<Mutex<Vec<SpaceId>>>,
+    pub sequenced_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl<S> Counting<S> {
@@ -161,6 +162,7 @@ impl<S> Counting<S> {
             register_failure: Arc::default(),
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
+            sequenced_calls: Arc::default(),
             begun_stall: Arc::default(),
         }
     }
@@ -783,6 +785,8 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             rtk_env::failpoints::rendezvous("test.fence_unavailable").await;
             return Err(StoreError::Refused(Outcome::JournalUnavailable));
         }
+        self.sequenced_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.sequenced(space, lease).await
     }
 }

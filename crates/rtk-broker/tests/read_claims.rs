@@ -9,6 +9,7 @@ use rtk_proto::{Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, SendAccepte
 use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
 
 on_both! {
+    a_hidden_copy_needs_no_second_receipt_transaction => hidden_copy;
     file_access_follows_the_current_view_and_only_its_acknowledgment => files_in_one_view;
     restore_closes_views_claimed_after_backup => claimed_in_gap;
     restore_closes_views_acknowledged_after_backup => acknowledged_in_gap;
@@ -592,5 +593,65 @@ async fn restore_claims(env: Env, before: bool) {
     }
     a.close().await;
     b.close().await;
+    broker.stop().await;
+}
+
+async fn hidden_copy(env: Env) {
+    use rtk_types::DurationMs;
+    use std::sync::{Arc, atomic::Ordering};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let options = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let (broker, calls) = match env.backend {
+        Backend::Sqlite => {
+            let (broker, primary, _) = counting::start(&env, options).await;
+            (broker, primary.sequenced_calls)
+        }
+        Backend::Postgres => {
+            let (broker, primary, _) = counting::start_pg(&env, options, 8).await;
+            (broker, primary.sequenced_calls)
+        }
+    };
+    let (owner, reader) = (env.org.identity(), env.org.identity());
+    let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut viewer = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut sender, &mut [&mut viewer]).await;
+    let header = altered_header(&owner, space, &Spec::text(), b"hidden", |header| {
+        header.retention_class = rtk_types::RetentionClass::new(
+            DurationMs::from_mins(1),
+            Some(DurationMs::from_hours(1)),
+        )
+        .unwrap();
+        header.burn_class = rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                after: DurationMs::from_secs(10),
+            }]),
+            hide_until_floor: true,
+        };
+    });
+    let accepted: SendAccepted = open_or_refusal(
+        &sender
+            .call(&message_with(header, space, 1, b"hidden"))
+            .await,
+    )
+    .unwrap();
+    let target = accepted.annotation.statement.message_ref();
+    clock.advance(DurationMs::from_secs(15));
+    // The first check publishes the receipt if maintenance has not already done so.
+    // A repeat needs only the scan's fenced snapshot. Allow a concurrent tick.
+    let mut fewest = usize::MAX;
+    for n in 0..4 {
+        let before = calls.load(Ordering::Relaxed);
+        let result = claim(&mut viewer, reader.principal, receipt(&reader, target)).await;
+        assert!(matches!(result, Err(Outcome::NotVisible)));
+        if n > 0 {
+            fewest = fewest.min(calls.load(Ordering::Relaxed) - before);
+        }
+    }
+    assert_eq!(fewest, 1);
+    viewer.close().await;
+    sender.close().await;
     broker.stop().await;
 }
