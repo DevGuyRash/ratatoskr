@@ -1344,13 +1344,30 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt, back: &BTreeSet<Service
     }
     for (path, digest) in restored() {
         match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
-            Ok(bytes) if hex(rtk_crypto::sha256(&bytes)) != *digest => {
-                return Err(Error::denied(
-                    "a file of the previous version did not come back; its stores are kept",
-                ));
+            Ok(bytes) => {
+                let actual = hex(rtk_crypto::sha256(&bytes));
+                if actual == *digest {
+                    continue;
+                }
+                // No saved copy and the failed build's file still here:
+                // the previous installation was missing this file. Restore
+                // that absence, never remove an administrator's edit.
+                if failed.files.get(path) != Some(&actual) {
+                    return Err(Error::denied(
+                        "a file of the previous version did not come back; its stores are kept",
+                    ));
+                }
+                let target = within(root, path);
+                remove(&target)?;
+                sync_parent(&target)?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Process,
+                    "removed a replacement for a previously missing installation file"
+                );
             }
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            read => drop(read?),
+            Err(error) => return Err(error),
         }
     }
     point("install.stores_back")?;

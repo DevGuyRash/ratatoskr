@@ -790,6 +790,21 @@ fn go_back(
     for path in old.files.keys().filter(|path| whole || own.contains(*path)) {
         if let Some(bytes) = optional(acl::read_administered(&saved_file(path), MAX_EXECUTABLE))? {
             replace(path, &bytes, PUBLIC)?;
+        } else if let Some(bytes) = optional(acl::read_administered(path, MAX_EXECUTABLE))? {
+            let actual = hex(rtk_crypto::sha256(&bytes));
+            if old.files.get(path) != Some(&actual) {
+                if failed.files.get(path) != Some(&actual) {
+                    return Err(Error::denied(
+                        "an installation file changed during rollback",
+                    ));
+                }
+                remove(path)?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Process,
+                    "removed a replacement for a previously missing installation file"
+                );
+            }
         }
     }
     let units = |receipt: &Receipt, service: &Service| {

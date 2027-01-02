@@ -671,6 +671,19 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
         }
     }
 
+    // An upgrade replaces even a missing service link. Its new bytes
+    // must not block rollback, including a repeat after restoring files.
+    let before = installed();
+    let link = at("opt/ratatoskr/endpoint/rtkd");
+    std::fs::remove_file(&link).unwrap();
+    failing(&next(), "install.complete=crash");
+    assert_ne!(runs("endpoint"), before);
+    failing(&next(), "install.files_back=crash");
+    kept.apply().unwrap();
+    assert_eq!(installed(), before);
+    assert_eq!(runs("endpoint"), before);
+    assert!(!spare());
+
     // A read failure is not evidence that the service never ran. Preserve the
     // used stores and the undo decision until both markers can be checked.
     let new = next();
