@@ -1890,10 +1890,24 @@ fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// error, the entry stays queued, and it is gated again when the fault is gone.
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
-    if verdict(crate::budget::admit_claim(ctx, &record, &entry.meta))?.is_err() {
+    if let Err(outcome) = verdict(crate::budget::admit_claim(ctx, &record, &entry.meta))? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Outbox,
+            "a queued message claims a budget it may not use",
+            space = entry.space,
+            outcome
+        );
         return Ok(SendGate::Refused);
     }
-    if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
+    if let Err(outcome) = verdict(crate::delegate::recheck_queued(ctx, &record, entry))? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Outbox,
+            "a queued message has no authority of a delegate any more",
+            space = entry.space,
+            outcome
+        );
         return Ok(SendGate::Refused);
     }
     if !record.policy.posts(
@@ -1902,19 +1916,31 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         entry.meta.thread,
         ctx.now,
     ) {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Outbox,
+            "a queued message may not be posted in its space",
+            space = entry.space
+        );
         return Ok(SendGate::Refused);
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = crate::store::stored_body(&bytes)?;
         if let Payload::Report(bytes) = &body.payload
-            && verdict(crate::reporting::check_packets(
+            && let Err(outcome) = verdict(crate::reporting::check_packets(
                 ctx,
                 entry.space,
                 bytes,
                 false,
             ))?
-            .is_err()
         {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Outbox,
+                "a queued report carries evidence that does not hold",
+                space = entry.space,
+                outcome
+            );
             return Ok(SendGate::Refused);
         }
         // A publication that lost its base is void for everybody. If it may have left, only the
@@ -1923,8 +1949,16 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
         let settles = crate::derivation::lost_publication(ctx, &body.payload)?
             && !crate::transmission::can_recall(ctx, entry)?;
         if !settles
-            && verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err()
+            && let Err(outcome) =
+                verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?
         {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Outbox,
+                "the source of a queued message no longer permits it",
+                space = entry.space,
+                outcome
+            );
             return Ok(SendGate::Refused);
         }
     }

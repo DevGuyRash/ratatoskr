@@ -152,15 +152,25 @@ pub(crate) fn watch<P, J>(
             if owner.journals.mode() == ServingMode::FailClosed {
                 return;
             }
-            let Ok(scope) = scope(&owner.keys) else {
-                return;
+            let scope = match scope(&owner.keys) {
+                Ok(scope) => scope,
+                Err(error) => {
+                    rtk_env::log::note!(Error, rtk_env::log::Step::Broker, "this broker no longer checks whether another one took over", outcome = rtk_types::HasOutcome::outcome(&error));
+                    return;
+                }
             };
             let head = tokio::select! {
                 head = owner.journals.authority.head(scope) => head,
                 () = owner.cancel.cancelled() => return,
             };
             // An outage says nothing about who goes on.
-            let Ok(head) = head else { continue };
+            let head = match head {
+                Ok(head) => head,
+                Err(error) => {
+                    rtk_env::log::note!(Warn, rtk_env::log::Step::Broker, "whether another broker took over cannot be read now; asked again after the wait", wait = LOOK, outcome = rtk_types::HasOutcome::outcome(&error));
+                    continue;
+                }
+            };
             // A restored copy may have no generation file, or an older one.
             // While it waits for its first quorum it still needs the same
             // explicit takeover that claim permits at startup.

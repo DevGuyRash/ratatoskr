@@ -213,13 +213,20 @@ impl Starter {
                             rtk_env::log::note!(Refused, rtk_env::log::Step::Agent, "an agent starter was not admitted", containers = self.containers, outcome = rtk_types::HasOutcome::outcome(&error), development_detail = rtk_env::log::causes(&error));
                         }
                     }
-                    Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {}
-                    Err(_) => tokio::time::sleep(AGAIN).await,
+                    Err(error @ (rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_))) => {
+                        rtk_env::log::note!(Refused, rtk_env::log::Step::Agent, "a program of another account wanted to start agents", containers = self.containers, outcome = rtk_types::HasOutcome::outcome(&error));
+                    }
+                    Err(error) => {
+                        rtk_env::log::note!(Warn, rtk_env::log::Step::Agent, "agent starters cannot be taken in; tried again after the wait", containers = self.containers, wait = AGAIN, outcome = rtk_types::HasOutcome::outcome(&error));
+                        tokio::time::sleep(AGAIN).await;
+                    }
                 },
                 () = tokio::time::sleep(PULSE) => {
                     let connected: Vec<_> = self.links.borrow().keys().copied().collect();
                     for whom in connected {
-                        let _ = self.pulse(whom).await;
+                        if let Err(error) = self.pulse(whom).await {
+                            rtk_env::log::note!(Warn, rtk_env::log::Step::Agent, "an agent starter does not answer any more; its runs end", containers = self.containers, outcome = rtk_types::HasOutcome::outcome(&error));
+                        }
                     }
                 }
             }

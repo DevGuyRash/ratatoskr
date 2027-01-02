@@ -447,7 +447,18 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     }
     if !flow.told {
         // Best said, and nothing rests on it: this device may not be able to say anything there.
-        crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?.ok();
+        if let Err(outcome) =
+            crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?
+        {
+            note!(
+                Debug,
+                Step::Admission,
+                "nobody is told that a request to join ended",
+                space = flow.progress.space,
+                request,
+                outcome
+            );
+        }
         flow.told = true;
         store(ctx, &flow)?;
     }

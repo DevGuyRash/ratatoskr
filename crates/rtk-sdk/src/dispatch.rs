@@ -581,6 +581,16 @@ fn mention_flag(
                 1,
             )
         };
+        if let Err(error) = &resolution {
+            note!(
+                Refused,
+                Step::Agent,
+                "a mention wakes nobody here",
+                space = record.space,
+                sender,
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
+        }
         ceiling = ceiling.min(
             resolution
                 .as_ref()

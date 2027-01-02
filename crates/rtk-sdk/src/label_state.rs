@@ -922,7 +922,17 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             &history,
         )?;
     }
-    let _ = crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?;
+    if let Err(outcome) =
+        crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?
+    {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Disclosure,
+            "the gateway does not follow the moderator of a space now",
+            space,
+            outcome
+        );
+    }
     // The per-item cursor is mutable; immutable storage grows only with actual transitions.
     ctx.tx
         .put("label-current-history", space.as_bytes(), &history)?;

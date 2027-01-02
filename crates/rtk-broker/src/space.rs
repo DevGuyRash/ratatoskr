@@ -2269,7 +2269,14 @@ where
                             // target or recover via noticed_through on restart.
                             self.command_session = None;
                             let published = self.publish_notices().await;
-                            if self.fenced(published).await.is_err() {
+                            if let Err(error) = self.fenced(published).await {
+                                note!(
+                                    Warn,
+                                    Step::Journal,
+                                    "a decided notice is not published yet",
+                                    space = self.space,
+                                    outcome = rtk_types::HasOutcome::outcome(&error)
+                                );
                                 Err(BrokerError::refused(Outcome::OutcomeUnknown {
                                     reason: None,
                                 }))
@@ -4338,7 +4345,15 @@ where
                 {
                     // If the store is still unavailable, sync retries under the
                     // next writer's fence before making another decision.
-                    let _ = self.resolve_wakes(&mut probe).await;
+                    if let Err(error) = self.resolve_wakes(&mut probe).await {
+                        note!(
+                            Warn,
+                            Step::Storage,
+                            "whether a message was stored is still unknown; the next read resolves it",
+                            space = self.space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
                 // Non-wake sends have no pending state. A failed probe gets
                 // another notification when the next fenced read resolves it.
@@ -4362,7 +4377,16 @@ where
         if let Some(request) = closed_external {
             // The closure is already durable. Failure here only makes restore more
             // conservative, and cannot turn an accepted message into a refusal.
-            let _ = self.observe_closure(lease, request).await;
+            if let Err(error) = self.observe_closure(lease, request).await {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a closed request is not noted in the evidence journal; a restore reopens it",
+                    space = self.space,
+                    request,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+            }
         }
         if let Some((sender, denial)) = exhaustion
             && let Some(owner) = self.roster.members.get(&sender)

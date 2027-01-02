@@ -1280,32 +1280,58 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let Ok(scopes) = shared.journals.authority.scopes().await else {
-        return;
+    let scopes = match shared.journals.authority.scopes().await {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            note!(
+                Error,
+                Step::Discovery,
+                "the directory lists nothing until the next start",
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
+            return;
+        }
+    };
+    let skipped = |scope: Scope, outcome: Outcome| {
+        note!(
+            Warn,
+            Step::Discovery,
+            "not listed in the directory",
+            space = scope.space(),
+            principal = scope.principal(),
+            outcome
+        )
     };
     for scope in scopes {
         if let Scope::Principal(principal) = scope {
-            if let Ok((visibility, Some(stored))) =
-                crate::authority::principal_listing(shared, principal).await
-            {
-                shared.directory.project(
+            match crate::authority::principal_listing(shared, principal).await {
+                Ok((visibility, Some(stored))) => shared.directory.project(
                     rtk_proto::CardSubject::Principal(principal),
                     visibility,
                     Some(stored.card),
-                );
+                ),
+                Ok((_, None)) => {}
+                Err(error) => skipped(scope, rtk_types::HasOutcome::outcome(&error)),
             }
             continue;
         }
         let Scope::Space(space) = scope else { continue };
-        let Ok(Some(bytes)) = shared.journals.authority_state(scope, policy_key()).await else {
-            continue;
+        let bytes = match shared.journals.authority_state(scope, policy_key()).await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => continue,
+            Err(error) => {
+                skipped(scope, rtk_types::HasOutcome::outcome(&error));
+                continue;
+            }
         };
-        if let Ok(policy) = decode::<crate::policy::SpacePolicy>(&bytes) {
-            shared.directory.project(
+        match decode::<crate::policy::SpacePolicy>(&bytes) {
+            Ok(policy) => shared.directory.project(
                 rtk_proto::CardSubject::Space(space),
                 policy.visibility,
                 policy.card,
-            );
+            ),
+            Err(error) => skipped(scope, rtk_types::HasOutcome::outcome(&error)),
         }
     }
 }

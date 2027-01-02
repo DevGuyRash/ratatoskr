@@ -674,6 +674,19 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
         .is_none_or(|head| head.anchor != signed || !head.members.keys().eq(members.iter())))
 }
 
+/// The spaces with work, and a word in the log where they could not be read.
+fn due<T: Default>(found: Result<T>) -> T {
+    found.unwrap_or_else(|error| {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Worker,
+            "which spaces need their grants or pages kept could not be read",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
+        T::default()
+    })
+}
+
 /// A page names grants or a control that this device cannot show.
 pub(crate) struct Unknown;
 
@@ -699,7 +712,7 @@ impl crate::BrokerClient {
                 self.align_rights().await;
                 aligned = tokio::time::Instant::now();
             }
-            for space in self.grants_due().await.unwrap_or_default() {
+            for space in due(self.grants_due().await) {
                 if let Err(error) = self.endpoint.align_broker_rights(self, space).await {
                     rtk_env::log::note!(
                         Debug,
@@ -710,7 +723,7 @@ impl crate::BrokerClient {
                     );
                 }
             }
-            for space in self.pages_due().await.unwrap_or_default() {
+            for space in due(self.pages_due().await) {
                 if let Err(error) = self.keep_page(space).await {
                     rtk_env::log::note!(
                         Debug,

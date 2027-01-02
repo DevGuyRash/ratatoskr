@@ -606,8 +606,17 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
                 outcome = error.outcome()
             );
         }
-        let Ok(waiting) = endpoint.unpublished_spaces().await else {
-            continue;
+        let waiting = match endpoint.unpublished_spaces().await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Outbox,
+                    "which spaces are still not published could not be read",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
         };
         later.retain(|space, _| {
             waiting
@@ -1351,7 +1360,14 @@ impl EndpointRuntime {
                 Ok(Some(remote)) => self.start_remote_broker(&remote.endpoint).await,
                 // An embedded broker was resumed, or waits for the operator's `rtk up`.
                 Ok(None) => {
-                    let _ = crate::identity::maintain(self).await;
+                    if let Err(error) = crate::identity::maintain(self).await {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Attach,
+                            "the identity is not published yet; the next maintenance round does it",
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                     return;
                 }
                 Err(error) => Err(error),
@@ -2479,7 +2495,19 @@ impl EndpointRuntime {
             provisioned_network(&destinations, roots, None)?,
         );
         // An unreachable witness must not keep the session from opening.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), started.observed()).await;
+        let (limit, began) = (
+            std::time::Duration::from_secs(10),
+            std::time::Instant::now(),
+        );
+        let observed = tokio::time::timeout(limit, started.observed()).await;
+        rtk_env::log::note!(
+            Wait,
+            rtk_env::log::Step::Discovery,
+            "first look at the witnesses of the log",
+            limit = limit,
+            elapsed = began.elapsed(),
+            timed_out = observed.is_err()
+        );
         *monitor = Some(started);
         Ok(())
     }

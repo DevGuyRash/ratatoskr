@@ -747,6 +747,15 @@ impl crate::BrokerClient {
             })
             .await?;
         let known = shown.is_ok();
+        if let Err(error) = &shown {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Policy,
+                "what the custodian's page names cannot be shown to it",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
+        }
         let page = CustodianPage {
             snapshot: reply.body,
             openings: shown.ok().flatten(),

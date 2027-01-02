@@ -101,6 +101,19 @@ fn queue(
     crate::outbox::queue(ctx, compose)
 }
 
+/// What the protocol owes another device. That it cannot be queued refuses nothing here.
+fn said(queued: Result<crate::OutboxId>) -> Result<()> {
+    if let Err(outcome) = crate::receive::verdict(queued)? {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Delivery,
+            "a word on the delivery of a secret could not be queued",
+            outcome
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -109,6 +122,13 @@ pub(crate) fn receive(
     bytes: &[u8],
 ) -> Result<()> {
     let Ok(control) = rtk_codec::from_slice::<Control>(bytes) else {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "a word on the delivery of a secret cannot be read",
+            space,
+            device
+        );
         return Ok(());
     };
     match control {
@@ -146,6 +166,13 @@ pub(crate) fn receive(
                 return Ok(());
             };
             if signed.verify(&key).is_err() {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Delivery,
+                    "a request about a secret is not signed by its device",
+                    space,
+                    device = r.device
+                );
                 return Ok(());
             }
             let Some((message, gift, to, old)) = original else {
@@ -164,7 +191,7 @@ pub(crate) fn receive(
                         },
                         ctx.inner.keys().signing(),
                     )?;
-                    let _ = crate::receive::verdict(queue(
+                    said(queue(
                         ctx,
                         space,
                         [principal].into(),
@@ -189,7 +216,7 @@ pub(crate) fn receive(
             if gift.space != space && !own {
                 // S1 return path. Only the actual final device may ask here.
                 if device == r.device && principal == r.recipient {
-                    let _ = crate::receive::verdict(queue(
+                    said(queue(
                         ctx,
                         gift.space,
                         [gift.creator].into(),
@@ -248,7 +275,7 @@ pub(crate) fn receive(
                     )
                     && signed.verify(&key).is_ok()
                 {
-                    let _ = crate::receive::verdict(queue(
+                    said(queue(
                         ctx,
                         message.space,
                         [r.recipient].into(),
@@ -267,6 +294,13 @@ pub(crate) fn receive(
             };
             let Some(key) = key else { return Ok(()) };
             let Ok(reply) = signed.verify(&key) else {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Delivery,
+                    "an answer about a secret is not signed by its device",
+                    space,
+                    device
+                );
                 return Ok(());
             };
             if r.device != ctx.inner.device

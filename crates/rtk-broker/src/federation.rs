@@ -2166,6 +2166,16 @@ impl Drop for Forget<'_> {
 /// on a peer that stopped reading still ends with a reset, or at shutdown). Both ends may be
 /// writing more than the socket buffers hold, so the heartbeat in the link loop cannot enforce
 /// this deadline. A timed-out, possibly partial frame ends the link; it is never reused.
+/// A peer asked for more at one time than it may. It waits for the answer until its own limit.
+fn unanswered(peer: BrokerId) {
+    note!(
+        Refused,
+        Step::Network,
+        "a peer has too many questions open; this one stays unanswered",
+        peer
+    );
+}
+
 async fn send_or_reset(
     wire: &mut Wire,
     message: &PeerMessage,
@@ -2400,13 +2410,18 @@ where
         .as_ref()
         .map_or(0, |federation| federation.peers.len());
     let permits = Arc::new(Semaphore::new(INBOUND_PER_PEER * peers.max(1)));
+    let mut door = crate::server::Door::default();
     loop {
         let accepted = tokio::select! {
             accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => return,
         };
-        let Ok((tcp, _)) = accepted else { continue };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        let Some((tcp, _)) = door.accepted(accepted) else {
+            continue;
+        };
+        let permit = permits.clone().try_acquire_owned().ok();
+        door.full(permit.is_none());
+        let Some(permit) = permit else {
             drop(tcp);
             continue;
         };
@@ -3169,93 +3184,128 @@ where
         if synced && count > outbound.through {
             let (_, since) = pending.get_or_insert_with(|| (count, tokio::time::Instant::now()));
             if since.elapsed() >= HEARTBEAT * 4 {
+                note!(
+                    Warn,
+                    Step::Network,
+                    "revocations cannot be sent to a peer; link reset",
+                    peer,
+                    waited = since.elapsed(),
+                    limit = HEARTBEAT * 4
+                );
                 break;
             }
         }
         // Give inbound frames a turn even while a large replay fills the writer.
         tokio::select! {
-            () = reset.cancelled() => break,
-            _ = heartbeat.tick() => {
-                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
-                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
-                {
-                    break;
-                }
-            }
-            next = outbound.next(&federation.revocations, ready.outgoing.load(Ordering::Acquire)) => {
-                let Some(message) = next else { continue };
-                if federation.require_trust(peer).is_err() { break }
-                // Cursor recovery uses solicited responses. No live content may leave a
-                // fail-closed sequencer or forwarding broker, even if it was already queued.
-                if matches!(message, PeerMessage::Deliver { .. })
-                    && shared.journals.require_not_fail_closed().is_err()
-                {
-                    continue;
-                }
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
-                if matches!(message, PeerMessage::AuthoritySynced) {
-                    synced = true;
-                }
-            }
-            message = wire.recv() => {
-                let Some((message, size)) = message else { break };
-                if federation.require_trust(peer).is_err() { break; }
-                last_heard = tokio::time::Instant::now();
-                if matches!(message, PeerMessage::AuthorityReady) && !synced { break; }
-                if let PeerMessage::AuthorityResume { positions } = message {
-                    let Some(sender) = resume_tx.take() else { break; };
-                    if sender.send(positions).is_err() { break; }
-                    continue;
-                }
-                if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) { break; }
-                if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
-                    if first {
-                        parts = crate::mirror::Parts::default();
-                        drop(assembling.take());
-                        let limit = if checkpoint { &room.checkpoint } else { &room.reply };
-                        assembling = limit.clone().try_acquire_owned().ok().map(|slot| (checkpoint, slot));
-                    }
-                    if let Some((kind,slot)) = assembling.take() {
-                        if kind!=checkpoint {continue;}
-                        match parts.add(first,last,bytes,checkpoint) {
-                            Ok(Some(bytes)) => {
-                                let part = PeerMessage::JournalPart {checkpoint,first:true,last:true,bytes};
-                                let _ = mirror_tx.try_send((part,Some(slot)));
-                            }
-                            Ok(None) => assembling=Some((kind,slot)),
-                            Err(_) => {
-                                parts=crate::mirror::Parts::default();
-                                note!(Refused, Step::Journal, "discarded invalid journal fragment", peer);
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
-                    // Feedback and offers can be repeated. Leave room for the
-                    // JournalNext that follows MirrorStatus and JournalStored.
-                    let permit=if matches!(message,PeerMessage::JournalNext{..}) {
-                        let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
-                        Some(slot)
-                    } else if mirror_tx.capacity()>RESERVED {
-                        None
-                    } else {continue;};
-                    let _ = mirror_tx.try_send((message,permit));
-                    continue;
-                }
-                let handled = tokio::select! {
-                    result = handle(&shared, &federation, peer, (message, size), &budget, &authority, &ready) => result,
-                    () = reset.cancelled() => break,
-                    // A full inbound queue can hide a disconnected socket
-                    // from the heartbeat loop. Limit only a single stalled send.
-                    () = tokio::time::sleep(HEARTBEAT * 4) => break,
-                };
-                if !handled {
-                    note!(Warn, Step::Network, "peer protocol refused; link reset", peer);
-                    break;
-                }
-            }
-        }
+                   () = reset.cancelled() => break,
+                   _ = heartbeat.tick() => {
+                       if let Err(error) = federation.require_trust(peer) {
+                           note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                           break;
+                       }
+                       let silent = last_heard.elapsed();
+                       if silent > HEARTBEAT * 4 {
+                           note!(Warn, Step::Network, "a peer is silent; link reset", peer, silent, limit = HEARTBEAT * 4);
+                           break;
+                       }
+                       if !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await {
+                           note!(Warn, Step::Network, "a peer takes no heartbeat; link reset", peer);
+                           break;
+                       }
+                   }
+                   next = outbound.next(&federation.revocations, ready.outgoing.load(Ordering::Acquire)) => {
+                       let Some(message) = next else { continue };
+                       if let Err(error) = federation.require_trust(peer) {
+                           note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                           break;
+                       }
+                       // Cursor recovery uses solicited responses. No live content may leave a
+                       // fail-closed sequencer or forwarding broker, even if it was already queued.
+                       if matches!(message, PeerMessage::Deliver { .. })
+                           && shared.journals.require_not_fail_closed().is_err()
+                       {
+                           note!(Debug, Step::Delivery, "delivery to a peer held back; the journals are fail-closed", peer);
+                           continue;
+                       }
+                       if !send_or_reset(&mut wire, &message, &reset).await {
+                           note!(Warn, Step::Network, "a peer takes no frame; link reset", peer);
+                           break;
+                       }
+                       if matches!(message, PeerMessage::AuthoritySynced) {
+                           synced = true;
+                       }
+                   }
+                   message = wire.recv() => {
+                       let Some((message, size)) = message else {
+                           note!(Info, Step::Network, "a peer closed the link or sent what cannot be read", peer);
+                           break;
+                       };
+                       if let Err(error) = federation.require_trust(peer) {
+                           note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                           break;
+                       }
+                       last_heard = tokio::time::Instant::now();
+                       if matches!(message, PeerMessage::AuthorityReady) && !synced {
+        note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer); break; }
+                       if let PeerMessage::AuthorityResume { positions } = message {
+                           let Some(sender) = resume_tx.take() else {
+        note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer); break; };
+                           if sender.send(positions).is_err() { break; }
+                           continue;
+                       }
+                       if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) {
+        note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer); break; }
+                       if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
+                           if first {
+                               parts = crate::mirror::Parts::default();
+                               drop(assembling.take());
+                               let limit = if checkpoint { &room.checkpoint } else { &room.reply };
+                               assembling = limit.clone().try_acquire_owned().ok().map(|slot| (checkpoint, slot));
+                           }
+                           if let Some((kind,slot)) = assembling.take() {
+                               if kind!=checkpoint {continue;}
+                               match parts.add(first,last,bytes,checkpoint) {
+                                   Ok(Some(bytes)) => {
+                                       let part = PeerMessage::JournalPart {checkpoint,first:true,last:true,bytes};
+                                       let _ = mirror_tx.try_send((part,Some(slot)));
+                                   }
+                                   Ok(None) => assembling=Some((kind,slot)),
+                                   Err(_) => {
+                                       parts=crate::mirror::Parts::default();
+                                       note!(Refused, Step::Journal, "discarded invalid journal fragment", peer);
+                                   }
+                               }
+                           }
+                           continue;
+                       }
+                       if matches!(message, PeerMessage::MirrorStatus {..} | PeerMessage::JournalHeads(_) | PeerMessage::JournalStored(_) | PeerMessage::JournalNext{..}) {
+                           // Feedback and offers can be repeated. Leave room for the
+                           // JournalNext that follows MirrorStatus and JournalStored.
+                           let permit=if matches!(message,PeerMessage::JournalNext{..}) {
+                               let Ok(slot)=room.page.clone().try_acquire_owned() else {continue;};
+                               Some(slot)
+                           } else if mirror_tx.capacity()>RESERVED {
+                               None
+                           } else {continue;};
+                           let _ = mirror_tx.try_send((message,permit));
+                           continue;
+                       }
+                       let handled = tokio::select! {
+                           result = handle(&shared, &federation, peer, (message, size), &budget, &authority, &ready) => result,
+                           () = reset.cancelled() => break,
+                           // A full inbound queue can hide a disconnected socket
+                           // from the heartbeat loop. Limit only a single stalled send.
+                           () = tokio::time::sleep(HEARTBEAT * 4) => {
+                               note!(Warn, Step::Network, "a message of a peer is not taken in time; link reset", peer, limit = HEARTBEAT * 4);
+                               break;
+                           }
+                       };
+                       if !handled {
+                           note!(Warn, Step::Network, "peer protocol refused; link reset", peer);
+                           break;
+                       }
+                   }
+               }
     }
     reset.cancel();
     // The next owner cannot publish a link until all these tables are drained.
@@ -3403,6 +3453,7 @@ where
                 return false;
             }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3431,6 +3482,7 @@ where
         #[cfg(feature = "raft")]
         PeerMessage::RaftRequest { id, body } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let Ok(request) = crate::wire::decode::<crate::raft::Rpc>(&body) else {
@@ -3490,14 +3542,26 @@ where
             }
             // Past the budget a query goes unanswered and the asker's wait runs out.
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 // A broker that cannot tell now does not deny the space: it stays silent.
-                let Ok(here) = crate::space::exists(&shared, space).await else {
-                    return;
+                let here = match crate::space::exists(&shared, space).await {
+                    Ok(here) => here,
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Storage,
+                            "a peer is not told whether a space is here",
+                            peer,
+                            space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                        return;
+                    }
                 };
                 // The stores of a replacement hold more than what moved to it.
                 let here = here && !shared.elsewhere(space);
@@ -3828,6 +3892,7 @@ where
             credential,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3853,13 +3918,23 @@ where
                 let probationary = match checked {
                     Ok(value) => Some(value),
                     Err(BrokerError::Refused(_)) => None,
-                    Err(_) => return,
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Authentication,
+                            "a relayed device could not be checked for a peer",
+                            peer,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                        return;
+                    }
                 };
                 federation.notify(peer, PeerMessage::RelayChecked { id, probationary });
             });
         }
         PeerMessage::CheckMembership { id, question } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3919,6 +3994,7 @@ where
             permission,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3952,6 +4028,7 @@ where
             admissions,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                unanswered(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -4357,6 +4434,13 @@ where
                         // Losing this notification leaves a connected device
                         // waiting forever. Link cleanup also forces a resume.
                         if link.normal.try_send(ended).is_err() {
+                            note!(
+                                Warn,
+                                Step::Network,
+                                "a peer cannot be told that a session ended; link reset",
+                                peer = *old_peer,
+                                device = device.1
+                            );
                             link.reset.cancel();
                         }
                     }
@@ -4520,7 +4604,16 @@ async fn pump<P, J>(
             .await
         {
             Ok(frames) => frames,
-            Err(_) => break true,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "a proxied session cannot be read on; it ends",
+                    device = device.1,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                break true;
+            }
         };
         for frame in &frames {
             let sent = send_delivery(&shared, &federation, &session, frame).await;
@@ -4874,7 +4967,16 @@ where
                         Some(name) => match journal.beside(head.scope, vec![name]).await {
                             Ok(found) => found.into_iter().next().flatten(),
                             // A copy without it would pass for one whose members agreed.
-                            Err(_) => break,
+                            Err(error) => {
+                                note!(
+                                    Warn,
+                                    Step::Journal,
+                                    "the proof beside a journal entry could not be read for a mirror",
+                                    peer,
+                                    outcome = rtk_types::HasOutcome::outcome(&error)
+                                );
+                                break;
+                            }
                         },
                         None => None,
                     };

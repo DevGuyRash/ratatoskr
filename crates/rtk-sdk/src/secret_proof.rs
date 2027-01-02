@@ -1008,7 +1008,17 @@ pub(crate) fn receive(
             Ok(())
         }
         Ok(Word::Carrying(subjects)) => carrying(ctx, space, (sender, device), subjects),
-        Err(_) => Ok(()),
+        Err(_) => {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Delivery,
+                "a word on carried secrets cannot be read",
+                space,
+                sender,
+                device
+            );
+            Ok(())
+        }
     }
 }
 

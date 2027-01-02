@@ -540,10 +540,18 @@ impl BrokerClient {
                     Ok(spaces)
                 })
                 .await;
-            if let Ok(spaces) = pending
-                && !spaces.is_empty()
-            {
-                let _ = self.synchronize_burns_in(spaces).await;
+            let refreshed = match pending {
+                Ok(spaces) if spaces.is_empty() => Ok(()),
+                Ok(spaces) => self.synchronize_burns_in(spaces).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = refreshed {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Journal,
+                    "the burns of quoted messages could not be read",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
             tokio::select! {
                 () = self.endpoint.inner.quote_sync.notified() => {}

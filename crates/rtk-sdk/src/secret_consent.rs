@@ -338,6 +338,13 @@ pub(crate) fn answer_offer(
 ) -> Result<()> {
     // Whatever a member puts in an offer is no fault of this endpoint's.
     let Ok(offer) = rtk_codec::from_slice::<Offer>(bytes) else {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Consent,
+            "the offer of a secret cannot be read",
+            space = record.space,
+            sender
+        );
         return Ok(());
     };
     let at = annotation.statement.delivered_at;
@@ -525,6 +532,13 @@ pub(crate) fn answered(
     bytes: &[u8],
 ) -> Result<()> {
     let Ok(answer) = rtk_codec::from_slice::<Answer>(bytes) else {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Consent,
+            "the answer to the offer of a secret cannot be read",
+            space,
+            device
+        );
         return Ok(());
     };
     if answer.sender != ctx.principal()? || answer.acceptance.is_some() == answer.refusal.is_some()

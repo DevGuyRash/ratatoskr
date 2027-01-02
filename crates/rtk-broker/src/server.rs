@@ -106,6 +106,45 @@ impl<P, J> Server<P, J> {
     }
 }
 
+/// What keeps a listener from taking connections, logged when it begins and when it ends: anybody
+/// can connect as often as they like, and a log of each refusal would push out everything else.
+#[derive(Default)]
+pub(crate) struct Door {
+    failing: bool,
+    full: bool,
+}
+
+impl Door {
+    pub(crate) fn accepted<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
+        let error = accepted.as_ref().err();
+        if error.is_some() != self.failing {
+            note!(
+                Change,
+                Step::Listener,
+                "connections cannot be accepted",
+                from = self.failing,
+                to = error.is_some(),
+                os_error = error.and_then(std::io::Error::raw_os_error)
+            );
+            self.failing = error.is_some();
+        }
+        accepted.ok()
+    }
+
+    pub(crate) fn full(&mut self, full: bool) {
+        if full != self.full {
+            note!(
+                Change,
+                Step::Listener,
+                "connections refused at the limit",
+                from = self.full,
+                to = full
+            );
+            self.full = full;
+        }
+    }
+}
+
 /// Accept connections until the broker shuts down.
 pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: rtk_ipc::Listening)
 where
@@ -114,15 +153,18 @@ where
 {
     let shared = server.shared.clone();
     let permits = Arc::new(Semaphore::new(shared.limits.max_connections));
+    let mut door = Door::default();
     loop {
         let accepted = tokio::select! {
             accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => break,
         };
-        let Ok((tcp, peer)) = accepted else {
+        let Some((tcp, peer)) = door.accepted(accepted) else {
             continue;
         };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        let permit = permits.clone().try_acquire_owned().ok();
+        door.full(permit.is_none());
+        let Some(permit) = permit else {
             // At the connection bound: refuse at once rather than queue.
             drop(tcp);
             continue;

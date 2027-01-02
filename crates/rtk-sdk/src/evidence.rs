@@ -172,7 +172,17 @@ impl crate::BrokerClient {
         space: SpaceId,
         request: RequestId,
     ) -> Option<OwnedMutexGuard<()>> {
-        let replay = self.replay_space(space).await.ok()?;
+        let unread = |error: crate::SdkError| {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Journal,
+                "whether the evidence of a request is whole could not be read",
+                space,
+                request,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
+        };
+        let replay = self.replay_space(space).await.map_err(unread).ok()?;
         let frame = self
             .domain_request(
                 rtk_proto::caps::SIGNATURE_BINDING.parse().ok()?,
@@ -180,6 +190,7 @@ impl crate::BrokerClient {
                 rtk_broker::endpoint_evidence::GapRequest { space, request },
             )
             .await
+            .map_err(unread)
             .ok()?;
         let gap = rtk_codec::from_slice::<bool>(&frame.body).ok()?;
         (!gap).then_some(replay)

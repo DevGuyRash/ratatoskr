@@ -400,7 +400,16 @@ fn export_items(
         if let Some((id, purpose)) = commit {
             // One that the sequencer would refuse holds up what was signed behind it, here as there.
             let commit = crate::native_broker::membership_commit(ctx, id, purpose, message)?;
-            if receive::verdict(crate::native_broker::require_admitted(ctx, &commit))?.is_err() {
+            if let Err(outcome) =
+                receive::verdict(crate::native_broker::require_admitted(ctx, &commit))?
+            {
+                note!(
+                    Warn,
+                    Step::Outbox,
+                    "a change of membership holds up what is exported behind it",
+                    space = commit.space,
+                    outcome
+                );
                 break;
             }
             let signed = rtk_proto::Signed::sign(commit, ctx.inner.keys().signing())?;

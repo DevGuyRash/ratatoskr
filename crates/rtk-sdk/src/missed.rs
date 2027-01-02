@@ -301,7 +301,15 @@ impl Page {
                     }
                 }
                 Entry::Lift(lift) if lift.at < through => {
-                    let _ = receive::verdict(lift.keep(tx, space))?;
+                    if let Err(outcome) = receive::verdict(lift.keep(tx, space))? {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Reception,
+                            "the end of an earlier restriction is not kept",
+                            space,
+                            outcome
+                        );
+                    }
                 }
                 Entry::Missing(seq, gap) if main && *seq < through => {
                     if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?

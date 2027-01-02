@@ -3955,7 +3955,15 @@ pub(crate) fn judge_again(
     }
     ctx.tx.raw().execute_batch("RELEASE judged_again")?;
     let judged = verdict(judged)?;
-    if judged.is_err() {
+    if let Err(outcome) = &judged {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Reception,
+            "a control judged again has no effect now",
+            space = at.space,
+            seq = at.seq,
+            outcome = outcome.clone()
+        );
         let statement = &header.statement;
         if let Some(sender) = author(ctx, header)? {
             at_time(ctx, annotation.statement.delivered_at, |ctx| {

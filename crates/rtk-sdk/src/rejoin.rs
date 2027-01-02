@@ -992,6 +992,14 @@ pub(crate) fn receive_rejoin_notice(
     sealed: &[u8],
 ) -> Result<bool> {
     let Ok(submission) = rtk_codec::from_slice::<RejoinSubmission>(sealed) else {
+        note!(
+            Debug,
+            Step::Readmission,
+            "a notice is no request to be readmitted",
+            space,
+            principal = requester,
+            request
+        );
         return Ok(false);
     };
     let rejoin = submission.rejoin;

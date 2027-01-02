@@ -457,7 +457,14 @@ where
                 let published = commit(&owner, scope, record).await;
                 if published.is_err() {
                     // Whatever the journal holds now is visible to the next attempt.
-                    let _ = catch_up(&owner, scope).await;
+                    if let Err(error) = catch_up(&owner, scope).await {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Journal,
+                            "the log of keys is not caught up after a failed publication",
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
                 published
             };

@@ -763,8 +763,20 @@ fn service_main(_: Vec<OsString>) {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
-    let Ok(handle) = service_control_handler::register(&work.name, handler) else {
-        return;
+    let handle = match service_control_handler::register(&work.name, handler) {
+        Ok(handle) => handle,
+        Err(error) => {
+            note!(
+                Error,
+                Step::Process,
+                "the service manager takes no control handler; the service does not run",
+                os_error = match &error {
+                    windows_service::Error::Winapi(error) => error.raw_os_error(),
+                    _ => None,
+                }
+            );
+            return;
+        }
     };
     let _ = STATUS.set(handle);
     if let Some(service) = work.service {

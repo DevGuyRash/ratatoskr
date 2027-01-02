@@ -418,6 +418,14 @@ async fn backup(
         let current =
             crate::secret_ends::standing_here(&scoped, &agent, custodian, &mut unreadable).await;
         if !unreadable.is_empty() || current.is_err() {
+            note!(
+                Warn,
+                Step::Custodian,
+                "a listing leaves out secrets that cannot be read",
+                agent = who,
+                unreadable = unreadable.len(),
+                outcome = current.as_ref().err().map(rtk_types::HasOutcome::outcome)
+            );
             omitted.insert(who);
             omitted_secrets.extend(unreadable);
         }

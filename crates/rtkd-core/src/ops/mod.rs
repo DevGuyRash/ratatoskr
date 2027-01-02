@@ -406,9 +406,17 @@ impl DispatchContext {
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
-                let client = endpoint.sequencer().await.ok()?;
+                let unable = |error: Error| {
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Admission,
+                        "requests to join wait for the server or its log",
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                };
+                let client = endpoint.sequencer().await.map_err(unable).ok()?;
                 // Without the log an exchange waits: nothing else says who the others are.
-                let kt = endpoint.kt_reader().await.ok()?;
+                let kt = endpoint.kt_reader().await.map_err(unable).ok()?;
                 Some((client, Some(kt)))
             }
         });

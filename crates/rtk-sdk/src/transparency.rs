@@ -966,8 +966,18 @@ impl Endpoint {
         source: &KtSource,
     ) -> Result<()> {
         for head in self.unproved_kt_heads(partner).await? {
-            if let Ok(proof) = fetch_consistency(&source.network, &source.broker, &head).await {
-                let _ = self.prove_kt_head(partner, head, proof).await;
+            let proved = match fetch_consistency(&source.network, &source.broker, &head).await {
+                Ok(proof) => self.prove_kt_head(partner, head, proof).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = proved {
+                note!(
+                    Warn,
+                    Step::Discovery,
+                    "a head of the log that a peer compared waits for its proof",
+                    org = partner,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(())
@@ -1654,7 +1664,16 @@ async fn earlier_statements(
             Ok(bytes) => {
                 rtk_codec::from_slice::<Vec<rtk_broker::OperatorEntry>>(&bytes).unwrap_or_default()
             }
-            Err(_) => Vec::new(),
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Discovery,
+                    "the operator's earlier statements are not served",
+                    after,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                Vec::new()
+            }
         };
         match page.last() {
             Some(last) if last.log_index > after => after = last.log_index,
