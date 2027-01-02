@@ -741,6 +741,7 @@ struct Serde {
     skipped: bool,
     by_function: bool,
     bytes: bool,
+    changes_mapping: bool,
 }
 
 impl Serde {
@@ -748,7 +749,7 @@ impl Serde {
         // serde_bytes changes only the payload. Serde still tests the
         // original field before writing it, and needs an explicit read default.
         let bytes = self.bytes && matches!(ty, "Vec<u8>" | "Option<Vec<u8>>");
-        if self.custom_default || (self.by_function && !bytes) || self.form.contains("flatten") {
+        if self.custom_default || (self.by_function && !bytes) || self.changes_mapping {
             return false;
         }
         match self.predicate.as_deref() {
@@ -799,6 +800,10 @@ impl Serde {
                     if let ("with", Meta::NameValue(pair)) = (name.as_str(), &meta) {
                         serde.bytes = constant(&pair.value) == "serde_bytes";
                     }
+                    serde.changes_mapping |= matches!(
+                        name.as_str(),
+                        "flatten" | "skip_deserializing" | "alias" | "rename"
+                    );
                     serde.by_function |= matches!(name.as_str(), "with" | "deserialize_with");
                     let value = match &meta {
                         Meta::Path(_) => String::new(),

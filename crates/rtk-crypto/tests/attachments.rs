@@ -5,12 +5,12 @@ use rtk_crypto::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, CryptoError, SEALED_CHUNK_SIZE,
     SeededRng, open_attachment, seal_attachment, sha256,
 };
+
 #[test]
 fn attachment_cipher_zeroizes_its_key_on_drop() {
     fn requires_wipe<T: zeroize::ZeroizeOnDrop>() {}
     requires_wipe::<chacha20poly1305::ChaCha20Poly1305>();
 }
-
 
 #[test]
 fn indexed_chunks_preserve_stream_positions_and_the_final_flag() {

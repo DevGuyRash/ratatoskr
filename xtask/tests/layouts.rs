@@ -295,6 +295,8 @@ fn optional_bytes_need_the_right_default_and_omission_even_with_a_codec() {
         for bad in [
             now.replace("default, ", ""),
             now.replace(skip, "always"),
+            now.replace("default, ", "default, skip_deserializing, "),
+            now.replace("default, ", r#"default, rename = "name", "#),
             now.replace("serde_bytes", "custom"),
             now.replace("name: String", "name: u32"),
         ] {
@@ -338,6 +340,11 @@ fn compat_readers_may_project_new_fields_but_cannot_reinterpret_old_ones() {
             r#"#[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")] extra: Option<Vec<u8>>"#,
             "#[serde(default)] extra: compat::Newer<Option<serde_bytes::ByteBuf>>",
             "fields.extra.0.map(serde_bytes::ByteBuf::into_vec)",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Vec::is_empty", with = "serde_bytes")] extra: Vec<u8>"#,
+            "#[serde(default)] extra: compat::Newer<serde_bytes::ByteBuf>",
+            "fields.extra.0.into_vec()",
         ),
     ] {
         let now = source(
