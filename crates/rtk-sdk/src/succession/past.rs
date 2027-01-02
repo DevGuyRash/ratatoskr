@@ -209,6 +209,20 @@ pub(crate) fn earlier(tx: &Tx<'_>, space: SpaceId, at: Seq) -> Result<HistoryGap
     Ok(HistoryGap::Rules { position })
 }
 
+/// The first position that a comparison can agree on if the rules are described as they are at
+/// `described`: after the change before that. What came earlier concerns nobody any more.
+pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId, described: Seq) -> Result<Seq> {
+    let forgotten = tx
+        .get::<BTreeSet<Seq>>(FORGOTTEN, space.as_bytes())?
+        .unwrap_or_default();
+    let held = changes(tx, space, Seq(0), described)?;
+    let last = held
+        .last()
+        .max(forgotten.range(..described).next_back())
+        .copied();
+    Ok(last.map_or(Seq(0), |before| Seq(before.0 + 1)))
+}
+
 /// The rules described at `described` have to be the ones of `agreed` here.
 pub(crate) fn unchanged(tx: &Tx<'_>, space: SpaceId, agreed: Seq, described: Seq) -> Result<()> {
     let (start, end) = (agreed.min(described), agreed.max(described));
@@ -367,11 +381,17 @@ impl Settings {
         }
     }
 
-    /// More witnesses than the group names could never answer.
-    pub(super) fn keep_witnesses(&mut self, held: u64, group: &GroupPolicy) {
-        if self.witnesses > group.witness_keys.len() as u64 {
-            self.witnesses = held;
+    /// Of what `policy` and a late change ask for together, what the space can meet: more witnesses
+    /// than the group names, or more approvals than it has members, could never answer.
+    pub(super) fn with_late(&self, late: &Self, policy: &SpacePolicy, group: &GroupPolicy) -> Self {
+        let mut both = self.stricter(late);
+        if both.witnesses > group.witness_keys.len() as u64 {
+            both.witnesses = self.witnesses;
         }
+        both.approvals = both
+            .approvals
+            .min(policy.most_approvals().max(self.approvals));
+        both
     }
 
     /// The names of what differs, for a person.
@@ -680,15 +700,30 @@ pub(super) fn later(
             found.push(Later { position, change });
         }
     }
+    let mut unread = Vec::new();
     for n in start.0 + 1..=record.cursor.0 {
         let position = Seq(n);
         if !explained.contains(&position)
-            && let Some(change) = super::fresh::unclear(ctx, space, position)?
+            && let Some(change) = super::fresh::unread(ctx, space, position)?
         {
-            let change = Change::Dropped(change.into());
-            found.push(Later { position, change });
+            unread.push((position, change));
         }
     }
+    // The newest ones one by one, which is as many as anybody can look into.
+    let older = unread.len().saturating_sub(KEPT);
+    if let Some((position, _)) = older.checked_sub(1).and_then(|last| unread.get(last)) {
+        let change = Change::Dropped(format!(
+            "{older} items up to here that this device does not have or could not judge"
+        ));
+        found.push(Later {
+            position: *position,
+            change,
+        });
+    }
+    found.extend(unread.drain(older..).map(|(position, change)| Later {
+        position,
+        change: Change::Dropped(change.into()),
+    }));
     Ok(found)
 }
 
@@ -807,7 +842,10 @@ pub(super) fn describe(taking: &Taking, holder: Option<PrincipalId>) -> String {
             format!("{person} lost all authority")
         }
         Taking::Limits(person, _) => format!("{person} was limited"),
-        Taking::Settings(_) => "stricter rules for the conversation".into(),
+        Taking::Settings(_) => {
+            "stricter rules for the conversation, as far as its members and witnesses can meet them"
+                .into()
+        }
         Taking::Reporting => "reports were switched off".into(),
         Taking::Stop(scope, _) => format!("a stop {}", of(*scope)),
         Taking::Deadline(_) => "an earlier deletion time for messages already sent".into(),
@@ -873,9 +911,9 @@ pub(super) fn apply(rules: &mut super::fresh::rules::Rules, later: &[Later]) {
                 *own = stricter(own, after, &usual);
             }
             Taking::Settings(after) => {
-                let mut both = Settings::of(&rules.base, &rules.group).stricter(after);
-                both.keep_witnesses(rules.base.witness_k, &rules.group);
-                both.set(&mut rules.base, &mut rules.group);
+                Settings::of(&rules.base, &rules.group)
+                    .with_late(after, &rules.base, &rules.group)
+                    .set(&mut rules.base, &mut rules.group);
             }
             Taking::Reporting => rules.reporting_off = true,
             Taking::Stop(scope, raised) => {

@@ -15,7 +15,8 @@ pub(crate) fn origin_key() -> DedupKey {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Cut {
-    /// Only maintenance follows the live group's later appointments. The
+    /// The lease, where it isn't the one that the plan names: the server had changed its key
+    /// before it opened the group, or the live group moved on since. The
     /// original retirement, checkpoint, electorate and agreement never change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance: Option<SequencerLease>,
@@ -44,9 +45,10 @@ impl Cut {
         devices: Devices,
         first: RosterEntry,
         header: SpacePolicy,
+        maintenance: Option<SequencerLease>,
     ) -> Self {
         Self {
-            maintenance: None,
+            maintenance,
             selection,
             opening,
             inspection,
@@ -75,7 +77,7 @@ impl Cut {
     /// What the server tells the members of the group that they opened with the appointment.
     pub(super) fn receipt(
         self,
-        at: Timestamp,
+        installed: Installed,
         signing: &rtk_crypto::SigningKey,
     ) -> BrokerResult<Signed<fresh::Receipt>> {
         let receipt = fresh::Receipt {
@@ -83,11 +85,8 @@ impl Cut {
             opening: self.opening,
             destination: self.plan.destination,
             generation: self.plan.statement.generation,
-            at,
-            installed: Signed::sign(
-                Installed(self.plan.statement, at, signing.verifying_key()),
-                signing,
-            )?,
+            at: installed.1,
+            installed: Signed::sign(installed, signing)?,
         };
         Ok(Signed::sign(receipt, signing)?)
     }
@@ -218,7 +217,6 @@ where
     J: JournalStore + Clone + 'static,
 {
     let source = opening.statement.source;
-    let key = keys.verifying_key();
     let leases = crate::Leases::single(keys.broker_id());
     let cut = if let Some(saved) = held(&journals.primary, source).await? {
         if saved.opening != opening {
@@ -226,7 +224,7 @@ where
         }
         saved
     } else {
-        let accepted = fresh::accepted(path, &key, source)?.ok_or_else(denied)?;
+        let accepted = fresh::accepted(path, keys, source)?.ok_or_else(denied)?;
         let certificate = &accepted.assembly.certificate;
         let (offer, policy, roster, signers) = inspect(
             journals,
@@ -244,6 +242,7 @@ where
             return Err(fenced());
         }
         let inspection = offer.proposal.statement(&policy, &roster)?.anchor.hash;
+        let changes = keys.as_named(&accepted.plan.statement.new_broker)?.since;
         let (plan, decision, devices, header, opening) = journals
             .compute()
             .submit(move || -> BrokerResult<_> {
@@ -260,6 +259,7 @@ where
                     bound(&devices, plan.organizer, opening.statement.device).ok_or_else(denied)?;
                 opening.verify(signer)?;
                 let decision = Appointment {
+                    changes,
                     statement: plan.statement.clone(),
                     votes: accepted
                         .assembly
@@ -305,7 +305,7 @@ where
         first.journal_admission = None;
         let vouching = vouching(&opening.statement, partners);
         let cut = Cut {
-            maintenance: None,
+            maintenance: decision.own_lease(),
             selection: offer.proposal.selection.clone(),
             opening,
             inspection,
@@ -349,9 +349,10 @@ where
         .decided_at
         .ok_or_else(fenced)?;
     let signing = keys.signing().clone();
+    let installed = Installed::by(cut.plan.statement.clone(), at, keys)?;
     journals
         .compute()
-        .submit(move || cut.receipt(at, &signing))?
+        .submit(move || cut.receipt(installed, &signing))?
         .await?
 }
 
@@ -545,17 +546,24 @@ pub(crate) async fn admit<T: SequencedTxn>(
     if waiting.remaining.is_empty() {
         return Ok(false);
     }
+    let listed = |cert: &Signed<rtk_proto::DeviceCertificate>| {
+        let named = &cert.statement;
+        bound(&waiting.remaining, named.principal, named.device) == Some(&named.device_key)
+    };
+    // Somebody whom an administrator invited since then comes in as into any other group. An agreed
+    // member who never enters holds up nobody else.
+    if !commit.adds.iter().any(listed) {
+        return Ok(false);
+    }
     let [cert] = commit.adds.as_slice() else {
         return Err(denied());
     };
-    let candidate = &cert.statement;
     if !commit.removes.is_empty()
         || commit.rotation.is_some()
         || device != waiting.issuer
         || commit.consents.len() != 1
         || commit.permissions.len() != 1
-        || bound(&waiting.remaining, candidate.principal, candidate.device)
-            != Some(&candidate.device_key)
+        || !listed(cert)
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }

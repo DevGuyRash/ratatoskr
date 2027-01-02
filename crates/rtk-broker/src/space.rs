@@ -5714,7 +5714,8 @@ where
         permission: Signed<crate::identity_admission::JournalPermission>,
         vouched: &mut Vouched,
     ) -> BrokerResult<Signed<crate::identity_admission::ValidatedAdmission>> {
-        if permission.statement.sequencer != self.shared.broker_id() {
+        // The member can have answered an invitation from before this server changed its key.
+        if !self.shared.keys.is_own_id(&permission.statement.sequencer) {
             return Err(BrokerError::not_found());
         }
         if let Some(federation) = &self.shared.federation
@@ -5844,7 +5845,7 @@ where
             .zip(&commit.consents)
         {
             let value = permission.verify(&certificate.statement.device_key)?;
-            if value.sequencer != self.shared.broker_id() {
+            if !self.shared.keys.is_own_id(&value.sequencer) {
                 return Err(BrokerError::not_found());
             }
             if value.space != self.space

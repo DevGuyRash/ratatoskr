@@ -149,6 +149,11 @@ pub(super) fn derive(
             rules.base.rights.insert(person, expected);
         }
     }
+    // With fewer members than before the old number could never be reached.
+    rules.base.approval_threshold = rules
+        .base
+        .approval_threshold
+        .min(rules.base.most_approvals());
     crate::space_management::policy_shape(ctx, &rules.base, &rules.group)?;
     Ok(rules)
 }

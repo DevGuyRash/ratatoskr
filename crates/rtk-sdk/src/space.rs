@@ -607,6 +607,21 @@ impl SpacePolicy {
     /// is for [`exercises`](Self::exercises) and the evaluator, which see what it is used for.
     /// A guest holds what its link leaves it and nothing a role adds (§13.5); what it may send is
     /// for [`posts`](Self::posts).
+    /// The most approvals that an action can ask for: everybody the space can name.
+    pub(crate) fn most_approvals(&self) -> usize {
+        self.rights.len().max(1)
+    }
+
+    /// Whether these rules are about `person`: a member, or somebody the members agreed to go on with
+    /// who has not come in yet. What limits that person has to count before the admission.
+    pub(crate) fn concerns(&self, person: PrincipalId) -> bool {
+        self.rights.contains_key(&person)
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|plan| plan.participants.contains(&person))
+    }
+
     pub(crate) fn rights_at(&self, principal: PrincipalId, now: Timestamp) -> BTreeSet<Right> {
         let rules = self.rules(principal);
         let rules = rules.as_deref();
@@ -5586,6 +5601,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     // Admitting a device is never done on stale authority (§5.1).
     if agreed {
         crate::succession::require_agreed_add(ctx, space)?;
+        crate::succession::late::require_admissible(ctx, space, candidate)?;
     } else {
         facts::require_fresh_in(ctx, space)?;
     }
