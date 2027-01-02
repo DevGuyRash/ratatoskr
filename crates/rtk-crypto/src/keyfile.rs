@@ -554,7 +554,11 @@ fn associated_data(
 
 fn decode<'de, T: Deserialize<'de> + Serialize>(bytes: &'de [u8]) -> Result<T, KeyStoreError> {
     rtk_codec::from_slice_with_limits(bytes, SMALL_FILE).map_err(|error| {
-        if error.is_from_newer() { KeyStoreError::Newer } else { KeyStoreError::Malformed }
+        if error.is_from_newer() {
+            KeyStoreError::Newer
+        } else {
+            KeyStoreError::Malformed
+        }
     })
 }
 

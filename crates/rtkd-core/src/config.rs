@@ -620,13 +620,18 @@ impl DaemonConfig {
             toml::from_str(input).map_err(|_| Error::malformed("TOML syntax"))?;
         // Unnumbered operator files are version one. Inspect the discriminator
         // before interpreting any fields belonging to another revision.
-        if let Some(version) = value.as_table_mut().and_then(|t| t.remove("format_version")) {
+        if let Some(version) = value
+            .as_table_mut()
+            .and_then(|t| t.remove("format_version"))
+        {
             match version.as_integer() {
                 Some(1) => {}
-                Some(2..) => return Err(Error::Explained {
-                    outcome: rtk_types::Outcome::CapabilityAbsent,
-                    reason: format!("This configuration {}", rtk_codec::WRITTEN_BY_NEWER),
-                }),
+                Some(2..) => {
+                    return Err(Error::Explained {
+                        outcome: rtk_types::Outcome::CapabilityAbsent,
+                        reason: format!("This configuration {}", rtk_codec::WRITTEN_BY_NEWER),
+                    });
+                }
                 _ => return Err(Error::malformed("configuration format")),
             }
         }
@@ -657,7 +662,8 @@ impl DaemonConfig {
     }
     pub fn to_toml(&self) -> Result<String> {
         self.validate()?;
-        let body = toml::to_string_pretty(&self.0).map_err(|_| Error::malformed("configuration serialization"))?;
+        let body = toml::to_string_pretty(&self.0)
+            .map_err(|_| Error::malformed("configuration serialization"))?;
         Ok(format!("format_version = 1\n{body}"))
     }
     pub fn install(&self) -> InstallType {

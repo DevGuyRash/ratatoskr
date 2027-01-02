@@ -257,7 +257,9 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
     let at = newer.windows(tag.len()).position(|w| w == tag).unwrap();
     newer[at + tag.len() - 1] = 2;
     fs::write(&path, &newer).unwrap();
-    let error = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here).err().unwrap();
+    let error = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here)
+        .err()
+        .unwrap();
     assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
     assert!(error.to_string().contains("newer version"));
     assert_eq!(fs::read(&path).unwrap(), newer);

@@ -105,7 +105,9 @@ impl HasOutcome for KeyStoreError {
             }
             KeyStoreError::MissingUnlock => Outcome::NotFound,
             KeyStoreError::DeviceSource(_) => Outcome::PolicyDenied,
-            KeyStoreError::Newer | KeyStoreError::ProviderUnavailable(_) => Outcome::CapabilityAbsent,
+            KeyStoreError::Newer | KeyStoreError::ProviderUnavailable(_) => {
+                Outcome::CapabilityAbsent
+            }
             KeyStoreError::UnlockFailed => Outcome::DecryptFailed,
             KeyStoreError::MachineIdUnavailable | KeyStoreError::PlatformUnsupported => {
                 Outcome::CapabilityAbsent

@@ -220,12 +220,18 @@ fn legacy_configuration_round_trips_and_a_newer_file_is_refused_before_editing()
     let config = DaemonConfig::from_toml("").unwrap();
     let written = config.to_toml().unwrap();
     assert!(written.starts_with("format_version = 1\n"));
-    assert_eq!(DaemonConfig::from_toml(&written).unwrap().to_toml().unwrap(),written);
+    assert_eq!(
+        DaemonConfig::from_toml(&written)
+            .unwrap()
+            .to_toml()
+            .unwrap(),
+        written
+    );
     let file = tempfile::NamedTempFile::new().unwrap();
     let future = "format_version = 2\nnew_field = true\n";
-    std::fs::write(file.path(),future).unwrap();
+    std::fs::write(file.path(), future).unwrap();
     let error = DaemonConfig::load(file.path()).err().unwrap();
-    assert_eq!(error.outcome(),Outcome::CapabilityAbsent);
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
     assert!(error.to_string().contains("newer version"));
-    assert_eq!(std::fs::read_to_string(file.path()).unwrap(),future);
+    assert_eq!(std::fs::read_to_string(file.path()).unwrap(), future);
 }

@@ -739,14 +739,18 @@ fn an_old_primary_does_not_consume_a_final_backup() {
     // the primary itself has been checked.
     let journal = last.join("broker/authority.db");
     let db = rusqlite::Connection::open(&journal).unwrap();
-    db.execute_batch("UPDATE rtk_journal_layout SET version=99").unwrap();
+    db.execute_batch("UPDATE rtk_journal_layout SET version=99")
+        .unwrap();
     drop(db);
     let destination = machine.disk.path().join("new");
     let (done, said) = step(machine, "restore", &destination, &["--from", text(&last)]);
     assert!(!done && said.contains("newer version"), "{said}");
     assert!(last.join("final").is_file());
     assert!(!destination.exists());
-    rusqlite::Connection::open(journal).unwrap().execute_batch("UPDATE rtk_journal_layout SET version=2").unwrap();
+    rusqlite::Connection::open(journal)
+        .unwrap()
+        .execute_batch("UPDATE rtk_journal_layout SET version=2")
+        .unwrap();
     let primary = unmarked_primary(&last);
     let before = std::fs::read(&primary).unwrap();
     let (done, said) = step(machine, "restore", &destination, &["--from", text(&last)]);

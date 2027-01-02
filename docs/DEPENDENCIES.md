@@ -6,7 +6,15 @@
 - **Why:** xtask parses Rust source for the tier-1 sans-I/O gate, resolving import aliases and excluding test-only items without matching comments or strings. The e2e wording lint visits shipped string literals while excluding documentation comments.
 - **Alternatives considered:** text matching misses aliases and matches documentation; compiler-private APIs require nightly and do not cover inactive platform code.
 - **Attack surface:** privileged position — build-time source parsing only; unsafe/native — no native code; reachable code — syntax parser over repository files, property tested; publisher count — the existing dtolnay macro ecosystem; maintenance health — actively maintained; ownership — dtolnay.
-- **Features:** default features disabled; full, parsing, visit. Tooling only, not a shipped dependency.
+- **Features:** default features disabled; full, parsing, visit, printing for layout comparisons. Tooling only, not a shipped dependency.
+
+### `quote`
+
+- **Version · license:** 1.0.47 · MIT OR Apache-2.0, already locked.
+- **Why:** compare the Rust tokens of hand-written encodings and ordered migrations in `xtask layouts`.
+- **Alternatives considered:** source text comparisons also flag formatting changes.
+- **Attack surface:** build tooling over repository sources only. The maintained Rust macro library shares the publishers and token machinery already used by syn. No native code or runtime input.
+- **Features:** defaults disabled.
 
 ### `proc-macro2`
 

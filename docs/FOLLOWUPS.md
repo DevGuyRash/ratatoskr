@@ -523,8 +523,7 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 
 ## Compatibility
 
-- **BEFORE THE FIRST UPDATE after this version: give every stored type a version.** A build that adds a field to a stored type cannot read what the build before it wrote, because the decoder demands the exact number of fields. `#[serde(default)]` on a stored type has no effect (seen on `Record` in `rtkd-core/src/secret_state.rs` and `HandleRecord` in the custodian). Sealed bodies already carry their layout. Search for every `#[serde(default)]` on a stored type, and test an update with data that this version wrote. Whoever skips this locks every user out of their installation.
-- **Earlier endpoint and primary layouts require a fresh setup.** Nothing has been released, so there is no migration. Endpoints check `ENDPOINT_LAYOUT` in `rtk-sdk/src/store.rs`. Each SQLite and PostgreSQL primary records `PRIMARY_LAYOUT` in `rtk_primary_layout` when initialized. An existing primary without the current marker is refused with `capability-absent` before serving, including standalone brokers and restored copies. The separate location check in `rtk-broker/src/place.rs` still applies to compatible servers. Declaring a restore cannot override the layout check. **From the first release on, a change of the stored layout needs a real migration,** and one global number cannot carry it.
+Release data uses [versioned layouts and retained readers](ARCHITECTURE.md#saved-representations-and-their-meaning). A newer store needs the same or a later reader. Some development databases predate the release formats and still require a fresh setup. Keep the [release baseline](RELEASING.md#release-a-version) pinned to the shipped revision.
 
 ## Tests that depend on the machine
 

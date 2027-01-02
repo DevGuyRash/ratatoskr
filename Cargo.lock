@@ -10373,6 +10373,7 @@ dependencies = [
  "flate2",
  "proc-macro2",
  "proptest",
+ "quote",
  "rtk-codec",
  "rtk-crypto",
  "rtk-labels",
