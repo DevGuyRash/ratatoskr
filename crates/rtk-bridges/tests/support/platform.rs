@@ -145,15 +145,15 @@ impl HttpsFake {
 pub struct FakeTransport {
     pub network: rtk_net::Network,
     pub origin: String,
-    pub endpoint: rtk_sdk::Endpoint,
+    db: std::path::PathBuf,
     pub sends: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl FakeTransport {
-    pub fn new(ca: &TestCa, fake: &HttpsFake, pki: &sdk::Pki, endpoint: rtk_sdk::Endpoint) -> Self {
+    pub fn new(ca: &TestCa, fake: &HttpsFake, pki: &sdk::Pki, member: &sdk::Member) -> Self {
         Self {
             network: sdk::loopback_network(ca, pki.clock.clone(), &[fake.port]),
             origin: fake.origin(),
-            endpoint,
+            db: member.db.clone(),
             sends: Default::default(),
         }
     }
@@ -184,15 +184,25 @@ impl PlatformTransport for FakeTransport {
             });
         }
         if let Some(ledger) = permit.disclosure {
-            assert!(
-                self.endpoint
-                    .disclosures(permit.space, None, 128)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .any(|d| d.intent.statement.ledger_id == ledger),
-                "the disclosure intent is durable before the platform sees a byte"
-            );
+            // The member-facing disclosures list hides objects the reader cannot
+            // see, including generated statements without a source message.
+            // Check the committed intent from a separate reader before sending.
+            let key = [permit.space.as_bytes().as_slice(), ledger.as_bytes()].concat();
+            let bytes: Vec<u8> = rusqlite::Connection::open_with_flags(
+                &self.db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap()
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='disclosure-intent' AND key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .expect("the disclosure intent is durable before the platform sees a byte");
+            let intent: rtk_proto::Signed<rtk_proto::DisclosureIntent> =
+                rtk_codec::from_slice(&bytes).unwrap();
+            assert_eq!(intent.statement.ledger_id, ledger);
+            assert_eq!(intent.statement.attempt_id, permit.attempt);
         }
         self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let Ok(response) = self
@@ -258,11 +268,11 @@ pub fn slack_request(
             text,
             files,
         } => {
-            assert!(files.is_empty());
-            (
-                "/api/chat.postMessage",
-                serde_json::json!({"channel":target,"text":text}),
-            )
+            let mut post = serde_json::json!({"channel":target,"text":text});
+            if !files.is_empty() {
+                post["files"] = serde_json::json!(files);
+            }
+            ("/api/chat.postMessage", post)
         }
         _ => panic!("the fixture accepts only chat deliveries"),
     };

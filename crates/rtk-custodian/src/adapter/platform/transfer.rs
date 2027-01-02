@@ -653,6 +653,9 @@ impl Custodian {
                         vec![],
                     )
                     .await?;
+                if retry_download(status) {
+                    return Ok((status, bytes));
+                }
                 let response = object(status, &bytes)?;
                 if response.get("ok") != Some(&Value::Bool(true)) {
                     return Err(fixed_error());

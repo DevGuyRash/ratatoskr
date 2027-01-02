@@ -146,6 +146,27 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
             .unwrap()
             .is_none()
     );
+    let absent = principal::unlink(
+        &s.alice.endpoint,
+        &s.a,
+        s.space,
+        s.id,
+        account(),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict(&s, absent).await, None);
+    let mut notices = 0;
+    for row in s.alice.endpoint.history(s.space).await.unwrap() {
+        if let Ok(body) = s.alice.endpoint.body(row.message).await
+            && let rtk_proto::Payload::Text(text) = body.payload
+            && text.text.contains("administrator stopped use")
+        {
+            notices += 1;
+        }
+    }
+    assert_eq!(notices, 1, "an absent link generates no extra notice");
     let later = s.bridged_messages_count(3).await;
     assert_eq!(later[1], messages[1]);
     assert_eq!(later[2]["trust"], "BridgeAsserted");

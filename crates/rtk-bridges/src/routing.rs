@@ -57,19 +57,29 @@ impl Choice {
 }
 
 impl<T> Bridge<T> {
+    pub(crate) async fn serving_registration(
+        &self,
+        id: RegistrationId,
+    ) -> Result<Option<Registration>> {
+        let held = self.registration(id).await?;
+        if !self.ready(id).await?
+            || held.ended(self.clock.now()).await?
+            || !self.reconcile(&held, false).await?.0
+        {
+            return Ok(None);
+        }
+        match held.admit(self.clock.now()).await {
+            Ok(guard) => drop(guard),
+            Err(Error(Outcome::PolicyDenied)) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        Ok(Some(held))
+    }
+
     pub(crate) async fn serving_registrations(&self) -> Result<Vec<Registration>> {
         let mut serving = Vec::new();
         for id in self.attachments().await? {
-            let held = self.registration(id).await?;
-            if self.ready(id).await?
-                && !held.ended(self.clock.now()).await?
-                && self.reconcile(&held, false).await?.0
-            {
-                match held.admit(self.clock.now()).await {
-                    Ok(guard) => drop(guard),
-                    Err(Error(Outcome::PolicyDenied)) => continue,
-                    Err(error) => return Err(error),
-                }
+            if let Some(held) = self.serving_registration(id).await? {
                 serving.push(held);
             }
         }
@@ -93,6 +103,76 @@ impl<T> Bridge<T> {
         }
         let slot = route_key(message, event)?;
         if let Some(route) = self.store.get(slot.clone()).await? {
+            let Route::Deliver(id) = route else {
+                return Ok(route);
+            };
+            let old = self.registration(id).await?;
+            if old.is_pair().await? {
+                return Ok(route);
+            }
+            if !old.ended(self.clock.now()).await? {
+                self.sync(&old).await?;
+                if !old.ended(self.clock.now()).await? {
+                    return Ok(route);
+                }
+            }
+            // An SDK receipt belongs to the original registration forever.
+            // Only a delivery still owed to this very space can move.
+            if self
+                .endpoint
+                .ingest_receipt(id, event.event_id().to_owned())
+                .await
+                .map_err(mapped)?
+                .is_some()
+            {
+                return Ok(route);
+            }
+            let serving = match serving {
+                Some(held) => held,
+                None => self.serving_registrations().await?,
+            };
+            for next in serving {
+                let config = next.config();
+                if config.space == old.config().space
+                    && !next.is_pair().await?
+                    && message.addressed_to(config)
+                {
+                    // Preserve this event's original lower bound across restarts,
+                    // without admitting unrelated history from an attachment gap.
+                    let prior = event
+                        .said_by()
+                        .map(|_| key("route-adoption", &slot))
+                        .transpose()?;
+                    let to = config.id;
+                    let replacement = Route::Deliver(to);
+                    return self
+                        .store
+                        .transaction(move |tx| {
+                            let current =
+                                get(tx, &slot)?.ok_or(Error(Outcome::PolicyInputStale))?;
+                            if !matches!(current, Route::Deliver(held) if held == id) {
+                                return Ok(current);
+                            }
+                            if let Some(prior) = prior
+                                && get::<rtk_types::Timestamp>(tx, &prior)?.is_none()
+                                && let Some(at) =
+                                    get::<rtk_types::Timestamp>(tx, &key("adopted-at", &id)?)?
+                            {
+                                put(tx, &prior, &at)?;
+                            }
+                            put(tx, &slot, &replacement)?;
+                            rtk_env::log::note!(
+                                Change,
+                                rtk_env::log::Step::Bridge,
+                                "inbound delivery moved to renewed attachment",
+                                from = id,
+                                to = to
+                            );
+                            Ok(replacement)
+                        })
+                        .await;
+                }
+            }
             return Ok(route);
         }
         let serving = match serving {

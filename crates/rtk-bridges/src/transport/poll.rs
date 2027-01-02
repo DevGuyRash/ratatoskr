@@ -61,16 +61,25 @@ impl Known {
             if waiting.contains_key(&id) {
                 continue;
             }
-            let entry = self
-                .waiting_since
-                .remove(&id)
-                .unwrap_or_else(|| (now, reply["senders"][&id].as_str().unwrap_or("").to_owned()));
+            let entry =
+                self.waiting_since.get(&id).cloned().unwrap_or_else(|| {
+                    (now, reply["senders"][&id].as_str().unwrap_or("").to_owned())
+                });
             if now >= entry.0.saturating_add(rtk_types::defaults::DEDUP_RETENTION) {
                 continue;
             }
             waiting.insert(id.clone(), entry);
             self.late.push(id);
         }
+        // Keep each sender's FIFO order, interleaving one event per sender
+        // before a second from any sender. Retried IDs rejoin at the tail.
+        let mut seen = BTreeSet::new();
+        let (first, rest): (Vec<_>, Vec<_>) = self
+            .late
+            .drain(..)
+            .partition(|id| seen.insert(&waiting[id].1));
+        self.late.extend(first);
+        self.late.extend(rest);
         if waiting.len() > 128 && previous <= 128 {
             note!(
                 Warn,
@@ -642,7 +651,7 @@ mod tests {
         let reply = json!({"late":ids, "senders":{"new":"other"}});
         known.missing_keys(&reply, now).unwrap();
         assert_eq!(known.late.len(), 129);
-        assert!(known.late.iter().any(|id| id == "new"));
+        assert!(known.late.iter().take(2).any(|id| id == "new"));
         let held = json!({"late":known.late});
         known
             .missing_keys(
