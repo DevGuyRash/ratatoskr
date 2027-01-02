@@ -76,6 +76,8 @@ pub enum DestinationKind {
     SecretCustodian {
         class: CustodianClass,
     },
+    /// The service or process a secret use reaches, distinct from its custodian (§2 P2).
+    SecretUseDestination,
     PlaintextExtension,
     Delegate {
         class: DelegateClass,
@@ -153,6 +155,9 @@ impl Destination {
             DestinationKind::Projection { space } => format!("projection to {space}"),
             DestinationKind::CredentialProxy => {
                 format!("org proxy \"{}\"", escaped_text(&self.name))
+            }
+            DestinationKind::SecretUseDestination => {
+                format!("secret-use destination \"{}\"", escaped_text(&self.name))
             }
             DestinationKind::Delegate { class } => {
                 format!("{} ({class})", escaped_text(&self.name))
@@ -394,7 +399,7 @@ impl SequencedDeclaration {
             .map_err(|_| Error::new(Outcome::SignatureInvalid, "egress declaration"))?;
         if d.refresh_interval == DurationMs::ZERO
             || d.refresh_interval > DurationMs::from_days(30)
-            || d.destinations.len() > 64
+            || d.destinations.len() > rtk_types::defaults::MAX_DECLARED_DESTINATIONS
             || d.unmediated_paths.len() > 64
             || d.unknown_paths.len() > 64
             || d.destinations

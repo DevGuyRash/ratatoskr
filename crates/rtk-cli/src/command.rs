@@ -1761,7 +1761,7 @@ simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => Reput
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
-simple_group!(EgressCommand { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+simple_group!(EgressCommand { Status => SpaceGet, PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
 simple_group!(BlobCommand { Write => BlobWrite, Read => BlobRead, Remove => BlobRemove });
 #[derive(Subcommand, Debug)]
 pub enum BackupCommand {

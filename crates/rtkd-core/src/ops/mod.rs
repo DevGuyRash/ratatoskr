@@ -1145,6 +1145,8 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        secret_destination_gaps: Vec::new(),
+        secret_destination_check: None,
         handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
             principal: change.principal, from: change.from.clone(), to: change.to.clone(),
             initiator: change.initiator.clone(), at: change.at,

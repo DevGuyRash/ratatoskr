@@ -904,13 +904,20 @@
     "description": "Refresh the member declaration at the current time and policy generation.",
     "inputSchema": {
       "$defs": {
-        "SpaceId": {
-          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
-        "SpaceRequest": {
+        "EgressRefreshRequest": {
           "additionalProperties": false,
           "properties": {
+            "secret_destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestinationDeclaration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Publish this destination from the local use ledger only on explicit request."
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
@@ -919,12 +926,52 @@
             "space"
           ],
           "type": "object"
+        },
+        "OperatingParty": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "SecretDestinationDeclaration": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "infrastructure": {
+              "$ref": "#/$defs/OperatingParty"
+            },
+            "operator": {
+              "$ref": "#/$defs/OperatingParty"
+            }
+          },
+          "required": [
+            "id",
+            "operator",
+            "infrastructure"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.egress.refresh/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "secret_destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretDestinationDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Publish this destination from the local use ledger only on explicit request."
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
         }

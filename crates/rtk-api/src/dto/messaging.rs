@@ -212,6 +212,13 @@ pub struct SpaceView {
     /// join. Shown when one space is asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub introductions_held: Vec<IntroductionHoldView>,
+    /// Local owner only. Secret-use destinations missing from this device's declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_destination_gaps: Vec<String>,
+    /// Why the local comparison could not be completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub secret_destination_check: Option<Outcome>,
 }
 
 /// What this device knows of having been taken out of a space.

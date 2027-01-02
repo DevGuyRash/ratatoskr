@@ -22,6 +22,24 @@ pub struct EgressPublishRequest {
     pub org_attestation:
         Option<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRefreshRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Publish this destination from the local use ledger only on explicit request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_destination: Option<SecretDestinationDeclaration>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDestinationDeclaration {
+    pub id: String,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub infrastructure: OperatingParty,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceInventoryResult {
     pub operator_statements: Vec<String>,

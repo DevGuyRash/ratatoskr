@@ -365,6 +365,10 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .inventory(principal, space)
             .await
             .map_or_else(refused, GateAnswer::Inventory),
+        GateCall::UsedDestinations { principal, space } => custodian
+            .used_destinations(principal, space)
+            .await
+            .map_or_else(refused, GateAnswer::UsedDestinations),
         GateCall::Accept { payload, facts } => custodian
             .accept(payload, facts)
             .await

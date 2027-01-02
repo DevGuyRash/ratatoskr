@@ -7479,6 +7479,29 @@
         ],
         "type": "object"
       },
+      "EgressRefreshRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "secret_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretDestinationDeclaration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Publish this destination from the local use ledger only on explicit request."
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space"
+        ],
+        "type": "object"
+      },
       "Empty": {
         "type": "object"
       },
@@ -34451,6 +34474,26 @@
           }
         ]
       },
+      "SecretDestinationDeclaration": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "infrastructure": {
+            "$ref": "#/components/schemas/OperatingParty"
+          },
+          "operator": {
+            "$ref": "#/components/schemas/OperatingParty"
+          }
+        },
+        "required": [
+          "id",
+          "operator",
+          "infrastructure"
+        ],
+        "type": "object"
+      },
       "SecretEchoTrace": {
         "description": "The value or an encoding of it came back from a use and was withheld; never its bytes.",
         "properties": {
@@ -37486,6 +37529,24 @@
           "retention_changes": {
             "default": [],
             "description": "Changes seen on this device, in policy order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "secret_destination_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the local comparison could not be completed."
+          },
+          "secret_destination_gaps": {
+            "description": "Local owner only. Secret-use destinations missing from this device's declaration.",
             "items": {
               "type": "string"
             },
@@ -56881,7 +56942,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SpaceRequest"
+                "$ref": "#/components/schemas/EgressRefreshRequest"
               }
             }
           },

@@ -1144,6 +1144,10 @@ A broker observation of a link redemption gives the time and coarse IP class. It
 
 Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
 
+As the device owner, run `rtk egress status --args '{"space":"SPACE"}'` or look at `rtk space get` for that space. The private `secret_destination_gaps` list shows destinations in your use ledger missing from this device’s declaration, including uses charged before a reply was lost. If `secret_destination_check` gives a reason the check failed, the list is inconclusive. Checking does not publish anything or restrict use. A declaration can hold 64 destinations. If the ledger has more, you see a warning and the 65 most recent distinct destinations are checked.
+
+To share a listed destination with the space, review the name and fill in the two empty fields in its `rtk egress refresh` command. Give the party operating the destination and the party providing its infrastructure. The command identifies the destination by a local reference. The resulting declaration names the destination separately from its custodian and goes through the space’s usual checks for new destinations.
+
 The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.
 
 A definite refusal or a reconciler’s confirmation of non-delivery leaves an audit record. Neither counts as an exposure.

@@ -39,6 +39,7 @@ pub(super) async fn dispatch(
             }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
+            super::labels::check_secret_destinations(&context, &mut view).await;
             crate::api::completed(operation, view)
         }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
