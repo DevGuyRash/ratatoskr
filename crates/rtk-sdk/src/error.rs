@@ -143,6 +143,11 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A space's policy named an amount as its budget, which nothing would hold anybody to (§6.15).
+    #[error(
+        "policy-denied: a space's policy only says that requests need a budget claim (swarm_budget 1). Amounts are set with `rtk budget apply`."
+    )]
+    BudgetAmount,
     /// A change of the members or the policy waits, because this device may have lost the right to it
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
@@ -366,6 +371,7 @@ impl HasOutcome for SdkError {
             SdkError::EnrollmentUnresolved => Outcome::OutcomeUnknown { reason: None },
             SdkError::ReplacementEnrolled(_)
             | SdkError::SpaceIsPublic
+            | SdkError::BudgetAmount
             | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
@@ -400,7 +406,7 @@ impl HasOutcome for SdkError {
             SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending | SdkError::OnProbation(_) => Some(self.to_string()),
             SdkError::RetiredSigner { .. } => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
-            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
+            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::BudgetAmount | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),

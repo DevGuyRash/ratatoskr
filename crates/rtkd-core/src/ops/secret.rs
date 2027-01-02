@@ -1283,6 +1283,9 @@ async fn plan_record(
         custodian,
     )
     .await?;
+    for clause in &policy.uses {
+        context.config.require_shared_hosting(clause)?;
+    }
     if policy.acknowledgments.accept_unevidenced_recovery {
         let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
             Error::refused(

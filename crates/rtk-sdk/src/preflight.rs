@@ -18,6 +18,9 @@ pub struct SendPreview {
 pub struct EndpointPreview {
     pub report: rtk_explain::preflight::PreflightReport,
     pub andons: Vec<(crate::AndonScope, crate::Andon)>,
+    /// Recipients who show this space that they have quiet hours now (§13.1). What still gets
+    /// through stays with them, so how far a wake reaches them is unknown.
+    pub quiet: BTreeSet<rtk_types::PrincipalId>,
 }
 
 pub struct SendPreviewInput {
@@ -653,6 +656,13 @@ fn evaluate_in(
             }
         }
     }
+    let mut quiet = BTreeSet::new();
+    for &principal in recipients.keys() {
+        if principal != me && crate::availability::quiet_now(ctx, space, principal)? {
+            quiet.insert(principal);
+        }
+    }
+    let own_quiet_hours = crate::quiet_hours::ceiling(ctx)?;
     let identity = ctx.identity()?;
     let controllers = crate::identity_journal::state_of(ctx, me)?.controller_set;
     let controllers =
@@ -735,7 +745,11 @@ fn evaluate_in(
                     RecipientPolicy {
                         kind,
                         published,
-                        quiet_hours_ceiling: WakeLevel::Interrupt,
+                        quiet_hours_ceiling: if *principal == me {
+                            own_quiet_hours
+                        } else {
+                            WakeLevel::Interrupt
+                        },
                         local_policy_ceiling: if *principal == me {
                             wake.ceiling
                         } else {
@@ -865,9 +879,14 @@ fn evaluate_in(
             &snapshot.observations.conditions,
             &snapshot.observations.parameters,
             &andons,
+            (&quiet, own_quiet_hours),
         ),
     ))?));
     let mut report = evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available);
     crate::runtime_facts::scope_to_space(&mut report.combinations);
-    Ok(EndpointPreview { report, andons })
+    Ok(EndpointPreview {
+        report,
+        andons,
+        quiet,
+    })
 }

@@ -209,6 +209,135 @@ async fn a_host_confidential_space_admits_a_gateway_only_if_the_host_does_not_op
     client.close().await;
 }
 
+/// A message may be copied into a space where a gateway or bridge reads along. Who runs that
+/// service decides only whether the copy reaches the host, which the source space has to allow
+/// (§3.5, §6.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_is_copied_into_a_space_with_a_gateway_unless_the_host_runs_it() {
+    use rtk_policy::Right;
+    use rtk_proto::{DerivativeValue, Payload, TextPayload};
+    use rtk_sdk::{AuthorityRules, Compose, ExportSelection, ExternalSystem};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 12_541, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 12_542, PrincipalKind::Human).await;
+    let gateway = Member::enroll_with_custody(
+        &pki,
+        12_543,
+        PrincipalKind::Service,
+        pki.feeds(1),
+        KeyCustody::OperatedBy(party("Acme Gateways")),
+    )
+    .await;
+    common::introduce(&alice, &bob).await;
+    common::introduce(&alice, &gateway).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let source = bob
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &bob, &b, &alice, source).await;
+    let destination = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    gateway
+        .endpoint
+        .prepare_join_egress(declaration(&gateway, destination, "Acme hosting account"))
+        .await
+        .unwrap();
+    let pending = alice
+        .endpoint
+        .admit(offer(&alice, &gateway, destination).await.unwrap())
+        .await
+        .unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+
+    let audience = BTreeSet::from([alice.principal, gateway.principal]);
+    let heard = async |id| {
+        let seq = b.wait_accepted(id, WAIT).await.unwrap();
+        common::eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(source).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    let rules = AuthorityRules {
+        rights: Some(
+            ["read", "send", "declassify"]
+                .into_iter()
+                .map(|right| Right::new(right).unwrap())
+                .collect(),
+        ),
+        export_grants: vec![rtk_sdk::ExportGrant {
+            right: Right::new("declassify").unwrap(),
+            source_thread: None,
+            destination,
+            audience: audience.clone(),
+            issued_at: pki.now(),
+            expiry: pki.now().saturating_add(DurationMs::from_mins(10)),
+        }],
+        ..Default::default()
+    };
+    let bobs = &bob.endpoint;
+    heard(
+        bobs.publish_authority(source, alice.principal, rules)
+            .await
+            .unwrap(),
+    )
+    .await;
+    heard(
+        bobs.publish_derivative_consent(source, DerivativeValue::Allow)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let mut message = Compose::new(
+        source,
+        bobs.space_info(source).await.unwrap().main_thread,
+        Payload::Text(TextPayload {
+            text: "for the other team too".into(),
+            supersedes: None,
+        }),
+    );
+    message.derivative_policy.cross_post = DerivativeValue::Allow;
+    let message = bobs.send(message).await.unwrap();
+    heard(message).await;
+    let plan = ExportSelection {
+        separate_export: false,
+        sources: vec![bobs.sent_ref(message).await.unwrap()],
+        destination,
+        thread: alice
+            .endpoint
+            .space_info(destination)
+            .await
+            .unwrap()
+            .main_thread,
+        selection_rule: "the explicitly selected source".into(),
+        audience,
+        projection: false,
+    };
+    let copy = alice.endpoint.export_system(plan.clone()).await.unwrap();
+    assert!(!copy.disclosure().unwrap().host_operated);
+
+    // The gateway's operator turns out to be the host's own party: the copy would reach the host.
+    let said = alice
+        .endpoint
+        .publish_gateway_inventory(destination, Vec::new(), [party("Acme Gateways")].into())
+        .await
+        .unwrap();
+    a.wait_accepted(said, WAIT).await.unwrap();
+    let refused = alice.endpoint.export_system(plan).await.err().unwrap();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    a.close().await;
+    b.close().await;
+}
+
 /// A capability for a delegate covers the threads and the rights it was made for, and nobody but
 /// this device can use it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

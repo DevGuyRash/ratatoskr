@@ -72,7 +72,18 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
     let mut expected = rtk_policy::SpaceTemplate::Solo.policy();
     expected.notify_allowed = false;
     expected.history_none = true;
+    // §6.15: a value that is no choice is shown as it is, and an amount nothing would hold is refused.
+    expected.anycast = false;
     edited.policy = Some(expected.clone());
+    expected.anycast = true;
+    let mut amount = edited.clone();
+    amount.policy.as_mut().unwrap().swarm_budget = Some(500);
+    let refused = daemon.call::<SpaceCreate>(&amount).await.reply;
+    assert!(
+        matches!(&refused, Reply::Reported { outcome: Outcome::PolicyDenied, reason: Some(why), .. }
+            if why.contains("rtk budget apply")),
+        "{refused:?}"
+    );
     // The explicit group history wins over the policy field.
     edited.history_policy = HistoryPolicy::ReShare;
     expected.history_none = false;

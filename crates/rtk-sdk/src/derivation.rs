@@ -3018,6 +3018,54 @@ fn prepare(
     prepare_for(ctx, plan, with_attachments, new_fork, None)
 }
 
+/// Whether the host of either space would read a copy in `dest` (§3.4, §3.5): the space is
+/// transparent, a browser the host serves reads there, or a gateway, bridge or other operated
+/// service does that the host runs. One that declares no operator of its own counts as the host's.
+fn host_reads(
+    ctx: &Ctx<'_>,
+    source: &crate::space::SpaceRecord,
+    dest: &crate::space::SpaceRecord,
+    members: &[rtk_proto::DeviceCertificate],
+) -> Result<bool> {
+    if dest.group.is_transparent()
+        || members
+            .iter()
+            .any(|m| m.client_class == rtk_types::ClientClass::HostTrusting)
+    {
+        return Ok(true);
+    }
+    let mut operated = members
+        .iter()
+        .filter_map(|m| match &m.key_custody {
+            rtk_types::KeyCustody::OperatedBy(party) => Some((m.device, party)),
+            _ => None,
+        })
+        .peekable();
+    if operated.peek().is_none() {
+        return Ok(false);
+    }
+    let mut hosts = crate::label_state::host_parties(ctx, source.space, &source.policy)?;
+    hosts.extend(crate::label_state::host_parties(
+        ctx,
+        dest.space,
+        &dest.policy,
+    )?);
+    let declared = crate::egress::declarations(ctx, dest.space)?;
+    Ok(operated.any(|(device, party)| {
+        hosts.contains(party)
+            || declared
+                .iter()
+                .find(|d| d.declaration().device == device)
+                .is_none_or(|d| {
+                    let destinations = &d.declaration().destinations;
+                    destinations.is_empty()
+                        || destinations
+                            .iter()
+                            .any(|d| d.placement.host_operated(&hosts))
+                })
+    }))
+}
+
 fn prepare_for(
     ctx: &mut Ctx<'_>,
     plan: &ExportSelection,
@@ -3064,23 +3112,12 @@ fn prepare_for(
     export_floor(ctx, &record, plan.projection, !new_fork || weaker)?;
     let mut members = crate::space::roster(ctx, plan.destination)?;
     members.extend(candidate.cloned());
-    // A third party's relationship to the source operator needs the operator inventory
-    // supplied by the service assembler. Unknown provenance cannot be asserted independent.
-    if members
-        .iter()
-        .any(|m| matches!(m.key_custody, rtk_types::KeyCustody::OperatedBy(_)))
-    {
-        return Err(Outcome::PolicyInputStale.into());
-    }
     let audience: BTreeSet<_> = members.iter().map(|m| m.principal).collect();
     if audience != plan.audience {
         return Err(Outcome::PolicyInputStale.into());
     }
     let open = dest.group.is_transparent();
-    let host_operated = open
-        || members
-            .iter()
-            .any(|m| m.client_class == rtk_types::ClientClass::HostTrusting);
+    let host_operated = host_reads(ctx, &record, &dest, &members)?;
     if host_operated {
         crate::space::host_export_gate(ctx, &record)?;
     }

@@ -326,7 +326,7 @@ async fn preflight_endpoint(
     else {
         return replay();
     };
-    let mut result = evaluated_preflight(&evaluated.report)?;
+    let mut result = evaluated_preflight(&evaluated.report, &evaluated.quiet)?;
     if draft.has_attachments {
         result.unknown.push("attachment transfer".into());
     }
@@ -2447,6 +2447,7 @@ fn unavailable_guarantees(
 
 fn evaluated_preflight(
     report: &rtk_explain::preflight::PreflightReport,
+    quiet: &std::collections::BTreeSet<rtk_types::PrincipalId>,
 ) -> Result<rtk_api::dto::PreflightResult> {
     use rtk_explain::preflight::Decision;
     let outcome = match &report.decision {
@@ -2520,7 +2521,23 @@ fn evaluated_preflight(
         unknown.extend([
             "live broker wake budgets".into(),
             "recipient local wake ceilings".into(),
+            "quiet hours that recipients do not show".into(),
         ]);
+    }
+    let mut recipients = recipient_predictions(report);
+    for recipient in &mut recipients {
+        if quiet.contains(&recipient.principal)
+            && recipient
+                .wake
+                .is_some_and(|level| level > rtk_types::WakeLevel::None)
+        {
+            recipient.wake = None;
+            recipient.flagged = rtk_api::dto::Prediction::Unknown;
+            unknown.push(format!(
+                "wake of {}, who shows quiet hours now",
+                recipient.principal
+            ));
+        }
     }
     for recipient in &report.recipients {
         if matches!(recipient.decision, Decision::Unknown(_)) {
@@ -2572,7 +2589,7 @@ fn evaluated_preflight(
             .chain(&report.destinations.notify)
             .map(|destination| destination.destination.clone())
             .collect(),
-        recipients: recipient_predictions(report),
+        recipients,
         burn_conflicts: report.burn_conflicts.clone(),
         registration: None,
         secrets: vec![],
@@ -2745,7 +2762,7 @@ async fn preflight_other(
             let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let gateway = super::link::gateway_of(link)?;
             if link.shortener.is_some() {
-                super::link::shortener_of(link, &context.current_classes().await)?;
+                super::link::shortener_of(link, context).await?;
             }
             let (mut request, withheld) = endpoint
                 .preview_link(
@@ -3294,7 +3311,7 @@ async fn preflight_other(
     }
     .map_err(domain)?;
     let report = evaluated.report;
-    let mut result = evaluated_preflight(&report)?;
+    let mut result = evaluated_preflight(&report, &evaluated.quiet)?;
     if result.cached_only
         && let PreflightAction::Notify(notify) = &input.action
     {
