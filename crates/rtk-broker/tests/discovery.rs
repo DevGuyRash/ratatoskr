@@ -1644,6 +1644,7 @@ async fn statement_inclusion(env: Env) {
     )
     .unwrap();
     let mut previous: Option<rtk_kt::LogHead> = None;
+    let mut published = None;
     for (days, index) in [(7, 0), (7, 0), (9, 1), (7, 2)] {
         std::fs::write(&config, base.replace("7 days", &format!("{days} days"))).unwrap();
         let process = Process::spawn(&config, None, false).await;
@@ -1658,6 +1659,9 @@ async fn statement_inclusion(env: Env) {
             .await;
         let signed: rtk_kt::SignedOperatorStatement = rtk_codec::from_slice(&reply.body).unwrap();
         assert_eq!(signed.statement.client_ip_retention, format!("{days} days"));
+        if days == 9 {
+            published = Some(signed.clone());
+        }
         assert_eq!(proof.log_index, index);
         let head = proof.checkpoint.head();
         assert_eq!(head.size, index + 1);
@@ -1693,9 +1697,7 @@ async fn statement_inclusion(env: Env) {
         assert_eq!(earlier.len() as u64, index.saturating_sub(1));
         for entry in earlier {
             let said = entry.statement.unwrap();
-            let keys =
-                rtk_broker::BrokerKeys::load_or_create(&state, rtk_broker::KT_KEY_NAME).unwrap();
-            said.verify(&keys.verifying_key()).unwrap();
+            assert_eq!(Some(&said), published.as_ref());
             assert_eq!(said.statement.client_ip_retention, "9 days");
             rtk_kt::verify_inclusion(
                 head,
