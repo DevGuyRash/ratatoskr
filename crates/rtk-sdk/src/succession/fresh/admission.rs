@@ -204,7 +204,8 @@ pub(crate) fn invited(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
     if !ctx.tx.exists(ARCHIVE, invitation.space.as_bytes())? {
         return Ok(false);
     }
-    if ctx.inner.device == invitation.inviter_device {
+    // Two people can share a device number.
+    if (ctx.principal()?, ctx.inner.device) == (invitation.inviter, invitation.inviter_device) {
         return handover(ctx, invitation);
     }
     if ctx
@@ -234,6 +235,12 @@ pub(crate) fn opened_with(
     };
     let key = crate::server_keys::newest(ctx.tx, proposal.successor)?;
     Ok(Some(crate::sequencer::Partner { key, ..partner }))
+}
+
+/// Whether the group `dest` was opened by a server that had none of the old one's stores.
+pub(crate) fn began_anew(ctx: &Ctx<'_>, dest: SpaceId) -> Result<bool> {
+    let saved = ctx.tx.get::<Archive>(ARCHIVE, dest.as_bytes())?;
+    Ok(saved.is_some_and(|saved| saved.certificate.offer.statement.lost.is_some()))
 }
 
 /// The key of the server that vouches for the people of `person`'s org: the own home, or the one the

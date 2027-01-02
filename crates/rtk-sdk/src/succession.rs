@@ -1346,7 +1346,8 @@ fn compare_state(
         checkpoint_generation: None,
         key_status: rtk_identity::KeyAdmissionStatus::Active,
     })?;
-    let confirmed = if elsewhere.is_some() {
+    // A server that began without the lost stores can't know what this device told the lost one.
+    let confirmed = if elsewhere.is_some() || fresh::began_anew(ctx, *space)? {
         Some(0)
     } else if crate::pair_service::space(ctx.tx)? == Some(*space) {
         Some(crate::pair_service::confirmed(ctx.tx, *space)?)

@@ -3059,11 +3059,12 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             if appointment.event().map_err(store_invalid)? != event
                 || entry.scope() != event.scope()
                 || entry.generation() != appointment.statement.generation
-                || tx
+                || (tx
                     .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
                     .await?
                     .as_deref()
                     != Some(expected.as_slice())
+                    && crate::succession::lost::sealed(tx).await?.as_ref() != Some(&**appointment))
                 || tx
                     .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
                     .await?

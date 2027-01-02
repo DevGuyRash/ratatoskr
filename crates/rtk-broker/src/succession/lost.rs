@@ -645,6 +645,20 @@ fn rebuilt_key() -> DedupKey {
     state_key("succession.rebuilt", &[])
 }
 
+/// What [`seal`] decided, where the primary of this space has it. Nobody transferred the space from
+/// the lost stores, so this is what the journal's entry is held against.
+pub(crate) async fn sealed<T: ApplyTxn>(tx: &mut T) -> rtk_store::StoreResult<Option<Appointment>> {
+    let Some(bytes) = tx
+        .get_sequenced(StateTable::Registers, rebuilt_key())
+        .await?
+    else {
+        return Ok(None);
+    };
+    decode::<(Appointment, SpacePolicy)>(&bytes)
+        .map(|(decision, _)| Some(decision))
+        .map_err(|_| rtk_store::StoreError::Refused(Outcome::Malformed))
+}
+
 /// Put the sealed decision into the journals, from which every start reads who serves.
 async fn record<P, J>(
     journals: &Journals<P, J>,

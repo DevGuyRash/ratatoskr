@@ -5,7 +5,7 @@ mod admission;
 mod home;
 pub(super) use admission::agreed_device;
 pub(crate) use admission::{
-    agreed_add, agreed_snapshot, awaits, consume, handover, invited, opened_with,
+    agreed_add, agreed_snapshot, awaits, began_anew, consume, handover, invited, opened_with,
 };
 pub(crate) use home::{record_home, require_home};
 pub(super) mod rules;
