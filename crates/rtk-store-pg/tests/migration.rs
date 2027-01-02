@@ -106,11 +106,10 @@ async fn released_layouts_roll_back_every_interrupted_step_and_refuse_newer_stor
         INSERT INTO rtk_journal_layout VALUES(1);
         CREATE TABLE journal_entries(scope BYTEA,position BIGINT,generation BIGINT,prev_hash BYTEA,dedup_key BYTEA,body BYTEA,hash BYTEA,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));
         INSERT INTO journal_entries VALUES('a',1,1,'b','c','unchanged','d');").await.unwrap();
-    assert!(
-        PostgresJournalStore::from_pool(pool.clone(), &store)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        PostgresJournalStore::from_pool(pool.clone(), &store).await,
+        Err(rtk_store::StoreError::Unavailable)
+    ));
     let unchanged: bool = connection
         .query_one(
             "SELECT version=1 AND to_regclass('journal_beside') IS NULL FROM rtk_journal_layout",
