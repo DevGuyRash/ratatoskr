@@ -523,6 +523,14 @@ pub async fn separate_home(env: &Env, state: &std::path::Path) {
     for file in ["broker.seed", "generation"] {
         fs::rename(state.join(file), dir.join(file)).unwrap();
     }
+    // What a replaced key vouched for concerns the journals of both.
+    for entry in fs::read_dir(state).unwrap() {
+        let name = entry.unwrap().file_name();
+        let text = name.to_str().unwrap();
+        if text == "key-line.rce" || text.starts_with("key-cut-") {
+            fs::copy(state.join(&name), dir.join(&name)).unwrap();
+        }
+    }
     let holder = rtk_broker::BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME)
         .unwrap()
         .broker_id();
