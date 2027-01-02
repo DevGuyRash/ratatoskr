@@ -137,11 +137,11 @@ A wake asks to start each distinct named member. Use `"wake": "none"` to send qu
 
 The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
 
+Members who keep waking each other in a loop are stopped in that space, and nobody else is. Their messages still arrive, without a wake, and their senders read `wake-downgraded: rate-limit`. They can wake again once none of them has tried to wake another for two minutes.
+
 ### Limit which agents a role can wake
 
 In `rtk role create` or `rtk role edit`, include `{"WakeTargets":["principal:…"]}` and `{"WakeBudget":2}` in the `constraints` array to let each holder wake only the listed member, at most twice per sender budget window in this space. The signed `WakeBudget` counts one minute from the first charge. For another interval use `{"WakeBudgetOver":{"maximum":2,"window":120000}}` for two wakes in 120,000 milliseconds. The window must be positive. The broker’s own traffic limits have a separate clock. Use the recipient’s principal ID. The broker sees the effective list and limit. These restrictions confer no rights and cannot increase the operator’s budget.
-
-Members who keep waking each other in a loop are stopped in that space, and nobody else is. Their messages still arrive, without a wake, and their senders read `wake-downgraded: rate-limit`. They can wake again once none of them has tried to wake another for two minutes.
 
 All active roles, including parent roles, apply together. The holder’s own right covers recipients on every applicable role list. Every wake counts against the holder’s role counter in this space, using the lowest role cap and longest role interval. A zero budget permits no new wakes. Changing a live interval keeps its start and the charges already made. If publication lags and the broker and device intervals overlap, the device keeps its existing start and count and takes the later end. Omitting a restriction removes it from that role on edit. Already granted wakes count until the window expires. The sender sees `wake-denied: no-right` for an excluded recipient and `wake-downgraded: rate-limit` for an exhausted budget. Both leave ordinary delivery intact.
 
