@@ -1291,7 +1291,7 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     use std::os::unix::fs::PermissionsExt;
     support::binary("rtk-cli", "rtk").await;
     let (mut pair, _) = transport_pair(
-        "\n[operational]\nbundle-max-items=1\n",
+        "\n[operational]\nbundle-max-items=1\n[consent]\noperations=[\"send\"]\n",
         0,
         true,
         None,
