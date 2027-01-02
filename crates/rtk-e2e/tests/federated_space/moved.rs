@@ -15,6 +15,8 @@ struct Move {
     primary: SqlitePrimaryStore,
     authority: SqliteJournalStore,
     evidence: SqliteJournalStore,
+    /// Where the replacement keeps its seed.
+    signing: std::path::PathBuf,
     site: Site,
 }
 
@@ -43,6 +45,7 @@ impl Move {
             primary: SqlitePrimaryStore::open(env.path(&lost.stores.primary)).unwrap(),
             authority: SqliteJournalStore::open(env.path(&lost.stores.authority)).unwrap(),
             evidence: SqliteJournalStore::open(env.path(&lost.stores.evidence)).unwrap(),
+            signing: state.join("sequencer-2"),
             site: Site {
                 name: "c.peers.test".into(),
                 // It homes nobody: the lost server's entry stays for that.
@@ -80,7 +83,7 @@ impl Move {
 
     async fn start(&self, world: &World, decision: Option<Appointment>) -> Server {
         let [_, (b, _)] = world.sites.as_ref().unwrap();
-        let keys = keys();
+        let keys = BrokerKeys::load_or_create(&self.signing, "rtk.broker.kt").unwrap();
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
             self.primary.clone(),
@@ -106,6 +109,18 @@ impl Move {
             builder = builder.succeed(decision);
         }
         builder.start().await.unwrap()
+    }
+
+    /// The stopped replacement gets new keys, as its operator does it. Returns the new one's key.
+    fn changes_keys(&self, world: &World) -> rtk_crypto::VerifyingKey {
+        // The launcher closes the old key's part of the audit log that goes on beside the stores.
+        let audit = world.env.path(&self.site.stores.state).join("audit.db");
+        std::fs::copy(audit, self.signing.join("audit.db")).unwrap();
+        let old = BrokerKeys::load_or_create(&self.signing, "rtk.broker.kt").unwrap();
+        let cut = rtk_broker::cut::Cut::new(old.verifying_key(), Vec::new());
+        let now = world.a_pki.now();
+        let change = old.rotate(&self.signing, None, None, &cut, now).unwrap();
+        change.verify().unwrap().broker
     }
 
     /// B's operator names the replacement beside the lost server and starts again.
@@ -186,7 +201,9 @@ fn a_partners_member_follows_a_lost_servers_space() {
     on_stack(journey);
 }
 
-async fn journey() {
+/// Alice's server is lost, and the space of Alice and Bob goes on at another one. Both have written
+/// there, each through the own server or its replacement.
+async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
     logged();
     let mut world = World::peered().await;
     let alice = seat_in(&world, false, 9411).await;
@@ -267,6 +284,21 @@ async fn journey() {
     for seat in [&alice, &bob] {
         has(seat, space, &said).await;
     }
+    (world, alice, bob, space, moving, second)
+}
+
+async fn journey() {
+    let (mut world, alice, bob, space, moving, second) = goes_on().await;
+    let ours = &alice.member.endpoint;
+    // Each reads what the operator of the replacement says, signed with its own key (§18.7).
+    let theirs = &bob.member.endpoint;
+    theirs.refresh_forwarders(&bob.client, space).await.unwrap();
+    let label = theirs.space_info(space).await.unwrap().label_text;
+    let role = format!(
+        "Sequencer that the members appointed {:?}",
+        keys().broker_id()
+    );
+    assert!(label.contains(&role), "{label}");
 
     // Somebody from the partner's organization who was never at the lost server.
     let dora = seat_in(&world, true, 9413).await;
@@ -344,6 +376,92 @@ async fn journey() {
         )
         .await;
     assert_eq!(back.err().unwrap().outcome(), Outcome::Fenced);
+    world.b.take().unwrap().stop().await;
+}
+
+/// The replacement changes its key after the move. The partner's server and the partner's member
+/// follow it, each by the change that both keys signed, without anybody's help. Afterwards the
+/// partner's member adds somebody from the own organization (PRD §18.1, §18.4).
+#[test]
+fn the_partner_follows_a_replacement_to_its_new_key() {
+    on_stack(changed_key);
+}
+
+async fn changed_key() {
+    let (mut world, mut alice, bob, space, moving, second) = goes_on().await;
+    let (ours, theirs) = (&alice.member.endpoint, &bob.member.endpoint);
+    alice.client.stop().await.unwrap();
+    second.shutdown().await;
+    let old = moving.site.key;
+    assert_eq!(theirs.sequencer_key(space).await.unwrap(), old);
+    let new = moving.changes_keys(&world);
+    assert_ne!(new, old);
+
+    let second = moving.start(&world, None).await;
+    assert_eq!(second.verifying_key(), new);
+    alice.client = BrokerClient::start_successor(
+        ours.clone(),
+        connector(&world.env, &world.a_pki, second.local_addr()),
+        space,
+    );
+    alice.client.connected(WAIT).await.unwrap();
+    say(&alice.member, &alice.client, space, "under the new key").await;
+    follows(&bob, space, "under the new key").await;
+    assert_eq!(theirs.sequencer_key(space).await.unwrap(), new);
+    say(&bob.member, &bob.client, space, "still here").await;
+    eventually(ours, || async {
+        texts(&alice.member, space)
+            .await
+            .contains(&"still here".to_owned())
+    })
+    .await;
+
+    // Bob becomes an administrator, and adds a colleague through the own server.
+    let admin = rtk_policy::Right::new("space:admin").unwrap();
+    let mut rights = theirs
+        .authority_view(space, bob.member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(admin.clone());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(rights),
+        ..Default::default()
+    };
+    let grant = ours
+        .publish_authority(space, bob.member.principal, rules)
+        .await
+        .unwrap();
+    alice.client.wait_accepted(grant, WAIT).await.unwrap();
+    ours.publish_managed_policy(&alice.client, space)
+        .await
+        .unwrap();
+    eventually(theirs, || async {
+        let held = theirs.authority_view(space, bob.member.principal).await;
+        held.unwrap().rights.contains(&admin)
+    })
+    .await;
+    let dora = seat_in(&world, true, 9414).await;
+    let [_, list] = lists(&world, &moving);
+    dora.member
+        .endpoint
+        .trust_partners(Some(list))
+        .await
+        .unwrap();
+    sdk::introduce(&alice.member, &dora.member).await;
+    sdk::introduce(&bob.member, &dora.member).await;
+    joins(&bob, &dora, space).await;
+    say(&dora.member, &dora.client, space, "added by a colleague").await;
+    eventually(ours, || async {
+        texts(&alice.member, space)
+            .await
+            .contains(&"added by a colleague".to_owned())
+    })
+    .await;
+    for seat in [alice, bob, dora] {
+        seat.client.close().await;
+    }
+    second.shutdown().await;
     world.b.take().unwrap().stop().await;
 }
 

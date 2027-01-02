@@ -195,19 +195,46 @@ pub(super) fn was_here(
     let slot = crate::chain::slot(ctx.tx, space, person, device)?;
     let described = offer.lost.as_ref().ok_or(Outcome::Fenced)?.devices();
     let here = super::own_devices(ctx, space)?;
-    let held = here.get(&slot).filter(|(owner, _)| *owner == person);
-    let Some((_, key)) = held.filter(|held| described.get(&slot) == Some(held)) else {
-        return Err(HistoryGap::NewDevice { device }.into());
+    let (here, described) = (here.get(&slot), described.get(&slot));
+    let keyed = match here {
+        Some((_, key)) => crate::chain::key_since(ctx.tx, space, slot, key)?,
+        None => None,
     };
-    let joined = crate::acknowledgment::member_since(ctx.tx, space, slot)?;
-    let keyed = crate::chain::key_since(ctx.tx, space, slot, key)?;
-    if gone.contains(&slot)
-        || joined.is_some_and(|since| since > agreed)
-        || keyed.is_none_or(|since| since > agreed)
-    {
+    let stood = Stood {
+        here,
+        described,
+        joined: crate::acknowledgment::member_since(ctx.tx, space, slot)?,
+        keyed,
+        gone: gone.contains(&slot),
+    };
+    if !stood.at(person, agreed) {
         return Err(HistoryGap::NewDevice { device }.into());
     }
     Ok(())
+}
+
+/// What is known of one place in the old space.
+struct Stood<'a> {
+    /// Who has it, with which key: on this device, and in the description that the operator signed.
+    here: Option<&'a (PrincipalId, VerifyingKey)>,
+    described: Option<&'a (PrincipalId, VerifyingKey)>,
+    /// Since when the device is in the space. Absent for one that was there before this device.
+    joined: Option<Seq>,
+    /// Since when it has this key.
+    keyed: Option<Seq>,
+    /// Somebody showed that it was removed after the agreed position.
+    gone: bool,
+}
+
+impl Stood<'_> {
+    /// Whether the device of `person` had this place, with this key, at `agreed` and ever since.
+    fn at(&self, person: PrincipalId, agreed: Seq) -> bool {
+        self.here.is_some_and(|(owner, _)| *owner == person)
+            && self.described == self.here
+            && !self.gone
+            && self.joined.is_none_or(|since| since <= agreed)
+            && self.keyed.is_some_and(|since| since <= agreed)
+    }
 }
 
 /// Deletion times from after the agreed position count for what the old space keeps here.
@@ -469,5 +496,64 @@ impl Endpoint {
             Ok(Signed::sign(report, ctx.inner.keys().signing())?)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody can answer any more for a device that came, or changed its key, after the position
+    /// that the members agree on.
+    #[test]
+    fn only_a_device_that_stood_at_the_agreed_position_goes_on() {
+        let key = |seed| {
+            let mut rng = rtk_crypto::SeededRng::from_seed([seed; 32]);
+            rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device).verifying_key()
+        };
+        let [person, other] = [1, 2].map(|n| PrincipalId::from_bytes([n; 16]));
+        let (now, before) = ((person, key(1)), (person, key(2)));
+        let stood = || Stood {
+            here: Some(&now),
+            described: Some(&now),
+            joined: Some(Seq(5)),
+            keyed: Some(Seq(7)),
+            gone: false,
+        };
+        let at = |stood: Stood<'_>| stood.at(person, Seq(7));
+        assert!(at(stood()));
+        assert!(at(Stood {
+            joined: None,
+            ..stood()
+        }));
+        assert!(!stood().at(other, Seq(7)), "the place of somebody else");
+        assert!(!stood().at(person, Seq(6)), "a key from afterwards");
+        let refused = [
+            Stood {
+                joined: Some(Seq(8)),
+                ..stood()
+            },
+            Stood {
+                keyed: None,
+                ..stood()
+            },
+            Stood {
+                here: None,
+                ..stood()
+            },
+            Stood {
+                described: Some(&before),
+                ..stood()
+            },
+            Stood {
+                described: None,
+                ..stood()
+            },
+            Stood {
+                gone: true,
+                ..stood()
+            },
+        ];
+        assert!(refused.into_iter().all(|stood| !at(stood)));
     }
 }

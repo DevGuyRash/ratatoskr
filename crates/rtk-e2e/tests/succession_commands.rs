@@ -1,5 +1,7 @@
 //! People move a direct conversation or a group after losing their broker (PRD §18.4, §19, C3).
 #![cfg(target_os = "linux")]
+#[path = "support/agreed_opening.rs"]
+mod agreed_opening;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/dropbox.rs"]
@@ -314,7 +316,7 @@ async fn journey(env: Env, race: bool) {
     receives(&a, "agreed").await;
     notify_preview(&a, owner.solo.space, space.parse().unwrap(), false).await;
     // Wait for the signed collector, then lose the process and its signing key.
-    succession::wait_for_audit(&state, space.parse().unwrap()).await;
+    support::wait_for_audit(&state, space.parse().unwrap()).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -795,7 +797,7 @@ async fn group_journey(env: Env) {
     let url = created["share_url"].as_str().unwrap();
     let link = serde_json::from_value(created["link"].clone()).unwrap();
     let opened = rtk_links::urls::OpenUrl::parse(url).unwrap();
-    let poster = dropbox::holder_trusting(
+    let poster = support::local_https(
         env.ca.cert_der().to_vec(),
         opened.fragment.origin().as_str(),
     );
@@ -867,7 +869,7 @@ async fn group_journey(env: Env) {
     // exporting a bundle. A stale bundle can carry no policy notices.
     a.restart().await;
     assert_eq!(up(&a, &remote).await.device, owner.device);
-    succession::wait_for_audit(&state, group).await;
+    support::wait_for_audit(&state, group).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -1283,7 +1285,7 @@ async fn a_named_agent_follows_after_its_installation_loses_home() {
     };
     succession::send_after_growth(&a, &key, owner.device, &name, "before the move").await;
     hears(&host, "before the move").await;
-    succession::wait_for_audit(&state, space).await;
+    support::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -1421,7 +1423,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     )
     .await;
     receives(&a, "first stretch").await;
-    succession::wait_for_audit(&state, team).await;
+    support::wait_for_audit(&state, team).await;
     let inspect = [
         "operator",
         "succession",
@@ -1948,7 +1950,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     if two_pending {
         receives(founder.as_ref().unwrap(), "missing end").await;
     }
-    succession::wait_for_audit(&state, space).await;
+    support::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
@@ -2902,7 +2904,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
             drop(b.process.take());
             succession::send_once(&a, dest, "another unshared end").await;
         }
-        succession::wait_for_audit(&state, dest.parse().unwrap()).await;
+        support::wait_for_audit(&state, dest.parse().unwrap()).await;
         drop(_serving);
         let (_, offer) = a
             .cli(

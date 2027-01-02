@@ -182,7 +182,7 @@ pub async fn group_with_retention(a: &Daemon, short: bool) -> rtk_types::SpaceId
     .space
 }
 
-pub use crate::support::{until, wait_for_audit};
+pub use crate::support::until;
 
 pub async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
     use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
