@@ -167,6 +167,10 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .await,
     );
     assert!(checked.messages[0].verified);
+    assert_eq!(
+        checked.messages[0].evidence,
+        Some(ReportEvidence::TagChecked)
+    );
     let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
     assert_eq!(read.reason, request.reason);
     let shown = read.items[0].verified.as_ref().unwrap().body.as_ref();
@@ -265,7 +269,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     };
     assert!(matches!(
         reported.as_slice(),
-        [ReportedMessage::Verified { source: reported, sender, text: Some(text), .. }]
+        [ReportedMessage::Verified { evidence: ReportEvidence::TagChecked, source: reported, sender, text: Some(text), .. }]
             if *reported == source && *sender == team.bob.device && text == "franked source text"
     ));
     let sent_view = team

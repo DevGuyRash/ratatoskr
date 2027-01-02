@@ -1127,8 +1127,17 @@ async fn group_journey(env: Env) {
     // The key behind the lost server's stamp is gone with it. Its signature still proves the
     // report, and the deputy can read it.
     let read = json!({"message":reported}).to_string();
+    let (status, text) = b.cli_human(&["report", "read", "--args", &read]).await;
+    assert!(
+        status.success() && text.contains("former-server-signed-delivery-tag-not-rechecked"),
+        "{text}"
+    );
     let read = done(&b, &["report", "read", "--args", &read]).await;
     assert_eq!(read["reason"], "see for yourself");
+    assert_eq!(
+        read["messages"][0]["evidence"], "former-server-signed-delivery-tag-not-rechecked",
+        "{read}"
+    );
     assert_eq!(read["messages"][0]["message"], json!(remark), "{read}");
     assert_eq!(read["messages"][0]["verified"], true, "{read}");
     assert_eq!(
@@ -1153,6 +1162,7 @@ async fn group_journey(env: Env) {
     let read = json!({"message":reported}).to_string();
     let read = done(&b, &["report", "read", "--args", &read]).await;
     assert_eq!(read["messages"][0]["message"], json!(moved), "{read}");
+    assert_eq!(read["messages"][0]["evidence"], "tag-checked", "{read}");
     assert_eq!(read["messages"][0]["verified"], true, "{read}");
     assert_eq!(
         read["messages"][0]["content"]["text"], "moved together",

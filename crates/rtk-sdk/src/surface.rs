@@ -963,6 +963,7 @@ fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMe
         None => Content::typed(MessageContent::Malformed),
     };
     Ok(ReportedMessage::Verified {
+        evidence: proved.evidence,
         source: proved.entry.message,
         sender: proved.sender_device,
         kind: proved.entry.kind,

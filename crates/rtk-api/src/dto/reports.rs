@@ -103,6 +103,14 @@ pub struct ReportView {
     pub limits: String,
 }
 
+/// How the moderator verified acceptance of this message (§9.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReportEvidence {
+    TagChecked,
+    FormerServerSignedDeliveryTagNotRechecked,
+}
+
 /// One message of a report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReportedMessageView {
@@ -112,6 +120,7 @@ pub struct ReportedMessageView {
     pub context: bool,
     /// Whether its sender's signature, the broker's acceptance and its content were proved.
     pub verified: bool,
+    pub evidence: Option<ReportEvidence>,
     /// The device that sent it, once verified.
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub sender_device: Option<DeviceId>,
