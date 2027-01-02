@@ -23,8 +23,6 @@ const ISSUED: &str = "parent-ticket";
 const ADDS: &str = "agent-ticket-adds";
 /// Which members of an organization may add agents.
 const RULES: &[u8] = b"agent-ticket-rules";
-/// How old a request may be. Shorter than any ticket's lifetime, so a repeated one is still known.
-const FRESH: DurationMs = DurationMs::from_mins(10);
 
 /// What a ticket makes of its agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,7 +153,7 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            if !asked.asked_at.is_fresh(ctx.now, FRESH) {
+            if !asked.is_fresh(ctx.now) {
                 return Err(Outcome::PolicyInputStale.into());
             }
             let rules: AgentTicketRules = ctx.tx.get(kind::SINGLETON, RULES)?.unwrap_or_default();

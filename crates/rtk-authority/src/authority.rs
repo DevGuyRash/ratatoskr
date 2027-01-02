@@ -886,7 +886,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         request.verify(&self.active_device(r.device).await?)?;
         let parent = self.current_parent(r.parent, r.device).await?;
         let now = self.clock.now();
-        if !r.asked_at.is_fresh(now, DurationMs::from_mins(10)) {
+        if !r.is_fresh(now) {
             return Err(Error::Refused(Outcome::PolicyInputStale));
         }
         let nonce = key("agent-recipient", &(r.parent, r.recipient))?;
