@@ -168,6 +168,16 @@ pub fn release_build(
             ));
         }
         let mut command = Command::new(cargo);
+        // Leave room for thin LTO on the hosted runners. Keep a lower
+        // operator limit and leave ordinary development builds alone.
+        if std::env::var_os("GITHUB_ACTIONS").is_some()
+            && std::env::var("CARGO_BUILD_JOBS")
+                .ok()
+                .and_then(|jobs| jobs.parse::<usize>().ok())
+                .is_none_or(|jobs| jobs > 2)
+        {
+            command.env("CARGO_BUILD_JOBS", "2");
+        }
         command
             .current_dir(&source)
             .env("CARGO_INCREMENTAL", "0")
@@ -214,6 +224,7 @@ pub fn release_build(
                 },
             );
         }
+        eprintln!("xtask: building {} for release", program.name);
         let output = run(&mut command)?.stdout;
         paths.extend(if program.library {
             vec![library(&output, program)?]
