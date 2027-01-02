@@ -2367,6 +2367,15 @@ where
         .applied_head(JournalKind::Authority, scope)
         .await?;
     if publication.journal != journal.position {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Journal,
+            "the proposed KT entry does not reflect the current principal journal",
+            principal,
+            proposed = publication.journal,
+            current = journal.position,
+            outcome = Outcome::CasConflict
+        );
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
     require_announced(shared, &publication.entry).await?;

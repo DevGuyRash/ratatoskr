@@ -1870,10 +1870,14 @@ async fn publish_principal(
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
         .await
         .map_err(domain)?;
-    // A principal the log does not name yet has no device that could have journaled anything.
+    // Journal reads under authority access require an existing KT entry. Before
+    // that, the authority itself may already have journaled probation (§13.3).
     let read = async || -> Result<u64> {
         if current.entry.is_none() {
-            return Ok(0);
+            return endpoint
+                .initial_journal_position(principal)
+                .await
+                .map_err(domain);
         }
         endpoint
             .authority_sync(
