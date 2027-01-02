@@ -1537,6 +1537,15 @@ async fn progress_renews_only_the_current_claim_holders_request() {
     })
     .await;
     let (a, b) = team.sockets().await;
+    // The request is known and claimed. It must not be redriven while it is live.
+    refused(
+        b.call::<ops::RequestRedrive>(&RequestRef {
+            space: team.space,
+            request,
+        })
+        .await,
+        Outcome::PolicyDenied,
+    );
     let progress = ProgressRequest {
         space: team.space,
         progress: rtk_proto::ProgressPayload {
