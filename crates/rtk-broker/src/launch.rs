@@ -1235,13 +1235,14 @@ where
             }
         }
         let cut = everything_vouched(&journals, &keys).await?;
+        let pages = crate::succession::own_keys::custody_pages(&journals, &appointed).await?;
         let change = keys.rotate_beside(
             &directory,
             cluster.as_deref(),
             witnessing.as_ref(),
             audit,
             &cut,
-            &appointed,
+            crate::keys::Words { appointed, pages },
             now,
         )?;
         change.verify()?;

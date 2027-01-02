@@ -136,13 +136,16 @@ fn local(
     };
     let current = crate::server_keys::newest(ctx.tx, sequencer::key(ctx, source)?)?;
     let previous: Vec<_> = sequencer::intervals(&super::moves(ctx.tx, source)?).collect();
+    let mut replaced = crate::server_keys::replaced(
+        ctx,
+        source,
+        previous.iter().map(|(_, key)| *key).chain([current]),
+        record.joined_at.0.max(1)..=record.cursor.0,
+    )?;
+    // The others' records from before this device came in.
+    replaced.learn(&offer.vouched).map_err(refused)?;
     let signers = Signers {
-        replaced: crate::server_keys::replaced(
-            ctx,
-            source,
-            previous.iter().map(|(_, key)| *key).chain([current]),
-            record.joined_at.0.max(1)..=record.cursor.0,
-        )?,
+        replaced,
         current,
         previous,
     };

@@ -182,6 +182,11 @@ pub struct Offer {
     /// (§18.4). Absent where nobody looked at the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<crate::blob::FileRecovery>,
+    /// Where the former servers changed their keys: that the earlier keys had vouched for the
+    /// positions that members' history reports name one by one. Somebody who came later never held
+    /// those of the others, and the lost server can't be asked any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vouched: Vec<crate::cut::CutProof>,
 }
 impl Statement for Offer {
     fn statement_class(&self) -> StatementClass {
@@ -512,6 +517,10 @@ pub struct Proposal {
     /// replaced a key. The plan may name either by an older one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<KeyLine>,
+    /// Where the former server changed its key: what its new key signed of who may appoint another
+    /// server. Custodians need it if the server was lost before it told a member.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub custody_page: Vec<u8>,
 }
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
@@ -1352,6 +1361,7 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             .into_iter()
             .filter(|line| !line.is_empty())
             .collect(),
+        custody_page: former_keys.page_of(previous, space)?,
     };
     proposal.statement(&source.policy, &source.devices)?;
     Ok((proposal, source))
@@ -1524,6 +1534,18 @@ pub(crate) async fn inspect<
             checked_at,
         )
         .await?;
+    // A report names its writer's admission and everything after the last complete page.
+    let tail = proposal.paged_through().0 + 1..=proposal.tip().0;
+    let mut named: Vec<_> = source
+        .roster
+        .members
+        .values()
+        .map(|entry| entry.joined_at.max(Seq(1)))
+        .chain(tail.map(Seq))
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let vouched = former_keys.proofs(space, &named)?;
     Ok((
         Offer {
             checked_at,
@@ -1531,6 +1553,7 @@ pub(crate) async fn inspect<
             generations,
             proposal,
             files: Some(withheld),
+            vouched,
         },
         source.policy,
         source.devices,

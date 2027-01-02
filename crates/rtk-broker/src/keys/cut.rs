@@ -120,6 +120,25 @@ pub struct Replaced {
 }
 
 impl Replaced {
+    /// Take in what somebody else shows of these keys. Each path leads to a root that both keys of a
+    /// change signed, so it doesn't matter who brings it. What belongs to no change here is left out.
+    pub fn learn(&mut self, proofs: &[CutProof]) -> BrokerResult<()> {
+        for proof in proofs {
+            let Some(change) = self
+                .changes
+                .iter()
+                .find(|change| change.previous == proof.retired)
+            else {
+                continue;
+            };
+            if let Vouched::Item(item) = proof.verify(change)? {
+                self.vouched
+                    .insert((proof.retired.to_bytes(), item.seq), *item);
+            }
+        }
+        Ok(())
+    }
+
     /// `annotation`, signed with `key` or with a key that `key` replaced and that had vouched for
     /// exactly this position.
     pub fn verify<'a>(
@@ -224,7 +243,6 @@ impl Cut {
         if query.positions.len() > PATHS {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let mut paths = Vec::new();
         let mut cuts = Vec::new();
         for change in keys.retired() {
             cuts.push((change.clone(), Self::read(dir, change)?));
@@ -235,6 +253,16 @@ impl Cut {
                 cuts.push((change, cut));
             }
         }
+        Self::prove(cuts, query.space, &query.positions)
+    }
+
+    /// The paths of `positions` in `space` to the root that each change signs.
+    pub(super) fn prove(
+        cuts: impl IntoIterator<Item = (KeyChange, Self)>,
+        space: SpaceId,
+        positions: &[Seq],
+    ) -> BrokerResult<Vec<CutProof>> {
+        let mut paths = Vec::new();
         for (change, cut) in cuts {
             let wanted: Vec<_> = cut
                 .vouched
@@ -242,7 +270,7 @@ impl Cut {
                 .enumerate()
                 .filter(|(_, vouched)| {
                     matches!(vouched, Vouched::Item(item)
-                        if item.space == query.space && query.positions.contains(&item.seq))
+                        if item.space == space && positions.contains(&item.seq))
                 })
                 .collect();
             if wanted.is_empty() {

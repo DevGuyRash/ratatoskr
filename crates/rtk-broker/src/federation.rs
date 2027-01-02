@@ -1362,7 +1362,11 @@ impl Federation {
             .unwrap_or_else(|e| e.into_inner())
             .get(&space)
             .copied();
+        // A lost server that comes back with an old copy of its stores still says that it has the
+        // spaces that moved (§18.4). Where the one that stands in for it has them too, that one is meant.
+        let replaced = |peer: BrokerId| self.stand_ins.values().any(|lost| *lost == peer);
         if let Some((peer, relays)) = known
+            && !replaced(peer)
             && !path.iter().any(|id| self.stands_for(id, peer))
             && self.is_linked(peer)
         {
@@ -1402,10 +1406,10 @@ impl Federation {
                 found = found
                     .into_iter()
                     .chain([way])
-                    .min_by_key(|(_, relays)| *relays);
+                    .min_by_key(|(peer, relays)| (*relays, replaced(*peer)));
             }
             // No way is shorter, so the others need not be waited for.
-            if matches!(found, Some((_, 0))) {
+            if found.is_some_and(|(peer, relays)| relays == 0 && !replaced(peer)) {
                 break;
             }
         }

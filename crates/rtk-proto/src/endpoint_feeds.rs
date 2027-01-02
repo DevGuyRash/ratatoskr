@@ -82,7 +82,7 @@ pub struct RevokedSecret {
     /// Only the generations up to this one ended; none means the secret, for good.
     pub through: Option<Generation>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FeedSnapshot {
     /// Present for a single-space custody observation with published grants.
     pub custody: Option<crate::custody::CustodyHead>,

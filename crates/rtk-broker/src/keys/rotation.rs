@@ -9,6 +9,7 @@ use super::cut::Cut;
 use super::*;
 use rtk_crypto::{Signature, StatementClass};
 use rtk_kt::{CheckpointNote, MemoryStore, RecordLog, TransparencyPublicKey, VrfPublicKey};
+use rtk_proto::{Signed, endpoint_feeds::FeedSnapshot};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 
@@ -596,11 +597,11 @@ impl BrokerKeys {
         let mut audit =
             crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
         self.audit_history(&mut audit);
-        self.rotate_beside(dir, cluster, witnessing, audit, cut, &[], now)
+        self.rotate_beside(dir, cluster, witnessing, audit, cut, Words::default(), now)
     }
 
     /// [`Self::rotate`], where the audit log is another directory's, as for an appointed server.
-    /// `appointed` are the spaces it holds by an appointment, whose copies need the old key's word.
+    /// `words` is what one key says about spaces, so that it outlasts the server.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rotate_beside(
         &self,
@@ -609,7 +610,7 @@ impl BrokerKeys {
         witnessing: Option<&crate::witnessing::JournalWitnessing>,
         audit: crate::audit::AuditStore,
         cut: &Cut,
-        appointed: &[(rtk_types::SpaceId, rtk_types::Generation)],
+        words: Words,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
@@ -670,7 +671,8 @@ impl BrokerKeys {
         // Before the keys: a cut without its change is a file nobody asks for.
         cut.write(dir)?;
         // Afterwards nobody can sign with the old key any more.
-        crate::projection::vouch(dir, self, new.verifying_key(), appointed)?;
+        crate::projection::vouch(dir, self, new.verifying_key(), &words.appointed)?;
+        keep_pages(dir, &new, words.pages)?;
         if let Some(mut next) = next {
             if cluster.is_none() {
                 next.history.push(step);
@@ -686,6 +688,35 @@ impl BrokerKeys {
         }
         publish_line(dir, &material.history)?;
         Ok(rotation)
+    }
+}
+
+/// What a server says about its spaces when it changes its keys.
+#[derive(Default)]
+pub(crate) struct Words {
+    /// The spaces it holds by an appointment. The old key names the new one to readers of copies.
+    pub appointed: Vec<(rtk_types::SpaceId, rtk_types::Generation)>,
+    /// Who is in each space that may move, and what its members may do. The new key signs them.
+    pub pages: Vec<FeedSnapshot>,
+}
+
+/// A custodian follows a space to another server by a page that the lost one signed with its last
+/// key. One that is lost right after a change has signed none for anybody, so the change does.
+const PAGES_FILE: &str = "custody-pages.rce";
+
+fn keep_pages(dir: &Path, new: &BrokerKeys, pages: Vec<FeedSnapshot>) -> BrokerResult<()> {
+    let signed = pages
+        .into_iter()
+        .map(|page| Ok(Signed::sign(page, new.signing())?))
+        .collect::<BrokerResult<Vec<_>>>()?;
+    crate::witnessing::persist(&dir.join(PAGES_FILE), &rtk_codec::to_vec(&signed)?)
+}
+
+fn kept_pages(dir: &Path) -> BrokerResult<Vec<Signed<FeedSnapshot>>> {
+    match std::fs::read(dir.join(PAGES_FILE)) {
+        Ok(bytes) => crate::wire::decode(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(BrokerError::Failed("cannot read the pages of a key change")),
     }
 }
 
@@ -708,14 +739,17 @@ pub(crate) struct Former {
     dirs: Vec<PathBuf>,
     /// What replaced keys of these servers said for the ones after them ([`crate::projection`]).
     pub(crate) handovers: Vec<rtk_proto::Signed<rtk_proto::SequencerHandover>>,
+    pages: Vec<Signed<FeedSnapshot>>,
 }
 
 impl Former {
     pub(crate) fn read(dirs: &[PathBuf]) -> BrokerResult<Self> {
         let mut lines: Vec<Vec<PublicStep>> = Vec::new();
         let mut handovers = Vec::new();
+        let mut pages = Vec::new();
         for dir in dirs {
             handovers.extend(crate::projection::vouched(dir)?);
+            pages.extend(kept_pages(dir)?);
             let steps = if has_seed(dir) {
                 public(&Material::read(&dir.join(SEED_FILE))?.history)
             } else {
@@ -736,6 +770,7 @@ impl Former {
             lines,
             dirs: dirs.to_vec(),
             handovers,
+            pages,
         })
     }
 
@@ -761,6 +796,17 @@ impl Former {
     pub(crate) fn line_of(&self, id: BrokerId) -> KeyLine {
         let steps = self.of(&id);
         KeyLine(steps.iter().map(|step| step.rotation.clone()).collect())
+    }
+
+    /// The page that the server `id` signed about `space` with its present key when it took it.
+    pub(crate) fn page_of(&self, id: BrokerId, space: rtk_types::SpaceId) -> BrokerResult<Vec<u8>> {
+        let Some(key) = self.line_of(id).last() else {
+            return Ok(Vec::new());
+        };
+        self.pages
+            .iter()
+            .find(|page| page.verify(&key).is_ok_and(|page| page.spaces == [space]))
+            .map_or_else(|| Ok(Vec::new()), |page| Ok(rtk_codec::to_vec(page)?))
     }
 
     /// The last key of the server that once signed with `key`.
@@ -823,6 +869,15 @@ impl Former {
                 .find_map(|dir| Cut::read(dir, change).ok())
                 .map(|cut| (change.clone(), cut))
         })
+    }
+
+    /// The paths of what replaced keys had vouched for at `positions` of `space`.
+    pub(crate) fn proofs(
+        &self,
+        space: rtk_types::SpaceId,
+        positions: &[rtk_types::Seq],
+    ) -> BrokerResult<Vec<super::cut::CutProof>> {
+        Cut::prove(self.cuts(), space, positions)
     }
 
     /// What the replaced keys of `key`'s server had vouched for in `space`.

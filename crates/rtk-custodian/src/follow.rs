@@ -167,7 +167,7 @@ impl Custodian {
         };
         let known = match self.followed(&space) {
             Some(at) => at.key,
-            None => self.feed_key()?.ok_or(Outcome::PolicyInputStale)?,
+            None => self.first_server(space).await?,
         };
         let steps = line.since(&known).map_err(|_| Outcome::SignatureInvalid)?;
         if !steps.is_empty()
@@ -193,7 +193,24 @@ impl Custodian {
             .cloned()
     }
 
-    /// Follow `space` through `moves`, the first of them away from this organization's server.
+    /// The server that `space` had before any move: the one that its secrets were given under, which
+    /// can be a partner's, and this organization's own otherwise.
+    async fn first_server(&self, space: SpaceId) -> Result<VerifyingKey> {
+        let named = self
+            .read(|state, _| {
+                let mut records = state.handles.values();
+                Ok(records.find_map(|record| record.sequencer.filter(|_| record.space == space)))
+            })
+            .await?;
+        match named {
+            Some(key) => Ok(self.newest_key(key)),
+            None => self
+                .feed_key()?
+                .ok_or_else(|| Outcome::PolicyInputStale.into()),
+        }
+    }
+
+    /// Follow `space` through `moves`, the first of them away from the server it began at.
     /// The space's secrets then wait for the successor's word, as they do after a start.
     pub(crate) async fn follow(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
         // Skip a prefix already installed, even when its destination has since moved.
@@ -218,10 +235,10 @@ impl Custodian {
             }
         }
         self.follow_proposed(source, &moves[start..]).await?;
-        let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+        let first = self.first_server(source).await?;
         let held = self.followed(&source);
         let from = held.clone().unwrap_or(Followed {
-            key: home,
+            key: first,
             generation: Generation(0),
             former: Vec::new(),
         });

@@ -461,7 +461,7 @@ where
     let roster = Roster {
         epoch: 0,
         members: BTreeMap::from([(cut.opening.statement.device, cut.first.clone())]),
-        departed: BTreeMap::new(),
+        ..Roster::default()
     };
     let history = History {
         current: Some(keys.verifying_key()),

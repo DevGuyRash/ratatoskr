@@ -3,6 +3,7 @@
 //! stores keep under its name moves to the present one before it serves again.
 
 use super::*;
+use rtk_proto::endpoint_feeds::FeedSnapshot;
 
 /// The acknowledgment of an appointment, signed with the key that the members appointed.
 fn installed_key() -> DedupKey {
@@ -126,6 +127,60 @@ where
         tx.commit().await?;
     }
     Ok(appointed)
+}
+
+/// Who is in each space that may move, and what its members may do, for the key that comes next to
+/// sign. A page admits nobody by itself (`more`) and answers nobody's question.
+pub(crate) async fn custody_pages<P, J>(
+    journals: &Journals<P, J>,
+    appointed: &[(SpaceId, Generation)],
+) -> BrokerResult<Vec<FeedSnapshot>>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let primary = &journals.primary;
+    let mut pages = Vec::new();
+    for scope in journals.authority.scopes().await? {
+        let Scope::Space(space) = scope else { continue };
+        // An appointed server signs only for the spaces that moved to it.
+        if !appointed.is_empty() && !appointed.iter().any(|(own, _)| *own == space) {
+            continue;
+        }
+        let Some(policy) = journals
+            .authority_state(scope, policy_key())
+            .await?
+            .map(|bytes| decode::<SpacePolicy>(&bytes))
+            .transpose()?
+        else {
+            continue;
+        };
+        let (Some(anchor), Some(_)) = (policy.custody, policy.succession) else {
+            continue;
+        };
+        let Some(roster) = primary
+            .read_register(space, crate::space::roster_key())
+            .await?
+            .map(|bytes| decode::<Roster>(&bytes))
+            .transpose()?
+        else {
+            continue;
+        };
+        pages.push(FeedSnapshot {
+            custody: Some(roster.custody_head(anchor)),
+            nonce: [0; 32],
+            device: DeviceId::from_bytes([0; 16]),
+            spaces: vec![space],
+            after: Vec::new(),
+            cursors: Vec::new(),
+            feeds: None,
+            home: None,
+            revoked_secrets: Vec::new(),
+            burns: Vec::new(),
+            logs: Vec::new(),
+        });
+    }
+    Ok(pages)
 }
 
 /// Before `space` is served: the stores name this server by its present key. An archive has no

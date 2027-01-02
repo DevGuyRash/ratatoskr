@@ -163,13 +163,16 @@ pub(crate) fn held(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Outcome>> {
 /// Whether the installed list names `partner` with the key it has here, or names its org and the
 /// members of one of that org's spaces appointed the key ([`appointed`]).
 pub(crate) fn listed(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
+    Ok(lists(tx, partner)?
+        || crate::partner::find(tx, partner.org)?.is_some() && appointed(tx, partner)?)
+}
+
+/// Whether the installed list itself names `partner` with the key it has here.
+pub(crate) fn lists(tx: &Tx<'_>, partner: &Partner) -> Result<bool> {
     let Some(listed) = crate::partner::find(tx, partner.org)? else {
         return Ok(false);
     };
-    Ok(
-        crate::server_keys::newest(tx, listed.broker.broker)? == partner.key
-            || appointed(tx, partner)?,
-    )
+    Ok(crate::server_keys::newest(tx, listed.broker.broker)? == partner.key)
 }
 
 /// Whether the members of a space that `partner`'s org sequenced appointed the server with this key.

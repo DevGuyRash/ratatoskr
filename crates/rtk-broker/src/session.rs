@@ -3889,11 +3889,18 @@ where
                 Command::CurrentPolicy { caller, reply }
             })
             .await?;
-            let via = shared
+            let mut via = shared
                 .federation
                 .as_ref()
                 .map(|f| f.forwarders(request.space))
                 .unwrap_or_default();
+            // A partner's people know the operator of a listed server. This one they only reach
+            // through their home, so it shows its own statement too (§3.8, §18.4).
+            if shared.appointed.contains(&request.space)
+                && let Some(federation) = &shared.federation
+            {
+                via.operators.push(federation.own_statement.clone());
+            }
             Ok(vec![Frame::wrap(0, &via)?])
         }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {

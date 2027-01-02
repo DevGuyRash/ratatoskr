@@ -89,9 +89,16 @@ pub async fn operator(
     let keys = BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME).map_err(refusal)?;
     let broker = HEXLOWER.encode(keys.broker_id().as_bytes());
     match (space, votes) {
-        (None, []) => Ok(
-            serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."}),
-        ),
+        (None, []) => {
+            let mut prepared = serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."});
+            if config.federation.is_some() {
+                // A partner's server pins the key itself, as it does for every peer.
+                let key = keys.verifying_key().to_bytes();
+                prepared["key"] = HEXLOWER.encode(&key).into();
+                prepared["partners"] = "People of partner organizations come through their own servers. Give each of those operators this key and peering.toml from this server's directory, over two different channels. After the move they run rtkd server peer replace with both. If the replacement listens at another address, run rtkd server peer open with it first, which writes peering.toml anew.".into();
+            }
+            Ok(prepared)
+        }
         (Some(space), []) => {
             let selection = rtk_delivery::VoterSelection {
                 voters: voters.iter().copied().collect(),
