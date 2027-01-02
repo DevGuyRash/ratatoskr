@@ -37027,6 +37027,28 @@
             },
             {
               "additionalProperties": false,
+              "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key.",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "rebuild",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space",
+                "server"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Sign the continuous history checked here for the chosen operator's inspection.",
               "properties": {
                 "offer": {
@@ -37285,6 +37307,14 @@
                 "step": {
                   "const": "opening",
                   "type": "string"
+                },
+                "work": {
+                  "default": null,
+                  "description": "Only if the lost server was the organizer's home too: the operator's `work` from\n`--agreements`, which checks this device.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -37321,6 +37351,14 @@
                 "step": {
                   "const": "admit",
                   "type": "string"
+                },
+                "work": {
+                  "default": null,
+                  "description": "Only if the lost server was the organizer's home too, and the check from `opening` is\nolder than five minutes: a new `work` from `--agreements`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -37603,6 +37641,28 @@
         },
         {
           "additionalProperties": false,
+          "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key.",
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "rebuild",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space",
+            "server"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sign the continuous history checked here for the chosen operator's inspection.",
           "properties": {
             "offer": {
@@ -37861,6 +37921,14 @@
             "step": {
               "const": "opening",
               "type": "string"
+            },
+            "work": {
+              "default": null,
+              "description": "Only if the lost server was the organizer's home too: the operator's `work` from\n`--agreements`, which checks this device.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -37897,6 +37965,14 @@
             "step": {
               "const": "admit",
               "type": "string"
+            },
+            "work": {
+              "default": null,
+              "description": "Only if the lost server was the organizer's home too, and the check from `opening` is\nolder than five minutes: a new `work` from `--agreements`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

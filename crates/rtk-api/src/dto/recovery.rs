@@ -250,7 +250,13 @@ pub enum SpaceRecoverRequest {
     /// Install the operator receipt and open the group on the organizer's device.
     Activate { receipt: String },
     /// Commit the consenting member once. Repeat to retrieve the same Welcome.
-    Admit { offer: String },
+    Admit {
+        offer: String,
+        /// Only if the lost server was the organizer's home too, and the check from `opening` is
+        /// older than five minutes: a new `work` from `--agreements`.
+        #[serde(default)]
+        work: Option<String>,
+    },
     /// Join on the device that consented and retire the original space.
     Enter { receipt: String, welcome: String },
     /// Answer just this member's invitation with an ordinary signed admission offer.

@@ -767,12 +767,15 @@ async fn recover(
                 },
             )
         }
-        SpaceRecoverRequest::Admit { offer } => {
+        SpaceRecoverRequest::Admit { offer, work } => {
             runtime.require_succession_route()?;
             let offer: rtk_sdk::JoinOffer =
                 parse(&offer, "Give the member's answer from consent.")?;
             let space = offer.invitation.statement.space;
             let person = offer.certificate.statement.principal;
+            if let Some(work) = &work {
+                take_lost_home(endpoint, space, work).await?;
+            }
             let client = runtime.sequencer_for(space).await?;
             let mut admission = endpoint.admit_fresh(&client, offer.clone()).await;
             if matches!(&admission, Err(e) if e.outcome() == Outcome::PolicyInputStale)
@@ -847,13 +850,7 @@ async fn recover(
         SpaceRecoverRequest::Opening { space, work } => {
             runtime.require_succession_route()?;
             if let Some(work) = &work {
-                let work = parse(work, "Give the operator's result of --agreements.")?;
-                endpoint.take_lost_home(space, work).await.map_err(|e| {
-                    Error::refused(
-                        e.outcome(),
-                        "The operator's check of this device is missing, too old, or not the one that counts. Have the operator repeat --agreements and use that result within a few minutes. If your organization's home server still answers, leave it out.",
-                    )
-                })?;
+                take_lost_home(endpoint, space, work).await?;
             }
             let mut result = endpoint.fresh_opening(space).await;
             if matches!(&result, Err(e) if e.outcome() == Outcome::PolicyInputStale) {
@@ -1023,6 +1020,21 @@ async fn recover(
             )
         }
     }
+}
+
+/// Keep the check of this device by the operator who took over from the organizer's lost home.
+async fn take_lost_home(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+    work: &str,
+) -> Result<()> {
+    let work = parse(work, "Give the operator's result of --agreements.")?;
+    endpoint.take_lost_home(space, work).await.map_err(|e| {
+        Error::refused(
+            e.outcome(),
+            "The operator's check of this device is missing, too old, or not the one that counts. Have the operator repeat --agreements and use that result within a few minutes. If your organization's home server still answers, leave it out.",
+        )
+    })
 }
 
 fn handovers<T: Serialize>(

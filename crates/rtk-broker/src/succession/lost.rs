@@ -199,7 +199,7 @@ pub(crate) fn any_kept(config: &crate::BrokerConfig) -> bool {
 }
 
 /// Read what a lost server's authority journal still says against anybody or anything of `report`.
-/// The journal is only read. A damaged one is refused instead of counted as silent.
+/// Nothing is appended to the journal. A damaged one is refused instead of counted as silent.
 pub(crate) async fn read_journal<J: JournalStore>(
     journal: &J,
     report: &LostReport,
@@ -301,6 +301,16 @@ where
     if record.position != 0 || switch::held(&journals.primary, space).await?.is_some() {
         // Its records are here, so the ordinary inspection is the only honest one.
         return Err(BrokerError::refused(Outcome::CasConflict));
+    }
+    if config
+        .signing_directory()
+        .join(format!("members-{space}.rce"))
+        .is_file()
+    {
+        // Everybody agreed to what the earlier offer led to. Another one would only undo that.
+        return kept(config, &keys.verifying_key(), space)?
+            .map(|kept| kept.offer)
+            .ok_or_else(|| BrokerError::refused(Outcome::CasConflict));
     }
     let signer = report
         .statement

@@ -6,6 +6,8 @@ mod common;
 mod dropbox;
 #[path = "../../rtk-broker/tests/support/live_links.rs"]
 mod live_links;
+#[path = "support/lost_stores.rs"]
+mod lost_stores;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 #[path = "support/replacement.rs"]
