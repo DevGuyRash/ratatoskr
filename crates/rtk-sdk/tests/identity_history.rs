@@ -242,19 +242,16 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
         clock.advance(DurationMs::from_mins(1));
     };
 
-    // The thief's computer runs our program and has everything a device of Alice's has.
+    // A compliant recovered endpoint declines admission until its controllers
+    // reset consent. The thief can still sign an offer directly (§4.6, §12.9).
     clock.advance(DurationMs::from_mins(1));
-    let keystore = Arc::new(rtk_crypto::MemoryKeyStore::new());
-    let dir = tempfile::tempdir().unwrap();
-    let store = rtk_store::EndpointStore::open(dir.path().join("endpoint.db")).unwrap();
-    let endpoint = rtk_sdk::Endpoint::create(store, pki.config(keystore.clone(), 9_533))
-        .await
-        .unwrap();
+    let mut raw = common::raw::RawDevice::new(&pki, 9_533);
     let thief = Device {
-        id: endpoint.device(),
-        key: rtk_crypto::KeyStore::signing_key(&*keystore, rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap(),
+        id: raw.device,
+        key: SigningKey::generate(
+            &mut SeededRng::from_u64(9_533),
+            rtk_crypto::KeyClass::Device,
+        ),
     };
     let certificate = thief.recovered(principal, &code, pki.now());
     let recovered_at = pki.now();
@@ -262,41 +259,25 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
     take(journaled(&pki, 1, recovered_at, recovery)).await;
     let mut facts = alice.endpoint.identity_facts(principal).await.unwrap();
     facts.kt.push(pki.kt(certificate.statement.clone()));
-    endpoint.record_principal(facts.clone()).await.unwrap();
-    alice
-        .endpoint
-        .record_principal(facts.clone())
-        .await
-        .unwrap();
-    endpoint
-        .install_identity(rtk_sdk::Identity {
-            certificate: certificate.clone(),
-            certificate_signer: code.verifying_key(),
-            credential: facts.credential.clone(),
-            authority: pki.authority_cert.clone(),
-        })
-        .await
-        .unwrap();
-    endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
-    common::configure_default_consent(&pki, &endpoint, principal).await;
-
+    raw.certificate = certificate.clone();
+    raw.know(&facts);
+    alice.endpoint.record_principal(facts).await.unwrap();
     let veto = objection(&certificate, recovered_at, &key_of(&phone));
     take(journaled(&pki, 2, pki.now(), veto)).await;
 
     let invitation = alice.endpoint.invite(space, principal).await.unwrap();
-    let answers = async |endpoint: &rtk_sdk::Endpoint| {
-        let decided = endpoint
-            .consider_invitation(invitation.clone())
-            .await
-            .unwrap();
-        let rtk_sdk::JoinDecision::Offer(offer) = decided else {
-            panic!("no answer: {decided:?}");
-        };
-        alice.endpoint.admit(*offer).await
-    };
-    let refused = answers(&endpoint).await.unwrap_err();
+    let offer = raw.offer(&pki, invitation.clone());
+    let refused = alice.endpoint.admit(offer).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied, "{refused:?}");
-    answers(&phone.endpoint).await.unwrap();
+    let decided = phone
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = decided else {
+        panic!("no answer: {decided:?}");
+    };
+    alice.endpoint.admit(*offer).await.unwrap();
 }
 
 /// §4.6: a device that the recovery code admitted is announced in a space like a linked one, before
@@ -2125,20 +2106,29 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
 /// The caller can name every space whose membership change did not land (§4.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unconfirmed_removals_name_each_remaining_space() {
-    let stolen = Stolen::from_spaces(2).await;
-    stolen.broker.keep(&[stolen.alice.device]);
-    let targets = stolen.spaces.iter().map(|s| (*s, stolen.alice.device));
-    let result = stolen
-        .bob
-        .endpoint
-        .take_out_revoked(&stolen.b, targets)
-        .await;
-    assert_eq!(
-        result.left,
-        stolen.spaces.iter().copied().collect::<BTreeSet<_>>()
-    );
-    assert_eq!(stolen.is_in().await, 2);
-    stolen.close().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let mut desk = Member::enroll(&pki, 9_541, PrincipalKind::Human).await;
+    let phone = desk.link_device(&pki, 9_544).await;
+    introduce(&desk, &phone).await;
+    let d = common::consent::online(&broker, &desk).await;
+    let p = common::consent::online(&broker, &phone).await;
+    let mut spaces = BTreeSet::new();
+    for _ in 0..2 {
+        spaces.insert(common::consent::note_to_self(&pki, &desk, &d, &phone).await);
+    }
+    assert_eq!(spaces.len(), 2);
+    broker.keep(&[phone.device]);
+    let targets = spaces.iter().map(|space| (*space, phone.device));
+    let result = desk.endpoint.take_out_revoked(&d, targets).await;
+    assert_eq!(result.left, spaces);
+    assert!(broker.refused_removals() >= 2);
+    for space in spaces {
+        let info = desk.endpoint.space_info(space).await.unwrap();
+        assert!(info.devices.contains(&phone.device));
+    }
+    d.close().await;
+    p.close().await;
 }
 
 /// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her
