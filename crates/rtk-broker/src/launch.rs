@@ -559,7 +559,7 @@ impl BrokerConfig {
             }
         }
         // An unavailable journal still follows the existing recovery policy.
-        // A known newer journal must stop startup before any primary is upgraded.
+        // An incompatible journal must stop startup before any primary is upgraded.
         if let JournalTargets::Separate {
             authority,
             evidence,
@@ -587,7 +587,11 @@ impl BrokerConfig {
                     #[cfg(not(feature = "postgres"))]
                     JournalTarget::Postgres { .. } => continue,
                 };
-                if let Err(error @ rtk_store::StoreError::Newer(_)) = check {
+                if let Err(
+                    error @ (rtk_store::StoreError::Newer(_)
+                    | rtk_store::StoreError::IncompatibleJournal),
+                ) = check
+                {
                     return Err(error.into());
                 }
             }

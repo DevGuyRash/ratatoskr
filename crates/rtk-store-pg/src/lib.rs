@@ -263,7 +263,7 @@ async fn version(client: &Pooled, schema: Schema, current: i32) -> StoreResult<O
     let version = row
         .try_get::<_, Option<i64>>(0)
         .map_err(pg_error)?
-        .ok_or(StoreError::IncompatiblePrimary)?;
+        .ok_or_else(|| schema.invalid_marker())?;
     schema.validate(version, current).map(Some)
 }
 
@@ -297,7 +297,7 @@ async fn migrate_steps(
             .map_err(pg_error)?
             != 1
         {
-            return Err(StoreError::IncompatiblePrimary);
+            return Err(schema.invalid_marker());
         }
         migration.step(to);
     }
