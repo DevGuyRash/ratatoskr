@@ -48,6 +48,7 @@ pub(super) async fn dispatch(
         | Request::BridgeDetach(_)
         | Request::BridgeList(_)
         | Request::BridgeLink(_)
+        | Request::BridgeUnlink(_)
         | Request::BridgeProposals(_)
         | Request::BridgeConfirm(_)) => super::bridge::dispatch(operation, request, context).await,
         _ => Err(Error::malformed("integration operation mismatch")),

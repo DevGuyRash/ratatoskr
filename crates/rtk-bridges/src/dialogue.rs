@@ -49,7 +49,13 @@ pub enum Dialogue {
         code: String,
         confirmation: Signed<CeremonyConfirmation>,
     },
-    /// Bridge to member: the outcome of one confirmation, named by that message.
+    /// Member to bridge: remove this mapping, personally or as space administrator.
+    Unlink {
+        registration: RegistrationId,
+        account: Account,
+        principal: PrincipalId,
+    },
+    /// Bridge to member: the outcome of a confirmation or unlink request.
     LinkResult {
         registration: RegistrationId,
         confirmation: MessageRef,
@@ -253,6 +259,7 @@ impl Dialogue {
         match self {
             Self::LinkRequest { registration, .. }
             | Self::LinkChallenge { registration, .. }
+            | Self::Unlink { registration, .. }
             | Self::LinkConfirm { registration, .. }
             | Self::LinkResult { registration, .. }
             | Self::OperationProposal { registration, .. }
@@ -372,6 +379,9 @@ impl<T: PlatformTransport> Bridge<T> {
                     registration: id,
                     account,
                 }) if id == config.id => self.link_request(registration, &record, account).await,
+                Some(Dialogue::Unlink { registration: id, account, principal }) if id == config.id => {
+                    self.unlink(registration, &record, account, principal).await
+                }
                 Some(Dialogue::LinkConfirm {
                     registration: id,
                     proposal,
@@ -862,6 +872,38 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(())
     }
 
+    async fn unlink(&self, registration: &Registration, record: &ControlRecord, account: Account, principal: PrincipalId) -> Result<()> {
+        let config = registration.config();
+        let decision = async {
+            if account.platform != config.platform || account.workspace != config.namespace {
+                return Err(Error(Outcome::PolicyDenied));
+            }
+            let admin_in = if record.sender == principal {
+                None
+            } else {
+                self.endpoint.require_fresh_authority_in(config.space).await.map_err(crate::bridge::read_error)?;
+                let authority = self.endpoint.authority_view(config.space, record.sender).await.map_err(crate::bridge::read_error)?;
+                if !authority.rights.iter().any(|right| right.as_str() == "space:admin") {
+                    return Err(Error(Outcome::PolicyDenied));
+                }
+                Some(config.space)
+            };
+            self.identities().end_link(account, principal, admin_in, Some(record.message)).await
+        }.await;
+        let outcome = match decision {
+            Ok(()) => None,
+            Err(error) if transient(&error.0) || error.0 == Outcome::Failed => return Err(Error(Outcome::JournalUnavailable)),
+            Err(error) => {
+                note!(Refused, Step::Bridge, "platform account unlink refused", registration = config.id, outcome = error.0);
+                Some(error.0)
+            }
+        };
+        send(&self.endpoint, &self.client, config.space, &Dialogue::LinkResult {
+            registration: config.id, confirmation: record.message, outcome,
+        }).await.map_err(|_| Error(Outcome::JournalUnavailable))?;
+        Ok(())
+    }
+
     async fn link_confirm(
         &self,
         registration: &Registration,
@@ -875,7 +917,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let outcome = match self.enrolled(record.sender, &confirmation.statement).await {
             Ok(device) => self
                 .identities()
-                .confirm_link(proposal, code, Some(&confirmation), &device, now)
+                .confirm_in(proposal, code, Some(&confirmation), &device, now, Some(config.space))
                 .await
                 .err()
                 .map(|error| error.0),
@@ -1186,6 +1228,9 @@ impl BridgeStore {
             .map_err(mapped)?
             .certificate
             .statement;
+        if let Some(current) = &link && endpoint.identity_ended(current.principal).await.map_err(mapped)? {
+            return Err(Outcome::NotAdmitted.into());
+        }
         let counterpart = origin.invitation.statement.invitee;
         let represented = match (origin.link, link, proof) {
             (None, None, None) => None,

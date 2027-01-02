@@ -389,6 +389,14 @@
     },
     "schema": "cli.json.bridge.detach/3"
   },
+  "bridge.unlink": {
+    "operation": "bridge.unlink",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.bridge.unlink/1"
+  },
   "bridge.link": {
     "operation": "bridge.link",
     "reply": {

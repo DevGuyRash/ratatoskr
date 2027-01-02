@@ -783,6 +783,26 @@ impl Ingest {
         Ok(message)
     }
 
+    async fn attribute(&self, endpoint: &rtk_sdk::Endpoint, registration: &crate::registration::Registration,
+        event: &VerifiedEvent, message: &mut InboundMessage) -> Result<()> {
+        let identities = self.identities.clone().at(endpoint);
+        if message.account.platform == Platform::Slack {
+            message.mentions = identities
+                .slack_mentions(&message.account.workspace, &message.text)
+                .await?;
+        }
+        if let Some(link) = identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
+        {
+            message.trust = Trust::Linked {
+                principal: link.principal,
+                via: "bridge".into(),
+                on_behalf_of: link.principal,
+            };
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
         &self,
@@ -818,21 +838,7 @@ impl Ingest {
         {
             return Ok(receipt);
         }
-        if message.account.platform == Platform::Slack {
-            message.mentions = self
-                .identities
-                .slack_mentions(&message.account.workspace, &message.text)
-                .await?;
-        }
-        if let Some(link) = self.identities.linked(&message.account).await?
-            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
-        {
-            message.trust = Trust::Linked {
-                principal: link.principal,
-                via: "bridge".into(),
-                on_behalf_of: link.principal,
-            };
-        }
+        self.attribute(endpoint, &registration, &event, &mut message).await?;
         let mut prepared = Vec::new();
         let mut total = 0usize;
         for (index, file) in event.files()?.into_iter().enumerate() {
@@ -942,21 +948,7 @@ impl Ingest {
         let mut message = self
             .addressed_message(&registration, &event, namespace, now)
             .await?;
-        if message.account.platform == Platform::Slack {
-            message.mentions = self
-                .identities
-                .slack_mentions(&message.account.workspace, &message.text)
-                .await?;
-        }
-        if let Some(link) = self.identities.linked(&message.account).await?
-            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
-        {
-            message.trust = Trust::Linked {
-                principal: link.principal,
-                via: "bridge".into(),
-                on_behalf_of: link.principal,
-            };
-        }
+        self.attribute(endpoint, &registration, &event, &mut message).await?;
         let at = self
             .store
             .receive_time(

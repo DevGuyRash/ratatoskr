@@ -40,6 +40,14 @@ pub async fn request_link(
     .await
 }
 
+/// Ask to end a link. The bridge checks the sender against its current
+/// mapping and the space's administrator rights. Read its reply with [`link_result`].
+pub async fn unlink(endpoint: &Endpoint, client: &BrokerClient, space: SpaceId, registration: RegistrationId,
+    account: Account, principal: PrincipalId) -> Result<MessageRef> {
+    account.validate()?;
+    send(endpoint, client, space, &Dialogue::Unlink {registration, account, principal}).await
+}
+
 /// The bridge's challenge to a link request of this endpoint: the proposal to render and have
 /// an enrolled device confirm. `None` until the bridge has delivered the code.
 pub async fn challenge(

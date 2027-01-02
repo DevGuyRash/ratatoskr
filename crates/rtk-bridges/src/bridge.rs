@@ -170,7 +170,7 @@ impl<T> Bridge<T> {
         Ok(destination)
     }
     pub fn identities(&self) -> Identities {
-        Identities::new(self.store.clone())
+        Identities::new(self.store.clone()).at(&self.endpoint)
     }
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint

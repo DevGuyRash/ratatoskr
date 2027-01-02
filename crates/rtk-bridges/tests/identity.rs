@@ -65,6 +65,47 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
     assert_eq!(linked["principal"], s.bob.principal.to_string());
     assert_eq!(linked["via"], "bridge");
     assert_eq!(linked["on_behalf_of"], s.bob.principal.to_string());
+    let refused = principal::unlink(&s.carol.endpoint, &s.c, s.space, s.id, account(), s.bob.principal).await.unwrap();
+    assert_eq!(verdict(&s, refused).await, Some(Outcome::PolicyDenied));
+    assert!(s.bridge.identities().linked(&account()).await.unwrap().is_some());
+    let ended = principal::unlink(&s.alice.endpoint, &s.a, s.space, s.id, account(), s.bob.principal).await.unwrap();
+    assert_eq!(verdict(&s, ended).await, None);
+    let next = s.slack_event("ev-3", "U-bob", "channel", "ts-3", "after unlink").await;
+    s.bridge.ingest_event(&registration, Inbound::Event(next), &NoFiles, &*s.m).await.unwrap();
+    let later = s.bridged_messages_count(3).await;
+    assert_eq!(later[1], messages[1]);
+    assert_eq!(later[2]["trust"], "BridgeAsserted");
+}
+
+#[test]
+fn an_organization_expulsion_ends_the_account_link() {
+    world::on_large_stack(expelled_account);
+}
+
+async fn expelled_account() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    link_bob(&s).await;
+    let pki = &s.world.pki;
+    let principal = s.bob.principal;
+    let endpoint = &s.member.endpoint;
+    let position = endpoint.identity_notices_of(principal).await.unwrap().iter()
+        .map(|notice| notice.receipt.statement.position).max().unwrap_or(0) + 1;
+    let notice = sdk::recovery::journaled(pki, position, pki.now(),
+        rtk_identity::IdentityRecord::Expulsion {
+            expulsion: rtk_proto::Signed::sign(rtk_identity::Expulsion {
+                device: None, principal, org: pki.org, at: pki.now()
+            }, &pki.authority).unwrap(),
+            authority: pki.authority_cert.clone(),
+        });
+    let thread = s.bob.endpoint.space_info(s.space).await.unwrap().main_thread;
+    let sent = s.bob.endpoint.send(rtk_sdk::Compose::new(s.space, thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.identity".into(), body: rtk_codec::to_vec(&notice).unwrap(),
+        }))).await.unwrap();
+    s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
+    sdk::eventually(endpoint, || async { endpoint.identity_ended(principal).await.unwrap() }).await;
+    assert!(s.bridge.identities().linked(&account()).await.unwrap().is_none());
 }
 
 #[test]

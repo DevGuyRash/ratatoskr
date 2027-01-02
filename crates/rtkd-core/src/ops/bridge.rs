@@ -542,6 +542,7 @@ pub(crate) mod enabled {
                 detach(operation, input.registration, &context, &runtime, changes).await
             }
             Request::BridgeList(page) => list(operation, page, &context, &runtime).await,
+            Request::BridgeUnlink(input) => unlink(operation, input, &runtime).await,
             Request::BridgeLink(input) => link(operation, input, &runtime).await,
             Request::BridgeProposals(page) => proposals(operation, page, &context, &runtime).await,
             Request::BridgeConfirm(input) => confirm(operation, input, &context, &runtime).await,
@@ -1105,6 +1106,26 @@ pub(crate) mod enabled {
             workspace: workspace.into(),
             user: user.into(),
         })
+    }
+
+    async fn unlink(
+        operation: OperationId,
+        input: rtk_api::dto::BridgeUnlinkRequest,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        let attachment = find(runtime, input.registration).await?;
+        let account = account(&attachment, &input.platform_account)?;
+        let endpoint = runtime.endpoint();
+        let client = runtime.sequencer().await?;
+        let sent = principal::unlink(endpoint, &client, attachment.space, input.registration, account, input.principal).await.map_err(domain)?;
+        let answer = wait(|| async {
+            principal::link_result(endpoint, attachment.space, attachment.principal, sent).await.map_err(domain)
+        }).await?;
+        match answer {
+            Some(None) => crate::api::completed(operation, rtk_api::dto::Empty {}),
+            Some(Some(outcome)) => crate::api::reported(operation, outcome, None, Some("the bridge refused to end that account link")),
+            None => crate::api::reported(operation, Outcome::TargetUnavailable, None, Some("the bridge has not answered the unlink request yet")),
+        }
     }
 
     async fn link(

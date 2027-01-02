@@ -590,6 +590,13 @@ async fn scenario() {
     })
     .await;
     assert_eq!(shown.name, "deploy");
+    // Unlinking changes future attribution only. The proposal the bridge
+    // already delivered remains the same request for Alice to decide.
+    let unlink = rtk_api::dto::BridgeUnlinkRequest {
+        registration: id, principal: base.alice.principal, platform_account: link.platform_account.clone(),
+    };
+    completed(daemon.call::<ops::BridgeUnlink>(&unlink).await);
+    assert!(base.bridge.identities().linked(&world::account_of("U-alice")).await.unwrap().is_none());
     outcome(
         daemon
             .call::<ops::BridgeConfirm>(&confirm(operation.id, None))

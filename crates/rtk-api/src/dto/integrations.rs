@@ -950,6 +950,17 @@ pub struct BridgeDetached {
     pub still_member: Option<String>,
 }
 
+/// End a platform account link personally or as an administrator of its space.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeUnlinkRequest {
+    #[schemars(with = "Via<RegistrationId>")]
+    pub registration: RegistrationId,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub platform_account: String,
+}
+
 /// Prepare the two-sided platform-account-linking ceremony.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
