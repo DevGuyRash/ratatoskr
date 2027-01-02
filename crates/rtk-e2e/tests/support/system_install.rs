@@ -2255,22 +2255,8 @@ fn with_a_security_key(options: &[String]) {
     let enrolled = result(with_key(PERSON, &enroll));
     let note = enrolled["note"].as_str().unwrap();
     assert!(note.contains("apart from your agents"), "{note}");
-    // What needs the controllers apart from the agents is there now, for the agents too.
-    eventually_with_diagnostics(
-        "the class of the key",
-        || {
-            let created = team("endpoint");
-            (created["reply"]["status"] == "completed")
-                .then_some(())
-                .ok_or_else(|| created.to_string())
-        },
-        || {
-            let up = rtk(OPERATOR, &["--service", "endpoint", "up"], b"");
-            let of = json!({ "principal": up["reply"]["result"]["principal"] }).to_string();
-            let asked = ["--service", "endpoint", "controller", "get", "--args", &of];
-            rtk(OPERATOR, &asked, b"").to_string()
-        },
-    );
+    // §25 F1: a space for several parties also asks for a second controller key.
+    refused(&team("endpoint"), "separation-required");
     // A decision that a shared shell never completes: the person's touch does, the same touch in the
     // account of the agents does not.
     let device = rtk(OPERATOR, &["--service", "endpoint", "up"], b"")["reply"]["result"]["device"]
