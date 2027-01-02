@@ -88,6 +88,7 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
         effective_authority(&input).denied_by,
         Some(AuthorityConjunct::DelegationConstraints)
     );
+    assert_eq!(check_request_sender(&input), Err(Outcome::PolicyDenied));
     let enforcement_only = MemberDeclaration {
         enforcement: EnforcementClass::X2,
         ..Default::default()
@@ -105,6 +106,7 @@ fn authority_enforces_token_member_constraints_and_missing_directed_consent() {
     input.member = Some(&member);
     assert!(effective_authority(&input).allowed);
     input.consent = None;
+    assert_eq!(check_request_sender(&input), Ok(()));
     assert_eq!(effective_authority(&input).outcome, Some(Outcome::Unknown));
 }
 
