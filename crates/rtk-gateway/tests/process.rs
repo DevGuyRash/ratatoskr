@@ -2400,7 +2400,14 @@ async fn scenario(mut env: Env) {
             let _ = entered.send(());
             let _ = hold.await;
         });
+        let (renewing, renewal) = tokio::sync::oneshot::channel();
+        let (cancel, stall) = tokio::sync::oneshot::channel::<()>();
+        rtk_env::failpoints::pause_once("gateway.oauth_renewal", async move {
+            let _ = renewing.send(());
+            let _ = stall.await;
+        });
         let exercise = async {
+            tokio::time::timeout(WAIT, renewal).await.unwrap().unwrap();
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             let marker = handoffs.join("journal-test.expires");
             private(
@@ -2414,6 +2421,7 @@ async fn scenario(mut env: Env) {
             })
             .await
             .expect("journal read held up upkeep");
+            assert!(!cancel.is_closed());
             assert!(!release.is_closed());
             let stop =
                 rtk_sdk::services::api::Request::GatewayStop(rtk_sdk::services::api::dto::Empty {});

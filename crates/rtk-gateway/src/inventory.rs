@@ -148,7 +148,9 @@ impl Gateway {
     /// last told something else, told it under an older policy, or told it long ago. One space's
     /// refusal does not hold up the others; the first is returned.
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
-        let mut queued = self.declarations.lock().await;
+        // A delegate is announcing a change. Reconcile on the next feed turn
+        // instead of waiting behind its broker acknowledgment.
+        let Ok(mut queued) = self.declarations.try_lock() else { return Ok(()) };
         let registrations = self.auth.registrations().await?;
         let host = self.endpoint.broker_operating_parties().await?;
         let mut failure = None;

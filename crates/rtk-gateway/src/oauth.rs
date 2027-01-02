@@ -201,6 +201,7 @@ impl OAuth {
     /// Make the next capability of each client's delegate before the one it has ends. A delegate
     /// the operator revoked gets none.
     pub(crate) async fn renew(&self, gateway: &Gateway) -> Result<()> {
+        rtk_sdk::services::env::failpoints::rendezvous("gateway.oauth_renewal").await;
         let mut failure = None;
         for client in &self.clients {
             let now = gateway.endpoint.now();
