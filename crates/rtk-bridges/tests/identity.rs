@@ -193,30 +193,38 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
     let code = code_sent_to_bob(&s);
     let before = s.fake.count();
     let registration = s.bridge.registration(s.id).await.unwrap();
-    for (who, client, target) in [
-        (&s.alice, &s.a, account()),
-        (
-            &s.bob,
-            &s.b,
-            rtk_bridges::identity::Account {
-                user: "other".into(),
-                ..account()
-            },
-        ),
-    ] {
-        principal::request_link(&who.endpoint, client, s.space, s.id, target)
+    let other = principal::request_link(&s.alice.endpoint, &s.a, s.space, s.id, account())
+        .await
+        .unwrap();
+    until(&s.alice.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::challenge(&s.alice.endpoint, s.space, s.member.principal, other)
             .await
-            .unwrap();
-        until(&s.member.endpoint, || async {
-            let report = s.bridge.serve_dialogue(&registration).await.unwrap();
-            report
-                .refused
-                .contains(&rtk_types::Outcome::PolicyDenied)
-                .then_some(())
-        })
-        .await;
-        assert_eq!(s.fake.count(), before);
-    }
+            .unwrap()
+    })
+    .await;
+    assert_eq!(s.fake.count(), before + 1);
+    let again = principal::request_link(
+        &s.bob.endpoint,
+        &s.b,
+        s.space,
+        s.id,
+        rtk_bridges::identity::Account {
+            user: "other".into(),
+            ..account()
+        },
+    )
+    .await
+    .unwrap();
+    let answer = until(&s.bob.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        principal::challenge_answer(&s.bob.endpoint, s.space, s.member.principal, again)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert!(matches!(answer,Err(at) if at>s.bob.endpoint.now()));
+    assert_eq!(s.fake.count(), before + 1);
     let attempt = |code: String, channel: CeremonyChannel| {
         let confirmation = confirmation(&s, &proposal, channel);
         let (s, proposal) = (&s, &proposal);

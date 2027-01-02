@@ -42,6 +42,10 @@ pub enum Dialogue {
         request: MessageRef,
         proposal: Proposal,
     },
+    LinkLimited {
+        request: MessageRef,
+        retry_at: rtk_types::Timestamp,
+    },
     /// Member to bridge: the code as the human typed it, and the device's signed confirmation.
     LinkConfirm {
         registration: RegistrationId,
@@ -141,6 +145,8 @@ pub async fn send(
     // admission. A stop after acceptance must reuse the same outbox row.
     let once = match dialogue {
         Dialogue::LinkChallenge { .. }
+        | Dialogue::LinkLimited { .. }
+        | Dialogue::LinkResult { .. }
         | Dialogue::CopyBurned { .. }
         | Dialogue::PairWelcome { .. } => {
             let bytes = rtk_codec::to_vec(&("rtk-bridges.reply", dialogue)).map_err(malformed)?;
@@ -800,36 +806,52 @@ impl<T: PlatformTransport> Bridge<T> {
                     return Err(error);
                 }
             };
-            // One request per sender and per recipient for the life of a code, across
-            // registrations and restarts. Retrying the same sealed request takes no slot.
+            // One per requester, three distinct requests per account in a sliding
+            // code lifetime. A crash before delivery reuses the same reservation.
             let sender = key("link-sender", &record.sender)?;
-            let recipient = key("link-recipient", &account)?;
+            let recipient = key("link-requests", &account)?;
             let request = record.message;
-            let allowed = self
+            let limited = self
                 .store
                 .transaction(move |tx| {
-                    for slot in [&sender, &recipient] {
-                        if let Some((last, until)) =
-                            get::<(MessageRef, rtk_types::Timestamp)>(tx, slot)?
-                            && last != request
-                            && now < until
-                        {
-                            return Ok(false);
-                        }
+                    let mut active: Vec<(MessageRef, rtk_types::Timestamp)> =
+                        get(tx, &recipient)?.unwrap_or_default();
+                    active.retain(|(_, until)| now < *until);
+                    if active.iter().any(|(id, _)| *id == request) {
+                        return Ok(None);
+                    }
+                    if let Some((last, until)) =
+                        get::<(MessageRef, rtk_types::Timestamp)>(tx, &sender)?
+                        && last != request
+                        && now < until
+                    {
+                        return Ok(Some(until));
+                    }
+                    if active.len() >= 3 {
+                        return Ok(active.iter().map(|r| r.1).min());
                     }
                     let reservation = (request, now.saturating_add(crate::identity::LINK_LIFETIME));
+                    active.push(reservation);
                     put(tx, &sender, &reservation)?;
-                    put(tx, &recipient, &reservation)?;
-                    Ok(true)
+                    put(tx, &recipient, &active)?;
+                    Ok(None)
                 })
                 .await?;
-            if !allowed {
+            if let Some(retry_at) = limited {
                 note!(
                     Refused,
                     Step::Bridge,
-                    "link code requested again within five minutes",
+                    "link code request limit reached",
                     registration = config.id
                 );
+                send(
+                    &self.endpoint,
+                    &self.client,
+                    config.space,
+                    &Dialogue::LinkLimited { request, retry_at },
+                )
+                .await
+                .map_err(|_| Error(Outcome::JournalUnavailable))?;
                 return Err(Outcome::PolicyDenied.into());
             }
             let (proposal, code) = self

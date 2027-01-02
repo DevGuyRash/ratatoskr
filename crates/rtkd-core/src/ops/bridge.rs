@@ -1211,13 +1211,29 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?;
                 let proposal = wait(|| async {
-                    principal::challenge(endpoint, space, bridge, request)
+                    principal::challenge_answer(endpoint, space, bridge, request)
                         .await
                         .map_err(domain)
                 })
                 .await?;
                 match proposal {
-                    Some(proposal) => crate::api::completed(operation, proposal_view(&proposal)?),
+                    Some(Ok(proposal)) => {
+                        crate::api::completed(operation, proposal_view(&proposal)?)
+                    }
+                    Some(Err(at)) => {
+                        let seconds = at
+                            .as_millis()
+                            .saturating_sub(endpoint.now().as_millis())
+                            .div_ceil(1000);
+                        crate::api::reported(
+                            operation,
+                            Outcome::PolicyDenied,
+                            None,
+                            Some(&format!(
+                                "Link code request limit reached (one per person and three per account in five minutes). Try again in {seconds} seconds."
+                            )),
+                        )
+                    }
                     None => crate::api::reported(
                         operation,
                         Outcome::TargetUnavailable,

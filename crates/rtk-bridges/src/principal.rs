@@ -72,6 +72,18 @@ pub async fn challenge(
     bridge: PrincipalId,
     request: MessageRef,
 ) -> Result<Option<Proposal>> {
+    Ok(challenge_answer(endpoint, space, bridge, request)
+        .await?
+        .and_then(std::result::Result::ok))
+}
+
+/// The challenge or the earliest instant the requester can ask again.
+pub async fn challenge_answer(
+    endpoint: &Endpoint,
+    space: SpaceId,
+    bridge: PrincipalId,
+    request: MessageRef,
+) -> Result<Option<std::result::Result<Proposal, rtk_types::Timestamp>>> {
     // The bridge answers a request after it, so nothing earlier is read.
     find(
         endpoint,
@@ -83,7 +95,13 @@ pub async fn challenge(
                 proposal,
                 ..
             } if *answered == request && only_bridge(record.sender, bridge).is_ok() => {
-                Some(proposal.clone())
+                Some(Ok(proposal.clone()))
+            }
+            Dialogue::LinkLimited {
+                request: answered,
+                retry_at,
+            } if *answered == request && only_bridge(record.sender, bridge).is_ok() => {
+                Some(Err(*retry_at))
             }
             _ => None,
         },
