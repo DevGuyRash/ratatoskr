@@ -124,10 +124,17 @@ pub(super) async fn dispatch(
             let page: Page<ReportSummary> = super::thread::page(reports, &input)?;
             crate::api::completed(operation, page)
         }
-        (OperationId::ReportRead, Request::ReportRead(input)) => crate::api::completed(
-            operation,
-            read(endpoint, runtime.sequencer().await?, input).await?,
-        ),
+        (OperationId::ReportRead, Request::ReportRead(input)) => {
+            let space = input.message.space;
+            let client = runtime.sequencer_for(space).await?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Client,
+                "checking the report with the space's sequencer",
+                space
+            );
+            crate::api::completed(operation, read(endpoint, client, input).await?)
+        }
         _ => Err(Error::malformed("report operation mismatch")),
     }
 }
