@@ -62,27 +62,28 @@ pub struct Round {
 }
 
 impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, F> {
-    async fn reader(&self) -> Option<RegistrationId> {
+    async fn reader(&self, attachments: &[RegistrationId]) -> Option<RegistrationId> {
         let mut pair = None;
-        for registration in self
-            .bridge
-            .serving_registrations()
-            .await
-            .map_err(|error| {
-                note!(
+        for &id in attachments {
+            let candidate = async {
+                let Some(held) = self.bridge.serving_registration(id).await? else {
+                    return Ok(None);
+                };
+                held.is_pair().await.map(Some)
+            }
+            .await;
+            match candidate {
+                Ok(Some(false)) => return Some(id),
+                Ok(Some(true)) => pair = Some(id),
+                Ok(None) => {}
+                Err(error) => note!(
                     Warn,
                     Step::Bridge,
-                    "cannot choose a platform reader",
+                    "cannot use attachment as platform reader",
+                    registration = id,
                     outcome = error.0
-                );
-            })
-            .ok()?
-        {
-            let id = registration.config().id;
-            if !registration.is_pair().await.ok()? {
-                return Some(id);
+                ),
             }
-            pair = Some(id);
         }
         pair
     }
@@ -116,7 +117,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         };
         // One platform connection serves every attachment, so one of them reads it for all: the
         // attachment itself while there is one, and otherwise a pair a platform user started.
-        let reader = self.reader().await;
+        let reader = self.reader(&attachments).await;
         if let Err(error) = self.bridge.identities().sweep().await {
             note!(
                 Warn,
@@ -127,6 +128,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
         }
         let mut spaces: std::collections::BTreeSet<_> =
             self.spaces.iter().map(|space| space.id).collect();
+        let downloads = crate::inbound::Downloads::new(&self.files);
         for id in attachments {
             let registration = match self.bridge.registration(id).await {
                 Ok(registration) => {
@@ -194,10 +196,10 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             // bridge took one, and somebody may answer its first post at once.
             let inbound = if reader == Some(id) || registration.config().matrix_relay() {
                 self.bridge
-                    .inbound_pass(
+                    .read_inbound(
                         &registration,
                         &self.source,
-                        &self.files,
+                        &downloads,
                         &*self.bridge.client,
                     )
                     .await

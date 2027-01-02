@@ -428,6 +428,21 @@ impl VerifiedEvent {
         Ok(parents)
     }
 
+    pub(crate) async fn received_at(
+        &self,
+        store: &crate::store::BridgeStore,
+        now: Timestamp,
+    ) -> Result<Timestamp> {
+        store
+            .receive_time(
+                self.source.clone(),
+                self.id.clone(),
+                rtk_crypto::sha256(&self.body),
+                now,
+            )
+            .await
+    }
+
     pub fn event_id(&self) -> &str {
         &self.id
     }
@@ -833,15 +848,7 @@ impl Ingest {
         let mut message = self
             .addressed_message(&registration, &event, namespace, now)
             .await?;
-        let at = self
-            .store
-            .receive_time(
-                event.source.clone(),
-                event.id.clone(),
-                rtk_crypto::sha256(&event.body),
-                now,
-            )
-            .await?;
+        let at = event.received_at(&self.store, now).await?;
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event.id.clone())
             .await
@@ -978,15 +985,7 @@ impl Ingest {
             .await?;
         self.attribute(endpoint, &registration, &event, &mut message)
             .await?;
-        let at = self
-            .store
-            .receive_time(
-                event.source,
-                event.id.clone(),
-                rtk_crypto::sha256(&event.body),
-                now,
-            )
-            .await?;
+        let at = event.received_at(&self.store, now).await?;
         if let Some(receipt) = endpoint
             .ingest_receipt(self.registration, event.id.clone())
             .await

@@ -123,6 +123,36 @@ const KNOWN_CERTIFICATES: usize = 64;
 /// Events taken per pass from one source, bounding the time one attachment holds the loop.
 const BATCHES: usize = 8;
 
+/// Only time awaiting file downloads counts. Polling, sealing and waiting
+/// for the broker must not consume the other rooms' download allowance.
+pub(crate) struct Downloads<'a, F> {
+    source: &'a F,
+    left: tokio::sync::Mutex<std::time::Duration>,
+}
+impl<'a, F> Downloads<'a, F> {
+    pub(crate) fn new(source: &'a F) -> Self {
+        Self {
+            source,
+            left: tokio::sync::Mutex::new(std::time::Duration::from_secs(2)),
+        }
+    }
+}
+impl<F: AttachmentSource> AttachmentSource for Downloads<'_, F> {
+    async fn fetch(
+        &self,
+        file: &crate::ingest::IncomingFile,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let mut left = self.left.lock().await;
+        if left.is_zero() {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let start = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(*left, self.source.fetch(file)).await;
+        *left = left.saturating_sub(start.elapsed());
+        answer.unwrap_or_else(|_| Err(Outcome::TargetUnavailable.into()))
+    }
+}
+
 impl<T> Bridge<T> {
     /// Place one authenticated event in the attachment's space. `Ok(true)` means it was sealed,
     /// `Ok(false)` that the SDK already held its receipt (a replay).
@@ -225,12 +255,34 @@ impl<T> Bridge<T> {
                 } else {
                     chosen = self.registration(id).await?;
                     self.sync(&chosen).await?;
+                    if chosen.ended(self.clock.now()).await?
+                        && let Some(outbox) = self
+                            .endpoint
+                            .ingest_receipt(id, event.event_id().to_owned())
+                            .await
+                            .map_err(mapped)?
+                    {
+                        self.client
+                            .wait_accepted(outbox, crate::bridge::WAIT)
+                            .await
+                            .map_err(mapped)?;
+                        return Ok(false);
+                    }
                     if !self.ready(id).await? {
                         return Err(Outcome::CapabilityAbsent.into());
                     }
                     &chosen
                 };
-                self.since_adoption(destination, event).await?;
+                if let Some(said) = event.said_by() {
+                    let slot = crate::routing::route_key(&message, event)?;
+                    let original = self
+                        .store
+                        .get::<rtk_types::Timestamp>(key("route-adoption", &slot)?)
+                        .await?;
+                    if original.is_none_or(|at| said < at) {
+                        self.after_adoption(destination, said).await?;
+                    }
+                }
                 if matches!(route, Route::Prompt(_)) {
                     let about = crate::dialogue::statement_about(
                         destination.config().space,
@@ -740,6 +792,20 @@ impl<T> Bridge<T> {
     /// events to the private store before acknowledging the page. Deduplicate
     /// the transfer itself across crashes between the two commits.
     async fn park(&self, prefix: Vec<u8>, space: SpaceId, event: VerifiedEvent) -> Result<()> {
+        // A conflicting replay must not block the rest of the source page.
+        if let Err(error) = event.received_at(&self.store, self.clock.now()).await {
+            if error.0 != Outcome::TargetMismatch {
+                return Err(error);
+            }
+            note!(
+                Refused,
+                Step::Bridge,
+                "parked event identifier reused with different content",
+                space,
+                outcome = error.0
+            );
+            return Ok(());
+        }
         let index = key("parked", &(&prefix, event.event_id()))?;
         self.store
             .transaction(move |tx| {
@@ -771,6 +837,20 @@ impl<T> Bridge<T> {
     where
         T: crate::outbound::PlatformTransport,
     {
+        self.read_inbound(registration, source, &Downloads::new(files), blobs)
+            .await
+    }
+
+    pub(crate) async fn read_inbound<S: InboundSource, F: AttachmentSource, B: BlobTransport>(
+        &self,
+        registration: &Registration,
+        source: &S,
+        files: &Downloads<'_, F>,
+        blobs: &B,
+    ) -> Result<InboundReport>
+    where
+        T: crate::outbound::PlatformTransport,
+    {
         let mut report = InboundReport::default();
         self.sync(registration).await?;
         drop(registration.admit_ingest(self.clock.now()).await?);
@@ -779,39 +859,61 @@ impl<T> Bridge<T> {
         }
         let prefix = key("file-wait", &source_of(registration))?;
         let mut blocked = BTreeSet::new();
-        let mut after = None::<Vec<u8>>;
-        loop {
-            let prefix = prefix.clone();
-            let page = self
-                .store
-                .transaction(move |tx| {
-                    scan_after::<(SpaceId, Vec<u8>, StoredEvent)>(tx, &prefix, after.as_deref(), 32)
-                })
-                .await?;
-            let Some((last, _)) = page.last() else { break };
-            after = Some(last.clone());
-            for (slot, (space, index, event)) in page {
-                if blocked.contains(&space) {
-                    continue;
-                }
-                match self
-                    .ingest_event(registration, Inbound::Event(event.into()), files, blobs)
-                    .await
+        // A Matrix cursor belongs to a single device. Drain the retired
+        // devices' queues for this space before reading its successor.
+        let mut queues = Vec::new();
+        if registration.config().matrix_relay() {
+            for id in self.attachments().await? {
+                let old = self.registration(id).await?;
+                if old.config().space == registration.config().space
+                    && old.config().matrix_relay()
+                    && old.ended(self.clock.now()).await?
                 {
-                    Ok(_) => report.accepted += 1,
-                    Err(error) if transient(&error.0) => {
-                        report.deferred = Some(error.0);
-                        blocked.insert(space);
-                        continue;
-                    }
-                    Err(error) => report.dropped.push(error.0),
+                    queues.push(key("file-wait", &source_of(&old))?);
                 }
-                self.store
+            }
+        }
+        queues.push(prefix.clone());
+        for queue in queues {
+            let mut after = None::<Vec<u8>>;
+            loop {
+                let prefix = queue.clone();
+                let page = self
+                    .store
                     .transaction(move |tx| {
-                        delete(tx, &slot)?;
-                        delete(tx, &index)
+                        scan_after::<(SpaceId, Vec<u8>, StoredEvent)>(
+                            tx,
+                            &prefix,
+                            after.as_deref(),
+                            32,
+                        )
                     })
                     .await?;
+                let Some((last, _)) = page.last() else { break };
+                after = Some(last.clone());
+                for (slot, (space, index, event)) in page {
+                    if blocked.contains(&space) {
+                        continue;
+                    }
+                    match self
+                        .ingest_event(registration, Inbound::Event(event.into()), files, blobs)
+                        .await
+                    {
+                        Ok(_) => report.accepted += 1,
+                        Err(error) if transient(&error.0) => {
+                            report.deferred = Some(error.0);
+                            blocked.insert(space);
+                            continue;
+                        }
+                        Err(error) => report.dropped.push(error.0),
+                    }
+                    self.store
+                        .transaction(move |tx| {
+                            delete(tx, &slot)?;
+                            delete(tx, &index)
+                        })
+                        .await?;
+                }
             }
         }
         'batches: for _ in 0..BATCHES {

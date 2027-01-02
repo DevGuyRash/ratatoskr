@@ -1424,10 +1424,11 @@ fn parked_events_follow_the_successor_when_the_original_ends_first() {
         let _serial = SERIAL.lock().await;
         let s = Scenario::new().await;
         let original = s.adopted().await;
-        let file=s.slack_delivery("file",serde_json::json!({
+        let delivery = serde_json::json!({
             "user":"human","channel":"channel","ts":"first","text":"before",
             "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]
-        })).await;
+        });
+        let file = s.slack_delivery("file", delivery).await;
         let text = s
             .slack_event("after", "human", "channel", "second", "after")
             .await;

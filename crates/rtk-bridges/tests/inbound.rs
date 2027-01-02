@@ -219,24 +219,34 @@ async fn a_detached_bridge_takes_nothing_from_the_platform() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_download_preserves_order_then_delivers_the_text() {
-    struct Unavailable;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Unavailable(AtomicUsize);
     impl rtk_bridges::ingest::AttachmentSource for Unavailable {
         async fn fetch(
             &self,
             _: &rtk_bridges::ingest::IncomingFile,
         ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
             Err(Outcome::TargetUnavailable.into())
         }
     }
+    let files = Unavailable(AtomicUsize::new(0));
     let _serial = SERIAL.lock().await;
     let clock = world::OffsetClock::default();
     let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
-    let first=s.slack_delivery("file",serde_json::json!({"user":"human","channel":"channel","ts":"first","text":"keep this","files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]})).await;
-    let also_slow = s.slack_delivery("file-two",serde_json::json!({
-        "user":"human","channel":"channel","ts":"also","text":"also keep",
-        "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/also"}]
-    })).await;
+    let slow = |ts: &str, text: &str| {
+        serde_json::json!({
+            "user":"human","channel":"channel","ts":ts,"text":text,
+            "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]
+        })
+    };
+    let first = s.slack_delivery("file", slow("first", "keep this")).await;
+    let also_slow = s
+        .slack_delivery("file-two", slow("also", "also keep"))
+        .await;
     let second = s
         .slack_event("after", "human", "channel", "second", "after")
         .await;
@@ -251,7 +261,7 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
     ]);
     let report = s
         .bridge
-        .inbound_pass(&registration, &source, &Unavailable, &*s.m)
+        .inbound_pass(&registration, &source, &files, &*s.m)
         .await
         .unwrap();
     assert_eq!(report.deferred, Some(Outcome::TargetUnavailable));
@@ -263,10 +273,15 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
         .await;
     let report = s
         .bridge
-        .inbound_pass(&registration, &source, &Unavailable, &*s.m)
+        .inbound_pass(&registration, &source, &files, &*s.m)
         .await
         .unwrap();
     assert_eq!(report.accepted, 3);
+    assert_eq!(
+        files.0.load(Ordering::SeqCst),
+        2,
+        "one stalled retry consumes the shared allowance"
+    );
     let messages = s.bridged_messages_count(3).await;
     assert!(
         messages[0]["text"]
