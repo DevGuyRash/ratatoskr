@@ -1853,19 +1853,9 @@ where
         let mut state = self.sync(&mut tx).await?;
         // The same fence orders this proof and new accepts. A signature
         // proves a lower bound only. Never assign a new item to a lost slot.
-        if let Some(through) = witnessed
-            && state.gap.is_none()
-            && through >= state.next_seq
-        {
+        let lost = witnessed.filter(|through| state.gap.is_none() && *through >= state.next_seq);
+        if lost.is_some() {
             state.gap = Some(state.next_seq);
-            rtk_env::log::note!(
-                Change,
-                rtk_env::log::Step::Journal,
-                "proof of lost positions closed this space until a newer backup accounts for them",
-                space = self.space,
-                first = state.next_seq,
-                through
-            );
         }
         // Membership may have changed since the journal reader checked it.
         // Never disclose a later roster to a former member or rotated key.
@@ -1927,6 +1917,18 @@ where
                 .await?;
             tx.commit().await?;
             self.state = state;
+        }
+        if let Some(through) = lost {
+            rtk_env::log::note!(
+                Change,
+                rtk_env::log::Step::Journal,
+                "proof of lost positions closed this space until a newer backup accounts for them",
+                from = false,
+                to = true,
+                space = self.space,
+                first = state.next_seq,
+                through
+            );
         }
         self.after_grants = looked;
         let head = if provide && state.gap.is_none() {

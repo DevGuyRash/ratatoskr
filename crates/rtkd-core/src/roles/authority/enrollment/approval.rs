@@ -79,7 +79,8 @@ pub(crate) async fn by_key(
         rtk_env::log::note!(
             Refused,
             rtk_env::log::Step::Enrollment,
-            "device code approval requires a separated session"
+            "device code approval requires a separated session",
+            outcome = Outcome::SeparationRequired
         );
         return Err(crate::Error::refused(
             Outcome::SeparationRequired,

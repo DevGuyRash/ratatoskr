@@ -30,7 +30,7 @@ pub(crate) fn retire_copies(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
         tx.put(RETRY, &id.0, &retry)?;
     }
     rtk_env::log::note!(
-        Change,
+        Debug,
         rtk_env::log::Step::Outbox,
         "retired copies from an obsolete epoch"
     );
