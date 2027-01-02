@@ -1,5 +1,7 @@
 # kt-witness: C2SP witnessing, Merkle proofs, VRF, KEYTRANS (verified 2026-10-06)
 
+The probe below describes earlier releases. See [the dependency record](../DEPENDENCIES.md) for current versions and integration decisions.
+
 Scope: spec 05 §7.6–7.8, spec 19 A2/A4, spec 11 handles (VRF-indexed exact match). Every API claim below was compiled and run in `probes/kt-witness` and `probes/kt-vrf` (paths at the end), cross-checked against the Go reference implementations and RFC test vectors.
 
 ## Verdict

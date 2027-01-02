@@ -795,13 +795,9 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
         data_encoding::BASE64.encode(&[1; 32])
     );
     let raw_key = ed25519_dalek::SigningKey::from_bytes(&[70; 32]);
-    let signature = signed_note::Signature::new(
-        "log".into(),
-        log_key.public_key().key_id(),
-        raw_key.sign(text.as_bytes()).to_bytes().to_vec(),
-    )
-    .unwrap();
-    let note = signed_note::Note::new(text.as_bytes(), &[signature]).unwrap();
+    let mut payload = log_key.public_key().key_id().to_be_bytes().to_vec();
+    payload.extend(raw_key.sign(text.as_bytes()).to_bytes());
+    let note = format!("{text}\n— log {}\n", data_encoding::BASE64.encode(&payload));
     let mut empty = Witness::new(
         witness("w", 71, "op", "host"),
         key("w", 71),
@@ -817,7 +813,7 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
                 &AddCheckpointRequest {
                     old_size: 0,
                     consistency_proof: vec![],
-                    checkpoint: note.to_bytes()
+                    checkpoint: note.into_bytes()
                 },
                 Timestamp::UNIX_EPOCH
             )
@@ -1067,4 +1063,32 @@ fn a_removed_device_keeps_its_listing_history_across_reopen() {
     }
     drop(log);
     assert_eq!(open().device_history(principal), &certs);
+}
+
+#[test]
+fn checkpoint_preserves_foreign_lines_and_enforces_c2sp_framing() {
+    let key = log_key(27);
+    let note = CheckpointNote::sign(LogHead::empty("test/kt").unwrap(), &key).unwrap();
+    let foreign = "— other AQIDBAU=\n";
+    let bytes = [note.as_bytes(), foreign.as_bytes()].concat();
+    let parsed = CheckpointNote::from_note(bytes.clone()).unwrap();
+    assert_eq!(parsed.signatures()[1].key_id, 0x01020304);
+    let appended = parsed
+        .with_signature(parsed.signatures()[1].clone())
+        .unwrap();
+    assert!(appended.as_bytes().starts_with(&bytes));
+    assert_eq!(appended.log_only(&key.public_key()).unwrap(), note);
+    for bad in [
+        "— a+b AQIDBAU=\n",
+        "— name AQIDBA==\n",
+        "— name AQIDBAU=",
+        "— name AQIDBAV=\n",
+        "\n",
+    ] {
+        assert!(CheckpointNote::from_note([note.as_bytes(), bad.as_bytes()].concat()).is_err());
+    }
+    assert!(
+        CheckpointNote::from_note([note.as_bytes(), foreign.repeat(100).as_bytes()].concat())
+            .is_err()
+    );
 }

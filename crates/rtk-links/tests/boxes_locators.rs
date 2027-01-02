@@ -484,10 +484,9 @@ fn stock_age_and_openssl_open_the_documented_nested_format() {
             let raw =
                 zeroize::Zeroizing::new(data_encoding::HEXUPPER.decode(hex.as_bytes()).unwrap());
             let encoded = zeroize::Zeroizing::new(
-                bech32::encode(
-                    "age-secret-key-",
-                    bech32::ToBase32::to_base32(&raw.as_slice()),
-                    bech32::Variant::Bech32,
+                bech32::encode::<bech32::Bech32>(
+                    bech32::Hrp::parse("age-secret-key-").unwrap(),
+                    raw.as_slice(),
                 )
                 .unwrap()
                 .to_uppercase(),

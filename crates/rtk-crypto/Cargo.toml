@@ -20,6 +20,8 @@ hpke-rs.workspace = true
 hpke-rs-crypto.workspace = true
 hpke-rs-rust-crypto.workspace = true
 chacha20poly1305.workspace = true
+aead-stream.workspace = true
+generic-array = { workspace = true, optional = true }
 hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
@@ -47,7 +49,7 @@ rustls-pki-types = { workspace = true, optional = true }
 [features]
 # OPAQUE (draft-irtf-cfrg-opaque-16, as opaque-ke 3.0 implements it) for the two §4.11 uses:
 # bridge/gateway web sign-in and backup retrieval.
-opaque = ["dep:opaque-ke"]
+opaque = ["dep:opaque-ke", "dep:generic-array"]
 # sshsig verification of domain-separated statements (SSH keys as controller keys, §4.11).
 sshsig = ["dep:ssh-key"]
 # OpenPGP detached-signature verification with subkey binding and back-signature checks (§4.11).
