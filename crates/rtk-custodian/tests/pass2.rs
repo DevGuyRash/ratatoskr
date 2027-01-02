@@ -2530,6 +2530,7 @@ impl AppointmentFixture {
             history: vec![[9; 32]; 9],
             changes: Vec::new(),
             custody_page: Vec::new(),
+            rebuilt: None,
         };
         let mut decision = proposal.statement(policy, &devices).unwrap();
         if let Some(hash) = hash {

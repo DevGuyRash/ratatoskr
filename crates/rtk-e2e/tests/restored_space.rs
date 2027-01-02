@@ -1129,7 +1129,9 @@ async fn a_backup_from_before_a_key_change_comes_back(backend: Backend) {
     let change = {
         let config = rtk_broker::BrokerConfig::load(&config).unwrap();
         let held = rtk_broker::place::hold(&state).unwrap().unwrap();
-        rtk_broker::change_keys(&config, None, &held).await.unwrap()
+        rtk_broker::change_keys(&config, None, &held, |_| Ok(()))
+            .await
+            .unwrap()
     };
     let old = change.verify().unwrap().previous;
 

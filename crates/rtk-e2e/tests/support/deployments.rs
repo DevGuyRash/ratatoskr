@@ -242,7 +242,7 @@ async fn moves(backend: Backend, kind: Kind) {
             &format!("[journal]\nwitnessed_heads = \"{}\"\n", heads.display()),
         );
     } else {
-        super::succession::wait_for_audit(&dir, space).await;
+        super::support::wait_for_audit(&dir, space).await;
     }
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());

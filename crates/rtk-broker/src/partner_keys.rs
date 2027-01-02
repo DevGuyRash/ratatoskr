@@ -343,3 +343,65 @@ impl PartnerKeys {
         Ok(any)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::BrokerKeys;
+    use rtk_env::Clock;
+    use rtk_types::{DurationMs, HasOutcome};
+
+    const LOG: &str = crate::KT_ORIGIN;
+
+    fn keys(directory: &Path) -> BrokerKeys {
+        BrokerKeys::load_or_create(directory, crate::KT_KEY_NAME).unwrap()
+    }
+    /// Change the keys in `directory`, and what the server then shows of it.
+    fn change(directory: &Path) -> KeyNews {
+        let old = keys(directory);
+        let cut = crate::cut::Cut::new(old.verifying_key(), Vec::new());
+        let now = rtk_env::SystemClock.now();
+        old.rotate(directory, None, None, &cut, now).unwrap();
+        KeyNews::decode(&KeyNews::offline(&keys(directory), LOG).unwrap()).unwrap()
+    }
+
+    /// §18.4. An appointed server follows the home of its people to a new key, and to one only.
+    #[test]
+    fn an_appointed_server_follows_the_home_to_one_new_key() {
+        let [own, copied, state] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+        let home = keys(own.path());
+        let first = home.verifying_key();
+        // Somebody took a copy of the private file before the change.
+        std::fs::copy(
+            own.path().join("broker.seed"),
+            copied.path().join("broker.seed"),
+        )
+        .unwrap();
+        let (news, other) = (change(own.path()), change(copied.path()));
+        let second = keys(own.path()).verifying_key();
+        let followed = PartnerKeys::open(state.path()).unwrap();
+        let witnesses = home.member_operated_witnesses().unwrap();
+        let follow = |news: &KeyNews, log: &str| {
+            followed.follow_home(
+                news,
+                &first,
+                &(log.to_owned(), Some(witnesses.clone())),
+                rtk_env::SystemClock.now(),
+                DurationMs::from_hours(1),
+            )
+        };
+
+        let strange = follow(&news, "another.broker/kt/1").unwrap_err();
+        assert_eq!(strange.outcome(), Outcome::SignatureInvalid);
+        assert_eq!(followed.with(|known| known.newest(first)), first);
+        assert!(follow(&news, LOG).unwrap());
+        assert!(!follow(&news, LOG).unwrap(), "it is known already");
+        assert_eq!(
+            follow(&other, LOG).unwrap_err().outcome(),
+            Outcome::Fenced,
+            "a second change away from the same key"
+        );
+        let again = PartnerKeys::open(state.path()).unwrap();
+        assert_eq!(again.with(|known| known.newest(first)), second);
+    }
+}

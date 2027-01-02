@@ -1039,7 +1039,10 @@ mod tests {
     #[test]
     fn the_second_holder_of_a_device_number_can_open_the_new_group() {
         let number = DeviceId::from_bytes([7; 16]);
-        let key = |seed| rtk_crypto::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+        let key = |seed| {
+            let mut rng = rtk_crypto::SeededRng::from_seed([seed; 32]);
+            rtk_crypto::SigningKey::generate(&mut rng, KeyClass::Device).verifying_key()
+        };
         let [first, second, third] = [1, 2, 3].map(|n| PrincipalId::from_bytes([n; 16]));
         let old = |person| crate::wire::qualified_device(person, number);
         // In the old group the first person had the plain number.

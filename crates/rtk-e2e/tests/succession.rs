@@ -246,7 +246,9 @@ impl World<SqlitePrimaryStore, SqliteJournalStore> {
         let place = state.canonicalize().unwrap();
         rtk_broker::place::claim(&state, &place).unwrap();
         let held = rtk_broker::place::hold(&state).unwrap().unwrap();
-        rtk_broker::change_keys(&config, None, &held).await.unwrap()
+        rtk_broker::change_keys(&config, None, &held, |_| Ok(()))
+            .await
+            .unwrap()
     }
 
     /// Everything the lost server left, a second time, for a replacement of its own.

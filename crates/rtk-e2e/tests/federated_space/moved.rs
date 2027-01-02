@@ -299,6 +299,11 @@ async fn journey() {
         keys().broker_id()
     );
     assert!(label.contains(&role), "{label}");
+    let label = ours.space_info(space).await.unwrap().label_text;
+    assert!(
+        label.contains(rtk_sdk::PARTNER_EXPOSURE),
+        "an appointed server hides the partner's from nobody: {label}"
+    );
 
     // Somebody from the partner's organization who was never at the lost server.
     let dora = seat_in(&world, true, 9413).await;
