@@ -1070,6 +1070,15 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.earns_sc2();
     proof.step("SC-2 is reported once the release signers recorded the proof of this build and the key log carries the statement");
 
+    let listed = Service::Endpoint.configured("agents", "toml");
+    crate::listed_agent::check(&|arguments| proof.endpoint(arguments), &listed, &|| {
+        let target = format!("system/{endpoint}");
+        tool("/bin/launchctl", &["kickstart", "-k", &target]);
+        assert_eq!(proof.up(), principal);
+    });
+    proof.earns_sc2();
+    proof.step("the administrator names what the service starts for its agent: a folder of this computer or an unconfined start is refused, and a list that changed starts nothing");
+
     // ---- A secret ----
     proof.link_device();
     let secret = proof.secret();

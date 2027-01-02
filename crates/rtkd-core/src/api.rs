@@ -1861,7 +1861,12 @@ impl Asking {
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
     local: PeerListener,
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     keeper: Option<PeerListener>,
     #[cfg(unix)]
     socket: PathBuf,
@@ -1918,7 +1923,12 @@ impl<E: ApiExecutor> LocalApi<E> {
         let local = PeerListener::bind_for(socket, &admitted).await?;
         let api =
             Self::serving(local, socket, operator, person, tokens, executor, loopback).await?;
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         {
             let endpoint = crate::service::Service::Endpoint;
             if socket == endpoint.api_socket() && matches!(endpoint.agent_programs(), Ok(Some(_))) {
@@ -1959,7 +1969,12 @@ impl<E: ApiExecutor> LocalApi<E> {
                 .delegates()
                 .and_then(|delegates| delegates.serve(&socket)),
             local,
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             keeper: None,
             #[cfg(unix)]
             socket,
@@ -2007,7 +2022,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                     doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
                 accepted = async {
-                    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))]
                     if let Some(keeper) = &self.keeper {
                         return tokio::select! {
                             client = self.local.accept() => client,
@@ -2053,7 +2068,12 @@ impl<E> Drop for LocalApi<E> {
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
             let _ = std::fs::remove_file(&self.socket);
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             if self.keeper.is_some() {
                 let _ = std::fs::remove_file(crate::service::Service::Endpoint.keeper_socket());
             }

@@ -180,7 +180,7 @@ Once you have a `credential`, delete the invitation and run `rtk daemon run`. Le
 
 ### Start an agent under the installed launcher
 
-On a Linux or FreeBSD system install an administrator can arrange for a wake to start an agent without a logged-in operator. The agent loses access to the operator’s session, home directory and environment. Its only persistent writable directory is the workspace and its only network route is the gate. The Linux keeper builds the namespace sandbox. FreeBSD uses the installation’s launcher service to create a VNET jail.
+On a system install an administrator can arrange for a wake to start an agent without a logged-in operator. The agent loses access to the operator’s session, home directory and environment. Its only network route is the gate. The Linux keeper builds the namespace sandbox. FreeBSD uses the installation’s launcher service to create a VNET jail. On both, its only persistent writable directory is the workspace. macOS and Windows differ: see [below](#on-macos-and-windows).
 
 1. Choose an installed program and a separate directory for each agent. For the example below, create `/srv/agents` owned by root with mode `0755` and `/srv/agents/bob` owned by `rtk-endpoint` with mode `0700`. Keep the workspace outside Ratatoskr state, sockets, configuration and installation files. On Linux use `systemctl edit rtkd-run.service` to add `ReadWritePaths=/srv/agents/bob` under `[Service]` so the service can write there. Make the installed `rtk` available under `/usr/local/bin` or `/usr/bin` if the agent calls it.
 2. As administrator write `/etc/ratatoskr/agents-endpoint.toml` with owner root and mode `0644`. Only root may write the file and its parent directories. Use an absolute program path. On FreeBSD it must exist inside the jail. Use the agent name from enrollment or its quoted principal ID, or use `[agent]` for the service’s own agent.
@@ -195,6 +195,22 @@ On a Linux or FreeBSD system install an administrator can arrange for a wake to 
 4. Check `rtk --service endpoint adapter status` and send a wake. A connected starter checks the operator’s private list. If both lists name the agent, clear the duplicate and let the starter check again. A failed confinement leaves the wake waiting and the reason in status. The service never sends that launch to the operator’s session.
 
 The keeper releases the briefing and the single-run credential only after checking confinement. The latest run in status and the class other members see can differ. Each agent device needs fresh evidence after restart. A disconnected container, an unobserved launch, changed agent configuration or an independent client using that agent’s credential can withdraw X2 at the next publication. After independent use, stop the outside client and restart the service before the next confined run.
+
+#### On macOS and Windows
+
+The installation's launcher service starts the agent in a Linux virtual machine without a network. Install with `--agent-image` ([how](notes/agent-machines.md#the-image)); without the image or the program that runs virtual machines, nothing starts and the status says what is missing. The machine sees no folder of this computer and keeps nothing after a run, so the agent has to get what it needs from its messages and the image.
+
+Write the list as above, with these differences:
+
+- On macOS it is `/etc/ratatoskr/agents-endpoint.toml`. On Windows it is `%ProgramData%\Ratatoskr\agents-endpoint.toml`, and only the administrators may be able to change it. It has to belong to the group: `icacls FILE /setowner "*S-1-5-32-544"`.
+- The command is a path in the image, and there is no `workspace`:
+
+   ```toml
+   [agents.bob]
+   command = ["/usr/local/bin/worker", "--batch"]
+   ```
+
+None of this has run on either system.
 
 ### Before sending to a wider audience
 

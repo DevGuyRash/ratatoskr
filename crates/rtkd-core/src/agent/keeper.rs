@@ -109,13 +109,18 @@ mod machine {
             .ok_or_else(|| Error::malformed("agent API socket"))?;
         let mut request = SandboxRequest::new(settings.command.program());
         request.args = settings.command.args().to_vec();
-        request.workspace = Some(settings.workspace.canonicalize()?);
+        request.workspace = settings
+            .workspace
+            .as_deref()
+            .map(std::path::Path::canonicalize)
+            .transpose()?;
+        let home = request.workspace.as_ref().map_or("/tmp", |_| WORKSPACE);
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
-        let mut machine = runtime.block_on(Runtime::installed()?.launch(request))?;
+        let mut machine = runtime.block_on(Runtime::of_daemon()?.launch(request))?;
         let report = classify(
             &HostProbe::unsupported(Platform::current()),
             ClassContext {
@@ -143,7 +148,7 @@ mod machine {
             #[cfg(not(target_os = "freebsd"))]
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         );
-        environment.insert("HOME".into(), WORKSPACE.into());
+        environment.insert("HOME".into(), home.into());
         environment.insert("RTK_API_LOOPBACK".into(), machine.address().to_string());
         let gate = runtime.block_on(machine.release(&ToolBootstrap {
             environment,
@@ -274,7 +279,7 @@ mod linux {
             .ok_or_else(|| Error::malformed("agent API socket"))?;
         let mut request = SandboxRequest::new(program);
         request.args = settings.command.args().to_vec();
-        request.workspace = Some(settings.workspace.clone());
+        request.workspace.clone_from(&settings.workspace);
 
         let installed = crate::process::program()?;
         // The client the agent reaches the daemon with: the one installed beside it, or, as a

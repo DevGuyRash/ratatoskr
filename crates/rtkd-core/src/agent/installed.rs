@@ -73,13 +73,15 @@ impl Agent {
             reach
                 .check_absent(self.runtime.principal(), self.name.clone())
                 .await?;
-            let workspace = self
-                .config
-                .workspace
-                .as_deref()
-                .ok_or("missing agent workspace")?;
+            // In a virtual machine it has none of this computer's directories.
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             crate::service::Service::Endpoint
-                .check_agent_workspace(workspace)
+                .check_agent_workspace(
+                    self.config
+                        .workspace
+                        .as_deref()
+                        .ok_or("missing agent workspace")?,
+                )
                 .map_err(|_| "the installed agent workspace is no longer private")?;
         }
         if !reach.current() {

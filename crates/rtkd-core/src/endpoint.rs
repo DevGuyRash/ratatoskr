@@ -1620,7 +1620,12 @@ impl EndpointRuntime {
             classes.unmediated_paths.clear();
             return Some(classes);
         }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Some(adapters) = adapters
             && adapters.confines(self).await
         {

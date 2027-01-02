@@ -774,6 +774,20 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     proof.earns_sc2();
     proof.step("SC-2 is reported once the release signers recorded the proof of this build and the key log carries the statement");
 
+    let listed = Service::Endpoint.configured("agents", "toml");
+    crate::listed_agent::check(&|arguments| proof.endpoint(arguments), &listed, &|| {
+        // A file counts only if it belongs to the administrators, and not to one of them.
+        if listed.exists() {
+            let owner = ["/setowner", "*S-1-5-32-544"];
+            must(Command::new(system("icacls.exe")).arg(&listed).args(owner));
+        }
+        set_running("rtk-endpoint", false);
+        set_running("rtk-endpoint", true);
+        assert_eq!(proof.up(), principal);
+    });
+    proof.earns_sc2();
+    proof.step("the administrator names what the service starts for its agent: a folder of this computer or an unconfined start is refused, and a list that changed starts nothing");
+
     // ---- A secret ----
     proof.link_device();
     let secret = proof.secret();

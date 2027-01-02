@@ -64,7 +64,7 @@ pub use install::{SystemInstaller, remove_services, uninstall};
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use installation::record_file;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
@@ -329,17 +329,31 @@ impl Service {
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// For a keeper under the service account. Separate from the operator socket.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn keeper_socket(self) -> PathBuf {
+        // A pipe has an access list of its own and needs no directory.
+        #[cfg(windows)]
+        return self.api_socket().with_file_name("keeper.sock");
+        #[cfg(not(windows))]
         self.api_socket()
             .with_file_name("private")
             .join("keeper.sock")
     }
 
     /// The administrator's activation list, independent of the operator's session.
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn agent_programs(self) -> Result<Option<Vec<u8>>> {
-        installation::record_file(&self.configured("agents", "toml"))
+        record_file(&self.configured("agents", "toml"))
     }
 
     /// Only a dedicated workspace below directories the administrator controls.

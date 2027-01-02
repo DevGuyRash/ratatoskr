@@ -26,6 +26,9 @@ mod installed_gateway;
 #[path = "support/installed_service.rs"]
 mod installed_service;
 #[cfg(windows)]
+#[path = "support/listed_agent.rs"]
+mod listed_agent;
+#[cfg(windows)]
 #[path = "support/system_install_windows.rs"]
 mod proof;
 #[cfg(windows)]
