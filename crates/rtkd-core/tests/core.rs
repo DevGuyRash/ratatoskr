@@ -910,7 +910,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
         assert!(unit.contains("credentials/gateway.link"));
         assert!(!unit.contains("credentials/endpoint."));
     }
-    let launch = SystemInstall::launchd(&request).unwrap();
+    let launch = SystemInstall::launchd(&request, false).unwrap();
     for (name, user) in [
         ("rtkd-gateway", "rtk-gateway"),
         ("rtkd-custodian-gateway", "rtk-custodian-gateway"),
