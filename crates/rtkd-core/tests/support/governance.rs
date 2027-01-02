@@ -741,6 +741,16 @@ impl Fixture {
                 .is_ok()
         })
         .await;
+        // With both witnesses present, a host-confidential team also
+        // requires recent peer verification before content (§7.7). A
+        // locator key can arrive before the signed comparison completes.
+        for member in &members[..2] {
+            let endpoint = member.endpoint();
+            if endpoint.verified_within(space).await.unwrap().1 {
+                endpoint.request_checkpoint(space).await.unwrap();
+                until(async || !endpoint.verified_within(space).await.unwrap().1).await;
+            }
+        }
         Self {
             dirs,
             members,
