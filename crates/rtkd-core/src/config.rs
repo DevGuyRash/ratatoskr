@@ -100,6 +100,9 @@ impl LoopbackDecision {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(into = "RawConfig")]
 pub struct DaemonConfig(RawConfig);
+fn default_tickets(rules: &rtk_sdk::AgentTicketRules) -> bool {
+    *rules == Default::default()
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -109,6 +112,9 @@ struct RawConfig {
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
+    /// The origin of the short-link server this deployment's operator shares (PRD §25 E5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_shortener: Option<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     required_proven_broker: BTreeSet<rtk_types::CapabilityId>,
     credentials: BTreeMap<String, SecretHandleId>,
@@ -125,6 +131,8 @@ struct RawConfig {
     activation: ActivationLimits,
     #[serde(skip_serializing_if = "ConsentConfig::is_default")]
     consent: ConsentConfig,
+    #[serde(rename = "agent-tickets", skip_serializing_if = "default_tickets")]
+    agent_tickets: rtk_sdk::AgentTicketRules,
     trust: TrustConfig,
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -719,16 +727,21 @@ impl DaemonConfig {
         Ok(())
     }
     /// Refuse a new configuration, written through an installed service's local API, that changes
-    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
-    /// call that API. The administrator writes those sections in the service's own file.
+    /// who may sign in as a person, where webhooks reach or which short-link server is shared
+    /// (§17.5): the operator's agents can call that API. The administrator writes those settings in
+    /// the service's own file.
     pub fn require_reach_of(&self, current: &Self) -> Result<()> {
         let reach = |config: &Self| {
-            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
-                .map_err(|_| Error::malformed("daemon configuration"))
+            serde_json::to_value((
+                &config.0.webauthn,
+                &config.0.webhooks,
+                &config.0.shared_shortener,
+            ))
+            .map_err(|_| Error::malformed("daemon configuration"))
         };
         if reach(self)? != reach(current)? {
             return Err(Error::denied(
-                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+                "on a system install the webauthn, webhooks and shared_shortener settings are the administrator's, in the service's daemon.toml",
             ));
         }
         Ok(())
@@ -757,6 +770,10 @@ impl DaemonConfig {
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
+    /// Which members of the organization this daemon runs add agents, and how many (§4.2).
+    pub fn agent_tickets(&self) -> rtk_sdk::AgentTicketRules {
+        self.0.agent_tickets
+    }
     /// The security bounds this deployment chose (§3.9), active on the next start.
     pub fn security_bounds(&self) -> Result<rtk_types::SecurityBounds> {
         let mut chosen = rtk_types::SecurityBounds::default();
@@ -765,8 +782,9 @@ impl DaemonConfig {
             if *parameter == Param::BackupRetention {
                 continue;
             }
-            // The age of a log's head counts here as well as in the custodian.
-            let elsewhere = *parameter != Param::KtMaxStaleness
+            // The age of a log's head and of a recipient's consent count here as well as in the
+            // custodian.
+            let elsewhere = !matches!(parameter, Param::KtMaxStaleness | Param::ConsentFreshness)
                 && rtk_types::CUSTODIAN_BOUNDS.contains(parameter);
             if elsewhere || !rtk_types::SecurityBounds::is_setting(*parameter) {
                 note!(
@@ -856,6 +874,13 @@ impl DaemonConfig {
                 || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
             {
                 return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
+        if let Some(shared) = &self.0.shared_shortener {
+            let origin = rtk_net::Destination::parse(shared)
+                .map_err(|_| Error::malformed("shared shortener origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https || shared != origin.origin().as_str() {
+                return Err(Error::malformed("shared shortener origin"));
             }
         }
         self.0.calls.validate()?;
@@ -1093,6 +1118,25 @@ impl ConfigStore {
             .webhooks()
             .clone())
     }
+    /// Refuse a use of the short-link server the operator shares under a policy that calls it the
+    /// person's own (PRD §25 E5): nothing would ask whether that server keeps people's links apart.
+    pub(crate) fn require_shared_hosting(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+    ) -> Result<()> {
+        use rtk_secrets::policy::{Destination, ParameterRule};
+        let shared = self.active()?.0.shared_shortener;
+        if clause.name.starts_with("bound:shlink:")
+            && matches!(&clause.destination, Destination::Origin { origin, .. } if Some(origin) == shared.as_ref())
+            && !matches!(clause.parameters.get("hosting"), Some(ParameterRule::Enumeration(modes)) if modes.iter().all(|mode| mode == "shared-operator"))
+        {
+            return Err(Error::refused(
+                rtk_types::Outcome::PolicyDenied,
+                "your operator shares this short-link server: put the key with `hosting` fixed to `shared-operator`",
+            ));
+        }
+        Ok(())
+    }
     pub fn active_calls(&self) -> Result<CallConfig> {
         Ok(self.active()?.calls().clone())
     }
@@ -1281,6 +1325,11 @@ impl ConfigStore {
                 if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
+                    ));
+                }
+                if next.agent_tickets() != current.config.agent_tickets() {
+                    return Err(Error::denied(
+                        "only the operator changes [agent-tickets], in the daemon.toml file (PRD §4.2)",
                     ));
                 }
                 let parent = this

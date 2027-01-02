@@ -110,6 +110,9 @@ enum DeviceStep {
         service: String,
         #[arg(long)]
         member: rtk_types::PrincipalId,
+        /// With all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
     },
     /// On the daemon's machine, as root: object to a recovery of an installed service's principal,
     /// within its 72 hours. The person's own device does that with `rtkd recovery object`.
@@ -340,6 +343,19 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// End the probation of a member that came in through an invitation link, at the local
+    /// authority service.
+    EndProbation {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        /// And that of all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
+    },
     /// End a membership, or revoke just one device, at the local authority service.
     Revoke {
         #[arg(long)]
@@ -350,6 +366,13 @@ enum OrgRootStep {
         principal: rtk_types::PrincipalId,
         #[arg(long)]
         device: Option<rtk_types::DeviceId>,
+        /// With all agents that came in through it.
+        #[arg(long)]
+        with_agents: bool,
+        /// It was stolen at most this long ago (`3d`, `12h`): with the agents that came in through
+        /// it since then.
+        #[arg(long, value_name = "TIME", value_parser = |text: &str| rtk_types::defaults::duration(text).ok_or("a number with s, m, h or d"), conflicts_with = "with_agents")]
+        stolen_within: Option<rtk_types::DurationMs>,
     },
     /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
     /// own, and print its public key.
@@ -462,6 +485,25 @@ enum OrgRootStep {
         #[arg(long)]
         out: PathBuf,
         ids: Vec<String>,
+    },
+    /// Sign what devices whose egress your organization manages declare (locally enforced). Each
+    /// renews its declaration under the signature for as long as it says the same.
+    Declaration {
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        /// How long the signature counts, up to 30 days. Nothing takes it back earlier except a new
+        /// root, so keep it short and sign again.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u64).range(1..=30))]
+        days: u64,
+        /// Where to write the signatures, for `rtk egress declare --signed`.
+        #[arg(long)]
+        out: PathBuf,
+        /// `egress_declarations[].declaration` of the device from `rtk space inventory`, for each
+        /// of its spaces.
+        #[arg(required = true, value_name = "DECLARATION")]
+        declarations: Vec<String>,
     },
     /// Sign a JSON list of space templates or publisher grants read from standard input.
     Templates {
@@ -1134,6 +1176,10 @@ struct InstallArgs {
     /// The existing account that operates the services; required for a first installation.
     #[arg(long)]
     operator: Option<String>,
+    /// Your own account, when your agents run under the operator's: only from it do you decide with
+    /// a security key, and that counts as apart from your agents. The operator's name takes it back.
+    #[arg(long, conflicts_with_all = ["stage", "uninstall"])]
+    person: Option<String>,
     /// The rtkd to install, with its release record.
     #[arg(long, requires = "release")]
     executable: Option<PathBuf>,
@@ -1245,6 +1291,8 @@ fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)
 fn entry() -> Result<()> {
     #[cfg(windows)]
     rtk_net::install_loopback_connector(|address| Box::pin(rtk_ipc::door::connect(address)));
+    #[cfg(unix)]
+    rtkd_core::process::without_core_dumps()?;
     rtk_api::register_diagnostics();
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         rtk_crypto::log::init(Program::Daemon, None);
@@ -1472,8 +1520,13 @@ fn execute(cli: Cli) -> Result<()> {
                     target_os = "freebsd",
                     windows
                 ))]
-                DeviceStep::Expel { service, member } => {
-                    second_device::expel_as_root(Service::parse(&service)?, member).await
+                DeviceStep::Expel {
+                    service,
+                    member,
+                    with_agents,
+                } => {
+                    let service = Service::parse(&service)?;
+                    second_device::expel_as_root(service, member, with_agents).await
                 }
                 #[cfg(any(
                     target_os = "linux",
@@ -1609,13 +1662,38 @@ fn execute(cli: Cli) -> Result<()> {
                 OrgRootStep::Members { state_dir, key_dir } => {
                     rtkd_core::org_operator::members(&state_dir, &key_dir).await
                 }
+                OrgRootStep::EndProbation {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    with_agents,
+                } => {
+                    rtkd_core::org_operator::end_probation(
+                        &state_dir,
+                        &key_dir,
+                        principal,
+                        with_agents,
+                    )
+                    .await
+                }
                 OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
                 OrgRootStep::Revoke {
                     state_dir,
                     key_dir,
                     principal,
                     device,
-                } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
+                    with_agents,
+                    stolen_within,
+                } => {
+                    let agents = rtkd_core::org_operator::AgentsToo {
+                        all: with_agents,
+                        stolen_within,
+                    };
+                    rtkd_core::org_operator::revoke(
+                        &state_dir, &key_dir, principal, device, agents,
+                    )
+                    .await
+                }
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
                 OrgRootStep::Certify {
                     key_dir,
@@ -1698,6 +1776,22 @@ fn execute(cli: Cli) -> Result<()> {
                     (Some(keys), _) => org_root::destinations(&keys, generation, &ids, &out).await,
                     (None, Some(state)) => {
                         rtkd_core::founded_root::destinations(&state, generation, &ids, &out).await
+                    }
+                    (None, None) => Err(which("--key-dir or --state-dir")),
+                },
+                OrgRootStep::Declaration {
+                    key_dir,
+                    state_dir,
+                    days,
+                    out,
+                    declarations,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _) => {
+                        org_root::declaration(&keys, days, &declarations, &out).await
+                    }
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::declaration(&state, days, &declarations, &out)
+                            .await
                     }
                     (None, None) => Err(which("--key-dir or --state-dir")),
                 },
@@ -2609,6 +2703,13 @@ fn install(args: InstallArgs) -> Result<()> {
             return rtkd_core::service::uninstall(&args.root);
         }
         #[cfg(windows)]
+        if args.person.is_some() {
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "an account apart from the agents' on Windows; decide on a second device instead",
+            ));
+        }
+        #[cfg(windows)]
         if args.container {
             return Err(Error::refused(
                 Outcome::CapabilityAbsent,
@@ -2628,6 +2729,8 @@ fn install(args: InstallArgs) -> Result<()> {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
             container: args.container,
             operator: args.operator,
+            #[cfg(unix)]
+            person: args.person,
             executable: args.executable,
             release: args.release,
             conformance: args.conformance,
@@ -2927,6 +3030,13 @@ impl rtkd_core::api::ApiExecutor for Control {
         request: rtkd_core::consent::Request,
     ) -> Result<serde_json::Value> {
         self.context.consent_step(caller, request).await
+    }
+    async fn key_step(
+        &self,
+        caller: rtkd_core::api::ApiCaller,
+        step: rtkd_core::security_key::KeyStep,
+    ) -> Result<serde_json::Value> {
+        self.context.key_step(caller, step).await
     }
     async fn decide_in_shell(
         &self,
@@ -3284,6 +3394,11 @@ async fn run(
             .configure_release_signers(release_signers.keys.clone())
             .await
             .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_agent_tickets(config.agent_tickets())
+            .await
+            .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
@@ -3396,7 +3511,8 @@ async fn run(
                 endpoint.clone(),
                 context.agents.clone(),
                 context.config.clone(),
-            );
+            )
+            .await;
             let _ = context.lifecycle.confinement.set(peer);
         }
         context.agents.attach().await;
@@ -3534,6 +3650,15 @@ async fn run(
             ),
             None => (socket, caller),
         };
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        let person = installed
+            .as_ref()
+            .and_then(|(_, custodian)| custodian.installation().person_uid());
         // Published before the socket exists: whoever reaches the socket finds the token.
         rtkd_core::api::SharedToken::clear(&state_dir)?;
         let _shared = share_token
@@ -3546,7 +3671,8 @@ async fn run(
             windows
         ))]
         let api = if installed.is_some() {
-            LocalApi::bind_installed(&socket, caller, tokens, executor, config.loopback()).await?
+            LocalApi::bind_installed(&socket, caller, person, tokens, executor, config.loopback())
+                .await?
         } else {
             LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?
         };

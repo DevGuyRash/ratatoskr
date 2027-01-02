@@ -121,7 +121,7 @@ mdns-sd = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 # The terminal of a tier C agent (PRD §17.1).
 rtk-adapters = { workspace = true, features = ["pty"] }
-nix = { workspace = true, features = ["fs", "process", "signal"] }
+nix = { workspace = true, features = ["fs", "process", "resource", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
 win-custody.workspace = true
@@ -134,7 +134,7 @@ windows-sys.workspace = true
 rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
+nix = { workspace = true, features = ["mount", "sched", "term"] }
 landlock.workspace = true
 seccompiler.workspace = true
 rustix = { workspace = true, features = ["fs", "thread"] }

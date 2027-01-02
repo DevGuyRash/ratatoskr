@@ -1253,7 +1253,8 @@ async fn managed_e3_approval_waits_for_controllers() {
     .await;
     let agent = &w.robot.endpoint;
     let question = agent.approval_request(w.space, id(8)).await.unwrap();
-    let until = agent.now().saturating_add(DurationMs::from_days(4));
+    // Shorter than the objection window: the endpoint adds the time that one key waits.
+    let until = agent.now().saturating_add(DurationMs::from_mins(10));
     let approve = async || {
         agent
             .approve(question.clone(), ApprovalDecision::Approve, until)

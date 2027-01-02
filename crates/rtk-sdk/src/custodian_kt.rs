@@ -20,6 +20,9 @@ pub(crate) struct OwnCustodian {
     statement_key: VerifyingKey,
     earlier: Vec<X25519Public>,
     conformance: [u8; 32],
+    /// The custodian's word on where its installation's agents are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apart: Option<Signed<rtk_identity::AgentsApart>>,
 }
 
 impl OwnCustodian {
@@ -39,6 +42,7 @@ impl OwnCustodian {
             statement_key: stated.statement_key,
             earlier: stated.earlier.clone(),
             conformance: stated.conformance,
+            apart: stated.apart.clone(),
         }
     }
 
@@ -52,6 +56,7 @@ impl OwnCustodian {
             statement_key: self.statement_key,
             earlier: self.earlier,
             conformance: self.conformance,
+            apart: self.apart,
         }
     }
 
@@ -184,8 +189,31 @@ impl Endpoint {
                     statement_key,
                     earlier,
                     conformance,
+                    apart: None,
                 },
             )
+        })
+        .await
+    }
+
+    /// Take on what this device's certified custodian states of the agents of its installation
+    /// (§12.9, §25 B3), or that it states nothing. The next publication carries it.
+    pub async fn state_agents_apart(
+        &self,
+        apart: Option<Signed<rtk_identity::AgentsApart>>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let Some(mut held) = own(ctx)? else {
+                return Err(rtk_types::Outcome::PolicyInputStale.into());
+            };
+            if held.apart == apart {
+                return Ok(());
+            }
+            if let Some(apart) = &apart {
+                apart.verify(&held.statement_key)?;
+            }
+            held.apart = apart;
+            ctx.tx.put(kind::SINGLETON, OWN, &held)
         })
         .await
     }

@@ -318,61 +318,56 @@ where
     };
     let introducing = matches!(step, IntroductionStep::Introduce(_));
     let mut verified_member = false;
-    if introducing {
-        // A probationary identity introduces itself to nobody (§13.3).
-        if caller.probationary && request.recipient != caller.principal {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        if let Some((space, sequencer)) = common
-            && request.recipient != caller.principal
-            && shared
-                .consent_filter(request.recipient)
-                .await?
-                .is_some_and(|filter| filter.closed_to_introductions)
-        {
-            // Never trust a sender-supplied classification. Check both parties on a
-            // current roster before taking the recipient's mailbox lock.
-            let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
-            let uniform = |error: BrokerError| match error.outcome() {
-                Outcome::NotFound => closed(),
-                _ => error,
-            };
+    if introducing
+        && let Some((space, sequencer)) = common
+        && request.recipient != caller.principal
+        && shared
+            .consent_filter(request.recipient)
+            .await?
+            .is_some_and(|filter| filter.closed_to_introductions)
+    {
+        // Never trust a sender-supplied classification. Check both parties on a
+        // current roster before taking the recipient's mailbox lock.
+        let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
+        let uniform = |error: BrokerError| match error.outcome() {
+            Outcome::NotFound => closed(),
+            _ => error,
+        };
 
-            if sequencer != shared.broker_id() {
-                let federation = shared.federation.as_ref().ok_or_else(closed)?;
-                federation
-                    .shared_membership(
-                        sequencer,
-                        space,
-                        caller,
-                        request.recipient,
-                        shared.keys.verifying_key(),
-                    )
-                    .await
-                    .map_err(uniform)?;
-                rtk_env::log::note!(
-                    Debug,
-                    rtk_env::log::Step::Introductions,
-                    "sequencer confirmed both members for a closed recipient",
-                    space
-                );
-            } else {
-                let (evidence, required) =
-                    crate::identity::co_member(shared, caller, space, request.recipient)
-                        .await
-                        .map_err(uniform)?;
-                crate::identity::verify_local_membership(
-                    shared,
-                    request.recipient,
+        if sequencer != shared.broker_id() {
+            let federation = shared.federation.as_ref().ok_or_else(closed)?;
+            federation
+                .shared_membership(
+                    sequencer,
                     space,
-                    evidence,
-                    required,
+                    caller,
+                    request.recipient,
+                    shared.keys.verifying_key(),
                 )
                 .await
                 .map_err(uniform)?;
-            }
-            verified_member = true;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Introductions,
+                "sequencer confirmed both members for a closed recipient",
+                space
+            );
+        } else {
+            let (evidence, required) =
+                crate::identity::co_member(shared, caller, space, request.recipient)
+                    .await
+                    .map_err(uniform)?;
+            crate::identity::verify_local_membership(
+                shared,
+                request.recipient,
+                space,
+                evidence,
+                required,
+            )
+            .await
+            .map_err(uniform)?;
         }
+        verified_member = true;
     }
     let scope = Scope::Principal(request.recipient);
     let lock = shared.scope_lock(scope);
@@ -415,6 +410,16 @@ where
             return Ok(());
         }
         (None, IntroductionStep::Introduce(bytes)) => {
+            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
+            // On probation it introduces itself to no stranger (§13.3): to nobody of another
+            // organization, nor to a principal this broker knows nothing of, which the refusal
+            // doesn't tell apart.
+            if caller.probationary
+                && request.recipient != caller.principal
+                && org != Some(caller.org)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
             // A principal that publishes no card here cannot be reached here (§13.9: uniform).
             if read::<Vec<DeviceId>, _>(&mut txn, cards_key())
                 .await?
@@ -440,7 +445,6 @@ where
                     return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
                 }
             }
-            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
             let (category, rate) = if org == Some(caller.org) {
                 ("introduction-in-org", shared.rates.introductions_in_org)
             } else {

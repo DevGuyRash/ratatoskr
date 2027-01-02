@@ -18,7 +18,7 @@ use common::{Member, WAIT, eventually};
 use parties::*;
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::{LinkCreate, LinkCredential};
-use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption};
+use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption, SdkError};
 use rtk_types::{
     ConfidentialityLabel, DurationMs, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
 };
@@ -824,6 +824,49 @@ async fn enroll_by_code() {
     let members = alice.space_info(space).await.unwrap().members;
     assert_eq!(members, BTreeSet::from([world.alice.principal]));
 
+    // §13.3: it is on probation, and so is the agent somebody adds for it.
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(364));
+    let added = rtk_sdk::AddedAgent {
+        agent_of: Some(principal),
+        may_add_agents: false,
+    };
+    let grant = alice
+        .issue_operators_agent_ticket(recipient.public_key(), None, added)
+        .await
+        .unwrap();
+    let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+    let child = handoff.ticket.principal.unwrap();
+    let presented = new_device(&world, 366)
+        .await
+        .present_enrollment_ticket(handoff.ticket, common::controllers(child), None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    alice
+        .redeem_enrollment_ticket(claim, world.pki.authority.clone())
+        .await
+        .unwrap();
+    let on_probation = async || {
+        let members = alice.members_on_probation().await.unwrap();
+        members.into_keys().collect::<BTreeSet<_>>()
+    };
+    assert_eq!(on_probation().await, BTreeSet::from([principal, child]));
+    let unsent = async |who| {
+        let authority = world.pki.authority.clone();
+        let status = alice.unsent_probation(who, authority).await.unwrap();
+        status.map(|status| (status.statement.version, status.statement.probationary))
+    };
+    // The link's use brought the server the word on the first. That on its agent is still to go.
+    assert_eq!(unsent(principal).await, None);
+    assert_eq!(unsent(child).await, Some((1, true)));
+    // Its end is for the one that is named.
+    alice.end_probation(vec![principal]).await.unwrap();
+    assert_eq!(on_probation().await, BTreeSet::from([child]));
+    assert_eq!(unsent(principal).await, Some((2, false)));
+
     // A later window signed by the authority must survive the issuer's inventory for
     // replacement of the org root. Restoring the ticket's initial window would change replay.
     let now = world.pki.now();
@@ -863,6 +906,56 @@ async fn enroll_by_code() {
         .open_enrollment_link(&url, None, &network)
         .await;
     assert_eq!(refused(late.map(drop)), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+/// §13.3: somebody on probation gives no secret to a stranger, who is anybody of another
+/// organization. Its own organization is none.
+#[test]
+fn nobody_on_probation_gives_a_secret_to_another_organization() {
+    join_runtime::on_stack(no_secret_to_strangers);
+}
+
+async fn no_secret_to_strangers() {
+    let world = world().await;
+    let (bob, client) = stranger(&world, 367).await;
+    common::introduce(&world.alice, &bob).await;
+    let space = bare_space(&world).await;
+    let asks = async |who| {
+        let found = bob.endpoint.secret_recipient(space, who, None).await;
+        matches!(found.unwrap_err(), SdkError::OnProbation(_))
+    };
+    let someone_else = PrincipalId::from_bytes([77; 16]);
+    let submit = async |version, probationary| {
+        let status = rtk_proto::Signed::sign(
+            rtk_broker::wire::PrincipalStatus {
+                principal: bob.principal,
+                org: world.pki.authority_cert.org,
+                version,
+                probationary,
+                issued_at: world.pki.now(),
+            },
+            &world.pki.authority,
+        )
+        .unwrap();
+        let body = rtk_broker::wire::PrincipalStatusSubmit { status };
+        let _: rtk_broker::wire::AuthorityAck = world.client.request(&body, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.own_probation().await.unwrap().is_some() == probationary
+        })
+        .await;
+    };
+    assert!(!asks(someone_else).await);
+    submit(1, true).await;
+    assert!(asks(someone_else).await);
+    assert!(!asks(world.alice.principal).await);
+    let own = bob.endpoint.own_probation().await.unwrap().unwrap();
+    // It reads who can end it.
+    let ends = format!("rtk enroll --end-probation {}", bob.principal);
+    assert!(own.to_string().contains(&ends));
+    submit(2, false).await;
+    assert!(!asks(someone_else).await);
+    client.stop().await.ok();
     shutdown(world).await;
 }
 

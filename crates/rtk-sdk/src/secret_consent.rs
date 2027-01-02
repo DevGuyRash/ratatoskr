@@ -803,6 +803,8 @@ impl Endpoint {
         device: Option<DeviceId>,
         source: Option<&KtSource>,
     ) -> Result<SecretRecipient> {
+        self.run(move |ctx| crate::probation::require_no_stranger(ctx, principal))
+            .await?;
         if let Some(space) = space
             && !self.space_info(space).await?.members.contains(&principal)
         {
@@ -833,13 +835,31 @@ impl Endpoint {
                 if there.peek().is_none() {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
+                let minimum = match space {
+                    Some(space) => {
+                        let record = crate::space::load(ctx.tx, space)?;
+                        record.policy.policy.min_s2_enforcement
+                    }
+                    None => None,
+                };
                 let (records, active) = crate::identity_journal::custody(ctx, principal)?;
+                let mut refused = None;
                 for found in there {
+                    // Its own endpoint refuses there too. Nothing is sealed to it for that (§6.15).
+                    if let Err(outcome) = crate::receive::verdict(crate::handoff::check_minimum(
+                        ctx,
+                        minimum,
+                        principal,
+                        found.device,
+                    ))? {
+                        refused = Some(outcome);
+                        continue;
+                    }
                     if certified(ctx, &records, &active, &found)?.is_some() {
                         return Ok(found);
                     }
                 }
-                Err(Outcome::PolicyInputStale.into())
+                Err(refused.unwrap_or(Outcome::PolicyInputStale).into())
             })
             .await?;
         let device = found.device;

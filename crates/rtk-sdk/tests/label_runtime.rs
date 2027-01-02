@@ -67,12 +67,13 @@ fn attest(
     managed: &EgressDeclaration,
 ) -> Signed<rtk_labels::inventory::OrgEgressAttestation> {
     Signed::sign(
-        rtk_labels::inventory::OrgEgressAttestation {
-            org: pki.org,
-            org_managed_policy: true,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", managed)
-                .unwrap(),
-        },
+        rtk_labels::inventory::OrgEgressAttestation::sign_for(
+            pki.org,
+            managed,
+            pki.now(),
+            DurationMs::from_days(1),
+        )
+        .unwrap(),
         &pki.root,
     )
     .unwrap()
@@ -125,7 +126,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     );
     managed.destinations.push(diagnostics());
     let attestation = attest(&pki, &managed);
-    let expired = alice
+    let attested = alice
         .endpoint
         .publish_egress_declaration(managed, Some(attestation))
         .await
@@ -145,10 +146,8 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         a.wait_accepted(refused, WAIT).await.unwrap_err().outcome(),
         Outcome::NotAdmitted
     );
-    assert_eq!(
-        a.wait_accepted(expired, WAIT).await.unwrap_err().outcome(),
-        Outcome::PolicyInputStale
-    );
+    // The organization signed what it says, which the new policy generation does not change.
+    a.wait_accepted(attested, WAIT).await.unwrap();
     let seq = a.wait_accepted(accepted, WAIT).await.unwrap();
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(inventory.declarations.len(), 1);
@@ -207,6 +206,7 @@ async fn queued_order(bundle: bool) {
         .await
         .unwrap();
     clock.advance(DurationMs::from_secs(2));
+    let mut last = second;
     if let Some((managed, signature)) = managed {
         // Prepare both before either has a broker sequence.
         let exported = common::exported_messages(&alice, space).await;
@@ -216,24 +216,21 @@ async fn queued_order(bundle: bool) {
             .collect();
         assert_eq!(ids, [first.0, second.0]);
 
-        // A second export sees an already sealed prefix. A co-signature obtained
-        // before that renewal cannot follow it under a new issue time.
-        let stale = alice
+        // A second export sees an already sealed prefix. A co-signature obtained before that
+        // renewal follows it under a new issue time, because it says the same.
+        last = alice
             .endpoint
             .publish_egress_declaration(managed, Some(signature))
             .await
             .unwrap();
         let again = common::exported_messages(&alice, space).await;
-        assert_eq!(again, exported);
-        assert_eq!(
-            alice.endpoint.outbox_status(stale).await.unwrap(),
-            rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)
-        );
+        assert_eq!(again.len(), exported.len() + 1);
+        assert_eq!(again[..exported.len()], exported);
     }
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     a.connected(WAIT).await.unwrap();
     a.wait_accepted(first, WAIT).await.unwrap();
-    let result = a.wait_accepted(second, WAIT).await;
+    let result = a.wait_accepted(last, WAIT).await;
     let inventory = alice.endpoint.space_inventories(space).await.unwrap();
     a.close().await;
     let seq = result.unwrap();
@@ -351,7 +348,7 @@ async fn incremental_edits(export: bool) {
     );
     let extension = item("extension", DestinationKind::FetchService);
     edits.push(
-        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()], None)
+        sdk.update_egress_destinations(space, vec![retired_id], vec![extension.clone()])
             .await
             .unwrap(),
     );
@@ -2080,10 +2077,10 @@ async fn existing_peer(seed: u64, enforcement: bool) {
     b.close().await;
 }
 
-/// §7.5: a device declares that it keeps plaintext on its disk for as long as a declared recipient
-/// does, and after the last of them only if it says so for a reason of its own.
+/// §7.5: every device keeps the messages it opened in its own database, and says so to the members,
+/// whatever its caller writes and whichever recipients come and go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it() {
+async fn a_device_always_declares_that_it_keeps_plaintext_on_its_disk() {
     use rtk_labels::inventory::DestinationKind;
     let _serial = SERIAL.lock().await;
     let pki = common::system_pki();
@@ -2096,15 +2093,6 @@ async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it(
         .unwrap();
     let client = BrokerClient::start(sdk.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
-    let item = |name: &str, kind| {
-        let mut item = destination(name);
-        item.kind = kind;
-        item.id = item.expected_id().unwrap();
-        item
-    };
-    let extension = item("an extension", DestinationKind::PlaintextExtension);
-    let other = item("another extension", DestinationKind::PlaintextExtension);
-    let origin = item("https://api.example", DestinationKind::FetchService);
     let declared = async |edit: rtk_sdk::OutboxId| {
         let seq = client.wait_accepted(edit, WAIT).await.unwrap();
         eventually(sdk, || async {
@@ -2118,35 +2106,18 @@ async fn the_last_recipient_that_keeps_plaintext_takes_that_declaration_with_it(
             .find(|(_, d)| d.statement.device == alice.device)
             .unwrap();
         assert_eq!(*at, seq);
-        // A development build writes contents to its log whatever is declared.
-        signed.statement.persists_plaintext_to_disk && !rtk_env::log::DEVELOPMENT
+        signed.statement.persists_plaintext_to_disk
     };
-    let edit = async |removed: &[&Destination], added: &[&Destination], persisting| {
-        let edit = sdk
-            .update_egress_destinations(
-                space,
-                removed.iter().map(|d| d.id).collect(),
-                added.iter().map(|&d| d.clone()).collect(),
-                persisting,
-            )
-            .await
-            .unwrap();
-        declared(edit).await
-    };
-    let keeps = !rtk_env::log::DEVELOPMENT;
-    assert_eq!(
-        edit(&[], &[&extension, &origin], Some(extension.id)).await,
-        keeps
-    );
-    assert_eq!(edit(&[], &[&other], Some(other.id)).await, keeps);
-    assert_eq!(edit(&[&extension], &[], None).await, keeps, "one is left");
-    assert!(!edit(&[&other], &[], None).await, "neither is left");
-
-    // What this device says of itself is not an extension's to take back.
-    let own = declaration(&alice, space, vec![origin.clone()]).await;
-    assert!(own.persists_plaintext_to_disk);
+    let mut origin = destination("https://api.example");
+    origin.kind = DestinationKind::FetchService;
+    origin.id = origin.expected_id().unwrap();
+    let mut own = declaration(&alice, space, vec![origin.clone()]).await;
+    own.persists_plaintext_to_disk = false;
     let own = sdk.publish_egress_declaration(own, None).await.unwrap();
-    assert_eq!(declared(own).await, keeps);
-    assert_eq!(edit(&[], &[&extension], Some(extension.id)).await, keeps);
-    assert_eq!(edit(&[&extension], &[], None).await, keeps);
+    assert!(declared(own).await, "a caller cannot deny it");
+    let gone = sdk
+        .update_egress_destinations(space, vec![origin.id], vec![])
+        .await
+        .unwrap();
+    assert!(declared(gone).await, "no recipient's end takes it back");
 }

@@ -371,3 +371,56 @@ fn a_condition_nobody_can_see_says_why_and_never_holds_a_guarantee() {
             .contains("does not hold (a device was revoked)")
     );
 }
+
+/// §20: who hears that nothing vouches for a space, or that two views conflict, hears what to do.
+#[test]
+fn a_verification_that_does_not_hold_says_what_to_do_next() {
+    let text = |state| {
+        let stopped = state == VerificationState::Contradicted;
+        SecurityAnswer::verification(VerificationAnswer {
+            state,
+            last_verified: None,
+            sending_stopped: stopped,
+            automation_paused: stopped,
+        })
+        .text()
+        .to_owned()
+    };
+    for state in [VerificationState::Missing, VerificationState::Stale] {
+        assert!(text(state).contains("`rtk checkpoint "), "{}", text(state));
+    }
+    let contradicted = text(VerificationState::Contradicted);
+    assert!(
+        contradicted.contains("`rtk space recovery SPACE`"),
+        "{contradicted}"
+    );
+    assert!(!text(VerificationState::Verified).contains("`rtk "));
+}
+
+#[test]
+fn the_handle_warns_of_an_echo_beyond_the_page_and_names_the_next_read() {
+    let handle = rtk_types::SecretHandleId::from_bytes([8; 16]);
+    let answer = SecurityAnswer::secret(SecretAnswer {
+        handle,
+        mode: "S2Bound".into(),
+        custodian_class: rtk_types::CustodianClass::Sc2,
+        attested: false,
+        uses: vec![],
+        bits_spent: 1.0,
+        bits_remaining: 2.0,
+        lifetime_cap: 3,
+        leak_ledger: String::new(),
+        statements: vec![],
+        use_ledger: vec![],
+        ledger_next: Some(57),
+        echoed: true,
+        revoked: false,
+        evidence: rtk_types::EvidenceStatus::Unreviewed,
+    });
+    assert!(answer.text().contains("recorded an echo"));
+    assert!(
+        answer
+            .text()
+            .contains(&format!("rtk explain secret {handle}@57"))
+    );
+}

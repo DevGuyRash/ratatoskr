@@ -441,7 +441,7 @@ impl Endpoint {
                     recovery_key: decision.recovery_key,
                     proposal: id,
                 },
-                ctx.inner.webauthn(),
+                Some(ctx.inner.webauthn()),
             )?;
             Ok(Some(ReleasedCode {
                 proposal: id,

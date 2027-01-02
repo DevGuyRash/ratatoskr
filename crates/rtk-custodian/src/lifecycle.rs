@@ -464,6 +464,7 @@ impl Custodian {
                 ledger,
                 Some(&adapters),
                 false,
+                None,
             ));
         }
         labels.extend(self.policy_labels(state, policy, pair, version));
@@ -518,12 +519,24 @@ impl Custodian {
             observed_policy.evidence = self.held_capabilities(state, record);
             // Only the custodian's own observation corroborates a creator's declaration.
             observed_policy.evidence.recognized_kind = record.recognized.then_some(observed_policy.evidence.kind);
+            // §20. A recorded reveal made this generation readable, even if its
+            // reply was lost. A replacement generation has its own history.
+            let mode = if record.state.rotate_at_source() && state.ledger.values().rev().any(|entry| {
+                let entry = &entry.statement;
+                entry.handle == observed_policy.handle
+                    && matches!(entry.event, LedgerEvent::Reveal { .. })
+                    && entry.scope.is_some_and(|scope| scope.generation == observed_policy.generation)
+            }) {
+                CarryMode::S3
+            } else {
+                carry_mode(&observed_policy)
+            };
             let mut panel = handle_panel(
                 record.display_name.clone(),
                 &observed_policy,
                 &record.state,
                 ledger,
-                carry_mode(&record.bundle.policy),
+                mode,
                 custody,
                 EnforcementClass::X1,
                 &operator,
@@ -713,7 +726,7 @@ impl Custodian {
                 .local_recipient(&record.bundle.policy)?
                 .principal,
             policy: record.bundle.policy.clone(),
-            mode: carry_mode(&record.bundle.policy),
+            mode: panel.mode,
             creation: record.origin,
             importer: record.importer,
             handle: panel.handle,
@@ -758,6 +771,35 @@ impl Custodian {
             })
             .await?;
         Ok(Signed::sign(statement, self.inner.keys.device())?)
+    }
+
+    /// §2 P2. A refused request alone tells us nothing went to its proposed destination.
+    /// A debit can represent a call with a lost reply. Keep those possible paths too.
+    pub(crate) async fn used_destinations(
+        &self,
+        principal: rtk_types::PrincipalId,
+        space: rtk_types::SpaceId,
+    ) -> Result<Vec<String>> {
+        self.read(|state, _| {
+            let mut names = std::collections::BTreeSet::new();
+            for entry in state.ledger.values().rev().map(|e| &e.statement) {
+                if entry.event == LedgerEvent::Use
+                    && entry
+                        .scope
+                        .is_some_and(|s| s.space == space && s.principal == principal)
+                    && (entry.stamp.is_some() || entry.outcome.is_none())
+                    && !entry.destination.is_empty()
+                {
+                    names.insert(entry.destination.as_str());
+                    // One more than a whole declaration can name. Report overflow to the owner.
+                    if names.len() > rtk_types::defaults::MAX_DECLARED_DESTINATIONS {
+                        break;
+                    }
+                }
+            }
+            Ok(names.into_iter().map(str::to_owned).collect())
+        })
+        .await
     }
 
     /// One page starting at `after` inclusive. Continue after the last sequence until empty.

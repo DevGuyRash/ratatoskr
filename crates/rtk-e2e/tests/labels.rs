@@ -634,7 +634,12 @@ async fn a_member_renews_and_vouches_through_the_daemon() {
 
     let refreshed = completed(
         daemon
-            .call::<ops::EgressRefresh>(&SpaceRequest { space })
+            .call::<ops::EgressRefresh>(&EgressRefreshRequest {
+                space,
+                models: None,
+                org_attestations: Vec::new(),
+                secret_destination: None,
+            })
             .await,
     );
     assert!(refreshed.seq > published.seq);

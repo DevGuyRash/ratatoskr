@@ -56,8 +56,8 @@ use super::{
     CONFIGURATION, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
     installation::{
         CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE, Receipt,
-        check_path, credential_file, executable, hex, installer, operator_file, read_receipt,
-        read_root_owned, served, within,
+        administrates, check_path, credential_file, executable, hex, installer, operator_file,
+        person_file, read_receipt, read_root_owned, served, within,
     },
     manager,
 };
@@ -86,6 +86,9 @@ pub struct SystemInstaller {
     pub container: bool,
     /// The existing account that operates the services through their local APIs.
     pub operator: Option<String>,
+    /// The person's own account, where their agents run under the operator's (§12.9 CC-2). The
+    /// operator's own name takes one back.
+    pub person: Option<String>,
     /// The `rtkd` to install, and the release record (`ReleaseRecord`) of its exact bytes. Both are
     /// left out to keep the installed one.
     pub executable: Option<PathBuf>,
@@ -254,6 +257,34 @@ fn operator_account(root: &Path, name: &str) -> Result<u32> {
         Some(0) => Err(Error::denied("root cannot operate the services")),
         Some(uid) => Ok(uid),
     }
+}
+
+/// The person's own account, which the agents under `operator` must not reach.
+fn person_account(root: &Path, person: &str, operator: &str) -> Result<u32> {
+    let uid = operator_account(root, person)?;
+    if person.starts_with("rtk-") {
+        return Err(Error::denied("a service identity is nobody's own account"));
+    }
+    if root == Path::new("/")
+        && let Some(group) = administrates(operator)?
+    {
+        return Err(Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!(
+                "the operator account {operator} belongs to the group {group}, so the agents under it could take over any other account of this computer: take it out of that group first"
+            ),
+        });
+    }
+    Ok(uid)
+}
+
+/// The person's account in an installation that is put back.
+fn person_of(root: &Path, receipt: &Receipt) -> Result<Option<u32>> {
+    receipt
+        .person
+        .as_deref()
+        .map(|person| operator_account(root, person))
+        .transpose()
 }
 
 /// Bytes the administrator named, from a source only read, never trusted for its location.
@@ -659,6 +690,20 @@ impl SystemInstaller {
             ));
         }
         let operator_uid = operator_account(root, &operator)?;
+        let person = self
+            .person
+            .clone()
+            .or_else(|| old.as_ref().and_then(|old| old.person.clone()))
+            .filter(|person| *person != operator);
+        if self.container && person.is_some() {
+            return Err(Error::absent(
+                "a separate person account requires a system install outside a container",
+            ));
+        }
+        let person_uid = person
+            .as_deref()
+            .map(|person| person_account(root, person, &operator))
+            .transpose()?;
         let known = match &old {
             Some(old) => old.services()?,
             None => BTreeSet::new(),
@@ -729,6 +774,7 @@ impl SystemInstaller {
         };
         let mut receipt = Receipt::new(operator, signers);
         receipt.container = self.container;
+        receipt.person = person;
         receipt.services = services.iter().map(|service| service.name()).collect();
         for service in &services {
             let owned = receipt.owned.entry(service.name()).or_default();
@@ -794,7 +840,7 @@ impl SystemInstaller {
         };
         let applied = write_receipt(root, &receipt)
             .and_then(|()| point("install.receipt_written"))
-            .and_then(|()| self.put_in_place(&plan, &receipt, &services, operator_uid))
+            .and_then(|()| self.put_in_place(&plan, &receipt, &services, operator_uid, person_uid))
             .and_then(|()| {
                 receipt.progress = Progress::Complete;
                 receipt.previous = BTreeMap::new();
@@ -956,6 +1002,7 @@ impl SystemInstaller {
         receipt: &Receipt,
         services: &BTreeSet<Service>,
         operator: u32,
+        person: Option<u32>,
     ) -> Result<()> {
         let root = self.root.as_path();
         for (path, put) in plan {
@@ -985,7 +1032,7 @@ impl SystemInstaller {
             // Whoever has the image must not have the seeds: each start makes its own once.
             return Ok(());
         }
-        credentials(root, services, operator)?;
+        credentials(root, services, operator, person)?;
         manager::reload(root)?;
         manager::enable(root, services)
     }
@@ -1258,7 +1305,12 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt, back: &BTreeSet<Service
     }
     point("install.files_back")?;
     restore_state(root, &returning)?;
-    credentials(root, &kept, operator_account(root, &end.operator)?)?;
+    credentials(
+        root,
+        &kept,
+        operator_account(root, &end.operator)?,
+        person_of(root, &end)?,
+    )?;
     manager::reload(root)?;
     for service in &added {
         remove_service(root, failed, *service)?;
@@ -1415,7 +1467,14 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
 }
 
 /// The operator's credential for each service, readable by that account alone.
-pub(super) fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Result<()> {
+/// The one for the person's account is the same: whom the service hears is what the kernel says of
+/// the caller.
+pub(super) fn credentials(
+    root: &Path,
+    services: &BTreeSet<Service>,
+    operator: u32,
+    person: Option<u32>,
+) -> Result<()> {
     mkdir(&within(root, Path::new(CREDENTIALS)), 0o700)?;
     mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
     for service in services {
@@ -1425,12 +1484,18 @@ pub(super) fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u
         }
         let api = seed(root, *service, "api")?;
         let (_, token) = crate::api::bootstrap_token(api)?;
+        let authorization = token.authorization_header();
         replace(
             &within(root, &operator_file(*service)),
-            token.authorization_header().as_str().as_bytes(),
+            authorization.as_str().as_bytes(),
             0o600,
             operator,
         )?;
+        let theirs = within(root, &person_file(*service));
+        match person {
+            Some(person) => replace(&theirs, authorization.as_str().as_bytes(), 0o600, person)?,
+            None => remove(&theirs)?,
+        }
     }
     manager::hand_over(root, services)
 }
@@ -1519,6 +1584,7 @@ fn remove_service(root: &Path, receipt: &Receipt, service: Service) -> Result<()
         remove(&within(root, &credential_file(service, name)))?;
     }
     remove(&within(root, &service.configured("import-device", "rce")))?;
+    remove(&within(root, &person_file(service)))?;
     remove(&within(root, &operator_file(service)))
 }
 

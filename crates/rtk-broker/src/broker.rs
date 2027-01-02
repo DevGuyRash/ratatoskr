@@ -890,6 +890,19 @@ where
         }
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
+        if shared.keys.cluster {
+            // Another node takes in changes too, and tells no one of them.
+            let shared = shared.clone();
+            shared.tracker.clone().spawn(async move {
+                loop {
+                    tokio::select! {
+                        () = shared.cancel.cancelled() => break,
+                        () = tokio::time::sleep(DIRECTORY_REFRESH) => {}
+                    }
+                    rebuild_directory(&shared).await;
+                }
+            });
+        }
         shared.tracker.spawn(crate::device_sessions::run(
             shared.clone(),
             sessions.clone(),
@@ -1056,6 +1069,9 @@ async fn push_worker<P, J>(
         }
     }
 }
+
+/// How often a node of a cluster reads what the others listed and unlisted.
+const DIRECTORY_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Re-list every Listed space and principal from the applied authority journal.
 async fn rebuild_directory<P, J>(shared: &Arc<Shared<P, J>>)

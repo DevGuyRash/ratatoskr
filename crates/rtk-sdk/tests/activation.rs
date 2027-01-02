@@ -1049,6 +1049,55 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     t.close().await;
 }
 
+/// §3.9, §9.2: the answer about wakes rests on what recipients report. One that reports a dispatch
+/// from before its validation fails it, and one that never reported the validation leaves it open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reported_dispatch_before_its_validation_fails_the_answer() {
+    let t = Pair::new(9195).await;
+    let alice = &t.alice.endpoint;
+    let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let signed = |kind, message, at| {
+        let subject = ReceiptSubject::Message(message);
+        let receipt = Receipt::new(kind, subject, Issuer::Device(t.bob.device), at);
+        Signed::sign(receipt.unwrap(), &key).unwrap()
+    };
+    let answer = async || {
+        let checked = alice.checked_conditions(t.space).await.unwrap();
+        let wake = checked.view("wake", None).unwrap();
+        wake.states()[rtk_labels::basis::VALIDATED_FIRST]
+    };
+    // Bob's own endpoint reports each validation, and it dispatches nothing here.
+    let first = t.sends(t.text("first", WakeLevel::None)).await;
+    let second = t.sends(t.text("second", WakeLevel::None)).await;
+    let validated = async |message| {
+        let receipts = alice.receipts(message).await.unwrap();
+        let found = receipts
+            .iter()
+            .find(|receipt| receipt.kind() == ReceiptKind::Validated);
+        found.map(|receipt| receipt.observed_at())
+    };
+    for message in [first, second] {
+        eventually(alice, || async { validated(message).await.is_some() }).await;
+    }
+    assert_eq!(answer().await, None);
+
+    t.clock.advance(DurationMs::from_secs(2));
+    let after = signed(ReceiptKind::DispatchAttempted, first, t.clock.now());
+    t.broker.hand_receipts(t.alice.device, vec![after]).await;
+    eventually(alice, || async { answer().await == Some(true) }).await;
+
+    let before = validated(second).await.unwrap().as_millis() - 1;
+    let before = signed(
+        ReceiptKind::DispatchAttempted,
+        second,
+        rtk_types::Timestamp::from_millis(before),
+    );
+    t.broker.hand_receipts(t.alice.device, vec![before]).await;
+    eventually(alice, || async { answer().await == Some(false) }).await;
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_urgent_grant_overtakes_ordinary_work_without_losing_it() {
     let t = Pair::new(9291).await;

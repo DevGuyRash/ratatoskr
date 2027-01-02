@@ -18,6 +18,9 @@ pub struct SendPreview {
 pub struct EndpointPreview {
     pub report: rtk_explain::preflight::PreflightReport,
     pub andons: Vec<(crate::AndonScope, crate::Andon)>,
+    /// Recipients who show this space that they have quiet hours now (§13.1). What still gets
+    /// through stays with them, so how far a wake reaches them is unknown.
+    pub quiet: BTreeSet<rtk_types::PrincipalId>,
 }
 
 pub struct SendPreviewInput {
@@ -557,8 +560,14 @@ fn evaluate_in(
         return Err(Outcome::NotFound.into());
     }
     let roster = crate::space::roster(ctx, space)?;
-    let (labels, declarations) =
-        crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
+    let assessed = crate::label_state::assess(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group,
+        &roster,
+        info.epoch,
+    )?;
     let rules = record.policy.rules(me).unwrap_or_default().into_owned();
     let rights = record.policy.rights_at(me, ctx.now);
     let member = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
@@ -580,7 +589,7 @@ fn evaluate_in(
         if session.is_some() && session != ctx.inner.live_key().map(|key| key.verifying_key()) {
             return Err(Outcome::PolicyDenied.into());
         }
-        Some(rtk_policy::verify_capability(
+        Some(rtk_policy::verify_capability_within(
             &ctx.inner.registry,
             &token,
             crate::capability::issuer(ctx, &record, &token)?.root,
@@ -595,6 +604,7 @@ fn evaluate_in(
                 .revocation
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
                 .1,
+            ctx.bounds()?.revocation_feed_freshness(),
         )?)
     } else {
         None
@@ -646,6 +656,13 @@ fn evaluate_in(
             }
         }
     }
+    let mut quiet = BTreeSet::new();
+    for &principal in recipients.keys() {
+        if principal != me && crate::availability::quiet_now(ctx, space, principal)? {
+            quiet.insert(principal);
+        }
+    }
+    let own_quiet_hours = crate::quiet_hours::ceiling(ctx)?;
     let identity = ctx.identity()?;
     let controllers = crate::identity_journal::state_of(ctx, me)?.controller_set;
     let controllers =
@@ -662,15 +679,6 @@ fn evaluate_in(
         .wake
         .lock()
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-    let combinations = crate::runtime_facts::facts(
-        ctx,
-        space,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &labels,
-        &actual_inventory.plaintext,
-    )?;
     let (source, e1_available) = match ctx.preview {
         Some(crate::endpoint::Preview::Current(head)) => {
             if head.space != space || info.cursor < head.through {
@@ -680,7 +688,7 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
-    let observations = crate::security_answers::observe(ctx, &record, &labels)?;
+    let observations = crate::security_answers::observe(ctx, &record, &assessed, info.epoch)?;
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -737,7 +745,11 @@ fn evaluate_in(
                     RecipientPolicy {
                         kind,
                         published,
-                        quiet_hours_ceiling: WakeLevel::Interrupt,
+                        quiet_hours_ceiling: if *principal == me {
+                            own_quiet_hours
+                        } else {
+                            WakeLevel::Interrupt
+                        },
                         local_policy_ceiling: if *principal == me {
                             wake.ceiling
                         } else {
@@ -758,11 +770,11 @@ fn evaluate_in(
         },
         labels: LabelSnapshot {
             inventory: actual_inventory.plaintext.clone(),
-            inputs: labels,
+            inputs: assessed.input,
             history: actual_inventory.history,
             exported_objects: actual_inventory.exported,
         },
-        combinations,
+        combinations: assessed.facts,
         bounds: observations.bounds(),
         observations,
         approvals: rtk_delivery::ApprovalBook::default(),
@@ -867,9 +879,14 @@ fn evaluate_in(
             &snapshot.observations.conditions,
             &snapshot.observations.parameters,
             &andons,
+            (&quiet, own_quiet_hours),
         ),
     ))?));
     let mut report = evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available);
     crate::runtime_facts::scope_to_space(&mut report.combinations);
-    Ok(EndpointPreview { report, andons })
+    Ok(EndpointPreview {
+        report,
+        andons,
+        quiet,
+    })
 }

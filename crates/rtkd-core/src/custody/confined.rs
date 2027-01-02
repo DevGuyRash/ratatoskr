@@ -25,12 +25,17 @@
 //! A bridge is a daemon of its own that starts no agents. It takes the word of the daemon that does,
 //! which that one renews in its state directory.
 use super::{Confined, CustodianInfo, decode, domain};
-use crate::{Error, Result, api::AgentDirectory, config::ConfigStore, endpoint::EndpointRuntime};
+use crate::{
+    Error, Result,
+    api::AgentDirectory,
+    config::{AgentConfig, ConfigStore, DaemonConfig},
+    endpoint::EndpointRuntime,
+};
 use rtk_crypto::X25519Public;
 use rtk_custodian::CONFINEMENT;
 use rtk_env::{Clock, SystemClock};
 use rtk_sdk::installation::ConformanceRecord;
-use rtk_types::{CustodianClass, DurationMs, Timestamp};
+use rtk_types::{CustodianClass, DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -136,6 +141,21 @@ pub(super) fn record(state: &Path, build: [u8; 32]) -> Result<ConformanceRecord>
     Ok(record)
 }
 
+/// The adapter of `principal`: the installation's own agent has no name here.
+fn configured<'a>(
+    config: &'a DaemonConfig,
+    name: Option<&str>,
+    principal: PrincipalId,
+) -> Option<&'a AgentConfig> {
+    match name {
+        None => config.agent(),
+        Some(name) => config
+            .agents()
+            .get(&principal.to_string())
+            .or_else(|| config.agents().get(name)),
+    }
+}
+
 impl ConfinedPeer {
     /// Say where the daemon keeps its state that starts the agents of this account, if it is another
     /// one than the custodian's own. The custodian reads this as it starts, so it comes first.
@@ -179,12 +199,15 @@ impl ConfinedPeer {
     }
 
     /// Watch the agents of this daemon from now on. Until then nothing is claimed.
-    pub fn watch(
-        &self,
+    pub async fn watch(
+        self: &Arc<Self>,
         endpoint: Arc<EndpointRuntime>,
         agents: AgentDirectory,
         config: ConfigStore,
     ) {
+        for (agent, _) in agents.bindings().await {
+            agent.watch_confinement(self.clone());
+        }
         let _ = self.watched.set(Watched {
             endpoint,
             agents,
@@ -248,13 +271,7 @@ impl ConfinedPeer {
             };
             // A replaced configuration waits for the next start, so both have to say it.
             for config in [&running, &written] {
-                let agent = match &name {
-                    None => config.agent(),
-                    Some(name) => config
-                        .agents()
-                        .get(&principal.to_string())
-                        .or_else(|| config.agents().get(name)),
-                };
+                let agent = configured(config, name.as_deref(), principal);
                 let Some(agent) = agent.filter(|agent| agent.command.is_some()) else {
                     lacks.get_or_insert(format!(
                         "{called} has no `command` that the daemon starts confined"
@@ -414,6 +431,35 @@ impl ConfinedPeer {
         self.standing().established().is_none().then(|| {
             "the custodian's conformance digest is not in this principal's key-transparency entry yet".into()
         })
+    }
+
+    /// Whether the agent `principal` acts only from inside the launcher's confinement (§12.6 X2). It
+    /// rests on every agent of this account, which could read this device's state otherwise, and on
+    /// this one having no other way to its messages: neither a terminal nor a directory of files.
+    /// None while the daemon is still starting.
+    pub(crate) async fn confines(&self, principal: PrincipalId) -> Option<bool> {
+        let watched = self.watched.get()?;
+        if let Some(reason) = self.reachable().await {
+            tracing::debug!(target: "rtk_service", %principal, reason, "this device does not publish X2");
+            return Some(false);
+        }
+        let name = watched
+            .agents
+            .bindings()
+            .await
+            .into_iter()
+            .find(|(runtime, _)| runtime.principal() == principal)
+            .map(|(_, directory)| crate::api::agent_name(&directory).unwrap_or_default());
+        let confined = [watched.config.active(), watched.config.written()]
+            .into_iter()
+            .all(|config| {
+                config.is_ok_and(|config| {
+                    configured(&config, name.as_deref(), principal).is_some_and(|agent| {
+                        agent.confined && agent.terminal.is_none() && agent.file_drop.is_none()
+                    })
+                })
+            });
+        Some(confined)
     }
 
     /// The proof that whatever the daemon does by itself is kept from every agent here.

@@ -110,20 +110,66 @@ impl KtEntry {
 
     /// Replace the §20.1 decision markers from the same journal replay as
     /// the active device list. No earlier marker survives a new publication.
+    /// `touch` says where a security key's touch separates a decision.
     pub fn set_deciding_devices(
         &mut self,
         decides: impl Fn(rtk_types::DeviceId, &ControllerSet) -> bool,
+        touch: impl Fn(rtk_types::DeviceId) -> bool,
     ) {
-        self.attributes
-            .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
+        self.attributes.retain(|a| {
+            !matches!(
+                a,
+                KtAttribute::DecidingDevice(_) | KtAttribute::TouchDevice(_)
+            )
+        });
         if let Some(set) = &self.controller_set {
             for listed in &self.devices {
                 if decides(listed.device, set) {
                     self.attributes
                         .push(KtAttribute::DecidingDevice(listed.device));
                 }
+                if touch(listed.device) {
+                    self.attributes
+                        .push(KtAttribute::TouchDevice(listed.device));
+                }
             }
         }
+    }
+
+    /// The controller whose touch `confirmed` names, if by this entry it is one at `now` and its
+    /// touch separates a decision on that device (§20.1, §25 B3). That it signed the confirmation is
+    /// for the caller to check, with `rtk_identity::verify_listed_presence`.
+    pub fn touch_key(
+        &self,
+        confirmed: &rtk_proto::CeremonyConfirmation,
+        now: Timestamp,
+    ) -> Option<&rtk_proto::KeyMaterial> {
+        let rtk_proto::CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+            return None;
+        };
+        let holds = |role: &ExternalKeyRoleBinding| {
+            role.key_fingerprint == presence.key.0
+                && role.role == rtk_proto::BindingRole::Controller.kt_name()
+                && role.revoked_at.is_none()
+                && role.compromised_since.is_none()
+                && role.valid_from <= now
+                && role.expires_at.is_some_and(|expiry| now < expiry)
+        };
+        if !self
+            .attributes
+            .contains(&KtAttribute::TouchDevice(confirmed.device))
+            || !self
+                .attributes
+                .iter()
+                .any(|a| matches!(a, KtAttribute::ExternalKeyRole(role) if holds(role)))
+        {
+            return None;
+        }
+        self.controller_set
+            .as_ref()?
+            .keys()
+            .iter()
+            .find(|key| key.id().is_ok_and(|id| id == presence.key))
     }
 
     /// An ambiguous or missing enrollment confirmation cannot establish first admission.
@@ -154,6 +200,9 @@ pub enum KtAttribute {
     EnrollmentCertificate(Box<rtk_proto::Signed<DeviceCertificate>>),
     /// Still eligible to decide on this principal's journal (§20.1).
     DecidingDevice(rtk_types::DeviceId),
+    /// No agent reaches the person's session on this device, by its custodian's statement in the
+    /// journal, so the touch of a security key there separates a decision (§12.9 CC-2, §25 B3).
+    TouchDevice(rtk_types::DeviceId),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.

@@ -351,8 +351,9 @@ pub fn delegate_isolation(class: DelegateClass) -> &'static str {
     }
 }
 /// What a daemon publishes of itself (§12.6): its agents reach Ratatoskr through its gate and
-/// everything else around it. A tool `rtk run` confines earns X2 for its own use only, so the
-/// device never claims it.
+/// everything else around it. A tool `rtk run` confines earns X2 for its own use only. The device
+/// earns it while every agent of the account is confined
+/// ([`crate::endpoint::EndpointRuntime::device_classes`]).
 pub fn device_classes(device: rtk_types::DeviceId) -> rtk_identity::DeviceClasses {
     let report = classify(
         &HostProbe::unsupported(Platform::current()),

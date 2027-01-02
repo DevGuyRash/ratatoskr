@@ -17,9 +17,10 @@ pub struct Passkey {
 
 impl Passkey {
     pub fn new() -> Self {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         Passkey {
-            key: rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap(),
-            credential_id: vec![0x5a; 32],
+            credential_id: rtk_crypto::sha256(key.public_key_raw()).to_vec(),
+            key,
         }
     }
 
@@ -50,8 +51,29 @@ impl Passkey {
         challenge: &[u8],
         flags: u8,
     ) -> rtk_proto::ControllerSignature {
+        self.assert_for(RP_ID, origin, challenge, flags)
+    }
+
+    /// What it signs over `bytes` as a security key at this computer, for its PIN and a touch.
+    pub fn touched(&self, bytes: &[u8]) -> rtk_proto::ControllerSignature {
+        self.assert_for(
+            rtk_identity::SECURITY_KEY_PARTY,
+            rtk_identity::SECURITY_KEY_ORIGIN,
+            &rtk_crypto::sha256(bytes),
+            PRESENT | VERIFIED,
+        )
+    }
+
+    /// [`Self::assert`] for the relying party `party`.
+    pub fn assert_for(
+        &self,
+        party: &str,
+        origin: &str,
+        challenge: &[u8],
+        flags: u8,
+    ) -> rtk_proto::ControllerSignature {
         let authenticator_data = [
-            rtk_crypto::sha256(RP_ID.as_bytes()).as_slice(),
+            rtk_crypto::sha256(party.as_bytes()).as_slice(),
             &[flags],
             &7u32.to_be_bytes(),
         ]
@@ -86,35 +108,5 @@ impl Passkey {
     ) -> rtk_proto::ControllerSignature {
         let challenge = rtk_crypto::sha256(&rtk_crypto::signed_bytes(class, value).unwrap());
         self.assert(ORIGIN, &challenge, PRESENT | VERIFIED)
-    }
-
-    /// The human's assertion over the first-device enrollment `proposal` shows, made at
-    /// `origin` with authenticator-data `flags`.
-    pub fn authenticate(
-        &self,
-        proposal: &rtk_proto::Proposal,
-        origin: &str,
-        flags: u8,
-    ) -> rtk_identity::EnrollmentAuthentication {
-        let rtk_sdk::TypedDecision::FirstDeviceEnrollment(decision) =
-            rtk_codec::from_slice(&proposal.decision).unwrap()
-        else {
-            panic!("not a first-device enrollment");
-        };
-        let challenge = rtk_identity::FirstDeviceAuthentication {
-            ticket: decision.ticket,
-            principal: proposal.principal,
-            device: decision.device,
-            device_key: decision.device_key,
-            controllers: decision.controllers.clone(),
-            recovery_key: decision.recovery_key,
-            proposal: proposal.id,
-        }
-        .challenge()
-        .unwrap();
-        rtk_identity::EnrollmentAuthentication {
-            assertion: self.assert(origin, &challenge, flags),
-            key: self.material(),
-        }
     }
 }

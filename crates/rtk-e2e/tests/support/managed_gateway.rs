@@ -121,11 +121,13 @@ async fn a_daemon_runs_only_the_gateway_release_it_verified() {
         "no channel is provisioned"
     );
     let mut channel = Channel::provision(&ca, &state).await;
-    let script = |note: &str| {
-        let program = gateway.program().display().to_string();
-        format!("#!/bin/sh\n# {note}\nexec '{program}' \"$@\"\n").into_bytes()
+    // The program itself, since the daemon compares what runs. What follows its image changes nothing.
+    let release = |note: &str| {
+        let mut program = std::fs::read(gateway.program()).unwrap();
+        program.extend_from_slice(note.as_bytes());
+        program
     };
-    let first = crate::release::package(&mut channel.log, 1, &script("release one"), None);
+    let first = crate::release::package(&mut channel.log, 1, &release("release one"), None);
     let mut unsigned = first.clone();
     unsigned.update.signatures.pop();
     channel.offer(&unsigned);
@@ -142,7 +144,7 @@ async fn a_daemon_runs_only_the_gateway_release_it_verified() {
         (&json!(1), &json!(false))
     );
     let verified = std::fs::read(&installed).unwrap();
-    std::fs::write(&installed, script("something else")).unwrap();
+    std::fs::write(&installed, release("something else")).unwrap();
     assert_eq!(
         refused(&organization, "gateway.start", &request),
         "policy-denied",
@@ -153,6 +155,23 @@ async fn a_daemon_runs_only_the_gateway_release_it_verified() {
     let started = organization.operation("gateway.start", &request);
     assert_eq!(started["principal"], json!(principal));
     assert_eq!(started["delegates"], json!([]));
+    // What runs is the verified copy and not whatever is at that path.
+    #[cfg(target_os = "linux")]
+    {
+        let own = state.display().to_string();
+        let running: Vec<_> = std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|process| {
+                let process = process.ok()?.path();
+                let command = std::fs::read(process.join("cmdline")).ok()?;
+                String::from_utf8_lossy(&command)
+                    .contains(&format!("managed\0{own}"))
+                    .then(|| std::fs::read_link(process.join("exe")).unwrap())
+            })
+            .collect();
+        assert_eq!(running.len(), 1, "{running:?}");
+        assert!(running[0].starts_with("/memfd:rtk-gateway"), "{running:?}");
+    }
     assert_eq!(organization.operation("gateway.start", &request), started);
     assert_eq!(organization.rtk(&["gateway", "status"]), started);
     let mut wrong = request.clone();
@@ -168,7 +187,7 @@ async fn a_daemon_runs_only_the_gateway_release_it_verified() {
     let second = crate::release::package(
         &mut channel.log,
         2,
-        &script("release two"),
+        &release("release two"),
         Some(first.update.checkpoint.head()),
     );
     channel.offer(&second);

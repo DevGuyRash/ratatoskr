@@ -334,6 +334,19 @@ pub fn verify_ceremony(
     context: &AdmissionContext,
     now: Timestamp,
 ) -> Result<VerifiedCeremony> {
+    verify_separated(proposal, confirmation, devices, context, now, false)
+}
+/// [`verify_ceremony`] for a caller that has the person's controllers and where their agents run:
+/// `touched` says that it verified the security key's own signature in the confirmation, and that
+/// no agent reaches the session it was given in (§25 B3).
+pub fn verify_separated(
+    proposal: &Proposal,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    devices: &DeviceSet,
+    context: &AdmissionContext,
+    now: Timestamp,
+    touched: bool,
+) -> Result<VerifiedCeremony> {
     let signed = confirmation.ok_or_else(|| Error::ceremony(proposal.id))?;
     devices
         .device(signed.statement.device)
@@ -367,10 +380,11 @@ pub fn verify_ceremony(
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
-        || !matches!(
-            c.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || match c.channel {
+            CeremonyChannel::SeparateDevice => false,
+            CeremonyChannel::HardwareAuthenticator(_) => !touched,
+            CeremonyChannel::SharedShell => true,
+        }
     {
         return Err(not_admitted());
     }

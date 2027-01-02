@@ -102,6 +102,24 @@ pub(crate) fn rows(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Registration>> {
         .collect())
 }
 
+/// The destinations in `space` that this device registered and whose every registration ended.
+pub(crate) fn ended(ctx: &Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DestinationId>> {
+    let own = rows(ctx, space)?
+        .into_iter()
+        .filter(|row| row.device == ctx.inner.device);
+    let (mut live, mut ended) = (BTreeSet::new(), BTreeSet::new());
+    for row in own {
+        // Two notify schedules can share one destination.
+        if row.removed || row.expires <= ctx.now {
+            ended.insert(row.destination);
+        } else {
+            live.insert(row.destination);
+        }
+    }
+    ended.retain(|destination| !live.contains(destination));
+    Ok(ended)
+}
+
 pub(crate) fn count(
     ctx: &Ctx<'_>,
     space: SpaceId,

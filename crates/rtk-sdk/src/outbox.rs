@@ -1086,7 +1086,9 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
                     crate::openings::CONTROL,
                     crate::admission_key::RECEIVER_CONTROL,
                     crate::admission_key::KEY_CONTROL,
+                    crate::admission_key::REQUESTS_CONTROL,
                     crate::ops::LOCATOR_KEY_CONTROL,
+                    crate::ops::EARLIER_LOCATOR_KEYS_CONTROL,
                     crate::space_close::CONTROL,
                     crate::missed::QUESTION_CONTROL,
                     crate::missed::COPY_CONTROL,
@@ -1146,6 +1148,7 @@ pub(crate) fn check_mechanisms(
     let locator_control = match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) => {
             name == crate::ops::LOCATOR_KEY_CONTROL
+                || name == crate::ops::EARLIER_LOCATOR_KEYS_CONTROL
                 || crate::request_lifecycle::control_cites_locator(name, body)
         }
         _ => false,
@@ -1317,6 +1320,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
             if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
+                crate::probation::require_no_stranger(ctx, recipient)?;
             }
         }
     }
@@ -1362,6 +1366,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     }
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
+    }
+    if compose.payload.kind() != rtk_types::Kind::Control {
+        crate::gateway_inventory::before_sending(ctx, compose.space)?;
     }
     let (mut burn_class, lineage) = inherited_burn(ctx, &record, &mut compose)?;
     let made_of = crate::lineage::direct(ctx.tx, &compose)?;

@@ -60,6 +60,8 @@ pub struct CustodianConfig {
 }
 
 pub(crate) struct Inner {
+    #[cfg(feature = "test-support")]
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     #[cfg(feature = "adapter-reference")]
     pub test_read: std::sync::OnceLock<crate::adapter::twin_review::Review>,
     #[cfg(feature = "adapter-platform")]
@@ -259,6 +261,8 @@ impl Custodian {
                 advance_counter(counter_store.as_ref(), first)?;
                 durable.state.hold_to(&bounds)?;
                 let inner = Arc::new(Inner {
+                    #[cfg(feature = "test-support")]
+                    trace: Default::default(),
                     counter,
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
@@ -343,6 +347,8 @@ impl Custodian {
         let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let server_keys = std::sync::RwLock::new(durable.state.meta.server_keys.clone());
         let inner = Arc::new(Inner {
+            #[cfg(feature = "test-support")]
+            trace: Default::default(),
             counter,
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -463,6 +469,37 @@ impl Custodian {
             custodian.discard_closed_issuance().await?;
         }
         Ok(custodian)
+    }
+
+    /// The endpoint found itself restored at `at` (§4.6 step 2). A snapshot of the whole machine
+    /// brings this custodian's counter back with its store, so it sees nothing itself: every slice
+    /// it holds is discarded on the endpoint's word. Told again of the same restoration, it keeps
+    /// what it was given since.
+    pub async fn endpoint_restored(&self, at: Timestamp) -> Result<()> {
+        let told = |last: Option<Timestamp>| last.is_some_and(|last| last >= at);
+        if self
+            .read(|state, _| Ok(told(state.meta.endpoint_restored_at)))
+            .await?
+        {
+            return Ok(());
+        }
+        let keys = self.keys();
+        self.transact(|txn, _| {
+            if told(txn.meta().endpoint_restored_at) {
+                return Ok(());
+            }
+            for id in txn.handle_ids() {
+                if let Some(record) = txn.handle_mut(&id) {
+                    let me = keys.named_in(&record.bundle.policy);
+                    record.state.discard_restored_slices(me);
+                }
+            }
+            txn.meta_mut().endpoint_restored_at = Some(at);
+            Ok(())
+        })
+        .await?;
+        tracing::warn!("the endpoint was restored from an earlier state: discarded its slices");
+        Ok(())
     }
 
     /// §7.11 (the fingerprint register): a register rolled back below its anchored head is

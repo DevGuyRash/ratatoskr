@@ -901,16 +901,42 @@
   },
   {
     "name": "egress_refresh",
-    "description": "Refresh the member declaration at the current time and policy generation.",
+    "description": "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.",
     "inputSchema": {
       "$defs": {
-        "SpaceId": {
-          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
-        },
-        "SpaceRequest": {
+        "EgressRefreshRequest": {
           "additionalProperties": false,
+          "description": "Declare anew where the content of a space goes from this device. What runs here is read here.",
           "properties": {
+            "models": {
+              "description": "Who runs the models that read here, in the caller's own word: a provider's name, or `local`\nfor a model on this machine. An empty list says that no model reads here. Omit to keep what\nwas said before. The first declaration needs it, because this program cannot know it.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "org_attestations": {
+              "description": "What this device's organization signed with `rtkd org-root declaration`: one of them has to\ncover exactly what is declared here now. Later renewals carry it by themselves.",
+              "items": {
+                "$ref": "#/$defs/Rce"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
+            "secret_destination": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SecretDestinationDeclaration"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit."
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
@@ -919,12 +945,78 @@
             "space"
           ],
           "type": "object"
+        },
+        "OperatingParty": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SecretDestinationDeclaration": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "infrastructure": {
+              "$ref": "#/$defs/OperatingParty"
+            },
+            "operator": {
+              "$ref": "#/$defs/OperatingParty"
+            }
+          },
+          "required": [
+            "id",
+            "operator",
+            "infrastructure"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.egress.refresh/1:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
+      "description": "Declare anew where the content of a space goes from this device. What runs here is read here.",
       "properties": {
+        "models": {
+          "description": "Who runs the models that read here, in the caller's own word: a provider's name, or `local`\nfor a model on this machine. An empty list says that no model reads here. Omit to keep what\nwas said before. The first declaration needs it, because this program cannot know it.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "org_attestations": {
+          "description": "What this device's organization signed with `rtkd org-root declaration`: one of them has to\ncover exactly what is declared here now. Later renewals carry it by themselves.",
+          "items": {
+            "$ref": "#/$defs/Rce"
+          },
+          "maxItems": 256,
+          "type": "array"
+        },
+        "secret_destination": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretDestinationDeclaration"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit."
+        },
         "space": {
           "$ref": "#/$defs/SpaceId"
         }
@@ -32373,7 +32465,11 @@
           "description": "Start a call in a space; production availability is governed by call.sframe.",
           "properties": {
             "hidden_speaking": {
-              "type": "boolean"
+              "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -32397,8 +32493,7 @@
           },
           "required": [
             "space",
-            "thread",
-            "hidden_speaking"
+            "thread"
           ],
           "type": "object"
         },
@@ -32430,7 +32525,11 @@
       "description": "Start a call in a space; production availability is governed by call.sframe.",
       "properties": {
         "hidden_speaking": {
-          "type": "boolean"
+          "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -32454,8 +32553,7 @@
       },
       "required": [
         "space",
-        "thread",
-        "hidden_speaking"
+        "thread"
       ],
       "type": "object"
     },
@@ -34084,7 +34182,7 @@
   },
   {
     "name": "andon",
-    "description": "Pause, resume or force-close a scope with canonical control data.",
+    "description": "Pause new work or stop work that runs, or lift that again, in a space, of several members or of whoever holds a role now.",
     "inputSchema": {
       "$defs": {
         "AndonControl": {
@@ -34096,7 +34194,7 @@
         },
         "AndonRequest": {
           "additionalProperties": false,
-          "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
+          "description": "Pause new work or stop work that runs, or lift that again, for everybody named or nobody.",
           "properties": {
             "control": {
               "$ref": "#/$defs/AndonControl"
@@ -34105,7 +34203,7 @@
               "type": "boolean"
             },
             "scope": {
-              "$ref": "#/$defs/AndonScope"
+              "$ref": "#/$defs/AndonTarget"
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -34119,28 +34217,17 @@
           ],
           "type": "object"
         },
-        "AndonScope": {
+        "AndonTarget": {
+          "description": "Whom one andon command names. It holds single members: whoever gets the role later is not held.",
           "oneOf": [
             {
-              "enum": [
-                "space"
-              ],
+              "const": "space",
+              "description": "The whole space, whoever joins it later included.",
               "type": "string"
             },
             {
               "additionalProperties": false,
-              "properties": {
-                "thread": {
-                  "$ref": "#/$defs/ThreadId"
-                }
-              },
-              "required": [
-                "thread"
-              ],
-              "type": "object"
-            },
-            {
-              "additionalProperties": false,
+              "description": "One member.",
               "properties": {
                 "principal": {
                   "$ref": "#/$defs/PrincipalId"
@@ -34148,6 +34235,35 @@
               },
               "required": [
                 "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Several members, 256 at most.",
+              "properties": {
+                "principals": {
+                  "items": {
+                    "$ref": "#/$defs/PrincipalId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "principals"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Whoever holds this named role now.",
+              "properties": {
+                "role": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "role"
               ],
               "type": "object"
             }
@@ -34160,16 +34276,12 @@
         "SpaceId": {
           "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
-        },
-        "ThreadId": {
-          "pattern": "^thread:[a-z2-7]{25}[aeimquy4]$",
-          "type": "string"
         }
       },
       "$id": "urn:ratatoskr:cli.json.andon/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
+      "description": "Pause new work or stop work that runs, or lift that again, for everybody named or nobody.",
       "properties": {
         "control": {
           "$ref": "#/$defs/AndonControl"
@@ -34178,7 +34290,7 @@
           "type": "boolean"
         },
         "scope": {
-          "$ref": "#/$defs/AndonScope"
+          "$ref": "#/$defs/AndonTarget"
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -34198,7 +34310,7 @@
   },
   {
     "name": "andon_list",
-    "description": "List the andons in force in a space, with each scope's raised controls.",
+    "description": "List the andons in force in a space, with each scope's raised controls, and who got a stopped role later and is not held.",
     "inputSchema": {
       "$defs": {
         "SpaceId": {
@@ -34721,12 +34833,53 @@
               "additionalProperties": false,
               "description": "At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions\nend, nothing it sends is taken any more, and its credential is not renewed. What it already\nreceived stays with it.",
               "properties": {
+                "keep_principal": {
+                  "description": "Expel these agents only. The principal stays, because its owner recovered it.",
+                  "type": "boolean"
+                },
                 "principal": {
                   "$ref": "#/$defs/PrincipalId"
                 },
                 "step": {
                   "const": "expel",
                   "type": "string"
+                },
+                "stolen_since": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Timestamp"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "When the principal was stolen. The agents that came in through it since are expelled too."
+                },
+                "with_agents": {
+                  "description": "With all agents that came in through it, over all generations.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "step",
+                "principal"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "At the org's identity authority: end the probation of a member that came in through an\ninvitation link, or was added by one that did (§13.3).",
+              "properties": {
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "step": {
+                  "const": "end-probation",
+                  "type": "string"
+                },
+                "with_agents": {
+                  "description": "And that of all agents that came in through it, over all generations.",
+                  "type": "boolean"
                 }
               },
               "required": [
@@ -34806,6 +34959,10 @@
                     }
                   ],
                   "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+                },
+                "may_add_agents": {
+                  "description": "For an agent: whether it may add agents of its own later (§4.2).",
+                  "type": "boolean"
                 },
                 "principal": {
                   "$ref": "#/$defs/TicketPrincipal",
@@ -35361,6 +35518,12 @@
               "type": "object"
             }
           ]
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
         },
         "TransferId": {
           "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",

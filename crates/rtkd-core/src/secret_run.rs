@@ -1521,10 +1521,13 @@ pub(crate) mod implementation {
                 }
             };
             tokio::pin!(ended);
+            let stopped = binding.endpoint.execution_stopped([binding.record.space].into());
+            tokio::pin!(stopped);
             let (output, exit, refusals) = loop {
                 tokio::select! {
                     // A use that is under way is finished and recorded first.
                     () = &mut ended => return Err(Error::denied("the delegate has ended")),
+                    () = &mut stopped => return Err(Error::denied("work was stopped in the secret's space")),
                     _ = tokio::time::sleep_until(deadline) => return Err(Error::refused(Outcome::TimedOut, "tool run deadline")),
                     event = &mut pending => match event.map_err(|_| Error::refused(Outcome::Failed, "proxy event task"))?? {
                         ProxyEvent::Use(ready) => {

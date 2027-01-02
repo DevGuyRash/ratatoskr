@@ -541,16 +541,12 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         rtk_proto::tagged_digest("ratatoskr.secret.activate-import-and-grants", &policy).unwrap(),
     );
     let evidence = Some("creator controller grant evidence".to_owned());
-    for (rendered, channel) in [
-        (activation_only, CeremonyChannel::SeparateDevice),
-        (RenderedDigest([9; 32]), CeremonyChannel::SeparateDevice),
-        (digest, CeremonyChannel::HardwareAuthenticator),
-    ] {
+    for rendered in [activation_only, RenderedDigest([9; 32])] {
         let request = confirmed(
             &keys.confirming_device,
             fixture.confirming,
             rendered,
-            channel,
+            CeremonyChannel::SeparateDevice,
             CeremonyDecision::Confirm,
             now,
             &grants,
@@ -558,6 +554,33 @@ async fn ceremony_guards(fixture: &secret::Fixture, proposal: &rtk_proto::Propos
         assert_eq!(
             confirm_refusal(fixture, &request).await,
             (Outcome::CeremonyRequired, evidence.clone())
+        );
+    }
+    // The confirming device's signature cannot turn a shared shell into a separated
+    // decision. A touch cannot stand in for this controller grant either.
+    for channel in [
+        CeremonyChannel::SharedShell,
+        CeremonyChannel::HardwareAuthenticator(Box::new(rtk_proto::Presence {
+            key: rtk_proto::ControllerKeyId::from_bytes([1; 32]),
+            signature: rtk_proto::ControllerSignature::WebAuthn {
+                authenticator_data: vec![1],
+                client_data_json: vec![1],
+                signature: vec![1],
+            },
+        })),
+    ] {
+        let request = confirmed(
+            &keys.confirming_device,
+            fixture.confirming,
+            digest,
+            channel,
+            CeremonyDecision::Confirm,
+            now,
+            &grants,
+        );
+        assert_eq!(
+            confirm_refusal(fixture, &request).await.0,
+            Outcome::SeparationRequired
         );
     }
     // A declined decision, one dated before the proposal existed, or one dated in the future
@@ -638,6 +661,103 @@ async fn one_use_per_minute(backend: common::Backend) {
         run.output
     );
     assert!(scanner.scan(run.output.as_bytes()).is_empty());
+    assert_eq!(fixture.api.authorized(), 1);
+    // §2 P2. The ledger survives a restart. Merely inspecting it must never
+    // publish a service to the group or repeat the use.
+    fixture.restart(None).await;
+    let space = fixture.up.solo.space;
+    let args = serde_json::json!({"space":space}).to_string();
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "status", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let view: SpaceView = serde_json::from_value(answer["reply"]["result"].clone()).unwrap();
+    assert_eq!(view.secret_destination_check, None);
+    let [gap] = view.secret_destination_gaps.as_slice() else {
+        panic!("expected one private destination warning")
+    };
+    let origin = fixture.api.origin();
+    assert!(gap.contains(&origin) && !gap.contains(&handle.to_string()));
+    assert!(!view.label_text.contains(&origin));
+    let before = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(!before.declared_destinations.contains(&origin));
+    let (_, command) = gap.split_once("rtk egress refresh --args '").unwrap();
+    let (request, _) = command.split_once('\'').unwrap();
+    assert!(!request.contains(&origin));
+    assert!(serde_json::from_str::<EgressRefreshRequest>(request).is_err());
+    let mut input: serde_json::Value = serde_json::from_str(request).unwrap();
+    input["secret_destination"]["operator"] = "example-service".into();
+    input["secret_destination"]["infrastructure"] = "example-infrastructure".into();
+    let mut mixed = input.clone();
+    mixed["models"] = serde_json::json!([]);
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &mixed.to_string()], None)
+        .await;
+    assert!(!status.success(), "{answer}");
+    assert_eq!(answer["reply"]["outcome"], "malformed");
+
+    // State the models separately. Neither this nor a renewal may publish a private hint.
+    let (status, answer) = fixture
+        .daemon
+        .cli(
+            &[
+                "egress",
+                "declare",
+                "--space",
+                &space.to_string(),
+                "--model",
+                "local",
+            ],
+            None,
+        )
+        .await;
+    assert!(status.success(), "{answer}");
+    let stated = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(stated.declared_destinations.contains("local model"));
+    assert!(!stated.declared_destinations.contains(&origin));
+    let request = input.to_string();
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &request], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let after = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(after.declared_destinations.contains("local model"));
+    assert!(
+        after
+            .declared_destinations
+            .contains(&format!("secret-use destination \"{origin}\""))
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceGet>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(view.secret_destination_gaps.is_empty());
+    assert_eq!(view.secret_destination_check, None);
     assert_eq!(fixture.api.authorized(), 1);
     fixture.stop().await;
 }
@@ -1019,6 +1139,70 @@ async fn revoke_then_run(backend: common::Backend, used_first: bool) {
         usize::from(used_first),
         "a revoked secret is never used"
     );
+    fixture.stop().await;
+}
+
+/// §14.5: a tool that already runs with a secret ends once work is stopped in the secret's space,
+/// though it asks nothing that a gate could refuse, and no other starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_execution_ends_a_tool_that_runs_with_a_secret() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let space = fixture.up.solo.space;
+    fixture.grant_own_rights(space, &["andon"]).await;
+    let (handle, proposal) = fixture.import(&canary).await;
+    let confirmation = fixture.confirm(&proposal).await;
+    completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
+    let mount = format!("CREDENTIAL={handle}@{}", fixture.api.origin());
+    let pinned = fixture.api.origin();
+    let tool = "curl --fail --silent --show-error -H \"Authorization: Bearer $CREDENTIAL\" \"$1/resource\"; sleep 90";
+    let arguments = [
+        "run",
+        "--secret",
+        &mount,
+        "--",
+        "/usr/bin/sh",
+        "-c",
+        tool,
+        "tool",
+        &pinned,
+    ];
+    let stop = async {
+        while fixture.api.authorized() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let answer = fixture
+            .daemon
+            .call::<ops::Andon>(&AndonRequest {
+                space,
+                scope: AndonTarget::Space,
+                control: rtk_proto::AndonControl::StopExecution,
+                raised: true,
+            })
+            .await;
+        assert!(
+            matches!(
+                answer.reply,
+                Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+            ),
+            "{answer:?}"
+        );
+    };
+    let ((status, response), ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(fixture.daemon.cli(&arguments, None), stop)
+        })
+        .await
+        .expect("the tool ends long before it is done");
+    assert!(!status.success());
+    assert_eq!(response["reply"]["outcome"], "policy-denied", "{response}");
+    let (status, _) = fixture.daemon.cli(&arguments, None).await;
+    assert!(!status.success());
+    assert_eq!(fixture.api.authorized(), 1, "no tool runs after the stop");
     fixture.stop().await;
 }
 /// §7.11 scrubbing, §17.5 (the endpoint never receives a secret value): a pinned destination
@@ -3254,6 +3438,7 @@ async fn a_person_has_each_cloud_token_issued_with_a_key_in_custody() {
             }]);
         })
         .await;
+    let (issuer, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     let confirmation = fixture.confirm(&proposal).await;
     completed(fixture.daemon.call::<ops::Confirm>(&confirmation).await);
 
@@ -3262,6 +3447,50 @@ async fn a_person_has_each_cloud_token_issued_with_a_key_in_custody() {
     let asked = fixture.mint(key, 50).await;
     assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
     let (handle, proposal) = fixture.proposal(&asked).await;
+    // Test each grant separately. The ordinary mint here also asks for pass-through,
+    // which by itself would already send the person to a second device.
+    let (_, creation) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let mut mint = creation.unwrap();
+    mint.policy.uses = issuer.uses;
+    let mut top_up = mint.policy.clone();
+    top_up.budget.grown = Some(rtk_secrets::budget::Growth {
+        first: 2,
+        alone: 2,
+        seconded: 1,
+    });
+    for decision in [
+        rtk_codec::to_vec(&mint).unwrap(),
+        rtk_codec::to_vec(&top_up).unwrap(),
+    ] {
+        let supplied = rtk_proto::Proposal {
+            decision,
+            ..proposal.clone()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let shown = serde_json::json!({"proposal": Rce::new(&supplied).unwrap()});
+        std::fs::write(file.path(), shown.to_string()).unwrap();
+        let (_, answer) = fixture
+            .daemon
+            .cli(
+                &[
+                    "confirm",
+                    &proposal.id.to_string(),
+                    "--security-key",
+                    "--proposal-file",
+                    file.path().to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(
+            answer["reply"]["outcome"], "separation-required",
+            "{answer}"
+        );
+        assert!(
+            answer.to_string().contains("rtkd device confirm"),
+            "{answer}"
+        );
+    }
     // The grants of the new secret's own uses are not a decision to issue it.
     let grants = fixture.grants(&proposal);
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();

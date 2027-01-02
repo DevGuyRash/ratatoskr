@@ -296,6 +296,7 @@ impl DispatchContext {
             token: token.id(),
             frontend: None,
             administrator: false,
+            person: false,
         };
         let result =
             dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
@@ -499,6 +500,12 @@ fn plainly(outcome: &Outcome) -> &'static str {
         }
         Outcome::CapabilityAbsent => {
             "Check this build and the selected session with the operator. Verify that the needed driver is installed and its evidence available."
+        }
+        Outcome::JournalUnavailable => {
+            "The server or this device cannot record this decision now, so it was not carried out. `rtk daemon status` shows under `server_restricted` whether the server refuses everything of the kind until its operator acts. Otherwise repeat it in a minute with the same key."
+        }
+        Outcome::BrokerRecordRegressed => {
+            "The server's record is older than what this device or another member saw. Work with outside effects stops until a person decides: read `rtk space recovery` for the space, and ask whoever runs the server whether it was restored."
         }
         Outcome::CeremonyRequired => {
             "Give the proposal ID to the named human approver for confirmation on their own device. Resume the original operation with that proposal where requested."
@@ -1027,6 +1034,7 @@ async fn dispatch_scoped(
         }
         error
     });
+    let result = on_probation(result, joins.endpoint.as_ref()).await;
     if operation != Preflight {
         joins.resume_joins().await;
     }
@@ -1045,6 +1053,52 @@ async fn dispatch_scoped(
             .needs_controller(principal, message::REPLIES_STOPPED);
     }
     result
+}
+
+/// Where a refusal can come from this principal's own probation, say so and who ends it (§13.3).
+async fn on_probation(
+    result: Result<Value>,
+    runtime: Option<&Arc<EndpointRuntime>>,
+) -> Result<Value> {
+    let limits = |outcome: &Outcome| {
+        matches!(
+            outcome,
+            Outcome::PolicyDenied | Outcome::WakeDenied { .. } | Outcome::Overloaded
+        )
+    };
+    let refused = match &result {
+        Err(Error::Refused { outcome, .. } | Error::Explained { outcome, .. }) => limits(outcome),
+        Err(_) => false,
+        Ok(answer) => [
+            &answer["reply"]["outcome"],
+            &answer["reply"]["result"]["wake_outcome"],
+        ]
+        .into_iter()
+        .filter_map(|said| serde_json::from_value(said.clone()).ok())
+        .any(|said| limits(&said)),
+    };
+    let Some(runtime) = runtime.filter(|_| refused) else {
+        return result;
+    };
+    let Ok(Some(own)) = runtime.endpoint().own_probation().await else {
+        return result;
+    };
+    let own = own.to_string();
+    let with = |said: Option<&str>| match said {
+        Some(said) if said.contains(&own) => said.to_owned(),
+        Some(said) => format!("{said} {own}"),
+        None => own.clone(),
+    };
+    match result {
+        Err(error) => Err(Error::Explained {
+            outcome: error.outcome(),
+            reason: with(error.reason()),
+        }),
+        Ok(mut answer) => {
+            answer["reply"]["reason"] = with(answer["reply"]["reason"].as_str()).into();
+            Ok(answer)
+        }
+    }
 }
 
 fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_types::SpaceId>) {
@@ -1139,6 +1193,8 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        secret_destination_gaps: Vec::new(),
+        secret_destination_check: None,
         handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
             principal: change.principal, from: change.from.clone(), to: change.to.clone(),
             initiator: change.initiator.clone(), at: change.at,
@@ -1149,7 +1205,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
             since: row.since.0,
             join_notice: row.join_notice.clone(),
             comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
-            principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
+            principal: row.principal, agent_of: row.agent_of, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
             declared_custody: row.declared_custody,
             secret_custody: row.declared_custody
@@ -1182,6 +1238,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         } else {
             "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, it asks a member who may invite to let it in again, and its agents go on once a second member confirms the state. If it knew of a stop that it is no longer told of, that also ends when somebody who may do so lifts the stop once more. If nobody can let it in, agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
+        undeclared: None,
         verification: verification_view(info),
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),

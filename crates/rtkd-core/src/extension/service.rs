@@ -336,26 +336,13 @@ impl Extensions {
         client: &BrokerClient,
         instance: &Instance,
         added: &[Destination],
-        keeps_state: bool,
     ) -> Result<()> {
         let _declaring = self.declaring.lock().await;
         self.update(endpoint, instance.space, instance.id, |state| {
             state.declared = merged(&state.declared, added)
         })
         .await?;
-        declare(
-            endpoint,
-            client,
-            instance.space,
-            &[],
-            added,
-            // State is where a module keeps the plaintext that it receives.
-            added
-                .iter()
-                .find(|d| keeps_state && d.kind == DestinationKind::PlaintextExtension)
-                .map(|d| d.id),
-        )
-        .await
+        declare(endpoint, client, instance.space, &[], added).await
     }
 
     /// What the other instances of this endpoint in `space` declare, from their records. A
@@ -409,7 +396,7 @@ impl Extensions {
             })
             .collect();
         if !retire.is_empty() {
-            declare(endpoint, client, space, &retire, &[], None).await?;
+            declare(endpoint, client, space, &retire, &[]).await?;
         }
         self.update(endpoint, space, id, |state| state.declared = keep.to_vec())
             .await
@@ -578,14 +565,8 @@ impl Extensions {
             state.module_hash = Some(pinned.pin)
         })
         .await?;
-        self.declare_added(
-            endpoint,
-            client,
-            instance,
-            &added,
-            pinned.package.manifest.state.is_some(),
-        )
-        .await?;
+        self.declare_added(endpoint, client, instance, &added)
+            .await?;
         // What an earlier incarnation declared and this module does not is retired now.
         self.settle(endpoint, client, space, instance.id, &added)
             .await?;
@@ -1302,14 +1283,8 @@ impl Extensions {
         // Declared before the new module can hold the capability that needs declaring, and kept
         // beside the old module's: the old generation is still running, and may still receive
         // plaintext and export logs, until the swap has activated and its requests have ended.
-        self.declare_added(
-            endpoint,
-            client,
-            &instance,
-            &new_destinations,
-            candidate.package.manifest.state.is_some(),
-        )
-        .await?;
+        self.declare_added(endpoint, client, &instance, &new_destinations)
+            .await?;
         // Validated and declared. From here no new request may start under the generation being
         // replaced (§16.5 step 2); the guard lets them start again however this ends.
         let _resume = self.quiesce(&instance).await;
@@ -1827,6 +1802,17 @@ impl Extensions {
         answer
     }
 
+    /// What that system shows of the effect whose key `permit` carries, for the runner that is
+    /// deciding whether to make the call again. Nothing is resumed here.
+    #[cfg(feature = "notify")]
+    pub(crate) async fn shown_by_key(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Looked {
+        looked_up(self, operation, permit).await
+    }
+
     /// The caller already holds the original request lock. Never enter
     /// continuation or issue a new permit under an appointment.
     pub(crate) async fn original_receipt(
@@ -1966,14 +1952,12 @@ async fn declare(
     space: SpaceId,
     removed: &[Destination],
     added: &[Destination],
-    persisting: Option<rtk_labels::inventory::DestinationId>,
 ) -> Result<()> {
     let outbox = endpoint
         .update_egress_destinations(
             space,
             removed.iter().map(|d| d.id).collect(),
             added.to_vec(),
-            persisting,
         )
         .await
         .map_err(domain)?;

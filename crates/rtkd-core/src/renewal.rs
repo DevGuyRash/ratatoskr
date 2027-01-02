@@ -124,6 +124,7 @@ pub async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
         .into_iter()
         .chain(review)
         .chain(crate::appeal::notices(runtime).await)
+        .chain(crate::appeal::waiting(runtime).await)
         .collect()
 }
 

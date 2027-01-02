@@ -2060,6 +2060,12 @@ fn normative_catalogs_and_status_registries_are_complete() {
             .iter()
             .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
     );
+    // §3.3: a push provider isn't the host, and learns something all the same.
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("Push providers") && entry.contains("when"))
+    );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(

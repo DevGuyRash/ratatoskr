@@ -213,6 +213,17 @@ pub enum Step {
         #[arg(long)]
         latest: PathBuf,
     },
+    /// Check that two release records prove a witness co-signed contradicting heads of one log.
+    /// It prints the witness's record if they do, and fails otherwise.
+    ProveEquivocation {
+        /// The record of that witness, as `rtkd witness-configure` printed it.
+        #[arg(long)]
+        witness: PathBuf,
+        #[arg(long)]
+        first: PathBuf,
+        #[arg(long)]
+        second: PathBuf,
+    },
     /// Add your signature to a review, and print it for the next signer.
     SignReview {
         #[arg(long)]
@@ -529,6 +540,11 @@ pub fn run(step: Step) -> Result<()> {
             &first,
             &latest,
         )?),
+        Step::ProveEquivocation {
+            witness,
+            first,
+            second,
+        } => print(&desk::prove_equivocation(read(&witness)?, &first, &second)?),
         Step::SignReview {
             state_dir,
             channel,

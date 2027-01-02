@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rtk_mls::Group;
-use rtk_policy::{Boundary, ConsentResult, OperationRequest, verify_capability};
+use rtk_policy::{Boundary, ConsentResult, OperationRequest, verify_capability_within};
 use rtk_proto::{
     AdmissionChecked, BurnNotice, ConsentApplied, Deliver, Denial, DeviceCertificate, HeaderHonest,
     Issuer, Opened, OperationClasses, Payload, Receipt, ReceiptKind, ReceiptSubject,
@@ -1024,7 +1024,7 @@ pub(crate) fn operation_authority_constraints(
     // The authenticated sender (or the proxy's signed attribution) fixes the presenting
     // key. Only the token's own delegation proofs may extend its set of holders (§4.10).
     let issuer = crate::capability::issuer(ctx, record, &token)?;
-    let verification = verify_capability(
+    let verification = verify_capability_within(
         registry,
         &token,
         issuer.root,
@@ -1034,6 +1034,7 @@ pub(crate) fn operation_authority_constraints(
         holder.to_bytes(),
         &revoked,
         revocation_as_of,
+        ctx.bounds()?.revocation_feed_freshness(),
     )
     .map_err(|error| error.outcome())?;
     crate::capability::require_lifetime(
@@ -3036,7 +3037,7 @@ fn foreign_delivery(
         } else {
             record.policy.policy.min_label
         };
-        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
+        crate::endpoint::with_space_mls_judged(ctx, space_id, |ctx, p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, frame, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
@@ -3067,9 +3068,8 @@ fn foreign_delivery(
                         .collect::<std::collections::BTreeSet<_>>()
                         .len() as u64;
                     let consents = space::process_commit(
-                        tx,
+                        ctx,
                         (now, at),
-                        &inner.trust,
                         (record, label),
                         header.statement.policy_generation,
                         &before,

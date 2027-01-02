@@ -105,6 +105,7 @@ fn named(name: &str) -> SystemInstaller {
         root: "/image".into(),
         container: false,
         operator: Some("owner".into()),
+        person: None,
         executable: Some(at("")),
         release: Some(at(".release")),
         conformance: Some(at(".conformance")),

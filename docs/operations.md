@@ -188,9 +188,20 @@ An agent checks peer destinations against `approved_destinations` in the operato
 
 ### Limit admission across your organization
 
-Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. This build includes local diagnostics in a published declaration, so review that ID too. An organization co-signing the declaration must include it before signing and declare disk persistence for development logs. A declaration describes what the member says it does. It cannot prove that no other destination exists.
+Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. This build includes local diagnostics in a published declaration, so review that ID too. A declaration describes what the member says it does. It cannot prove that no other destination exists.
 
 Publish a higher generation to replace a list. Removing the file does not clear a restriction an endpoint has installed. Re-sign with the current root after a rotation.
+
+### Sign what a managed device declares
+
+A member's declaration is their own word. If your organization controls the configuration of the device and the agent on it runs confined, your organization can sign the declaration. The members then read "locally-enforced" beside that device.
+
+1. In the device's `daemon.toml`, give the agent a `command` and a `workspace`, leave `confined` at its default, and set neither `terminal` nor `file_drop`. Every other agent of the same account needs the same. A Linux user install then publishes class X2 for the device within about two minutes.
+2. On the device, run `rtk egress declare --space SPACE --model PROVIDER` and take `egress_declarations[].declaration` of this device from `rtk --json space inventory --args '{"space":"SPACE"}'`.
+3. On the stopped founding installation run `rtkd org-root declaration --state-dir STATE --out SIGNED DECLARATION...`. The signature counts for 7 days, or as many as you name with `--days`, 30 at most. For an offline root use `--key-dir KEYS` and supply the org trust as for certification. You can give the declarations of several devices and spaces at once. Compare the devices and the destinations before you confirm.
+4. On the device, run `rtk egress declare --space SPACE --signed SIGNED` for each space. A refusal gives the reason. Where the reply has a `next_step`, the declaration is out but the signature does not count yet, because the device does not say that its agents run confined.
+
+The device renews the declaration under this signature by itself while it says the same. **You cannot take a signature back.** Only its end or a new root stops it, also when the device leaves your management, so keep it short. Sign again before it ends, after the root was rotated, and whenever the device is to declare something else. Until then the room reads "declared" and why: the signature expired, the device declares something else, the organization has another key, or the device's agents are not known to run confined. If a program outside confinement ever acted as one of the agents, start it confined again and give the custodian a new key with `rtk custodian rotate`. The signature shows that your organization vouches for the device. Nobody outside can verify that content goes nowhere else.
 
 ### Review agent consent
 
@@ -211,16 +222,27 @@ A stranger’s direct introduction waits in `rtk airlock list` even after a gene
 
 Run these commands in the directory the agent works in. Check for a warning at enrollment. If it wrote `.ratatoskr/identity`, `rtk` refuses to act as another agent here or below. If it failed, name the state directory with `--state-dir DIR`.
 
-For a further agent on the same machine use another invitation and another directory. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
+For a further agent on the same machine use another directory. If your daemon runs on the server, `rtk up --agent NAME` needs no invitation: the machine's first agent or person asks for the ticket as the new agent's parent. By default people may do this, and an agent only if it came in with an invitation made with `rtk enroll --issue-ticket --may-add-agents`. An expelled member may not. `rtk enroll --issue-ticket` on that machine does the same for an agent on another one. Everybody sees whose agent it is. If you run a separate identity authority, use an invitation or a device code. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
+
+You decide who may do this with `[agent-tickets]` in the `daemon.toml` of your operator daemon. The values below are the defaults. `from` can also be `people` or `operator`, which leaves it to you alone. A member and everybody who came in through it, over all generations, count together: `per-day` is how many invitations they get in 24 hours and `live` how many agents they have at once, invitations not yet used included. Restart the daemon after a change.
+
+```toml
+[agent-tickets]
+from = "people-and-allowed-agents"
+per-day = 16
+live = 64
+```
 
 ```sh
-rtk up --agent NAME --ticket @invitation
+rtk up --agent NAME                        # or, with an invitation: --ticket @invitation
 rtk --agent NAME consent review
 ```
 
 A fresh briefing lists the handles in the agent’s custody and the use names and classes for their current generation, including gifts accepted from others. It never includes secret values.
 
 For a running agent that accepts interrupts, a message with an `interrupt` wake asks for a cooperative stop. Ordinary mail gives the agent 30 seconds from broker delivery. Use `rtk interrupt` to specify a deadline and reason. A grant alone does not prove a stop. Check the recipient’s report against the returned message reference. A missed deadline means no timely answer was observed.
+
+A member with the `andon` right stops work without the agent’s cooperation, in a whole space or of single members there: `rtk andon --args '{"space":"SPACE","scope":"space","control":"stop-execution","raised":true}'`. For one member, give `{"principal":"ID"}` as the scope, for several `{"principals":["ID","ID"]}`, and for whoever holds a role now `{"role":"NAME"}`. The answer names everybody it was sent out for. Whoever gets the role later is not held: `rtk andon ls` on the same device names them under `joined_later`, and the same command again holds them too. With `"raised":false` you lift it. For a role, the device that raised it lifts it also for those who left the role since, and leaves whoever was held one by one before. Another device lifts it for whoever holds the role then. `pause-dispatch` starts nothing new and lets running work go on. `stop-execution` also refuses the next tool call and every use of a secret, and each device that hears of it ends the commands that its daemon started for a wake from that space, confined delegates' programs there, a harness in the daemon's terminal that has work from there, and tool runs with a secret of that space. A wake whose command was ended comes again after both controls are lifted. What was already written into a terminal does not come again. A program that you started yourself keeps running, and what it asks of the daemon is refused.
 
 In a native Rust runtime, keep driving `Endpoint::next_dispatch` alongside the work. Wrap each non-cancellable model or tool future in `Endpoint::native_call`. A pending interrupt stops the next call with `policy-denied` before its future runs and queues a safe-point report. If a call is already running, the SDK reports that it cannot guarantee a stop and lets the call finish. The SDK also checks at tool authorization and around the effect runner. A runtime with its own cooperative cancellation can use the explicit safety controls instead.
 
@@ -281,9 +303,34 @@ Use `rtk airlock list` to find a dispatch request or secret offer waiting for yo
 
 **A decision in a shell that your agents share.** A program of your account can type what you type, so a shell on a computer with agents is never the channel on which a human ceremony is completed (PRD §20.1, §25 B3). `rtk confirm PROPOSAL --code CODE` still records your answer there, as a decision made "without a separated confirmation". You read that before the code, and the receipt says it again. It counts only where nothing asks for a ceremony, such as a first contact or a space that was created `--without-separation`. Everything else answers `separation-required`, and no space and no organization can change that for an approval that needs a person. For a separate confirmation run `rtk enroll --add-device` here and `rtkd device join` on another machine of yours, and answer with `rtkd device confirm` there. On an installed service, and where the answer belongs to the controllers or to whoever holds the recovery code, the shell offers no code at all.
 
+**Deciding with a security key.** With one computer and a FIDO2 security key, run `rtk enroll --security-key`. It needs libfido2's programs, and the key asks for its PIN and a touch. The key becomes your controller in place of the daemon's own keys. Answer a proposal with `rtk confirm PROPOSAL --security-key`: you read the decision in its fixed wording, and the touch signs the digest of exactly that text. Every endpoint checks the signature against your controllers. Add `--decline` to refuse.
+
+A touch proves that somebody was there. It does not prove what they read (PRD §25 B3), so what it counts for depends on where your agents run:
+
+- **Your agents run under your account.** The touch is recorded as made "without a separated confirmation", with the addition that somebody was present. An approval that needs a person answers `separation-required`.
+- **Your agents run under another account of a system installation.** As root, install with `rtkd install --system --operator AGENTS --person YOU`, where `AGENTS` is the account your agents use and `YOU` is your own. The installed custodian then signs that no agent reaches your session, and your touch counts as separate from your agents (CC-2). It takes that back when the agents' account joins an administrative group (`root`, `wheel`, `sudo`, `admin`, `docker` or `lxd`) or when both are one account. The installer offers this on Linux, macOS and FreeBSD. Windows and container images refuse `--person`. Use a second device there.
+
+What remains: a program that controls the screen you read can show one thing and have you sign another. Touch the key only in your own session, never when something in your agents' account asks for it. Anybody who administers the computer can change what every account sees. Where you share an account with your agents, one of them could enroll a key of its own before you do, because Ratatoskr does not check who made a key. Compare `rtk controller get` with your key after enrolling.
+
+What a touch cannot do anywhere:
+
+- **Show a stored secret.** Every program of this computer could read the screen. Run `rtkd device reveal` on another device of yours.
+- **Sign a controller grant.** Passing a secret through to an agent, making a high-value write that requires a grant, issuing a cloud token with a held key and increasing a use count enough to need a second signature all require a controller grant. Give the proposal to `rtkd device confirm` on a separate device.
+- **Approve an agent that enrolls by device code.** `rtk enroll --approve-device-code` signs on the device where it runs, and that has to be one without agents.
+
+Where a touch counts as CC-2, it also activates a secret and answers a review of your organization. For a proposal that reached you as a file, run `rtk confirm PROPOSAL --security-key --proposal-file FILE` and send back the confirmation it prints.
+
+Enroll a second key too, by running the command again with that key plugged in. If you lose one, `rtk enroll --security-key --lost-key KEY` puts a new one in its place, with `KEY` as `rtk controller get` names it. One key signing alone waits for the 72-hour objection period. If your only key is lost, your recovery code makes a device of yours decide in its place: start with `rtk enroll --recover-device` and follow [the steps](../crates/rtkd-core/README.md#replacing-the-device-that-decides-for-you). If this computer is lost as well, [come back on a new one](../crates/rtkd-core/README.md#recovering-after-losing-every-device) with the code first. A device that decides beside your keys spares you both: [link one](../crates/rtkd-core/README.md#second-device) with `rtk enroll --add-device`. The role of a key ends after 90 days. Run `rtk enroll --security-key` before that to renew it.
+
 A program that wants a decision of the controllers, such as a change of the controller set, a bridge opt-in or wider consent, gives the operation the unsigned statement: `rtk controller change --args '{"statement":{"principal":"PRINCIPAL","body":{…}}}'`. It gets `ceremony-required` with a proposal ID. Pass the quoted proposal string from `rtk proposal get` to `rtkd device sign` on the device that holds the controller keys, read the statement there, and hand what it prints to the same command. The proposal lapses with what it would allow, or after seven days where the statement names no end. Until then nobody hurries you: the device waits for your answer as long as the decision is open.
 
+In `rtkd device sign`, the controller signs the typed statement. For private consent it signs a commitment that binds the rule you read while keeping that rule out of the journal. The `digest` shown here is a local fingerprint of the statement including any private opening. The fingerprint, device ID and prompt code are local information. In `rtkd device confirm`, the device signs a confirmation that includes the digest of the rendered decision.
+
 When an organization-managed agent answers an E3 or high-authority question with `rtk approval decide`, an approval first returns `ceremony-required`. Read the typed proposal, including its scope, arguments and expiry. On a deciding device for that principal, pass the quoted proposal string from `rtk proposal get` to `rtkd device sign`. Submit the signed statement with `rtk consent answer --args @FILE`. Two distinct current controller keys can authorize immediately. With one, wait for the 72-hour objection period and a complete journal sync. A timely objection stops the approval. Repeat the same decision before the proposal and request expire. A registry requirement for a human still needs an eligible person's ceremony.
+
+Read `identity_alerts` in `rtk daemon status` or run `rtk device alerts`. Check unexpected devices, keys and changes with your other devices over a separate channel. Use `rtk device accept-alerts` only for changes you recognize. If the key log gave people different histories, compare the roots and alert the members and the organization outside this server.
+
+In the same status, a `statement-objection` entry in `expiring` gives the deadline for stopping a signed decision, such as a controller change, a role binding or a reveal. If you did not authorize it and the controller set has only one key, give the proposal ID to the identity authority immediately. Only that authority can veto it. For a set with more than one key, follow the entry’s `rtk controller object` command on an active device of that principal. The server must record the objection before the deadline. If the window has lapsed while the decision still appears pending, reconnect and check `rtk security controller`. This device has yet to learn whether the server recorded an objection in time.
 
 After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
 
@@ -534,23 +581,33 @@ From then on the server takes nothing from this member any more and gives them n
 
 **In their spaces** the daemon of any member removes them by itself, within minutes of being online, also where that member may remove nobody else, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. That holds for the only administrator of a space too. Nobody administers it afterwards, so open a new one where you want to invite people. A direct space with them has nobody left on the other side, and `rtk dm` opens a new one once they are back. The same happens to a device that its owner revokes with `rtk device revoke`.
 
-**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. To see whom you can remove, run this on the server.
+**Every agent is a member of its own.** Expelling a person does not expel their agents, but the answer names those that came in through them. With `--with-agents` they go in the same step. If the person was robbed and has recovered, `--expel principal:… --stolen-within 3d --keep-principal` expels only the agents that came in through them in the last three days. Without `--keep-principal` the person goes too. Expel agents you invited yourself one by one, and cancel invitations you gave that person and nobody has used. To see whom you can remove, run this on the server.
 
 ```sh
 rtk --state-dir /srv/ratatoskr/server/operator org-root members
 ```
 
-For a separate identity authority use `rtkd org-root members` instead. On a server initialized with `rtkd server init`, only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator reads the journals and waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
+For a separate identity authority use `rtkd org-root members` instead, and `rtkd org-root revoke` with `--with-agents` or `--stolen-within`. With `--device` only that device and those agents go. On a server initialized with `rtkd server init`, only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator reads the journals and waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
 
 The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"CURSOR"}'`, substituting the entire returned cursor. If membership changed, discard the earlier pages and start again without a cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
 
+**Whoever came in through a link is on probation,** and so is every agent they add. They can work with your organization, at a quarter of the usual rates. They cannot introduce themselves to people of another organization or give them a secret, be listed, or attach a bridge. `rtk status` tells them so, and so does each refusal that can come from it. The list of members shows since when. It does not end by itself: a link in the wrong hands would only have to wait. Once you know who it is, end it on the server and confirm on your second device. The agents stay on probation unless you add `--with-agents`.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator enroll --end-probation principal:…
+```
+
+For a separate identity authority use `rtkd org-root end-probation --principal principal:…`. The member's server follows within a minute. Nobody can end it for a principal that was expelled.
+
 ## Share a file by link
+
+Run `rtk security link LINK` to check who can open a link, its expiry and its use limit. If the sequencer is unreachable, the device that created the link can still show its committed declaration. Empty `live`, `fetches` and `redemptions` mean unknown. Someone may still be able to open the link. Check again when connected.
 
 Run `rtk paste < original.bin` and share the full URL privately. The part after `#` contains the key. With the broker’s trust information installed, run `rtk open "$URL" > received.bin` or `rtk link open "$URL" > received.bin`. Both write the exact paste bytes without adding a newline. Check the exit status before using the file. For a paste created with `--once`, add `--redeem` when opening and make sure the destination is writable first. Redemption can succeed even if saving the file fails.
 
 On a repeatable read, the `Ratatoskr-Link` response header names the level, verb and retrieval mode and explains how to read the object. To see it, use `curl -D - -o box "$PUBLIC_URL"` with the public URL without its fragment. The body stays suitable for local decryption. An L3 view requires the bearer header and returns plaintext visible to the gateway.
 
-Pastes count toward both your link creation limit and your organization’s limit. If you enrolled through a link, the broker gives you a smaller share until your identity authority signs a later status lifting probation. The hourly quota resets independently. An `overloaded` refusal gives you no URL.
+Pastes count toward both your link creation limit and your organization’s limit. If you enrolled through a link, you get a smaller share until your operator ends your probation. The hourly quota resets independently. An `overloaded` refusal gives you no URL.
 
 ## Keep the server
 
@@ -619,6 +676,8 @@ Restore the primary with its messages and encrypted file registers together. Res
 ### Check a device after restoring a backup
 
 Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
+
+If `server_restricted` is there, the server was restored or lost part of its journals and refuses what that sentence names, until its operator [restores or resumes it](#come-back-after-the-disk-is-lost) or [accepts the loss](#back-up). Members’ devices hear this from the server once a minute.
 
 When `regressed` is true, the server has lost device history. Work with outside effects stops. Check with the server operator before accepting the loss. Read `rtk space recovery --args '{"space":"SPACE"}'`, then use `rtk space recover --args '{"step":"acknowledge-regression"}'` and review the proposal with `rtk confirm`. Reconnect with `rtk up`.
 
@@ -864,7 +923,7 @@ The authority service uses absolute paths. Custodians sharing a PostgreSQL datab
 
 The broker compares the identities of the two clusters and reads whether commits wait for a quorum. If the journals are in the primary's own cluster, or commits there wait for nobody, it serves and warns at each start: after a restore of the database such journals prove nothing, and work with outside effects stays closed. It cannot see whether two clusters share a disk, a password or a backup repository. That is yours to keep apart.
 
-**Each of the two clusters** (PRD §25 C3): three PostgreSQL 17 or 18 nodes in three failure domains, one primary and two synchronous standbys, with data checksums.
+**Each of the two clusters** (PRD §25 C3): three PostgreSQL 17 or 18 nodes in three failure domains, one primary and two synchronous standbys, with data checksums. Leave `fsync` and `full_page_writes` on. If either is off, the broker warns at startup. On a primary, even one without replicas, `/v1/status` reports “acknowledged writes may be lost on a crash” and the broker refuses E1. A journal server with either setting off cannot qualify as independent. The broker cannot see the standbys’ settings or detect a disk that reports a write as done before it is.
 
 - *Patroni 4 or newer* over three etcd members: `synchronous_mode: quorum`, `synchronous_mode_strict: true` and `synchronous_node_count: 1` in the dynamic configuration, `synchronous_commit: on` among its PostgreSQL parameters, and `mode: required` in the `watchdog` section of each node. Patroni then keeps `synchronous_standby_names` at `ANY 1 (…)`. In strict mode writes wait while no standby is there. Without it Patroni would let them through unreplicated.
 - *CloudNativePG* on Kubernetes: `instances: 3`, and under `postgresql.synchronous` the values `method: any`, `number: 1` and `dataDurability: required`. The value `preferred` lets commits through without a standby and does not qualify.
@@ -1076,7 +1135,7 @@ After the payer receives the worker's fenced result, use `SettleSpace { space, r
 
 The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.
 
-Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model on a ledger. Set `model.adapter` to `openai` or `anthropic` and `model.model` to the exact identifier pinned by the secret policy. Set `limits.max_input` to the adapter conversation limit (262144 bytes), `limits.max_output` to the largest allowed token request, `provider_output_cap` to true and `tool_cost` to zero for generation. Supply a versioned `PriceTable` in integer units per token. Increase the version to change a tariff. The binding shown by `rtk budget binding` keeps the model and prices used for that reservation. The separate `Prices` command only prices standalone reservations. Strict bindings reject missing prices, missing limits, arithmetic overflow and open-ended charges with `budget-unboundable`.
+Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model on a ledger. Set `model.adapter` to `openai` or `anthropic` and `model.model` to the exact identifier pinned by the secret policy. Set `limits.max_input` to the adapter conversation limit (262144 bytes), `limits.max_output` to the largest allowed token request, `provider_output_cap` to true and `tool_cost` to zero for generation. Supply a versioned `PriceTable` in integer units per token. Where the provider charges more for a long prompt, state the higher price. Increase the version to change a tariff. The binding shown by `rtk budget binding` keeps the model and prices used for that reservation. The separate `Prices` command only prices standalone reservations. Strict bindings reject missing prices, missing limits, arithmetic overflow and open-ended charges with `budget-unboundable`.
 
 To permit a particular unpriced model, create a controlled ledger with `BudgetMode::Advisory` and bind that model with `prices: None`. The result says `advisory, no bound`. The provider limit, concurrent slot, cancellation and dispute handling still apply. A zero monetary debit here means there is no conversion to currency. It does not mean generation was free. A missing model binding is always refused.
 
@@ -1140,6 +1199,10 @@ A broker observation of a link redemption gives the time and coarse IP class. It
 
 Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
 
+As the device owner, run `rtk egress status --args '{"space":"SPACE"}'` or look at `rtk space get` for that space. The private `secret_destination_gaps` list shows destinations in your use ledger missing from this device’s declaration, including uses charged before a reply was lost. If `secret_destination_check` gives a reason the check failed, the list is inconclusive. Checking does not publish anything or restrict use. A declaration can hold 64 destinations. If the ledger has more, you see a warning and the 65 most recent distinct destinations are checked.
+
+If this device has never declared in the space, first run `rtk egress declare --space SPACE --model PROVIDER`. Use `local` for a model on this machine or `none` if no model reads here. To share a listed destination with the space, review the name and fill in the two empty fields in its `rtk egress refresh` command. Give the party operating the destination and the party providing its infrastructure. The command identifies the destination by a local reference. Submit model changes and organization signatures separately. The device keeps the destination in later renewals, names it separately from its custodian and applies the space’s usual checks for new destinations.
+
 The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.
 
 A definite refusal or a reconciler’s confirmation of non-delivery leaves an audit record. Neither counts as an exposure.
@@ -1152,7 +1215,7 @@ A gateway waits for the broker to journal each delegate or L3 read before return
 
 Run `rtk request cancel --args '{"space":"SPACE","request":"REQUEST","reason":"REASON"}'` or cancel the budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
 
-The supplied Chat Completions and Messages adapters default to a complete reply. Set `stream` to true in the sealed conversation to request a provider event stream. The custodian caps output with `max_tokens`, limits the entire response to 512 KiB, and only releases the text after final usage and the stream terminator arrive. An incomplete stream or reported overrun releases no partial output and leaves the charge disputed. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
+The supplied Chat Completions and Messages adapters default to a complete reply. Set `stream` to true in the sealed conversation to request a provider event stream. The custodian caps output with the provider’s own limit (`max_completion_tokens` for `openai`, `max_tokens` for `anthropic`), which also covers what a model thinks before it answers, limits the entire response to 512 KiB, and only releases the text after final usage and the stream terminator arrive. An incomplete stream or reported overrun releases no partial output and leaves the charge disputed. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
 
 Run `rtk --json safety get --args '{"space":"SPACE","request":"REQUEST"}'`. Decode `reply.result` from base64, then read the RCE bytes as `rtk_delivery::SafetyView`. For a cancelled request it reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
 
@@ -1228,6 +1291,8 @@ On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","gener
 
 ## Ending a shared credential
 
+Run `rtk security secret HANDLE` to check the custodian’s class, use restrictions and remaining budget. For a carrier the answer describes the sealed S1 envelope. Ask the recipient about its use. For a custodian the `echoed` warning covers the whole history here, including uses beyond the first page. If the custodian recorded an echo, rotate the value at its source. To read more, run `rtk explain secret HANDLE@SEQUENCE` with `ledger_next` as the sequence. Continue with each result’s `detail.observed.ledger_next` until it is null.
+
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
 
 ## Have a cloud provider issue a token
@@ -1264,7 +1329,7 @@ Without a `settlement_url`, the exchange stays in `rtk reconcile`. Look through 
 
 ## Run a shared Shlink server
 
-Use a [listed Shlink release](../crates/rtk-links/README.md#shared-shlink-releases) on every replica. Publish the HTTPS origin and TLS public key pin. Issue each person a separate author-only key and follow the [custodian setup](../crates/rtk-custodian/README.md#shared-shlink) for all three operations. The key needs separated custody. The shortener sees clicks and can redirect a browser. Open links natively to keep the fragment out of the destination page.
+Use a [listed Shlink release](../crates/rtk-links/README.md#shared-shlink-releases) on every replica. Publish the HTTPS origin and TLS public key pin. Write the origin as `shared_shortener = "https://s.example"` at the top of each member's `daemon.toml`, before the first `[section]`. `rtk config get` then shows people which server is yours, and their daemon refuses to put a key for it, or to shorten a link with one, as a key for a server of their own, which would skip the check of the release. Issue each person a separate author-only key and follow the [custodian setup](../crates/rtk-custodian/README.md#shared-shlink) for all three operations. The key needs separated custody. The shortener sees clicks and can redirect a browser. Open links natively to keep the fragment out of the destination page.
 
 Keep the TLS public key when renewing a certificate. Wait for the new Shlink version to be listed before upgrading. A changed key, an unavailable health endpoint and an unlisted release all give `secret-use-denied: unlisted shlink version`. If you must change keys, plan for manual cleanup of old mappings. The signed policies still pin the previous key.
 
@@ -1287,7 +1352,7 @@ A value outside the limit, or a bound that a deployment cannot set, stops the st
 - `argon2id-memory` and `argon2id-passes` are the cost of what this `rtkd` wraps under a passphrase, in backups and links: 256 MiB and 3 passes, from 64 MiB and 3 up to 1 GiB and 8, for nobody opens what costs more.
 - `passphrase-entropy` is the strength of the passphrases that `rtk` generates for links and pastes: 96 bits, written `96bits`, from 80 up to 256. A caller that may not read the configuration gets 256.
 
-A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import` and `kt-max-staleness`, for the devices it takes an authority's word on. The margin stands from the first secret on: a custodian that holds any does not start under another one.
+A custodian is held to the bounds in its own network file, `custodian-network.rce`, in the field `bounds` with durations in milliseconds: `gate-minted-authority-lifetime`, `orp-monitor-cadence` (from 2 minutes up), `residual-security-margin` (`M`), `n-try`, `n-import`, `kt-max-staleness`, for the devices it takes an authority's word on, and `consent-freshness`, for the consent of somebody it relays a secret to. A deployment that lengthens `consent-freshness` states it in both places, or the custodian still asks for consent from the last hour. The margin stands from the first secret on: a custodian that holds any does not start under another one.
 
 The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-max-staleness`, for the logs of partners' organizations, and `dedup-retention`, for the webhooks it takes in for members.
 
@@ -1295,9 +1360,8 @@ The server has a `[bounds]` section of its own in `broker.toml`. It takes `kt-ma
 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
-- **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
-- **People on the servers of two organizations cannot share a space.**
-- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
+- **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. The people of a space can appoint a replacement server by vote, before or after such a loss: `rtk space successors --help`.
+- **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`. Somebody who has just become an administrator can't read the requests that came before. The list says how many there are and who can decide them, and shows them once one of those people was online.
 
 ### Join requests
 

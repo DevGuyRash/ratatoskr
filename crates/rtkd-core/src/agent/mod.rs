@@ -33,7 +33,6 @@ use rtk_adapters::activation::{
 };
 use rtk_adapters::briefing::{Occasion, RUN_LIMIT};
 use rtk_api::dto;
-#[cfg(unix)]
 use rtk_env::log::{Step, note};
 use rtk_sdk::{ActivationEnd, WokenMessage};
 use rtk_types::{
@@ -1157,6 +1156,11 @@ async fn launch_and_wait(
     rtk_env::failpoint!("agent.launched").map_err(domain)?;
     let mut class = None;
     let mut stopping = None;
+    // A stop of execution ends the command as the daemon's own end does (PRD §14.5).
+    let spaces = wakes.iter().map(|wake| wake.message.space).collect();
+    let halt = endpoint.execution_stopped(spaces);
+    tokio::pin!(halt);
+    let mut halted = false;
     loop {
         if class.is_none()
             && let Some(real) = process.class()
@@ -1166,6 +1170,10 @@ async fn launch_and_wait(
         }
         match process.poll().await? {
             Recovered::Ended(end) => {
+                let end = match end {
+                    RunEnd::Interrupted if halted => RunEnd::Stopped,
+                    end => end,
+                };
                 return Ok(Ended::of(end, class.or_else(|| process.class())));
             }
             // The keeper obeyed the order to stop before it started the agent.
@@ -1187,6 +1195,12 @@ async fn launch_and_wait(
                 () = stop.cancelled() => {
                     process.stop().await?;
                     stopping = Some(tokio::time::Instant::now() + STOP);
+                }
+                () = &mut halt => {
+                    note!(Info, Step::Agent, "a stop of execution ends an agent run");
+                    process.stop().await?;
+                    stopping = Some(tokio::time::Instant::now() + STOP);
+                    halted = true;
                 }
                 () = tokio::time::sleep(POLL) => {}
             },

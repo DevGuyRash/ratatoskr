@@ -86,9 +86,18 @@ impl BoundAdapter for Adapter {
                 http::HeaderValue::from_static("2023-06-01"),
             ));
         }
-        let mut request = serde_json::json!({ "model": model, "messages": messages, "max_tokens": limit, "stream": conversation.stream });
-        if conversation.stream && self.0.id == "openai" {
-            request["stream_options"] = serde_json::json!({"include_usage": true});
+        let mut request = serde_json::json!({ "model": model, "messages": messages, "stream": conversation.stream });
+        if self.0.id == "openai" {
+            // Reasoning models refuse the older `max_tokens`. This limit covers their reasoning too.
+            request["max_completion_tokens"] = limit.into();
+            // The price table states one price for the model. Without this the provider would
+            // charge for whichever tier its account is set to.
+            request["service_tier"] = "default".into();
+            if conversation.stream {
+                request["stream_options"] = serde_json::json!({"include_usage": true});
+            }
+        } else {
+            request["max_tokens"] = limit.into();
         }
         let body = serde_json::to_vec(&request).map_err(|_| outside())?;
         Ok(Plan::Http(HttpPlan {
@@ -146,8 +155,11 @@ impl BoundAdapter for Adapter {
                 .ok_or_else(fixed_error)?;
             let mut text = String::new();
             for block in content {
-                if block.get("type").and_then(|v| v.as_str()) != Some("text") {
-                    return Err(fixed_error());
+                match block.get("type").and_then(|v| v.as_str()) {
+                    Some("text") => {}
+                    // Current models think unless told otherwise. `output_tokens` counts it.
+                    Some(kind) if is_thinking(kind) => continue,
+                    _ => return Err(fixed_error()),
                 }
                 text.push_str(
                     block
@@ -203,6 +215,11 @@ fn conversation(input: &PlanInput<'_>) -> Result<Conversation> {
     Ok(conversation)
 }
 
+/// A block that carries a model's reasoning, or its sealed form. Nothing of it is released.
+fn is_thinking(kind: &str) -> bool {
+    matches!(kind, "thinking" | "redacted_thinking")
+}
+
 /// The HTTP reader already bounds the entire stream by the schema response cap.
 /// Accept one JSON data line per event. Assemble only text and final usage into
 /// the same shape as a non-streaming response, for the same limit and projection.
@@ -211,7 +228,8 @@ fn stream_response(provider: &str, body: &[u8]) -> Option<serde_json::Value> {
     let mut input = None;
     let mut output = None;
     let mut ended = false;
-    let mut block = false;
+    // The open content block, and whether it is the model's reasoning.
+    let mut block = None;
     for line in std::str::from_utf8(body).ok()?.lines() {
         if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
             continue;
@@ -248,19 +266,25 @@ fn stream_response(provider: &str, body: &[u8]) -> Option<serde_json::Value> {
                 "message_start" if input.is_none() => {
                     input = Some(value["message"]["usage"]["input_tokens"].as_u64()?);
                 }
-                "content_block_start" if input.is_some() && output.is_none() && !block => {
+                "content_block_start" if input.is_some() && output.is_none() && block.is_none() => {
                     let start = value.get("content_block")?;
-                    if start["type"] != "text" {
-                        return None;
+                    let thinking = is_thinking(start["type"].as_str()?);
+                    if !thinking {
+                        if start["type"] != "text" {
+                            return None;
+                        }
+                        text.push_str(start["text"].as_str()?);
                     }
-                    text.push_str(start["text"].as_str()?);
-                    block = true;
+                    block = Some(thinking);
                 }
-                "content_block_delta" if block && value["delta"]["type"] == "text_delta" => {
+                "content_block_delta" if block == Some(true) => {}
+                "content_block_delta"
+                    if block == Some(false) && value["delta"]["type"] == "text_delta" =>
+                {
                     text.push_str(value["delta"]["text"].as_str()?);
                 }
-                "content_block_stop" if block => block = false,
-                "message_delta" if input.is_some() && output.is_none() && !block => {
+                "content_block_stop" if block.is_some() => block = None,
+                "message_delta" if input.is_some() && output.is_none() && block.is_none() => {
                     output = Some(value["usage"]["output_tokens"].as_u64()?);
                 }
                 "message_stop" if output.is_some() => ended = true,

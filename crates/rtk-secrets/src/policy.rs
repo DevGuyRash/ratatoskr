@@ -827,7 +827,7 @@ impl PolicyCredential {
         );
         operation.space = Some(input.space);
         operation.target = Some(input.caller);
-        let verification = rtk_policy::verify_capability(
+        let verification = rtk_policy::verify_capability_within(
             &OperationRegistry::core(),
             &self.token,
             root,
@@ -837,6 +837,7 @@ impl PolicyCredential {
             input.holder,
             input.revoked,
             input.revocation_as_of,
+            self.policy.revocation_freshness,
         )
         .map_err(|e| Error::from(e.outcome()))?;
         if verification.issuer != minter.to_string()

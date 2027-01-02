@@ -75,6 +75,7 @@ pub enum AuthorityRequest {
     /// A principal's first device names the recovery signer it made (§4.6).
     BindRecoverySigner(Signed<rtk_identity::RecoveryBinding>),
     Revoke(Signed<OperatorCommand<Revoke>>),
+    EndProbation(Signed<OperatorCommand<rtk_authority::EndProbation>>),
     /// A configured broker reads authority events and public notifications from a cursor.
     Feed(Signed<AuthorityFeedRequest>),
     Lookup(rtk_kt::LookupIdentifier),
@@ -191,9 +192,12 @@ pub enum AuthorityResponse {
         entry: Box<rtk_kt::KtEntry>,
         recoveries: Vec<rtk_identity::IdentityRecord>,
     },
+    ProbationEnded(Box<Signed<rtk_identity::PrincipalStatus>>),
     /// For the broker: how far a principal's journal was read here, and what follows from it.
     Followed {
         through: u64,
+        /// The latest word on its probation (§13.3).
+        status: Option<Box<Signed<rtk_identity::PrincipalStatus>>>,
         news: Option<Box<super::enrollment::JournalNews>>,
     },
     /// For the broker: the answer rests on the journal of this principal, which was not read here to

@@ -57,6 +57,7 @@ on_both! {
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
     file_repair_restored_upload => restored_upload;
+    restore_counts_damaged_sealed_drafts => damaged_draft;
     lost_second_use_never_supplies_authority => lost_second_use;
     later_holds_cover_withheld_bytes => held_restore;
     repeat_restore_with_drafts_cards_and_a_returning_replica => mixed_restore;
@@ -5710,6 +5711,51 @@ async fn file_repair_live_sweep_does_not_block_upload() {
     writer.write_all(&u64::MAX.to_be_bytes()).unwrap();
     drop(writer);
     sent.unwrap();
+    a.close().await;
+    broker.stop().await;
+}
+
+// §19. A draft surviving only in part can have been used since the backup.
+async fn damaged_draft(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let floor = DurationMs::from_days(7);
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    let damaged = upload_file(&mut a, space).await;
+    let intact = upload_file(&mut a, space).await;
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    let chunk = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&damaged))
+        .join("0");
+    std::fs::write(&chunk, b"truncated").unwrap();
+    let broker = counting::restore_files(&env, &backup, space, Start::default())
+        .await
+        .unwrap();
+    assert_eq!(broker.report.files.missing, 1);
+    assert_eq!(broker.report.files.withheld, 2);
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    for blob in [damaged, intact] {
+        assert_eq!(
+            refused(
+                &a.call(&BlobGet {
+                    space,
+                    blob,
+                    index: 0
+                })
+                .await
+            ),
+            Outcome::NotFound
+        );
+    }
+    assert_eq!(std::fs::read(chunk).unwrap(), b"truncated");
     a.close().await;
     broker.stop().await;
 }

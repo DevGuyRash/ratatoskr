@@ -186,6 +186,20 @@ async fn journey() {
     })
     .await;
 
+    let panel = c
+        .daemon
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle })
+        .await;
+    let Reply::Completed { result } = panel.reply else {
+        panic!("missing carrier answer")
+    };
+    assert!(
+        matches!(result.answer(), rtk_labels::TypedAnswer::CarriedSecret { handle: held, mode, .. }
+        if *held == handle && mode == "S1")
+    );
+    assert!(result.text().contains("cannot open"));
+    assert!(!result.not_established().is_empty());
+
     // ---- A space that keeps messages longer than the gift lasts takes none (§8.4) ----
     let strict = parties::team(&world, &b, &[&c]).await;
     let base = b.endpoint().space_info(strict).await.unwrap();

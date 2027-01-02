@@ -138,7 +138,7 @@ impl Line {
                 .call::<ops::CallStart>(&CallStartRequest {
                     space,
                     thread,
-                    hidden_speaking: true,
+                    hidden_speaking: Some(true),
                     wake: Default::default(),
                     wake_targets: vec![],
                 })

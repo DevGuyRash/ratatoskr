@@ -446,7 +446,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "authenticity",
         assurance: AssuranceLevel::Enforced,
-        statement: "Every message is signed by the sending device, and its header is bound to its body.",
+        statement: "Every message is signed by the sending device, and its header is bound to its body. The signature cannot tell you whether the header is truthful or whether a person, an operator or a model caused the device to sign.",
         scope: "sender identity and header/body binding of each message",
         issuer: "the sending device and receiving endpoint",
         failure_mode: "a forged signature or mismatched body is accepted",
@@ -679,7 +679,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detector: "the resolving endpoint",
         procedure: "compare membership and object visibility before resolving",
         detection_latency: "for each resolution",
-        detection_does_not_cover: "metadata visible to the broker",
+        detection_does_not_cover: "metadata visible to the broker. A locator shows a key number, by which anyone can tell that two locators come from the same space until its administrator changes the key. A former member keeps the keys it had and can read from a locator which space and position it names, and none of the content",
         maximum_overshoot: "not applicable",
         bounds: &[],
         capabilities: &["locator"],

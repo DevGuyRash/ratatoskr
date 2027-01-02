@@ -290,6 +290,25 @@ fn target(space: SpaceId, thread: Option<rtk_types::ThreadId>) -> GrantTarget {
     }
 }
 
+/// The members of `record`'s space that hold the named role `role` now, directly or through a role
+/// that inherits it.
+pub(crate) fn holders(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+    role: &str,
+) -> Result<BTreeSet<PrincipalId>> {
+    Ok(space::shown_roster(ctx, record.space)?
+        .into_iter()
+        .map(|member| member.principal)
+        .filter(|principal| {
+            record
+                .policy
+                .roles_of(*principal, Some(ctx.now))
+                .any(|held| held.role == role)
+        })
+        .collect())
+}
+
 impl Endpoint {
     /// Sequence the next version of a named role after checking the editor's current right
     /// (`role:create` to create it, `role:edit` to edit it or replace its authority). The write
@@ -653,16 +672,7 @@ impl Endpoint {
     ) -> Result<BTreeSet<PrincipalId>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            Ok(space::shown_roster(ctx, space)?
-                .into_iter()
-                .map(|member| member.principal)
-                .filter(|principal| {
-                    record
-                        .policy
-                        .roles_of(*principal, Some(ctx.now))
-                        .any(|held| held.role == role)
-                })
-                .collect())
+            holders(ctx, &record, &role)
         })
         .await
     }
@@ -701,6 +711,12 @@ impl Endpoint {
             .await
     }
 
+    /// How long a decision one of this principal's controllers signs now can take to come into force
+    /// and be carried out: the objection window of its credential, and two days (§3.9, §12.9).
+    pub async fn settling_time(&self) -> Result<rtk_types::DurationMs> {
+        self.run(|ctx| crate::approval::settling_time(ctx)).await
+    }
+
     /// Read the controller set in force, as the principal's identity journal changed it.
     pub async fn controller_set(&self) -> Result<ControllerSet> {
         self.run(|ctx| current_controller_set(ctx)).await
@@ -723,6 +739,24 @@ impl Endpoint {
                 .collect();
             pending.sort_unstable();
             Ok(pending)
+        })
+        .await
+    }
+
+    /// Until when the controllers' statement `body` waits out its objection window, if it does.
+    pub async fn waits_for_objections(
+        &self,
+        body: ControllerStatementBody,
+    ) -> Result<Option<Timestamp>> {
+        self.run(move |ctx| {
+            let state = crate::identity_journal::settle(ctx)?;
+            Ok(state
+                .pending()
+                .filter(|record| *record.statement.statement.body.opened() == body)
+                .find_map(|record| match &record.state {
+                    rtk_identity::StatementState::Pending(change) => Some(change.window_ends),
+                    _ => None,
+                }))
         })
         .await
     }
@@ -2431,7 +2465,7 @@ fn signers(
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
         ctx.bounds()?.kt_max_staleness(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )?)
 }
 

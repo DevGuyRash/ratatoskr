@@ -126,9 +126,16 @@ pub struct DaemonStatus {
     pub custodian_confinement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_checkpoint: Option<DeviceCheckpoint>,
+    /// The principal is on probation and may do less until that ends (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
+    /// What this device's server refuses since it was restored or lost part of its journals, and
+    /// who ends that (PRD §19). Absent while it serves everything, as far as it was last heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_restricted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.
@@ -195,6 +202,24 @@ pub struct DaemonStatus {
     /// own and accepted one there (PRD §20.1). Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_codes: Vec<AcceptedRecoveryCode>,
+    /// What the key log says of an identity of this installation and no device here did, or two
+    /// versions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the
+    /// same. Absent while there is nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_alerts: Vec<IdentityWarning>,
+}
+
+/// A sign that somebody else acts for the identity `principal`, or that the key log lies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityWarning {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The name `device.accept-alerts` approves it by.
+    pub alert: String,
+    /// What was found.
+    pub description: String,
+    /// Who can do what, in words for a person.
+    pub remedy: String,
 }
 
 /// A first recovery code that this installation did not make for its identity `principal`, and that
@@ -338,6 +363,9 @@ pub enum ExpiringThing {
     /// The time in which a device that was there before can object to a recovery of the principal
     /// with its recovery code (PRD §4.6).
     RecoveryObjection,
+    /// The time in which a device can object to a signed decision that waits: a change of who
+    /// decides for the principal, another key's role, or a secret to be shown (PRD §12.9).
+    StatementObjection,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
@@ -515,7 +543,7 @@ pub struct JoinView {
 
 impl JoinView {
     pub fn next_step(state: &RequestStateView) -> Option<String> {
-        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details. Once you are in, tell the members where what this device reads goes: rtk egress declare --space SPACE --model PROVIDER. Until then the space's label says that a member's declaration is missing.".into())
     }
 }
 
@@ -660,6 +688,25 @@ pub enum EnrollLink {
     Expel {
         #[schemars(with = "Via<PrincipalId>")]
         principal: PrincipalId,
+        /// With all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
+        /// When the principal was stolen. The agents that came in through it since are expelled too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<Timestamp>>")]
+        stolen_since: Option<Timestamp>,
+        /// Expel these agents only. The principal stays, because its owner recovered it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_principal: bool,
+    },
+    /// At the org's identity authority: end the probation of a member that came in through an
+    /// invitation link, or was added by one that did (§13.3).
+    EndProbation {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        /// And that of all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
     },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {
@@ -697,6 +744,9 @@ pub enum EnrollLink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Via<DurationMs>>")]
         lifetime: Option<DurationMs>,
+        /// For an agent: whether it may add agents of its own later (§4.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_add_agents: bool,
     },
     /// On the enrolling device: present the ticket with this device's locally generated key,
     /// as the first device of the principal it names. The native client seals the ticket's
@@ -1429,9 +1479,25 @@ pub struct OrgMember {
     pub principal: PrincipalId,
     pub kind: String,
     pub name: Option<String>,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub first_device: Option<DeviceId>,
+    /// The member is on probation (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     pub warning: Option<String>,
+}
+
+/// A principal's probation (§13.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Probation {
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    /// What it means and who ends it.
+    pub note: String,
 }
 
 /// Name an org whose root this endpoint pins; the caller's own when absent.

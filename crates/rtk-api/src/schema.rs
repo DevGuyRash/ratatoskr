@@ -304,24 +304,6 @@ impl WireSchema for rtk_proto::InterruptPayload {
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]
-#[schemars(rename = "AndonScope")]
-#[serde(rename_all = "kebab-case")]
-enum AndonScopeSchema {
-    Space,
-
-    Thread(Via<ThreadId>),
-
-    Principal(Via<PrincipalId>),
-}
-impl WireSchema for rtk_proto::AndonScope {
-    const NAME: &'static str = "AndonScope";
-    fn schema(g: &mut SchemaGenerator) -> Schema {
-        AndonScopeSchema::json_schema(g)
-    }
-}
-
-#[derive(JsonSchema)]
-#[allow(dead_code)]
 #[schemars(rename = "AndonControl")]
 #[serde(rename_all = "kebab-case")]
 enum AndonControlSchema {

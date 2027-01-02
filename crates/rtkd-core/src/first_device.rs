@@ -82,6 +82,15 @@ pub async fn enroll(
     #[cfg(not(feature = "test-support"))]
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
+    // No daemon ran here yet that would have given the endpoint its deployment's bounds (§3.9).
+    let settings = state.join("daemon.toml");
+    if settings.try_exists()? {
+        let settings = crate::config::DaemonConfig::load(settings)?;
+        endpoint
+            .configure_security_bounds(settings.security_bounds()?)
+            .await
+            .map_err(domain)?;
+    }
     let keys = runtime.identity_keys()?;
     crate::identity::install_webauthn(
         endpoint,

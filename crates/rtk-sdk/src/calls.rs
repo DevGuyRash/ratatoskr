@@ -956,6 +956,7 @@ fn record(
     crate::ceremony::confirmed_in_form(
         &proof.proposal,
         &proof.confirmation.statement,
+        crate::ceremony::worth(ctx, sender, &proof.confirmation.statement, at)?,
         crate::ceremony::Separation::Required,
         at,
     )?;
@@ -1053,7 +1054,6 @@ pub(crate) fn confirm_recording(
     }
     declaration.issued_at = ctx.now;
     declaration.persists_plaintext_to_disk = true;
-    crate::gateway_inventory::persists_whatever_goes(ctx, state.call.space())?;
     declaration.policy_generation = space::load(ctx.tx, state.call.space())?.policy.generation;
     let inventory = Signed::sign(
         crate::GatewayInventory {
@@ -1357,6 +1357,22 @@ impl Endpoint {
             .await
     }
 
+    /// How a call in `space` starts where its caller doesn't say (§6.14): as an administrator chose
+    /// for the space, and hidden without a choice. Hidden also while nobody confirmed what this newly
+    /// admitted device was told of the space.
+    pub async fn call_speaking_default(&self, space: SpaceId) -> Result<SpeakingMode> {
+        self.run(move |ctx| {
+            enabled(ctx, space)?;
+            let confirmed = crate::newcomer::confirmation(ctx, space)?
+                == crate::newcomer::StateConfirmation::Confirmed;
+            Ok(if confirmed {
+                speaking_policy(ctx.tx, space)?.mode
+            } else {
+                SpeakingMode::Hidden
+            })
+        })
+        .await
+    }
     /// The space's speaking-activity policy and the generation to compare-and-set against.
     pub async fn call_speaking_policy(&self, space: SpaceId) -> Result<SpeakingPolicy> {
         self.run(move |ctx| {

@@ -183,7 +183,9 @@ mod governance;
 pub mod identity_ops;
 pub mod installation;
 mod runtime_facts;
-pub use gateway_inventory::{GATEWAY_UNMEDIATED_PATH, GATEWAY_UNNAMED_SERVICES, GatewayInventory};
+pub use gateway_inventory::{
+    GATEWAY_UNMEDIATED_PATH, GATEWAY_UNNAMED_SERVICES, GatewayInventory, StatedModel, Undeclared,
+};
 #[cfg(feature = "gateway")]
 mod gateway_read;
 mod handling;
@@ -199,6 +201,12 @@ mod contact;
 mod identity_link;
 mod identity_recovery;
 mod identity_ticket;
+mod parent_ticket;
+pub use parent_ticket::{
+    AddedAgent, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+};
+mod probation;
+pub use probation::OwnProbation;
 mod introduction;
 mod join;
 mod join_flow;
@@ -321,7 +329,7 @@ mod wss;
 pub use admission_key::{
     AdmissionPublicKey, AdmissionReceiver, EncryptedJoinRequest, JoinRequestData,
 };
-pub use andon::{Andon, AndonScope};
+pub use andon::{Andon, AndonScope, AndonTarget, JoinedLater};
 pub use archive::{
     ArchiveConsent, ArchiveId, ArchivePackage, ArchivePlan, ArchiveSystem, ArchivedCiphertext,
 };
@@ -451,5 +459,5 @@ pub use space::{
 };
 pub use trust::{OrgRootStatement, RootDifference};
 pub use verification::VerifiedWithin;
-pub use who::{Name, Who};
+pub use who::{AgentOf, Name, Who};
 pub use wss::{EXPORTER_LABEL, WssConnector, WssTransport};

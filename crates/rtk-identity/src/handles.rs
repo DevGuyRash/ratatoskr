@@ -492,7 +492,7 @@ impl IdentityAttestation {
         expiry: Timestamp,
         controller: &SigningKey,
     ) -> Result<(AttestationSignature, Vec<u8>), IdentityError> {
-        let body = IdentityAttestationBody {
+        let ours = IdentityAttestationBody {
             principal,
             key,
             validity_start,
@@ -500,15 +500,36 @@ impl IdentityAttestation {
             direction: "controller-to-external",
         };
         let signature = controller
-            .sign(IDENTITY_ATTESTATION, &body)
+            .sign(IDENTITY_ATTESTATION, &ours)
             .map_err(|_| IdentityError::SignatureInvalid)?;
-        let external = IdentityAttestationBody {
-            direction: "external-to-controller",
-            ..body
+        let [_, theirs] = Self::requests(principal, key, validity_start, expiry)?;
+        Ok((AttestationSignature::Ed25519(signature), theirs))
+    }
+
+    /// What a controller signs, and what the external key signs, for signers that take bytes.
+    pub fn requests(
+        principal: PrincipalId,
+        key: &KeyMaterial,
+        validity_start: Timestamp,
+        expiry: Timestamp,
+    ) -> Result<[Vec<u8>; 2], IdentityError> {
+        let bytes = |direction| {
+            rtk_crypto::signed_bytes(
+                IDENTITY_ATTESTATION,
+                &IdentityAttestationBody {
+                    principal,
+                    key,
+                    validity_start,
+                    expiry,
+                    direction,
+                },
+            )
+            .map_err(|_| IdentityError::Invalid("identity attestation"))
         };
-        let bytes = rtk_crypto::signed_bytes(IDENTITY_ATTESTATION, &external)
-            .map_err(|_| IdentityError::Invalid("external attestation"))?;
-        Ok((AttestationSignature::Ed25519(signature), bytes))
+        Ok([
+            bytes("controller-to-external")?,
+            bytes("external-to-controller")?,
+        ])
     }
 
     /// Signs both directions of the canonical attestation with the controller and external keys.
@@ -1262,7 +1283,7 @@ impl ExternalRoleBinding {
             return Err(IdentityError::SignatureInvalid);
         };
         crate::external::verify_webauthn(
-            verifier,
+            Some(verifier),
             &attestation.key,
             IDENTITY_ATTESTATION,
             &IdentityAttestationBody {

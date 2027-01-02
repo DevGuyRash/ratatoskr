@@ -250,6 +250,21 @@ pub fn review_witness(
     Ok(member)
 }
 
+/// Check that the releases of two records prove a witness co-signed contradicting heads of one log
+/// (§25 A2). The signers then leave it out of the next trust.
+pub fn prove_equivocation(
+    witness: rtk_kt::WitnessRecord,
+    first: &Path,
+    second: &Path,
+) -> Result<rtk_kt::WitnessRecord> {
+    let first: ReleaseRecord = read(first)?;
+    let second: ReleaseRecord = read(second)?;
+    witness
+        .proves_equivocation(&first.update.checkpoint, &second.update.checkpoint)
+        .map_err(domain)?;
+    Ok(witness)
+}
+
 fn check_review(channel: &Path, member: &rtk_kt::CuratedPoolMember) -> Result<()> {
     let trust = read::<ReleaseConfiguration>(channel)?.trust;
     member
