@@ -77,7 +77,8 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
     assert_eq!(id, first);
     assert!(
         reason.contains(&format!("rtk confirm {first}"))
-            && reason.contains("separate deciding device"),
+            && reason.contains("rtkd device confirm")
+            && reason.contains("rtk confirm --args @FILE"),
         "{reason}"
     );
     // An operation with no words of its own for it names what waits for the human, too.

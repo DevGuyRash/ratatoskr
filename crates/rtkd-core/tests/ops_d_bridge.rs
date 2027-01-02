@@ -380,7 +380,15 @@ async fn scenario() {
         "{held}"
     );
     let pending = proposal_of(&daemon, id_to_review).await;
-    assert!(render(&base, &pending).contains("slack"));
+    let declaration = render(&base, &pending);
+    for detail in [
+        "slack",
+        OPERATOR,
+        "infrastructure not declared",
+        "does not opt you in",
+    ] {
+        assert!(declaration.contains(detail), "{declaration}");
+    }
     let decision = signed(&base, &pending, CeremonyChannel::SeparateDevice);
     let next = ceremony_id(
         daemon

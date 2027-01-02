@@ -465,7 +465,7 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
 
 fn audience_confirmation(proposal: rtk_types::ProposalId) -> String {
     format!(
-        "Sending is paused for a change in membership or plaintext destinations. The submission is saved. Review the change with `rtk confirm {proposal}` or `proposal.get`. If you accept, submit the signed confirmation from a separate deciding device with `confirm`. The queue resumes without resubmission. This does not opt you into a bridge."
+        "Sending is paused for a change in membership or plaintext destinations. Review it with `rtk confirm {proposal}` or `proposal.get`. Take the proposal to `rtkd device confirm` on your separate deciding device. If you accept, return its signed answer with `rtk confirm --args @FILE` or `confirm`. The saved submission resumes automatically. This does not opt you into a bridge."
     )
 }
 
