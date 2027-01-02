@@ -1142,6 +1142,7 @@ impl Endpoint {
                     .ok_or(Outcome::BudgetDenied)?;
                 Ok((
                     rtk_broker::wire::BudgetSettle {
+                        approvals: None,
                         space,
                         ledger: claim.ledger.clone(),
                         request,

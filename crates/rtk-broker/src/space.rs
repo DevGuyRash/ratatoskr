@@ -117,9 +117,7 @@ pub(crate) enum Command {
     },
     BudgetSettle {
         caller: Caller,
-        approvals_through: Option<Seq>,
         settle: crate::wire::BudgetSettle,
-        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
         reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
     },
     /// Fence queued commands without keeping an ended session's admission
@@ -2311,14 +2309,10 @@ where
             }
             Command::BudgetSettle {
                 caller,
-                approvals_through,
                 settle,
-                approvals,
                 reply,
             } => {
-                let result = self
-                    .settle_budget(caller, settle, approvals, approvals_through)
-                    .await;
+                let result = self.settle_budget(caller, settle).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -4368,14 +4362,24 @@ where
     async fn settle_budget(
         &mut self,
         caller: Caller,
-        settle: crate::wire::BudgetSettle,
-        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
-        approvals_through: Option<Seq>,
+        mut settle: crate::wire::BudgetSettle,
     ) -> BrokerResult<crate::wire::BudgetSettled> {
+        // Keep the original operation digest and replay layout. The journal
+        // binds consumption separately and retries may advance their cursor.
+        let (approvals, approvals_through) = match settle.approvals.take() {
+            Some(checked) => (Some(checked.digests), checked.approvals_through),
+            None => (None, None),
+        };
         if approvals
             .as_ref()
             .is_some_and(|a| a.is_empty() || a.len() > 32)
         {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Delivery,
+                "settlement needs between one and 32 approval digests",
+                space = self.space
+            );
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         self.member_write(&caller).await?;
