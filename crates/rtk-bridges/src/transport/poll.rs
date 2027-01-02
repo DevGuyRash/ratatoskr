@@ -160,7 +160,9 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                         "name":event["content"]["filename"],"content_type":event["content"]["info"]["mimetype"]
                     }]);
                 }
-                connection_event(Platform::Matrix, source, value, None, now)
+                // The homeserver ID still locates files and replies. Only the
+                // custodian can supply an authenticated receipt position.
+                connection_event(Platform::Matrix, source, value, event["receipt"].as_str(), now)
             })();
             match result {
                 Ok(event) => batch.events.push(event),

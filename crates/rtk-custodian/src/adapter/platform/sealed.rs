@@ -733,6 +733,7 @@ impl Client<'_> {
             }
             let mut content = json!({});
             let mut pinned = None;
+            let mut receipt = None;
             if event["type"] == "m.room.redaction" {
                 let target = event
                     .pointer("/content/redacts")
@@ -757,6 +758,14 @@ impl Client<'_> {
                         continue;
                     }
                 };
+                // Only after successful decryption. The server chooses event IDs,
+                // but the same authenticated Megolm position is one message.
+                let encrypted = &event["content"];
+                let session = encrypted["session_id"].as_str().ok_or_else(fixed_error)?;
+                let ciphertext = encrypted["ciphertext"].as_str().ok_or_else(fixed_error)?;
+                let message = matrix_sdk_crypto::vodozemac::megolm::MegolmMessage::from_base64(ciphertext).map_err(failed)?;
+                let position = rtk_codec::to_vec(&(self.room.as_str(), session, message.message_index()))?;
+                receipt = Some(format!("megolm-{}", data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&position))));
                 pinned = key;
                 let msg = &clear["content"];
                 let edit = msg.pointer("/m.relates_to/rel_type") == Some(&json!("m.replace"));
@@ -787,7 +796,7 @@ impl Client<'_> {
                 }
             }
             // Project only the message. The encrypted attachment's key stays here.
-            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned}));
+            chunk.push(json!({"type":"m.room.message","event_id":id,"sender":event["sender"],"origin_server_ts":event["origin_server_ts"],"content":content,"pinned":pinned,"receipt":receipt}));
         }
         Ok(Zeroizing::new(json_bytes(
             &json!({"next":next,"from":end,"late":waiting,"chunk":chunk,"undecryptable":refused}),

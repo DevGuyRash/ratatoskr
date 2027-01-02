@@ -1485,7 +1485,7 @@ pub(crate) fn connection_event(
                 return Err(Outcome::SignatureInvalid.into());
             }
             (
-                id.clone(),
+                envelope.map_or_else(|| id.clone(), str::to_owned),
                 id,
                 serde_json::to_vec(&json).map_err(malformed)?,
             )

@@ -4713,6 +4713,10 @@ async fn encrypted_matrix() {
         "m.room.encrypted",
         json!({"algorithm":"unknown"}),
     );
+    let twice = client.encrypt_room_event_raw(room, "m.room.message", &from_value(json!({"msgtype":"m.text","body":"only once"})).unwrap()).await.unwrap();
+    for _ in 0..2 {
+        r.fake.matrix_event(room.as_str(), peer.as_str(), "m.room.encrypted", json!(twice.content));
+    }
     send(json!({"msgtype":"m.text","body":"next message"})).await;
     awaited(
         "late key and a message after an undecryptable event",
@@ -4724,6 +4728,7 @@ async fn encrypted_matrix() {
     )
     .await;
     r.hears("[Matrix pinned device] next message").await;
+    assert_eq!(r.heard_texts().await.iter().filter(|s| s.ends_with("only once")).count(), 1);
     for heard in r.heard().await {
         assert_eq!(heard["trust"], "BridgeAsserted");
     }
