@@ -2568,20 +2568,33 @@ async fn run_session<T: FrameTransport>(
         if endpoint.sequencer_key(space).await? != broker_key {
             return Err(Outcome::Fenced.into());
         }
-        // Asked in every session, because a file can go missing later too.
-        let query = Frame {
-            cap: caps::SIGNATURE_BINDING
-                .parse()
-                .map_err(|_| SdkError::Invalid("capability"))?,
-            op: rtk_broker::succession::FILES.into(),
-            corr: 0,
-            body: rtk_codec::to_vec(&space)?,
-        };
-        let reply = initial_answer(&mut session, query).await?;
-        // Only a member is answered. Whoever is not one yet asks again in its next session.
-        if reply.op == rtk_broker::succession::FILES {
-            let lost = rtk_codec::from_slice(&reply.body)?;
-            endpoint.note_lost_files(space, lost).await?;
+        // Only members can ask about files. A new pair needs this very
+        // session to publish the space and its first member. Check every
+        // subsequent session because a file can go missing later too.
+        if !unpublished {
+            let query = Frame {
+                cap: caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::Invalid("capability"))?,
+                op: rtk_broker::succession::FILES.into(),
+                corr: 0,
+                body: rtk_codec::to_vec(&space)?,
+            };
+            let reply = initial_answer(&mut session, query)
+                .await
+                .inspect_err(|error| {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Session,
+                        "could not check for missing files at the appointed broker",
+                        space,
+                        outcome = error.outcome()
+                    );
+                })?;
+            if reply.op == rtk_broker::succession::FILES {
+                let lost = rtk_codec::from_slice(&reply.body)?;
+                endpoint.note_lost_files(space, lost).await?;
+            }
         }
     }
     if rotated {
