@@ -1585,6 +1585,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let response = rtk_api::ops::StateWatch::response(rtk_api::dto::Reply::Completed {
             result: rtk_api::dto::StateValue {
+                unseen_base: false,
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(1),
@@ -1645,6 +1646,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
         let response = rtk_api::ops::StateWatch::response(rtk_api::dto::Reply::Completed {
             result: rtk_api::dto::StateValue {
+                unseen_base: false,
                 space: rtk_types::SpaceId::from_bytes([3; 16]),
                 register: "status".to_owned(),
                 seq: rtk_types::Seq(2),

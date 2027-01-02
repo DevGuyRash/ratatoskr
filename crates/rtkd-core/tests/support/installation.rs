@@ -671,6 +671,59 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
         }
     }
 
+    // An upgrade replaces even a missing service link. Its new bytes
+    // must not block rollback, including a repeat after restoring files.
+    let before = installed();
+    let link = at("opt/ratatoskr/endpoint/rtkd");
+    std::fs::remove_file(&link).unwrap();
+    failing(&next(), "install.complete=crash");
+    assert_ne!(runs("endpoint"), before);
+    failing(&next(), "install.files_back=crash");
+    kept.apply().unwrap();
+    assert_eq!(installed(), before);
+    assert_eq!(runs("endpoint"), before);
+    assert!(!spare());
+
+    // A failed lookup of the saved store is different from a completed
+    // restore. An inaccessible copy still belongs to the undo record.
+    write("original");
+    failing(&next(), "install.complete=crash");
+    write("migrated");
+    let copy = at("var/lib/rtk-installer/state/endpoint");
+    let parked = copy.with_extension("saved");
+    std::fs::rename(&copy, &parked).unwrap();
+    std::os::unix::fs::symlink(&copy, &copy).unwrap();
+    assert!(kept.apply().is_err());
+    assert!(at("var/lib/rtk-installer/undo.json").is_file());
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::rename(&parked, &copy).unwrap();
+    kept.apply().unwrap();
+    hold("original", "store visible again");
+    assert!(!spare());
+
+    // A read failure is not evidence that the service never ran. Preserve the
+    // used stores and the undo decision until both markers can be checked.
+    let new = next();
+    failing(&new, "install.started=crash");
+    write("used");
+    serve("endpoint");
+    serve("gateway");
+    let mark = at("var/lib/rtk-endpoint/served");
+    let saved = mark.with_extension("saved");
+    std::fs::rename(&mark, &saved).unwrap();
+    std::fs::create_dir(&mark).unwrap();
+    let whole = receipt();
+    assert!(kept.apply().is_err());
+    assert_eq!(receipt(), whole);
+    assert!(spare());
+    hold("used", "unreadable service marker");
+    std::fs::remove_dir(&mark).unwrap();
+    std::fs::rename(&saved, &mark).unwrap();
+    kept.apply().unwrap();
+    assert_eq!(installed(), new);
+    hold("used", "readable again");
+    assert!(!spare());
+
     // Every service of the new version served before the run was cut off: what they did stays done.
     for point in ["install.complete", "install.started"] {
         write("before");

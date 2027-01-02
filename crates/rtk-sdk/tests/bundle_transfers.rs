@@ -68,6 +68,17 @@ where
     let missing = bob.endpoint.import_bundle(file.clone()).await.unwrap();
     assert_eq!(missing.items[0].outcome, Some(Outcome::PolicyInputStale));
     assert!(bob.endpoint.space_info(space).await.is_err());
+    // Checkpoint verification comes after the MLS join and deletion of
+    // pending consent. A bad private binding must leave both retryable.
+    let mut bad = welcome.clone();
+    bad.checkpoint.statement.epoch_authenticator[0] ^= 1;
+    let rejected = bob
+        .endpoint
+        .import_bundle_with_welcomes(file.clone(), vec![bad])
+        .await
+        .unwrap();
+    assert_eq!(rejected.items[0].outcome, Some(Outcome::SignatureInvalid));
+    assert!(bob.endpoint.space_info(space).await.is_err());
     let imported = bob
         .endpoint
         .import_bundle_with_welcomes(file.clone(), vec![welcome.clone()])

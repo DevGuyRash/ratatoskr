@@ -374,6 +374,7 @@ async fn launch_with(
         ))
     })?;
     let held = hold(directory).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let personal = if config.state.successor.is_some() {
         succession_progress(config)?
@@ -714,6 +715,7 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     let _held = hold(&config.state.dir).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
     if copied.is_some() {

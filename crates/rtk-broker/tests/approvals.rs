@@ -107,7 +107,7 @@ async fn approval_fence(env: Env) {
         refused(&client.call(&settle).await),
         Outcome::PolicyInputStale
     );
-    settle.approvals_through = Some(seq);
+    settle.approvals.as_mut().unwrap().approvals_through = Some(seq);
     assert!(
         !open_or_refusal::<BudgetSettled>(&client.call(&settle).await)
             .unwrap()
@@ -248,17 +248,17 @@ fn e1_settle(
     space: SpaceId,
     request: RequestId,
     approval: ApprovalDigest,
-) -> rtk_broker::wire::ApprovedBudgetSettle {
-    rtk_broker::wire::ApprovedBudgetSettle {
-        approvals_through: None,
-        operation: rtk_broker::wire::BudgetSettle {
-            space,
-            ledger: "compute".into(),
-            request,
-            settlement: rtk_broker::budget::Settlement::Usage { actual: 1 },
-            idempotency_key: rtk_proto::IdempotencyKey(random16()),
-        },
-        approvals: [approval].into(),
+) -> rtk_broker::wire::BudgetSettle {
+    rtk_broker::wire::BudgetSettle {
+        space,
+        ledger: "compute".into(),
+        request,
+        settlement: rtk_broker::budget::Settlement::Usage { actual: 1 },
+        idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        approvals: Some(rtk_broker::wire::SettlementApprovals {
+            approvals_through: None,
+            digests: [approval].into(),
+        }),
     }
 }
 async fn e1_contention(env: Env) {
@@ -279,7 +279,8 @@ async fn e1_contention(env: Env) {
         ));
     }
     let mut excessive = operations[0].clone();
-    excessive.approvals = (0..33u8).map(|n| ApprovalDigest([n; 32])).collect();
+    excessive.approvals.as_mut().unwrap().digests =
+        (0..33u8).map(|n| ApprovalDigest([n; 32])).collect();
     assert_eq!(
         refused(&client.call(&excessive).await),
         Outcome::Malformed,
@@ -330,8 +331,19 @@ async fn e1_contention(env: Env) {
         .frames(vec![Frame::wrap(20, &operations[winners[0]]).unwrap()])
         .await;
     assert!(reply[0].open::<BudgetSettled>().unwrap().deduplicated);
+    let mut replaced = operations[winners[0]].clone();
+    replaced
+        .approvals
+        .as_mut()
+        .unwrap()
+        .digests
+        .insert(ApprovalDigest([42; 32]));
+    let reply = https
+        .frames(vec![Frame::wrap(24, &replaced).unwrap()])
+        .await;
+    assert_eq!(refused(&reply[0]), Outcome::PolicyDenied);
     let mut changed = operations[winners[0]].clone();
-    changed.operation.settlement = rtk_broker::budget::Settlement::Usage { actual: 2 };
+    changed.settlement = rtk_broker::budget::Settlement::Usage { actual: 2 };
     let reply = https.frames(vec![Frame::wrap(23, &changed).unwrap()]).await;
     assert_eq!(
         refused(&reply[0]),
@@ -345,11 +357,9 @@ async fn e1_contention(env: Env) {
     );
     // A failed operation consumes no approval: a fresh digest survives an invalid usage report.
     let fresh = ApprovalDigest(rtk_crypto::sha256(b"still unused after invalid operation"));
-    let request = operations[(winners[0] + 1) % operations.len()]
-        .operation
-        .request;
+    let request = operations[(winners[0] + 1) % operations.len()].request;
     let mut invalid = e1_settle(space, request, fresh);
-    invalid.operation.settlement = rtk_broker::budget::Settlement::Usage { actual: 7 };
+    invalid.settlement = rtk_broker::budget::Settlement::Usage { actual: 7 };
     let reply = https.frames(vec![Frame::wrap(21, &invalid).unwrap()]).await;
     assert_eq!(refused(&reply[0]), Outcome::BudgetDenied);
     let valid = e1_settle(space, request, fresh);
@@ -363,9 +373,7 @@ async fn e1_contention(env: Env) {
         })
         .await;
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
-    let request = operations[(winners[0] + 2) % operations.len()]
-        .operation
-        .request;
+    let request = operations[(winners[0] + 2) % operations.len()].request;
     let fresh = ApprovalDigest(rtk_crypto::sha256(b"unknown after backup restore"));
     assert_eq!(
         refused(&client.call(&e1_settle(space, request, fresh)).await),

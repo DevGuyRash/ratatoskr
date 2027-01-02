@@ -313,18 +313,14 @@ pub(super) fn served(
     root: &Path,
     services: &BTreeSet<Service>,
     attempt: &str,
-) -> BTreeSet<Service> {
+) -> Result<BTreeSet<Service>> {
     use std::os::unix::fs::OpenOptionsExt;
-    let serves = |service: &Service| {
-        let mut mark = String::new();
+    super::read_served(services, attempt, |service| {
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(within(root, &service.state()).join(SERVED))
-            .and_then(|file| file.take(64).read_to_string(&mut mark))
-            .is_ok_and(|_| mark == attempt)
-    };
-    services.iter().copied().filter(serves).collect()
+    })
 }
 
 /// The installation this process belongs to.

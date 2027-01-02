@@ -211,6 +211,8 @@ struct Handoff {
     registers: crate::ops::RegisterSnapshot,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     register_ends: crate::ops::RegisterEnds,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unseen_bases: BTreeSet<Seq>,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -694,11 +696,12 @@ fn mandatory(
         labels
     };
     let roots = crate::trust::rotations(ctx, roster)?;
-    let (registers, register_ends) = crate::ops::register_snapshot(ctx, space)?;
+    let (registers, register_ends, unseen_bases) = crate::ops::register_snapshot(ctx, space)?;
     Ok((
         Handoff {
             registers,
             register_ends,
+            unseen_bases,
             notice_digest: rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?,
             space,
             commit,
@@ -937,6 +940,7 @@ pub(crate) fn accept(
         commit,
         handoff.registers.clone(),
         handoff.register_ends.clone(),
+        &handoff.unseen_bases,
     )?;
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;

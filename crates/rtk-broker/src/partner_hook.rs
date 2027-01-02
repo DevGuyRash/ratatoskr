@@ -192,6 +192,28 @@ where
     facts(shared, place, owner, question).await.map(drop)
 }
 
+/// The starting cursor of a new ping, before either broker owns the
+/// registration. The sequencer checks the member and ping right as usual.
+pub(crate) async fn ping_cursor<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    place: Place,
+    owner: &Caller,
+) -> BrokerResult<Seq>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if !place.is_abroad() {
+        return crate::ping_hook::tail(shared, place.space, Seq(0)).await;
+    }
+    let question = HookQuestion {
+        registration: None,
+        kind: Kind::Ping,
+        ask: Ask::Tail,
+    };
+    Ok(facts(shared, place, owner, question).await?.seq)
+}
+
 /// Have the sequencer record a registration that is about to be kept here. The one of a space of this
 /// broker is recorded together with the hook.
 pub(crate) async fn declare<P, J>(

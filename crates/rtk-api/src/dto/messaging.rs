@@ -1370,6 +1370,9 @@ pub struct StateWriteReceipt {
 /// Current or historical register version.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StateValue {
+    /// This version depends on a comparison against an unseen register value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unseen_base: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub register: String,

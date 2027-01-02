@@ -1630,7 +1630,21 @@ async fn statement_inclusion(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let base = std::fs::read_to_string(&config).unwrap();
+    // The broker previously made the same declaration under an earlier
+    // key. Returning to it must refresh its signature for later readers.
+    let prior =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let past = rtk_broker::BrokerConfig::parse(&base.replace("7 days", "9 days")).unwrap();
+    let past =
+        rtk_kt::sign_operator_statement(rtk_broker::operator_statement(&past.operator), &prior)
+            .unwrap();
+    std::fs::write(
+        state.join("operator-statements.rce"),
+        rtk_codec::to_vec(&vec![(past.statement.digest().unwrap(), past)]).unwrap(),
+    )
+    .unwrap();
     let mut previous: Option<rtk_kt::LogHead> = None;
+    let mut published = None;
     for (days, index) in [(7, 0), (7, 0), (9, 1), (7, 2)] {
         std::fs::write(&config, base.replace("7 days", &format!("{days} days"))).unwrap();
         let process = Process::spawn(&config, None, false).await;
@@ -1645,6 +1659,9 @@ async fn statement_inclusion(env: Env) {
             .await;
         let signed: rtk_kt::SignedOperatorStatement = rtk_codec::from_slice(&reply.body).unwrap();
         assert_eq!(signed.statement.client_ip_retention, format!("{days} days"));
+        if days == 9 {
+            published = Some(signed.clone());
+        }
         assert_eq!(proof.log_index, index);
         let head = proof.checkpoint.head();
         assert_eq!(head.size, index + 1);
@@ -1680,6 +1697,7 @@ async fn statement_inclusion(env: Env) {
         assert_eq!(earlier.len() as u64, index.saturating_sub(1));
         for entry in earlier {
             let said = entry.statement.unwrap();
+            assert_eq!(Some(&said), published.as_ref());
             assert_eq!(said.statement.client_ip_retention, "9 days");
             rtk_kt::verify_inclusion(
                 head,

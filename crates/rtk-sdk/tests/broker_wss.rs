@@ -872,6 +872,15 @@ async fn clients_of_the_local_broker_follow_it_to_its_next_tls_key() {
         generation: 0,
         signers: None,
     };
+    rtk_env::failpoints::set(
+        "local_broker.before_tls_publish",
+        rtk_env::failpoints::Action::Error,
+    );
+    let interrupted = rtk_sdk::local_broker::prepare(dir.path(), anchor.clone(), port);
+    rtk_env::failpoints::remove("local_broker.before_tls_publish");
+    assert!(interrupted.is_err());
+    assert!(dir.path().join("tls-key.der").is_file());
+    assert!(!dir.path().join("tls-key.pem").try_exists().unwrap());
     let start = async || {
         rtk_sdk::local_broker::prepare(dir.path(), anchor.clone(), port).unwrap();
         let config = rtk_broker::BrokerConfig::load(&dir.path().join("broker.toml")).unwrap();

@@ -305,7 +305,8 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
                     expiry: f
                         .clock
                         .now()
-                        .saturating_add(DurationMs::from_millis(60_000)),
+                        .saturating_add(DEVICE_CODE_LIFETIME)
+                        .saturating_add(DurationMs::from_millis(500)),
                 },
                 &human_key,
             )
@@ -331,7 +332,11 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             rendered: rendered_digest(&proposal, &decision.render().unwrap()).unwrap(),
             channel: CeremonyChannel::SeparateDevice,
             device: human.certificate.statement.device,
-            confirmed_at: f.clock.now().saturating_add(DurationMs::from_millis(500)),
+            // The person saw the proposal on a clock behind the authority.
+            confirmed_at: proposal
+                .created_at
+                .checked_sub(DurationMs::from_millis(500))
+                .unwrap(),
         },
         &human_key,
     )
