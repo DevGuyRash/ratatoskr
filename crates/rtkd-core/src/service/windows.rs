@@ -736,7 +736,15 @@ fn report(state: ServiceState, exit: u32) {
     if let Some(handle) = STATUS.get()
         && let Err(error) = handle.set_service_status(status)
     {
-        tracing::warn!(target: "rtk_service", %error, "the service manager was not told");
+        note!(
+            Warn,
+            Step::Process,
+            "the service manager was not told",
+            os_error = match &error {
+                windows_service::Error::Winapi(error) => error.raw_os_error(),
+                _ => None,
+            }
+        );
     }
 }
 

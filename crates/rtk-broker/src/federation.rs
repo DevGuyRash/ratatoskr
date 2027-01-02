@@ -80,6 +80,7 @@ use std::time::Duration;
 use crate::DeviceAddress;
 use futures::{SinkExt, StreamExt};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_kt::LookupIdentifier;
 use rtk_proto::{
     AuthorityEvent, BrokerId, DeviceCertificate, Frame, PrincipalCredential, SessionId, Signed,
@@ -2414,7 +2415,13 @@ where
         tracker.spawn(async move {
             let _permit = permit;
             if let Err(error) = inbound(shared, tcp).await {
-                tracing::debug!(%error, "peer connection ended");
+                note!(
+                    Debug,
+                    Step::Network,
+                    "peer connection ended",
+                    outcome = error.outcome(),
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
     }
@@ -2736,43 +2743,55 @@ where
             }
         }
         let connected = async {
-            let destination = rtk_net::Destination::parse(&url).ok()?;
-            let ws = federation
+            let destination = rtk_net::Destination::parse(&url).map_err(|e| e.outcome())?;
+            let network = federation
                 .networks
-                .get(&peer)?
+                .get(&peer)
+                .ok_or(Outcome::TargetUnavailable)?;
+            let ws = network
                 .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
                 .await
-                .ok()?;
+                .map_err(|e| e.outcome())?;
             let mut exporter = [0u8; 32];
             ws.export_keying_material(&mut exporter, crate::server::EXPORTER_LABEL, None)
-                .ok()?;
+                .map_err(|_| Outcome::Failed)?;
             let mut wire = Wire::Out(Box::new(ws));
-            wire.send(&PeerMessage::Hello(
-                sign_hello(&shared, &federation, peer, exporter).ok()?,
-            ))
-            .await
-            .ok()?;
-            let Some((PeerMessage::Hello(hello), _)) =
-                tokio::time::timeout(HEARTBEAT, wire.recv()).await.ok()?
-            else {
-                return None;
+            let hello =
+                sign_hello(&shared, &federation, peer, exporter).map_err(|e| e.outcome())?;
+            wire.send(&PeerMessage::Hello(hello))
+                .await
+                .map_err(|e| e.outcome())?;
+            let answer = tokio::time::timeout(HEARTBEAT, wire.recv())
+                .await
+                .map_err(|_| Outcome::TimedOut)?;
+            let Some((PeerMessage::Hello(hello), _)) = answer else {
+                return Err(Outcome::TargetUnavailable);
             };
             let answered = check_hello(&shared, &federation, &hello, exporter)
                 .await
-                .ok()?;
-            (answered == peer).then_some(())?;
-            Some(wire)
+                .map_err(|e| e.outcome())?;
+            if answered != peer {
+                return Err(Outcome::TargetMismatch);
+            }
+            Ok(wire)
         };
         let wire = tokio::select! {
             wire = connected => wire,
             () = shared.cancel.cancelled() => return,
         };
         match wire {
-            Some(wire) => {
+            Ok(wire) => {
                 backoff = Duration::from_millis(200);
                 run_link(shared.clone(), peer, wire).await;
             }
-            None => tracing::debug!(?peer, "peer unreachable"),
+            Err(outcome) => note!(
+                Debug,
+                Step::Connect,
+                "no link to a peer; tried again after the wait",
+                peer,
+                wait = backoff,
+                outcome
+            ),
         }
         tokio::select! {
             () = tokio::time::sleep(backoff) => {}
@@ -2826,20 +2845,40 @@ where
     if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
         // Neither kept nor passed on. The link stands: the peer may only relay what another
         // org made up.
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+        note!(
+            Refused,
+            Step::Authentication,
+            "a peer's revocation names somebody of another org; ignored",
+            peer,
+            principal = claimed.principal_id,
+            org = claimed.org
+        );
         return Ok(Foreign::Ignored);
     }
     match claimed.require_home() {
         Ok(()) => {}
         Err(Outcome::SignatureInvalid) => {
-            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+            note!(
+                Refused,
+                Step::Authentication,
+                "forged home on a peer revocation",
+                peer,
+                principal = claimed.principal_id,
+                org = claimed.org
+            );
             return Ok(Foreign::Ignored);
         }
         Err(_) => {
             // Replay returns the same immutable credential. Both proxy sessions and
             // foreign admissions require the home opening, so this legacy identity
             // cannot have either here. Let the batch reach its replay checkpoint.
-            tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+            note!(
+                Refused,
+                Step::Authentication,
+                "peer revocation lacks a home binding; ignored",
+                peer,
+                principal = claimed.principal_id
+            );
             return Ok(Foreign::Ignored);
         }
     }
@@ -2914,7 +2953,14 @@ where
     let positions = match loaded {
         Ok(positions) => positions,
         Err(error) => {
-            tracing::warn!(%error, ?peer, "peer replay checkpoint unavailable");
+            note!(
+                Warn,
+                Step::Journal,
+                "peer replay checkpoint unavailable",
+                peer,
+                outcome = error.outcome(),
+                development_detail = rtk_env::log::causes(&error)
+            );
             return;
         }
     };
@@ -2959,7 +3005,7 @@ where
                 reset: reset.clone(),
             },
         );
-    tracing::info!(?peer, "peer link up");
+    note!(Info, Step::Network, "peer link up", peer);
     if priority
         .send(Priority::Frame(PeerMessage::AuthorityResume { positions }))
         .await
@@ -2991,7 +3037,7 @@ where
             () = replay_reset.cancelled() => return,
         };
         if let Err(error) = replayed {
-            tracing::warn!(%error, ?peer, "revocation delivery interrupted; resuming on the next link");
+            note!(Warn, Step::Journal, "revocation delivery interrupted; resuming on the next link", peer, outcome = error.outcome(), development_detail = rtk_env::log::causes(&error));
             replay_reset.cancel();
         }
     });
@@ -3036,7 +3082,14 @@ where
                     }
                     .await;
                     if let Err(error) = persisted {
-                        tracing::warn!(%error, ?peer, "peer replay checkpoint failed; link reset");
+                        note!(
+                            Warn,
+                            Step::Journal,
+                            "peer replay checkpoint failed; link reset",
+                            peer,
+                            outcome = error.outcome(),
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                         worker_reset.cancel();
                         break;
                     }
@@ -3067,7 +3120,14 @@ where
                 ) => result,
             };
             if let Err(error) = taken {
-                tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a peer's revocation was not applied; link reset",
+                    peer,
+                    outcome = error.outcome(),
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 worker_reset.cancel();
                 break;
             }
@@ -3087,7 +3147,7 @@ where
         tokio::select! {
             result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
                 if let Err(error) = result {
-                    tracing::warn!(?peer, %error, "peer journal mirror stopped");
+                    note!(Warn, Step::Journal, "peer journal mirror stopped", peer, outcome = error.outcome(), development_detail = rtk_env::log::causes(&error));
                 }
             }
             () = stop.cancelled() => {}
@@ -3165,7 +3225,7 @@ where
                             Ok(None) => assembling=Some((kind,slot)),
                             Err(_) => {
                                 parts=crate::mirror::Parts::default();
-                                tracing::warn!(?peer,"discarded invalid journal fragment");
+                                note!(Refused, Step::Journal, "discarded invalid journal fragment", peer);
                             }
                         }
                     }
@@ -3191,7 +3251,7 @@ where
                     () = tokio::time::sleep(HEARTBEAT * 4) => break,
                 };
                 if !handled {
-                    tracing::warn!(?peer, "peer protocol refused; link reset");
+                    note!(Warn, Step::Network, "peer protocol refused; link reset", peer);
                     break;
                 }
             }
@@ -3259,7 +3319,7 @@ where
     for (other, device, session) in relays {
         federation.notify(other, PeerMessage::Ended { device, session });
     }
-    tracing::info!(?peer, "peer link down");
+    note!(Info, Step::Network, "peer link down", peer);
 }
 
 /// Whether `message` belongs to the agreement of a cluster, or to the link that carries it.
@@ -3466,7 +3526,13 @@ where
             frame,
         } => {
             if !route_ok(federation, &route, peer) {
-                tracing::debug!(?peer, "refused a looping or spent route");
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "refused a looping or spent route",
+                    peer,
+                    space
+                );
                 return true;
             }
             // Apply the same restore policy before both local and relayed dispatch, including
@@ -3713,9 +3779,12 @@ where
             {
                 // A peer replays every revocation it holds, including those of orgs it is not
                 // pinned to speak for here; those are not taken from it.
-                tracing::debug!(
-                    ?peer,
-                    "refused an authority event for an org the peer does not speak for"
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "refused an authority event for an org the peer does not speak for",
+                    peer,
+                    org = credential.statement.org
                 );
                 return true;
             }
@@ -3888,8 +3957,21 @@ where
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let (page, refused) = match tokio::time::timeout(ANSWER_WAIT, crate::identity::homed_page(&shared, principal, after, space, peer, admissions)).await {
+                note!(
+                    Debug,
+                    Step::Journal,
+                    "a peer reads a homed principal's journal for a member",
+                    peer,
+                    principal,
+                    space,
+                    reader
+                );
+                let (page, refused) = match tokio::time::timeout(
+                    ANSWER_WAIT,
+                    crate::identity::homed_page(&shared, principal, after, space, peer, admissions),
+                )
+                .await
+                {
                     Ok(Ok(page)) => (page.map(Box::new), None),
                     Ok(Err(error)) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
                     Err(_) => (None, Some(Outcome::TargetUnavailable)),
@@ -4625,7 +4707,14 @@ where
                         Ok(Some(heads)) => heads,
                         Ok(None) => continue,
                         Err(error) => {
-                            tracing::warn!(?peer,%error,"retrying retained journal heads");
+                            note!(
+                                Warn,
+                                Step::Journal,
+                                "retrying retained journal heads",
+                                peer,
+                                outcome = error.outcome(),
+                                development_detail = rtk_env::log::causes(&error)
+                            );
                             waiting = Some([0; 32]);
                             continue;
                         }
@@ -4658,7 +4747,12 @@ where
                             )
                         })
                         .await;
-                        tracing::warn!(?peer, "journal checkpoint exceeds mirror allocation");
+                        note!(
+                            Warn,
+                            Step::Journal,
+                            "journal checkpoint exceeds mirror allocation",
+                            peer
+                        );
                         continue;
                     }
                     for part in mirror::fragments(&bundle, true) {
@@ -4716,7 +4810,14 @@ where
                         BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
                         _ => mirror::Problem::Checkpoint,
                     };
-                    tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "mirror checkpoint unavailable",
+                        peer,
+                        outcome = error.outcome(),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                     let _ = out.send(replica.progress(Some(reason))).await;
                     continue;
                 }
@@ -4787,10 +4888,11 @@ where
                     rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
                 if sealed.len() == 8 {
-                    tracing::warn!(
-                        ?peer,
-                        ?after,
-                        "journal entry unavailable or exceeds mirror allocation"
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "journal entry unavailable or exceeds mirror allocation",
+                        peer
                     );
                 }
                 for part in mirror::fragments(&sealed, false) {
@@ -4832,7 +4934,14 @@ where
                 .await?;
                 replica = state;
                 if let Err(error) = result {
-                    tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "mirror entry not retained; retrying",
+                        peer,
+                        outcome = error.outcome(),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                     request = None;
                     replica.rotate();
                     let problem = match error {

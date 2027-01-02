@@ -714,14 +714,24 @@ where
         }
         Ok(false) => {
             shared.kt.stand(Standing::Unproven);
-            tracing::warn!("the KT log was restored with its journal and is not served");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Journal,
+                "the KT log was restored with its journal and is not served"
+            );
             false
         }
         Err(error) => {
             if shared.journals.mode() == ServingMode::FailClosed {
                 shared.kt.stand(Standing::Unproven);
             }
-            tracing::error!(%error, "the KT log is not known to be complete and is not served");
+            rtk_env::log::note!(
+                Error,
+                rtk_env::log::Step::Journal,
+                "the KT log is not known to be complete and is not served",
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
             false
         }
     }

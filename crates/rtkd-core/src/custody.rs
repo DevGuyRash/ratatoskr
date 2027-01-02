@@ -432,7 +432,12 @@ async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Cus
             Ok(custodian)
         }
         Err(error) => {
-            tracing::warn!(outcome = %error.outcome, "custody backup not restored; the custodian keeps its store");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Custodian,
+                "custody backup not restored; the custodian keeps its store",
+                outcome = error.outcome
+            );
             // The original first, and only then the restore.
             replaced.put_back().await?;
             remove_if_present(&pending)?;
@@ -2035,7 +2040,12 @@ impl RemoteCustodian {
         let remote = Self::configured(config.clone());
         remote.client().await?;
         if let Err(error) = remote.describe().await {
-            tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Custodian,
+                "the remote custodian does not answer",
+                outcome = error.outcome()
+            );
         }
         Ok(remote)
     }
@@ -2283,7 +2293,12 @@ fn cells(directory: &Path) -> CellBackend {
                 digest,
             ),
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "T-CELL unavailable: no released cell init is installed");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "T-CELL unavailable: no released cell init is installed",
+                    outcome = error.outcome()
+                );
                 CellBackend::Unconstructed(format!(
                     "no released cell init is installed ({})",
                     error.outcome()
@@ -2458,18 +2473,25 @@ impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
-        let context = rtk_env::log::Context::current().sealed();
-        self.restores.sessions.spawn(context.scope(async move {
-            if let Err(error) = session.await {
+        let context = rtk_env::log::Context::current();
+        self.restores.sessions.spawn(async move {
+            // What the session does with a secret stays out of the log. How it ended does not.
+            if let Err(error) = context.sealed().scope(session).await {
+                context.enter(|| {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Custodian,
+                        "a custodian session failed",
+                        outcome = error.outcome()
+                    )
+                });
+                // The personal role exits on the first failure. Never block its shutdown
+                // waiting for a second receive once it has begun joining these sessions.
                 if let Some(failed) = failed {
-                    // The personal role exits on the first failure. Never block its shutdown
-                    // waiting for a second receive once it has begun joining these sessions.
                     let _ = failed.try_send(error);
-                } else {
-                    tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
                 }
             }
-        }));
+        });
     }
     async fn stop(&self) {
         self.cancellation.cancel();
@@ -2576,7 +2598,12 @@ impl Calls {
                     Answer::Description(Box::new(info))
                 }
                 Err(error) => {
-                    tracing::warn!(target: "rtk_service", %error, "the custodian key was not rotated");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Custodian,
+                        "the custodian key was not rotated",
+                        outcome = error.outcome
+                    );
                     Answer::Refused(error.outcome)
                 }
             },
@@ -2815,9 +2842,8 @@ impl Calls {
                     // owns any admitted call until its scheduled release.
                     tokio::select! {
                         () = cancel.cancelled() => {},
-                        result = work => if let Err(error) = result {
-                            tracing::debug!(%error, "veiled session ended early");
-                        },
+                        // How a veiled use ended can depend on the sealed value: it is not logged.
+                        _ = work => {},
                     }
                     drop(directory);
                     Ok(())
@@ -2972,7 +2998,12 @@ fn recorded(
     build_digest: [u8; 32],
 ) -> ConformanceInput {
     if let Err(error) = &record {
-        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Custodian,
+            "this custodian states SC-3",
+            outcome = error.outcome()
+        );
     }
     let proved = record.is_ok();
     ConformanceInput {
@@ -3013,7 +3044,12 @@ fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
         .map_err(domain)
         .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
     if let Err(error) = kept {
-        tracing::warn!(%error, "this custodian's statement changes at its next start");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Custodian,
+            "this custodian's statement changes at its next start",
+            outcome = error.outcome()
+        );
     }
     now
 }
@@ -3063,7 +3099,12 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     );
                 }
                 Err(error) => {
-                    tracing::info!(target: "rtk_service", %error, "this custodian states SC-3");
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Custodian,
+                        "this custodian states SC-3",
+                        outcome = error.outcome()
+                    );
                 }
             }
             user_install(stated_at(&state, build), build)

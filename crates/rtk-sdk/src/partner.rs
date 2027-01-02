@@ -784,7 +784,13 @@ impl Endpoint {
                     self.refresh_partner_log(org, &source).await
                 };
                 if let Err(error) = read.await {
-                    tracing::debug!(%org, outcome = %rtk_types::HasOutcome::outcome(&error), "a partner's log was not read");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Discovery,
+                        "a partner's log was not read",
+                        org,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             })
             .await;

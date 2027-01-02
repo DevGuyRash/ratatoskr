@@ -15,6 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rtk_crypto::{KeyClass, StatementClass};
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     AdmissionRequest, AdmissionRight, EndpointAdmissionPolicy, MembershipLock as AdmissionLock,
 };
@@ -3479,7 +3480,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;
     crate::governance::share_restrictions(ctx, space)?;
-    tracing::info!(target: "rtk_sdk", "created a space");
+    note!(Info, Step::Api, "created a space", space);
     Ok(space)
 }
 
@@ -5147,7 +5148,13 @@ pub(crate) fn reconsider_airlock(ctx: &mut Ctx<'_>) -> Result<()> {
             if !crate::receive::item_error(&error) {
                 return Err(error);
             }
-            tracing::debug!(target: "rtk_sdk", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a held invitation could not be decided again");
+            note!(
+                Debug,
+                Step::Consent,
+                "a held invitation could not be decided again",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
     }
     Ok(())
@@ -5160,7 +5167,12 @@ impl Endpoint {
     /// goes on waiting, and never keeps a person from blocking somebody.
     pub async fn reconsider_airlock(&self) {
         if let Err(error) = self.run_changed(reconsider_airlock).await {
-            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "what waits in the airlock could not be decided again");
+            note!(
+                Warn,
+                Step::Consent,
+                "what waits in the airlock could not be decided again",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
     }
 }
@@ -6326,7 +6338,13 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         Ok(())
     });
     if let Err(error) = joined {
-        tracing::warn!(target: "rtk_sdk", "Welcome discarded unprocessed");
+        note!(
+            Warn,
+            Step::Admission,
+            "Welcome discarded unprocessed",
+            space,
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
         return Err(error);
     }
     // Whoever admits a newcomer introduces every member. One it leaves out would be judged by what
@@ -6336,7 +6354,13 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         let me = ctx.principal()?;
         for member in roster(ctx, space)? {
             if member.principal != me && !introduced.contains(&member.principal) {
-                tracing::warn!(target: "rtk_sdk", principal = %member.principal, "a Welcome does not introduce a member");
+                note!(
+                    Refused,
+                    Step::Admission,
+                    "a Welcome does not introduce a member",
+                    space,
+                    principal = member.principal
+                );
                 return Err(Outcome::NotAdmitted.into());
             }
         }
@@ -7130,7 +7154,12 @@ pub(crate) fn contradict_after(
     last: OutboxId,
 ) -> Result<()> {
     suspend(ctx, space, evidence)?;
-    tracing::warn!(target: "rtk_sdk", evidence = ?last, "space contradicted; only the evidence is sent");
+    note!(
+        Warn,
+        Step::Policy,
+        "space contradicted; only the evidence is sent",
+        space
+    );
     Ok(())
 }
 
@@ -7153,6 +7182,13 @@ fn note_contradiction(ctx: &Ctx<'_>, space: SpaceId, evidence: &str) -> Result<(
     }
     ctx.tx
         .put(kind::CONTRADICTION, &key(at), &evidence.to_owned())?;
+    note!(
+        Warn,
+        Step::Policy,
+        "evidence against the space kept",
+        space,
+        found = evidence.parse().unwrap_or(rtk_types::Contradiction::Other)
+    );
     crate::contradiction::mark(ctx, space, false)
 }
 
@@ -7173,7 +7209,12 @@ pub(crate) fn contradict(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             }
         })?;
     }
-    tracing::warn!(target: "rtk_sdk", "space contradicted; sending and automation stopped");
+    note!(
+        Warn,
+        Step::Policy,
+        "space contradicted; sending and automation stopped",
+        space
+    );
     Ok(())
 }
 

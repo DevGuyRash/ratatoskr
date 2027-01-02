@@ -3406,7 +3406,6 @@ impl Process {
         }
         command
             .arg(config)
-            .env("RUST_LOG", "warn")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
@@ -3467,7 +3466,6 @@ impl Process {
                     .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
             )
             .arg(config)
-            .env("RUST_LOG", "warn")
             .env("RTK_FAILPOINTS", failpoints.unwrap_or_default())
             .kill_on_drop(true)
             .output(),

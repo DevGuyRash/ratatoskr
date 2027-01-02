@@ -15,6 +15,7 @@ use rtk_delivery::{
     Anchor, SuccessionPolicy, SuccessionQuorum, SuccessionSigner, SuccessionStatement,
     SuccessionVote, verify_succession,
 };
+use rtk_env::log::{Step, note};
 use rtk_identity::MembershipLock;
 use rtk_proto::{
     AuthorityEvent, BrokerId, DedupKey, DeliveryAnnotation, JournalHead, Scope, Signed, Statement,
@@ -1671,7 +1672,13 @@ async fn check_devices<P: JournalApplier + Clone + 'static, J: JournalStore + Cl
         let device = entry.certificate.statement.device;
         check_removal(journals, principal, device).await?;
         if journals.is_revoked(principal, device).await? {
-            tracing::info!("a device or principal at the proposed checkpoint was revoked");
+            note!(
+                Refused,
+                Step::Admission,
+                "a device or principal at the proposed checkpoint was revoked",
+                principal,
+                device
+            );
             return Err(BrokerError::refused(Outcome::NotAdmitted));
         }
     }
@@ -1703,7 +1710,13 @@ where
         .await?
         .is_some()
     {
-        tracing::info!("the surviving authority records a device removal");
+        note!(
+            Refused,
+            Step::Admission,
+            "the surviving authority records a device removal",
+            principal,
+            device
+        );
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     Ok(())
@@ -2331,8 +2344,13 @@ where
         return Err(fenced());
     }
     let refused = || {
-        tracing::info!(
-            "the appointment and current membership do not establish this device certificate"
+        note!(
+            Refused,
+            Step::Admission,
+            "the appointment and current membership do not establish this device certificate",
+            space,
+            principal = cert.principal,
+            device = cert.device
         );
         BrokerError::refused(Outcome::NotAdmitted)
     };

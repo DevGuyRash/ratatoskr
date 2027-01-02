@@ -367,7 +367,15 @@ pub(crate) fn append(
         .checked_add(1)
         .ok_or_else(|| crate::store::corrupt("sender chain position"))?;
     if statement.prev_link != state.link {
-        tracing::warn!(target: "rtk_sdk", "sender chain gap or fork; space contradicted");
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Journal,
+            "sender chain gap or fork",
+            space = statement.space,
+            seq,
+            principal,
+            device = statement.sender_device
+        );
         ctx.tx.put(
             kind::CHAIN_EVIDENCE,
             &seq_key(statement.space, seq),

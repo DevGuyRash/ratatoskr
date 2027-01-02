@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use rtk_crypto::VerifyingKey;
+pub use rtk_types::BrokerId;
 use serde::{Deserialize, Serialize};
 
 macro_rules! raw_id {
@@ -38,11 +38,6 @@ macro_rules! raw_id {
 }
 
 raw_id!(
-    /// A broker: the SHA-256 of its broker-class Ed25519 public key, so the name commits to the
-    /// key that signs its annotations, receipts, and challenges.
-    BrokerId, 32
-);
-raw_id!(
     /// A session the broker assigned at session start (§4.9).
     SessionId, 16
 );
@@ -58,10 +53,3 @@ raw_id!(
     /// A controller key: the SHA-256 of its key material's encoding (§12.9).
     ControllerKeyId, 32
 );
-
-impl BrokerId {
-    /// The identifier of the broker whose signing key is `key`.
-    pub fn from_key(key: &VerifyingKey) -> Self {
-        BrokerId(rtk_crypto::sha256(&key.to_bytes()))
-    }
-}

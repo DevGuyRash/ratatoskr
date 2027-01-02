@@ -664,7 +664,13 @@ impl crate::BrokerClient {
             if let [space] = query.spaces.as_slice()
                 && let Err(error) = self.endpoint.align_broker_rights(self, *space).await
             {
-                tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published anew");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Policy,
+                    "grants not published anew",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
             let (page, known) = self.custodian_page(query.clone()).await?;
             // A reader that did not ask for the grants needs none.
@@ -898,7 +904,12 @@ fn apply_feed_snapshot(
     let snapshot = rtk_proto::endpoint_feeds::verified(snapshot, query, &sequencer).inspect_err(
         |outcome| {
             if outcome == &Outcome::PolicyDenied {
-                tracing::warn!(target: "rtk_sdk", "authority feed forked; refused");
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Policy,
+                    "authority feed forked; refused",
+                    outcome
+                );
             }
         },
     )?;

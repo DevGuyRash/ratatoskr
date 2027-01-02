@@ -5,42 +5,10 @@ mod common;
 
 use common::*;
 use rtk_broker::wire::{SpaceCreate, SpaceCreated};
+use rtk_env::failpoints;
 use rtk_proto::SendAccepted;
 use rtk_store::{PrimaryStore, SequencerLease};
-use std::sync::{Arc, Mutex, mpsc};
 use tokio::sync::oneshot;
-use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
-// One process-wide subscriber. Only the space actor waits, with the actual transaction open.
-struct Pause {
-    point: &'static str,
-    entered: oneshot::Sender<()>,
-    release: mpsc::Receiver<()>,
-}
-
-#[derive(Clone, Default)]
-struct Gates {
-    pause: Arc<Mutex<Option<Pause>>>,
-    ended: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-}
-
-impl<S: tracing::Subscriber> Layer<S> for Gates {
-    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        let name = event.metadata().name();
-        if name == "broker.wss_ended" {
-            if let Some(ended) = self.ended.lock().unwrap().take() {
-                let _ = ended.send(());
-            }
-            return;
-        }
-        let pause = self.pause.lock().unwrap().take_if(|p| p.point == name);
-        if let Some(pause) = pause {
-            pause.entered.send(()).unwrap();
-            tokio::task::block_in_place(|| pause.release.recv_timeout(WAIT).unwrap());
-        }
-    }
-}
-
 // A separate transaction owns the fence that the send is about to ask for.
 async fn hold_fence(env: &Env, broker: &TestBroker, made: &SpaceCreated) -> Box<dyn Send> {
     let lease = SequencerLease {
@@ -74,9 +42,6 @@ async fn logged(env: &Env, space: rtk_types::SpaceId) -> i64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn transport_loss_cancels_only_sends_not_yet_admitted() {
-    let gates = Gates::default();
-    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(gates.clone()))
-        .unwrap();
     for backend in [Backend::Sqlite, Backend::Postgres] {
         let Some(env) = Env::new(backend).await else {
             continue;
@@ -101,11 +66,11 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
             let send = message(&id, space, 0, &Spec::text(), b"once");
             let frame = client.frame(&send);
             let (entered, waiting) = oneshot::channel();
-            let (proceed, release) = mpsc::sync_channel(1);
-            *gates.pause.lock().unwrap() = Some(Pause {
-                point,
-                entered,
-                release,
+            let (proceed, release) = oneshot::channel();
+            // Only the space actor waits, with the actual transaction open.
+            failpoints::pause_once(point, async move {
+                entered.send(()).unwrap();
+                let _ = release.await;
             });
             client.send_frames(vec![frame]).await;
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
@@ -118,13 +83,16 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
                 None
             };
 
-            let (ended, deregistered) = oneshot::channel();
-            *gates.ended.lock().unwrap() = Some(ended);
+            let ended = failpoints::pause("broker.wss_ended");
             client.abort();
-            tokio::time::timeout(WAIT, deregistered)
-                .await
-                .unwrap()
-                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                while !ended.entered() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(ended);
             if let Some(fence) = held {
                 drop(fence);
             } else {

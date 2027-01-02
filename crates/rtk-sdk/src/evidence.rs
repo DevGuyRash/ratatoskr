@@ -824,7 +824,13 @@ fn apply_event(
                         // Whoever decided may not decide any more, but it was decided: a token
                         // must not decide otherwise (§20.1).
                         crate::effect::record_former_decision(ctx, space, &record)?;
-                        tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a historical reconciliation");
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Journal,
+                            "ignored a historical reconciliation",
+                            space,
+                            outcome = error.outcome()
+                        );
                     }
                     _ => return Err(error),
                 }

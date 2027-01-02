@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     DispatchRecorded, DispatchableMessage, GatesPassed, Payload, ReceiptKind, SealedBody, Signed,
     UnvalidatedMessage, ValidatedMessage,
@@ -1232,7 +1233,14 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
                 if !receive::item_error(&error) {
                     return Err(error);
                 }
-                tracing::debug!(outcome=%error.outcome(),"local deletion deferred");
+                note!(
+                    Debug,
+                    Step::Maintenance,
+                    "local deletion deferred",
+                    space = message.space,
+                    seq = message.seq,
+                    outcome = error.outcome()
+                );
             }
             after = Some(key);
         }
@@ -1435,7 +1443,13 @@ pub(crate) fn device_cycles(
     if !released.is_empty() && ctx.preview.is_none() {
         ctx.tx.put(CYCLES, space.as_bytes(), &cycles)?;
         for peer in released.into_iter().filter(|peer| *peer != me) {
-            tracing::info!(%space, %me, %peer, "device wake loop quarantine ended after quiet");
+            note!(
+                Info,
+                Step::Policy,
+                "device wake loop quarantine ended after quiet",
+                space,
+                peer
+            );
         }
     }
     Ok(cycles)
@@ -1465,7 +1479,14 @@ pub(crate) fn observe_wake(
         rtk_wake::CycleDecision::Quarantine(_)
     );
     if looped && !stopped && ctx.preview.is_none() {
-        tracing::warn!(%space, %sender, %recipient, "device wake loop quarantine began");
+        note!(
+            Warn,
+            Step::Policy,
+            "device wake loop quarantine began",
+            space,
+            sender,
+            recipient
+        );
     }
     Ok(looped)
 }
@@ -2325,7 +2346,14 @@ pub(crate) fn next(
             let result = match attempt(ctx, &mut entry, false, 0, tier)? {
                 Ok(gated) => gated,
                 Err(outcome) => {
-                    tracing::warn!(message = %entry.message.seq.0, %outcome, "stored dispatch copy failed");
+                    note!(
+                        Warn,
+                        Step::Agent,
+                        "stored dispatch copy failed",
+                        space = entry.message.space,
+                        seq = entry.message.seq,
+                        outcome
+                    );
                     Gate::Settled(crate::handling::dispatch_failed(
                         ctx,
                         entry.message,

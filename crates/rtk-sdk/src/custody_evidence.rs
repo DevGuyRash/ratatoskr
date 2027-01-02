@@ -701,12 +701,24 @@ impl crate::BrokerClient {
             }
             for space in self.grants_due().await.unwrap_or_default() {
                 if let Err(error) = self.endpoint.align_broker_rights(self, space).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "grants not published yet");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Worker,
+                        "grants not published yet",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             for space in self.pages_due().await.unwrap_or_default() {
                 if let Err(error) = self.keep_page(space).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "no page kept for a move of the space");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Worker,
+                        "no page kept for a move of the space",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             // A right can also run out by itself.

@@ -1436,7 +1436,14 @@ pub(crate) fn asked(
         match receive::verdict(outbox::queue(ctx, compose))? {
             Ok(id) => crate::derivation::track_draft(ctx, id, held.reference())?,
             Err(outcome) => {
-                tracing::warn!(target: "rtk_sdk", %space, seq = seq.0, %outcome, "could not send a missing control");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Reception,
+                    "could not send a missing control",
+                    space,
+                    seq,
+                    outcome
+                );
                 continue;
             }
         }

@@ -68,7 +68,13 @@ fn invalid() -> BrokerError {
     BrokerError::refused(Outcome::JournalUnavailable)
 }
 fn storage(e: rusqlite::Error) -> BrokerError {
-    tracing::warn!(%e,"partner journal storage unavailable");
+    note!(
+        Warn,
+        Step::Storage,
+        "partner journal storage unavailable",
+        sqlite = e.sqlite_error().map(|error| error.extended_code),
+        development_detail = rtk_env::log::causes(&e)
+    );
     BrokerError::Failed("partner journal storage or quota")
 }
 pub(crate) fn seal(

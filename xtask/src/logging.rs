@@ -1,11 +1,11 @@
 //! Source and release gates for architecture §3.1 rule 7 and PRD §§9.3, 16.2d.
 //! Token trees include inactive platform branches and the insides of macro invocations.
 use proc_macro2::{TokenStream, TokenTree};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Default, Debug)]
 pub struct Inventory {
-    pub legacy: usize,
+    pub foreign: Vec<usize>,
     pub notes: Vec<usize>,
     pub internal: Vec<usize>,
     pub detail: Vec<usize>,
@@ -41,7 +41,7 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                             if next(':')
                                 || matches!(tokens.get(i.wrapping_sub(1)),Some(TokenTree::Ident(id)) if id=="use"||id=="crate") =>
                         {
-                            found.legacy += 1
+                            found.foreign.push(at)
                         }
                         "info" | "error" | "warn" | "debug" | "trace" | "event" | "span"
                         | "info_span" | "debug_span" | "trace_span" | "error_span"
@@ -49,7 +49,7 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
                             if invocation
                                 && !matches!(tokens.get(i.wrapping_sub(3)),Some(TokenTree::Ident(id)) if id=="tracing") =>
                         {
-                            found.legacy += 1
+                            found.foreign.push(at)
                         }
                         _ => {}
                     }
@@ -65,13 +65,6 @@ pub fn inventory(source: &str) -> Result<Inventory, String> {
 }
 
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
-    let mut allowed = BTreeMap::new();
-    for row in include_str!("../logging-legacy.txt").lines() {
-        let (file, count) = row
-            .split_once(' ')
-            .ok_or("invalid logging migration list")?;
-        allowed.insert(file, count.parse::<usize>().map_err(|e| e.to_string())?);
-    }
     let mut problems = Vec::new();
     let mut pending = vec![root.join("crates")];
     while let Some(dir) = pending.pop() {
@@ -120,12 +113,8 @@ pub fn check(root: &Path) -> Result<Vec<String>, String> {
             for line in found.setups {
                 problems.push(format!("{name}:{line}: private diagnostics only"));
             }
-            let max = allowed.get(name.as_str()).copied().unwrap_or_default();
-            if found.legacy > max {
-                problems.push(format!(
-                    "{name}: {} direct logging uses, {max} awaiting migration",
-                    found.legacy
-                ));
+            for line in found.foreign {
+                problems.push(format!("{name}:{line}: use note! of rtk-env"));
             }
         }
     }

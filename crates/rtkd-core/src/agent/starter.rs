@@ -210,7 +210,7 @@ impl Starter {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
                         if let Err(error) = self.greet(&context, stream, peer).await {
-                            tracing::warn!(%error, "an agent starter was not admitted");
+                            rtk_env::log::note!(Refused, rtk_env::log::Step::Agent, "an agent starter was not admitted", containers = self.containers, outcome = rtk_types::HasOutcome::outcome(&error), development_detail = rtk_env::log::causes(&error));
                         }
                     }
                     Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {}

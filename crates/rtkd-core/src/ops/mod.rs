@@ -236,7 +236,12 @@ impl DispatchContext {
                 .await
             {
                 Ok(classes) => return classes,
-                Err(error) => tracing::warn!(%error, "installed custodian classes"),
+                Err(error) => rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "the installed custodian's class could not be read",
+                    outcome = error.outcome()
+                ),
             }
         }
         #[cfg(feature = "remote-custodian")]

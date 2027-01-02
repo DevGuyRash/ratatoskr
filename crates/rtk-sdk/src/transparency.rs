@@ -2,6 +2,7 @@
 use crate::partner::OrgLog;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_kt::{CheckpointNote, KtEntry, MonitorAlert, SignedOperatorStatement};
 use rtk_types::{OrgId, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -1193,7 +1194,13 @@ impl Endpoint {
                                 members.extend(roster.into_iter().map(|one| one.principal));
                             }
                             Err(outcome) => {
-                                tracing::debug!(%space, %outcome, "members' names not read again");
+                                note!(
+                                    Debug,
+                                    Step::Discovery,
+                                    "members' names not read again",
+                                    space,
+                                    outcome
+                                );
                             }
                         }
                     }
@@ -1202,7 +1209,7 @@ impl Endpoint {
                     if !grown {
                         for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
                             let held = &facts.credential.statement;
-                            if rtk_identity::to_renew(held.issued_at,held.expiry,now) {
+                            if rtk_identity::to_renew(held.issued_at, held.expiry, now) {
                                 members.insert(facts.principal());
                             }
                         }
@@ -1228,7 +1235,13 @@ impl Endpoint {
                         };
                         // One that cannot be checked any more holds up no other.
                         let is_due = crate::receive::verdict(judge())?.unwrap_or_else(|outcome| {
-                            tracing::debug!(%member, %outcome, "a member's lookup is not read again");
+                            note!(
+                                Debug,
+                                Step::Discovery,
+                                "a member's lookup is not read again",
+                                member,
+                                outcome
+                            );
                             false
                         });
                         if is_due {
@@ -1263,7 +1276,13 @@ impl Endpoint {
         stream::iter(principals)
             .for_each_concurrent(8, |principal| async move {
                 if let Err(error) = self.refresh_lookup(source, principal, tries, state).await {
-                    tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
+                    note!(
+                        Debug,
+                        Step::Discovery,
+                        "lookup not refreshed",
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             })
             .await;

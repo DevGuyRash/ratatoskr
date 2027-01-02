@@ -30,8 +30,7 @@ impl Organization {
             command
                 .current_dir(disk.path())
                 .env_clear()
-                .env("RTKD_BIN", &rtkd)
-                .env("RUST_LOG", "warn");
+                .env("RTKD_BIN", &rtkd);
             command
         };
         let output = command(&rtkd)

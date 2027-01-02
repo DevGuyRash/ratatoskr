@@ -11,7 +11,7 @@ use rtk_env::Clock;
 use rtk_env::log::{Step, note};
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
-use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{CapabilityId, DurationMs, Outcome, Timestamp};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -489,7 +489,11 @@ where
                 // members read (§19 step 3).
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     if self.restored {
-                        tracing::warn!("no retained witnessed heads show the journals complete");
+                        note!(
+                            Warn,
+                            Step::Journal,
+                            "no retained witnessed heads show the journals complete"
+                        );
                     }
                 }
                 Err(error) => {
@@ -631,22 +635,45 @@ where
             crate::witnessing::persist(&gap_report, list.as_bytes())?;
         }
         for (kind, scope, failure) in &report.failures {
-            tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
+            journal_problem(*kind, *scope, failure);
         }
         for (space, gap) in &report.evidence_gaps {
-            tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
-        }
-        for (space, missing) in &report.closed_spaces {
-            tracing::warn!(%space, missing = missing.0, "{}", crate::journal::SPACE_CLOSED);
-        }
-        for (kind, scope) in &report.unwitnessed {
-            tracing::warn!(
-                ?kind,
-                ?scope,
-                "restored a scope newer than the witnessed heads"
+            note!(
+                Warn,
+                Step::Journal,
+                "evidence gap",
+                space,
+                request = gap.request_id,
+                outcome = gap.outcome
             );
         }
-        tracing::info!(mode = ?report.mode, "journals checked");
+        for (space, missing) in &report.closed_spaces {
+            note!(
+                Warn,
+                Step::Journal,
+                "the restored history of a space is incomplete or conflicts with the journal; it is only read",
+                space,
+                missing
+            );
+        }
+        for (kind, scope) in &report.unwitnessed {
+            note!(
+                Warn,
+                Step::Journal,
+                "restored a scope newer than the witnessed heads",
+                evidence = *kind == JournalKind::Evidence,
+                space = scope.space(),
+                principal = scope.principal(),
+                org = scope.org()
+            );
+        }
+        note!(
+            Info,
+            Step::Journal,
+            "journals checked",
+            serving = report.mode == ServingMode::Serving,
+            fail_closed = report.mode == ServingMode::FailClosed
+        );
         std::fs::create_dir_all(&self.state_dir).map_err(|e| {
             BrokerError::Config(format!("cannot create {}: {e}", self.state_dir.display()))
         })?;
@@ -673,7 +700,14 @@ where
                 .await?;
             tx.delete(cut).await?;
             tx.commit().await?;
-            tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
+            note!(
+                Warn,
+                Step::Storage,
+                "restore gap in file uses",
+                withheld = report.files.withheld,
+                missing = report.files.missing,
+                deferred_until = report.files.deferred_until
+            );
         }
         let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
@@ -1112,7 +1146,7 @@ where
                     if last != observed {
                         match observed {
                             Some(current) => log_durability(current),
-                            None => tracing::warn!("primary durability unknown"),
+                            None => note!(Warn, Step::Storage, "primary durability unknown"),
                         }
                         last = observed;
                     }
@@ -1125,7 +1159,13 @@ where
         ));
         shared.tracker.spawn(serve(server, listener));
         crate::federation::start(&shared, peer_listener);
-        tracing::info!(%local_addr, broker = ?shared.broker_id(), "broker serving");
+        note!(
+            Info,
+            Step::Listener,
+            "broker serving",
+            broker = shared.broker_id(),
+            port = local_addr.port()
+        );
         Ok(Broker {
             shared,
             sessions,
@@ -1137,10 +1177,61 @@ where
 }
 
 fn log_durability(durability: rtk_store::Durability) {
-    if durability.supports_e1() {
-        tracing::info!(e1 = true, "{}", durability.label());
-    } else {
-        tracing::warn!(e1 = false, "{}", durability.label());
+    use rtk_store::Durability;
+    macro_rules! say {
+        ($level:ident, $sentence:literal) => {
+            note!(
+                $level,
+                Step::Storage,
+                $sentence,
+                e1 = durability.supports_e1()
+            )
+        };
+    }
+    match durability {
+        Durability::Local => say!(Info, "the primary is local storage"),
+        Durability::Standalone => say!(Info, "the primary shows no replication"),
+        Durability::SynchronousQuorum => say!(Info, "the primary has a synchronous quorum"),
+        Durability::AsyncOnly => say!(
+            Warn,
+            "the primary may lose acknowledged writes on a failover"
+        ),
+        Durability::Unflushed => {
+            say!(Warn, "the primary may lose acknowledged writes on a crash")
+        }
+    }
+}
+
+/// Say what a check of the journals found, without the name of a damaged object.
+fn journal_problem(kind: JournalKind, scope: Scope, failure: &rtk_store::RestoreFailure) {
+    use rtk_store::RestoreFailure;
+    macro_rules! say {
+        ($sentence:literal) => {
+            note!(
+                Warn,
+                Step::Journal,
+                $sentence,
+                evidence = kind == JournalKind::Evidence,
+                space = scope.space(),
+                principal = scope.principal(),
+                org = scope.org()
+            )
+        };
+    }
+    match failure {
+        RestoreFailure::Unavailable => say!("a journal cannot be read"),
+        RestoreFailure::UnavailableObject(_) => say!("an object of a journal cannot be read"),
+        RestoreFailure::MissingRecovery(_) => {
+            say!("a journal lacks a recovery that the primary records as completed")
+        }
+        RestoreFailure::HashChainGap => say!("a journal's hash chain has a gap"),
+        RestoreFailure::Forged(_) => {
+            say!("an object of a journal is not this broker's, or not for its place")
+        }
+        RestoreFailure::BehindWitness => say!("a journal is behind its last witnessed head"),
+        RestoreFailure::LocalOnly => {
+            say!("a restored journal has no independent store that shows it complete")
+        }
     }
 }
 
@@ -1168,7 +1259,14 @@ async fn push_worker<P, J>(
             () = shared.cancel.cancelled() => return,
         };
         if let Err(outcome) = sent {
-            tracing::debug!(device = ?ping.device, %outcome, "push ping not sent");
+            note!(
+                Debug,
+                Step::Delivery,
+                "push ping not sent",
+                principal = ping.device.0,
+                device = ping.device.1,
+                outcome
+            );
         }
     }
 }
@@ -1473,9 +1571,11 @@ where
         .await
         .is_err()
         {
-            tracing::warn!(
-                tasks = self.shared.tracker.len(),
-                "broker tasks are still ending"
+            note!(
+                Warn,
+                Step::Process,
+                "broker tasks are still ending",
+                tasks = self.shared.tracker.len()
             );
         }
     }

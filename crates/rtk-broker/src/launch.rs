@@ -405,7 +405,11 @@ async fn launch_with(
     }
     let statement = operator_statement(&config.operator);
     if !config.state.embedded && !statement.storage().qualified() {
-        tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "storage is unqualified: declare volume or storage-layer encryption and a backup retention bound"
+        );
     }
     let Opened::Service(mut launched) = launch_stores(
         config,
@@ -1114,7 +1118,11 @@ fn notice_rollback(
     older: bool,
 ) -> BrokerResult<()> {
     if older && copied.is_none() {
-        tracing::warn!(target: "rtk_service", "embedded broker files have gone backwards, starting as restored");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "embedded broker files have gone backwards, starting as restored"
+        );
         *copied = standing(config, true)?;
     }
     Ok(())
@@ -2074,7 +2082,7 @@ where
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {
             // A fail-closed broker still serves cursor reads (§19 step 3).
-            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            rtk_env::log::note!(Warn, rtk_env::log::Step::Journal, "the KT log is not complete: its bootstrap entries wait for a start");
             return Ok(());
         }
         for entry in entries {
@@ -2090,7 +2098,7 @@ where
                     if entry.devices.iter().any(|device| {
                         matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
                     }) {
-                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                        rtk_env::log::note!(Warn, rtk_env::log::Step::Journal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery", principal);
                     }
                     broker
                         .kt_append(

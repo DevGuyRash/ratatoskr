@@ -435,10 +435,14 @@ impl Leases {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(scope, lease);
-        tracing::info!(
-            ?scope,
-            generation = generation.0,
-            "sequencer lease acquired"
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Broker,
+            "sequencer lease acquired",
+            space = scope.space(),
+            principal = scope.principal(),
+            org = scope.org(),
+            generation
         );
         Ok(lease)
     }
@@ -514,9 +518,13 @@ impl Leases {
                     return false;
                 }
                 held.remove(scope);
-                tracing::warn!(
-                    ?scope,
-                    "sequencer lease lost; this broker stops sequencing it"
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Broker,
+                    "sequencer lease lost; this broker stops sequencing it",
+                    space = scope.space(),
+                    principal = scope.principal(),
+                    org = scope.org()
                 );
                 true
             });

@@ -40,6 +40,7 @@ use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rtk_env::log::{Step, note};
 use rtk_kt::{LogHead, LookupIdentifier, LookupResult};
 use rtk_proto::{
     ClientHello, Frame, FrameBatch, HttpRequestProof, SessionProve, Signed, caps, ops as core_ops,
@@ -129,7 +130,13 @@ where
         let server = server.clone();
         shared.tracker.spawn(async move {
             if let Err(error) = connection(server, tcp, peer, permit).await {
-                tracing::debug!(%peer, %error, "connection ended");
+                note!(
+                    Debug,
+                    Step::Network,
+                    "connection ended",
+                    outcome = rtk_types::HasOutcome::outcome(&error),
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
     }
@@ -1555,7 +1562,13 @@ where
         ),
         Err(error) => {
             let outcome = rtk_types::HasOutcome::outcome(&error);
-            tracing::info!(registration = %id, %outcome, "host-terminated ingest not accepted");
+            note!(
+                Refused,
+                Step::Delivery,
+                "host-terminated ingest not accepted",
+                registration = id,
+                outcome
+            );
             match outcome {
                 Outcome::NotFound => not_found(),
                 Outcome::SignatureInvalid => unauthorized(),
@@ -2296,7 +2309,13 @@ where
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
         if let Err(error) = ws_session(server, ws, ip, binding).await {
-            tracing::debug!(%error, "websocket session ended");
+            note!(
+                Debug,
+                Step::Session,
+                "websocket session ended",
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     });
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -2356,7 +2375,8 @@ where
     fn drop(&mut self) {
         // An actor may still own the session after its request lane has gone away.
         self.server.sessions.end(&self.server.shared, &self.session);
-        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+        // A test waits here for the end of a session that lost its transport.
+        let _ = rtk_env::failpoint!("broker.wss_ended");
     }
 }
 

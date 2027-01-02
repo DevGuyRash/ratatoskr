@@ -28,6 +28,7 @@ use rtk_calls::{
     service::Access,
     signaling::Sdp,
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
@@ -570,7 +571,7 @@ impl Worker {
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "calls.forwarder_access"))?
             .map_err(|error| {
-                tracing::warn!(%error, path = %path.display(), "calls.forwarder_access");
+                note!(Warn, Step::Media, "the file with the access to a call forwarder cannot be used", outcome = error.outcome());
                 Error::refused(
                     Outcome::TargetUnavailable,
                     "calls.forwarder_access names no file with the access that a forwarder's operator gave out, readable by this user alone",
@@ -1653,7 +1654,12 @@ impl Worker {
         let sessions = match self.endpoint().call_sessions().await {
             Ok(sessions) => sessions,
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "call state pass held");
+                note!(
+                    Warn,
+                    Step::Media,
+                    "call state pass held",
+                    outcome = error.outcome()
+                );
                 return;
             }
         };
@@ -1681,7 +1687,7 @@ impl Worker {
             let held = result.err().map(|error| error.outcome());
             if held != live.held {
                 if let Some(outcome) = &held {
-                    tracing::warn!(%space, %outcome, "call media held");
+                    note!(Warn, Step::Media, "call media held", space, outcome);
                 }
                 live.held = held;
             }
@@ -1744,7 +1750,13 @@ impl Worker {
                 // Refused, or announced and not to be served: the pass ends a call of this
                 // device's that has no forwarder.
                 Err(error) => {
-                    tracing::warn!(%space, outcome = %error.outcome(), "call not served");
+                    note!(
+                        Warn,
+                        Step::Media,
+                        "call not served",
+                        space,
+                        outcome = error.outcome()
+                    );
                     let _ = starting.forwarder.stop().await;
                 }
             }
@@ -1755,7 +1767,7 @@ impl Worker {
     /// and the others still run, so one participant's bad negotiation can never keep this
     /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
-        tracing::debug!(space = %state.call.space(), "call pass");
+        note!(Debug, Step::Media, "call pass", space = state.call.space());
         let mine = state.own_stream();
         let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself. One whose
@@ -1907,7 +1919,12 @@ impl Worker {
     /// refuses is that participant's failure alone: the others are still answered, and the
     /// pass reports the refusal on the call.
     async fn reconcile_forwarder(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
-        tracing::debug!(space = %state.call.space(), "call negotiation");
+        note!(
+            Debug,
+            Step::Media,
+            "call negotiation",
+            space = state.call.space()
+        );
         let forwarder = live
             .forwarder
             .as_mut()
@@ -2150,7 +2167,13 @@ async fn install_epoch(
         .await
         .map_err(domain)?;
     media.epoch = epoch;
-    tracing::debug!(space = %state.call.space(), epoch, "call epoch keys installed");
+    note!(
+        Debug,
+        Step::Media,
+        "call epoch keys installed",
+        space = state.call.space(),
+        epoch
+    );
     Ok(())
 }
 

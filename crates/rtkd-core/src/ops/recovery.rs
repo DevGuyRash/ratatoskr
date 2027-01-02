@@ -1303,7 +1303,13 @@ pub(super) async fn confirm(
             .propose_reinitialization(space, None, Vec::new(), template)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "recovery proposal unavailable after acknowledgment");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Control,
+                "recovery proposal unavailable after acknowledgment",
+                space,
+                outcome = error.outcome()
+            );
         }
     }
     crate::api::completed(
@@ -1553,7 +1559,13 @@ pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>)
         }
         for space in runtime.endpoint().late_due().await.unwrap_or_default() {
             if let Err(error) = make_late(&runtime, space).await {
-                tracing::debug!(outcome = %error.outcome(), "late restrictions deferred");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Control,
+                    "late restrictions deferred",
+                    space,
+                    outcome = error.outcome()
+                );
             }
         }
     }

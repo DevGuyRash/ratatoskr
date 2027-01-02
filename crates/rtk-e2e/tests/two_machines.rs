@@ -109,8 +109,7 @@ impl Machine {
         command
             .current_dir(self.disk.path())
             .env_clear()
-            .env("RTKD_BIN", rtkd())
-            .env("RUST_LOG", "warn");
+            .env("RTKD_BIN", rtkd());
         command
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
@@ -171,15 +170,11 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
-        self.daemon_with_stderr(Stdio::inherit())
-    }
-    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
-            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();

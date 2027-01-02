@@ -268,12 +268,25 @@ where
                 Ok(Some(at)) if at <= shared.now() => {
                     // After a restart nobody holds the space's lease yet.
                     if let Err(error) = self.drop_lapsed(shared, space).await {
-                        tracing::warn!(%space, %error, "lapsed deposits not deleted");
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Storage,
+                            "lapsed deposits not deleted",
+                            space,
+                            outcome = error.outcome(),
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                     }
                 }
                 Ok(Some(_)) => {}
                 Err(error) => {
-                    tracing::warn!(%space, %error, "waiting deposits not read");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Storage,
+                        "waiting deposits not read",
+                        space,
+                        outcome = error.outcome()
+                    );
                 }
             }
             self.posters.note(space);

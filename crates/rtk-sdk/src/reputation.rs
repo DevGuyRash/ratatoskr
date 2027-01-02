@@ -220,7 +220,12 @@ pub(crate) fn observe(
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO reputation_show; RELEASE reputation_show")?;
-            tracing::debug!(target: "rtk_sdk", %outcome, "no reputation signal: its subject cannot be shown it");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Disclosure,
+                "no reputation signal: its subject cannot be shown it",
+                outcome
+            );
         }
         Err(error) => return Err(error),
     }
@@ -699,7 +704,12 @@ fn share(
         rtk_codec::to_vec(&observation)?,
         peer.into_iter().collect(),
     ))? {
-        tracing::debug!(target: "rtk_sdk", %outcome, "observation not shared");
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Disclosure,
+            "observation not shared",
+            outcome
+        );
         return Ok(false);
     }
     Ok(true)

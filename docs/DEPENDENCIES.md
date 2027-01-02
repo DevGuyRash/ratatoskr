@@ -102,22 +102,6 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Attack surface:** privileged position — none (compile-time code generation); unsafe/native — none in the runtime crate; a build script and the `thiserror-impl` proc macro run at build time (INV-2); reachable code — only generated `Display`; publishers — 5 crates beneath it, dtolnay; maintenance — active; ownership — dtolnay.
 - **Features:** `default-features = false`; `std`.
 
-### `tracing`
-
-- **Version · license:** 0.1.44 · `MIT`
-- **Why:** legacy instrumentation awaiting migration in `xtask/logging-legacy.txt`. The shipped programs install no general field subscriber. Architecture §3.1 rule 7 uses a closed event schema in `rtk-env`, existing `serde_json` and a bounded standard-library channel.
-- **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
-- **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker`, `rtk-sdk`, `rtkd-core` and `rtkd` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built. The daemon records only typed outcomes when an authenticated operator-statement refresh fails.
-
-### `tracing-subscriber`
-
-- **Version · license:** 0.3.23 · `MIT`
-- **Why:** test-only observation of legacy tracing events while those sites are migrated.
-- **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
-- **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `std`, `fmt`, `env-filter` with default features off. Shipped diagnostics ignore `RUST_LOG`.
-
 ## MLS and the cryptographic stack
 
 The lockfile keeps transitive `ctutils` at 0.4.4, which fixes RUSTSEC-2026-0385's non-constant-time mask generation and 32-bit `u128` comparisons. This patch retains the adopted cryptographic APIs and features.

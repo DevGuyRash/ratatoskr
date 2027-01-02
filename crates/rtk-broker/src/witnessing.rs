@@ -1,5 +1,6 @@
 //! Periodic journal-head witnessing, independent retention and peer mirrors (PRD §19).
 use crate::{BrokerError, BrokerResult};
+use rtk_env::log::{Step, note};
 use rtk_kt::{CheckpointNote, JournalKind, LogHead, RecordLog, SqliteStore, WitnessedJournalHead};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{HasOutcome, Outcome};
@@ -655,7 +656,12 @@ impl Publisher {
             federation.mirror_heads();
         }
         if let Err(error) = self.witness_keys(shared).await {
-            tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+            note!(
+                Warn,
+                Step::Journal,
+                "KT witnessing unavailable",
+                outcome = error.outcome()
+            );
         }
         Ok(retained)
     }
@@ -766,7 +772,7 @@ where
                     if let Err(error) = publisher.witness_keys(&owner).await
                         && !owner.cancel.is_cancelled()
                     {
-                        tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");
+                        note!(Warn, Step::Journal, "KT witnessing unavailable", outcome = error.outcome());
                     }
                     continue;
                 }
@@ -782,7 +788,7 @@ where
                     |old| std::future::ready(local.consistency(&old)),
                 ).await.and_then(|note| owner.operator.publish(note));
                 if let Err(error) = result {
-                    tracing::warn!(outcome = %error.outcome(), "operator statement witnessing unavailable");
+                    note!(Warn, Step::Journal, "operator statement witnessing unavailable", outcome = error.outcome());
                 }
             }
             // The collector checks shutdown between pages. Never detach an in-flight write.
@@ -799,7 +805,7 @@ where
                 break;
             }
             if let Err(error) = result {
-                tracing::warn!(outcome = %error.outcome(), "journal witnessing unavailable");
+                note!(Warn, Step::Journal, "journal witnessing unavailable", outcome = error.outcome());
             }
         }
     });

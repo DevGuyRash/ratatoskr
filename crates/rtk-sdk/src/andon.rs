@@ -89,7 +89,14 @@ pub(crate) fn apply(
     let tx = ctx.tx;
     let record = space::load(tx, message.space)?;
     if !record.policy.holds_at(sender, "andon", ctx.now) {
-        tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "ignored an andon from a principal without the right",
+            space = message.space,
+            seq = message.seq,
+            sender
+        );
         return Ok(());
     }
     if record.policy.succession.is_some() {

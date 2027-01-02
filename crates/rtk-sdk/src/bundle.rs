@@ -41,7 +41,12 @@ impl BundleImport {
     /// Classify an authenticated manifest against the endpoint's durable marks (§5.1).
     pub fn freshness(stamp: &FreshnessStamp, marks: &HighWaterMarks) -> Result<Option<Outcome>> {
         if !stamp.contradicted(marks).is_empty() {
-            tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
+            note!(
+                Refused,
+                Step::Reception,
+                "bundle stamp contradicts this endpoint's feeds",
+                feeds = stamp.contradicted(marks).len()
+            );
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
         let freshness = if !stamp.rolled_back(marks).is_empty() {

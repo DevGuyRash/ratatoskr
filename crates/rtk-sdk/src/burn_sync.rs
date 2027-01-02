@@ -969,8 +969,14 @@ impl BrokerClient {
                 .await?
                 .map_err(SdkError::Outcome)?;
             if let Some(loss) = loss {
-                tracing::warn!(target: "rtk_sdk", %space, held = loss.held, broker = loss.broker,
-                    "broker-record-regressed: shorter signed burn coverage");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Journal,
+                    "broker-record-regressed: shorter signed burn coverage",
+                    space,
+                    held = loss.held,
+                    shown = loss.broker
+                );
                 if let Some(status) = self.status_tx.upgrade() {
                     crate::client::publish_regression(&status, space, loss);
                 }

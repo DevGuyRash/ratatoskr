@@ -1,4 +1,5 @@
 use super::*;
+use rtk_env::log::{Step, note};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
@@ -87,10 +88,10 @@ impl Lifecycle {
         let unavailable = match result {
             Ok(info) => {
                 if failure.take().is_some() {
-                    tracing::info!(target: "rtk_service", "custodian available again");
+                    note!(Info, Step::Custodian, "custodian available again");
                 }
                 if let Some(reason) = info.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
+                    note!(Warn, Step::Custodian, "veiled use is unavailable");
                     true
                 } else {
                     false
@@ -101,7 +102,12 @@ impl Lifecycle {
                     "The custodian is unavailable ({error}). Messages still work. The daemon will retry."
                 );
                 if failure.as_ref() != Some(&reason) {
-                    tracing::warn!(target: "rtk_service", %reason, "secrets unavailable");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "secrets unavailable",
+                        outcome = error.outcome()
+                    );
                     *failure = Some(reason);
                 }
                 true

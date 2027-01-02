@@ -36,7 +36,7 @@ use rtk_custodian::CONFINEMENT;
 use rtk_env::log::{Step, note};
 use rtk_env::{Clock, SystemClock};
 use rtk_sdk::installation::ConformanceRecord;
-use rtk_types::{CustodianClass, DurationMs, PrincipalId, Timestamp};
+use rtk_types::{CustodianClass, DurationMs, PrincipalId, Timestamp, X2Withheld};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -57,6 +57,9 @@ const KEPT: DurationMs = DurationMs::from_secs(25);
 /// How often the same news of an unconfined program is written.
 const RENEWED: DurationMs = DurationMs::from_secs(5);
 const MAX_WORD: u64 = 1024 * 1024;
+
+/// Why X2 is withheld: for the log, and for people.
+type Lack = (X2Withheld, String);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Word {
@@ -94,7 +97,7 @@ pub struct ConfinedPeer {
     bridge: bool,
     watched: OnceLock<Watched>,
     standing: Mutex<Standing>,
-    probed: tokio::sync::Mutex<Option<(Instant, std::result::Result<(), String>)>>,
+    probed: tokio::sync::Mutex<Option<(Instant, std::result::Result<(), Lack>)>>,
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -260,7 +263,7 @@ impl ConfinedPeer {
     }
 
     /// Why the agents of this daemon may not all be confined, and their workspaces.
-    async fn agents(&self, watched: &Watched) -> Result<(Option<String>, Vec<PathBuf>)> {
+    async fn agents(&self, watched: &Watched) -> Result<(Option<Lack>, Vec<PathBuf>)> {
         let mut principals = Vec::new();
         // A person or a service is no agent, whoever types their commands.
         if matches!(
@@ -288,8 +291,9 @@ impl ConfinedPeer {
             for config in [&running, &written] {
                 let agent = configured(config, name.as_deref(), principal);
                 let Some(agent) = agent.filter(|agent| agent.command.is_some()) else {
-                    lacks.get_or_insert(format!(
-                        "{called} has no `command` that the daemon starts confined"
+                    lacks.get_or_insert((
+                        X2Withheld::NoCommand,
+                        format!("{called} has no `command` that the daemon starts confined"),
                     ));
                     continue;
                 };
@@ -297,12 +301,16 @@ impl ConfinedPeer {
                     if std::ptr::eq(config, &running) {
                         self.unconfined(&called);
                     }
-                    lacks.get_or_insert(format!("{called} is configured with `confined = false`"));
+                    lacks.get_or_insert((
+                        X2Withheld::Unconfined,
+                        format!("{called} is configured with `confined = false`"),
+                    ));
                 }
                 if let Some(workspace) = &agent.workspace {
                     if crate::agent::overlaps(workspace, &self.state) {
-                        lacks.get_or_insert(format!(
-                            "the workspace of {called} holds the daemon's own state"
+                        lacks.get_or_insert((
+                            X2Withheld::WorkspaceHoldsState,
+                            format!("the workspace of {called} holds the daemon's own state"),
                         ));
                     }
                     workspaces.push(workspace.clone());
@@ -315,7 +323,7 @@ impl ConfinedPeer {
     }
 
     /// Whether the launcher's whole construction works here (§17.5).
-    async fn probe(&self) -> std::result::Result<(), String> {
+    async fn probe(&self) -> std::result::Result<(), Lack> {
         let mut probed = self.probed.lock().await;
         if let Some((at, result)) = &*probed
             && at.elapsed() < PROBED
@@ -323,11 +331,17 @@ impl ConfinedPeer {
             return result.clone();
         }
         let result = if crate::platform::container_detected() {
-            Err("this daemon runs in a container".to_owned())
+            Err((
+                X2Withheld::Container,
+                "this daemon runs in a container".to_owned(),
+            ))
         } else {
-            crate::agent::launcher_confines()
-                .await
-                .map_err(|layer| format!("this host cannot confine agents ({layer})"))
+            crate::agent::launcher_confines().await.map_err(|layer| {
+                (
+                    X2Withheld::Construction,
+                    format!("this host cannot confine agents ({layer})"),
+                )
+            })
         };
         *probed = Some((Instant::now(), result.clone()));
         result
@@ -335,24 +349,28 @@ impl ConfinedPeer {
 
     /// Why this account's agents may reach the custodian, if one may. What it finds of this daemon's
     /// own is kept for a bridge beside it.
-    async fn reachable(&self) -> Option<String> {
+    async fn reachable(&self) -> Option<Lack> {
         let Some(watched) = self.watched.get() else {
-            return Some("the daemon is still starting".into());
+            return Some((X2Withheld::Starting, "the daemon is still starting".into()));
         };
         let now = SystemClock.now();
         let (lacks, workspaces) = match self.probe().await {
             Err(reason) => (Some(reason), Vec::new()),
             Ok(()) => match self.agents(watched).await {
                 Ok(found) => found,
-                Err(error) => (Some(error.to_string()), Vec::new()),
+                Err(error) => (
+                    Some((X2Withheld::Configuration, error.to_string())),
+                    Vec::new(),
+                ),
             },
         };
         let (key, exposed) = {
             let mut standing = self.standing();
             let word = &mut standing.word;
-            let news = word.lacks != lacks || word.workspaces != workspaces;
+            let said = lacks.as_ref().map(|(_, text)| text);
+            let news = word.lacks.as_ref() != said || word.workspaces != workspaces;
             if news || word.at.saturating_add(KEPT) <= now {
-                (word.at, word.lacks, word.workspaces) = (now, lacks.clone(), workspaces);
+                (word.at, word.lacks, word.workspaces) = (now, said.cloned(), workspaces);
                 self.keep(&standing.word);
             }
             (standing.word.key, standing.word.exposed.clone())
@@ -363,7 +381,7 @@ impl ConfinedPeer {
                 Err(reason) => return Some(reason),
             },
             None if self.bridge => {
-                return Some("the bridge's configuration does not name, as `agents_of`, the state directory of the daemon that starts this account's agents".into());
+                return Some((X2Withheld::DaemonNotNamed, "the bridge's configuration does not name, as `agents_of`, the state directory of the daemon that starts this account's agents".into()));
             }
             None => None,
         };
@@ -371,16 +389,19 @@ impl ConfinedPeer {
             return lacks;
         }
         let Some((_, made)) = key else {
-            return Some("the custodian has not answered yet".into());
+            return Some((
+                X2Withheld::CustodianSilent,
+                "the custodian has not answered yet".into(),
+            ));
         };
         exposed
             .into_iter()
             .chain(others)
             .find(|(at, _)| made <= at.saturating_add(RENEWED))
             .map(|(_, who)| {
-                format!(
+                (X2Withheld::Exposed, format!(
                     "a program outside confinement acted as {who} and could have read the custodian's key. Start that agent confined only, give the custodian a new key with `rtk custodian rotate`, and replace the secrets it held"
-                )
+                ))
             })
     }
 
@@ -390,24 +411,35 @@ impl ConfinedPeer {
         &self,
         beside: &Path,
         now: Timestamp,
-    ) -> std::result::Result<Option<(Timestamp, String)>, String> {
+    ) -> std::result::Result<Option<(Timestamp, String)>, Lack> {
         let word: Word = read(&beside.join(WORD))
             .and_then(|bytes| bytes.map(|bytes| decode(&bytes)).transpose())
             .ok()
             .flatten()
-            .ok_or("the daemon that `agents_of` names has said nothing of its agents")?;
+            .ok_or_else(|| {
+                (
+                    X2Withheld::DaemonSilent,
+                    "the daemon that `agents_of` names has said nothing of its agents".to_owned(),
+                )
+            })?;
         if word.at.saturating_add(FRESH) < now {
-            return Err("the daemon that `agents_of` names does not run".into());
+            return Err((
+                X2Withheld::DaemonStopped,
+                "the daemon that `agents_of` names does not run".into(),
+            ));
         }
         if let Some(lacks) = word.lacks {
-            return Err(lacks);
+            return Err((X2Withheld::DaemonWithholds, lacks));
         }
         if word
             .workspaces
             .iter()
             .any(|workspace| crate::agent::overlaps(workspace, &self.state))
         {
-            return Err("an agent's workspace holds this bridge's own state".into());
+            return Err((
+                X2Withheld::WorkspaceHoldsState,
+                "an agent's workspace holds this bridge's own state".into(),
+            ));
         }
         Ok(word.exposed)
     }
@@ -432,7 +464,7 @@ impl ConfinedPeer {
 
     /// Why SC-2 is not in force for the daemon's own work now, if it is not.
     pub(crate) async fn shortfall(&self) -> Option<String> {
-        if let Some(reason) = self.reachable().await {
+        if let Some((_, reason)) = self.reachable().await {
             return Some(reason);
         }
         if self.standing().accepted.is_none() {
@@ -454,12 +486,13 @@ impl ConfinedPeer {
     /// None while the daemon is still starting.
     pub(crate) async fn confines(&self, principal: PrincipalId) -> Option<bool> {
         let watched = self.watched.get()?;
-        if self.reachable().await.is_some() {
+        if let Some((reason, _)) = self.reachable().await {
             note!(
                 Debug,
                 Step::CellConfinement,
                 "this device does not publish X2: not every agent of this account is shown to be confined",
-                principal
+                principal,
+                reason
             );
             return Some(false);
         }
@@ -479,6 +512,15 @@ impl ConfinedPeer {
                     })
                 })
             });
+        if !confined {
+            note!(
+                Debug,
+                Step::CellConfinement,
+                "this device does not publish X2 for an agent",
+                principal,
+                reason = X2Withheld::OtherAccess
+            );
+        }
         Some(confined)
     }
 

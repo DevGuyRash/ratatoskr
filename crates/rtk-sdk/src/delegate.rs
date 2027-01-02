@@ -819,7 +819,13 @@ pub(crate) fn keep_attribution(
         Some(held) if held == *signed => Ok(()),
         // A delegate is no member, and must not pass for one.
         None if crate::facts::load(ctx.tx, a.principal)?.is_some() => {
-            tracing::warn!(target: "rtk_sdk", delegate = %a.principal, "a delegate under a known name is not shown");
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Policy,
+                "a delegate under a known name is not shown",
+                space = a.space,
+                delegate = a.principal
+            );
             Ok(())
         }
         Some(_) => Err(Outcome::PolicyDenied.into()),

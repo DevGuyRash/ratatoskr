@@ -525,6 +525,15 @@ async fn w7_postgres_cluster() {
     );
 }
 
+/// What a broker logs while its primary replicates without waiting.
+const UNSAFE: &str = "the primary may lose acknowledged writes on a failover";
+fn says(broker: &support::Process, sentence: &str) -> bool {
+    broker
+        .logged()
+        .iter()
+        .any(|row| row["sentence"] == sentence)
+}
+
 async fn check_durability(env: &Env, address: SocketAddr, label: &str, e1: bool) {
     let reply = Https::new(address, &env.ca)
         .request("GET", "/v1/status", Vec::new(), &[])
@@ -688,7 +697,7 @@ async fn e1_requires_a_live_quorum_configuration() {
     check_durability(&env, address, warning, false).await;
     // Read the monitor's announcement before an E1 refusal could log the warning.
     tokio::time::timeout(WAIT, async {
-        while !String::from_utf8_lossy(&server.stderr()).contains(warning) {
+        while !says(&server, UNSAFE) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
@@ -725,7 +734,13 @@ async fn e1_requires_a_live_quorum_configuration() {
     );
 
     let (second, second_address) = node(&env, "asynchronous", false).await;
-    assert!(String::from_utf8_lossy(&second.stderr()).contains(warning));
+    tokio::time::timeout(WAIT, async {
+        while !says(&second, UNSAFE) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     check_durability(&env, second_address, warning, false).await;
     let mut other = Client::connect(second_address, &env.ca, &env.org.identity()).await;
     let other_space = create_space(&mut other).await;
@@ -737,7 +752,7 @@ async fn e1_requires_a_live_quorum_configuration() {
     check_durability(&env, address, "synchronous quorum", true).await;
     check_durability(&env, second_address, "synchronous quorum", true).await;
     tokio::time::timeout(WAIT, async {
-        while !String::from_utf8_lossy(&second.stderr()).contains("synchronous quorum") {
+        while !says(&second, "the primary has a synchronous quorum") {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

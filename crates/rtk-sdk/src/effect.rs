@@ -33,6 +33,7 @@ use rtk_delivery::{
     AttemptState, EffectChecks, EffectDeclaration, EffectMachine, EpochResolution, JournalResult,
     LookupResult, ReconcilerDecision, RecoveryAction, SignerBinding, classify_operation,
 };
+use rtk_env::log::{Step, note};
 use rtk_net::{Destination, HttpRequest, Limits, Network, SendProgress};
 use rtk_proto::custody::bound_target;
 use rtk_proto::{
@@ -1907,7 +1908,12 @@ impl EffectRunner {
             if (log.claim_generation > Generation(1) && !complete) || log.evidence_gap {
                 // An earlier claim holder may have attempted the effect, and nothing here proves
                 // otherwise: missing copies are not evidence of no attempt (§10.4).
-                tracing::warn!(target: "rtk_sdk", "effect evidence incomplete; no re-execution");
+                note!(
+                    Warn,
+                    Step::Attempt,
+                    "effect evidence incomplete; no re-execution",
+                    generation = log.claim_generation
+                );
                 log.evidence_gap = true;
                 self.save(&mut log).await?;
                 let action = machine.mark_evidence_gap(&run.effect_key);
@@ -4258,7 +4264,12 @@ impl<S: ExternalSystem> Run<'_, S> {
             }
             AttemptState::RetryReady => self.retry(log),
             _ => {
-                tracing::warn!(target: "rtk_sdk", "effect outcome unknown; handed to the reconciler");
+                note!(
+                    Warn,
+                    Step::Attempt,
+                    "effect outcome unknown; handed to the reconciler",
+                    evidence_gap = log.evidence_gap
+                );
                 Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                     log.evidence_gap,
                 )))
@@ -4324,7 +4335,12 @@ impl<S: ExternalSystem> Run<'_, S> {
                         ctx.tx.put(RECONCILE_PENDING, &key, &current.revision)
                     })
                     .await?;
-                tracing::warn!(target: "rtk_sdk", "effect outcome unknown; handed to the reconciler");
+                note!(
+                    Warn,
+                    Step::Attempt,
+                    "effect outcome unknown; handed to the reconciler",
+                    evidence_gap = machine.has_evidence_gap() || log.evidence_gap
+                );
                 Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                     machine.has_evidence_gap() || log.evidence_gap,
                 )))

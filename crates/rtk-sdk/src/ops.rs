@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::EffectKey;
 use rtk_delivery::Register;
+use rtk_env::log::{Step, note};
 use rtk_links::locator::{self, LocatorKey};
 use rtk_policy::AgentConsentPolicy;
 use rtk_proto::{
@@ -1000,7 +1001,14 @@ pub(crate) fn apply_sequenced(
         // for as long as it is held anywhere.
         let told = crate::derivation::tell_members(ctx, message, body);
         if let Err(outcome) = receive::verdict(told)? {
-            tracing::warn!(target: "rtk_sdk", %outcome, "no note about where a copy came from");
+            note!(
+                Warn,
+                Step::Reception,
+                "no note about where a copy came from",
+                space = message.space,
+                seq = message.seq,
+                outcome
+            );
         }
     }
     crate::reshare::record(ctx, annotation, header, body)?;
@@ -1177,7 +1185,15 @@ pub(crate) fn apply_sequenced(
                     ctx.tx.raw().execute_batch("RELEASE old_control")?;
                     // What it names may be history here as well. Nobody is told that it was refused.
                     if let Err(outcome) = receive::verdict(settled)? {
-                        tracing::info!(target: "rtk_sdk", %outcome, "nothing here for an old control to take away");
+                        note!(
+                            Info,
+                            Step::Reception,
+                            "nothing here for an old control to take away",
+                            space = message.space,
+                            seq = message.seq,
+                            sender,
+                            outcome
+                        );
                     }
                 }
             }
@@ -1428,26 +1444,58 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored an identity notice",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a device-set notice",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             // Also from a stale bundle: the statement authenticates itself and only adds to the
             // device's history, and the commit that installs the new key waits for it.
             crate::device_rotation::DEVICE_ROTATION_CONTROL if !own => {
                 if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a device-key rotation",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             // Also from a stale bundle: it authenticates itself, only ever moves the root on, and a
             // control behind it may be signed under the new root.
             crate::trust::ORG_ROOT_CONTROL if !own => {
                 if let Err(error) = crate::trust::receive(ctx, record.space, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored an org-root statement",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             crate::join_flow::DECISION_CONTROL if !history_only => {
@@ -1475,14 +1523,30 @@ pub(crate) fn apply_sequenced(
             crate::blocks::CONTROL | crate::blocks::CHANGES_CONTROL if !own => {
                 let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a word on blocks",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             // What fits a commitment in the journal fits it whenever it is read.
             crate::openings::CONTROL if !own => {
                 let heard = crate::openings::receive(ctx, record, sender, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on consent statements");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a word on consent statements",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
@@ -1572,7 +1636,15 @@ pub(crate) fn apply_sequenced(
                 // A resolution that does not verify is not one; the message stays history.
                 if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
                     let outcome = void(error)?;
-                    tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a reconciliation");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a reconciliation",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             _ => {}
@@ -1741,7 +1813,16 @@ pub(crate) fn apply_sequenced(
                 // A request ID already held for another message is a conflicting identity:
                 // the first stands and this one is not executable.
                 let outcome = void(error)?;
-                tracing::warn!(target: "rtk_sdk", outcome = %outcome, "refused a conflicting request identity");
+                note!(
+                    Refused,
+                    Step::Reception,
+                    "refused a conflicting request identity",
+                    space = message.space,
+                    seq = message.seq,
+                    sender,
+                    request = header.statement.request_id,
+                    outcome
+                );
                 return Ok(own.then_some(outcome));
             }
             let held_request =

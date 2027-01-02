@@ -81,7 +81,7 @@ fn cached_inputs(
         crate::runtime_facts::refresh(ctx, record.space, &mut cached.facts)?;
         return Ok(cached);
     }
-    tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
+    crate::store::worked(crate::store::Work::Assessed);
     let Assessment {
         declarations,
         input,
@@ -998,7 +998,13 @@ pub(crate) fn ledger(
         if let Err(error) =
             ledger.revoke_exported_object(rtk_labels::ledger::ExportedObjectId::Link(link), at)
         {
-            tracing::debug!(%link, outcome = %error.outcome(), "link revocation not applied to the ledger");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Disclosure,
+                "link revocation not applied to the ledger",
+                space,
+                outcome = error.outcome()
+            );
         }
     }
     Ok((ledger, history))

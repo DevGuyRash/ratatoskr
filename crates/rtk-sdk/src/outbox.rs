@@ -3417,7 +3417,13 @@ fn sendable<T>(
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO self_remove; RELEASE self_remove")?;
-            tracing::warn!(space = %space.space, outcome = %error.outcome(), "self-remove could not be queued");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Outbox,
+                "self-remove could not be queued",
+                space = space.space,
+                outcome = error.outcome()
+            );
             if !crate::receive::item_error(&error) {
                 working.unqueued(space.space, error);
             }

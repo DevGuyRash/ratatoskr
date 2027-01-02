@@ -167,7 +167,7 @@ pub(crate) fn watch<P, J>(
             if (begun || !restored)
                 && let Err(error) = require_last(&owner.state_directory, head.generation)
             {
-                tracing::error!(%error, "this broker accepts nothing any more");
+                rtk_env::log::note!(Error, rtk_env::log::Step::Broker, "this broker accepts nothing any more", generation = head.generation, outcome = rtk_types::HasOutcome::outcome(&error), development_detail = rtk_env::log::causes(&error));
                 owner.journals.close(Outcome::Fenced);
                 sessions.end_all(&owner);
                 return;
@@ -177,7 +177,7 @@ pub(crate) fn watch<P, J>(
                     begun = begin(&owner, restored) => match begun {
                         Ok((begun,_)) => begun,
                         Err(error) => {
-                            tracing::warn!(%error, "this broker did not take its next generation yet");
+                            rtk_env::log::note!(Warn, rtk_env::log::Step::Broker, "this broker did not take its next generation yet", outcome = rtk_types::HasOutcome::outcome(&error), development_detail = rtk_env::log::causes(&error));
                             false
                         }
                     },

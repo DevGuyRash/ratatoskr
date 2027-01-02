@@ -587,7 +587,15 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             }
             crate::contact::heard(ctx, message.space, (signer, device), message.seq)?;
         } else {
-            tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Reception,
+                "dropped a receipt no member of its space signed",
+                space = message.space,
+                seq = message.seq,
+                signer,
+                device
+            );
         }
     }
     Ok(())
@@ -753,7 +761,12 @@ impl Endpoint {
                 Ok(pass) => pass,
                 // What was taken so far is in the open run; the fault meets the next pass again.
                 Err(error) if run.is_some() => {
-                    tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), "wake collection stopped early");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Agent,
+                        "wake collection stopped early",
+                        outcome = error.outcome()
+                    );
                     break;
                 }
                 Err(error) => return Err(error),

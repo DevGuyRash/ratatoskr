@@ -125,7 +125,14 @@ pub(crate) fn receive(
             }
             if message.space == space && relayed {
                 ctx.tx.put(REFUSED, &rtk_codec::to_vec(&message)?, &())?;
-                tracing::warn!(target:"rtk_sdk", %device, ?message, "recipient refused the relay; transferred uses remain spent");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Delivery,
+                    "recipient refused the relay; transferred uses remain spent",
+                    space = message.space,
+                    seq = message.seq,
+                    device
+                );
             }
         }
         Control::Ask(signed) => {

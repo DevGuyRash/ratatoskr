@@ -468,7 +468,13 @@ pub(crate) fn learn(ctx: &mut Ctx<'_>, entry: &IdentityRecord) -> Result<()> {
     };
     let principal = signed.statement.principal;
     if let Err(outcome) = crate::receive::verdict(record(ctx, signed))? {
-        tracing::debug!(target: "rtk_sdk", %principal, %outcome, "a journaled declaration was not taken on");
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "a journaled declaration was not taken on",
+            principal,
+            outcome
+        );
     }
     Ok(())
 }

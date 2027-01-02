@@ -1031,7 +1031,14 @@ impl Endpoint {
             .await?;
         for message in receipts {
             if let Err(error) = self.acknowledge_secret_delivery(message).await {
-                tracing::warn!(target:"rtk_sdk", %error, "secret receipt waits");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Delivery,
+                    "secret receipt waits",
+                    space = message.space,
+                    seq = message.seq,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(waiting)
