@@ -61,10 +61,10 @@ impl Known {
             if waiting.contains_key(&id) {
                 continue;
             }
-            let entry = self
-                .waiting_since
-                .remove(&id)
-                .unwrap_or_else(|| (now, reply["senders"][&id].as_str().unwrap_or("").to_owned()));
+            let entry =
+                self.waiting_since.get(&id).cloned().unwrap_or_else(|| {
+                    (now, reply["senders"][&id].as_str().unwrap_or("").to_owned())
+                });
             if now >= entry.0.saturating_add(rtk_types::defaults::DEDUP_RETENTION) {
                 continue;
             }
