@@ -957,8 +957,8 @@ impl Serialize for WireBodyRef<'_> {
         fields.serialize_field("quote", self.quote)?;
         fields.serialize_field("reply_depth", &self.reply_depth)?;
         fields.serialize_field("mentions", self.mentions)?;
-        if let Some(key) = self.mention_feedback {
-            fields.serialize_field("mention_feedback", &key)?;
+        if self.mention_feedback.is_some() {
+            fields.serialize_field("mention_feedback", &self.mention_feedback)?;
         }
         fields.serialize_field("refs", self.refs)?;
         fields.serialize_field("attachments", &self.attachments)?;

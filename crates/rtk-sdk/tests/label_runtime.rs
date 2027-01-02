@@ -565,6 +565,17 @@ async fn declarations_wait_for_sequence_and_destination_growth_holds_content_unt
     let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
         panic!("hold must return its exact proposal: {error}")
     };
+    // A control can already be queued. Its caller needs the same decision
+    // as a new interactive send, and can wait on the original ID afterwards.
+    let queued = bob
+        .endpoint
+        .publish_egress_declaration(declaration(&bob, space, vec![]).await, None)
+        .await
+        .unwrap();
+    assert!(matches!(
+        b.wait_accepted(queued, std::time::Duration::from_millis(300)).await,
+        Err(rtk_sdk::SdkError::CeremonyRequired(id)) if id == proposal
+    ));
     let rendered = bob.endpoint.proposal(proposal).await.unwrap();
     assert!(rendered.text.contains(&seq.0.to_string()));
     let key = bob
@@ -607,6 +618,7 @@ async fn declarations_wait_for_sequence_and_destination_growth_holds_content_unt
         .await
         .unwrap();
     b.wait_accepted(ack, WAIT).await.unwrap();
+    b.wait_accepted(queued, WAIT).await.unwrap();
     let send = bob
         .endpoint
         .send_text(space, info.main_thread, "confirmed content".into())

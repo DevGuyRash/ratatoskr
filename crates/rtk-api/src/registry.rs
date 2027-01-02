@@ -328,6 +328,9 @@ impl OperationSpec {
         if matches!(
             self.id,
             Ack | LocatorRotate
+                | EgressPublish
+                | EgressRefresh
+                | AdmissionReattest
                 | ThreadCreate
                 | StateWrite
                 | StateResult

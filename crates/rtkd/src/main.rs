@@ -1421,7 +1421,8 @@ fn execute(cli: Cli) -> Result<()> {
     #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::ExtHost) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::ExtHost)?;
-        rtk_crypto::log::init(Program::Extension, None);
+        // Only the supervisor streams may remain open when the host confines itself.
+        // The supervisor records its lifecycle (architecture rule 7).
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::extension::ext_host,

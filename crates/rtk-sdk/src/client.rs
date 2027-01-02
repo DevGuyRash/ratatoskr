@@ -974,6 +974,61 @@ impl BrokerClient {
             (Err(_), OutboxStatus::Failed(outcome)) => {
                 Err(self.endpoint.send_refusal(id, outcome).await)
             }
+            (Err(error), OutboxStatus::Queued) => {
+                // Report the state once per wait. An unavailable diagnostic must
+                // never change what the caller knows about a durable submission.
+                let proposal = self
+                    .endpoint
+                    .run(move |ctx| {
+                        let Some(entry) = outbox::load(ctx.tx, id)? else {
+                            return Ok(None);
+                        };
+                        let space = entry.space;
+                        let record = crate::space::load(ctx.tx, space)?;
+                        let first = outbox::first_open(ctx, space)?;
+                        let waiting = receive::waiting_at_cursor(ctx.tx, space)?;
+                        let regressed = crate::contradiction::lost(ctx.tx, space)?;
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Outbox,
+                            "the wait for sequencing ended with the submission still queued",
+                            space,
+                            earlier_submission = first.as_ref().is_some_and(|first| first.id != id),
+                            prepared = matches!(entry.state, outbox::EntryState::Prepared { .. }),
+                            pending_commit = record.pending_commit.is_some(),
+                            operational = record.is_operational(),
+                            read_to_end = ctx
+                                .inner
+                                .read_to_end
+                                .contains(&space, Some(record.joined_at)),
+                            waiting_at_cursor = waiting,
+                            regressed
+                        );
+                        // A queued control can be behind another draft held by the same
+                        // ceremony. Report the head's proposal without consuming a notice.
+                        if record.is_operational()
+                            && !waiting
+                            && !regressed
+                            && let Some(first) = first
+                            && matches!(first.state, outbox::EntryState::Queued)
+                            && ctx.identity()?.credential.statement.kind
+                                == rtk_proto::PrincipalKind::Human
+                            && outbox::held_by_pre_send(ctx, &first)?
+                            && let outbox::SendGate::Paused(id) =
+                                outbox::send_gate(ctx, space, Some(first.meta.thread))?
+                        {
+                            return Ok(Some(id));
+                        }
+                        Ok(None)
+                    })
+                    .await;
+                if let Ok(Some(proposal)) = proposal
+                    && matches!(error, SdkError::Outcome(Outcome::DurablyQueued))
+                {
+                    return Err(SdkError::CeremonyRequired(proposal));
+                }
+                Err(error)
+            }
             (accepted, _) => accepted,
         }
     }
@@ -3115,6 +3170,12 @@ async fn flush<T: FrameTransport>(
                 return sends.failed((Some(space), Some(id)), error);
             }
         }
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "submission admitted to transport batch",
+            space
+        );
         inflight.sends.insert(corr, admission);
         inflight.sent_through = Some(space);
         inflight.ids.insert(id);
@@ -3578,6 +3639,13 @@ async fn handle_frame(
             frame.open::<Refused>()?.outcome
         };
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Outbox,
+                "broker refused submission",
+                space = admission.space(),
+                outcome
+            );
             let id = admission.id;
             if matches!(outcome, Outcome::OutcomeUnknown { reason: None }) {
                 inflight.ids.remove(&id);

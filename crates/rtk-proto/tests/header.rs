@@ -344,6 +344,18 @@ fn the_body_debug_output_shows_no_content_and_no_keys() {
 }
 
 #[test]
+fn the_mention_feedback_key_survives_outbox_framing() {
+    let mut body = full_body();
+    for key in [None, Some(rtk_crypto::X25519Public::from_bytes([42; 32]))] {
+        body.mention_feedback = key;
+        let (_, plaintext) = body.to_plaintext(&[]).unwrap();
+        let opened = SealedBody::from_plaintext(&plaintext).unwrap();
+        assert_eq!(opened.mentions, body.mentions);
+        assert_eq!(opened.mention_feedback, key);
+    }
+}
+
+#[test]
 fn a_reply_is_one_reference_into_the_same_space() {
     let body = full_body();
     let plaintext = body.encode().unwrap();
