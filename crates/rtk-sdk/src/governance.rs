@@ -1025,7 +1025,7 @@ pub(crate) fn held_capability(
 
 impl RoleMutation {
     /// The right a role write needs: `role:create` to create a role, `role:edit` otherwise.
-    fn right(self) -> &'static str {
+    pub(crate) fn right(self) -> &'static str {
         match self {
             RoleMutation::Create => "role:create",
             RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",
@@ -1663,7 +1663,7 @@ pub(crate) fn apply_grant_issuance(
         Ok(issuer) => match issuer.member {
             None => (true, None),
             Some(member) if member == (issuance.issuer, issuance.device) => {
-                let at = crate::capability::certified_at(ctx.tx, space, issuance.device)?;
+                let at = crate::capability::certified_at(ctx.tx, space, &record.policy, member)?;
                 (false, at)
             }
             Some(_) => (false, None),
@@ -1743,7 +1743,8 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     }
     for (device, signed) in &policy.issuers {
         let key = &signed.statement;
-        if key.device != *device
+        let place = rtk_proto::qualified_device(key.principal, key.device);
+        if (key.device != *device && place != *device)
             || !signed_by(ctx, key.principal, |signer| {
                 Ok(signed.verify(signer).map(|_| ())?)
             })?
@@ -2002,7 +2003,8 @@ pub(crate) fn continues(
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
-        let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
+        let Some(author) = crate::facts::signed_by(ctx.tx, device, statement)?.filter(|_| later)
+        else {
             return Ok(false);
         };
         return entitled(&mut states, author, "space:admin", current);
@@ -2335,9 +2337,10 @@ pub(crate) fn follow_roster(
     removes: &[DeviceCertificate],
     at: Timestamp,
 ) {
-    policy.issuers.retain(|device, _| {
-        roster.iter().any(|member| member.device == *device)
-            && removes.iter().all(|removed| removed.device != *device)
+    policy.issuers.retain(|_, issuer| {
+        let of = (issuer.statement.principal, issuer.statement.device);
+        let is_its = |member: &DeviceCertificate| (member.principal, member.device) == of;
+        roster.iter().any(is_its) && !removes.iter().any(is_its)
     });
     crate::reporting::follow_roster(policy, roster);
     let left: BTreeSet<PrincipalId> = removes
@@ -2356,7 +2359,7 @@ pub(crate) fn follow_roster(
             .into_iter()
             .partition(|grant| {
                 let grant = &grant.statement;
-                (policy.issuers.contains_key(&grant.device)
+                (policy.issuer(grant.issuer, grant.device).is_some()
                     || crate::capability::under_space(policy, grant))
                     && grant
                         .grantee()
@@ -2577,8 +2580,13 @@ pub(crate) fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement
         }
         _ => return Ok(()),
     }
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .ok_or(Outcome::SeparationRequired)?;
     // Applying a journal entry already runs inside settle. Replay only
     // the controller facts here, without applying the entry again.
     let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?

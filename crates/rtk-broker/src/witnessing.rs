@@ -28,11 +28,17 @@ pub struct JournalWitnessing {
 /// Where the audit log lives: beside the retained heads that anchor it, when there are any. Were
 /// it in the broker's state, restoring that state would rewind the log to before its witnessed
 /// heads, which is what a rewritten log looks like (§9.3), and the broker could never start.
+/// `former` are the retained heads of a server that this one took over from (§18.4). Its log goes
+/// on, so it is looked for beside them first.
 pub(crate) fn audit_database(
     configuration: Option<&JournalWitnessing>,
     state: &std::path::Path,
+    former: Option<&std::path::Path>,
 ) -> BrokerResult<PathBuf> {
-    let inside = state.join("audit.db");
+    let inside = former
+        .map(|heads| heads.with_extension("audit.db"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| state.join("audit.db"));
     let Some(configuration) = configuration else {
         return Ok(inside);
     };
@@ -43,16 +49,7 @@ pub(crate) fn audit_database(
     }
     // A log from before the broker was witnessed, or from a release that kept it in the state.
     if !path.exists() && inside.exists() {
-        let mut pending = path.clone().into_os_string();
-        pending.push(".pending");
-        let _ = std::fs::remove_file(&pending);
-        rusqlite::Connection::open(&inside)
-            .and_then(|db| db.execute("VACUUM INTO ?1", [pending.to_string_lossy()]))
-            .map_err(|e| failed(&e))?;
-        std::fs::File::open(&pending)
-            .and_then(|file| file.sync_all())
-            .and_then(|()| std::fs::rename(&pending, &path))
-            .map_err(|e| failed(&e))?;
+        copy_audit(&inside, &path)?;
     }
     Ok(path)
 }
@@ -82,6 +79,69 @@ impl JournalWitnessing {
             clock,
         )
     }
+}
+
+/// Copy the audit log at `from`, whose server need not be stopped, to `to`.
+pub(crate) fn copy_audit(from: &std::path::Path, to: &std::path::Path) -> BrokerResult<()> {
+    let failed = |error: &dyn std::fmt::Display| BrokerError::Config(format!("audit log: {error}"));
+    let mut pending = to.to_path_buf().into_os_string();
+    pending.push(".pending");
+    let _ = std::fs::remove_file(&pending);
+    rusqlite::Connection::open(from)
+        .and_then(|db| db.execute("VACUUM INTO ?1", [pending.to_string_lossy()]))
+        .map_err(|e| failed(&e))?;
+    std::fs::File::open(&pending)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| std::fs::rename(&pending, to))
+        .map_err(|e| failed(&e))
+}
+
+/// The audit log that a server takes over has to reach what the former server's witnesses saw of it.
+/// `heads` is that server's file of retained journal heads, whose trust the operator vouches for.
+pub(crate) fn verify_former_audit(
+    audit: &crate::audit::AuditStore,
+    heads: &std::path::Path,
+    trust: &crate::WitnessedHeads,
+    former: &crate::keys::Former,
+    now: rtk_types::Timestamp,
+) -> BrokerResult<()> {
+    let bytes = match std::fs::read(heads.with_extension("audit.rce")) {
+        Ok(bytes) => bytes,
+        // Its witnesses saw journals and never an audit log.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(BrokerError::refused(Outcome::JournalUnavailable)),
+    };
+    let retained: Vec<WitnessedJournalHead> = crate::wire::decode(&bytes)?;
+    // A change of its keys between two publications leaves the two files under different ones.
+    let keys: Vec<_> = std::iter::once(trust.log_key.clone())
+        .chain(former.logs_of(&trust.log_key))
+        .collect();
+    for witnessed in &retained {
+        let seen = keys.iter().any(|key| {
+            rtk_kt::check_journal_mirror(
+                JournalKind::Audit,
+                witnessed,
+                &witnessed.journal_head,
+                &trust.policy,
+                &trust.origin,
+                key,
+                now,
+            )
+            .is_ok()
+        });
+        if !seen || !audit.holds(&witnessed.journal_head)? {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "the former server's audit log does not reach what its witnesses signed, restore the whole log",
+                position = witnessed.journal_head.position
+            );
+            return Err(BrokerError::Failed(
+                "missing or damaged signed space audit history",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Consume the external audit anchors before a restore or publication can replace them.

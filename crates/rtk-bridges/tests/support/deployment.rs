@@ -178,7 +178,7 @@ where
         dir: tempfile::TempDir,
     ) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
+        let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
         // The members pin exactly the broker that serves them.
         pki.broker = broker_signer(&seed);
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
@@ -215,7 +215,6 @@ where
         hook_port: u16,
         port: u16,
     ) -> rtk_broker::Broker<P, J> {
-        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let leases = Leases::single(keys.broker_id());
         BrokerBuilder::new(
             primary,
@@ -332,8 +331,54 @@ impl Deployment {
         self.reopen(primary, 0).await;
     }
 
+    /// Replace the broker's keys with the broker stopped, as its operator does (§7.6), and start
+    /// it again. Returns the key before and the signed change.
+    pub async fn change_keys(&mut self) -> (rtk_crypto::VerifyingKey, rtk_broker::KeyLine) {
+        use std::io::Write;
+        let old = self.broker.verifying_key();
+        self.broker.shutdown().await;
+        let state = self.dir.path().join("state");
+        let seed = state.join("broker.seed");
+        if !seed.exists() {
+            let mut file = rtk_crypto::private_fs::create(seed).unwrap();
+            file.write_all(&self.seed).unwrap();
+            // The launcher claims the directory at its first start.
+            rtk_broker::place::claim(&state, &state.canonicalize().unwrap()).unwrap();
+        }
+        let dir = self.dir.path().display();
+        let config = rtk_broker::BrokerConfig::parse(&format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\ntls_cert = \"cert.pem\"\ntls_key = \"key.pem\"\n\
+             [state]\ndir = \"{dir}/state\"\n\
+             [store]\nbackend = \"sqlite\"\npath = \"{dir}/primary.db\"\n\
+             [journal.authority]\nbackend = \"sqlite\"\npath = \"{dir}/authority.db\"\n\
+             [journal.evidence]\nbackend = \"sqlite\"\npath = \"{dir}/evidence.db\"\n\
+             [trust]\nanchors = []\n\
+             [operator]\noperator = \"bridge test operator\"\njurisdiction = \"test\"\n\
+             client_ip_retention = \"test\"\nsession_log_retention = \"test\"\n\
+             audit_log_retention = \"test\"\ndelivery_record_retention = \"test\"\n\
+             link_webhook_log_retention = \"test\"\njoin_request_retention = \"test\"\n\
+             call_metadata_retention = \"test\"\nat_rest_encryption = \"test\"\n\
+             legal_demand_policy = \"test\"\ntransparency_report_cadence = \"test\"\n"
+        ))
+        .unwrap();
+        let held = rtk_broker::place::hold(&state).unwrap().unwrap();
+        let change = rtk_broker::change_keys(&config, None, &held, |_| Ok(()))
+            .await
+            .unwrap();
+        drop(held);
+        self.restart().await;
+        assert_eq!(self.broker.verifying_key(), change.verify().unwrap().broker);
+        (old, rtk_broker::KeyLine::new(vec![change]))
+    }
+
     async fn reopen(&mut self, primary: &std::path::Path, port: u16) {
         self.broker.shutdown().await;
+        let state = self.dir.path().join("state");
+        let keys = if state.join("broker.seed").exists() {
+            BrokerKeys::load(&state, rtk_broker::KT_KEY_NAME)
+        } else {
+            BrokerKeys::from_seed(&self.seed, rtk_broker::KT_KEY_NAME)
+        };
         self.broker = Self::launch(
             &self.pki,
             self.dir.path(),
@@ -342,7 +387,7 @@ impl Deployment {
                 SqliteJournalStore::open(self.dir.path().join("authority.db")).unwrap(),
                 SqliteJournalStore::open(self.dir.path().join("evidence.db")).unwrap(),
             ),
-            BrokerKeys::from_seed(&self.seed, "bridges-test").unwrap(),
+            keys.unwrap(),
             &self.ca,
             self.hook_port,
             port,

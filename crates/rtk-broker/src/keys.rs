@@ -6,7 +6,8 @@
 //! operator statement) and the franking MAC key (§9.4). The seed is created from the operating
 //! system's generator the first time the broker starts. A cluster uses a separately provisioned
 //! `cluster.seed` for key transparency, the private member-feed anchors (§8.5) and enrollment.
-//! A standalone node derives these from its own seed. Derived keys live only in zeroizing containers
+//! A standalone node derives these from its own seed. The nodes of a cluster that took conversations
+//! over share the appointed `broker.seed`, and each has a `node.seed` to tell it apart. Derived keys live only in zeroizing containers
 //! with no `Debug` or serialization. A rotation replaces the original seed with fresh signing
 //! material, independent derived storage keys and the public history (see rotation).
 //!
@@ -15,9 +16,10 @@
 
 pub mod cut;
 mod rotation;
+pub(crate) use rotation::{Former, Words};
 pub use rotation::{KeyChange, KeyLine, KeyNews, ServerKeyRotation};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rtk_crypto::{
@@ -32,6 +34,8 @@ use crate::error::{BrokerError, BrokerResult};
 
 const SEED_FILE: &str = "broker.seed";
 const CLUSTER_FILE: &str = "cluster.seed";
+/// What tells the nodes of an appointed cluster apart. They share the appointed `broker.seed`.
+const NODE_FILE: &str = "node.seed";
 /// The label of the key that object-store journals carry.
 const OBJECT_JOURNAL: &[u8] = b"object-journal";
 const SALT: &[u8] = b"ratatoskr.broker.keys/1";
@@ -39,6 +43,8 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 /// The broker's keys.
 pub struct BrokerKeys {
     pub(crate) cluster: bool,
+    /// This node's own key, where the nodes of a cluster share the one their members appointed.
+    node: Option<Arc<SigningKey>>,
     history: Vec<rotation::Retirement>,
     instance_lock: Zeroizing<[u8; 32]>,
     signing: Arc<SigningKey>,
@@ -119,6 +125,7 @@ impl BrokerKeys {
         );
         Ok(Self {
             cluster: cluster.is_some(),
+            node: None,
             history: Vec::new(),
             instance_lock: kept(own, b"personal-instance-lock")?,
             signing: Arc::new(signing),
@@ -141,6 +148,44 @@ impl BrokerKeys {
     /// The broker's identity: the digest of its signing key.
     pub fn broker_id(&self) -> BrokerId {
         BrokerId::from_key(&self.signing.verifying_key())
+    }
+
+    /// Make this server one node of an appointed cluster (§18.4). The members appoint one key, so
+    /// every node holds it, and only one of them serves at a time. The key in `dir` tells the
+    /// nodes apart where they agree on which one that is. Nobody else ever sees it.
+    pub(crate) fn join_cluster(&mut self, dir: &Path) -> BrokerResult<()> {
+        let seed = load_or_create_seed(&dir.join(NODE_FILE))?;
+        self.node = Some(Arc::new(SigningKey::generate(
+            &mut SeededRng::from_seed(*derive(&seed, b"signing")?),
+            KeyClass::Broker,
+        )));
+        self.cluster = true;
+        Ok(())
+    }
+
+    /// Whether other nodes hold this server's key too.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.node.is_some()
+    }
+
+    /// The key that this node signs with towards the other nodes of its cluster.
+    pub(crate) fn node_signing(&self) -> &Arc<SigningKey> {
+        self.node.as_ref().unwrap_or(&self.signing)
+    }
+
+    /// This node's name among the nodes of its cluster, and in the places that only it uses.
+    pub(crate) fn node_id(&self) -> BrokerId {
+        BrokerId::from_key(&self.node_signing().verifying_key())
+    }
+
+    /// This node's name among the members of a majority. The votes it gave and the generations it
+    /// was granted are kept under that name, so a node that replaces its key keeps its first one.
+    #[cfg(feature = "raft")]
+    pub(crate) fn member_id(&self) -> BrokerId {
+        match &self.node {
+            Some(_) => self.node_id(),
+            None => self.original_id(),
+        }
     }
 
     /// The broker's public signing key, which endpoints pin as the sequencer key.

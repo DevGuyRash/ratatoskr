@@ -92,6 +92,9 @@ pub(crate) fn apply(
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
+    if record.policy.succession.is_some() {
+        crate::succession::past::keep(tx, &record)?;
+    }
     let mut kept = kept(tx, record.space)?;
     let (scope, control, state) = rtk_proto::custody::change(name, body)?;
     let mut andon: Andon = tx

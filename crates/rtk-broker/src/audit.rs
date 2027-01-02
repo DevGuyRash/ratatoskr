@@ -153,6 +153,18 @@ impl AuditStore {
         }
         Ok(())
     }
+    /// Whether the log has exactly this head, now or further back. Who signed it is checked with
+    /// the whole log.
+    pub(crate) fn holds(&self, head: &JournalHead) -> BrokerResult<bool> {
+        if head.position == 0 {
+            return Ok(true);
+        }
+        let records = self.read(head.scope, head.position, 1)?;
+        Ok(records
+            .first()
+            .is_some_and(|record| record.statement.entry.head() == *head))
+    }
+
     /// Retry sources are stable source journal/message identities, distinct from the audit
     /// chain's own dedup key. One source can never append twice after a lost acknowledgment.
     pub fn append(
@@ -547,7 +559,7 @@ where
     for batch in heads.chunks(1_000) {
         let keys = batch
             .iter()
-            .map(|head| collected_key(shared.broker_id(), head.scope))
+            .map(|head| collected_key(shared.keys.node_id(), head.scope))
             .collect::<BrokerResult<Vec<_>>>()?;
         let values = shared
             .journals
@@ -938,7 +950,7 @@ where
                 .begin_apply(rtk_store::JournalKind::Authority, Scope::Deployment, None)
                 .await?;
             tx.put(
-                collected_key(shared.broker_id(), scope)?,
+                collected_key(shared.keys.node_id(), scope)?,
                 crate::wire::encode(&reached)?,
             )
             .await?;

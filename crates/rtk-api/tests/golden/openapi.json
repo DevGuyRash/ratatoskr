@@ -381,6 +381,17 @@
           "out_of_band_verified": {
             "type": "boolean"
           },
+          "principal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whose device it is. Only needed where two members' devices have the same number."
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           }
@@ -751,6 +762,11 @@
       "ApprovalAskView": {
         "description": "A decision another member asked the space's approvers for, that the caller, one of them, has not\nmade. Use `approval.propose` for agreement or `approval.reject` for refusal.",
         "properties": {
+          "later_changes": {
+            "default": false,
+            "description": "Restrictions from before a move that somebody brought late. Decide with the `take-missed`\nstep of `space.recover`, never by signing an approval.",
+            "type": "boolean"
+          },
           "message": {
             "$ref": "#/components/schemas/MessageRef"
           },
@@ -3883,6 +3899,17 @@
               "$ref": "#/components/schemas/DeviceId"
             },
             "type": "array"
+          },
+          "own": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "This device's own entry among `participants`, while it takes part. It is not the device's number\nwhere somebody else in the space had that number first."
           },
           "participants": {
             "items": {
@@ -18175,6 +18202,13 @@
               "$ref": "#/components/schemas/PrincipalId"
             },
             "type": "array"
+          },
+          "lost": {
+            "description": "What was lost with the former server, where the group goes on without its stores.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source": {
             "$ref": "#/components/schemas/SpaceId"
@@ -36964,6 +36998,103 @@
           },
           {
             "additionalProperties": false,
+            "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key. Give\n`through` if a member's device answered that the rules changed after a position.",
+            "properties": {
+              "server": {
+                "type": "string"
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "rebuild",
+                "type": "string"
+              },
+              "through": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Seq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "step",
+              "space",
+              "server"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Say which later rule changes this device knows of. It also works after the others went on\nwithout their old server's stores, for somebody they did not wait for.",
+            "properties": {
+              "offer": {
+                "type": "string"
+              },
+              "step": {
+                "const": "missed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "offer"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Hand such a list to the members of the new space, or decide on one that waits there. What its\nown signed message proves counts at once. The rest is its sender's word and changes nothing\nuntil an administrator accepts it.",
+            "properties": {
+              "accept": {
+                "default": null,
+                "description": "True to accept what waits, false to decline it. Without it nothing is decided.",
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "changes": {
+                "default": null,
+                "description": "The text from `missed`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "position": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Seq"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "default": null,
+                "description": "Instead of the text, where the list stands in the new space."
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "take-missed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Sign the continuous history checked here for the chosen operator's inspection.",
             "properties": {
               "offer": {
@@ -37222,6 +37353,14 @@
               "step": {
                 "const": "opening",
                 "type": "string"
+              },
+              "work": {
+                "default": null,
+                "description": "Only if the lost server was the organizer's home too: the operator's `work` from\n`--agreements`, which checks this device.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -37258,6 +37397,14 @@
               "step": {
                 "const": "admit",
                 "type": "string"
+              },
+              "work": {
+                "default": null,
+                "description": "Only if the lost server was the organizer's home too, and the check from `opening` is\nolder than five minutes: a new `work` from `--agreements`.",
+                "type": [
+                  "string",
+                  "null"
+                ]
               }
             },
             "required": [
@@ -37475,6 +37622,13 @@
       "SpaceRecoverResult": {
         "description": "What a recovery step produced.",
         "properties": {
+          "changes": {
+            "description": "Changes from after the common history, and what became of each in the new space.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "handovers": {
             "items": {
               "$ref": "#/components/schemas/RecoveryHandover"
@@ -37534,6 +37688,13 @@
             "description": "Requests that are `outcome-unknown: evidence-gap`. They are never run again.",
             "items": {
               "$ref": "#/components/schemas/EvidenceGapView"
+            },
+            "type": "array"
+          },
+          "later_changes": {
+            "description": "Restrictions that somebody brought after the move and that wait for an administrator.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           },

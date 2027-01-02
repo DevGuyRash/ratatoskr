@@ -1569,7 +1569,12 @@ where
                 || primary
                     .read_register(space, rtk_store::designated_broker())
                     .await?
-                    .is_some_and(|id| id.as_slice() != shared.broker_id().as_bytes())
+                    .is_some_and(|id| {
+                        // By an older key until the first start with the stores whole.
+                        !<[u8; 32]>::try_from(id.as_slice()).is_ok_and(|id| {
+                            shared.keys.is_own_id(&rtk_proto::BrokerId::from_bytes(id))
+                        })
+                    })
             {
                 return Err(BrokerError::refused(Outcome::Fenced));
             }
@@ -1950,25 +1955,10 @@ where
                 .custody
                 .clone()
                 .map(|anchor| rtk_proto::custody::CustodyHead {
-                    anchor,
-                    members: self
-                        .roster
-                        .members
-                        .iter()
-                        .map(|(id, entry)| {
-                            (
-                                *id,
-                                rtk_proto::custody::CustodyMember {
-                                    principal: entry.principal,
-                                    key: entry.key(),
-                                    since: entry.joined_at,
-                                },
-                            )
-                        })
-                        .collect(),
                     controls,
                     through,
                     more,
+                    ..self.roster.custody_head(anchor)
                 })
         } else {
             None
@@ -3165,9 +3155,8 @@ where
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
             None => Roster {
-                departed: BTreeMap::new(),
                 epoch: create.epoch,
-                members: BTreeMap::new(),
+                ..Roster::default()
             },
         };
         // The policy journal may already have installed the creator. The
@@ -3252,6 +3241,7 @@ where
         let mut tx = self.begin(lease).await?;
         let state = self.sync(&mut tx).await?;
         self.member(&caller)?;
+        let quorum = self.succession_quorum();
         // Older stores without the watermark require a fully caught-up issuer.
         let head = tx
             .get(StateTable::Registers, grant_head_key())
@@ -3259,10 +3249,70 @@ where
             .map(|bytes| decode::<Seq>(&bytes))
             .transpose()?
             .unwrap_or(Seq(state.next_seq.0.saturating_sub(1)));
-        self.machine(lease, state.next_seq)?
-            .check_grant(applied, head)?;
+        let mut machine = self.machine(lease, state.next_seq)?;
+        machine.set_quorum(quorum);
+        machine.check_grant(applied, head)?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Whether enough of those who can appoint a successor are on this side of a partition between
+    /// organizations. If they aren't, the others may have appointed one already, so this server issues
+    /// no claim and no grant until it hears from them again (§18.4). Messages go on: what came after the
+    /// agreed position is not part of the history then.
+    fn succession_quorum(&self) -> QuorumStatus {
+        let Some(plan) = self.policy.succession.as_ref() else {
+            return QuorumStatus::Established;
+        };
+        let Ok((named, required)) = plan
+            .quorum(&self.policy.lock)
+            .map_err(|_| ())
+            .and_then(|quorum| quorum.required().map_err(|_| ()))
+        else {
+            // Nobody can appoint a successor by such a rule.
+            return QuorumStatus::Established;
+        };
+        // The k is published with the rule. Who votes are those who hold the right now (§12.2).
+        let voters: BTreeSet<_> = if plan.group.is_some() {
+            let members = self.roster.members.values().map(|entry| entry.principal);
+            members
+                .filter(|principal| holds(&self.rights_of(*principal), rights::ADMIN))
+                .collect()
+        } else {
+            named
+        };
+        if voters.len() < required {
+            return QuorumStatus::Established;
+        }
+        let reached = voters.iter().filter(|voter| self.is_reached(**voter));
+        let reached = reached.count();
+        if reached >= required {
+            return QuorumStatus::Established;
+        }
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "too few of those who can appoint a successor are in reach for claims and grants",
+            reached,
+            required
+        );
+        QuorumStatus::Lost
+    }
+
+    /// Whether the server that homes `principal` is this one or linked to it. Somebody whose server is
+    /// this one counts also when they are away: no other server speaks for them.
+    fn is_reached(&self, principal: PrincipalId) -> bool {
+        let (Some(federation), Some(org)) = (&self.shared.federation, self.partner_org(principal))
+        else {
+            return true;
+        };
+        // In a cluster the partner can be linked to another of its servers than this one, which
+        // passes on the sessions of the partner's people.
+        !federation.is_cut_off(org)
+            || self
+                .roster
+                .devices_of(principal)
+                .any(|device| self.shared.hub.is_online((principal, device)))
     }
 
     async fn require_open_at(&mut self, txn: &mut P::Txn) -> BrokerResult<()> {
@@ -3441,7 +3491,7 @@ where
                         if let Some(claim) = record.claim
                             && let Some(holder) = self.roster.members.get(&claim.holder)
                         {
-                            devices.insert((holder.principal, claim.holder));
+                            devices.insert((holder.principal, holder.certificate.statement.device));
                         }
                         if change == StateChange::Decline
                             && let Some(bytes) =
@@ -3453,7 +3503,10 @@ where
                                     && let Some(entry) = self.roster.members.get(device)
                                     && self.authorize_claim(entry.principal, now).is_ok()
                                 {
-                                    devices.insert((entry.principal, *device));
+                                    devices.insert((
+                                        entry.principal,
+                                        entry.certificate.statement.device,
+                                    ));
                                 }
                             }
                         }
@@ -5066,12 +5119,11 @@ where
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
         // next claimant takes the request at the next generation without waiting for the lease.
         if !requester_cancel && let Some(claim) = record.claim {
-            let holder = self.roster.members.get(&claim.holder).map(|e| e.principal);
-            let lapsed = match holder {
+            let holder = self.roster.members.get(&claim.holder);
+            let lapsed = match holder.map(|e| (e.principal, e.certificate.statement.device)) {
                 None => true,
-                Some(principal) => {
-                    self.standing_at(txn, enrollment, principal, claim.holder)
-                        .await?
+                Some((principal, device)) => {
+                    self.standing_at(txn, enrollment, principal, device).await?
                         == Standing::Inactive
                 }
             };
@@ -5141,7 +5193,7 @@ where
             eligible,
             record.declined.clone(),
         )?;
-        coordinator.set_quorum(QuorumStatus::Established);
+        coordinator.set_quorum(self.succession_quorum());
         if lease.as_millis() > self.shared.limits.claim_lease_ms {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -5268,12 +5320,16 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
-        let executor = record.claim.map_or(slot, |claim| claim.holder);
-        let executor_key = self
+        // Attempts name the number that the device signs with. Its key tells it from another
+        // person's device of the same number, whose place in the roster differs (`slot`).
+        let holder = record.claim.map_or(slot, |claim| claim.holder);
+        let (executor, executor_key) = self
             .roster
             .members
-            .get(&executor)
-            .map_or(caller.key, RosterEntry::key);
+            .get(&holder)
+            .map_or((caller.device, caller.key), |entry| {
+                (entry.certificate.statement.device, entry.key())
+            });
         let previous = txn.get_claim(request).await?;
         // Cancellation closes the existing generation. A requester cancelling between
         // workers must not replace the executor and key recorded for that generation.
@@ -5618,32 +5674,35 @@ where
             if *level == WakeLevel::None {
                 continue;
             }
+            let mut away = Vec::new();
             for id in self.roster.devices_of(*principal) {
                 let device = (*principal, id);
-                if self.shared.hub.is_online(device) {
-                    continue;
+                if !crate::push::ping(&self.shared, device, now)
+                    && !self.shared.hub.is_online(device)
+                {
+                    away.push(device);
                 }
-                let Some(platform) = self.shared.push_registrations.platform(device) else {
-                    continue;
-                };
-                if !self.shared.limiter.allow(
-                    "push-ping",
-                    &[(
-                        crate::limits::Subject::Device(device),
-                        self.shared.rates.pings,
-                    )],
-                    now,
-                ) {
-                    continue;
-                }
-                self.shared.push_queue.offer(crate::push::PushPing {
-                    device,
-                    platform,
-                    broker: self.shared.broker_id(),
-                    at: now,
-                });
+            }
+            // A partner's device registers at its home server, which alone can ping it.
+            if !away.is_empty()
+                && let Some(federation) = &self.shared.federation
+                && let Some(org) = self.partner_org(*principal)
+            {
+                federation.wake(org, away);
             }
         }
+    }
+
+    /// The org whose server vouched for `principal` when a device of it was admitted here.
+    fn partner_org(&self, principal: PrincipalId) -> Option<rtk_types::OrgId> {
+        self.roster.members.values().find_map(|entry| {
+            let Some(crate::wire::JournalAdmission::Admitted(receipt)) = &entry.journal_admission
+            else {
+                return None;
+            };
+            let permission = &receipt.statement.validation.statement.permission;
+            (entry.principal == principal).then_some(permission.statement.org)
+        })
     }
 
     /// Validate permission before the admission is completed, by what the principal's home answered if
@@ -5805,8 +5864,9 @@ where
                 continue;
             }
             // The appointed server has already checked the original home's
-            // signed binding. It cannot issue a home journal receipt itself.
-            if self.shared.appointed.contains(&self.space) {
+            // signed binding. It cannot issue a home journal receipt itself. A partner's
+            // home is not the lost one and answers for its people as before.
+            if !remote && self.shared.appointed.contains(&self.space) {
                 continue;
             }
             if remote || self.shared.kt.entry(value.principal)?.is_some() {
@@ -6005,6 +6065,22 @@ where
         let mut change = crate::membership::Change::default();
         for cert in &commit.adds {
             let statement = &cert.statement;
+            if self.roster.forgot(statement.device)
+                && let Some(left) = txn
+                    .get(
+                        StateTable::Registers,
+                        crate::wire::departure_key(statement.device),
+                    )
+                    .await?
+                && let first = decode::<crate::wire::Departure>(&left)?.entry.principal
+                && first != statement.principal
+            {
+                change.first_holders.insert(statement.device, first);
+                // True whether or not this commit is accepted.
+                Arc::make_mut(&mut self.roster)
+                    .first_holders
+                    .insert(statement.device, first);
+            }
             // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
             // on that device's own request, open for an hour, under the key the roster holds.
             let slot = self.roster.slot(statement.principal, statement.device);
@@ -6085,7 +6161,9 @@ where
                     return Err(BrokerError::refused(Outcome::NotAdmitted));
                 }
                 for (added, permission) in commit.adds.iter().zip(&commit.permissions) {
+                    // The partner's home confirmed its own person a moment ago (`validations`).
                     if !agreed
+                        && !Vouched::abroad(&shared, permission.statement.org)
                         && crate::succession::switch::listed(
                             &shared,
                             permission.statement.home.as_deref(),
@@ -9017,7 +9095,8 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         };
-        let executor = caller.device;
+        // A claim is held by a place in the roster, which two people who share a number don't share.
+        let holder = self.roster.slot(caller.principal, caller.device);
         let approvals = match &event {
             EvidenceEvent::Attempt(attempt) => attempt.approvals().clone(),
             _ => BTreeSet::new(),
@@ -9080,7 +9159,7 @@ where
                             record.closed_at.is_none() && record.cancellation.is_none()
                         })
                         .and_then(|record| record.claim)
-                        .is_some_and(|claim| claim.accepts(executor, generation, now));
+                        .is_some_and(|claim| claim.accepts(holder, generation, now));
                     if held {
                         Ok(())
                     } else {
@@ -9287,6 +9366,7 @@ where
                         .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
                     crate::succession::burns::project(
                         &shared.audit.past,
+                        &shared.journals.former,
                         &shared.keys,
                         entry.head(),
                         notice,

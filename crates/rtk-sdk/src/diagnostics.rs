@@ -72,21 +72,20 @@ pub(crate) fn visible_device(
     device: rtk_types::DeviceId,
 ) -> Result<rtk_types::PrincipalId> {
     let me = ctx.principal()?;
-    let principal =
-        crate::facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if principal == me {
-        return Ok(principal);
+    // Two people can have a device with this number. Answer for the one that may be shown.
+    let holders = crate::facts::holders(ctx.tx, device)?;
+    if holders.contains(&me) {
+        return Ok(me);
     }
     for (_, record) in ctx
         .tx
         .scan::<crate::space::SpaceRecord>(crate::store::kind::SPACE, &[])?
     {
-        if record.policy.holds_at(me, "read", ctx.now)
-            && crate::space::info(ctx, record.space)?
-                .members
-                .contains(&principal)
-        {
-            return Ok(principal);
+        if record.policy.holds_at(me, "read", ctx.now) {
+            let members = crate::space::info(ctx, record.space)?.members;
+            if let Some(shown) = holders.iter().find(|holder| members.contains(*holder)) {
+                return Ok(*shown);
+            }
         }
     }
     Err(Outcome::NotFound.into())
@@ -186,7 +185,7 @@ impl Endpoint {
                     let posture = crate::posture::current(
                         ctx.tx,
                         &ctx.inner.trust,
-                        ctx.inner.device,
+                        (me, ctx.inner.device),
                         ctx.now,
                     )?;
                     let keys = set

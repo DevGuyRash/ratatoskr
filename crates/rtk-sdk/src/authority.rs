@@ -264,7 +264,12 @@ pub(crate) fn postures(
             continue;
         }
         let facts = crate::facts::load(ctx.tx, member.principal)?.ok_or(Outcome::NotAdmitted)?;
-        match crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)? {
+        match crate::posture::signed(
+            ctx.tx,
+            &ctx.inner.trust,
+            (member.principal, member.device),
+            ctx.now,
+        )? {
             Some(posture) => postures.push(posture),
             None if floor.without_separation() => {
                 crate::posture::enough_keys(&floor, &facts)?;
@@ -299,9 +304,10 @@ pub(crate) fn check_floor(
             return Err(Outcome::SeparationRequired.into());
         }
         for member in devices {
-            let presented = postures
-                .iter()
-                .find(|posture| posture.statement.device == member.device);
+            let presented = postures.iter().find(|posture| {
+                let of = &posture.statement;
+                (of.principal, of.device) == (member.principal, member.device)
+            });
             let device = (*principal, member.device);
             check_device_floor(ctx, record, device, rights, presented, ctx.now)?;
         }
@@ -975,6 +981,9 @@ impl Endpoint {
     /// ([`follow_partners`](crate::BrokerClient::follow_partners)) for the spaces it sequences.
     pub async fn partners_due(&self) -> Result<bool> {
         self.run(|ctx| {
+            if !crate::succession::awaited(ctx)?.is_empty() {
+                return Ok(true);
+            }
             for partner in crate::sequencer::partners(ctx)? {
                 if !crate::sequencer::is_compared(ctx, &partner)
                     || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
@@ -1008,7 +1017,7 @@ impl Endpoint {
 }
 
 /// Sign and queue one complete authority revision as the space's policy issuer.
-fn queue_authority(
+pub(crate) fn queue_authority(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     principal: PrincipalId,
@@ -1113,6 +1122,12 @@ impl Endpoint {
                 .request(&change, std::time::Duration::from_secs(10))
                 .await?;
             self.run_changed(move |ctx| {
+                if let Some(old) = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
+                {
+                    crate::succession::past::publishing(ctx.tx, space, &old)?;
+                }
                 ctx.tx
                     .put("native-broker-policy", space.as_bytes(), &change.policy)
             })

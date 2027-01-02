@@ -1,6 +1,7 @@
 //! Organizer's home check before retirement and each new Add (PRD §§5.1 and 18.4).
 //! The old server may have stopped sequencing the space. Its organization's
-//! authority is still needed. Never use the replacement as that authority.
+//! authority is still needed. The replacement is never used as that authority, except for an organizer
+//! whose home was the lost server itself ([`super::super::lost::home_key`]).
 use super::{Plan, admission::agreed_device, agreement_id, prepared};
 use crate::{BrokerClient, Result, endpoint::Ctx, facts};
 use rtk_broker::succession::fresh::HomeCheck;
@@ -8,6 +9,8 @@ use rtk_proto::{KtTreeHead, Signed};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 
 const HOME: &str = "succession-home";
+/// The check by the operator who took over from the organizer's own lost home.
+const LOST_HOME: &str = "succession-lost-home";
 
 impl crate::Endpoint {
     /// A saved Welcome needs no home service. On a blocked new Add,
@@ -30,6 +33,38 @@ impl crate::Endpoint {
         })
         .await
     }
+}
+
+impl crate::Endpoint {
+    /// Keep the operator's check of this organizer's device, for an organizer whose home was the
+    /// lost server. Where a home still answers, only that one counts.
+    pub async fn take_lost_home(
+        &self,
+        destination: SpaceId,
+        work: Signed<rtk_broker::succession::fresh::Work>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
+            let offer = offer(ctx, destination)?;
+            let home = work
+                .verify(&offer.statement.proposal.successor)?
+                .home
+                .clone()
+                .ok_or(Outcome::PolicyInputStale)?;
+            ctx.tx.put(LOST_HOME, destination.as_bytes(), &home)?;
+            require_home(ctx, &plan).map(drop)
+        })
+        .await
+    }
+}
+
+fn offer(ctx: &Ctx<'_>, destination: SpaceId) -> Result<Signed<rtk_broker::succession::Offer>> {
+    Ok(ctx
+        .tx
+        .get::<super::Archive>(super::ARCHIVE, destination.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?
+        .certificate
+        .offer)
 }
 
 impl BrokerClient {
@@ -125,12 +160,37 @@ pub(crate) fn record_home(
     ctx.tx.put(HOME, dest.as_bytes(), &(home, kt))
 }
 
-pub(crate) fn require_home(ctx: &Ctx<'_>, plan: &Plan) -> Result<Signed<HomeCheck>> {
+pub(crate) fn require_home(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<Signed<HomeCheck>> {
     if ctx
         .tx
         .exists(crate::store::kind::SINGLETON, crate::partner::CONFLICT)?
     {
         return Err(Outcome::PolicyDenied.into());
+    }
+    if let Some(home) = ctx
+        .tx
+        .get::<Signed<HomeCheck>>(LOST_HOME, plan.destination.as_bytes())?
+    {
+        let saved: super::Archive = ctx
+            .tx
+            .get(super::ARCHIVE, plan.destination.as_bytes())?
+            .ok_or(Outcome::NotAdmitted)?;
+        let key = super::super::lost::home_key(
+            ctx,
+            plan,
+            &saved.certificate,
+            &home,
+            ctx.inner.trust.broker,
+        )?;
+        if !home
+            .verify(&key)?
+            .current(agreement_id(plan)?, ctx.inner.device, ctx.now)
+            || home.statement.lost.is_none()
+            || crate::rejoin::restore_unresolved(ctx.tx, plan.statement.space)?
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        return Ok(home);
     }
     let (home, kt) = ctx
         .tx

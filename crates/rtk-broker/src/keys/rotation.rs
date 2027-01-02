@@ -9,6 +9,7 @@ use super::cut::Cut;
 use super::*;
 use rtk_crypto::{Signature, StatementClass};
 use rtk_kt::{CheckpointNote, MemoryStore, RecordLog, TransparencyPublicKey, VrfPublicKey};
+use rtk_proto::{Signed, endpoint_feeds::FeedSnapshot};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +146,27 @@ impl KeyLine {
         self.0.first().map(|step| step.change.previous)
     }
 
+    /// The key that the newest change brought in.
+    pub fn last(&self) -> Option<VerifyingKey> {
+        self.0.last().map(|step| step.change.broker)
+    }
+
+    /// Whether `id` names this server, by any key of the line. The caller has checked the line
+    /// ([`Self::since`]).
+    pub fn names(&self, id: &BrokerId) -> bool {
+        self.first()
+            .into_iter()
+            .chain(self.0.iter().map(|step| step.change.broker))
+            .any(|key| BrokerId::from_key(&key) == *id)
+    }
+
+    /// Whether `log` is a key of this server's log, by the same condition.
+    pub(crate) fn names_log(&self, log: &TransparencyPublicKey) -> bool {
+        self.0
+            .iter()
+            .any(|step| step.change.previous_log == *log || step.change.log == *log)
+    }
+
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
         Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
     }
@@ -202,6 +224,18 @@ impl KeyNews {
         })?)
     }
 
+    /// The same from a stopped server that has lost its stores and asks a partner for its journals.
+    /// It cannot show its log's head, only that it holds the log's key. That is enough for a
+    /// partner that heard of the change before, or that pins no independent witnesses.
+    pub(crate) fn offline(keys: &BrokerKeys, origin: &str) -> BrokerResult<Vec<u8>> {
+        let line = keys.line();
+        if line.is_empty() {
+            return Ok(Vec::new());
+        }
+        let head = CheckpointNote::sign(rtk_kt::LogHead::empty(origin)?, keys.kt_log())?;
+        Ok(rtk_codec::to_vec(&Self { line, head })?)
+    }
+
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
         Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
     }
@@ -240,6 +274,32 @@ impl KeyNews {
             .require_fresh(now)?;
         }
         Ok(steps)
+    }
+
+    /// [`Self::follow`], for whoever pins the server's log and not the server itself.
+    pub fn follow_log(
+        &self,
+        pinned: &TransparencyPublicKey,
+        origin: &str,
+        witnesses: &rtk_kt::WitnessPolicy,
+        now: rtk_types::Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<&[ServerKeyRotation]> {
+        let from = self
+            .line
+            .0
+            .iter()
+            .find(|step| step.change.previous_log == *pinned)
+            .map(|step| step.change.previous)
+            .or_else(|| {
+                self.line
+                    .0
+                    .last()
+                    .filter(|step| step.change.log == *pinned)
+                    .map(|step| step.change.broker)
+            })
+            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))?;
+        self.follow(&from, origin, witnesses, now, max_staleness)
     }
 }
 
@@ -447,6 +507,18 @@ impl BrokerKeys {
         *key == self.verifying_key() || self.retired().any(|change| change.previous == *key)
     }
 
+    /// Every key of this server, the present one first.
+    pub(crate) fn own_line(&self) -> Vec<VerifyingKey> {
+        std::iter::once(self.verifying_key())
+            .chain(self.retired().map(|change| change.previous))
+            .collect()
+    }
+
+    /// [`Self::is_own`], by the name that a lease or an appointment has.
+    pub(crate) fn is_own_id(&self, id: &BrokerId) -> bool {
+        *id == self.broker_id() || self.line().names(id)
+    }
+
     /// The key that this server signed one of its own kept records with. The caller has the record
     /// from its own journal, or bound to a head of it: the signature alone proves nothing about
     /// when it was made.
@@ -522,20 +594,100 @@ impl BrokerKeys {
         cut: &Cut,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
-        self.rotate_checked(dir, cluster, witnessing, cut, now, |_| Ok(()))
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            witnessing, dir, None,
+        )?)?;
+        self.audit_history(&mut audit);
+        self.rotate_beside(
+            dir,
+            cluster,
+            witnessing,
+            audit,
+            cut,
+            Words::default(),
+            now,
+            |_| Ok(()),
+        )
     }
 
-    pub(crate) fn rotate_checked(
+    /// Take the change over that the first node of an appointed cluster made (§18.4). `given` is its
+    /// new `broker.seed`. What this node signed itself, its audit log, ends here with its own heads.
+    pub(crate) fn adopt(
+        &self,
+        dir: &Path,
+        given: &Path,
+        witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        audit: &crate::audit::AuditStore,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<ServerKeyRotation> {
+        let own = Material::read(&dir.join(SEED_FILE))?;
+        let mut next = Material::read(given)?;
+        next.keys(None, self.kt_log.name())?;
+        let rotation = next
+            .history
+            .last()
+            .filter(|step| {
+                step.rotation.change.previous == self.verifying_key()
+                    && next.history.len() == own.history.len() + 1
+            })
+            .map(|step| step.rotation.clone())
+            .ok_or_else(|| {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Broker,
+                    "the given broker.seed is not the next one after this node's, give each change of the first node in turn",
+                    changes = next.history.len(),
+                    known_here = own.history.len()
+                );
+                BrokerError::refused(Outcome::PolicyDenied)
+            })?;
+        crate::witnessing::verify_audit(audit, witnessing, self, now)?;
+        let (retained, audit_file) = match witnessing {
+            Some(config) => (
+                digest(&config.retained_heads)?,
+                digest(&config.retained_heads.with_extension("audit.rce"))?,
+            ),
+            None => (None, None),
+        };
+        // What the old key vouched for, and its words for the new one, lie beside the new key.
+        let first = given.parent().ok_or_else(invalid)?;
+        crate::cluster_node::share(first, dir, Some(LINE_FILE))?;
+        Cut::read(dir, rotation.verify()?).inspect_err(|_| {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Broker,
+                "the list of what the old key vouched for is not beside the given broker.seed, name the one in the first node's own directory or copy the .rce files with it"
+            );
+        })?;
+        next.history = own.history;
+        next.history.push(Retirement {
+            rotation: rotation.clone(),
+            audit: audit.heads()?,
+            retained,
+            audit_file,
+        });
+        next.persist(dir, SEED_FILE)?;
+        publish_line(dir, &next.history)?;
+        Ok(rotation)
+    }
+
+    /// [`Self::rotate`], where the audit log is another directory's, as for an appointed server.
+    /// `words` is what one key says about spaces, so that it outlasts the server.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rotate_beside(
         &self,
         dir: &Path,
         cluster: Option<&Path>,
         witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        audit: crate::audit::AuditStore,
         cut: &Cut,
+        words: Words,
         now: rtk_types::Timestamp,
         check: impl FnOnce(&ServerKeyRotation) -> BrokerResult<()>,
     ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
         let held = shared(&dir.join(CLUSTER_FILE))?;
+        // The nodes of an appointed cluster share no second seed ([`Self::adopt`]).
         if held.is_some() != self.cluster
             || (cluster.is_some() && !self.cluster)
             || self.history.len() >= STEPS
@@ -546,9 +698,6 @@ impl BrokerKeys {
         {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
-        let mut audit =
-            crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
-        self.audit_history(&mut audit);
         crate::witnessing::verify_audit(&audit, witnessing, self, now)?;
         let mut retained = None;
         let mut audit_file = None;
@@ -595,6 +744,9 @@ impl BrokerKeys {
         material.history.push(step.clone());
         // Before the keys: a cut without its change is a file nobody asks for.
         cut.write(dir)?;
+        // Afterwards nobody can sign with the old key any more.
+        crate::projection::vouch(dir, self, new.verifying_key(), &words.appointed)?;
+        keep_pages(dir, &new, words.pages)?;
         if let Some(mut next) = next {
             if cluster.is_none() {
                 next.history.push(step);
@@ -608,8 +760,308 @@ impl BrokerKeys {
             material.keys(None, self.kt_log.name())?;
             material.persist(dir, SEED_FILE)?;
         }
+        publish_line(dir, &material.history)?;
         Ok(rotation)
     }
+}
+
+/// What a server says about its spaces when it changes its keys.
+#[derive(Default)]
+pub(crate) struct Words {
+    /// The spaces it holds by an appointment. The old key names the new one to readers of copies.
+    pub appointed: Vec<(rtk_types::SpaceId, rtk_types::Generation)>,
+    /// Who is in each space that may move, and what its members may do. The new key signs them.
+    pub pages: Vec<FeedSnapshot>,
+}
+
+/// A custodian follows a space to another server by a page that the lost one signed with its last
+/// key. One that is lost right after a change has signed none for anybody, so the change does.
+const PAGES_FILE: &str = "custody-pages.rce";
+
+fn keep_pages(dir: &Path, new: &BrokerKeys, pages: Vec<FeedSnapshot>) -> BrokerResult<()> {
+    let signed = pages
+        .into_iter()
+        .map(|page| Ok(Signed::sign(page, new.signing())?))
+        .collect::<BrokerResult<Vec<_>>>()?;
+    crate::witnessing::persist(&dir.join(PAGES_FILE), &rtk_codec::to_vec(&signed)?)
+}
+
+fn kept_pages(dir: &Path) -> BrokerResult<Vec<Signed<FeedSnapshot>>> {
+    match std::fs::read(dir.join(PAGES_FILE)) {
+        Ok(bytes) => crate::wire::decode(&bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(_) => Err(BrokerError::Failed("cannot read the pages of a key change")),
+    }
+}
+
+/// What a server that changed its keys leaves for whoever takes its stores over (§18.4). Its
+/// private key file says the same, and may be lost with the server. Nothing in it is secret.
+const LINE_FILE: &str = "key-line.rce";
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PublicStep {
+    rotation: ServerKeyRotation,
+    /// Where the audit log stood when the old key signed for the last time.
+    audit: Vec<rtk_proto::JournalHead>,
+}
+
+/// The key changes of the servers that wrote these stores, as their own directory shows them.
+/// The operator who hands the stores over vouches for the directory, as for the stores.
+#[derive(Clone, Default)]
+pub(crate) struct Former {
+    lines: Vec<Vec<PublicStep>>,
+    dirs: Vec<PathBuf>,
+    /// What replaced keys of these servers said for the ones after them ([`crate::projection`]).
+    pub(crate) handovers: Vec<rtk_proto::Signed<rtk_proto::SequencerHandover>>,
+    pages: Vec<Signed<FeedSnapshot>>,
+}
+
+impl Former {
+    pub(crate) fn read(dirs: &[PathBuf]) -> BrokerResult<Self> {
+        let mut lines: Vec<Vec<PublicStep>> = Vec::new();
+        let mut handovers = Vec::new();
+        let mut pages = Vec::new();
+        for dir in dirs {
+            handovers.extend(crate::projection::vouched(dir)?);
+            pages.extend(kept_pages(dir)?);
+            let steps = if has_seed(dir) {
+                public(&Material::read(&dir.join(SEED_FILE))?.history)
+            } else {
+                read_line(dir)?.unwrap_or_default()
+            };
+            let Some(first) = steps.first() else { continue };
+            let first = first.rotation.change.previous;
+            KeyLine(steps.iter().map(|step| step.rotation.clone()).collect()).since(&first)?;
+            // The same server's directory can be named twice.
+            if !lines
+                .iter()
+                .any(|line| line[0].rotation.change.previous == first)
+            {
+                lines.push(steps);
+            }
+        }
+        Ok(Self {
+            lines,
+            dirs: dirs.to_vec(),
+            handovers,
+            pages,
+        })
+    }
+
+    fn of(&self, id: &BrokerId) -> &[PublicStep] {
+        self.lines
+            .iter()
+            .find(|line| {
+                line.iter().any(|step| {
+                    let change = &step.rotation.change;
+                    [change.previous, change.broker]
+                        .iter()
+                        .any(|key| BrokerId::from_key(key) == *id)
+                })
+            })
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The changes of the server that signed with `key`, oldest first.
+    pub(crate) fn line(&self, key: &VerifyingKey) -> KeyLine {
+        self.line_of(BrokerId::from_key(key))
+    }
+
+    pub(crate) fn line_of(&self, id: BrokerId) -> KeyLine {
+        let steps = self.of(&id);
+        KeyLine(steps.iter().map(|step| step.rotation.clone()).collect())
+    }
+
+    /// Every key of the log that `log` belongs to.
+    pub(crate) fn logs_of(
+        &self,
+        log: &TransparencyPublicKey,
+    ) -> impl Iterator<Item = TransparencyPublicKey> + '_ {
+        let log = log.clone();
+        self.lines
+            .iter()
+            .filter(move |line| {
+                line.iter().any(|step| {
+                    let change = &step.rotation.change;
+                    change.previous_log == log || change.log == log
+                })
+            })
+            .flatten()
+            .flat_map(|step| {
+                let change = &step.rotation.change;
+                [change.previous_log.clone(), change.log.clone()]
+            })
+    }
+
+    /// The page that the server `id` signed about `space` with its present key when it took it.
+    pub(crate) fn page_of(&self, id: BrokerId, space: rtk_types::SpaceId) -> BrokerResult<Vec<u8>> {
+        let Some(key) = self.line_of(id).last() else {
+            return Ok(Vec::new());
+        };
+        self.pages
+            .iter()
+            .find(|page| page.verify(&key).is_ok_and(|page| page.spaces == [space]))
+            .map_or_else(|| Ok(Vec::new()), |page| Ok(rtk_codec::to_vec(page)?))
+    }
+
+    /// The last key of the server that once signed with `key`.
+    pub(crate) fn newest(&self, key: VerifyingKey) -> VerifyingKey {
+        self.line(&key).last().unwrap_or(key)
+    }
+
+    pub(crate) fn newest_id(&self, id: BrokerId) -> BrokerId {
+        self.of(&id)
+            .last()
+            .map_or(id, |step| BrokerId::from_key(&step.rotation.change.broker))
+    }
+
+    /// Every name of the server that `id` names, the newest first.
+    pub(crate) fn names(&self, id: BrokerId) -> Vec<BrokerId> {
+        let steps = self.of(&id);
+        let Some(last) = steps.last() else {
+            return vec![id];
+        };
+        std::iter::once(last.rotation.change.broker)
+            .chain(steps.iter().rev().map(|s| s.rotation.change.previous))
+            .map(|key| BrokerId::from_key(&key))
+            .collect()
+    }
+
+    /// The key of the same server as `key` that `signed` counts under. Only for what stands in the
+    /// stores themselves: the signature alone says nothing about when it was made.
+    pub(crate) fn signer<T: rtk_proto::Statement>(
+        &self,
+        key: VerifyingKey,
+        signed: &rtk_proto::Signed<T>,
+    ) -> VerifyingKey {
+        self.of(&BrokerId::from_key(&key))
+            .iter()
+            .map(|step| step.rotation.change.previous)
+            .find(|former| signed.verify(former).is_ok())
+            .unwrap_or(key)
+    }
+
+    /// Who signed the audit log until which entry, before `key`'s server signed with `key`.
+    pub(crate) fn tenures(&self, key: &VerifyingKey) -> Vec<crate::audit::Tenure> {
+        self.of(&BrokerId::from_key(key))
+            .iter()
+            .take_while(|step| step.rotation.change.previous != *key)
+            .map(|step| crate::audit::Tenure {
+                key: step.rotation.change.previous,
+                heads: step.audit.clone(),
+                through: rtk_types::Seq(0),
+                authority: None,
+            })
+            .collect()
+    }
+
+    /// Every change of these servers whose list of what the old key vouched for is still there.
+    pub(super) fn cuts(&self) -> impl Iterator<Item = (KeyChange, Cut)> + '_ {
+        self.lines.iter().flatten().filter_map(|step| {
+            let change = step.rotation.verified();
+            self.dirs
+                .iter()
+                .find_map(|dir| Cut::read(dir, change).ok())
+                .map(|cut| (change.clone(), cut))
+        })
+    }
+
+    /// The change that retired `key` at one of these servers.
+    pub(crate) fn change_from(&self, key: &VerifyingKey) -> Option<KeyChange> {
+        let mut steps = self.lines.iter().flatten();
+        steps
+            .find(|step| step.rotation.verified().previous == *key)
+            .map(|step| step.rotation.verified().clone())
+    }
+
+    /// The paths of what replaced keys had vouched for at `positions` of `space`.
+    pub(crate) fn proofs(
+        &self,
+        space: rtk_types::SpaceId,
+        positions: &[rtk_types::Seq],
+    ) -> BrokerResult<Vec<super::cut::CutProof>> {
+        Cut::prove(self.cuts(), space, positions)
+    }
+
+    /// What the replaced keys of `key`'s server had vouched for in `space`.
+    pub(crate) fn replaced(
+        &self,
+        key: &VerifyingKey,
+        space: rtk_types::SpaceId,
+    ) -> BrokerResult<super::cut::Replaced> {
+        let mut replaced = super::cut::Replaced::default();
+        for step in self.of(&BrokerId::from_key(key)) {
+            let change = step.rotation.verified();
+            let cut = self
+                .dirs
+                .iter()
+                .find_map(|dir| Cut::read(dir, change).ok())
+                .ok_or_else(|| BrokerError::refused(Outcome::DependencyMissing))?;
+            for vouched in cut.vouched() {
+                if let super::cut::Vouched::Item(item) = vouched
+                    && item.space == space
+                {
+                    replaced
+                        .vouched
+                        .insert((change.previous.to_bytes(), item.seq), *item);
+                }
+            }
+            replaced.changes.push(change.clone());
+        }
+        Ok(replaced)
+    }
+}
+
+fn public(history: &[Retirement]) -> Vec<PublicStep> {
+    history
+        .iter()
+        .map(|step| PublicStep {
+            rotation: step.rotation.clone(),
+            audit: step.audit.clone(),
+        })
+        .collect()
+}
+
+fn read_line(dir: &Path) -> BrokerResult<Option<Vec<PublicStep>>> {
+    let path = dir.join(LINE_FILE);
+    match std::fs::metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+        Ok(found) if found.len() > LIMIT as u64 => return Err(invalid()),
+        Ok(_) => {}
+    }
+    let limits = rtk_codec::Limits {
+        max_size: LIMIT,
+        ..LIMITS
+    };
+    let bytes = std::fs::read(path).map_err(io)?;
+    Ok(Some(rtk_codec::from_slice_with_limits(&bytes, limits)?))
+}
+
+/// Keep the public line beside the private keys. Every start does it again, so a change that was
+/// interrupted after the keys, or made by an earlier build, gets its file too.
+fn publish_line(dir: &Path, history: &[Retirement]) -> BrokerResult<()> {
+    let steps = public(history);
+    let held = read_line(dir)?.unwrap_or_default();
+    if held.len() > steps.len()
+        || held
+            .iter()
+            .zip(&steps)
+            .any(|(a, b)| a.rotation != b.rotation)
+    {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Broker,
+            "the private keys are older than the last change of this server's keys, put the present broker.seed back",
+            changes = held.len(),
+            known_here = steps.len()
+        );
+        return Err(BrokerError::refused(Outcome::Fenced));
+    }
+    if held.len() < steps.len() {
+        crate::witnessing::persist(&dir.join(LINE_FILE), &rtk_codec::to_vec(&steps)?)?;
+    }
+    Ok(())
 }
 
 const CLUSTER_NEXT: &str = "cluster.seed.next";
@@ -633,5 +1085,7 @@ fn finish_cluster(dir: &Path) -> BrokerResult<()> {
 /// The keys in `dir`, after whatever an interrupted change left undone.
 pub(super) fn open(dir: &Path, log_name: &str) -> BrokerResult<BrokerKeys> {
     finish_cluster(dir)?;
-    BrokerKeys::load(dir, log_name)
+    let keys = BrokerKeys::load(dir, log_name)?;
+    publish_line(dir, &keys.history)?;
+    Ok(keys)
 }

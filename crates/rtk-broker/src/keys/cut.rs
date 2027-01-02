@@ -96,6 +96,22 @@ impl CutProof {
     }
 }
 
+/// Whether one of `proofs` shows that a key which `changes` finds retired signed `annotation` and
+/// had vouched for exactly that before.
+pub(crate) fn vouches(
+    proofs: &[CutProof],
+    annotation: &SignedAnnotation,
+    changes: impl Fn(&VerifyingKey) -> Option<KeyChange>,
+) -> bool {
+    proofs.iter().take(PATHS).any(|proof| {
+        annotation.verify(&proof.retired).is_ok()
+            && changes(&proof.retired).is_some_and(|change| {
+                matches!(proof.verify(&change), Ok(Vouched::Item(item))
+                    if *item == CutItem::of(&annotation.statement))
+            })
+    })
+}
+
 /// Which positions of a space a member wants shown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CutQuery {
@@ -106,6 +122,67 @@ pub struct CutQuery {
 impl Statement for CutQuery {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.broker.key-vouched/1", KeyClass::Device)
+    }
+}
+
+/// The replaced keys of a server and what they had vouched for in one space, for whoever compares
+/// signed histories of it (§18.4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Oldest first.
+    pub changes: Vec<KeyChange>,
+    /// By the retired key and the position.
+    pub vouched: std::collections::BTreeMap<([u8; 32], Seq), CutItem>,
+}
+
+impl Replaced {
+    /// Take in what somebody else shows of these keys. Each path leads to a root that both keys of a
+    /// change signed, so it doesn't matter who brings it. What belongs to no change here is left out.
+    pub fn learn(&mut self, proofs: &[CutProof]) -> BrokerResult<()> {
+        for proof in proofs {
+            let Some(change) = self
+                .changes
+                .iter()
+                .find(|change| change.previous == proof.retired)
+            else {
+                continue;
+            };
+            if let Vouched::Item(item) = proof.verify(change)? {
+                self.vouched
+                    .insert((proof.retired.to_bytes(), item.seq), *item);
+            }
+        }
+        Ok(())
+    }
+
+    /// `annotation`, signed with `key` or with a key that `key` replaced and that had vouched for
+    /// exactly this position.
+    pub fn verify<'a>(
+        &self,
+        key: &VerifyingKey,
+        annotation: &'a SignedAnnotation,
+    ) -> BrokerResult<&'a DeliveryAnnotation> {
+        let refusal = match annotation.verify(key) {
+            Ok(at) => return Ok(at),
+            Err(error) => error,
+        };
+        let mut newer = *key;
+        for change in self.changes.iter().rev() {
+            if change.broker != newer {
+                continue;
+            }
+            newer = change.previous;
+            if let Ok(at) = annotation.verify(&change.previous) {
+                let known = self.vouched.get(&(change.previous.to_bytes(), at.seq));
+                if known != Some(&CutItem::of(at)) {
+                    return Err(
+                        crate::succession::HistoryGap::Unverified { position: at.seq.0 }.into(),
+                    );
+                }
+                return Ok(at);
+            }
+        }
+        Err(refusal.into())
     }
 }
 
@@ -153,7 +230,7 @@ impl Cut {
     }
 
     /// The cut that `change` signs, as this server kept it.
-    fn read(dir: &Path, change: &KeyChange) -> BrokerResult<Self> {
+    pub(super) fn read(dir: &Path, change: &KeyChange) -> BrokerResult<Self> {
         let missing = |_| BrokerError::refused(Outcome::DependencyMissing);
         let bytes = std::fs::read(dir.join(Self::file(&change.previous))).map_err(missing)?;
         // The size is this server's own, and the root decides whether it is the right one.
@@ -176,21 +253,40 @@ impl Cut {
     pub(crate) fn paths(
         dir: &Path,
         keys: &BrokerKeys,
+        former: &super::Former,
         query: &CutQuery,
     ) -> BrokerResult<Vec<CutProof>> {
         if query.positions.len() > PATHS {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        let mut paths = Vec::new();
+        let mut cuts = Vec::new();
         for change in keys.retired() {
-            let cut = Self::read(dir, change)?;
+            cuts.push((change.clone(), Self::read(dir, change)?));
+        }
+        // An appointed server answers for the ones before it, which may be gone (§18.4).
+        for (change, cut) in former.cuts() {
+            if !keys.is_own(&change.previous) {
+                cuts.push((change, cut));
+            }
+        }
+        Self::prove(cuts, query.space, &query.positions)
+    }
+
+    /// The paths of `positions` in `space` to the root that each change signs.
+    pub fn prove(
+        cuts: impl IntoIterator<Item = (KeyChange, Self)>,
+        space: SpaceId,
+        positions: &[Seq],
+    ) -> BrokerResult<Vec<CutProof>> {
+        let mut paths = Vec::new();
+        for (change, cut) in cuts {
             let wanted: Vec<_> = cut
                 .vouched
                 .iter()
                 .enumerate()
                 .filter(|(_, vouched)| {
                     matches!(vouched, Vouched::Item(item)
-                        if item.space == query.space && query.positions.contains(&item.seq))
+                        if item.space == space && positions.contains(&item.seq))
                 })
                 .collect();
             if wanted.is_empty() {
@@ -251,8 +347,10 @@ where
         return Err(BrokerError::not_found());
     }
     let (state, keys) = (shared.state_directory.clone(), shared.keys.clone());
+    let former = shared.journals.former.clone();
     let paths =
-        crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &query)).await?;
+        crate::space::run_compute(shared, move || Cut::paths(&state, &keys, &former, &query))
+            .await?;
     Ok(Frame {
         body: rtk_codec::to_vec(&paths)?,
         ..frame.clone()

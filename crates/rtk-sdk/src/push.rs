@@ -177,7 +177,7 @@ impl Endpoint {
     /// Last answer from the broker currently responsible for this space.
     pub async fn push_status_for(&self, space: rtk_types::SpaceId) -> Result<PushStatus> {
         self.run(move |ctx| {
-            let broker = crate::succession::current(ctx.tx, space)?
+            let broker = crate::succession::session_key(ctx.tx, space)?
                 .as_ref()
                 .map(BrokerId::from_key);
             Ok(load(ctx.tx)?.map_or(PushStatus::Absent, |record| record.status(broker)))
@@ -194,7 +194,7 @@ impl Endpoint {
             let mut status = record.status(None);
             for space in crate::space::all(ctx.tx)? {
                 if space.is_followed()
-                    && let Some(key) = crate::succession::current(ctx.tx, space.space)?
+                    && let Some(key) = crate::succession::session_key(ctx.tx, space.space)?
                 {
                     let here = record.status(Some(BrokerId::from_key(&key)));
                     if matches!(here, PushStatus::Refused(..)) {
@@ -284,7 +284,7 @@ impl Presented {
                 if record.token.is_empty() && record.answer == Some(Ok(())) {
                     let mut outstanding = false;
                     for space in crate::space::all(ctx.tx)? {
-                        if let Some(key) = crate::succession::current(ctx.tx, space.space)? {
+                        if let Some(key) = crate::succession::session_key(ctx.tx, space.space)? {
                             outstanding |=
                                 record.replacements.get(&BrokerId::from_key(&key)) != Some(&Ok(()));
                         }

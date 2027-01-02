@@ -1039,6 +1039,14 @@ impl PostgresJournalStore {
         store.migrate().await?;
         Ok(store)
     }
+    /// The journal of a server that is gone, for reading alone. Nothing is created in it, and it
+    /// qualifies for nothing, since its primary store is not there to compare with.
+    pub fn of_lost_server(pool: Pool) -> Self {
+        Self {
+            pool,
+            qualification: Qualification::LocalOnly,
+        }
+    }
     async fn migrate(&self) -> StoreResult<()> {
         let client =
             TransactionClient::begin(checked_client(&self.pool).await.map_err(journal_failure)?)

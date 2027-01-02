@@ -3530,7 +3530,7 @@ async fn interrupted_extension(
             succession::receives(member, "after the executor stopped").await;
         }
     }
-    succession::wait_for_audit(&state, space).await;
+    support::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);

@@ -1889,9 +1889,9 @@ where
     // different partner merely because both are pinned for this org.
     let homes: Vec<_> = federation
         .homes(org)
-        .filter_map(|home| Some((home, federation.peer_key(home)?)))
+        .map(|home| (home, federation.peer_line(home)))
         .collect();
-    let sequencer = shared.keys.verifying_key();
+    let sequencer = shared.sequencer_keys();
     let principal = read.principal;
     let asked = crate::space::run_compute(shared, move || {
         // A routing hint never changes the audience of an admission receipt.
@@ -1970,9 +1970,9 @@ where
     let key = shared
         .federation
         .as_ref()
-        .and_then(|federation| federation.peer_key(peer))
+        .map(|federation| federation.admission_keys(peer))
         .ok_or_else(BrokerError::not_found)?;
-    let home = shared.keys.verifying_key();
+    let home = shared.keys.own_line();
     evidence.truncate(EVIDENCE);
     let valid = crate::space::run_compute(shared, move || {
         Ok(evidence.iter().any(|receipt| {
@@ -2000,10 +2000,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     if proof_required {
-        let key = shared.keys.verifying_key();
+        let keys = shared.sequencer_keys();
         let valid = crate::space::run_compute(shared, move || {
             Ok(evidence.iter().any(|receipt| {
-                crate::identity_admission::permits(receipt, &key, &key, principal, space).is_ok()
+                crate::identity_admission::permits(receipt, &keys, &keys, principal, space).is_ok()
             }))
         })
         .await?;

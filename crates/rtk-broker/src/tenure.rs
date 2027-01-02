@@ -25,7 +25,7 @@ pub(crate) fn scope(keys: &crate::BrokerKeys) -> BrokerResult<rtk_proto::Scope> 
     if !keys.cluster {
         return crate::kt::scope(keys);
     }
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.tenure", &keys.broker_id())?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.tenure", &keys.node_id())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(rtk_proto::Scope::Org(rtk_types::OrgId::from_bytes(id)))

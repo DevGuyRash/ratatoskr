@@ -56,6 +56,7 @@ pub mod blob;
 mod broker;
 pub mod budget;
 mod closure;
+mod cluster_node;
 pub mod compact;
 pub mod config;
 mod context;
@@ -103,6 +104,7 @@ mod object_store;
 mod operator;
 mod org_root;
 mod partner_hook;
+mod partner_keys;
 mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -134,6 +136,7 @@ mod unproven;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
+pub use cluster_node::{STOOD_DOWN, add_node};
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
@@ -148,16 +151,16 @@ pub use keys::{
 };
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, accept_fresh_agreements, accept_loss, change_keys,
+    KT_KEY_NAME, KT_ORIGIN, Rebuild, accept_fresh_agreements, accept_loss, change_keys,
     check_fresh_appointment, launch, launch_with_enrollment, launch_with_metadata, open_successor,
-    operator_statement, retire_vote, selected_succession, succession_offer, succession_status,
-    take_over,
+    operator_statement, rebuild_succession, retire_vote, selected_succession, succession_offer,
+    succession_status, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
 pub use operator::{OperatorRelease, earlier_entries};
-pub use peer_trust::{LogSource, PeerKt};
+pub use peer_trust::{KEY_CHANGES, LogSource, MAX_KEY_CHANGES, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{

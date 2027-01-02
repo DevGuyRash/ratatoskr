@@ -88,6 +88,10 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_retry_delay: Mutex<HashMap<SpaceId, DurationMs>>,
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
+    /// What this server followed of other servers' key changes.
+    pub(crate) partner_keys: Arc<crate::partner_keys::PartnerKeys>,
+    /// The origin of the organization's log, and its witnesses where this server has any.
+    pub(crate) log_pins: (String, Option<rtk_kt::WitnessPolicy>),
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
     pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,
@@ -125,6 +129,18 @@ where
         !self.appointed.is_empty()
             && !self.appointed.contains(&space)
             && self.archive_for(space).is_none()
+    }
+
+    /// Every key that sequenced the spaces of these stores, the present one first: this server's,
+    /// and those of the servers it was appointed after (§18.4).
+    pub(crate) fn sequencer_keys(&self) -> Vec<rtk_crypto::VerifyingKey> {
+        let mut keys = self.keys.own_line();
+        for term in self.audit.past.iter() {
+            if !keys.contains(&term.key) {
+                keys.push(term.key);
+            }
+        }
+        keys
     }
 
     pub(crate) fn archive_for(

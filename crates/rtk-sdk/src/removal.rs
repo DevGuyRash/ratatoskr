@@ -106,6 +106,23 @@ pub(crate) fn departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) 
     tx.put(DEPARTED, &key, &since)
 }
 
+/// Every departure after `start`, with the place of the device.
+pub(crate) fn departures(tx: &Tx<'_>, space: SpaceId, start: Seq) -> Result<Vec<(DeviceId, Seq)>> {
+    let mut found = Vec::new();
+    for (key, _) in tx.scan::<Seq>(DEPARTED, space.as_bytes())? {
+        let (Some(device), Some(at)) = (key.get(16..32), key.get(32..)) else {
+            return Err(crate::store::undecodable("departed device"));
+        };
+        let device: [u8; 16] = crate::store::exact(device, "departed device")?;
+        let at: [u8; 8] = crate::store::exact(at, "departed device")?;
+        let at = Seq(u64::from_be_bytes(at));
+        if at > start {
+            found.push((DeviceId::from_bytes(device), at));
+        }
+    }
+    Ok(found)
+}
+
 /// Only the first departure after the message could close a membership containing it.
 pub(crate) fn member_at(
     tx: &Tx<'_>,

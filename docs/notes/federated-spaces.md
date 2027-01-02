@@ -10,6 +10,8 @@ Each device keeps its authenticated session at its own broker. It can fetch a pu
 2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
 3. **It stays current.** Revocations, burns, execution evidence and the state of this device are asked of each sequencer about its own spaces, and kept apart for each. What starts an effect in such a space needs current answers of both brokers: the home broker journals the revocations of this device.
 4. **It starts again.** A reopened database may be an older copy. The home broker tells for its spaces, and each partner's broker for its own. Until a partner's broker has answered, its spaces wait: nothing is read or sent there. Nothing at home waits for it. What a partner's broker says about this device counts for its own spaces only: where it says that it saw a later state, the device starts anew there and in no other space.
+5. **It wakes devices that sleep.** A device registers for pushes at its own broker alone. Where the sequencer grants a wake to a partner's member who is away, it names that device to the partner's broker, which sends the ping without content. Nothing waits for an answer.
+6. **It stops claims and grants when too few can be reached.** In a space that names a successor, the sequencer counts the people who could appoint one: the administrators, or both people of a pair. Somebody counts if their own broker is this one or is linked to it, also while they are away. With fewer than the required number, the others may already have appointed a successor, so a claim, a renewal and a grant are refused as `fenced` until the link is back. Messages go on. This costs availability on the side with fewer administrators (§18.4). If all administrators belong to the sequencer's organization, a lost link stops nothing. Behind a forwarding broker, the sequencer sees only its own link to that one.
 
 ## Who is trusted for what
 
@@ -52,7 +54,6 @@ The operator can publish the root-signed list at `/v1/partner-orgs` with `rtkd s
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
 - A guest ticket must come from the local server or exactly one installed partner. A different origin is refused with `target-mismatch`. [How guest tickets cross the peer link](join-links.md#guest-tickets-between-partners).
 - **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
-- **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.
 
@@ -74,4 +75,4 @@ A principal revocation carries the credential and the issuer certificate from th
 
 ## A device number shared by two people
 
-The home certifies a principal and device together (§4.1). The broker checks both against the enrolled key before selecting a queue, cursor or sender chain. The first holder keeps the original storage address. A second holder gets a separate address derived from both identifiers. A stored address grants no membership. The signed header retains the device number, and the endpoint uses the signature and certified key to distinguish the two sender chains. An MLS removal by number alone refuses an ambiguous target.
+The home certifies a principal and device together (§4.1). The broker checks both against the enrolled key before selecting a queue, cursor or sender chain. The first holder keeps the original storage address. A second holder gets a separate address derived from both identifiers. A stored address grants no membership. The signed header retains the device number, and the endpoint uses the signature and certified key to distinguish the two sender chains. An MLS removal by number alone refuses an ambiguous target. What a member is told, shown or allowed goes by person and device: comparisons, admissions, rights, issuer keys, reports, claims, attempts and the participants of a call. To vouch for an admission again where two members have the number, name the person as well (`principal`).

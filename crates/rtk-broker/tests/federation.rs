@@ -15,23 +15,27 @@ use std::time::Duration;
 use common::peers::{FakePeer, PeerCa, Site, peer_tls, upgrades, wait_peered};
 use common::*;
 use futures::FutureExt;
+use rtk_broker::SpacePolicy;
 use rtk_broker::federation::{MAX_HOPS, Origin, Peer, PeerMessage, Route};
+use rtk_broker::succession::{AdministratorVote, Plan};
 use rtk_broker::wire::{
-    Accepted, AuthorityAck, ChildSend, IdentityLog, IdentityLogRead, IdentityReceipt,
+    Accepted, AuthorityAck, ChildSend, GrantFence, IdentityLog, IdentityLogRead, IdentityReceipt,
     IdentitySubmit, JoinCardRead, JoinEvidence, KtPublication, KtPublish, KtPublished,
     OrgRootSubmit, ParentProof, PeerDirectoryRead, PeerDirectoryResult, PolicyChange,
-    PostModeration, RevokeSubmit, SecretRevocationAck, WebhookDeclare,
+    PostModeration, RevokeSubmit, SecretRevocationAck, SpaceCreate, SpaceCreated, WebhookDeclare,
 };
 use rtk_crypto::{KeyClass, OsRng, SigningKey, VerifyingKey};
 use rtk_proto::{
     AuthorityEvent, BrokerId, ControllerStatement, ControllerStatementBody, Cursor, CursorRead,
     Frame, Overloaded, Refused, RevocationId, RevocationTarget, Scope, SendAccepted, SessionId,
-    SessionResume, Signed, SignedControllerStatement,
+    SessionResume, Signed, SignedControllerStatement, StateChange,
 };
 use rtk_types::{EffectClass, Generation, OrgId, Outcome, RegistrationId, Seq, SpaceId};
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
+    a_partners_sleeping_device_is_pinged_by_its_home => partner_ping;
+    the_side_without_a_quorum_issues_no_claims_and_grants => side_without_quorum;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
     an_ambiguous_handle_route_is_not_an_unknown_name => ambiguous_handle;
     journal_reads_charge_the_home_that_signed_the_admission => journal_share;
@@ -1500,7 +1504,7 @@ async fn receipts_beside_a_refusal(env: Env) {
                 break space;
             }
         };
-        let create = rtk_broker::wire::SpaceCreate {
+        let create = SpaceCreate {
             space,
             epoch: 0,
             policy: rtk_broker::policy::SpacePolicy::new_private(alice.id.principal),
@@ -2081,7 +2085,7 @@ async fn doubt_about_listed(env: Env) {
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     policy.card = Some(space_card(&alice.id, space, "Open", "join us"));
     let created = alice
-        .call(&rtk_broker::wire::SpaceCreate {
+        .call(&SpaceCreate {
             space,
             epoch: 0,
             policy,
@@ -4673,6 +4677,110 @@ async fn cross_org_space(env: Env) {
     pair.stop().await;
 }
 
+/// §18.4. Alice is one of three administrators, and the other two are the partner's. While the two
+/// servers are apart, those two can appoint a successor, so Alice's server issues no claim and no grant.
+/// Messages go on, and so does a space whose administrators are all on this side.
+async fn side_without_quorum(env: Env) {
+    let Pair {
+        ca,
+        a_site,
+        b_site,
+        b_org,
+        a,
+        b,
+    } = Pair::new(&env).await;
+    let alice_id = env.org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut theirs = Vec::new();
+    for id in [b_org.identity(), b_org.identity()] {
+        theirs.push(Client::connect(b.addr, &env.ca, &id).await);
+    }
+    let administrators = |principals: BTreeSet<_>| {
+        let mut policy = SpacePolicy::new_private(alice_id.principal);
+        for principal in &principals {
+            let owner = policy.assignments[&alice_id.principal].clone();
+            policy.assignments.insert(*principal, owner);
+        }
+        policy.succession = Some(Plan {
+            origin: a.key,
+            brokers: [b_site.id()].into(),
+            group: Some(AdministratorVote {
+                required: principals.len() / 2 + 1,
+                principals,
+            }),
+            pair: None,
+        });
+        policy
+    };
+    let all: BTreeSet<_> = theirs.iter().map(|client| client.id.principal).collect();
+    let all = all.into_iter().chain([alice_id.principal]).collect();
+    let shared = administrators(all);
+    let own = administrators([alice_id.principal].into());
+    let mut spaces = Vec::new();
+    for policy in [shared, own] {
+        let space = SpaceId::from_bytes(random16());
+        let create = SpaceCreate {
+            space,
+            epoch: 0,
+            policy,
+            retention: None,
+        };
+        open_or_refusal::<SpaceCreated>(&alice.call(&create).await).unwrap();
+        let ids: Vec<_> = theirs.iter().map(|client| client.id.clone()).collect();
+        let added = add_members(&mut alice, space, 0, &ids.iter().collect::<Vec<_>>()).await;
+        spaces.push((space, Seq(added)));
+    }
+    let [(shared, in_shared), (own, in_own)] = spaces[..] else {
+        unreachable!()
+    };
+    request_and_claim(&mut alice, shared, EffectClass::E1).await;
+    assert_eq!(grants(&mut alice, shared, in_shared).await, Ok(()));
+
+    for client in theirs {
+        client.close().await;
+    }
+    b.stop().await;
+    let apart = tokio::time::Instant::now();
+    while grants(&mut alice, shared, in_shared).await.is_ok() {
+        assert!(apart.elapsed() < WAIT, "the partner was not missed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        grants(&mut alice, shared, in_shared).await,
+        Err(Outcome::Fenced)
+    );
+    let spec = Spec::request(EffectClass::E1);
+    let asked = message(&alice_id, shared, 1, &spec, b"a request is a message");
+    open_or_refusal::<SendAccepted>(&alice.call(&asked).await).unwrap();
+    let before = sender_head(shared, &alice_id);
+    let claim = Spec::claim(spec.request, StateChange::Claim, Generation(1));
+    let claimed = message(&alice_id, shared, 1, &claim, b"mine");
+    let refused = open_or_refusal::<SendAccepted>(&alice.call(&claimed).await);
+    assert_eq!(refused.err(), Some(Outcome::Fenced));
+    rewind_sender(shared, &alice_id, before);
+    send_text(&mut alice, shared, 1, b"still talking").await;
+    request_and_claim(&mut alice, own, EffectClass::E1).await;
+    assert_eq!(grants(&mut alice, own, in_own).await, Ok(()));
+
+    // The partner is back, and the same request can be claimed.
+    let b = b_site
+        .start(&env, vec![a_site.as_peer(&ca)], Pair::options(&env, &b_org))
+        .await;
+    wait_peered(&a, b_site.id()).await;
+    let claimed = message(&alice_id, shared, 1, &claim, b"mine");
+    open_or_refusal::<SendAccepted>(&alice.call(&claimed).await).unwrap();
+    assert_eq!(grants(&mut alice, shared, in_shared).await, Ok(()));
+    alice.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Whether the sequencer of `space` lets `client`, which read up to `applied`, issue a grant.
+async fn grants(client: &mut Client, space: SpaceId, applied: Seq) -> Result<(), Outcome> {
+    let asked = client.call(&GrantFence { space, applied }).await;
+    open_or_refusal::<Accepted>(&asked).map(|_| ())
+}
+
 /// Alice, connected to her home broker, published in KT there and with one identity event
 /// journaled: her journal as her own devices read it.
 async fn journaled(env: &Env, alice: &mut Client, alice_id: &Identity) -> IdentityLog {
@@ -6565,6 +6673,44 @@ async fn relayed_space(env: Env) {
         assert_eq!(last.body().unwrap(), b"from bob");
         last.annotation().verify(&q.key).unwrap();
     }
+    // §7.9. A message whose file list was sealed to a key that Q doesn't have is refused. Sealed again,
+    // the same signed message has the same ID, and R passes it on all the same.
+    let blob = upload_file(&mut bob, space).await;
+    let uses = [rtk_proto::files::FileUse {
+        ciphertext_hash: blob,
+        end: rtk_proto::files::FileEnd::Message,
+    }];
+    let opening = rtk_crypto::FileOpening::generate(&mut OsRng);
+    let spec = Spec::text();
+    let mut with_file = header(&bob_id, space, &spec, b"with a file").statement;
+    with_file.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
+    let signed = Signed::sign(with_file, &bob_id.key).unwrap();
+    let mut sent = message_with(signed, space, 1, b"with a file");
+    let mut key = declare(&mut bob, &mut sent, &opening, &uses, now()).await;
+    let resealed = sent.clone();
+    key.public = rtk_crypto::X25519Secret::generate(&mut OsRng).public_key();
+    sent.file_instruction = Some(
+        rtk_proto::files::FileInstruction::seal(
+            &key,
+            &sent.header,
+            &sent.mls,
+            &opening,
+            &uses,
+            now(),
+            &bob_id.key,
+        )
+        .unwrap(),
+    );
+    assert_eq!(refused(&bob.call(&sent).await), Outcome::PolicyInputStale);
+    assert_eq!(sent.header, resealed.header);
+    let accepted = open_or_refusal::<SendAccepted>(&bob.call(&resealed).await).unwrap();
+    assert!(!accepted.deduplicated);
+    accepted.annotation.verify(&q.key).expect("sequenced by Q");
+    let file_seq = accepted.annotation.statement.seq.0;
+    for client in [&mut alice, &mut bob] {
+        let got = items_through(client, file_seq, WAIT).await;
+        assert_eq!(got.last().unwrap().body().unwrap(), b"with a file");
+    }
     assert!(
         items(&mut bob, 1, QUIET).await.is_empty(),
         "each item reaches Bob once"
@@ -7215,6 +7361,74 @@ async fn relay_routes(env: Env) {
     b.stop().await;
 }
 
+/// A wake in a space that another organization's server orders reaches a phone without a session
+/// (§5, §11.4): its own home, where it registered, sends the ping, which names itself only.
+async fn partner_ping(env: Env) {
+    let push = std::sync::Arc::new(rtk_broker::RecordingPush::new());
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let options = || Start {
+        limits: rtk_broker::config::Limits {
+            wake_window_ms: 1,
+            ..rtk_broker::config::Limits::default()
+        },
+        ..Pair::options(&env, &b_org)
+    };
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    let sends = Start {
+        push: Some(push.clone()),
+        ..options()
+    };
+    let b = b_site.start(&env, vec![a_site.as_peer(&ca)], sends).await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let (alice_id, bob_id) = (env.org.identity(), b_org.identity());
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let register = rtk_broker::wire::PushRegister {
+        platform: rtk_broker::wire::PushPlatform::Apns,
+        token: b"device-token".to_vec(),
+    };
+    let _: rtk_broker::wire::Accepted = open_or_refusal(&bob.call(&register).await).unwrap();
+    // The home vouches for the device, so the sequencer knows whose it is.
+    upgrade_journal(&mut bob, &bob_id, space, a.id).await;
+    let wake = |level| Spec::text().wake(level, [bob_id.principal]);
+    let says = async |client: &mut Client, spec: &Spec, body: &[u8]| {
+        let sent = message(&client.id, space, current_epoch(space), spec, body);
+        client.call(&sent).await
+    };
+    let urgent = rtk_types::WakeLevel::Normal;
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &wake(urgent), b"online").await).unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert!(push.pings().is_empty(), "a live session needs no ping");
+
+    bob.close().await;
+    tokio::time::sleep(QUIET).await;
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &Spec::text(), b"quiet").await).unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert!(push.pings().is_empty(), "nothing that wakes nobody");
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &wake(urgent), b"asleep").await).unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while push.pings().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pings = push.pings();
+    assert_eq!(pings.len(), 1);
+    assert_eq!(pings[0].device, (bob_id.principal, bob_id.device));
+    assert_eq!(pings[0].broker, b.id, "the server that the device asks");
+    alice.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A child request whose parent another broker sequenced (AUTH-6.4-ANCESTRY): Bob's child, sent
 /// at B in his own space, names Alice's root request sequenced at A; B accepts it with the
 /// parent's annotation signed by A and the parent's header, and refuses it without that proof,
@@ -7243,6 +7457,7 @@ async fn cross_broker_ancestry(env: Env) {
         message(&bob_id, bob_space, 0, &spec, b"child")
     };
     let proof = ParentProof {
+        vouched: Vec::new(),
         annotation: accepted.annotation.clone(),
         header: parent_header.clone(),
     };
@@ -7253,6 +7468,7 @@ async fn cross_broker_ancestry(env: Env) {
         "without the parent's receipt"
     );
     let forged = ParentProof {
+        vouched: Vec::new(),
         annotation: Signed::sign(
             accepted.annotation.statement.clone(),
             &SigningKey::generate(&mut OsRng, KeyClass::Broker),
@@ -7261,6 +7477,7 @@ async fn cross_broker_ancestry(env: Env) {
         header: parent_header.clone(),
     };
     let mismatched = ParentProof {
+        vouched: Vec::new(),
         annotation: other_accepted.annotation.clone(),
         header: parent_header.clone(),
     };

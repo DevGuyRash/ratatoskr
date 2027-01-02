@@ -617,7 +617,7 @@ fn holder(
         return requester(ctx, space, request, sender).map(drop);
     }
     if held.claim.is_none_or(|claim| {
-        claim.device != device || claim.generation != generation || claim.expires() <= at
+        !claim.held_by(sender, device) || claim.generation != generation || claim.expires() <= at
     }) {
         return Err(Outcome::Fenced.into());
     }
@@ -880,8 +880,13 @@ pub(crate) fn start_interrupt(
     if ctx.tx.exists(INTERRUPT, &key)? {
         return Ok(());
     }
-    let tier = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
+    let tier = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .map_or(rtk_types::WakeTier::A, |p| p.declaration.wake_tier);
     let interrupt = CooperativeInterrupt::notify(request, deadline, ctx.now, true, Ok(()), tier)?;
     ctx.tx.put(INTERRUPT, &key, &interrupt)?;
     if tier == rtk_types::WakeTier::A {

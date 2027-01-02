@@ -1183,7 +1183,8 @@ pub struct Forwarder {
     pub statement: rtk_kt::SignedOperatorStatement,
 }
 
-/// Statements observed on requests since the sequencer started.
+/// Statements observed on requests since the sequencer started. A server that members appointed
+/// adds its own (§18.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forwarders {
     /// The distinct forwarding brokers observed here.
@@ -2786,6 +2787,11 @@ pub struct Roster {
     /// learn of it. A roster without any keeps the shape stored before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub departed: BTreeMap<DeviceId, Departure>,
+    /// Who held a device number first, where another person came in under the same one after the
+    /// first had left and this roster had no more room for that departure. The members' devices
+    /// don't forget the first holder, so neither may the slots here ([`Self::slot`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub first_holders: BTreeMap<DeviceId, PrincipalId>,
 }
 
 impl<'de> Deserialize<'de> for Roster {
@@ -2797,12 +2803,15 @@ impl<'de> Deserialize<'de> for Roster {
             members: BTreeMap<DeviceId, RosterEntry>,
             #[serde(default)]
             departed: compat::Newer<BTreeMap<DeviceId, Departure>>,
+            #[serde(default)]
+            first_holders: BTreeMap<DeviceId, PrincipalId>,
         }
         let fields: Fields = compat::fields(deserializer)?;
         Ok(Roster {
             epoch: fields.epoch,
             members: fields.members,
             departed: fields.departed.0,
+            first_holders: fields.first_holders,
         })
     }
 }
@@ -2856,18 +2865,32 @@ pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("departure", device.as_bytes())
 }
 
-/// An alternative per-space storage address for colliding device numbers.
-/// It confers no authority. Every use checks the certificate's full identity.
-pub fn qualified_device(principal: PrincipalId, device: DeviceId) -> DeviceId {
-    let mut pair = [0; 32];
-    pair[..16].copy_from_slice(principal.as_bytes());
-    pair[16..].copy_from_slice(device.as_bytes());
-    let mut id = [0; 16];
-    id.copy_from_slice(&state_key("member-slot", &pair).0[..16]);
-    DeviceId::from_bytes(id)
-}
+pub use rtk_proto::qualified_device;
 
 impl Roster {
+    /// The members as a custodian reads them, with the grants that `anchor` names. It admits nobody
+    /// while the controls after the anchor are not with it.
+    pub(crate) fn custody_head(
+        &self,
+        anchor: Signed<rtk_proto::custody::GrantAnchor>,
+    ) -> rtk_proto::custody::CustodyHead {
+        let members = self.members.iter().map(|(id, entry)| {
+            let member = rtk_proto::custody::CustodyMember {
+                principal: entry.principal,
+                key: entry.key(),
+                since: entry.joined_at,
+            };
+            (*id, member)
+        });
+        rtk_proto::custody::CustodyHead {
+            anchor,
+            members: members.collect(),
+            controls: Vec::new(),
+            through: Seq(0),
+            more: true,
+        }
+    }
+
     /// Preserve the existing queue, cursor and sender chain of the first
     /// holder. The other holder retains its slot when the first leaves.
     pub fn slot(&self, principal: PrincipalId, device: DeviceId) -> DeviceId {
@@ -2879,8 +2902,11 @@ impl Roster {
                 .get(id)
                 .or_else(|| self.departed.get(id).map(|d| &d.entry))
         };
-        if let Some(entry) = held(&device) {
-            return if matches(entry) {
+        let first = held(&device)
+            .map(|entry| entry.principal)
+            .or_else(|| self.first_holders.get(&device).copied());
+        if let Some(first) = first {
+            return if first == principal {
                 device
             } else {
                 qualified_device(principal, device)
@@ -2892,6 +2918,13 @@ impl Roster {
         } else {
             device
         }
+    }
+
+    /// Whether an older departure can still tell who held `device` first.
+    pub(crate) fn forgot(&self, device: DeviceId) -> bool {
+        !self.members.contains_key(&device)
+            && !self.departed.contains_key(&device)
+            && !self.first_holders.contains_key(&device)
     }
 
     pub fn member(&self, principal: PrincipalId, device: DeviceId) -> Option<&RosterEntry> {

@@ -64,6 +64,17 @@ pub fn object_store_credentials(path: &std::path::Path) -> BrokerResult<Zeroizin
         })
 }
 
+/// Where the seed lies that the keys of these journals come from, if it is still there.
+pub(crate) fn seed_directory(config: &BrokerConfig) -> Option<&std::path::Path> {
+    let former = config
+        .state
+        .successor
+        .and(config.state.former_seed.as_deref());
+    std::iter::once(config.state.dir.as_path())
+        .chain(former)
+        .find(|dir| crate::keys::has_seed(dir))
+}
+
 /// The secret the keys of both journals are derived from: the cluster's key file, or this
 /// broker's seed.
 fn master_key(
@@ -72,6 +83,14 @@ fn master_key(
     restored: bool,
 ) -> BrokerResult<ObjectSecret> {
     let Some(path) = &store.key else {
+        if config.state.successor.is_some()
+            && let Some(dir) = seed_directory(config)
+        {
+            // The journals outlive the server that began them, and keep its key (§18.4).
+            return Ok(BrokerKeys::load(dir, crate::launch::KT_KEY_NAME)?
+                .object_journal()
+                .clone());
+        }
         if restored && !crate::keys::has_seed(&config.state.dir) {
             // A new seed would call everything in the journals forged.
             return Err(BrokerError::Config(format!(

@@ -57,11 +57,12 @@ pub type Witnesses = [(rtkd_core::supervisor::Supervisor, tempfile::TempDir); 2]
 
 pub async fn witnesses(
     env: &Env,
+    origin: &str,
     seed: &[u8; 32],
     heads: &Path,
 ) -> (rtk_broker::witnessing::JournalWitnessing, Witnesses) {
     let registration = rtkd_core::roles::WitnessLogRegistration {
-        origin: "small.example/journals".into(),
+        origin: origin.into(),
         key: rtk_broker::BrokerKeys::from_seed(seed, "rtk.broker.kt")
             .unwrap()
             .transparency_key(),

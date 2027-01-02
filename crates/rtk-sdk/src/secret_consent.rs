@@ -245,7 +245,7 @@ pub(crate) fn receive(
     let mut sealed_to_me = false;
     for envelope in &payload.envelopes {
         sealed_to_me |= envelope.device == ctx.inner.device
-            || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me);
+            || crate::facts::has_device(ctx.tx, me, envelope.device)?;
     }
     let creator = payload
         .authority
@@ -578,7 +578,7 @@ pub(crate) fn unsent_refusal(ctx: &Ctx<'_>, secret: &SecretPayload) -> Result<Op
     let freshness = ctx.bounds()?.consent_freshness();
     for envelope in &secret.envelopes {
         if envelope.device == ctx.inner.device
-            || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me)
+            || crate::facts::has_device(ctx.tx, me, envelope.device)?
         {
             continue;
         }
@@ -864,11 +864,11 @@ impl Endpoint {
             .await?;
         let device = found.device;
         let declared = self
-            .run(move |ctx| crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now))
+            .run(move |ctx| {
+                crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)
+            })
             .await?;
-        if let Some(posture) = declared
-            && posture.principal == principal
-        {
+        if let Some(posture) = declared {
             found.enforcement = posture.declaration.enforcement;
         }
         Ok(found)
@@ -985,7 +985,7 @@ impl Endpoint {
             .find(|listed| listed.device == stated.device)
             .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
         signed.verify(&device.device_key)?;
-        let (maker, key) = (stated.device, device.device_key);
+        let (maker, key) = ((stated.creator, stated.device), device.device_key);
         self.run(move |ctx| crate::secret_proof::verified_maker(ctx, maker, key))
             .await
     }
