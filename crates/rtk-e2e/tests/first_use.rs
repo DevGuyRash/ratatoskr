@@ -356,27 +356,35 @@ fn clean_restarts_do_not_wait_for_the_previous_device_owner() {
     machine.done(None, &["daemon", "stop", "--role", "endpoint"]);
     machine.daemon.take().unwrap().wait().unwrap();
     let check = |directory: &Path, sessions: usize| {
-        let rows =
-            rtk_crypto::log::read(rtk_crypto::log::PRIVATE, directory, Default::default()).unwrap();
-        let completed = |step: &str| {
-            rows.iter()
-                .filter(|row| {
-                    row["event"] == "stop" && row["step"] == step && row["outcome"].is_null()
-                })
-                .count()
-        };
-        for step in ["ownership", "challenge", "proof"] {
-            assert!(
-                completed(step) >= sessions,
-                "missing {step} for {sessions} sessions"
+        // A one-command daemon may still be flushing its last entries.
+        machine.eventually("the endpoint's authenticated sessions", || {
+            let rows =
+                rtk_crypto::log::read(rtk_crypto::log::PRIVATE, directory, Default::default())
+                    .unwrap();
+            let ownership = |sentence: &str| {
+                rows.iter()
+                    .filter(|row| {
+                        row["sentence"] == sentence && row["fields"]["device"] == first["device"]
+                    })
+                    .count()
+            };
+            assert_eq!(
+                ownership("waiting for the previous owner of a device"),
+                0,
+                "a clean stop left a device lease behind"
             );
-        }
-        assert!(
-            !rows
-                .iter()
-                .any(|row| row["step"] == "ownership" && row["event"] == "retry"),
-            "a clean stop left a device lease behind"
-        );
+            let completed = |step: &str| {
+                rows.iter()
+                    .filter(|row| {
+                        row["event"] == "stop" && row["step"] == step && row["outcome"].is_null()
+                    })
+                    .count()
+            };
+            (ownership("device ownership acquired") >= sessions
+                && completed("challenge") >= sessions
+                && completed("proof") >= sessions)
+                .then_some(())
+        });
     };
     check(logs.path(), 2);
 

@@ -214,7 +214,12 @@ pub(crate) fn apart<T>(
             ctx.tx
                 .raw()
                 .execute_batch("ROLLBACK TO secret_proof; RELEASE secret_proof")?;
-            tracing::warn!(target: "rtk_sdk", outcome = %error.outcome(), %error, "the word on a carried secret waits");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Delivery,
+                "the word on a carried secret waits",
+                outcome = error.outcome()
+            );
             Ok(None)
         }
     }
@@ -238,7 +243,14 @@ fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<Outward> {
                 Ok(proof) => all.gifts.extend(proof.map(|proof| (proof.subject, proof))),
                 Err(error) => {
                     all.whole = false;
-                    tracing::warn!(target: "rtk_sdk", handle = %row.gift.handle, %error, "whether a given secret stands cannot be told");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Delivery,
+                        "whether a given secret stands cannot be told",
+                        space,
+                        handle = row.gift.handle,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -996,7 +1008,17 @@ pub(crate) fn receive(
             Ok(())
         }
         Ok(Word::Carrying(subjects)) => carrying(ctx, space, (sender, device), subjects),
-        Err(_) => Ok(()),
+        Err(_) => {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Delivery,
+                "a word on carried secrets cannot be read",
+                space,
+                sender,
+                device
+            );
+            Ok(())
+        }
     }
 }
 

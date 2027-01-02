@@ -1,7 +1,8 @@
 //! The rc.d scripts of a FreeBSD system install (PRD §17.5 "FreeBSD"), as text.
 //!
-//! `daemon(8)` runs each program under its own account, writes what it says to a file and starts it
-//! again however it ends. A script is on unless the administrator turns it off in `rc.conf`, since
+//! `daemon(8)` runs each program, writes what it says to a file and starts it again however it ends.
+//! A custodian has its own account from the start. A service gets its own in the jail that root makes
+//! for it ([`super::enclosure`]). A script is on unless the administrator turns it off in `rc.conf`, since
 //! the installer put it there for that. What it holds is static text, checked names and the
 //! checked path of the executable, so nothing in it needs quoting.
 use super::{
@@ -163,15 +164,10 @@ pub(super) fn definitions(
                 name: service.rcd_name(),
                 description: format!("{name} service"),
                 after: Some(service.custodian_rcd_name()),
-                user: &user,
+                // Root makes the service's jail, and the service runs in it as its own account.
+                user: "root",
                 seeded: true,
-                command: match service {
-                    Service::Endpoint => format!("{program} run --service"),
-                    Service::Gateway => format!("{program} gateway-service"),
-                    Service::Bridge(platform) => {
-                        format!("{program} bridge {} --service", platform.as_str())
-                    }
-                },
+                command: format!("{program} sandbox-launcher --service {name}"),
             }
             .file(Some(*service)),
         );

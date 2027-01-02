@@ -270,10 +270,12 @@ fn deny(
     let message = annotation.statement.message_ref();
     rtk_env::log::note!(
         Refused,
-        rtk_env::log::Step::Delivery,
+        rtk_env::log::Step::Reception,
         "refused a delivered message before injection",
-        message,
-        validation_step = step,
+        space = message.space,
+        seq = message.seq,
+        sender,
+        check = step,
         outcome
     );
     ctx.tx.put(
@@ -1595,7 +1597,13 @@ fn equivocation(
         .map_err(|_| crate::store::corrupt("sequenced annotation"))?;
     // Kept also where the space stopped for something else: on a broker that signed two histories
     // no other way out holds.
-    tracing::warn!(target: "rtk_sdk", "two sequenced items at one position: equivocation");
+    rtk_env::log::note!(
+        Warn,
+        rtk_env::log::Step::Reception,
+        "two sequenced items at one position: equivocation",
+        space = statement.space,
+        seq = statement.seq
+    );
     ctx.tx
         .put(kind::EQUIVOCATION, &key, &(first.clone(), second.clone()))?;
     space::contradict_with(ctx, statement.space, "broker-signed-sequence-conflict")
@@ -1799,7 +1807,14 @@ fn drain_space(
             None => match burned_ahead(ctx, space, position)? {
                 Some(Ok(item)) => Some(item),
                 Some(Err(outcome)) => {
-                    tracing::warn!(target: "rtk_sdk", %space, position = position.0, %outcome, "a burn notice without a valid proof leaves a gap in the space");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Reception,
+                        "a burn notice without a valid proof leaves a gap in the space",
+                        space,
+                        seq = position,
+                        outcome
+                    );
                     None
                 }
                 None => None,
@@ -1853,7 +1868,13 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
                     if !item_error(&error) {
                         return Err(error);
                     }
-                    tracing::warn!(target: "rtk_sdk", space = %record.space, outcome = %error.outcome(), "the items that wait in a space were not applied");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Reception,
+                        "the items that wait in a space were not applied",
+                        space = record.space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -1942,7 +1963,13 @@ fn well_dated(ctx: &mut Ctx<'_>, annotation: &SignedAnnotation) -> Result<bool> 
         && at < latest.statement.delivered_at
     {
         if space::load(ctx.tx, space)?.state == SpaceState::Active {
-            tracing::warn!(target: "rtk_sdk", %space, "the broker dated an item before the one it follows");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "the broker dated an item before the one it follows",
+                space,
+                seq = annotation.statement.seq
+            );
             ctx.tx
                 .put(MISDATED, space.as_bytes(), &(latest, annotation))?;
             space::contradict_with(ctx, space, "broker-signed-time-regression")?;
@@ -2017,8 +2044,13 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 }
                 crate::sequencer::verify_item(ctx, &annotation)?;
                 observe_generation(ctx.tx, statement.space, statement.generation)?;
-                tracing::warn!(target: "rtk_sdk", space = %statement.space, seq = statement.seq.0,
-                    "skipped an authenticated broker notice of an unknown kind");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Reception,
+                    "skipped an authenticated broker notice of an unknown kind",
+                    space = statement.space,
+                    seq = statement.seq
+                );
             }
         }
         Sequenced::Delivery {
@@ -2446,7 +2478,14 @@ fn header_only(
         MessageStatus::NotAddressed
     } else {
         if !proven {
-            tracing::warn!(target: "rtk_sdk", "an addressed message arrived without its content");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "an addressed message arrived without its content",
+                space = annotation.statement.space,
+                seq = annotation.statement.seq,
+                sender
+            );
         }
         MessageStatus::Withheld
     };
@@ -2557,7 +2596,13 @@ fn own_delivery(
         }
         Some(_) => {}
         None if record.state != SpaceState::Rejoining => {
-            tracing::warn!(target: "rtk_sdk", "a message this device sent is unknown here: restored state");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "a message this device sent is unknown here: restored state",
+                space = annotation.statement.space,
+                seq = annotation.statement.seq
+            );
             crate::rejoin::restored_by_evidence(ctx)?;
         }
         None => {}
@@ -2621,7 +2666,14 @@ fn settle_own(
             let EntryState::Prepared { header, mls, .. } = refused.state.clone() else {
                 return Err(SdkError::Outcome(outcome));
             };
-            tracing::warn!(target: "rtk_sdk", %outcome, "a sequenced entry of this device was refused here");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "a sequenced entry of this device was refused here",
+                space = sequenced.statement.space,
+                seq = sequenced.statement.seq,
+                outcome
+            );
             // The history keeps the position as every other member's does: a denied row, so
             // nothing else can later be accepted there.
             let message = sequenced.statement.message_ref();
@@ -3157,7 +3209,13 @@ fn foreign_delivery(
             // admission, a fresh KT view) waits at the cursor instead of being skipped: the
             // epoch must advance through it (spec 05 open question 3).
             if commit && outcome == Outcome::PolicyInputStale {
-                tracing::info!(target: "rtk_sdk", "a commit waits for its admission inputs");
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Reception,
+                    "a commit waits for its admission inputs",
+                    space = annotation.statement.space,
+                    seq = annotation.statement.seq
+                );
                 return Ok(Processed::Wait);
             }
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
@@ -3412,7 +3470,15 @@ fn take_opened(
             );
             let heard = crate::secret_word::receive(ctx, message.space, from, at, body);
             if let Err(outcome) = verdict(heard)? {
-                tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a word on secrets");
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Reception,
+                    "ignored a word on secrets",
+                    space = message.space,
+                    seq = message.seq,
+                    sender = sender.principal,
+                    outcome
+                );
             }
         }
         _ => {}
@@ -3898,7 +3964,15 @@ pub(crate) fn judge_again(
     }
     ctx.tx.raw().execute_batch("RELEASE judged_again")?;
     let judged = verdict(judged)?;
-    if judged.is_err() {
+    if let Err(outcome) = &judged {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Reception,
+            "a control judged again has no effect now",
+            space = at.space,
+            seq = at.seq,
+            outcome = outcome.clone()
+        );
         let statement = &header.statement;
         if let Some(sender) = author(ctx, header)? {
             at_time(ctx, annotation.statement.delivered_at, |ctx| {

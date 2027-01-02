@@ -821,6 +821,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "capsicum"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbcb0b33b28417c9dc8af6170cf93184f18668e41008c0cf04196958fa866e82"
+dependencies = [
+ "ctor",
+ "libc",
+ "version_check",
+]
+
+[[package]]
 name = "cast"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1528,6 +1539,16 @@ checksum = "7ed89bf5e2d6dfa1762dcd00e1ef68f1f6070a67e217ce280ab6b53971c3a60d"
 dependencies = [
  "digest 0.11.3",
  "subtle",
+]
+
+[[package]]
+name = "ctor"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a2785755761f3ddc1492979ce1e48d2c00d09311c39e4466429188f3dd6501"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4119,15 +4140,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "matchers"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
-dependencies = [
- "regex-automata",
-]
-
-[[package]]
 name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6209,8 +6221,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -6415,7 +6425,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
  "url",
  "x509-parser",
  "zeroize",
@@ -6505,7 +6514,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
- "tracing-subscriber",
  "url",
  "wat",
  "xtask",
@@ -6737,6 +6745,7 @@ name = "rtk-ipc"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "capsicum",
  "data-encoding",
  "http-body-util",
  "hyper",
@@ -7037,7 +7046,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
  "zeroize",
 ]
 
@@ -7262,8 +7270,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 
@@ -7273,6 +7279,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "capsicum",
  "data-encoding",
  "deadpool-postgres",
  "ed25519-dalek",
@@ -7340,8 +7347,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
- "tracing",
- "tracing-subscriber",
  "url",
  "win-custody",
  "windows-permissions",
@@ -9068,14 +9073,10 @@ version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
- "matchers",
  "nu-ansi-term",
- "once_cell",
- "regex-automata",
  "sharded-slab",
  "smallvec",
  "thread_local",
- "tracing",
  "tracing-core",
 ]
 

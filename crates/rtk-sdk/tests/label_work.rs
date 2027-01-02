@@ -6,10 +6,10 @@ use common::{Member, WAIT, eventually, introduce};
 use rtk_labels::inventory::EgressDeclaration;
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Deliver, PrincipalKind};
-use rtk_sdk::{BrokerClient, SpaceKind};
+use rtk_sdk::{BrokerClient, SpaceKind, Work};
 use rtk_types::{DurationMs, SpaceId};
 use std::sync::{
-    Arc, Once,
+    Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
@@ -19,49 +19,22 @@ static DECODES: AtomicUsize = AtomicUsize::new(0);
 static VERIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 static REBUILDS: AtomicUsize = AtomicUsize::new(0);
 
-struct Work;
-impl tracing::Subscriber for Work {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        matches!(
-            metadata.target(),
-            "rtk_sdk::egress::verify" | "rtk_sdk::label_inputs"
-        )
+fn watch(work: Work) {
+    if !COUNTING.load(Ordering::Relaxed) {
+        return;
     }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        if !COUNTING.load(Ordering::Relaxed) {
-            return;
+    let count = match work {
+        Work::Decoded(record) if record == std::any::type_name::<rtk_sdk::PrincipalFacts>() => {
+            &DECODES
         }
-        match event.metadata().target() {
-            "rtk_sdk::egress::verify" => {
-                VERIFICATIONS.fetch_add(1, Ordering::Relaxed);
-            }
-            "rtk_sdk::label_inputs" => {
-                REBUILDS.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-}
-fn decoded(record: &'static str) {
-    if COUNTING.load(Ordering::Relaxed)
-        && record == std::any::type_name::<rtk_sdk::PrincipalFacts>()
-    {
-        DECODES.fetch_add(1, Ordering::Relaxed);
-    }
+        Work::Decoded(_) => return,
+        Work::Verified => &VERIFICATIONS,
+        Work::Assessed => &REBUILDS,
+    };
+    count.fetch_add(1, Ordering::Relaxed);
 }
 fn start_counting() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        rtk_sdk::watch_decodes(decoded);
-        tracing::subscriber::set_global_default(Work).unwrap();
-    });
+    rtk_sdk::watch_work(watch);
     DECODES.store(0, Ordering::Relaxed);
     VERIFICATIONS.store(0, Ordering::Relaxed);
     REBUILDS.store(0, Ordering::Relaxed);

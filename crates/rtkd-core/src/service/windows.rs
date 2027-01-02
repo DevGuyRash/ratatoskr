@@ -732,7 +732,15 @@ fn report(state: ServiceState, exit: u32) {
     if let Some(handle) = STATUS.get()
         && let Err(error) = handle.set_service_status(status)
     {
-        tracing::warn!(target: "rtk_service", %error, "the service manager was not told");
+        note!(
+            Warn,
+            Step::Process,
+            "the service manager was not told",
+            os_error = match &error {
+                windows_service::Error::Winapi(error) => error.raw_os_error(),
+                _ => None,
+            }
+        );
     }
 }
 
@@ -751,8 +759,20 @@ fn service_main(_: Vec<OsString>) {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
-    let Ok(handle) = service_control_handler::register(&work.name, handler) else {
-        return;
+    let handle = match service_control_handler::register(&work.name, handler) {
+        Ok(handle) => handle,
+        Err(error) => {
+            note!(
+                Error,
+                Step::Process,
+                "the service manager takes no control handler; the service does not run",
+                os_error = match &error {
+                    windows_service::Error::Winapi(error) => error.raw_os_error(),
+                    _ => None,
+                }
+            );
+            return;
+        }
     };
     let _ = STATUS.set(handle);
     if let Some(service) = work.service {

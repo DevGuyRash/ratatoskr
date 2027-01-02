@@ -1727,7 +1727,13 @@ where
             )
         }
     };
-    tracing::info!(%principal, position, "identity event journaled");
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Journal,
+        "identity event journaled",
+        principal,
+        position
+    );
     Ok(IdentityReceipt {
         receipt: receipt(shared, principal, position, event, sequenced_at)?,
     })
@@ -2277,7 +2283,13 @@ pub(crate) async fn followed<P, J>(
     J: JournalStore + Clone + 'static,
 {
     if let Err(error) = follow(shared, sessions, principal).await {
-        tracing::info!(%principal, outcome = %error.outcome(), "the organization's authority reads a journal in a later round");
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Journal,
+            "the organization's authority reads a journal in a later round",
+            principal,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -2368,7 +2380,13 @@ where
     )
     .await?
     .head;
-    tracing::info!(%principal, size = head.size, "identity authority KT publication");
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Journal,
+        "identity authority KT publication",
+        principal,
+        size = head.size
+    );
     Ok(KtPublished {
         size: head.size,
         root: head.root,

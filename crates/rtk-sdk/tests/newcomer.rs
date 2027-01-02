@@ -4516,10 +4516,17 @@ async fn a_commit_whose_inputs_were_withheld_is_not_called_invalid() {
     let from = t.info_cursor(&carol).await;
     let added = t.admit(&dave).await;
     let before: Vec<_> = (from.0 + 1..added.0).map(Seq).collect();
+    rtk_testkit::logged();
     deliver_altered(&t, &carol, &before, withhold).await;
     assert_eq!(t.state(&carol).await, SpaceState::Contradicted);
     let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
     assert_eq!(reasons, ["missing-control"]);
+    let space = t.space.to_string();
+    assert!(rtk_testkit::logged().iter().any(|row| {
+        row["sentence"] == "evidence against the space kept"
+            && row["fields"]["space"] == space.as_str()
+            && row["fields"]["found"] == "missing-control"
+    }));
     t.confirmed(&dave).await;
     t.close(vec![d]).await;
 }

@@ -28,6 +28,7 @@ use rtk_calls::{
     service::Access,
     signaling::Sdp,
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
@@ -486,13 +487,13 @@ impl LiveCall {
     }
     async fn stop_media(&mut self) {
         if let Some(media) = self.media.take() {
-            let _ = media.component.stop().await;
+            stopped(media.component.stop().await);
         }
     }
     async fn stop(&mut self) {
         self.stop_media().await;
         if let Some(forwarder) = self.forwarder.take() {
-            let _ = forwarder.stop().await;
+            stopped(forwarder.stop().await);
         }
     }
     /// Whether anything of the call is this daemon's to run, tell or report.
@@ -570,7 +571,7 @@ impl Worker {
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "calls.forwarder_access"))?
             .map_err(|error| {
-                tracing::warn!(%error, path = %path.display(), "calls.forwarder_access");
+                note!(Warn, Step::Media, "the file with the access to a call forwarder cannot be used", outcome = error.outcome());
                 Error::refused(
                     Outcome::TargetUnavailable,
                     "calls.forwarder_access names no file with the access that a forwarder's operator gave out, readable by this user alone",
@@ -1039,7 +1040,7 @@ impl Worker {
     // The API future disappeared before taking its answer. The forwarder
     // might already have moved into the live call by the time we run.
     async fn lost_caller(&mut self, space: SpaceId, id: OutboxId) {
-        let _ = self.endpoint().abandon_call_start(id).await;
+        abandoned(self.endpoint().abandon_call_start(id).await);
         self.stop_start(space, id).await;
         if let Some(live) = self.calls.get_mut(&space)
             && live.start_id == Some(id)
@@ -1056,7 +1057,7 @@ impl Worker {
             .is_some_and(|start| start.id == id)
             && let Some(start) = self.starting.remove(&space)
         {
-            let _ = start.forwarder.stop().await;
+            stopped(start.forwarder.stop().await);
         }
     }
 
@@ -1096,7 +1097,7 @@ impl Worker {
             .await;
         rtk_env::failpoints::rendezvous("calls.before_start_queue").await;
         if response.is_closed() {
-            let _ = forwarder.stop().await;
+            stopped(forwarder.stop().await);
             return Err(Error::refused(Outcome::TimedOut, "call request expired"));
         }
         let queued = match bound {
@@ -1139,7 +1140,7 @@ impl Worker {
                 })
             }
             Err(error) => {
-                let _ = forwarder.stop().await;
+                stopped(forwarder.stop().await);
                 Err(error)
             }
         }
@@ -1325,7 +1326,7 @@ impl Worker {
                 id,
             )),
             Err(error) => {
-                let _ = component.stop().await;
+                stopped(component.stop().await);
                 Err(error)
             }
         }
@@ -1421,8 +1422,15 @@ impl Worker {
         } else if input.muted {
             live.quiet = true;
             if let Some(media) = live.media.as_mut()
-                && silence(media, true).await.is_err()
+                && let Err(error) = silence(media, true).await
             {
+                note!(
+                    Warn,
+                    Step::Media,
+                    "the media process does not fall silent; it is stopped",
+                    space = announcement.space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 // A process that cannot be told to be quiet does not get to keep talking.
                 live.stop_media().await;
             }
@@ -1653,7 +1661,12 @@ impl Worker {
         let sessions = match self.endpoint().call_sessions().await {
             Ok(sessions) => sessions,
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "call state pass held");
+                note!(
+                    Warn,
+                    Step::Media,
+                    "call state pass held",
+                    outcome = error.outcome()
+                );
                 return;
             }
         };
@@ -1664,6 +1677,12 @@ impl Worker {
             }
             seen.push(space);
             let Ok(state) = state else {
+                note!(
+                    Warn,
+                    Step::Media,
+                    "the call of a space cannot be read; it ends here",
+                    space
+                );
                 if let Some(mut live) = self.calls.remove(&space) {
                     live.stop().await;
                 }
@@ -1681,7 +1700,7 @@ impl Worker {
             let held = result.err().map(|error| error.outcome());
             if held != live.held {
                 if let Some(outcome) = &held {
-                    tracing::warn!(%space, %outcome, "call media held");
+                    note!(Warn, Step::Media, "call media held", space, outcome);
                 }
                 live.held = held;
             }
@@ -1712,8 +1731,16 @@ impl Worker {
             let status = self.endpoint().outbox_status(id).await;
             if matches!(status, Ok(OutboxStatus::Queued | OutboxStatus::Held(_))) {
                 // Somebody else's forwarder gives up a daemon that says nothing.
-                if let Some(starting) = self.starting.get_mut(&space) {
-                    let _ = starting.forwarder.control(Control::Stats).await;
+                if let Some(starting) = self.starting.get_mut(&space)
+                    && let Err(error) = starting.forwarder.control(Control::Stats).await
+                {
+                    note!(
+                        Warn,
+                        Step::Media,
+                        "the forwarder of a call that waits to start does not answer",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
                 continue;
             }
@@ -1744,8 +1771,14 @@ impl Worker {
                 // Refused, or announced and not to be served: the pass ends a call of this
                 // device's that has no forwarder.
                 Err(error) => {
-                    tracing::warn!(%space, outcome = %error.outcome(), "call not served");
-                    let _ = starting.forwarder.stop().await;
+                    note!(
+                        Warn,
+                        Step::Media,
+                        "call not served",
+                        space,
+                        outcome = error.outcome()
+                    );
+                    stopped(starting.forwarder.stop().await);
                 }
             }
         }
@@ -1755,7 +1788,7 @@ impl Worker {
     /// and the others still run, so one participant's bad negotiation can never keep this
     /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
-        tracing::debug!(space = %state.call.space(), "call pass");
+        note!(Debug, Step::Media, "call pass", space = state.call.space());
         let mine = state.own_stream();
         let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself. One whose
@@ -1907,7 +1940,12 @@ impl Worker {
     /// refuses is that participant's failure alone: the others are still answered, and the
     /// pass reports the refusal on the call.
     async fn reconcile_forwarder(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
-        tracing::debug!(space = %state.call.space(), "call negotiation");
+        note!(
+            Debug,
+            Step::Media,
+            "call negotiation",
+            space = state.call.space()
+        );
         let forwarder = live
             .forwarder
             .as_mut()
@@ -2047,11 +2085,24 @@ impl Worker {
             live.stop().await;
         }
         for (_, starting) in std::mem::take(&mut self.starting) {
-            let _ = self.endpoint().abandon_call_start(starting.id).await;
-            let _ = starting.forwarder.stop().await;
+            abandoned(self.endpoint().abandon_call_start(starting.id).await);
+            stopped(starting.forwarder.stop().await);
         }
         let mut told = Vec::new();
-        for (space, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+        let sessions = self
+            .endpoint()
+            .call_sessions()
+            .await
+            .unwrap_or_else(|error| {
+                note!(
+                    Warn,
+                    Step::Media,
+                    "nobody is told that the calls of this device end",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                Vec::new()
+            });
+        for (space, state) in sessions {
             if Some(space) != self.space {
                 continue;
             }
@@ -2067,16 +2118,64 @@ impl Worker {
             } else {
                 continue;
             };
-            told.extend(self.queue(&state, command).await.ok());
+            match self.queue(&state, command).await {
+                Ok(id) => told.push(id),
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Media,
+                        "the others are not told that this device leaves the call",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                }
+            }
         }
         if let Ok(client) = self.runtime.sequencer().await {
+            let started = tokio::time::Instant::now();
+            let (ids, mut taken) = (told.len(), 0u64);
             let _ = tokio::time::timeout(FAREWELL, async {
                 for id in told {
-                    let _ = client.wait_accepted(id, FAREWELL).await;
+                    if client.wait_accepted(id, FAREWELL).await.is_ok() {
+                        taken += 1;
+                    }
                 }
             })
             .await;
+            note!(
+                Wait,
+                Step::Media,
+                "the sequencer takes the ends of calls",
+                limit = FAREWELL,
+                elapsed = started.elapsed(),
+                calls = ids,
+                taken
+            );
         }
+    }
+}
+
+/// Say that a process of a call did not stop in order. Nothing waits for it any longer.
+fn stopped<T, E: HasOutcome>(stopped: std::result::Result<T, E>) {
+    if let Err(error) = stopped {
+        note!(
+            Warn,
+            Step::Media,
+            "a process of a call did not stop in order",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
+    }
+}
+
+/// Say that the start of a call could not be taken back.
+fn abandoned<T, E: HasOutcome>(abandoned: std::result::Result<T, E>) {
+    if let Err(error) = abandoned {
+        note!(
+            Warn,
+            Step::Media,
+            "the start of a call could not be taken back",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
 }
 
@@ -2150,7 +2249,13 @@ async fn install_epoch(
         .await
         .map_err(domain)?;
     media.epoch = epoch;
-    tracing::debug!(space = %state.call.space(), epoch, "call epoch keys installed");
+    note!(
+        Debug,
+        Step::Media,
+        "call epoch keys installed",
+        space = state.call.space(),
+        epoch
+    );
     Ok(())
 }
 

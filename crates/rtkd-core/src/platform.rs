@@ -92,14 +92,10 @@ fn container_evidence(cgroup: &str, mountinfo: &str, pid_one: &str) -> bool {
         })
         || !matches!(pid_one.trim(), "" | "init" | "systemd")
 }
-/// A jail that something else made is a container here.
+/// A jail that something else made is a container here. The one around an installed service is not.
 #[cfg(target_os = "freebsd")]
 pub(crate) fn container_detected() -> bool {
-    std::process::Command::new("/sbin/sysctl")
-        .args(["-n", "security.jail.jailed"])
-        .env_clear()
-        .output()
-        .is_ok_and(|output| output.stdout.trim_ascii() != b"0")
+    rtk_ipc::jailed() != Some(false) && !rtk_ipc::enclosed()
 }
 /// macOS runs no containers of its own: what is one there runs Linux in a virtual machine.
 #[cfg(target_os = "macos")]

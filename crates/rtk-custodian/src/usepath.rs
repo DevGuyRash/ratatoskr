@@ -394,7 +394,6 @@ impl Custodian {
                 self.in_doubt(e, &call.passport.statement).await
             }
             Err(e) => {
-                tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
                 let ledger = self
                     .record_refusal(&call.passport, e.outcome.clone(), false)
                     .await

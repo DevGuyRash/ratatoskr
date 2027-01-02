@@ -53,7 +53,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 
 `rtk-bridges` reuses the workspace pins for the SDK, delivery and policy evaluators, endpoint SQLite store, webhook verification, network TLS, and custodian IPC. Its optional `openpgp` feature uses `pgp` for protected MIME encryption; `teams` enables `rsa`’s SHA-256 support for Bot Framework RS256 verification. These provider inputs are bounded before parsing and cryptographic verification uses the shared compute pool. No platform credential is accepted as a value. Test-only TLS/PKI fixtures use the existing testkit, broker, PostgreSQL and SDK dependencies.
 
-- **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed.
+- **MPL-2.0 exception (§22.1 case by case).** `hpke-rs`, `hpke-rs-crypto` and `hpke-rs-rust-crypto` are MPL-2.0. They are the MLS provider's own HPKE (§22.6 row "HPKE: the MLS provider's HPKE — verify, may be MPL-2.0"), and Ratatoskr uses them instead of a second HPKE implementation (docs/ARCHITECTURE.md, `rtk-crypto`). MPL-2.0 is file-level copyleft: Ratatoskr does not modify those files, any modification would have to be published under MPL-2.0, and every artifact carries their license text and states where their source is available (decision B1). The exception is recorded per crate in `deny.toml`; no other MPL-2.0 crate is allowed in an artifact for a tier-one system. [`capsicum`](#capsicum) is the one for FreeBSD.
 - **`pgp` without `bzip2`.** `pgp`'s default `bzip2` feature pulls `bzip2` 0.6 and through it `libbz2-rs-sys`, licensed `bzip2-1.0.6`, which is not in §22.1's allowed set. The entry sets `default-features = false`, so OpenPGP packets compressed with BZip2 are not supported.
 - **Default features (ED-20).** §22.8 requires default features off. `cargo xtask deps` checks that members inherit external crates from the workspace with defaults disabled. Individual members enable extra features only where needed.
 - **Identity verifier gap.** The adopted-verifier requirements and current `rtk-identity` capability boundary are recorded in [the identity verifier note](notes/misc-protocols.md#rtk-identity-external-controller-verifier-gap).
@@ -109,22 +109,6 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Alternatives considered:** hand-written `impl Display` and `impl Error` (viable but noisy across about 40 crates); `snafu` (heavier API).
 - **Attack surface:** privileged position — none (compile-time code generation); unsafe/native — none in the runtime crate; a build script and the `thiserror-impl` proc macro run at build time (INV-2); reachable code — only generated `Display`; publishers — 5 crates beneath it, dtolnay; maintenance — active; ownership — dtolnay.
 - **Features:** `default-features = false`; `std`.
-
-### `tracing`
-
-- **Version · license:** 0.1.44 · `MIT`
-- **Why:** legacy instrumentation awaiting migration in `xtask/logging-legacy.txt`. The shipped programs install no general field subscriber. Architecture §3.1 rule 7 uses a closed event schema in `rtk-env`, existing `serde_json` and a bounded standard-library channel.
-- **Alternatives considered:** `log` (no spans or structured fields); `slog` (smaller ecosystem around tokio).
-- **Attack surface:** privileged position — none directly; the risk is what callers log, which the secret types' missing `Debug`/`Display` prevents; unsafe/native — 7 `unsafe` sites, `tracing-attributes` proc macro; reachable code — event dispatch only; publishers — 9 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `default-features = false`; `std`. `rtk-custodian`, `rtk-broker`, `rtk-sdk`, `rtkd-core` and `rtkd` use event and span macros, so the `attributes` default and its `tracing-attributes` proc macro are not built. The daemon records only typed outcomes when an authenticated operator-statement refresh fails.
-
-### `tracing-subscriber`
-
-- **Version · license:** 0.3.23 · `MIT`
-- **Why:** test-only observation of legacy tracing events while those sites are migrated.
-- **Alternatives considered:** a first-party subscriber (rejected: filtering and formatting are not a few lines); `env_logger` (no spans).
-- **Attack surface:** privileged position — parses the log filter from the environment or configuration (operator-controlled, not remote input); unsafe/native — 27 `unsafe` sites; reachable code — formatting and filter matching (`matchers`/`regex` for `env-filter`); publishers — 32 crates beneath it; maintenance — active; ownership — tokio-rs organization.
-- **Features:** `std`, `fmt`, `env-filter` with default features off. Shipped diagnostics ignore `RUST_LOG`.
 
 ## MLS and the cryptographic stack
 
@@ -203,7 +187,7 @@ OpenMLS 0.10 uses the synchronous storage traits with storage version 1. The fir
 - **Why:** the AEAD for sealed content and the STREAM construction for chunked attachments (`rtk-crypto`).
 - **Alternatives considered:** AES-GCM (hardware-dependent constant time; ChaCha20 is constant-time in software everywhere); `ring`'s AEAD (no STREAM helper).
 - **Attack surface:** privileged position — decrypts attacker-supplied ciphertext under held keys; unsafe/native — none in its own source; SIMD backends in `chacha20`; reachable code — tag verification before plaintext release; publishers — 27 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`). The caller draws nonces and keys from its injected RNG.
+- **Features:** `default-features = false`; `alloc` (the `Aead` trait and `Payload` that `AeadKey` seals and opens through, and the STREAM `encrypt_next`/`decrypt_next` methods that return a `Vec`). `zeroize` clears the cipher’s key on drop even in a standalone build. The caller draws nonces and keys from its injected RNG.
 
 ### `aead-stream`
 
@@ -741,12 +725,20 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 - **Attack surface:** privileged position — installs the syscall filter; unsafe/native — 4 `unsafe` sites; reachable code — filter compilation from first-party rules; publishers — 1 crate beneath it; maintenance — maintained by rust-vmm (Firecracker's filter compiler); ownership — rust-vmm.
 - **Features:** none (its defaults are empty).
 
+### `capsicum`
+
+- **Version · license:** 0.4.5 · `MPL-2.0`, which §22.1 admits case by case. It is used unmodified, on FreeBSD only, on the same terms as the MPL-2.0 crates above. The owner decided this case: the library may be used under that license, for FreeBSD only. `deny.toml` names this version alone and checks the packages of a FreeBSD build too. Its license text stands among the third-party notices of every release, with the address of its source.
+- **Why:** `cap_enter(2)` and `cap_sandboxed(2)` without `unsafe` code of our own: a process of a FreeBSD system install gives up every global name, and then observes that it did (PRD §17.5 "FreeBSD").
+- **Alternatives considered:** `nix` and `rustix` have no wrapper for it; `libc` directly needs `unsafe`, which only `rtk-ffi` may hold, and that crate depends on `rtkd-core`; `cap-std` resolves paths in the process and does not make the kernel refuse them.
+- **Attack surface:** privileged position — called by processes that hold keys, and only gives rights up; unsafe/native — one libc call behind each function used; reachable code — `enter` and `sandboxed`; build — a script that refuses other systems and asks for the compiler's version (`version_check`); maintenance — active, release of June 2026; ownership — one author.
+- **Features:** none. `casper` stays off, and with it the only use of `ctor` 0.2.9 (`Apache-2.0 OR MIT`), the one package that comes along, so nothing of it runs at the start of a program.
+
 ### `rustix`
 
 - **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags. `rtk-env` reads `CLOCK_BOOTTIME`, which nobody can set back, for how old an answer of the server is.
 - **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
 - **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
-- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, and `time` on Linux in `rtk-env`.
+- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, `fs` and `process` there on FreeBSD (`procctl(2)` keeps other processes from tracing one that holds keys), and `time` on Linux in `rtk-env`.
 
 ### `nix`
 

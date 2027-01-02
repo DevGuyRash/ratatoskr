@@ -206,6 +206,23 @@ pub fn prepare_service() -> Result<()> {
         .map_err(|_| Error::absent("process inspection suppression"))
 }
 
+/// Give up every global name for good (`cap_enter(2)`): paths, addresses, other processes. What is
+/// open stays usable.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn enter_capability_mode() -> Result<()> {
+    capsicum::enter().map_err(|_| Error::absent("this kernel has no capability mode"))?;
+    in_capability_mode()
+}
+/// Whether the kernel says that this process is in it.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn in_capability_mode() -> Result<()> {
+    if capsicum::sandboxed() {
+        Ok(())
+    } else {
+        Err(Error::absent("this process is not in capability mode"))
+    }
+}
+
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox
 /// re-execs use this home for inherited-descriptor and parent-lifetime handling.
 #[cfg(target_os = "linux")]

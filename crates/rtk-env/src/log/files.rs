@@ -18,6 +18,9 @@ pub struct Files {
     pub directory: fn(&Path) -> io::Result<()>,
     pub create: fn(&Path) -> io::Result<File>,
     pub open: fn(&Path) -> io::Result<File>,
+    /// Make the next segment in the directory, and say when. This is [`next_segment`] except for a
+    /// process that cannot open files itself.
+    pub next: fn(&Path, &Files) -> io::Result<(u64, File)>,
 }
 const SEGMENT: u64 = 1024 * 1024;
 const SEGMENTS: usize = 64;
@@ -47,6 +50,43 @@ fn segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
     Ok(result)
 }
 
+/// Make room and a new segment for this process, which holds a lock on it while it writes.
+pub fn next_segment(dir: &Path, files: &Files) -> io::Result<(u64, File)> {
+    (files.directory)(dir)?;
+    let mut time = now();
+    let entries = segments(dir)?;
+    let mut remaining = entries.len();
+    for (timestamp, path) in entries {
+        if remaining < SEGMENTS && time.saturating_sub(timestamp) < WEEK {
+            break;
+        }
+        if let Ok(f) = (files.open)(&path)
+            && f.try_lock().is_ok()
+            && fs::remove_file(path).is_ok()
+        {
+            remaining -= 1;
+        }
+    }
+    if remaining >= SEGMENTS {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    // Exclusive creation prevents a PID reuse, a partial write or a clock step
+    // from ever appending to a previous process's bytes.
+    for _ in 0..=SEGMENTS {
+        let path = dir.join(format!("events-{time}-{}.jsonl", std::process::id()));
+        match (files.create)(&path) {
+            Ok(file) => {
+                #[cfg(not(windows))]
+                file.try_lock().map_err(io::Error::other)?;
+                return Ok((time, file));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => time = time.saturating_add(1),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
+}
+
 struct Writer {
     log: &'static Logger,
     files: Files,
@@ -58,43 +98,11 @@ struct Writer {
 impl Writer {
     fn rotate(&mut self) -> io::Result<()> {
         self.active = None;
-        let dir = &self.log.directory;
-        (self.files.directory)(dir)?;
-        let mut time = now();
-        let entries = segments(dir)?;
-        let mut remaining = entries.len();
-        for (timestamp, path) in entries {
-            if remaining < SEGMENTS && time.saturating_sub(timestamp) < WEEK {
-                break;
-            }
-            if let Ok(f) = (self.files.open)(&path)
-                && f.try_lock().is_ok()
-                && fs::remove_file(path).is_ok()
-            {
-                remaining -= 1;
-            }
-        }
-        if remaining >= SEGMENTS {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        // Exclusive creation prevents a PID reuse, a partial write or a clock step
-        // from ever appending to a previous process's bytes.
-        for _ in 0..=SEGMENTS {
-            let path = dir.join(format!("events-{time}-{}.jsonl", std::process::id()));
-            match (self.files.create)(&path) {
-                Ok(file) => {
-                    #[cfg(not(windows))]
-                    file.try_lock().map_err(io::Error::other)?;
-                    self.created = time;
-                    self.bytes = 0;
-                    self.active = Some(file);
-                    return Ok(());
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => time = time.saturating_add(1),
-                Err(e) => return Err(e),
-            }
-        }
-        Err(io::ErrorKind::AlreadyExists.into())
+        let (time, file) = (self.files.next)(&self.log.directory, &self.files)?;
+        self.created = time;
+        self.bytes = 0;
+        self.active = Some(file);
+        Ok(())
     }
     fn write(&mut self, r: &Record) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(r)?;
@@ -211,7 +219,7 @@ fn mentions(value: &Value, id: &str) -> bool {
         return false;
     };
     object.iter().any(|(key, v)| match key.as_str() {
-        "header_digest" | "space" => v.as_str() == Some(id),
+        "header_digest" | "space" | "broker" => v.as_str() == Some(id),
         "seq" | "generation" => id.split_once(':').is_some_and(|(kind, number)| {
             kind == key && v.as_u64().is_some_and(|n| number.parse() == Ok(n))
         }),

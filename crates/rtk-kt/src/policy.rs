@@ -193,11 +193,13 @@ pub fn evaluate_observed_freshness(
         return Err(KtError::SignatureInvalid);
     }
     note.verify_log_signature(log_key)?;
+    policy.check_signatures(note)?;
     if let Some(old) = previous {
         if old.head().origin != origin {
             return Err(KtError::SignatureInvalid);
         }
         old.verify_log_signature(log_key)?;
+        policy.check_signatures(old)?;
         if old.head().size > note.head().size {
             return Ok(KtFreshness::Stale {
                 reason: StaleReason::ReplayedHead,
@@ -232,6 +234,11 @@ pub fn evaluate_observed_freshness(
                         left: note.clone(),
                         right: observed.clone(),
                     });
+                }
+                // The log's own signature proves a second history. A line that somebody else
+                // spoiled only keeps the note from counting, or a server could hide one with it.
+                if policy.check_signatures(observed).is_err() {
+                    continue;
                 }
                 if crate::verify_consistency(observed.head(), note.head(), proof).is_ok() {
                     observations.push((observed, Some(name.as_str())));

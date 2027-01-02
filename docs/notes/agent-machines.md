@@ -1,4 +1,4 @@
-# Agents in a virtual machine on macOS and Windows (X2)
+# Agents in a virtual machine on macOS and Windows, and in a jail on FreeBSD (X2)
 
 PRD §17.5 asks for a Linux virtual machine under Apple's Virtualization framework on macOS, and for a Hyper-V isolated container or a WSL2 virtual machine on Windows, each with the gate as its only network path. Everything below was read on 30 December 2026. Nothing of it has run on either system.
 
@@ -51,3 +51,13 @@ The recipe is [`packaging/agent-image/Containerfile`](../../packaging/agent-imag
 Build it with `container build -t localhost/ratatoskr-agent:latest .` on macOS (after `container system start`), or with `wslc build -t localhost/ratatoskr-agent:latest .` on Windows. The `command` in `agents.toml` then names a program of the image.
 
 An installed service gets it as a file: `container image save --output agent-image.tar localhost/ratatoskr-agent:latest`, or the same with `wslc`, and then `--agent-image agent-image.tar` for the installer.
+
+## The jail on FreeBSD
+
+Only root can make a jail, so the launcher makes every one, also for the operator's own agents. It runs as root under rc.d, takes orders from the installation's services, custodians and the operator, whom the kernel names, and does nothing else (`sandbox/jail.rs`). For each order it builds a root directory of read-only `nullfs` mounts of the system's own directories, adds the workspace if one was ordered, and runs `rtkd sandbox guest` in it with `jexec` as the account that asked. When the connection ends it removes the jail and its mounts.
+
+The jail has a network stack of its own (`vnet`) with nothing in it but `lo0`. No `epair` or other interface is put in, so the only way out is the connection to whoever ordered it, which leads to the gate. It has no raw sockets, no jails of its own, and only the devices of the rule set `devfsrules_jail`.
+
+The guest reports before the program runs, and the launch is refused unless it saw all of this: the kernel says that it is in a jail with a network stack of its own, no interface but `lo0` exists, no route leads out, it is not root, and neither the host's home directories, `/var/db` and `/var/lib` nor its password file is there. There is no filter on system calls, which Linux and the machines above have: FreeBSD has none for a program that was not written for one, and capability mode would keep it from opening any file.
+
+Read on 30 December 2026 in the manual pages of `releng/15.0`: `jail.8` (`vnet`, `persist`, `children.max`, `enforce_statfs`, `securelevel`, `devfs_ruleset`, `allow.noraw_sockets`), `jexec.8`, `mount_nullfs.8`. The compiler accepts it for FreeBSD; **it has never run there.**

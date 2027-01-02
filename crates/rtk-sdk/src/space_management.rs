@@ -1230,7 +1230,14 @@ impl Endpoint {
             };
             let outcome = rtk_types::HasOutcome::outcome(&error);
             let refused = publication_refused(&outcome);
-            tracing::warn!(target: "rtk_service", %space, %outcome, refused, "the broker was not given a changed space policy");
+            note!(
+                Warn,
+                Step::Outbox,
+                "the broker was not given a changed space policy",
+                space,
+                outcome,
+                refused
+            );
             match refused {
                 true => self.settle_publication(space, change, claim).await?,
                 false => left += 1,
@@ -2142,16 +2149,25 @@ impl Endpoint {
         let finished = left.into_iter().map(async |(space, id)| {
             let id = match id {
                 Some(id) => id,
-                None => match self.run_changed(move |ctx| {
-                    if !crate::succession::maintains(ctx.tx, only, space)? {
-                        return Ok(None);
-                    }
-                    resume_order(ctx, space)
-                }).await {
+                None => match self
+                    .run_changed(move |ctx| {
+                        if !crate::succession::maintains(ctx.tx, only, space)? {
+                            return Ok(None);
+                        }
+                        resume_order(ctx, space)
+                    })
+                    .await
+                {
                     Ok(Some(id)) => id,
                     Ok(None) => return,
                     Err(error) => {
-                        tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "could not resume member removal");
+                        note!(
+                            Warn,
+                            Step::Outbox,
+                            "could not resume member removal",
+                            space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
                         return;
                     }
                 },
@@ -2161,9 +2177,20 @@ impl Endpoint {
                 return;
             };
             match self.send_native_change(client, id).await {
-                Ok(_) => tracing::info!(target: "rtk_service", %space, "finished a change of a space that was cut off"),
+                Ok(_) => note!(
+                    Info,
+                    Step::Outbox,
+                    "finished a change of a space that was cut off",
+                    space
+                ),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
+                    note!(
+                        Warn,
+                        Step::Outbox,
+                        "a change of a space that was cut off was refused or is not finished",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             if let Some(news) = news {

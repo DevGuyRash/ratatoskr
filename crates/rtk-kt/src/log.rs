@@ -474,21 +474,40 @@ impl CheckpointNote {
         Self::from_note([self.text(), b"\n", &line].concat())
     }
 
-    /// Verify that at least one valid log signature from `key` is present.
+    /// Require a signature from `key` and verify every line attributed to it.
     pub fn verify_log_signature(&self, key: &TransparencyPublicKey) -> Result<(), KtError> {
         self.log_signature(key).map(drop)
     }
 
     fn log_signature(&self, key: &TransparencyPublicKey) -> Result<&NoteSignature, KtError> {
-        self.signatures
-            .iter()
-            .find(|signature| {
-                signature.name == key.name()
-                    && signature.key_id == key.key_id()
-                    && signature.payload.len() == 64
-                    && key.verify_message(self.text(), &signature.payload)
-            })
-            .ok_or(KtError::SignatureInvalid)
+        let mut first = None;
+        self.verify_lines(key.name(), key.key_id(), |line| {
+            first.get_or_insert(line);
+            key.verify_message(self.text(), &line.payload)
+        })?;
+        first.ok_or(KtError::SignatureInvalid)
+    }
+
+    /// C2SP signed-note §Signature verification. Only the pair identifies a
+    /// known key. A good line never excuses a bad one for that key.
+    pub(crate) fn verify_lines<'a>(
+        &'a self,
+        name: &str,
+        id: u32,
+        mut verify: impl FnMut(&'a NoteSignature) -> bool,
+    ) -> Result<(), KtError> {
+        for line in &self.signatures {
+            if line.name == name && line.key_id == id && !verify(line) {
+                rtk_crypto::log::note!(
+                    Refused,
+                    rtk_crypto::log::Step::Proof,
+                    "invalid checkpoint signature for a known key",
+                    outcome = rtk_types::Outcome::SignatureInvalid
+                );
+                return Err(KtError::SignatureInvalid);
+            }
+        }
+        Ok(())
     }
 }
 

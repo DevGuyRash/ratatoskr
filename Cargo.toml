@@ -69,8 +69,6 @@ serde_json = { version = "1", default-features = false, features = ["std"] }
 schemars = { version = "1.2.2", default-features = false, features = ["derive", "std"] }
 jsonschema = { version = "0.58.6", default-features = false }
 thiserror = { version = "2", default-features = false, features = ["std"] }
-tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter"] }
 # MLS and the crypto stack it fixes (align direct primitives with openmls_rust_crypto 0.7).
 openmls = { version = "0.10", default-features = false }
 openmls_rust_crypto = { version = "0.7", default-features = false }
@@ -82,7 +80,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
 passkey-auth = { version = "0.3.2", default-features = false }
 ciborium = { version = "0.2.2", default-features = false, features = ["std"] }
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 aead-stream = { version = "0.6", default-features = false, features = ["alloc"] }
 generic-array = { version = "0.14", default-features = false }
 hkdf = { version = "0.13", default-features = false }
@@ -174,6 +172,8 @@ winapi-util = { version = "0.1.11", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 win-custody = { version = "=0.1.7", default-features = false }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
+# FreeBSD only: entering capability mode without unsafe code of our own (§17.5).
+capsicum = { version = "0.4.5", default-features = false }
 nix = { version = "0.31", default-features = false, features = ["user", "socket"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }

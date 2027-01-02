@@ -1,7 +1,8 @@
 # §22.1 license policy and §22.8 supply-chain rules, enforced with cargo-deny.
 [graph]
 all-features = true
-# The tier-1 platforms (§22.8 ED-24): every artifact is built for these, and only these.
+# The tier-1 platforms (§22.8 ED-24): every artifact is built for these, and only these. What is
+# built for FreeBSD from source is held to the same rules.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -9,6 +10,7 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
+    "x86_64-unknown-freebsd",
 ]
 
 [licenses]
@@ -42,6 +44,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "imbl@7.1.0" },
     { allow = ["MPL-2.0"], crate = "imbl-sized-chunks@0.2.0" },
     { allow = ["MPL-2.0"], crate = "readlock@0.1.11" },
+
+    # §22.1 case decision of the owner: used unmodified and on FreeBSD only, where a process enters
+    # capability mode through it. See docs/DEPENDENCIES.md#capsicum.
+    { allow = ["MPL-2.0"], crate = "capsicum@0.4.5" },
 
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },

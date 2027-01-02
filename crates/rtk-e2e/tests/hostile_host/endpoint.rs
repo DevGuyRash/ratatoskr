@@ -55,11 +55,6 @@ pub fn main() {
         .skip(1)
         .filter(|arg| !arg.starts_with("--"))
         .collect();
-    // What the endpoint exports to `tracing`, the log destination a module can declare.
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new("off,rtk_extension=info"))
-        .with_writer(|| Exported)
-        .init();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -137,22 +132,12 @@ pub fn main() {
     std::process::exit(i32::from(failed != 0));
 }
 
-static EXPORTED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-struct Exported;
-impl Write for Exported {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        EXPORTED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-fn exported() -> String {
-    String::from_utf8_lossy(&EXPORTED.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+/// What the endpoint exported to its diagnostic log, the destination a module can declare as
+/// `tracing`.
+fn exported() -> Vec<serde_json::Value> {
+    let mut rows = rtk_testkit::logged();
+    rows.retain(|row| row["sentence"] == "extension emitted a diagnostic");
+    rows
 }
 
 // ---- the forged process ---------------------------------------------------------------------
@@ -1084,11 +1069,7 @@ async fn logs_leave_only_under_a_log_grant_and_as_the_endpoint_sanitized_them() 
         .invoke(request, Vec::new())
         .await
         .expect("the forged invocation completes");
-    assert!(
-        !exported().contains("HOSTILE-LOG"),
-        "exported without a log grant: {}",
-        exported()
-    );
+    assert_eq!(exported(), [] as [serde_json::Value; 0], "no log grant");
     // Under a log grant the same logs leave, as the endpoint sanitized and cut them.
     let request = fixture.operation(20).await;
     let grant = fixture
@@ -1099,12 +1080,23 @@ async fn logs_leave_only_under_a_log_grant_and_as_the_endpoint_sanitized_them() 
         .await
         .expect("the forged invocation completes");
     let exported = exported();
-    assert!(exported.contains("HOSTILE-LOG??[31m"), "{exported}");
-    assert!(exported.contains(&"y".repeat(1024)), "{exported}");
-    assert!(
-        !exported.contains(&"y".repeat(1025)),
-        "a line is cut at 1024 bytes"
-    );
+    assert_eq!(exported.len(), 2, "{exported:?}");
+    // Only a development build writes what an extension said.
+    if rtk_env::log::DEVELOPMENT {
+        let said = |line: &serde_json::Value| line["detail"].to_string();
+        assert!(said(&exported[0]).contains("HOSTILE-LOG??[31m"));
+        assert!(said(&exported[1]).contains(&"y".repeat(1024)));
+        assert!(
+            !said(&exported[1]).contains(&"y".repeat(1025)),
+            "a line is cut at 1024 bytes"
+        );
+    } else {
+        let text = serde_json::to_string(&exported).unwrap();
+        assert!(
+            !text.contains("HOSTILE-LOG") && !text.contains("yyyy"),
+            "{text}"
+        );
+    }
     assert!(sink.deliveries().is_empty());
     fixture.finish().await;
 }

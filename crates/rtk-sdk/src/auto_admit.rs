@@ -267,7 +267,14 @@ impl Endpoint {
                     return Err(error);
                 }
                 // The next pass asks again: the agent may lack `admit` for now.
-                tracing::debug!(target: "rtk_sdk", %request, outcome = %rtk_types::HasOutcome::outcome(&error), "auto-admission deferred");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Admission,
+                    "auto-admission deferred",
+                    space,
+                    request,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(())

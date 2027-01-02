@@ -155,7 +155,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let verified = match cached {
             Some(value) => value,
             None => {
-                tracing::trace!(target: "rtk_sdk::egress::verify", "verify declaration");
+                crate::store::worked(crate::store::Work::Verified);
                 let value =
                     SequencedDeclaration::verify(signed, &key, seq, evidence).map_err(error)?;
                 let mut cache = ctx

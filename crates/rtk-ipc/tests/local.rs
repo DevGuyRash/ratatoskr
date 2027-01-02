@@ -1,5 +1,10 @@
 //! PRD §§4.9 and 17.5. The same caller contract over Unix IPC or a Windows named pipe.
-#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+#![cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 use rtk_ipc::{
     IpcListener, PeerAuthorization, PeerListener, TokenRegistry, connect_local, connect_stream,
     current_user_id, peer_credentials,

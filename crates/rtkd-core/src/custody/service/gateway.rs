@@ -49,6 +49,8 @@ async fn exchange(peer: &ServicePeer, mut stream: rtk_ipc::LocalStream) -> Resul
 
 pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     let service = Service::Gateway;
+    #[cfg(target_os = "freebsd")]
+    crate::service::require_enclosed()?;
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     crate::service::await_custodian(service)?;
     let peer = Arc::new(ServicePeer::open(service)?);

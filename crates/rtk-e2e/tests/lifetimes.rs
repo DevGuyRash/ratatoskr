@@ -302,7 +302,6 @@ impl Machine {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
         }
         let child = command
-            .env("RUST_LOG", "info,rtk_sdk=debug,rtkd_core=debug")
             .stdout(Stdio::null())
             .stderr(self.log.try_clone().unwrap())
             .spawn()

@@ -1515,12 +1515,13 @@ async fn typed_request(
 async fn authority_and_consent_failures_are_refused_before_injection_and_the_sender_told() {
     let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
     let _ = rtk_testkit::logged();
-    let refused = |message, step: u8| {
-        let reference = serde_json::to_value(message).unwrap();
+    let refused = |message: rtk_types::MessageRef, step: u8| {
+        let space = serde_json::to_value(message.space).unwrap();
         assert!(rtk_testkit::logged().iter().any(|row| {
             row["event"] == "refused"
-                && row["fields"]["message"] == reference
-                && row["fields"]["validation_step"] == step
+                && row["fields"]["space"] == space
+                && row["fields"]["seq"]["seq"] == message.seq.0
+                && row["fields"]["check"] == step
         }));
     };
     // Step 4: the token does not cover the operation.

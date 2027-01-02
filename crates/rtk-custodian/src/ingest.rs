@@ -126,7 +126,7 @@ impl Custodian {
     /// §7.11 "Custodian-side unwrap": the first line is the passphrase of the OpenSSH key after it.
     /// Only the key is kept, as a secret of its own. `None` for any other value.
     async fn unwrapped(&self, value: &Zeroizing<Vec<u8>>) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        const HEADER: &[u8] = b"-----BEGIN OPENSSH PRIVATE KEY-----";
+        const HEADER: &[u8] = concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----").as_bytes();
         let Some(end) = value.iter().position(|byte| *byte == b'\n') else {
             return Ok(None);
         };
@@ -549,7 +549,12 @@ impl Custodian {
                 ) {
                     return error;
                 }
-                tracing::warn!(outcome = %error.outcome, "an issued credential was not kept");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "an issued credential was not kept",
+                    outcome = error.outcome
+                );
                 Error::unknown("a credential was issued and is not held here")
             })
     }

@@ -696,7 +696,13 @@ impl PushQueue {
         }
         if self.tx.try_send(ping).is_err() {
             pending.remove(&ping.device);
-            tracing::debug!(device = ?ping.device, "push queue full; ping not sent");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Delivery,
+                "push queue full; ping not sent",
+                principal = ping.device.0,
+                device = ping.device.1
+            );
         }
     }
 

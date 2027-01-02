@@ -404,7 +404,12 @@ fn renew(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     recompute(ctx, &mut draft)?;
     ctx.tx.delete(OUTDATED, space.as_bytes())?;
     let id = draft.queue(ctx)?;
-    tracing::info!(target: "rtk_sdk", %space, "declared again where the content of this space goes from here");
+    note!(
+        Info,
+        Step::Disclosure,
+        "declared again where the content of this space goes from here",
+        space
+    );
     Ok(id)
 }
 
@@ -418,7 +423,13 @@ pub(crate) fn before_sending(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let renewed = crate::receive::verdict(renew(ctx, space))?;
     if let Err(outcome) = &renewed {
         ctx.tx.raw().execute_batch("ROLLBACK TO declare_again")?;
-        tracing::info!(target: "rtk_sdk", %space, %outcome, "this device's declaration stays out of date for now");
+        note!(
+            Info,
+            Step::Disclosure,
+            "this device's declaration stays out of date for now",
+            space,
+            outcome
+        );
     }
     ctx.tx.raw().execute_batch("RELEASE declare_again")?;
     Ok(())
@@ -790,11 +801,12 @@ impl Endpoint {
                 })
                 .await;
             if let Err(error) = renewed {
-                tracing::warn!(
-                    target: "rtk_sdk",
-                    %space,
-                    outcome = %rtk_types::HasOutcome::outcome(&error),
-                    "this device's declaration was not renewed"
+                note!(
+                    Warn,
+                    Step::Disclosure,
+                    "this device's declaration was not renewed",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
                 );
             }
         }

@@ -435,10 +435,14 @@ impl Leases {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(scope, lease);
-        tracing::info!(
-            ?scope,
-            generation = generation.0,
-            "sequencer lease acquired"
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Broker,
+            "sequencer lease acquired",
+            space = scope.space(),
+            principal = scope.principal(),
+            org = scope.org(),
+            generation
         );
         Ok(lease)
     }
@@ -485,7 +489,14 @@ impl Leases {
                                 |((scope, _), reply)| reply.is_err().then_some(*scope),
                             ));
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            rtk_env::log::note!(
+                                Warn,
+                                rtk_env::log::Step::Broker,
+                                "no quorum renewed the sequencer leases; all of them are given up",
+                                leases = held.len(),
+                                outcome = rtk_types::HasOutcome::outcome(&error)
+                            );
                             // No quorum: stop every local sequencer after this one bounded
                             // attempt, rather than waiting a timeout for each scope.
                             lost = held.iter().map(|(scope, _)| *scope).collect();
@@ -514,9 +525,13 @@ impl Leases {
                     return false;
                 }
                 held.remove(scope);
-                tracing::warn!(
-                    ?scope,
-                    "sequencer lease lost; this broker stops sequencing it"
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Broker,
+                    "sequencer lease lost; this broker stops sequencing it",
+                    space = scope.space(),
+                    principal = scope.principal(),
+                    org = scope.org()
                 );
                 true
             });
@@ -582,6 +597,14 @@ impl Leases {
                 Some((scopes, live))
             };
             let Ok(Some((scopes, live))) = tokio::time::timeout_at(deadline, update).await else {
+                rtk_env::log::note!(
+                    Wait,
+                    rtk_env::log::Step::Broker,
+                    "renewal of sequencer leases in the database",
+                    limit = budget,
+                    elapsed = deadline.elapsed(),
+                    renewed = false
+                );
                 lost.extend(batch.into_iter().chain(pending).map(|(scope, _)| *scope));
                 break;
             };
@@ -593,6 +616,15 @@ impl Leases {
         }
         let finished = clock.now();
         if finished < start || finished >= start.saturating_add(ttl) {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Broker,
+                "renewing the sequencer leases took longer than they last; all of them are given up",
+                leases = snapshot.len(),
+                started = start,
+                finished,
+                ttl
+            );
             return snapshot.keys().copied().collect();
         }
         lost

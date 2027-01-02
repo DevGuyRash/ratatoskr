@@ -14,7 +14,7 @@
 //! - **Identifiers:** [`PrincipalId`], [`DeviceId`], [`OrgId`], [`SpaceId`], [`ThreadId`],
 //!   [`RequestId`], [`SecretHandleId`], [`LinkId`], [`RegistrationId`], [`AttemptId`],
 //!   [`ProposalId`], [`LineageId`],
-//!   [`IntroductionId`] (128-bit), [`EffectId`], [`HeaderDigest`] (256-bit),
+//!   [`IntroductionId`] (128-bit), [`BrokerId`], [`EffectId`], [`HeaderDigest`] (256-bit),
 //!   [`Seq`], [`Generation`], [`MessageRef`]. Built from bytes the caller supplies; text form
 //!   `<prefix>:<base32>`.
 //! - **Time:** [`Timestamp`] (ms since the Unix epoch), [`DurationMs`], and [`Received`] with [`Uptime`]
@@ -26,7 +26,8 @@
 //!   [`ControllerSeparation`] (CC-1–CC-3), [`DelegateClass`] (D1, D2, D3, GD), [`WakeTier`]
 //!   (A–G), [`ReachClass`] (R0–R3), [`LinkLevel`] (L0–L3), [`MraClass`] (MRA-1–MRA-5),
 //!   [`UseClass`], [`ClientClass`], [`KeyCustody`] with its [`OperatingParty`], [`SecretKind`],
-//!   [`ConfidentialityLabel`], [`EvidenceStatus`].
+//!   [`ConfidentialityLabel`], [`EvidenceStatus`], [`Contradiction`], and why confinement is missing: [`X2Withheld`],
+//!   [`SandboxLayer`].
 //! - **Bounds registry:** [`defaults`]: [`Param`] with [`Param::spec`] and [`Param::check`]
 //!   (yields `bound-violated:⟨parameter⟩`), typed default constants such as
 //!   [`defaults::KT_MAX_STALENESS`], and, for the rows whose bound needs context and which
@@ -57,16 +58,16 @@ mod time;
 
 pub use capabilities::{CapabilityId, CapabilityKind};
 pub use classes::{
-    ClientClass, ConfidentialityLabel, ControllerSeparation, CryptoProfile, CustodianClass,
-    DelegateClass, EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass,
-    OperatingParty, ReachClass, SecretKind, UseClass, WakeTier,
+    ClientClass, ConfidentialityLabel, Contradiction, ControllerSeparation, CryptoProfile,
+    CustodianClass, DelegateClass, EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel,
+    MraClass, OperatingParty, ReachClass, SandboxLayer, SecretKind, UseClass, WakeTier, X2Withheld,
 };
 pub use defaults::Param;
 pub use error::ParseError;
 pub use ids::{
-    ActivationId, AttemptId, DeviceId, EffectId, Generation, HeaderDigest, IntroductionId,
-    LineageId, LinkId, MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId, RequestId,
-    SecretHandleId, Seq, SpaceId, ThreadId,
+    ActivationId, AttemptId, BrokerId, BrokerKey, DeviceId, EffectId, Generation, HeaderDigest,
+    IntroductionId, LineageId, LinkId, MessageRef, OrgId, PrincipalId, ProposalId, RegistrationId,
+    RequestId, SecretHandleId, Seq, SpaceId, ThreadId,
 };
 pub use model::{
     BurnClass, BurnTrigger, Confidentiality, Discoverability, E3Stance, EffectClass, ExtensionKind,

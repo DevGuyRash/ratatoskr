@@ -11,6 +11,7 @@ use std::{
 };
 
 use futures::StreamExt;
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, Scope, SessionId};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{DeviceId, DurationMs, Outcome, Timestamp};
@@ -152,11 +153,25 @@ where
                     .ownership_until
                     .store(until.as_millis(), Ordering::Release);
                 span.finish(None);
+                note!(
+                    Debug,
+                    Step::Ownership,
+                    "device ownership acquired",
+                    device = session.caller.device,
+                    retries
+                );
                 return Ok(());
             }
         }
         retries += 1;
-        rtk_env::log::retry(rtk_env::log::Step::Ownership, retries, &Outcome::Overloaded);
+        note!(
+            Warn,
+            Step::Ownership,
+            "waiting for the previous owner of a device",
+            device = session.caller.device,
+            attempt = retries,
+            wait = TICK
+        );
         tokio::select! {
             () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
             () = tokio::time::sleep_until(deadline) => return Err(BrokerError::Overloaded { retry_after: lease(shared) }),

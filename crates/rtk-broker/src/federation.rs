@@ -80,13 +80,14 @@ use std::time::Duration;
 use crate::DeviceAddress;
 use futures::{SinkExt, StreamExt};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_kt::LookupIdentifier;
 use rtk_proto::{
     AuthorityEvent, BrokerId, DeviceCertificate, Frame, PrincipalCredential, SessionId, Signed,
     Statement,
 };
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DurationMs, OrgId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -2161,6 +2162,16 @@ impl Drop for Forget<'_> {
     }
 }
 
+/// A peer asked for more at one time than it may. It waits for the answer until its own limit.
+fn too_many_questions(peer: BrokerId) {
+    note!(
+        Refused,
+        Step::Network,
+        "a peer has too many questions open; this one stays unanswered",
+        peer
+    );
+}
+
 /// Send `message` on the link; false when that fails or the link is reset first (a write blocked
 /// on a peer that stopped reading still ends with a reset, or at shutdown). Both ends may be
 /// writing more than the socket buffers hold, so the heartbeat in the link loop cannot enforce
@@ -2399,13 +2410,18 @@ where
         .as_ref()
         .map_or(0, |federation| federation.peers.len());
     let permits = Arc::new(Semaphore::new(INBOUND_PER_PEER * peers.max(1)));
+    let mut door = crate::server::Door::default();
     loop {
         let accepted = tokio::select! {
             accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => return,
         };
-        let Ok((tcp, _)) = accepted else { continue };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        let Some((tcp, _)) = door.accepted(accepted) else {
+            continue;
+        };
+        let permit = permits.clone().try_acquire_owned().ok();
+        door.full(permit.is_none());
+        let Some(permit) = permit else {
             drop(tcp);
             continue;
         };
@@ -2414,7 +2430,13 @@ where
         tracker.spawn(async move {
             let _permit = permit;
             if let Err(error) = inbound(shared, tcp).await {
-                tracing::debug!(%error, "peer connection ended");
+                note!(
+                    Debug,
+                    Step::Network,
+                    "peer connection ended",
+                    outcome = error.outcome(),
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
     }
@@ -2736,43 +2758,55 @@ where
             }
         }
         let connected = async {
-            let destination = rtk_net::Destination::parse(&url).ok()?;
-            let ws = federation
+            let destination = rtk_net::Destination::parse(&url).map_err(|e| e.outcome())?;
+            let network = federation
                 .networks
-                .get(&peer)?
+                .get(&peer)
+                .ok_or(Outcome::TargetUnavailable)?;
+            let ws = network
                 .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
                 .await
-                .ok()?;
+                .map_err(|e| e.outcome())?;
             let mut exporter = [0u8; 32];
             ws.export_keying_material(&mut exporter, crate::server::EXPORTER_LABEL, None)
-                .ok()?;
+                .map_err(|_| Outcome::Failed)?;
             let mut wire = Wire::Out(Box::new(ws));
-            wire.send(&PeerMessage::Hello(
-                sign_hello(&shared, &federation, peer, exporter).ok()?,
-            ))
-            .await
-            .ok()?;
-            let Some((PeerMessage::Hello(hello), _)) =
-                tokio::time::timeout(HEARTBEAT, wire.recv()).await.ok()?
-            else {
-                return None;
+            let hello =
+                sign_hello(&shared, &federation, peer, exporter).map_err(|e| e.outcome())?;
+            wire.send(&PeerMessage::Hello(hello))
+                .await
+                .map_err(|e| e.outcome())?;
+            let answer = tokio::time::timeout(HEARTBEAT, wire.recv())
+                .await
+                .map_err(|_| Outcome::TimedOut)?;
+            let Some((PeerMessage::Hello(hello), _)) = answer else {
+                return Err(Outcome::TargetUnavailable);
             };
             let answered = check_hello(&shared, &federation, &hello, exporter)
                 .await
-                .ok()?;
-            (answered == peer).then_some(())?;
-            Some(wire)
+                .map_err(|e| e.outcome())?;
+            if answered != peer {
+                return Err(Outcome::TargetMismatch);
+            }
+            Ok(wire)
         };
         let wire = tokio::select! {
             wire = connected => wire,
             () = shared.cancel.cancelled() => return,
         };
         match wire {
-            Some(wire) => {
+            Ok(wire) => {
                 backoff = Duration::from_millis(200);
                 run_link(shared.clone(), peer, wire).await;
             }
-            None => tracing::debug!(?peer, "peer unreachable"),
+            Err(outcome) => note!(
+                Debug,
+                Step::Connect,
+                "no link to a peer; tried again after the wait",
+                peer,
+                wait = backoff,
+                outcome
+            ),
         }
         tokio::select! {
             () = tokio::time::sleep(backoff) => {}
@@ -2826,20 +2860,40 @@ where
     if crate::identity::of_another_org(shared, claimed.principal_id, claimed.org).await? {
         // Neither kept nor passed on. The link stands: the peer may only relay what another
         // org made up.
-        tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "a peer's revocation names somebody of another org; ignored");
+        note!(
+            Refused,
+            Step::Authentication,
+            "a peer's revocation names somebody of another org; ignored",
+            peer,
+            principal = claimed.principal_id,
+            org = claimed.org
+        );
         return Ok(Foreign::Ignored);
     }
     match claimed.require_home() {
         Ok(()) => {}
         Err(Outcome::SignatureInvalid) => {
-            tracing::warn!(?peer, principal = %claimed.principal_id, org = %claimed.org, "forged home on a peer revocation");
+            note!(
+                Refused,
+                Step::Authentication,
+                "forged home on a peer revocation",
+                peer,
+                principal = claimed.principal_id,
+                org = claimed.org
+            );
             return Ok(Foreign::Ignored);
         }
         Err(_) => {
             // Replay returns the same immutable credential. Both proxy sessions and
             // foreign admissions require the home opening, so this legacy identity
             // cannot have either here. Let the batch reach its replay checkpoint.
-            tracing::warn!(?peer, principal = %claimed.principal_id, "peer revocation lacks a home binding; ignored");
+            note!(
+                Refused,
+                Step::Authentication,
+                "peer revocation lacks a home binding; ignored",
+                peer,
+                principal = claimed.principal_id
+            );
             return Ok(Foreign::Ignored);
         }
     }
@@ -2914,7 +2968,14 @@ where
     let positions = match loaded {
         Ok(positions) => positions,
         Err(error) => {
-            tracing::warn!(%error, ?peer, "peer replay checkpoint unavailable");
+            note!(
+                Warn,
+                Step::Journal,
+                "peer replay checkpoint unavailable",
+                peer,
+                outcome = error.outcome(),
+                development_detail = rtk_env::log::causes(&error)
+            );
             return;
         }
     };
@@ -2959,7 +3020,7 @@ where
                 reset: reset.clone(),
             },
         );
-    tracing::info!(?peer, "peer link up");
+    note!(Info, Step::Network, "peer link up", peer);
     if priority
         .send(Priority::Frame(PeerMessage::AuthorityResume { positions }))
         .await
@@ -2991,7 +3052,7 @@ where
             () = replay_reset.cancelled() => return,
         };
         if let Err(error) = replayed {
-            tracing::warn!(%error, ?peer, "revocation delivery interrupted; resuming on the next link");
+            note!(Warn, Step::Journal, "revocation delivery interrupted; resuming on the next link", peer, outcome = error.outcome(), development_detail = rtk_env::log::causes(&error));
             replay_reset.cancel();
         }
     });
@@ -3036,7 +3097,14 @@ where
                     }
                     .await;
                     if let Err(error) = persisted {
-                        tracing::warn!(%error, ?peer, "peer replay checkpoint failed; link reset");
+                        note!(
+                            Warn,
+                            Step::Journal,
+                            "peer replay checkpoint failed; link reset",
+                            peer,
+                            outcome = error.outcome(),
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                         worker_reset.cancel();
                         break;
                     }
@@ -3067,7 +3135,14 @@ where
                 ) => result,
             };
             if let Err(error) = taken {
-                tracing::warn!(%error, ?peer, "a peer's revocation was not applied; link reset");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a peer's revocation was not applied; link reset",
+                    peer,
+                    outcome = error.outcome(),
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 worker_reset.cancel();
                 break;
             }
@@ -3087,7 +3162,7 @@ where
         tokio::select! {
             result = mirror_link(broker, links, peer, gate, mirror_rx, out) => {
                 if let Err(error) = result {
-                    tracing::warn!(?peer, %error, "peer journal mirror stopped");
+                    note!(Warn, Step::Journal, "peer journal mirror stopped", peer, outcome = error.outcome(), development_detail = rtk_env::log::causes(&error));
                 }
             }
             () = stop.cancelled() => {}
@@ -3109,6 +3184,14 @@ where
         if synced && count > outbound.through {
             let (_, since) = pending.get_or_insert_with(|| (count, tokio::time::Instant::now()));
             if since.elapsed() >= HEARTBEAT * 4 {
+                note!(
+                    Warn,
+                    Step::Network,
+                    "revocations cannot be sent to a peer; link reset",
+                    peer,
+                    waited = since.elapsed(),
+                    limit = HEARTBEAT * 4
+                );
                 break;
             }
         }
@@ -3116,38 +3199,68 @@ where
         tokio::select! {
             () = reset.cancelled() => break,
             _ = heartbeat.tick() => {
-                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
-                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
-                {
+                if let Err(error) = federation.require_trust(peer) {
+                    note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                    break;
+                }
+                let silent = last_heard.elapsed();
+                if silent > HEARTBEAT * 4 {
+                    note!(Warn, Step::Network, "a peer is silent; link reset", peer, silent, limit = HEARTBEAT * 4);
+                    break;
+                }
+                if !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await {
+                    note!(Warn, Step::Network, "a peer takes no heartbeat; link reset", peer);
                     break;
                 }
             }
             next = outbound.next(&federation.revocations, ready.outgoing.load(Ordering::Acquire)) => {
                 let Some(message) = next else { continue };
-                if federation.require_trust(peer).is_err() { break }
+                if let Err(error) = federation.require_trust(peer) {
+                    note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                    break;
+                }
                 // Cursor recovery uses solicited responses. No live content may leave a
                 // fail-closed sequencer or forwarding broker, even if it was already queued.
                 if matches!(message, PeerMessage::Deliver { .. })
                     && shared.journals.require_not_fail_closed().is_err()
                 {
+                    note!(Debug, Step::Delivery, "delivery to a peer held back; the journals are fail-closed", peer);
                     continue;
                 }
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
+                if !send_or_reset(&mut wire, &message, &reset).await {
+                    note!(Warn, Step::Network, "a peer takes no frame; link reset", peer);
+                    break;
+                }
                 if matches!(message, PeerMessage::AuthoritySynced) {
                     synced = true;
                 }
             }
             message = wire.recv() => {
-                let Some((message, size)) = message else { break };
-                if federation.require_trust(peer).is_err() { break; }
+                let Some((message, size)) = message else {
+                    note!(Info, Step::Network, "a peer closed the link or sent what cannot be read", peer);
+                    break;
+                };
+                if let Err(error) = federation.require_trust(peer) {
+                    note!(Warn, Step::Network, "the trust in a peer ended; link closed", peer, outcome = rtk_types::HasOutcome::outcome(&error));
+                    break;
+                }
                 last_heard = tokio::time::Instant::now();
-                if matches!(message, PeerMessage::AuthorityReady) && !synced { break; }
+                if matches!(message, PeerMessage::AuthorityReady) && !synced {
+                    note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer);
+                    break;
+                }
                 if let PeerMessage::AuthorityResume { positions } = message {
-                    let Some(sender) = resume_tx.take() else { break; };
+                    let Some(sender) = resume_tx.take() else {
+                        note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer);
+                        break;
+                    };
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
-                if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) { break; }
+                if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) {
+                    note!(Refused, Step::Network, "a peer sent its messages out of order; link reset", peer);
+                    break;
+                }
                 if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
                     if first {
                         parts = crate::mirror::Parts::default();
@@ -3165,7 +3278,7 @@ where
                             Ok(None) => assembling=Some((kind,slot)),
                             Err(_) => {
                                 parts=crate::mirror::Parts::default();
-                                tracing::warn!(?peer,"discarded invalid journal fragment");
+                                note!(Refused, Step::Journal, "discarded invalid journal fragment", peer);
                             }
                         }
                     }
@@ -3188,10 +3301,13 @@ where
                     () = reset.cancelled() => break,
                     // A full inbound queue can hide a disconnected socket
                     // from the heartbeat loop. Limit only a single stalled send.
-                    () = tokio::time::sleep(HEARTBEAT * 4) => break,
+                    () = tokio::time::sleep(HEARTBEAT * 4) => {
+                        note!(Warn, Step::Network, "a message of a peer is not taken in time; link reset", peer, limit = HEARTBEAT * 4);
+                        break;
+                    }
                 };
                 if !handled {
-                    tracing::warn!(?peer, "peer protocol refused; link reset");
+                    note!(Warn, Step::Network, "peer protocol refused; link reset", peer);
                     break;
                 }
             }
@@ -3259,7 +3375,7 @@ where
     for (other, device, session) in relays {
         federation.notify(other, PeerMessage::Ended { device, session });
     }
-    tracing::info!(?peer, "peer link down");
+    note!(Info, Step::Network, "peer link down", peer);
 }
 
 /// Whether `message` belongs to the agreement of a cluster, or to the link that carries it.
@@ -3343,6 +3459,7 @@ where
                 return false;
             }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3371,6 +3488,7 @@ where
         #[cfg(feature = "raft")]
         PeerMessage::RaftRequest { id, body } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let Ok(request) = crate::wire::decode::<crate::raft::Rpc>(&body) else {
@@ -3430,14 +3548,26 @@ where
             }
             // Past the budget a query goes unanswered and the asker's wait runs out.
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 // A broker that cannot tell now does not deny the space: it stays silent.
-                let Ok(here) = crate::space::exists(&shared, space).await else {
-                    return;
+                let here = match crate::space::exists(&shared, space).await {
+                    Ok(here) => here,
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Storage,
+                            "a peer is not told whether a space is here",
+                            peer,
+                            space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                        return;
+                    }
                 };
                 // The stores of a replacement hold more than what moved to it.
                 let here = here && !shared.elsewhere(space);
@@ -3466,7 +3596,13 @@ where
             frame,
         } => {
             if !route_ok(federation, &route, peer) {
-                tracing::debug!(?peer, "refused a looping or spent route");
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "refused a looping or spent route",
+                    peer,
+                    space
+                );
                 return true;
             }
             // Apply the same restore policy before both local and relayed dispatch, including
@@ -3713,9 +3849,12 @@ where
             {
                 // A peer replays every revocation it holds, including those of orgs it is not
                 // pinned to speak for here; those are not taken from it.
-                tracing::debug!(
-                    ?peer,
-                    "refused an authority event for an org the peer does not speak for"
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "refused an authority event for an org the peer does not speak for",
+                    peer,
+                    org = credential.statement.org
                 );
                 return true;
             }
@@ -3759,6 +3898,7 @@ where
             credential,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3784,13 +3924,23 @@ where
                 let probationary = match checked {
                     Ok(value) => Some(value),
                     Err(BrokerError::Refused(_)) => None,
-                    Err(_) => return,
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Authentication,
+                            "a relayed device could not be checked for a peer",
+                            peer,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                        return;
+                    }
                 };
                 federation.notify(peer, PeerMessage::RelayChecked { id, probationary });
             });
         }
         PeerMessage::CheckMembership { id, question } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3850,6 +4000,7 @@ where
             permission,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3883,13 +4034,27 @@ where
             admissions,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
-                tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let (page, refused) = match tokio::time::timeout(ANSWER_WAIT, crate::identity::homed_page(&shared, principal, after, space, peer, admissions)).await {
+                note!(
+                    Debug,
+                    Step::Journal,
+                    "a peer reads a homed principal's journal for a member",
+                    peer,
+                    principal,
+                    space,
+                    reader
+                );
+                let (page, refused) = match tokio::time::timeout(
+                    ANSWER_WAIT,
+                    crate::identity::homed_page(&shared, principal, after, space, peer, admissions),
+                )
+                .await
+                {
                     Ok(Ok(page)) => (page.map(Box::new), None),
                     Ok(Err(error)) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
                     Err(_) => (None, Some(Outcome::TargetUnavailable)),
@@ -4275,6 +4440,13 @@ where
                         // Losing this notification leaves a connected device
                         // waiting forever. Link cleanup also forces a resume.
                         if link.normal.try_send(ended).is_err() {
+                            note!(
+                                Warn,
+                                Step::Network,
+                                "a peer cannot be told that a session ended; link reset",
+                                peer = *old_peer,
+                                device = device.1
+                            );
                             link.reset.cancel();
                         }
                     }
@@ -4438,7 +4610,16 @@ async fn pump<P, J>(
             .await
         {
             Ok(frames) => frames,
-            Err(_) => break true,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "a proxied session cannot be read on; it ends",
+                    device = device.1,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                break true;
+            }
         };
         for frame in &frames {
             let sent = send_delivery(&shared, &federation, &session, frame).await;
@@ -4625,7 +4806,14 @@ where
                         Ok(Some(heads)) => heads,
                         Ok(None) => continue,
                         Err(error) => {
-                            tracing::warn!(?peer,%error,"retrying retained journal heads");
+                            note!(
+                                Warn,
+                                Step::Journal,
+                                "retrying retained journal heads",
+                                peer,
+                                outcome = error.outcome(),
+                                development_detail = rtk_env::log::causes(&error)
+                            );
                             waiting = Some([0; 32]);
                             continue;
                         }
@@ -4658,7 +4846,12 @@ where
                             )
                         })
                         .await;
-                        tracing::warn!(?peer, "journal checkpoint exceeds mirror allocation");
+                        note!(
+                            Warn,
+                            Step::Journal,
+                            "journal checkpoint exceeds mirror allocation",
+                            peer
+                        );
                         continue;
                     }
                     for part in mirror::fragments(&bundle, true) {
@@ -4716,7 +4909,14 @@ where
                         BrokerError::Config(_) | BrokerError::Failed(_) => mirror::Problem::Storage,
                         _ => mirror::Problem::Checkpoint,
                     };
-                    tracing::warn!(?peer,%error,"mirror checkpoint unavailable");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "mirror checkpoint unavailable",
+                        peer,
+                        outcome = error.outcome(),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                     let _ = out.send(replica.progress(Some(reason))).await;
                     continue;
                 }
@@ -4773,7 +4973,16 @@ where
                         Some(name) => match journal.beside(head.scope, vec![name]).await {
                             Ok(found) => found.into_iter().next().flatten(),
                             // A copy without it would pass for one whose members agreed.
-                            Err(_) => break,
+                            Err(error) => {
+                                note!(
+                                    Warn,
+                                    Step::Journal,
+                                    "the proof beside a journal entry could not be read for a mirror",
+                                    peer,
+                                    outcome = rtk_types::HasOutcome::outcome(&error)
+                                );
+                                break;
+                            }
                         },
                         None => None,
                     };
@@ -4787,10 +4996,11 @@ where
                     rtk_codec::write_bytes(&mut sealed, &bytes);
                 }
                 if sealed.len() == 8 {
-                    tracing::warn!(
-                        ?peer,
-                        ?after,
-                        "journal entry unavailable or exceeds mirror allocation"
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "journal entry unavailable or exceeds mirror allocation",
+                        peer
                     );
                 }
                 for part in mirror::fragments(&sealed, false) {
@@ -4832,7 +5042,14 @@ where
                 .await?;
                 replica = state;
                 if let Err(error) = result {
-                    tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "mirror entry not retained; retrying",
+                        peer,
+                        outcome = error.outcome(),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                     request = None;
                     replica.rotate();
                     let problem = match error {

@@ -98,6 +98,18 @@ pub(super) fn say_what_still_reaches_the_keys() {
     );
 }
 
+/// An installed service serves only in the jail that its script makes for it.
+pub fn require_enclosed() -> Result<()> {
+    if rtk_ipc::enclosed() {
+        Ok(())
+    } else {
+        Err(Error::refused(
+            Outcome::CapabilityAbsent,
+            "an installed service runs only in its own jail; start it with `service`",
+        ))
+    }
+}
+
 /// Whether the script `name` is there and what it starts runs.
 fn runs(name: &str) -> Result<bool> {
     Ok(Path::new(SCRIPTS).join(name).exists() && printed(SERVICE, &[name, "onestatus"])?.is_some())
@@ -118,6 +130,9 @@ pub(super) fn stop(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
         .chain([LAUNCHER.to_owned()]);
     for name in names {
         end(&name)?;
+    }
+    for service in services {
+        crate::sandbox::jail::clear(*service);
     }
     Ok(())
 }

@@ -242,7 +242,7 @@ pub(crate) async fn watch<P, J>(
         let wait = tokio::select! {
             read = read => {
                 if let Err(error) = read {
-                    tracing::warn!(?peer, %org, %error, "the log of a peer's org was not read");
+                    rtk_env::log::note!(Warn, rtk_env::log::Step::Discovery, "the log of a peer's org was not read", peer, org, outcome = rtk_types::HasOutcome::outcome(&error), development_detail = rtk_env::log::causes(&error));
                 }
                 let trusted = shared
                     .federation
