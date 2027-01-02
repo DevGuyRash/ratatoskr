@@ -1220,29 +1220,28 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             .await;
         e.ok(request, vec![grant]).await;
     }
-    let stderr = String::from_utf8_lossy(&e.daemon.process.as_ref().unwrap().stderr()).into_owned();
-    assert!(
-        stderr.contains("loud??[31mred"),
-        "control bytes become '?': {stderr}"
-    );
-    assert!(!stderr.contains('\x07') && !stderr.contains('\x1b'));
-    // An oversized log is cut to 1024 bytes, not passed through: the 5000-byte log is its
-    // sanitized text and then padding, cut at the limit.
-    let message_lengths: Vec<usize> = stderr
-        .lines()
-        .filter(|line| line.contains("rtk_extension:"))
-        .filter_map(|line| line.split("extension=").nth(1)?.split_once(' '))
-        .map(|(_, message)| message.len())
+    let process = e.daemon.process.as_ref().unwrap();
+    let rows = process.logged();
+    let messages: Vec<_> = rows
+        .iter()
+        .filter(|row| row["sentence"] == "extension emitted a diagnostic")
+        .map(|row| row["detail"].as_str().expect("development log detail"))
         .collect();
-    assert_eq!(
-        message_lengths.len(),
-        2,
-        "both logs of the declared module: {stderr}"
-    );
-    assert!(message_lengths.contains(&1024) && message_lengths.iter().all(|&n| n <= 1024));
+    // The second call reads 5000 bytes, including zero padding. Control
+    // bytes become '?' and the diagnostic ends at the 1024-byte limit.
+    let clean = "loud??[31mred";
+    let padded = format!("{clean}{}", "?".repeat(1024 - clean.len()));
+    assert_eq!(messages.len(), 2);
+    assert!(messages.contains(&clean) && messages.contains(&padded.as_str()));
     assert!(
-        !stderr.contains("quiet-secret"),
-        "an undeclared destination publishes nothing"
+        !rows
+            .iter()
+            .any(|row| row.to_string().contains("quiet-secret"))
+    );
+    let stderr = process.stderr();
+    let stderr = String::from_utf8_lossy(&stderr);
+    assert!(
+        !stderr.contains("quiet-secret") && !stderr.contains('\x07') && !stderr.contains('\x1b')
     );
 }
 
