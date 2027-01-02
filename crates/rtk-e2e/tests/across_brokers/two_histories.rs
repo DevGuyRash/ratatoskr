@@ -116,6 +116,20 @@ async fn partner_lies(backend: Backend) {
     let text = std::fs::read_to_string(&second).unwrap();
     let text = replaced(&text, &member_port, &at(rtk_testkit::free_port()));
     std::fs::write(&second, text).unwrap();
+    // §19 step 3. Local journals travelled with the copy. The dishonest
+    // operator accepts the warning about running both copies and then
+    // does just that. Neither server's startup checks are disabled.
+    let config = rtk_broker::BrokerConfig::load(&second).unwrap();
+    let shown = rtk_broker::accept_loss(&config, false, None).await.unwrap();
+    assert_eq!(shown.mode, rtk_broker::ServingMode::FailClosed);
+    assert!(shown.loss().contains("two histories"));
+    let code = shown
+        .acceptance
+        .expect("only local journal completeness is unknown");
+    let accepted = rtk_broker::accept_loss(&config, false, Some(&code))
+        .await
+        .unwrap();
+    assert_eq!(accepted.mode, rtk_broker::ServingMode::Serving);
     let copy = serves(&alice, &second).await;
     let own = serves(&alice, &alice.site.config).await;
 

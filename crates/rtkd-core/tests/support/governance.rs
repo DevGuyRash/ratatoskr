@@ -395,13 +395,22 @@ impl Fixture {
         .unwrap();
         let mut facts = Vec::new();
         let mut postures = Vec::new();
+        // Recording a peer's facts advances the observer's known head.
+        // Make every lookup against the same complete roster, so the
+        // first member's own observation cannot replay an earlier head.
+        if !live_log {
+            for member in &members {
+                let (_, entry, _) = member.endpoint().monitoring_inputs().await.unwrap();
+                log.append(LookupIdentifier::Principal(member.principal()), entry, now)
+                    .unwrap();
+            }
+        }
         for member in &members {
             let identity = member.endpoint().identity().await.unwrap();
-            let devices = vec![identity.certificate.statement.clone()];
             let kt = if live_log {
                 Vec::new()
             } else {
-                vec![shown(&mut log, member.principal(), devices)]
+                vec![shown(&log, member.principal())]
             };
             facts.push(PrincipalFacts {
                 credential: identity.credential.clone(),
@@ -656,6 +665,24 @@ impl Fixture {
                             .unwrap();
                     }
                 }
+            } else {
+                // The broker's authority feeds cannot stand in for the
+                // independent log and witnesses pinned by this team (§7.6).
+                let proof = &facts[index].kt[0];
+                let direct = (1..=2)
+                    .map(|seed| (format!("daemon-witness-{seed}"), proof.checkpoint.clone()))
+                    .collect();
+                let status = member
+                    .endpoint()
+                    .monitor_transparency(
+                        proof.checkpoint.clone(),
+                        Vec::new(),
+                        proof.lookup.clone(),
+                        direct,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(status.state, rtk_sdk::MonitorState::Fresh);
             }
         }
         let invitation = members[0]
@@ -734,14 +761,22 @@ impl Fixture {
     pub async fn list(&self, runtime: &EndpointRuntime) {
         let principal = runtime.principal();
         let mut facts = runtime.endpoint().identity_facts(principal).await.unwrap();
-        let devices = facts
+        let mut entry = runtime.endpoint().monitoring_inputs().await.unwrap().1;
+        entry.devices = facts
             .chain
             .iter()
             .map(|entry| entry.certificate.statement.clone())
             .collect();
-        facts
-            .kt
-            .push(shown(&mut self.log.lock().unwrap(), principal, devices));
+        {
+            let mut log = self.log.lock().unwrap();
+            log.append(
+                LookupIdentifier::Principal(principal),
+                entry,
+                SystemClock.now(),
+            )
+            .unwrap();
+            facts.kt.push(shown(&log, principal));
+        }
         runtime.endpoint().record_principal(facts).await.unwrap();
     }
     pub async fn publish_card(&self) {
@@ -782,27 +817,12 @@ impl Fixture {
     }
 }
 
-/// Enter `principal` with `devices` in `log`, and what proves it to whoever pins the log and its
-/// witnesses.
+/// Prove the principal's entry at the current head signed by both witnesses.
 fn shown(
-    log: &mut TransparencyLog<MemoryStore>,
+    log: &TransparencyLog<MemoryStore>,
     principal: rtk_types::PrincipalId,
-    devices: Vec<rtk_proto::DeviceCertificate>,
 ) -> rtk_sdk::KtProof {
     let now = SystemClock.now();
-    log.append(
-        LookupIdentifier::Principal(principal),
-        KtEntry {
-            principal,
-            devices,
-            custodian_keys: vec![],
-            credentials: vec![],
-            controller_set: None,
-            attributes: vec![],
-        },
-        now,
-    )
-    .unwrap();
     let log_key =
         TransparencySigningKey::from_seed(rtk_broker::KT_KEY_NAME, NoteRole::Log, &[0x31; 32])
             .unwrap();

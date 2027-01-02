@@ -121,6 +121,7 @@ use start_standalone as start;
 async fn start_standalone(config: &Path) -> tokio::process::Child {
     start_with_class(config, rtk_types::CustodianClass::Sc3).await
 }
+const STARTUP: Duration = Duration::from_secs(60);
 fn startup_refusal(log: &[u8], start: usize) -> Option<(serde_json::Value, serde_json::Value)> {
     log.get(start..)?
         .rsplit(|byte| *byte == b'\n')
@@ -149,7 +150,7 @@ async fn start_with_class(
         .unwrap();
     let mut line = String::new();
     let n = tokio::time::timeout(
-        Duration::from_secs(60),
+        STARTUP,
         BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
     )
     .await
@@ -936,53 +937,13 @@ async fn scenario(mut env: Env) {
     // gateway signed, including the independently provisioned OAuth connector.
     stop(child).await;
     let connector = issuer.config.clients[0].principal;
-    rtk_testkit::logged();
     for (author, connection) in [
         (&sender, &sender_client),
         (&second, &second_client),
         (&third, &third_client),
     ] {
-        let read = connection.read_through(space, WAIT).await;
-        let seen = author.endpoint.gateway_inventories(space).await.unwrap();
-        if read.is_err()
-            || !seen.iter().any(|inventory| {
-                inventory
-                    .declaration
-                    .statement
-                    .destinations
-                    .iter()
-                    .any(|d| d.name == "scripted connector")
-            })
-        {
-            for row in rtk_testkit::logged()
-                .iter()
-                .rev()
-                .filter(|row| row["level"] == "warn" || row["level"] == "error")
-                .take(20)
-            {
-                eprintln!("{} {} {}", row["step"], row["sentence"], row["outcome"]);
-            }
-            panic!(
-                "connector absent for {} after {read:?}, client {:?}, counts {:?}",
-                author.principal,
-                connection.status().borrow(),
-                seen.iter()
-                    .map(|i| i.declaration.statement.destinations.len())
-                    .collect::<Vec<_>>()
-            );
-        }
-        let proposal = author
-            .endpoint
-            .propose_egress_acknowledgment(space)
-            .await
-            .unwrap();
-        let decision = sdk::confirmed(author, proposal).await;
-        let ack = author
-            .endpoint
-            .approve_with_ceremony(proposal, decision)
-            .await
-            .unwrap();
-        connection.wait_accepted(ack, WAIT).await.unwrap();
+        connection.read_through(space, WAIT).await.unwrap();
+        gateway_use::review((author, connection), space, "scripted connector").await;
     }
     let inventory_reader = state.path().join("inventory-reader");
     broker_directory(&inventory_reader);
@@ -2423,9 +2384,20 @@ async fn scenario(mut env: Env) {
     tls_renewal::exercise(&config, &path("config.json")).await;
     // The organization's root changes hands while the gateway is stopped (§18.6). It follows at its
     // next start, with the connection file it has: the old root and the signers vouch for the new.
+    let (rotation, root) = rotated_root(&pki);
     sender
         .endpoint
-        .publish_org_root(&sender_client, rotated_root(&pki))
+        .publish_org_root(&sender_client, rotation)
+        .await
+        .unwrap();
+    // The old root's assurance about the sender's deciding device no
+    // longer counts. Renew the same posture before the next review (§20.1).
+    let posture = pki
+        .posture(&sender.endpoint, 2, rtk_types::EnforcementClass::X0)
+        .await;
+    sender
+        .endpoint
+        .record_posture(rtk_proto::Signed::sign(posture.statement, &root).unwrap())
         .await
         .unwrap();
     let followed = || {
@@ -2478,7 +2450,11 @@ async fn scenario(mut env: Env) {
             let _ = stall.await;
         });
         let exercise = async {
-            tokio::time::timeout(WAIT, renewal).await.unwrap().unwrap();
+            // This first signal includes the remote custodian startup.
+            tokio::time::timeout(STARTUP, renewal)
+                .await
+                .expect("gateway never started the renewal worker")
+                .unwrap();
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
             let marker = handoffs.join("journal-test.expires");
             private(
@@ -2505,9 +2481,11 @@ async fn scenario(mut env: Env) {
                 .await
                 .expect("stop waited for the journal");
         };
-        let (served, ()) =
-            tokio::join!(Box::pin(rtk_gateway::launch::run(config.clone())), exercise);
-        served.unwrap();
+        // Surface a startup refusal immediately, before the worker deadline.
+        let serve = async {
+            rtk_gateway::launch::run(config.clone()).await.unwrap();
+        };
+        tokio::join!(Box::pin(serve), exercise);
     }
     let pending = start_standalone(&path("config.json")).await;
     stop_standalone(state.path(), pending).await;
@@ -2574,7 +2552,7 @@ fn transparency_warnings(log: &Path) -> Vec<serde_json::Value> {
 }
 
 /// The statement by which the organization of `pki` gives itself another root.
-fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
+fn rotated_root(pki: &sdk::Pki) -> (rtk_sdk::OrgRootStatement, SigningKey) {
     let now = pki.now();
     let root = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::OrgRoot);
     let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
@@ -2601,7 +2579,7 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
     )
     .unwrap();
     rotation.add_signer(&pki.authority).unwrap();
-    rtk_sdk::OrgRootStatement::Rotation { rotation }
+    (rtk_sdk::OrgRootStatement::Rotation { rotation }, root)
 }
 
 // The remote custodian runs on a worker, while the scenario runs on the

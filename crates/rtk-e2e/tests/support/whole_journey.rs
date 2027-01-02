@@ -1341,9 +1341,11 @@ async fn an_extension_swap_preserves_a_live_two_way_call() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let (mut agents, _broker, remote) = provisioned::team(&env, &[&config, &config]).await;
     let mut daemon = agents.pop().unwrap();
-    let peer = agents.pop().unwrap();
+    let mut peer = agents.pop().unwrap();
     let old = echo_variant(None, 0, b'1');
     let new = echo_variant(None, 0, b'2');
+    approve_destinations(peer.state.path(), &[old.clone(), new.clone()]);
+    peer.restart().await;
     provision(daemon.state.path(), vec![old, new.clone()], unhurried());
     daemon.restart().await;
     let me = attach(&daemon, &remote).await;

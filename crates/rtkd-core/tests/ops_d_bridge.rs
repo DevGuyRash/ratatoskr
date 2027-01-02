@@ -890,7 +890,13 @@ async fn attached(base: &Base, daemon: &Daemon) -> RegistrationId {
     }
     world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
-    held_by(&base.bob, space, &[view.registration]).await;
+    // The next operation (another approval, grant or admission) sends
+    // content. Both the owner and approver review the actual attachment.
+    for member in [&base.alice, &base.bob] {
+        held_by(member, space, &[view.registration]).await;
+        let shown = world::review_destinations(member, space).await;
+        assert!(shown.contains(&view.registration.to_string()), "{shown}");
+    }
     view.registration
 }
 /// Wait until `member` holds exactly `expected` as the attachments that stand in `space`.
@@ -1217,6 +1223,7 @@ async fn unnamed_operator() {
     for human in [&base.bob, &base.carol, &dora] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&dora, space, &[view.registration]).await;
     let adopted = sdk_until(&base, || async {
@@ -1325,6 +1332,7 @@ async fn how_far() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&base.bob, space, &[view.registration]).await;
     held_by(&base.alice, space, &[view.registration]).await;
@@ -1492,8 +1500,12 @@ fn a_second_attachment_is_no_evidence_of_arrival() {
         for human in [&base.bob, &base.carol] {
             world::acknowledge_growth(human, base.space, base.member.principal).await;
         }
+        world::review_destinations(&base.alice, base.space).await;
         daemon.worker_pass().await;
         held_by(&base.bob, base.space, &[first]).await;
+        for member in [&base.alice, &base.bob] {
+            world::review_destinations(member, base.space).await;
+        }
         let second = approved(&base, &daemon).await.registration;
         daemon.worker_pass().await;
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
@@ -1534,6 +1546,7 @@ async fn never_came() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&base.bob, space, &[view.registration]).await;
     base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))
@@ -1761,6 +1774,7 @@ async fn stopped_before_the_announcement() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     held_by(&base.bob, space, &[]).await;
     for (human, client) in [
         (&base.alice, &base.a),
@@ -1809,6 +1823,7 @@ fn a_late_member_sees_a_quiet_bridge_as_joined() {
         .await;
         base.m.stop().await.unwrap();
         base.a.read_through(space, sdk::WAIT).await.unwrap();
+        world::review_destinations(&base.alice, space).await;
         let position = async |member: &sdk::Member| {
             member
                 .endpoint
@@ -1952,6 +1967,7 @@ async fn stopped_after_the_admission() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&base.bob, space, &[view.registration]).await;
     assert_eq!(epoch().await, before, "it was let in once");
@@ -2314,6 +2330,8 @@ async fn still_a_member() {
     .await;
     assert_eq!(adopted, [Adoption::Adopted(id)]);
     assert!(names_the_bridge(&daemon, space).await);
+    world::catch_up(&base.alice, space, &base.member).await;
+    world::review_destinations(&base.alice, space).await;
     let admin = || rtk_policy::Right::new("space:admin").unwrap();
     base.grant(&base.carol, |rights| {
         rights.insert(admin());
@@ -2500,6 +2518,7 @@ async fn delayed_delivery() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&base.alice, space, &[view.registration]).await;
     daemon.close().await;

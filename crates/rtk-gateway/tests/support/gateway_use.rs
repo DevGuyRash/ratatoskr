@@ -592,6 +592,27 @@ pub async fn source(pki: &sdk::Pki, maker: (&Member, &BrokerClient)) -> SpaceId 
     space
 }
 
+/// The author reviews the newly announced recipient before sending again (§4.3).
+pub(super) async fn review(
+    (author, client): (&Member, &BrokerClient),
+    space: SpaceId,
+    recipient: &str,
+) {
+    let endpoint = &author.endpoint;
+    let proposal = endpoint.propose_egress_acknowledgment(space).await.unwrap();
+    let shown = endpoint.proposal(proposal).await.unwrap();
+    assert!(
+        shown.text.contains(recipient),
+        "expected {recipient} in the destination review"
+    );
+    let decision = sdk::confirmed(author, proposal).await;
+    let ack = endpoint
+        .approve_with_ceremony(proposal, decision)
+        .await
+        .unwrap();
+    client.wait_accepted(ack, WAIT).await.unwrap();
+}
+
 /// PRD §7.11 S1 carry. The gateway is not in the space where the gift was made. Its delegate uses
 /// it in the space that somebody carried it into, and goes on after the word it came with ran out.
 pub async fn carried(
@@ -617,6 +638,33 @@ pub async fn carried(
         gifts::vouched(sender).await;
         handle
     };
+    // The gateway has switched from its local custodian to the newly
+    // certified remote one. Wait for the signed inventory to catch up.
+    eventually(&maker.endpoint, || async {
+        maker
+            .endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|inventory| {
+                inventory
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .any(|d| {
+                        matches!(
+                            d.kind,
+                            rtk_labels::inventory::DestinationKind::SecretCustodian {
+                                class: rtk_types::CustodianClass::Sc1
+                            }
+                        )
+                    })
+            })
+    })
+    .await;
+    review(sender, space, "custodian gateway test operator").await;
     let handle = carry(41).await;
     let lifetime = DurationMs::from_mins(10);
     let agent = PrincipalId::from_bytes([161; 16]);
@@ -663,6 +711,8 @@ pub async fn carried(
 
     // The custodian took the gift with a word of its maker's that no longer counts there.
     tokio::time::sleep_until(first + Duration::from_millis(WORD.as_millis())).await;
+    client.read_through(space, WAIT).await.unwrap();
+    review(sender, space, &agent.to_string()).await;
     carry(42).await;
     let end = tokio::time::Instant::now() + WAIT;
     loop {

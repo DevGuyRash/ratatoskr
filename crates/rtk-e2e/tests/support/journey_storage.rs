@@ -89,9 +89,11 @@ impl Journals {
         let tag = rtk_codec::to_vec("deletion-claim").unwrap();
         let mut deleted = Vec::new();
         for (name, (sealed, _)) in self.store.objects.lock().unwrap().iter() {
+            // Only direct POSITION-HASH objects are journal entries.
+            // The beside/ subtree also uses hyphens for its burn proofs.
             if !name
                 .strip_prefix(&prefix)
-                .is_some_and(|entry| entry.contains('-'))
+                .is_some_and(|entry| !entry.contains('/') && entry.contains('-'))
             {
                 continue;
             }
