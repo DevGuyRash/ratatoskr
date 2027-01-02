@@ -101,6 +101,8 @@ struct World {
 impl World {
     /// Two brokers that peer, each homing its own org. No endpoint knows of the other org yet.
     async fn peered() -> Self {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| rtk_crypto::log::init(rtk_env::log::Program::Daemon, Some(std::env::temp_dir().join("moves-diag"))));
         Self::peered_on(Backend::Sqlite).await
     }
 

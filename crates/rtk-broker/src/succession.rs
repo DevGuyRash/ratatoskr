@@ -39,6 +39,7 @@ use crate::{BrokerError, BrokerResult, ServingMode, SpacePolicy};
 fn denied() -> BrokerError {
     BrokerError::refused(Outcome::PolicyDenied)
 }
+#[track_caller]
 fn fenced() -> BrokerError {
     BrokerError::refused(Outcome::Fenced)
 }

@@ -454,6 +454,8 @@ fn run_journey<F: Future<Output = ()>>(journey: impl FnOnce() -> F + Send + 'sta
     let _alone = ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| rtk_crypto::log::init(rtk_env::log::Program::Daemon, Some(std::env::temp_dir().join("moves-diag"))));
     std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
         .spawn(move || {

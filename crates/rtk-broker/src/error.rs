@@ -58,7 +58,9 @@ pub enum BrokerError {
 
 impl BrokerError {
     /// A refusal with `outcome`.
+    #[track_caller]
     pub fn refused(outcome: Outcome) -> Self {
+        eprintln!("DIAG refused {outcome:?} at {}", std::panic::Location::caller());
         BrokerError::Refused(outcome)
     }
 

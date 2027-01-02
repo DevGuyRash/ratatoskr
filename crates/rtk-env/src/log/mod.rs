@@ -407,6 +407,9 @@ fn emit(step: Step, event: Event, level: Level, fields: impl FnOnce(&mut Record)
     }
     let mut record = log.record(step, event, level);
     fields(&mut record);
+    if (record.sentence.is_some() || record.outcome.is_some()) && !matches!(level, Level::Debug) {
+        eprintln!("DIAG {} {}:{} {} {:?} {}", record.time_us % 1_000_000_000, record.file, record.line, record.sentence.unwrap_or(""), record.outcome, serde_json::to_string(&record.fields).unwrap_or_default());
+    }
     if log
         .sender
         .try_send(Command::Write(Box::new(record)))
