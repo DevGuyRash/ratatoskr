@@ -163,15 +163,10 @@ pub(super) fn definitions(
                 name: service.rcd_name(),
                 description: format!("{name} service"),
                 after: Some(service.custodian_rcd_name()),
-                user: &user,
+                // Root makes the service's jail, and the service runs in it as its own account.
+                user: "root",
                 seeded: true,
-                command: match service {
-                    Service::Endpoint => format!("{program} run --service"),
-                    Service::Gateway => format!("{program} gateway-service"),
-                    Service::Bridge(platform) => {
-                        format!("{program} bridge {} --service", platform.as_str())
-                    }
-                },
+                command: format!("{program} sandbox-launcher --service {name}"),
             }
             .file(Some(*service)),
         );

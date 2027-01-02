@@ -60,4 +60,4 @@ The jail has a network stack of its own (`vnet`) with nothing in it but `lo0`. N
 
 The guest reports before the program runs, and the launch is refused unless it saw all of this: the kernel says that it is in a jail with a network stack of its own, no interface but `lo0` exists, no route leads out, it is not root, and neither the host's home directories, `/var/db` and `/var/lib` nor its password file is there. There is no filter on system calls, which Linux and the machines above have: FreeBSD has none for a program that was not written for one, and capability mode would keep it from opening any file.
 
-Read on 30 December 2026 in the manual pages of `releng/15.0`: `jail.8` (`vnet`, `persist`, `children.max`, `enforce_statfs`, `securelevel`, `devfs_ruleset`, `allow.noraw_sockets`), `jexec.8`, `mount_nullfs.8`. **Never compiled for FreeBSD, and never run on it.**
+Read on 30 December 2026 in the manual pages of `releng/15.0`: `jail.8` (`vnet`, `persist`, `children.max`, `enforce_statfs`, `securelevel`, `devfs_ruleset`, `allow.noraw_sockets`), `jexec.8`, `mount_nullfs.8`. The compiler accepts it for FreeBSD; **it has never run there.**

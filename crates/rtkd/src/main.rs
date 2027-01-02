@@ -920,7 +920,12 @@ enum Command {
     /// service that does only this (§17.5).
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
     #[command(hide = true)]
-    SandboxLauncher,
+    SandboxLauncher {
+        /// Run this service in a jail of its own instead, as root.
+        #[cfg(target_os = "freebsd")]
+        #[arg(long)]
+        service: Option<String>,
+    },
     /// Give the services of a container image their directories and seeds, once and as root, before
     /// their containers start (§17.5).
     #[cfg(target_os = "linux")]
@@ -1289,7 +1294,7 @@ fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)
             let service = Service::parse(service)?;
             Some((service.custodian_user(), Some(service)))
         }
-        Command::SandboxLauncher => Some((rtkd_core::service::LAUNCHER.into(), None)),
+        Command::SandboxLauncher { .. } => Some((rtkd_core::service::LAUNCHER.into(), None)),
         _ => None,
     })
 }
@@ -1464,7 +1469,7 @@ fn execute(cli: Cli) -> Result<()> {
         ))]
         Command::AgentStarter { .. } => (Program::Starter, None),
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
-        Command::SandboxLauncher => (Program::Keeper, None),
+        Command::SandboxLauncher { .. } => (Program::Keeper, None),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { .. } => (Program::Custodian, None),
         _ => (Program::Daemon, None),
@@ -1489,7 +1494,17 @@ fn execute(cli: Cli) -> Result<()> {
             runtime()?.block_on(rtkd_core::agent::starter::run(agent))
         }
         #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
-        Command::SandboxLauncher => launcher(),
+        #[cfg(target_os = "freebsd")]
+        Command::SandboxLauncher {
+            service: Some(service),
+        } => {
+            let service = rtkd_core::service::Service::parse(&service)?;
+            runtime()?.block_on(rtkd_core::sandbox::jail::keep(service, async {
+                let _ = shutdown_signal().await;
+            }))
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+        Command::SandboxLauncher { .. } => launcher(),
         #[cfg(target_os = "linux")]
         Command::ContainerVolumes => rtkd_core::service::container::prepare(),
         #[cfg(any(unix, windows))]
@@ -2569,6 +2584,8 @@ type BridgeRole = std::convert::Infallible;
     windows
 ))]
 fn run_service(service: Service, bridge: Option<BridgeRole>) -> Result<()> {
+    #[cfg(target_os = "freebsd")]
+    rtkd_core::service::require_enclosed()?;
     let state = service.state();
     rtkd_core::service::adopt(service, "broker", &state.join("remote-broker.rce"))?;
     rtkd_core::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
