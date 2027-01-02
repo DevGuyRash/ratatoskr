@@ -1216,22 +1216,13 @@ impl EndpointRuntime {
     pub(crate) fn is_installed(&self) -> bool {
         self.installed
     }
-    /// The remote broker this daemon attaches to, if any: the one its configuration names, or
-    /// the one an installed service's administrator provisioned for it.
+    /// The configured route takes precedence. Replacing daemon.toml cannot turn a
+    /// provisioned endpoint into a founder. Its SDK still pins the remote key.
     pub fn remote_broker(&self, config: &crate::config::DaemonConfig) -> Result<Option<String>> {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "freebsd",
-            windows
-        ))]
-        if self.installed_custodian().is_some() {
-            return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
-        }
-        Ok(None)
+        Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint))
     }
 
     /// The remote broker of this installation for a further agent of it, whether `config` names it
@@ -1242,18 +1233,11 @@ impl EndpointRuntime {
         config: &crate::config::DaemonConfig,
     ) -> Result<Option<String>> {
         let session = self.broker.lock().await;
-        let attached = session.is_some();
-        let route = session.as_ref().and_then(|session| session.remote.as_ref());
-        if let Some(route) = route {
-            return Ok(Some(route.endpoint.clone()));
+        if let Some(session) = session.as_ref() {
+            return Ok(session.remote.as_ref().map(|route| route.endpoint.clone()));
         }
         drop(session);
-        match self.remote_broker(config)? {
-            None if !attached => {
-                Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint))
-            }
-            configured => Ok(configured),
-        }
+        self.remote_broker(config)
     }
 
     /// Attach an installed service to the remote broker its administrator provisioned, at every
