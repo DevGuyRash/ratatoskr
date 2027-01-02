@@ -12,6 +12,10 @@ use support::Process;
 mod join;
 #[path = "revocation.rs"]
 mod revocation;
+#[expect(
+    dead_code,
+    reason = "only canonical uses the second broker and its object endpoint"
+)]
 #[path = "journey_storage.rs"]
 mod storage;
 use revocation::{denied, revoke};

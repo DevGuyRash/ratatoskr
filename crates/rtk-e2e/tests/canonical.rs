@@ -500,7 +500,10 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
     steps.passed(CONSERVED);
     if split {
         let seen = detail(&a, space, request).await.unwrap();
-        assert_eq!(seen.claim.unwrap().executor, a_id, "what A is shown");
+        let held = seen
+            .claim
+            .expect("the original server still shows A's claim");
+        assert_eq!((held.device, held.generation), (a.up.device, Generation(1)));
         assert!(seen.result.is_none(), "A hears nothing of B's result");
     }
 
