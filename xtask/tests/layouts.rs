@@ -278,3 +278,31 @@ fn this_tree_reads_what_the_release_wrote() {
     let problems = layouts::check(&workspace::root()).unwrap();
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
+
+#[test]
+fn optional_bytes_need_the_right_default_and_omission_even_with_a_codec() {
+    for (ty, skip) in [
+        ("Vec<u8>", "Vec::is_empty"),
+        ("Option<Vec<u8>>", "Option::is_none"),
+    ] {
+        let now = with(
+            &format!(
+                r#"{RECORD} #[serde(default, with = "serde_bytes", skip_serializing_if = "{skip}")] extra: {ty}"#
+            ),
+            STATE,
+        );
+        assert_eq!(changes(RELEASED, &now), []);
+        for bad in [
+            now.replace("default, ", ""),
+            now.replace(skip, "always"),
+            now.replace("serde_bytes", "custom"),
+            now.replace("name: String", "name: u32"),
+        ] {
+            assert_eq!(changes(RELEASED, &bad).len(), 1, "{bad}");
+        }
+        assert_eq!(
+            changes(&now, &now.replace("serde_bytes", "custom")).len(),
+            1
+        );
+    }
+}
