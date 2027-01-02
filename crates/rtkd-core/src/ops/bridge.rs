@@ -1070,32 +1070,17 @@ pub(crate) mod enabled {
             if item.platform == Platform::Matrix
                 && item.mode == rtk_proto::BridgeMode::RelaySealed
                 && item.state == BridgeState::Joined
+                && store(context)?
+                    .matrix_hold(
+                        runtime.endpoint(),
+                        item.space,
+                        item.principal,
+                        item.registration,
+                    )
+                    .await
+                    .map_err(domain)?
             {
-                let records = rtk_bridges::dialogue::read_all(
-                    runtime.endpoint(),
-                    item.space,
-                    rtk_types::Seq(0),
-                )
-                .await
-                .map_err(domain)?;
-                let held =
-                    records
-                        .into_iter()
-                        .rev()
-                        .find_map(|(record, dialogue)| match dialogue {
-                            Some(rtk_bridges::dialogue::Dialogue::MatrixHold {
-                                registration,
-                                held,
-                            }) if registration == item.registration
-                                && record.sender == item.principal =>
-                            {
-                                Some(held)
-                            }
-                            _ => None,
-                        });
-                if held == Some(true) {
-                    item.held = Some("Posts are waiting because a Matrix room member or device is missing a verified key or its key changed. Ask the bridge operator to verify device fingerprints independently and update the pins, or remove the unverified device or member. The bridge retries automatically.".into());
-                }
+                item.held = Some("Posts are waiting because a Matrix room member or device is missing a verified key or its key changed. Ask the bridge operator to verify device fingerprints independently and update the pins, or remove the unverified device or member. The bridge retries automatically.".into());
             }
         }
         Ok(items)
@@ -1211,13 +1196,29 @@ pub(crate) mod enabled {
                 .await
                 .map_err(domain)?;
                 let proposal = wait(|| async {
-                    principal::challenge(endpoint, space, bridge, request)
+                    principal::challenge_answer(endpoint, space, bridge, request)
                         .await
                         .map_err(domain)
                 })
                 .await?;
                 match proposal {
-                    Some(proposal) => crate::api::completed(operation, proposal_view(&proposal)?),
+                    Some(Ok(proposal)) => {
+                        crate::api::completed(operation, proposal_view(&proposal)?)
+                    }
+                    Some(Err(at)) => {
+                        let seconds = at
+                            .as_millis()
+                            .saturating_sub(endpoint.now().as_millis())
+                            .div_ceil(1000);
+                        crate::api::reported(
+                            operation,
+                            Outcome::PolicyDenied,
+                            None,
+                            Some(&format!(
+                                "Link code request limit reached (one per person and three per account in five minutes). Try again in {seconds} seconds."
+                            )),
+                        )
+                    }
                     None => crate::api::reported(
                         operation,
                         Outcome::TargetUnavailable,

@@ -776,6 +776,34 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
     let alice = &s.alice.endpoint;
     let second = another(&s, 40).await;
+    // The pre-renewal format stored the adoption time but no mirror ranges.
+    let db = rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
+    let adopted = |id: rtk_types::RegistrationId| {
+        db.with_txn(|tx| {
+            let key = rtk_codec::to_vec(&("rtk-bridges", "adopted-at", id)).unwrap();
+            Ok(tx
+                .query_row("SELECT value FROM endpoint_kv WHERE key=?1", [key], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })
+                .unwrap())
+        })
+        .unwrap()
+    };
+    let since = adopted(s.id);
+    db.with_txn(|tx| {
+        for key in [
+            rtk_codec::to_vec(&("rtk-bridges", "mirror-begun", s.id)).unwrap(),
+            rtk_codec::to_vec(&("rtk-bridges", "mirror-current", s.space)).unwrap(),
+        ] {
+            assert_eq!(
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .unwrap(),
+                1
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
     let epoch = async || alice.space_info(s.space).await.unwrap().epoch;
     let before = epoch().await;
     assert!(drive(&s, &second).await.unwrap());
@@ -794,6 +822,11 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     .await;
     let replacement = s.bridge.registration(next).await.unwrap();
     assert!(s.bridge.serving(&replacement).await);
+    assert_eq!(
+        adopted(next),
+        since,
+        "a renewal inherits the unread interval"
+    );
     assert!(
         s.bridge
             .registration(pair)
@@ -842,6 +875,64 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
         assert_eq!(left, leaves);
         assert_eq!(!alice.departures(s.space).await.unwrap().is_empty(), leaves);
     }
+}
+
+/// Taking back a renewal leaves the attachment it was to replace at work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_goes_on_when_its_replacement_ends_first() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let original = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "before").await;
+    assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
+    s.says(&s.bob, &s.b, "backlog").await;
+    let alice = &s.alice.endpoint;
+    let second = another(&s, 40).await;
+    assert!(drive(&s, &second).await.unwrap());
+    attach::publish(alice, &s.a, &second).await.unwrap();
+    let next = second.config().id;
+    until(&s.member.endpoint, || async {
+        s.bridge
+            .adopt()
+            .await
+            .unwrap()
+            .contains(&Adoption::Adopted(next))
+            .then_some(())
+    })
+    .await;
+    let replacement = s.bridge.registration(next).await.unwrap();
+    s.says(&s.carol, &s.c, "covered").await;
+    assert_eq!(
+        s.bridge.mirror_pass(&replacement).await.unwrap().withheld,
+        1
+    );
+    attach::detach(alice, &s.a, &second).await.unwrap();
+    let ended = alice.announce_detached(s.space, next).await.unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    until(&s.member.endpoint, || async {
+        let held = s.member.endpoint.bridge_attachments(s.space).await.unwrap();
+        held.iter()
+            .all(|row| row.attachment.registration != next)
+            .then_some(())
+    })
+    .await;
+    s.bridge.adopt().await.unwrap();
+    assert!(s.bridge.serving(&original).await);
+    let event = s
+        .slack_event("restored", "human", "channel", "restored-ts", "back")
+        .await;
+    assert!(
+        s.bridge
+            .ingest_event(&original, Inbound::Event(event), &NoFiles, &*s.m)
+            .await
+            .unwrap()
+    );
+    s.says(&s.bob, &s.b, "after").await;
+    let report = s.bridge.mirror_pass(&original).await.unwrap();
+    assert_eq!(report.posted, 2);
+    assert_eq!(report.withheld, 0);
+    assert_eq!(s.texts().len(), 4);
 }
 
 /// What a bridge proposed for an attachment that ended is asked no more, though another attachment

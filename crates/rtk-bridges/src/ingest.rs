@@ -164,6 +164,7 @@ impl InboundMessage {
     }
 }
 /// Construction is private: neither an HTTP route nor a test can mark unsigned bytes valid.
+#[derive(Clone)]
 pub struct VerifiedEvent {
     platform: Platform,
     source: String,
@@ -791,7 +792,11 @@ impl Ingest {
         event: &VerifiedEvent,
         message: &mut InboundMessage,
     ) -> Result<()> {
-        let identities = self.identities.clone().at(endpoint);
+        let identities = self
+            .identities
+            .clone()
+            .at(endpoint)
+            .in_space(registration.config().space);
         if message.account.platform == Platform::Slack {
             message.mentions = identities
                 .slack_mentions(&message.account.workspace, &message.text)
@@ -868,10 +873,26 @@ impl Ingest {
                     });
                     continue;
                 }
-                Err(error) if crate::bridge::transient(&error.0) => {
+                Err(error)
+                    if crate::bridge::transient(&error.0)
+                        && (matches!(error.0, Outcome::JournalUnavailable | Outcome::Fenced)
+                            || now < at.saturating_add(rtk_types::DurationMs::from_mins(5))) =>
+                {
                     return Err(error);
                 }
                 Err(error) => {
+                    if crate::bridge::transient(&error.0) {
+                        message.text.push_str(
+                            "\n[File missing: download still unavailable after five minutes.]",
+                        );
+                    }
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Bridge,
+                        "incoming file unavailable; retaining the message with a missing file notice",
+                        index,
+                        outcome = error.0
+                    );
                     message.attachment_refusals.push(AttachmentRefusal {
                         index,
                         reason: error.0,
@@ -1010,7 +1031,15 @@ impl Ingest {
 // The configured message.* subscriptions carry the post itself. app_mention
 // describes the same post under a separate delivery ID.
 fn redundant_mention(json: &serde_json::Value) -> bool {
-    json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention")
+    let redundant = json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention");
+    if redundant {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Bridge,
+            "ignoring Slack app_mention; subscribe to message.channels, message.groups and message.im to receive posts"
+        );
+    }
+    redundant
 }
 
 fn slack_json(body: &[u8]) -> Result<serde_json::Value> {

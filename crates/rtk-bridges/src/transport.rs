@@ -497,6 +497,9 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
             .transport
             .use_bound(self.credential, request, None)
             .await?;
+        if rtk_custodian::adapter::platform::retry_download(status) {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         if bytes.len() > rtk_custodian::adapter::platform::MAX_FILE {
             return Err(Outcome::Overloaded.into());
         }

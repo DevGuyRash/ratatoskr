@@ -2246,15 +2246,21 @@ impl Endpoint {
                 else {
                     return Err(Outcome::NotAdmitted.into());
                 };
-                let linked = match linked_principal {
-                    Some(original) => original,
-                    None => ctx
-                        .tx
-                        .get::<PrincipalId>(
-                            crate::bridge_support::PAIR_LINK_CONTROL,
-                            source.as_bytes(),
-                        )?
-                        .ok_or(Outcome::NotAdmitted)?,
+                let linked = match ctx.tx.get::<Option<PrincipalId>>(
+                    crate::bridge_support::PAIR_LINK_STATE,
+                    source.as_bytes(),
+                )? {
+                    Some(current) => current.ok_or(Outcome::NotAdmitted)?,
+                    None => match linked_principal {
+                        Some(original) => original,
+                        None => ctx
+                            .tx
+                            .get::<PrincipalId>(
+                                crate::bridge_support::PAIR_LINK_CONTROL,
+                                source.as_bytes(),
+                            )?
+                            .ok_or(Outcome::NotAdmitted)?,
+                    },
                 };
                 let me = ctx.principal()?;
                 let peer = if me == counterpart {

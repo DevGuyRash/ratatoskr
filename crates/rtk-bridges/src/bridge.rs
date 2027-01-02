@@ -406,9 +406,14 @@ impl<T> Bridge<T> {
             }
             retry(self.sync(&registration).await)?;
             if !retry(registration.ended(now).await)? {
-                // A different group's reader still owns the conversation. Retry this
-                // announcement when it lets go, without advancing the scan.
-                return Err(Outcome::Overloaded.into());
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "another space still owns this platform conversation; attach again after it ends",
+                    space,
+                    registration = id
+                );
+                return refuse(Outcome::PolicyDenied);
             }
         }
         // Relay-sealed mail needs the attacher's certificate; it is checked against the
@@ -562,7 +567,7 @@ impl<T> Bridge<T> {
             .await
             .map_err(mapped)?;
         boundary("bridge.ready.accepted")?;
-        self.begin_mirroring(registration).await
+        self.reconcile(registration, true).await.map(|_| ())
     }
 
     /// Whether this bridge may act for `registration` now: it is live, declared to the space, and

@@ -8,6 +8,11 @@ mod matrix;
 #[cfg(feature = "adapter-platform-matrix")]
 mod sealed;
 
+/// Responses for which the attachment server may succeed on a later request.
+pub fn retry_download(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500..=599)
+}
+
 pub const MATRIX_REVIEW_REQUIRED: &str =
     "Encrypted Matrix requires a recorded independent security review (PRD §22.3, §25 E3).";
 

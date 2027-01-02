@@ -35,6 +35,13 @@ const SCAN_LIMIT: usize = 64;
 /// The largest attachment mirrored (PRD §17.6 platform limits).
 const MAX_FILE: u64 = 512 * 1024;
 
+fn refusal(body: &[u8]) -> Outcome {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Outcome::Failed)
+}
+
 /// What a pass did for one attachment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorReport {
@@ -198,46 +205,121 @@ type RelayKey = crate::email::BoundEncryptionKey;
 type RelayKey = std::convert::Infallible;
 
 impl<T> Bridge<T> {
-    /// Switch the conversation at its sequenced announcement. An older registration
-    /// may already have crossed that point while this one waited for approval or a
-    /// declaration. Leave even an unresolved post to its original effect journal.
-    pub(crate) async fn begin_mirroring(&self, registration: &Registration) -> Result<()> {
-        use crate::store::get;
+    /// Reconstruct the active ranges even for registrations persisted before
+    /// mirror-begun. A later announcement owns new traffic only while standing.
+    pub(crate) async fn reconcile(
+        &self,
+        registration: &Registration,
+        making_ready: bool,
+    ) -> Result<(bool, Vec<(Seq, Seq)>)> {
+        use crate::store::{delete, get};
         let (id, space) = (registration.config().id, registration.config().space);
-        let pair = registration.is_pair().await?;
+        if registration.is_pair().await? {
+            if making_ready {
+                self.store.put(key("bridge-ready", &id)?, true).await?;
+            }
+            return Ok((self.ready(id).await?, Vec::new()));
+        }
+        let mut active = Vec::new();
+        let mut ranges = Vec::new();
+        for other in self.attachments().await? {
+            if !self.ready(other).await? && (!making_ready || other != id) {
+                continue;
+            }
+            let held = self.registration(other).await?;
+            if held.config().space != space {
+                continue;
+            }
+            let recorded = held.get::<Seq>("mirror-begun").await?;
+            if let Some(start) = recorded {
+                ranges.push((start, other));
+            }
+            if held.ended(self.clock.now()).await? {
+                continue;
+            }
+            self.sync(&held).await?;
+            if held.ended(self.clock.now()).await? {
+                continue;
+            }
+            let start = match recorded {
+                Some(seq) => seq,
+                None => {
+                    self.endpoint
+                        .bridge_attachments(space)
+                        .await
+                        .map_err(read_error)?
+                        .into_iter()
+                        .find(|row| row.attachment.registration == other)
+                        .ok_or(Error(Outcome::PolicyInputStale))?
+                        .begun
+                }
+            };
+            if recorded.is_none() {
+                ranges.push((start, other));
+            }
+            active.push((start, other));
+        }
+        active.sort_by_key(|row| row.0);
+        let Some(&(begun, winner)) = active.last() else {
+            return Ok((false, Vec::new()));
+        };
         self.store
             .transaction(move |tx| {
-                let ready = key("bridge-ready", &id)?;
-                if get::<bool>(tx, &ready)?.unwrap_or(false) {
-                    return Ok(());
-                }
-                if !pair {
-                    let begun: Seq =
-                        get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
-                    let current = key("mirror-current", &space)?;
-                    let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
-                    let mut after = begun;
-                    if let Some((start, old)) = previous {
-                        if start >= begun {
-                            // A later adoption finished first.
-                            put(tx, &key("mirror-cursor", &id)?, &begun)?;
-                            put(tx, &key("mirror-until", &id)?, &begun)?;
-                            return put(tx, &ready, &true);
-                        }
-                        let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
-                        after = after.max(cursor.unwrap_or(start));
-                        if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?
-                            .flatten()
-                            .filter(|f| !f.deletion)
-                        {
-                            after = after.max(post.message.seq);
-                        }
-                        put(tx, &key("mirror-until", &old)?, &begun)?;
+                let current = key("mirror-current", &space)?;
+                let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
+                let mut covered = Vec::new();
+                let mut since: Option<Timestamp> = None;
+                for (index, &(start, other)) in active.iter().enumerate() {
+                    put(tx, &key("mirror-begun", &other)?, &start)?;
+                    let cursor = key("mirror-cursor", &other)?;
+                    let position = get::<Seq>(tx, &cursor)?.unwrap_or(start).max(start);
+                    put(tx, &cursor, &position)?;
+                    if let Some((end, _)) = active.get(index + 1) {
+                        put(tx, &key("mirror-until", &other)?, end)?;
                     }
-                    put(tx, &current, &(begun, id))?;
-                    put(tx, &key("mirror-cursor", &id)?, &after)?;
+                    if let Some(at) = get::<Timestamp>(tx, &key("adopted-at", &other)?)? {
+                        since = Some(since.map_or(at, |old| old.min(at)));
+                    }
                 }
-                put(tx, &ready, &true)
+                // A newer attachment may have passed its own start while this
+                // one still owes posts before that start. Skip only the interval
+                // actually covered, never the gap between the two cursors.
+                for (start, other) in ranges {
+                    if other == id {
+                        continue;
+                    }
+                    let mut end = get::<Seq>(tx, &key("mirror-cursor", &other)?)?.unwrap_or(start);
+                    if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &other)?)?
+                        .flatten()
+                        .filter(|f| !f.deletion)
+                    {
+                        end = end.max(post.message.seq);
+                    }
+                    if end > start {
+                        covered.push((start, end));
+                    }
+                }
+                if let Some(at) = since {
+                    put(tx, &key("adopted-at", &winner)?, &at)?;
+                }
+                if previous != Some((begun, winner)) {
+                    note!(
+                        Change,
+                        Step::Bridge,
+                        "serving attachment changed",
+                        from = previous.is_some(),
+                        to = true,
+                        registration = winner,
+                        space
+                    );
+                }
+                delete(tx, &key("mirror-until", &winner)?)?;
+                put(tx, &current, &(begun, winner))?;
+
+                if making_ready && active.iter().any(|row| row.1 == id) {
+                    put(tx, &key("bridge-ready", &id)?, &true)?;
+                }
+                Ok((winner == id, covered))
             })
             .await
     }
@@ -473,6 +555,8 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 // Its watch already holds the carrier request. A recorded platform
                 // ID still permits deletion, but posting can never resume.
+                self.set_cursor(registration.config().id, flight.message.seq)
+                    .await?;
                 self.set_flight(registration.config().id, None).await?;
             }
         }
@@ -488,6 +572,7 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
+        let (_, covered) = self.reconcile(registration, false).await?;
         let pending = match self.recover_finished(registration, &mut report).await {
             Err(Error(Outcome::DurablyQueued)) => {
                 report.deferred = Some(Outcome::DurablyQueued);
@@ -572,6 +657,13 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(report);
         }
         for row in rows {
+            if covered
+                .iter()
+                .any(|(start, end)| row.message.seq > *start && row.message.seq <= *end)
+            {
+                self.set_cursor(id, row.message.seq).await?;
+                continue;
+            }
             let thread = if row.thread == info.main_thread {
                 None
             } else {
@@ -989,8 +1081,17 @@ impl<T: PlatformTransport> Bridge<T> {
         }
         Ok(())
     }
-    /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
-    /// and an unresolved effect keeps its flight (never retried silently).
+    /// Erase the carrier copy before a new plan replaces its burn watch.
+    async fn erase_unsent(&self, id: RegistrationId, flight: &Flight) -> Result<()> {
+        self.burn_carried(&Posted {
+            message: flight.message,
+            request: flight.request,
+        })
+        .await?;
+        crate::bridge::boundary("bridge.mirror.erased_unsent")?;
+        self.store.delete(attempt_key(id, flight.message)?).await
+    }
+
     async fn settle(
         &self,
         registration: &Registration,
@@ -1011,14 +1112,15 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                let outcome = refusal(&response.body);
                 if !flight.deletion {
-                    self.not_posted(id, message).await?;
+                    if transient(&outcome) {
+                        self.erase_unsent(id, &flight).await?;
+                    } else {
+                        self.not_posted(id, message).await?;
+                    }
                 }
                 self.set_flight(id, None).await?;
-                let outcome = std::str::from_utf8(&response.body)
-                    .ok()
-                    .and_then(|body| body.parse::<Outcome>().ok())
-                    .unwrap_or(Outcome::Failed);
                 Err(Error(outcome))
             }
             Ok(EffectOutcome::Abandoned) => {
@@ -1064,17 +1166,16 @@ impl<T: PlatformTransport> Bridge<T> {
         else {
             return Ok(Some(flight));
         };
-        if standing == rtk_sdk::EffectStanding::NotDone {
-            // A new plan replaces this message's burn watch. Erase the old
-            // copy first, leaving both the source cursor and deletion watch intact.
+        let retry = standing == rtk_sdk::EffectStanding::Ended
+            && !flight.deletion
+            && runner
+                .last_response(self.carrier, flight.request)
+                .await
+                .map_err(read_error)?
+                .is_some_and(|response| transient(&refusal(&response.body)));
+        if standing == rtk_sdk::EffectStanding::NotDone || retry {
             if !flight.deletion {
-                self.burn_carried(&Posted {
-                    message: flight.message,
-                    request: flight.request,
-                })
-                .await?;
-                crate::bridge::boundary("bridge.mirror.erased_unsent")?;
-                self.store.delete(attempt_key(id, flight.message)?).await?;
+                self.erase_unsent(id, &flight).await?;
             }
             self.set_flight(id, None).await?;
             return Ok(None);

@@ -61,7 +61,9 @@ impl<T> Bridge<T> {
         let mut serving = Vec::new();
         for id in self.attachments().await? {
             let held = self.registration(id).await?;
-            if self.ready(id).await? && held.get::<rtk_types::Seq>("mirror-until").await?.is_none()
+            if self.ready(id).await?
+                && !held.ended(self.clock.now()).await?
+                && self.reconcile(&held, false).await?.0
             {
                 match held.admit(self.clock.now()).await {
                     Ok(guard) => drop(guard),
