@@ -522,7 +522,7 @@ A system update that removes the running kernel’s image can leave veiled uses 
 
 On an ordinary Linux install Ratatoskr can receive secrets from others, answer webhooks with a shared secret and run a bridge while it keeps every agent of your account away from the custodian. `rtk daemon status` shows `SC-2` then. Otherwise it says what is missing:
 
-- Give every agent under `[agents]` a `command` and a `workspace` outside the state directory, and leave out `confined = false`.
+- Give every agent under `[agents]` a `command` and a `workspace` outside the state directory. Leave out `confined = false`, `terminal` and `file_drop`: a harness in a terminal is not confined, and neither is a program that uses a directory of files. An agent is started in a terminal or counts as confined, not both.
 - Run the daemon outside a container, on a kernel that allows unprivileged user namespaces.
 - Install a signed release whose signers confirmed this construction for it.
 

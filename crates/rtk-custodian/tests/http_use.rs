@@ -2292,6 +2292,104 @@ async fn an_answer_refused_for_one_twin_alone_seals_the_read_until_a_new_pair() 
     }
 }
 
+/// §7.11, Appendix G: a journaled read that nobody answered is made again under its key, and the
+/// answer is released like a first one. It is compared with the twin, and what a mismatch dropped
+/// stays dropped.
+#[tokio::test]
+async fn a_read_made_again_is_compared_and_released_like_the_first() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
+    let read = async |order: &str, effect| {
+        let call = cell.call(
+            &world.creator,
+            &primary,
+            "bound:acme-http:get_order",
+            &params(&[("order", text(order))]),
+            effect,
+            None,
+            world.env.now(),
+        );
+        world.custodian.use_secret(call).await
+    };
+    let sent = |order: &str| {
+        let path = format!("/v1/orders/{order}");
+        let seen = world.fake.seen();
+        seen.iter().filter(|s| s.path == path).count()
+    };
+    let key = world.acme.lock().unwrap().issued[0].clone();
+    let unanswered = async |order: &str, effect| {
+        world.acme.lock().unwrap().unanswered = Some(key.clone());
+        let lost = read(order, effect).await;
+        assert_eq!(refusal(&lost), Outcome::TargetUnavailable);
+        assert!(lost.retry_ready, "a read has no outcome to find out");
+        world.acme.lock().unwrap().unanswered = None;
+    };
+
+    let effect = journaled();
+    unanswered("o1", effect).await;
+    assert_eq!(sent("o1"), 2);
+    world.acme.lock().unwrap().reflect = true;
+    let answer = done(&read("o1", effect).await);
+    assert_eq!(answer, rtk_custodian::protocol::SEALED);
+    assert_eq!(sent("o1"), 6, "the pair again, and once more");
+    let spent = async || {
+        let shown = world.custodian.explain(primary.handle).await.unwrap();
+        shown.spent_bits
+    };
+    assert_eq!(spent().await, 1.0);
+
+    // The read goes on without its twin, and without the field that differed.
+    let effect = journaled();
+    unanswered("o2", effect).await;
+    let answer = json_of(&done(&read("o2", effect).await));
+    assert_eq!(answer["status"], "paid");
+    assert_eq!(answer.get("total_cents"), None, "{answer}");
+    assert_eq!(sent("o2"), 2);
+    let stored = json_of(&done(&read("o2", effect).await));
+    assert_eq!(stored, answer);
+    assert_eq!(sent("o2"), 2, "a finished read is not made again");
+    assert_eq!(spent().await, 1.0);
+}
+
+/// §7.11 CI-1′: what a twin confirmed says nothing of the value to the cell it enters, now or
+/// handed out again. What was released without a comparison does.
+#[tokio::test]
+async fn a_twin_confirmed_answer_costs_the_cell_nothing() {
+    let world = World::start(true).await;
+    let (primary, _) = exchanged_pair(&world).await;
+    let read = async |cell: &Cell, effect| {
+        let order = params(&[("order", text("o1"))]);
+        let name = "bound:acme-http:get_order";
+        let now = world.env.now();
+        let call = cell.call(&world.creator, &primary, name, &order, effect, None, now);
+        done(&world.custodian.use_secret(call).await)
+    };
+    for (reflect, cost) in [(false, 0.0), (true, 1.0)] {
+        if reflect {
+            // The mismatch itself is charged, and leaves the read without its twin.
+            world.acme.lock().unwrap().reflect = true;
+            let cell = Cell::register(&world.custodian, world.env.now()).await;
+            read(&cell, UseEffect::Internal).await;
+        }
+        let effect = journaled();
+        for _ in 0..2 {
+            let cell = Cell::register(&world.custodian, world.env.now()).await;
+            read(&cell, effect).await;
+            let charged = charged_by_a_probe(
+                &world.custodian,
+                &world.creator,
+                &primary,
+                &cell,
+                world.fake.destination(),
+                world.env.now(),
+            )
+            .await;
+            assert_eq!(charged, cost);
+        }
+    }
+}
+
 /// APX-G-TWIN-GATED-READ (AT-G7): a destination that reflects the credential makes the pair
 /// disagree; the pair is re-issued once, then the agent receives `sealed`, each lineage is
 /// charged one bit, and the creator is told to rotate at the source.
@@ -5082,20 +5180,37 @@ async fn assert_mediated_label(
     cell: &Cell,
     destination: Destination,
 ) {
+    assert_eq!(
+        charged_by_a_probe(custodian, creator, primary, cell, destination, START).await,
+        1.0,
+        "replayed/resumed output must label its receiving cell"
+    );
+}
+
+/// What a charged probe with another secret in `cell` costs `primary`: one bit if an answer that
+/// entered the cell before may say something of its value, and nothing otherwise (CI-1′).
+async fn charged_by_a_probe(
+    custodian: &Custodian,
+    creator: &Creator,
+    primary: &UsePolicy,
+    cell: &Cell,
+    destination: Destination,
+    now: rtk_types::Timestamp,
+) -> f64 {
     let probe = policy(
         creator,
         custodian.identity().custodian_key,
         SecretKind::Token,
         vec![predicate(destination)],
         None,
-        START,
+        now,
     );
     import(
         custodian,
         creator,
         &probe,
         data_encoding::HEXLOWER.encode(&random32()).as_bytes(),
-        START,
+        now,
     )
     .await;
     let before = custodian.explain(primary.handle).await.unwrap().spent_bits;
@@ -5108,15 +5223,11 @@ async fn assert_mediated_label(
                 &params(&[("prefix", text("a"))]),
                 UseEffect::Internal,
                 None,
-                START,
+                now,
             ))
             .await,
     );
-    assert_eq!(
-        custodian.explain(primary.handle).await.unwrap().spent_bits,
-        before + 1.0,
-        "replayed/resumed output must label its receiving cell"
-    );
+    custodian.explain(primary.handle).await.unwrap().spent_bits - before
 }
 
 #[tokio::test]

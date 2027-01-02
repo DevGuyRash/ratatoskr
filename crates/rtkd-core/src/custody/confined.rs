@@ -9,7 +9,7 @@
 //!
 //! - the launcher's whole construction works on this machine;
 //! - every agent of the installation is configured to be started by the launcher, confined, in a
-//!   workspace apart from the daemon's files;
+//!   workspace apart from the daemon's files, and in no other way ([`outside`]);
 //! - no program outside confinement acted as one of them since the custodian's key was made. One that
 //!   did could have read the key, so only a new key brings the class back;
 //! - the release signers recorded that the harness proved this construction with this build;
@@ -84,6 +84,8 @@ struct Standing {
     accepted: Option<[u8; 32]>,
     published: Option<[u8; 32]>,
     certified: Option<(X25519Public, bool)>,
+    /// Whether the word could not be written, so that the next round writes it again.
+    unsaved: bool,
 }
 
 pub struct ConfinedPeer {
@@ -154,6 +156,28 @@ fn configured<'a>(
             .agents()
             .get(&principal.to_string())
             .or_else(|| config.agents().get(name)),
+    }
+}
+
+/// Why not everything that acts as `agent` is started by the launcher, confined, and whether a
+/// program that is not could have acted as it already. A terminal's harness runs as the daemon's own
+/// user, and a directory of files is for an agent that somebody else starts.
+fn outside(agent: Option<&AgentConfig>) -> Option<(&'static str, bool)> {
+    let absent = "has no `command` that the daemon starts confined";
+    let Some(agent) = agent else {
+        return Some((absent, false));
+    };
+    if !agent.confined {
+        Some(("is configured with `confined = false`", true))
+    } else if agent.terminal.is_some() {
+        Some(("has a `terminal`, whose harness is not confined", true))
+    } else if agent.file_drop.is_some() {
+        Some((
+            "has a `file_drop`, for an agent that the daemon does not start confined",
+            true,
+        ))
+    } else {
+        agent.command.is_none().then_some((absent, false))
     }
 }
 
@@ -245,11 +269,14 @@ impl ConfinedPeer {
             );
         }
         standing.word.exposed = Some((now, who.to_owned()));
-        self.keep(&standing.word);
+        self.keep(&mut standing);
     }
 
-    fn keep(&self, word: &Word) {
-        if let Err(error) = write(&self.state.join(WORD), word) {
+    /// Write the word, now or with the next round: a restart must not forget an exposure.
+    fn keep(&self, standing: &mut Standing) {
+        let written = write(&self.state.join(WORD), &standing.word);
+        standing.unsaved = written.is_err();
+        if let Err(error) = written {
             note!(
                 Warn,
                 Step::Storage,
@@ -287,19 +314,13 @@ impl ConfinedPeer {
             // A replaced configuration waits for the next start, so both have to say it.
             for config in [&running, &written] {
                 let agent = configured(config, name.as_deref(), principal);
-                let Some(agent) = agent.filter(|agent| agent.command.is_some()) else {
-                    lacks.get_or_insert(format!(
-                        "{called} has no `command` that the daemon starts confined"
-                    ));
-                    continue;
-                };
-                if !agent.confined {
-                    if std::ptr::eq(config, &running) {
+                if let Some((reason, exposes)) = outside(agent) {
+                    if exposes && std::ptr::eq(config, &running) {
                         self.unconfined(&called);
                     }
-                    lacks.get_or_insert(format!("{called} is configured with `confined = false`"));
+                    lacks.get_or_insert(format!("{called} {reason}"));
                 }
-                if let Some(workspace) = &agent.workspace {
+                if let Some(workspace) = agent.and_then(|agent| agent.workspace.as_ref()) {
                     if crate::agent::overlaps(workspace, &self.state) {
                         lacks.get_or_insert(format!(
                             "the workspace of {called} holds the daemon's own state"
@@ -340,20 +361,20 @@ impl ConfinedPeer {
             return Some("the daemon is still starting".into());
         };
         let now = SystemClock.now();
-        let (lacks, workspaces) = match self.probe().await {
-            Err(reason) => (Some(reason), Vec::new()),
-            Ok(()) => match self.agents(watched).await {
-                Ok(found) => found,
-                Err(error) => (Some(error.to_string()), Vec::new()),
-            },
+        // An agent that is not confined is noted even where the launcher confines none.
+        let (found, workspaces) = match self.agents(watched).await {
+            Ok(found) => found,
+            Err(error) => (Some(error.to_string()), Vec::new()),
         };
+        let lacks = self.probe().await.err().or(found);
         let (key, exposed) = {
             let mut standing = self.standing();
-            let word = &mut standing.word;
+            let word = &standing.word;
             let news = word.lacks != lacks || word.workspaces != workspaces;
-            if news || word.at.saturating_add(KEPT) <= now {
+            if news || word.at.saturating_add(KEPT) <= now || standing.unsaved {
+                let word = &mut standing.word;
                 (word.at, word.lacks, word.workspaces) = (now, lacks.clone(), workspaces);
-                self.keep(&standing.word);
+                self.keep(&mut standing);
             }
             (standing.word.key, standing.word.exposed.clone())
         };
@@ -474,9 +495,7 @@ impl ConfinedPeer {
             .into_iter()
             .all(|config| {
                 config.is_ok_and(|config| {
-                    configured(&config, name.as_deref(), principal).is_some_and(|agent| {
-                        agent.confined && agent.terminal.is_none() && agent.file_drop.is_none()
-                    })
+                    outside(configured(&config, name.as_deref(), principal)).is_none()
                 })
             });
         Some(confined)
@@ -515,7 +534,7 @@ impl ConfinedPeer {
             let mut standing = self.standing();
             if standing.word.key.is_none_or(|(held, _)| held != key) {
                 standing.word.key = Some((key, SystemClock.now()));
-                self.keep(&standing.word);
+                self.keep(&mut standing);
             }
         }
         let accepted = match self.reachable().await {
@@ -557,7 +576,7 @@ impl ConfinedPeer {
         standing.published = standing.accepted.filter(|_| published);
         if standing.published.is_some() && !standing.word.stated {
             standing.word.stated = true;
-            self.keep(&standing.word);
+            self.keep(&mut standing);
         }
     }
 

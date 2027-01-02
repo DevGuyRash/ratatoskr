@@ -73,6 +73,26 @@ pub(crate) struct Prepared {
     calling: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Prepared {
+    /// Whether the use only reads: made again, it changes nothing anywhere.
+    fn reads(&self) -> bool {
+        self.operation
+            .is_some_and(|op| op.effect == EffectClass::E1 && op.safe_idempotent)
+    }
+
+    /// The failure of a call of this use. Nobody has to find out what became of a read that was
+    /// sent and not answered: it is made again.
+    pub(crate) fn failure(&self, received: &Received, effect: &UseEffect, error: Error) -> Error {
+        if !self.reads() {
+            received.failure(effect, error)
+        } else if matches!(error.outcome, Outcome::OutcomeUnknown { .. }) {
+            Error::new(Outcome::TargetUnavailable, crate::net::READ_UNANSWERED)
+        } else {
+            error
+        }
+    }
+}
+
 /// What admission decided.
 enum Admitted {
     /// Eligible for a fresh guest. Only the passport nonce was consumed.
@@ -83,9 +103,10 @@ enum Admitted {
     /// Proceed with the use.
     Use(Box<AdmittedUse>, Option<Bound>),
     /// Resume a bound E2/E3 use without a new spend.
-    Resume(Bound, Box<AttemptBinding>),
-    /// Answer from the stored result of a finished attempt.
-    Answer(Box<UseAnswer>, bool),
+    Resume(UseClass, Bound, Box<AttemptBinding>),
+    /// Answer from the stored result of a finished attempt, released under this class, charged or
+    /// not.
+    Answer(Box<UseAnswer>, UseClass, bool),
     /// A sequenced preflight passed: reserve at the space's register first.
     Reserve(ReserveRequest),
 }
@@ -668,14 +689,10 @@ impl Custodian {
             Admitted::Reserved => Err(Error::unknown("internal admission changed")),
             Admitted::Start => Err(Error::denied("cell not started")),
             Admitted::Ready => Ok(None),
-            Admitted::Answer(answer, charged) => {
-                if matches!(answer.result, UseResult::Done { .. }) {
-                    self.deliver_into_cell(
-                        cell_id,
-                        &record,
-                        output_provenance(prepared.clause.class, charged),
-                    )
-                    .await?;
+            Admitted::Answer(answer, class, charged) => {
+                if let UseResult::Done { output, .. } = &answer.result {
+                    let provenance = output_provenance(class, &record, charged, output);
+                    self.deliver_into_cell(cell_id, &record, provenance).await?;
                 }
                 // A charged predicate refused for capacity was never sent; the constant `sealed`
                 // answer still comes at the probe's scheduled time (Appendix G AT-G4).
@@ -695,8 +712,10 @@ impl Custodian {
                 before_call: true,
             })),
             // An earlier call of this attempt may have reached the destination.
-            Admitted::Resume(bound, binding) => self
-                .resume_attempt(&record, &request, prepared, cell_id, bound, *binding, now)
+            Admitted::Resume(class, bound, binding) => self
+                .resume_attempt(
+                    &record, &request, prepared, cell_id, class, bound, *binding, now,
+                )
                 .await
                 .map(Some)
                 .map_err(|error| Error::unknown(error.reason)),
@@ -1354,9 +1373,13 @@ impl Custodian {
                     )?;
                     return Ok(Admitted::Answer(
                         Box::new(refused(error.outcome, Some(signed))),
+                        prepared.clause.class,
                         false,
                     ));
                 }
+                let class = context.adapter.map_or(prepared.clause.class, |adapter| {
+                    adapter.effective_class(&prepared.clause, record.lineage, policy.creator)
+                });
                 #[cfg(feature = "adapter-platform")]
                 let repeatable = binding.attempt != bound.attempt
                     && binding.release.is_none()
@@ -1368,7 +1391,9 @@ impl Custodian {
                         && binding.release.is_none()
                         && prepared.operation.is_some_and(|operation| {
                             crate::adapter::repeats(operation, &prepared.params)
-                        });
+                        })
+                    // A read took no effect, whether it was answered or not.
+                    || binding.release.is_none() && prepared.reads();
                 binding.attempt = bound.attempt;
                 if let Some(release) = binding.release {
                     // An interrupted charged call never recomputes an observation. Startup
@@ -1384,8 +1409,8 @@ impl Custodian {
                 }
                 let answer = match &binding.stage {
                     AttemptStage::OutcomeUnknown | AttemptStage::Calling if repeatable => {
-                        // Only a distinct, journaled endpoint attempt can repeat an explicitly
-                        // duplicate-tolerant bridge/notify use. The delivery crate owns its
+                        // Besides a read, only a distinct, journaled endpoint attempt can repeat an
+                        // explicitly duplicate-tolerant bridge/notify use. The delivery crate owns its
                         // stance and the SDK counts duplicates; this is not an adapter retry.
                         binding.stage = AttemptStage::RetryReady;
                         None
@@ -1423,8 +1448,10 @@ impl Custodian {
                 };
                 txn.put_attempt(bound.key, binding.clone());
                 return Ok(match answer {
-                    Some(answer) => Admitted::Answer(Box::new(answer), binding.release.is_some()),
-                    None => Admitted::Resume(bound, Box::new(binding)),
+                    Some(answer) => {
+                        Admitted::Answer(Box::new(answer), class, binding.release.is_some())
+                    }
+                    None => Admitted::Resume(class, bound, Box::new(binding)),
                 });
             }
 
@@ -1687,6 +1714,7 @@ impl Custodian {
                             before_call: true,
                             ..refused(e.outcome, Some(signed))
                         }),
+                        prepared.clause.class,
                         false,
                     ))
                 }
@@ -1756,46 +1784,21 @@ impl Custodian {
                 .await;
         }
         #[cfg(feature = "egress-proxy")]
-        if let Some(plan) = &prepared.contained {
-            let whole = self.release_check(record, &prepared).await? == Check::Whole;
-            self.mark_calling(attempt.as_ref(), &prepared).await?;
-            let result = async {
-                let release = self
-                    .execute_contained(
-                        plan,
-                        &prepared.clause.destination,
-                        &value,
-                        request.handle,
-                        whole,
-                    )
-                    .await?;
-                let release = match self
-                    .deliver_into_cell(cell_id, record, rtk_secrets::release::Provenance::Contained)
-                    .await
-                {
-                    Ok(()) => release,
-                    Err(error) => release.refused(Error::unknown(error.reason)),
-                };
-                self.finish_use(record, request, &admitted, attempt, release)
-                    .await
-                    .map_err(|error| Error::unknown(error.reason))
-            }
-            .await;
-            return match result {
-                Ok(answer) => Ok(answer),
-                Err(error) => {
-                    let unknown = matches!(error.outcome, Outcome::OutcomeUnknown { .. });
-                    self.fail_use(request, attempt, error)
-                        .await
-                        .map_err(|error| {
-                            if unknown {
-                                Error::unknown(error.reason)
-                            } else {
-                                error
-                            }
-                        })
-                }
-            };
+        if prepared.contained.is_some() {
+            let release = self
+                .release_use(
+                    record,
+                    request,
+                    &prepared,
+                    cell_id,
+                    class,
+                    &mut attempt,
+                    value,
+                )
+                .await?;
+            return self
+                .finish_use(record, request, &admitted, attempt, release)
+                .await;
         }
 
         let adapter = prepared
@@ -1900,8 +1903,6 @@ impl Custodian {
                 )
                 .await;
         }
-        // MRA-2: a twin-gated read runs under both credentials and releases only matching
-        // fields.
         if admitted.charged() {
             let channel = channel(
                 ObservationClass::C4TimingOrCompletion,
@@ -1944,115 +1945,156 @@ impl Custodian {
                 )
                 .await;
         }
-        let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
-        // A mismatch left this read nothing to release. Only whether it succeeds would show, and
-        // that may be what differed: it is not made.
-        let policy = &record.bundle.policy;
-        let nothing_left = !twin_gated
-            && self
-                .read(|state, _| {
-                    Ok(state.twins.get(&request.handle).is_some_and(|gate| {
-                        gate.nothing_left()
-                            && gate.matches(&prepared.clause, record.lineage, policy.creator)
-                    }))
-                })
-                .await?;
-        if nothing_left {
-            let sealed = Release::Ready(crate::protocol::SEALED.to_vec(), false);
-            return self
-                .finish_use(record, request, &admitted, attempt, sealed)
-                .await;
-        }
-        let result = if twin_gated {
-            match self
-                .twin_read(record, request, &prepared, &admitted, value)
-                .await
-            {
-                Ok(release @ Release::Ready(..)) => match self
-                    .deliver_into_cell(cell_id, record, output_provenance(class, false))
-                    .await
-                {
-                    Ok(()) => Ok(release),
-                    Err(error) => Ok(release.refused(error)),
-                },
-                other => other,
-            }
-        } else {
-            let check = self.release_check(record, &prepared).await?;
-            let scrubber = release_scrubber(
-                &value,
-                record.bundle.policy.evidence.kind,
-                prepared.plan.as_ref(),
-            )?;
-            if check == Check::Whole && !scrubber.comparable() {
-                return self
-                    .fail_use(request, attempt, crate::scrub::incomparable())
-                    .await;
-            }
-            self.mark_calling(attempt.as_ref(), &prepared).await?;
-            let received = Received::for_release(
-                check,
-                &value,
-                record.bundle.policy.evidence.kind,
-                prepared.plan.as_ref(),
-            )?;
-            let projection = self
-                .execute(
-                    adapter.as_ref(),
-                    &prepared,
-                    request,
-                    record,
+        let release = self
+            .release_use(
+                record,
+                request,
+                &prepared,
+                cell_id,
+                class,
+                &mut attempt,
+                value,
+            )
+            .await?;
+        self.finish_use(record, request, &admitted, attempt, release)
+            .await
+    }
+
+    /// What an uncharged use releases, on its first call and whenever it resumes: a contained
+    /// answer, the fields a twin confirmed, or a projection without the fields that a mismatch or
+    /// a review dropped. How the call failed is part of the release; an error is this custodian's
+    /// own.
+    #[allow(clippy::too_many_arguments)]
+    async fn release_use(
+        &self,
+        record: &HandleRecord,
+        request: &UseRequest,
+        prepared: &Prepared,
+        cell_id: CellId,
+        class: UseClass,
+        attempt: &mut Option<Bound>,
+        value: SecretValue,
+    ) -> Result<Release> {
+        #[cfg(feature = "egress-proxy")]
+        if let Some(plan) = &prepared.contained {
+            let whole = self.release_check(record, prepared).await? == Check::Whole;
+            self.mark_calling(attempt.as_ref(), prepared).await?;
+            let release = self
+                .execute_contained(
+                    plan,
+                    &prepared.clause.destination,
                     &value,
-                    &received,
+                    request.handle,
+                    whole,
                 )
                 .await;
-            if let Some(bound) = &mut attempt {
-                bound.refused = received.refused();
-            }
-            let mut delivered = Ok(());
-            let output = match projection {
-                Ok(projection) => {
-                    let provenance = output_provenance(class, admitted.charged());
-                    delivered = self.deliver_into_cell(cell_id, record, provenance).await;
-                    // Fields a persistent twin mismatch dropped for this secret never leave,
-                    // including through the MRA-3 fallback the quarantine leaves the read at. Nor
-                    // do the ones a review dropped for the whole adapter.
-                    let dropped = self
-                        .read(|state, _| {
-                            let mut dropped = state
-                                .twins
-                                .get(&request.handle)
-                                .map(|gate| gate.dropped().clone())
-                                .unwrap_or_default();
-                            if let UseForm::Bound { adapter, .. } = &prepared.clause.form {
-                                dropped.extend(state.reflection.dropped(adapter).cloned());
-                            }
-                            Ok(dropped)
-                        })
-                        .await?;
-                    Ok(projection.release(|name| !dropped.contains(name)))
-                }
-                Err(e) => Err(e),
-            };
-            released_projection(scrubber, output, received, request).map(|release| {
-                match delivered {
-                    Ok(()) => release,
-                    // The destination took a journaled use: only its answer cannot enter the
-                    // cell. A read that is refused here can simply be made again.
-                    Err(error) => release.refused(match request.effect {
-                        UseEffect::Journaled { .. } => Error::unknown(error.reason),
-                        UseEffect::Internal => error,
-                    }),
-                }
-            })
-        };
-        match result {
-            Ok(release) => {
-                self.finish_use(record, request, &admitted, attempt, release)
+            let delivered = match &release {
+                // A refused answer delivers nothing. Its own refusal and echo are recorded.
+                Ok(Release::Refused(..)) | Err(_) => Ok(()),
+                Ok(_) => {
+                    self.deliver_into_cell(
+                        cell_id,
+                        record,
+                        rtk_secrets::release::Provenance::Contained,
+                    )
                     .await
-            }
-            Err(e) => self.fail_use(request, attempt, e).await,
+                }
+            };
+            let release = release.unwrap_or_else(Release::failed);
+            return Ok(match delivered {
+                Ok(()) => release,
+                Err(error) => release.refused(Error::unknown(error.reason)),
+            });
         }
+        let policy = &record.bundle.policy;
+        if twin_gated(class, record) {
+            let release = self.twin_read(record, request, prepared, value).await?;
+            let Release::Ready(output, _) = &release else {
+                return Ok(release);
+            };
+            let provenance = output_provenance(class, record, false, output);
+            return Ok(
+                match self.deliver_into_cell(cell_id, record, provenance).await {
+                    Ok(()) => release,
+                    Err(error) => release.refused(error),
+                },
+            );
+        }
+        // A mismatch left this read nothing to release. Only whether it succeeds would show, and
+        // that may be what differed: it is not made.
+        let nothing_left = self
+            .read(|state, _| {
+                Ok(state.twins.get(&request.handle).is_some_and(|gate| {
+                    gate.nothing_left()
+                        && gate.matches(&prepared.clause, record.lineage, policy.creator)
+                }))
+            })
+            .await?;
+        if nothing_left {
+            return Ok(Release::Ready(crate::protocol::SEALED.to_vec(), false));
+        }
+        let adapter = prepared
+            .adapter
+            .as_ref()
+            .ok_or_else(|| Error::denied("adapter absent"))?;
+        let check = self.release_check(record, prepared).await?;
+        let scrubber = release_scrubber(&value, policy.evidence.kind, prepared.plan.as_ref())?;
+        if check == Check::Whole && !scrubber.comparable() {
+            return Ok(Release::failed(crate::scrub::incomparable()));
+        }
+        self.mark_calling(attempt.as_ref(), prepared).await?;
+        let received =
+            Received::for_release(check, &value, policy.evidence.kind, prepared.plan.as_ref())?;
+        let projection = self
+            .execute(
+                adapter.as_ref(),
+                prepared,
+                request,
+                record,
+                &value,
+                &received,
+            )
+            .await;
+        if let Some(bound) = attempt {
+            bound.refused = received.refused();
+        }
+        let mut delivered = Ok(());
+        let output = match projection {
+            Ok(projection) => {
+                // Fields a persistent twin mismatch dropped for this secret never leave,
+                // including through the MRA-3 fallback the quarantine leaves the read at. Nor
+                // do the ones a review dropped for the whole adapter.
+                let dropped = self
+                    .read(|state, _| {
+                        let mut dropped = state
+                            .twins
+                            .get(&request.handle)
+                            .map(|gate| gate.dropped().clone())
+                            .unwrap_or_default();
+                        if let UseForm::Bound { adapter, .. } = &prepared.clause.form {
+                            dropped.extend(state.reflection.dropped(adapter).cloned());
+                        }
+                        Ok(dropped)
+                    })
+                    .await?;
+                let output = projection.release(|name| !dropped.contains(name));
+                let provenance = output_provenance(class, record, false, &output);
+                delivered = self.deliver_into_cell(cell_id, record, provenance).await;
+                Ok(output)
+            }
+            Err(error) => Err(prepared.failure(&received, &request.effect, error)),
+        };
+        let release = released_projection(scrubber, output, received, request)
+            .unwrap_or_else(Release::failed);
+        Ok(match delivered {
+            Ok(()) => release,
+            // The destination took a journaled use: only its answer cannot enter the
+            // cell. A read that is refused here can simply be made again.
+            Err(error) => release.refused(match request.effect {
+                UseEffect::Journaled { .. } if !prepared.reads() => Error::unknown(error.reason),
+                _ => error,
+            }),
+        })
     }
 
     /// Run the adapter's plan to its output with the credential placed by the custodian.
@@ -2329,13 +2371,7 @@ impl Custodian {
         let stamp = admitted.count();
         let (signed, output, echo) = self
             .transact(|txn, _| {
-                let (mut output, echo) = release.decide(txn, record.lineage);
-                if output.is_ok()
-                    && admitted.class() == UseClass::Mediated(MraClass::Mra2)
-                    && let Err(error) = self.check_pair_release(txn, record)
-                {
-                    output = Err(error);
-                }
+                let (output, echo) = self.decide_release(txn, record, admitted.class(), &release);
                 if let Some(attempt) = attempt
                     && let Some(binding) = txn.attempt_mut(&attempt.key)
                 {
@@ -2390,28 +2426,29 @@ impl Custodian {
         })
     }
 
-    async fn fail_use(
+    /// What `release` comes to, in the transaction that records it: a compared read only while
+    /// its pair still stands.
+    fn decide_release(
         &self,
-        request: &UseRequest,
-        attempt: Option<Bound>,
-        error: Error,
-    ) -> Result<UseAnswer> {
-        let outcome = error.outcome.clone();
-        let signed = self
-            .transact(|txn, _| {
-                if let Some(attempt) = attempt
-                    && let Some(binding) = txn.attempt_mut(&attempt.key)
-                {
-                    binding.stage = attempt.failed(&error);
-                }
-                txn.finalize_debit(self, debit_key(request)?, Some(outcome.clone()), false)
-            })
-            .await?;
-        Ok(transport_failure(error, signed, attempt))
+        txn: &mut Txn<'_>,
+        record: &HandleRecord,
+        class: UseClass,
+        release: &Release,
+    ) -> (Result<Vec<u8>>, bool) {
+        let (mut output, echo) = release.decide(txn, record.lineage);
+        if output.is_ok()
+            && class == UseClass::Mediated(MraClass::Mra2)
+            && let Err(error) = self.check_pair_release(txn, record)
+        {
+            output = Err(error);
+        }
+        (output, echo)
     }
 
     /// Resume a bound use: E2 calls again with the same external key (the external system
-    /// deduplicates), and a use admitted but never sent, or refused before sending, calls now.
+    /// deduplicates), a read asks again, and a use admitted but never sent, or refused before
+    /// sending, calls now. `class` is what the current admission found: a mismatch since the first
+    /// call, or a pair that stands again, counts for this one.
     #[allow(clippy::too_many_arguments)]
     async fn resume_attempt(
         &self,
@@ -2419,7 +2456,8 @@ impl Custodian {
         request: &UseRequest,
         prepared: Prepared,
         cell: CellId,
-        mut bound: Bound,
+        class: UseClass,
+        bound: Bound,
         binding: AttemptBinding,
         now: Timestamp,
     ) -> Result<UseAnswer> {
@@ -2430,80 +2468,15 @@ impl Custodian {
         let value = self
             .open_envelope(envelope, record.bundle.policy.clone())
             .await?;
-        let check = self.release_check(record, &prepared).await?;
-        let scrubber = release_scrubber(
-            &value,
-            record.bundle.policy.evidence.kind,
-            prepared.plan.as_ref(),
-        )?;
-        self.mark_calling(Some(&bound), &prepared).await?;
+        let mut attempt = Some(bound);
+        let release = self
+            .release_use(record, request, &prepared, cell, class, &mut attempt, value)
+            .await?;
+        let bound = attempt.unwrap_or(bound);
         let keys = &self.inner.keys;
-        let run = async {
-            if check == Check::Whole && !scrubber.comparable() {
-                return Err(crate::scrub::incomparable());
-            }
-            #[cfg(feature = "egress-proxy")]
-            if let Some(plan) = &prepared.contained {
-                return self
-                    .execute_contained(
-                        plan,
-                        &prepared.clause.destination,
-                        &value,
-                        request.handle,
-                        check == Check::Whole,
-                    )
-                    .await;
-            }
-            let adapter = prepared
-                .adapter
-                .as_ref()
-                .ok_or_else(|| Error::denied("adapter absent"))?;
-            let received = Received::for_release(
-                check,
-                &value,
-                record.bundle.policy.evidence.kind,
-                prepared.plan.as_ref(),
-            )?;
-            let output = self
-                .execute(
-                    adapter.as_ref(),
-                    &prepared,
-                    request,
-                    record,
-                    &value,
-                    &received,
-                )
-                .await
-                .map(|projection| projection.release(|_| true));
-            bound.refused = received.refused();
-            released_projection(scrubber, output, received, request)
-        };
-        let release = match run.await {
-            // A rejected projection delivers nothing. Decide it below so its echo is still
-            // recorded without replacing the adapter's refusal with a cell-delivery failure.
-            Ok(release @ Release::Refused(..)) => Ok(release),
-            Ok(release) => Ok(
-                match self
-                    .deliver_into_cell(
-                        cell,
-                        record,
-                        output_provenance(prepared.clause.class, binding.release.is_some()),
-                    )
-                    .await
-                {
-                    Ok(()) => release,
-                    Err(error) => release.refused(Error::unknown(error.reason)),
-                },
-            ),
-            Err(e) => Err(e),
-        };
         let (signed, output, echo) = self
             .transact(|txn, _| {
-                // The release is decided here, in the transaction that records it.
-                let (output, echo) = match &release {
-                    Ok(release) => release.decide(txn, record.lineage),
-                    Err(error) => (Err(error.clone()), false),
-                };
+                let (output, echo) = self.decide_release(txn, record, class, &release);
                 if let Some(b) = txn.attempt_mut(&bound.key) {
                     b.stage = stage(&output, echo, bound);
                 }
@@ -2648,6 +2621,11 @@ impl Release {
     /// This release, refused by `error`, a failure after what it came from was received.
     pub(crate) fn refused(self, error: Error) -> Self {
         Self::Refused(Box::new(self), error)
+    }
+
+    /// A use that failed with nothing received.
+    fn failed(error: Error) -> Self {
+        Self::Ready(Vec::new(), false).refused(error)
     }
 
     /// What is released and whether it held the value, or the failure that refuses it, decided
@@ -2903,15 +2881,14 @@ fn release_scrubber(
 /// An adapter's result as its use releases it (§7.11 step 7, scrubbing). Toward a Tier L value
 /// ([`Check::Whole`]) it is checked as a whole when it is released, with everything received,
 /// and a failure is decided there too. A Tier L release from a public alphabet is released as it
-/// is. Otherwise every match of the value is replaced by the handle, and a failure releases
-/// nothing.
+/// is. Otherwise every match of the value is replaced by the handle, and a failure, `output` as
+/// [`Prepared::failure`] tells it, releases nothing.
 fn released_projection(
     scrubber: Scrubber,
     output: Result<Vec<u8>>,
     received: Received,
     request: &UseRequest,
 ) -> Result<Release> {
-    let output = output.map_err(|error| received.failure(&request.effect, error));
     let handle = request.handle.to_string();
     match received.check {
         Check::Scrub => {
@@ -3019,14 +2996,28 @@ fn admission<'a>(
     admission
 }
 
-fn output_provenance(class: UseClass, charged: bool) -> rtk_secrets::release::Provenance {
+/// Whether a use of this effective class is compared with its twin.
+fn twin_gated(class: UseClass, record: &HandleRecord) -> bool {
+    class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some()
+}
+
+/// What the cell that `output` enters learns of the value with it, released under `class`.
+fn output_provenance(
+    class: UseClass,
+    record: &HandleRecord,
+    charged: bool,
+    output: &[u8],
+) -> rtk_secrets::release::Provenance {
     use rtk_secrets::release::Provenance;
-    if charged {
+    // That a pair was answered differently is one bit, charged to both lineages.
+    if charged || output == crate::protocol::SEALED {
         Provenance::ChargedProjection
     } else if class == UseClass::Mediated(MraClass::Mra1) {
         Provenance::KeyBound
     } else if class == UseClass::Mediated(MraClass::Mra4) {
         Provenance::Contained
+    } else if twin_gated(class, record) {
+        Provenance::TwinMatched
     } else {
         Provenance::UncertifiedMediated
     }
