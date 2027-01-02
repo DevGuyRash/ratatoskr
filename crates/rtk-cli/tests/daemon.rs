@@ -657,9 +657,12 @@ async fn broker_exits_with_abruptly_terminated_daemon_and_same_state_reopens() {
 #[tokio::test]
 async fn owned_inbox_uses_a_bounded_first_page_and_stops_cleanly() {
     let state = rtk_testkit::private_tempdir().unwrap();
-    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    // Only the ordinary pair promises a quiet stderr. Development
+    // executables must announce their private diagnostic logs.
+    let binary = rtk_testkit::ordinary_bin("rtkd", "rtkd");
+    let cli = rtk_testkit::ordinary_bin("rtk-cli", "rtk");
     let invoke = |args: &[&str]| {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+        let mut command = tokio::process::Command::new(&cli);
         command
             .current_dir(state.path())
             .env_clear()
