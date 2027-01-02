@@ -1256,7 +1256,9 @@ impl BlobTransport for crate::BrokerClient {
     async fn get_for(&self, message: MessageRef, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
         let space = message.space;
         // Text and files are one view, and opening a file first starts it too (§8.4).
-        self.claim_view(message).await?;
+        if self.endpoint.needs_file_claim(message).await? {
+            self.claim_view(message).await?;
+        }
         let held = self
             .endpoint
             .run(move |ctx| sealing_key(ctx, space))

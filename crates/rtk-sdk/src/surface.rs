@@ -268,7 +268,7 @@ fn taken(
     message: MessageRef,
     tier: WakeTier,
 ) -> Result<std::result::Result<(MessageRecord, SealedBodyView), Outcome>> {
-    if !crate::dispatch::view_available(ctx, message)? {
+    if !crate::dispatch::text_available(ctx, message)? {
         return Ok(Err(Outcome::ViewConsumedUnconfirmed));
     }
     if let Err(outcome) = crate::dispatch::component_for(ctx, message, 0, tier)? {
@@ -298,7 +298,7 @@ fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateVie
         )
     });
     Ok(Some(
-        if taken && !crate::dispatch::view_available(ctx, message)? {
+        if taken && !crate::dispatch::text_available(ctx, message)? {
             MessageStateView::ViewConsumedUnconfirmed
         } else {
             MessageStateView::AwaitingView

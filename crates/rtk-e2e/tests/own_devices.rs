@@ -198,6 +198,62 @@ per_ms = 60000
     let again = reply(&bob, &read).await;
     assert_eq!(again["outcome"], "view-consumed-unconfirmed", "{again}");
 
+    // Opening the file leaves the text for the same attempt. A second
+    // device can replace that attempt only when another read is allowed.
+    for (key, trigger) in [
+        (2, json!("view-once")),
+        (3, json!({"after-n-reads":{"n":2}})),
+    ] {
+        let data = data_encoding::BASE64.encode(b"one file");
+        let sent = completes(
+            &alice,
+            &["send"],
+            &json!({
+                "space": space, "text": "file first",
+                "idempotency_key": rtk_types::RequestId::from_bytes([key; 16]),
+                "burn": {"triggers": [trigger]},
+                "attachments": [{"name":"one.txt","media_type":"text/plain",
+                    "source":{"kind":"inline","data":data}}]
+            }),
+        )
+        .await;
+        let target = &sent["message"];
+        for daemon in [&bob, &laptop] {
+            eventually("both devices see a waiting message", async || {
+                let inbox = done(daemon, &["inbox"]).await;
+                if inbox["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["state"] == "awaiting-view" && item["message"] == *target)
+                {
+                    Ok(())
+                } else {
+                    Err(inbox)
+                }
+            })
+            .await;
+        }
+        let file = json!({"message":target, "index":0, "offset":0, "length":8}).to_string();
+        let file = ["attachment", "read", "--args", &file];
+        assert_eq!(done(&bob, &file).await["data"], data);
+        let text = json!({"message":target}).to_string();
+        let text = ["message", "read", "--args", &text];
+        let (winner, loser) = if key == 2 {
+            (&bob, &laptop)
+        } else {
+            (&laptop, &bob)
+        };
+        assert_eq!(done(winner, &text).await["text"], "file first");
+        let refused = reply(loser, &text).await;
+        assert_eq!(refused["outcome"], "target-burned", "{refused}");
+        assert_eq!(
+            reply(winner, &text).await["outcome"],
+            "view-consumed-unconfirmed"
+        );
+        assert_ne!(reply(&bob, &file).await["status"], "completed");
+    }
+
     // They take one of their daemons out of the space, and the other one goes on there.
     let up = done(&laptop, &["up", "--broker", &endpoint]).await;
     let (group, person) = (space.as_str().unwrap(), up["principal"].as_str().unwrap());

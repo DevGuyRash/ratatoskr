@@ -2784,6 +2784,23 @@ pub(crate) fn view_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool>
     Ok(claims.is_none_or(|claims| claims.available()))
 }
 
+/// A file may have started this attempt before the text was shown (§8.4).
+#[cfg(feature = "surface")]
+pub(crate) fn text_available(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if view_available(ctx, message)? {
+        return Ok(true);
+    }
+    let key = seq_key(message.space, message.seq);
+    Ok(ctx
+        .tx
+        .get::<ReadClaims>(kind::CLAIM, &key)?
+        .is_some_and(|claims| claims.open_for(ctx.inner.device))
+        && ctx
+            .tx
+            .get::<std::collections::BTreeSet<u64>>(VIEW_PARTS, &key)?
+            .is_some_and(|parts| !parts.contains(&0)))
+}
+
 pub(crate) fn sealed_view(
     ctx: &Ctx<'_>,
     message: MessageRef,
