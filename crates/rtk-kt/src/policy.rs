@@ -224,7 +224,6 @@ pub fn evaluate_observed_freshness(
             for (name, observed, proof) in direct {
                 if observed.head().origin != origin
                     || observed.verify_log_signature(log_key).is_err()
-                    || policy.check_signatures(observed).is_err()
                 {
                     continue;
                 }
@@ -235,6 +234,11 @@ pub fn evaluate_observed_freshness(
                         left: note.clone(),
                         right: observed.clone(),
                     });
+                }
+                // The log's own signature proves a second history. A line that somebody else
+                // spoiled only keeps the note from counting, or a server could hide one with it.
+                if policy.check_signatures(observed).is_err() {
+                    continue;
                 }
                 if crate::verify_consistency(observed.head(), note.head(), proof).is_ok() {
                     observations.push((observed, Some(name.as_str())));
