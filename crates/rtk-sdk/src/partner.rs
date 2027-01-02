@@ -149,9 +149,19 @@ impl PartnerList {
     }
 }
 
-/// The partner `org`, if the installed list names it.
+/// The partner `org`, if the installed list names it, under the keys its server uses now.
 pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
-    tx.get(kind::PARTNER_ORG, org.as_bytes())
+    tx.get(kind::PARTNER_ORG, org.as_bytes())?
+        .map(|listed| crate::server_keys::present(tx, listed))
+        .transpose()
+}
+
+/// Every partner the installed list names, as [`find`] gives them.
+fn all(tx: &Tx<'_>) -> Result<Vec<Connection>> {
+    tx.scan::<Connection>(kind::PARTNER_ORG, &[])?
+        .into_iter()
+        .map(|(_, listed)| crate::server_keys::present(tx, listed))
+        .collect()
 }
 
 /// Match a public URL to just one installed partner. Different roots may
@@ -161,7 +171,7 @@ pub(crate) fn broker_at(
     origin: &str,
 ) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
     let mut found = None;
-    for (_, partner) in tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+    for partner in all(tx)? {
         let destination = rtk_net::Destination::parse(&partner.broker.origin())?;
         if destination.origin().as_str() != origin {
             continue;
@@ -703,14 +713,12 @@ impl Endpoint {
     /// organizations can share a roster (§18.1). No new pin is learned here.
     pub async fn refresh_partner_lists(&self) -> Result<()> {
         use futures::{StreamExt, stream};
-        let partners = self
-            .run(|ctx| ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[]))
-            .await?;
+        let partners = self.run(|ctx| all(ctx.tx)).await?;
         if partners.len() < 2 {
             return Ok(());
         }
         stream::iter(partners)
-            .for_each_concurrent(4, |(_, partner)| async move {
+            .for_each_concurrent(4, |partner| async move {
                 let org = partner.broker.anchor.org;
                 let refresh = async {
                     let signed = PartnerList::fetch(&partner, self.clock()).await?;
@@ -876,13 +884,17 @@ pub(crate) fn require_mutual_trust(
             let log = log_of(ctx.tx, trust, other)?;
             let key = find(ctx.tx, other)?.map_or(trust.broker, |p| p.broker.broker);
             let peer = crate::trust::root(ctx, other)?;
+            // Each list may be older than a change of the other's keys.
+            let named = list
+                .partners
+                .iter()
+                .filter(|p| p.broker.anchor.org == other && p.broker.anchor.root == peer.key())
+                .map(|p| crate::server_keys::present(ctx.tx, p.clone()))
+                .collect::<Result<Vec<_>>>()?;
             if peer.is_compromised()
-                || !list.partners.iter().any(|p| {
-                    p.broker.anchor.org == other
-                        && p.broker.anchor.root == peer.key()
-                        && p.broker.broker == key
-                        && p.kt == log.kt
-                })
+                || !named
+                    .iter()
+                    .any(|p| p.broker.broker == key && p.kt == log.kt)
             {
                 rtk_env::log::note!(
                     Refused,

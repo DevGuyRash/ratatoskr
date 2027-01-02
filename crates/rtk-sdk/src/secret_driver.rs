@@ -139,7 +139,7 @@ pub async fn verify(
             if cert.after < after
                 || cert.after >= message.seq
                 || !sdk
-                    .secret_relayer_stayed(gift.space, device, cert.after)
+                    .secret_relayer_stayed(gift.space, from.principal, device, cert.after)
                     .await?
             {
                 return Err(invalid());

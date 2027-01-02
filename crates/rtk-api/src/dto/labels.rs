@@ -98,6 +98,10 @@ pub struct AdmissionReattestRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
+    /// Whose device it is. Only needed where two members' devices have the same number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub principal: Option<PrincipalId>,
     pub out_of_band_verified: bool,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

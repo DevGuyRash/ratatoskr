@@ -160,10 +160,8 @@ pub(crate) fn check(
         // whose sender alone is its audience asks nobody: it journals an act of the sender's own,
         // such as the use of a secret, which its own budget and rate bound.
         return if record.policy.policy.swarm_budget.is_none()
-            || to_itself(
-                &header.audience,
-                crate::facts::principal_of(ctx.tx, header.sender_device)?,
-            ) {
+            || to_itself(&header.audience, crate::facts::sender(ctx.tx, signed)?)
+        {
             Ok(())
         } else {
             Err(Outcome::BudgetDenied.into())
@@ -171,8 +169,8 @@ pub(crate) fn check(
     };
     // Spending is a high-risk right: withheld while the sender's principal is inside a recovery
     // window, and from a recovered device whose recovery was vetoed (§4.6).
-    let sender = crate::facts::principal_of(ctx.tx, header.sender_device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender =
+        crate::facts::sender(ctx.tx, signed)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if crate::identity_journal::withheld_from(
         ctx.tx,
         &ctx.inner.trust,

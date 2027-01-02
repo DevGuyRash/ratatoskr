@@ -581,6 +581,8 @@ pub struct Start {
     /// Who moderates transparent spaces for the operator.
     pub moderators: Vec<PrincipalId>,
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
+    /// Peers that took over a space from another one, each with that one's key.
+    pub stand_ins: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>,
 }
 
 impl Default for Start {
@@ -611,6 +613,7 @@ impl Default for Start {
             inclusion: None,
             moderators: Vec::new(),
             suppressed_cards: Vec::new(),
+            stand_ins: Vec::new(),
         }
     }
 }
@@ -1038,6 +1041,7 @@ impl Env {
         .limits(options.limits)
         .rates(options.rates)
         .suppressed_cards(options.suppressed_cards)
+        .stand_ins(options.stand_ins)
         .moderators(options.moderators)
         .trust(
             options
@@ -3622,6 +3626,40 @@ pub fn envelope_frame(
         corr: 901,
         body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
     }
+}
+
+pub async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
+    upload_ciphertext(a, space).await.ciphertext_hash
+}
+
+pub async fn upload_ciphertext(
+    a: &mut Client,
+    space: rtk_types::SpaceId,
+) -> rtk_crypto::SealedAttachment {
+    let (chunks, file) =
+        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
+    let blob = file.ciphertext_hash;
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobPut {
+            cards: None,
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        })
+        .await,
+    )
+    .unwrap();
+    file
 }
 
 pub async fn attach(

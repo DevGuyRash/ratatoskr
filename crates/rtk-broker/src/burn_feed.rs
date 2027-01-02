@@ -195,6 +195,7 @@ where
         if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
             crate::succession::burns::project(
                 &shared.audit.past,
+                &shared.journals.former,
                 &shared.keys,
                 entry.head(),
                 notice,

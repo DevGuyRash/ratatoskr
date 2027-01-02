@@ -228,10 +228,11 @@ pub(crate) fn invited(
     if space(ctx.tx)? == Some(invitation.space) {
         return Err(Outcome::Fenced.into());
     }
-    if !crate::succession::invited_moves(ctx, invitation)?.is_empty()
-        || crate::succession::invited(ctx, invitation)?
-    {
-        return Ok(None);
+    if let Some((_, partner)) = crate::succession::invited_to(ctx, invitation)? {
+        return Ok(partner);
+    }
+    if crate::succession::invited(ctx, invitation)? {
+        return crate::succession::opened_with(ctx, invitation.space);
     }
     crate::sequencer::named(ctx, invitation.sequencer)
 }
@@ -280,7 +281,6 @@ fn verify(ctx: &Ctx<'_>, proof: &Signed<Continuity>) -> Result<PairService> {
     if ctx.delegate.is_some()
         || pin.home != ctx.inner.trust.broker
         || ready.plan != plan
-        || !plan.brokers.contains(&ready.statement.new_broker)
         || !ready.checked_at.is_fresh(ctx.now, CONTINUITY_WINDOW)
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -318,7 +318,11 @@ impl Endpoint {
                 Continuity {
                     device: ctx.inner.device,
                     checked_at: offer.statement.checked_at,
-                    previous: crate::sequencer::key(ctx, space)?,
+                    changes: offer.statement.proposal.changes.clone(),
+                    previous: crate::server_keys::newest(
+                        ctx.tx,
+                        crate::sequencer::key(ctx, space)?,
+                    )?,
                     prior: crate::succession::moves(ctx.tx, space)?
                         .pop()
                         .map(|m| m.installed),

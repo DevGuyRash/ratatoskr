@@ -26,6 +26,9 @@ pub struct SpaceRecoveryView {
     /// Files of earlier messages that the new server of the space could not take over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_files: Option<LostFilesView>,
+    /// Restrictions that somebody brought after the move and that wait for an administrator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_changes: Vec<String>,
 }
 
 /// Counts only. The server does not know which messages these files belong to.
@@ -138,6 +141,9 @@ pub struct EvidenceGapView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecoveredFromView {
+    /// What was lost with the former server, where the group goes on without its stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
     /// The principals whose verified votes appointed this fresh group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<PrincipalId>>")]
@@ -177,6 +183,37 @@ pub enum SpaceRecoverRequest {
     },
     /// Verify the appointed broker's receipt before voting again.
     RecordRetirement { receipt: String },
+    /// The server is lost with its stores: describe the space from this device's copy for the
+    /// operator of one of the servers named before. `server` is that server's public key. Give
+    /// `through` if a member's device answered that the rules changed after a position.
+    Rebuild {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        server: String,
+        #[serde(default)]
+        #[schemars(with = "Option<Via<Seq>>")]
+        through: Option<Seq>,
+    },
+    /// Say which later rule changes this device knows of. It also works after the others went on
+    /// without their old server's stores, for somebody they did not wait for.
+    Missed { offer: String },
+    /// Hand such a list to the members of the new space, or decide on one that waits there. What its
+    /// own signed message proves counts at once. The rest is its sender's word and changes nothing
+    /// until an administrator accepts it.
+    TakeMissed {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        /// The text from `missed`.
+        #[serde(default)]
+        changes: Option<String>,
+        /// Instead of the text, where the list stands in the new space.
+        #[serde(default)]
+        #[schemars(with = "Option<Via<Seq>>")]
+        position: Option<Seq>,
+        /// True to accept what waits, false to decline it. Without it nothing is decided.
+        #[serde(default)]
+        accept: Option<bool>,
+    },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
     /// Without agreements, return a draft. With every agreement, review and vote.
@@ -240,11 +277,21 @@ pub enum SpaceRecoverRequest {
     Opening {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
+        /// Only if the lost server was the organizer's home too: the operator's `work` from
+        /// `--agreements`, which checks this device.
+        #[serde(default)]
+        work: Option<String>,
     },
     /// Install the operator receipt and open the group on the organizer's device.
     Activate { receipt: String },
     /// Commit the consenting member once. Repeat to retrieve the same Welcome.
-    Admit { offer: String },
+    Admit {
+        offer: String,
+        /// Only if the lost server was the organizer's home too, and the check from `opening` is
+        /// older than five minutes: a new `work` from `--agreements`.
+        #[serde(default)]
+        work: Option<String>,
+    },
     /// Join on the device that consented and retire the original space.
     Enter { receipt: String, welcome: String },
     /// Answer just this member's invitation with an ordinary signed admission offer.
@@ -314,6 +361,9 @@ pub struct SpaceRecoverResult {
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
     pub handovers: Vec<RecoveryHandover>,
+    /// Changes from after the common history, and what became of each in the new space.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
 }
 
 /// Text to carry to one member, outside the contradicted space.

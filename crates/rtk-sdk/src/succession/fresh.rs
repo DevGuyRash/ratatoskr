@@ -3,16 +3,17 @@
 //! vote. Neither a report nor a vote is consent to join the new group.
 mod admission;
 mod home;
-pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited};
+pub(super) use admission::agreed_device;
+pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited, opened_with};
 pub(crate) use home::{record_home, require_home};
-mod rules;
-use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, refused};
+pub(super) mod rules;
+use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, past, refused};
 use crate::endpoint::Ctx;
 use crate::store::{Tx, kind};
 use crate::{Endpoint, Result, SpaceState, TypedDecision, ceremony, receive, sequencer, space};
 use rtk_broker::succession::{
     Devices, HistoryGap, Offer,
-    fresh::{Ballot, Certificate, History, Plan, Signers},
+    fresh::{Ballot, Certificate, History, LaterChange, LaterChanges, Plan, Signers},
 };
 use rtk_delivery::SuccessionVote;
 use rtk_proto::{CeremonyConfirmation, Signed, tagged_digest};
@@ -36,6 +37,9 @@ fn freeze(ctx: &Ctx<'_>, source: SpaceId) -> Result<()> {
 pub struct FreshDraft {
     pub offer: Signed<Offer>,
     pub reports: Vec<Signed<History>>,
+    /// What each device knows of later changes, for a space whose server left no stores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Signed<LaterChanges>>,
     pub members: Option<BTreeSet<PrincipalId>>,
 }
 
@@ -53,14 +57,14 @@ pub(super) fn require_uncommitted(
     Ok(())
 }
 
-struct Local {
+pub(super) struct Local {
     policy: rtk_broker::SpacePolicy,
     devices: Devices,
     history: History,
-    signers: Signers,
+    pub signers: Signers,
 }
 
-fn local(
+pub(super) fn local(
     ctx: &mut Ctx<'_>,
     signed: &Signed<Offer>,
     decided_at: Option<rtk_types::Timestamp>,
@@ -72,7 +76,9 @@ fn local(
     let proof = crate::contradiction::broker_proof(ctx.tx, source)?;
     // Proof of one disagreement says nothing about later records still
     // waiting behind a gap, including restrictions and burn notices.
-    if ctx.tx.any_with_prefix(kind::AHEAD, source.as_bytes())? {
+    // A lost server sends nothing more, so there the gap stays, and the stretch behind it counts as
+    // lost.
+    if offer.lost.is_none() && ctx.tx.any_with_prefix(kind::AHEAD, source.as_bytes())? {
         return Err(HistoryGap::Buffered.into());
     }
     if !(record.is_operational() || (record.state == SpaceState::Contradicted && proof.is_some()))
@@ -85,7 +91,9 @@ fn local(
         return Err(Outcome::Fenced.into());
     }
     let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at, Some(offer))?;
-    crate::evidence::check_appointment(ctx.tx, source, proposal.evidence)?;
+    if offer.lost.is_none() {
+        crate::evidence::check_appointment(ctx.tx, source, proposal.evidence)?;
+    }
     if crate::facts::sequencer_generation(ctx.tx, source)?
         .is_some_and(|g| g > proposal.authority.generation)
     {
@@ -94,7 +102,9 @@ fn local(
     let mut records = Vec::new();
     let mut page = rtk_broker::succession::PageCheck::default();
     let mut verified_through = None;
-    let mut matches = true;
+    let mut matches = proposal
+        .rebuilt
+        .is_none_or(|unseen| record.joined_at.max(Seq(1)) > unseen);
     for position in record.joined_at.0.max(1)..=record.cursor.0 {
         let signed = receive::shown(ctx.tx, source, Seq(position))?
             .ok_or(HistoryGap::Unverified { position })?;
@@ -121,10 +131,14 @@ fn local(
     }
     // Only the digest travels. The capability root and private membership
     // material never appear in a report or the confirmation.
-    let settings = tagged_digest(
-        "ratatoskr.succession.settings/1",
-        &(&record.policy, &record.group),
-    )?;
+    let settings = match &offer.lost {
+        // Rules that only some of the members got are compared one by one ([`past`]).
+        Some(lost) => lost.rules,
+        None => tagged_digest(
+            "ratatoskr.succession.settings/1",
+            &(&record.policy, &record.group),
+        )?,
+    };
     let history = History {
         device: super::own_slot(ctx, source)?,
         inspection: statement.anchor.hash,
@@ -134,15 +148,32 @@ fn local(
         admission: crate::chain::admission(ctx.tx, source)?,
         conflict: proof,
     };
-    let signers = Signers {
-        current: sequencer::key(ctx, source)?,
-        previous: sequencer::intervals(&super::moves(ctx.tx, source)?).collect(),
-    };
+    let mut signers = signers(ctx, &record)?;
+    // The others' records from before this device came in.
+    signers.replaced.learn(&offer.vouched).map_err(refused)?;
     Ok(Local {
         signers,
         policy,
         devices,
         history,
+    })
+}
+
+/// Who signed the history of `record`'s space, as this device knows them.
+pub(super) fn signers(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<Signers> {
+    let source = record.space;
+    let current = crate::server_keys::newest(ctx.tx, sequencer::key(ctx, source)?)?;
+    let previous: Vec<_> = sequencer::intervals(&super::moves(ctx.tx, source)?).collect();
+    let replaced = crate::server_keys::replaced(
+        ctx,
+        source,
+        previous.iter().map(|(_, key)| *key).chain([current]),
+        record.joined_at.0.max(1)..=record.cursor.0,
+    )?;
+    Ok(Signers {
+        replaced,
+        current,
+        previous,
     })
 }
 
@@ -238,36 +269,85 @@ fn neutral_control(ctx: &Ctx<'_>, row: &receive::MessageRecord) -> Result<bool> 
 fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<()> {
     let record = space::load(ctx.tx, source)?;
     for n in through.0.saturating_add(1)..=record.cursor.0 {
-        let seq = Seq(n);
-        if let Some(row) = receive::message(ctx.tx, source, seq)? {
-            let safe = if row.header.statement.op_class == rtk_types::OpClass::Membership {
-                row.status == receive::MessageStatus::Commit
-                    && ctx.tx.exists(
-                        crate::space_management::RENEWAL,
-                        &crate::store::seq_key(source, seq),
-                    )?
-            } else {
-                row.header.statement.kind != rtk_types::Kind::Control || neutral_control(ctx, &row)?
-            };
-            if !safe {
-                return Err(HistoryGap::Governance { position: n }.into());
-            }
-        } else {
-            let notice: Option<rtk_broker::wire::NoticeDeliver> = ctx.tx.get(
-                crate::native_broker::NOTICE,
-                &crate::store::seq_key(source, seq),
-            )?;
-            if notice.is_none_or(|n| {
-                matches!(
-                    n.notice,
-                    rtk_broker::wire::Notice::Policy(_) | rtk_broker::wire::Notice::Floor { .. }
-                )
-            }) {
-                return Err(HistoryGap::Governance { position: n }.into());
-            }
+        if unclear(ctx, source, Seq(n))?.is_some() || server_rules(ctx, source, Seq(n))? {
+            return Err(HistoryGap::Governance { position: n }.into());
         }
     }
     Ok(())
+}
+
+/// Whether the server announced rules of its own at `seq`.
+fn server_rules(ctx: &Ctx<'_>, source: SpaceId, seq: Seq) -> Result<bool> {
+    use rtk_broker::wire::{Notice, NoticeDeliver};
+    let key = crate::store::seq_key(source, seq);
+    let notice: Option<NoticeDeliver> = ctx.tx.get(crate::native_broker::NOTICE, &key)?;
+    Ok(notice.is_some_and(|n| matches!(n.notice, Notice::Policy(_) | Notice::Floor { .. })))
+}
+
+/// What the item at `seq` may have changed about who belongs or decides, where its own record
+/// doesn't rule that out. The server's rules follow the sealed ones and say nothing of their own.
+pub(super) fn unclear(ctx: &Ctx<'_>, source: SpaceId, seq: Seq) -> Result<Option<&'static str>> {
+    let key = crate::store::seq_key(source, seq);
+    let Some(row) = receive::message(ctx.tx, source, seq)? else {
+        let known = ctx.tx.exists(crate::native_broker::NOTICE, &key)?;
+        return Ok((!known).then_some("an item that this device does not have"));
+    };
+    if row.header.statement.op_class == rtk_types::OpClass::Membership {
+        let renewal = row.status == receive::MessageStatus::Commit
+            && ctx.tx.exists(crate::space_management::RENEWAL, &key)?;
+        return Ok((!renewal).then_some("a change of the members' devices"));
+    }
+    let clear =
+        row.header.statement.kind != rtk_types::Kind::Control || neutral_control(ctx, &row)?;
+    Ok((!clear).then_some("a change that this device could not read or judge"))
+}
+
+/// What came after the agreed position, for a space that goes on without its stores.
+#[derive(Default)]
+struct After {
+    shown: Vec<LaterChange>,
+    unheard: BTreeSet<PrincipalId>,
+    later: Vec<past::Later>,
+}
+
+/// Nothing may have changed after `at`, or, without the stores, everything that did is on a list
+/// that leaves out nothing known here.
+fn after(
+    ctx: &mut Ctx<'_>,
+    offer: &Offer,
+    devices: &Devices,
+    accounts: &[Signed<LaterChanges>],
+    at: Seq,
+) -> Result<Option<After>> {
+    let source = offer.proposal.space;
+    let Some(lost) = &offer.lost else {
+        unchanged_governance(ctx, source, at)?;
+        return Ok(None);
+    };
+    past::unchanged(ctx.tx, source, at, lost.rules_at)?;
+    let known = past::known(offer, devices, accounts, at)?;
+    let shown = past::shown(&known, devices);
+    let later: Vec<_> = known.into_iter().map(|(later, _)| later).collect();
+    past::complete(ctx, source, at, &later)?;
+    Ok(Some(After {
+        shown,
+        unheard: past::unheard(devices, accounts),
+        later,
+    }))
+}
+
+/// The same list again from a certificate that was checked before.
+pub(super) fn agreed_later(
+    offer: &Offer,
+    ballots: &[Ballot],
+    at: Seq,
+) -> Result<Option<Vec<past::Later>>> {
+    let Some(lost) = &offer.lost else {
+        return Ok(None);
+    };
+    let accounts = ballots.first().map_or(&[][..], |b| &b.later);
+    let known = past::known(offer, &lost.devices(), accounts, at)?;
+    Ok(Some(known.into_iter().map(|(later, _)| later).collect()))
 }
 
 fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signed<History>>)> {
@@ -288,24 +368,37 @@ fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signe
         return Err(Outcome::Fenced.into());
     }
     verify_admissions(ctx, proposal.space, comparison.reports.values())?;
-    unchanged_governance(ctx, proposal.space, comparison.through)?;
+    let offer = &review.offer.statement;
+    let after = after(ctx, offer, &here.devices, &review.later, comparison.through)?;
+    let later = after.as_ref().map(|after| &after.later[..]);
+    let members = super::lost::going_on(
+        ctx,
+        offer,
+        &comparison.members,
+        review.members.as_ref(),
+        (comparison.through, later.unwrap_or_default()),
+    )?;
     let hash = checkpoint(ctx, proposal.space, comparison.through)?;
     let rules = rules::derive(
         ctx,
         proposal.space,
         comparison.through,
-        review.members.as_ref().unwrap_or(&comparison.members),
+        members.as_ref().unwrap_or(&comparison.members),
+        later,
     )?;
-    let plan = comparison
+    let mut plan = comparison
         .plan(
             proposal,
             &here.policy,
             &here.devices,
             hash,
-            review.members.clone(),
+            members,
             (rules.digest()?, rules.organizer),
         )
         .map_err(refused)?;
+    plan.lost = offer.losses();
+    let After { shown, unheard, .. } = after.unwrap_or_default();
+    (plan.later, plan.unheard) = (shown, unheard);
     if space::find(ctx.tx, plan.destination)?.is_some() {
         return Err(Outcome::CasConflict.into());
     }
@@ -328,7 +421,13 @@ fn ready_to_vote(
     {
         return Err(Outcome::CasConflict.into());
     }
-    verify_agreements(ctx, plan, agreements)
+    verify_agreements(
+        ctx,
+        plan,
+        agreements,
+        &review.offer.statement,
+        &review.later,
+    )
 }
 
 fn checked(
@@ -337,15 +436,27 @@ fn checked(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<Plan> {
     let here = local(ctx, &certificate.offer, decided_at)?;
-    let plan = certificate
+    let mut plan = certificate
         .verify(&here.policy, &here.devices, &here.signers)
         .map_err(refused)?;
     super::retirement::remember(ctx.tx, certificate.ballots.iter().map(|b| &b.vote))?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
     verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;
-    unchanged_governance(ctx, source, at)?;
-    let terms = rules::derive(ctx, source, at, &plan.members)?;
+    let offer = &certificate.offer.statement;
+    let accounts = certificate.ballots.first().map_or(&[][..], |b| &b.later);
+    let after = after(ctx, offer, &here.devices, accounts, at)?;
+    let later = after.as_ref().map(|after| &after.later[..]);
+    super::lost::going_on(
+        ctx,
+        offer,
+        &plan.members,
+        Some(&plan.members),
+        (at, later.unwrap_or_default()),
+    )?;
+    let terms = rules::derive(ctx, source, at, &plan.members, later)?;
+    let After { shown, unheard, .. } = after.unwrap_or_default();
+    (plan.later, plan.unheard) = (shown, unheard);
     if terms.digest()? != plan.rules
         || terms.organizer != plan.organizer
         || here.history.settings != plan.settings
@@ -364,7 +475,52 @@ fn checked(
     Ok(plan)
 }
 
+/// Also long after the offer, and for somebody whom nobody waited for.
+fn account(
+    ctx: &mut Ctx<'_>,
+    offer: &Signed<Offer>,
+    proven: bool,
+) -> Result<Option<Signed<LaterChanges>>> {
+    let source = offer.statement.proposal.space;
+    let Some(lost) = &offer.statement.lost else {
+        return Ok(None);
+    };
+    let here = local(ctx, offer, None)?;
+    let record = space::load(ctx.tx, source)?;
+    let described = lost.rules_at.min(record.cursor);
+    let changes = past::later(ctx, source, record.joined_at, described)?;
+    let proofs = if proven {
+        super::proof::of(ctx.tx, source, &changes)?
+    } else {
+        Vec::new()
+    };
+    let account = LaterChanges {
+        device: here.history.device,
+        inspection: here.history.inspection,
+        changes: rtk_codec::to_vec(&changes)?,
+        proofs,
+    };
+    Ok(Some(Signed::sign(account, ctx.inner.keys().signing())?))
+}
+
 impl Endpoint {
+    /// What this device knows of rule changes, for the comparison after a loss. Every member can
+    /// give one, also somebody who has no vote. `None` where the stores survived.
+    pub async fn later_changes(
+        &self,
+        offer: Signed<Offer>,
+    ) -> Result<Option<Signed<LaterChanges>>> {
+        self.run(move |ctx| account(ctx, &offer, false)).await
+    }
+
+    /// The same for somebody whom nobody waited for, with the messages that prove a change.
+    pub async fn missed_changes(
+        &self,
+        offer: Signed<Offer>,
+    ) -> Result<Option<Signed<LaterChanges>>> {
+        self.run(move |ctx| account(ctx, &offer, true)).await
+    }
+
     pub async fn succession_history(&self, offer: Signed<Offer>) -> Result<Signed<History>> {
         self.run(move |ctx| {
             let here = local(ctx, &offer, None)?;
@@ -445,6 +601,7 @@ impl Endpoint {
                 SIGNED,
                 source.as_bytes(),
                 &Ballot {
+                    later: review.later,
                     report,
                     vote,
                     organizer: plan.organizer,
@@ -470,6 +627,20 @@ impl Endpoint {
     /// Current holder of the retired space's evidence and file duties.
     pub async fn archive_holder(&self, source: SpaceId) -> Result<Option<SpaceId>> {
         self.run(move |ctx| Ok(super::archive(ctx.tx, source)?.map(|(holder, _, _)| holder)))
+            .await
+    }
+
+    /// Whether the own home, which still serves, vouches for the organizer of the group `destination`:
+    /// a partner's server ordered the space that it goes on from.
+    pub async fn opens_beside_home(&self, destination: SpaceId) -> Result<bool> {
+        self.run(move |ctx| Ok(opened_with(ctx, destination)?.is_some()))
+            .await
+    }
+
+    /// The space whose own session reaches the server of `held`. None where the home session does,
+    /// because a partner's server ordered the space before.
+    pub async fn session_of(&self, held: SpaceId) -> Result<Option<SpaceId>> {
+        self.run(move |ctx| Ok((!sequencer::through_home(ctx.tx, held)?).then_some(held)))
             .await
     }
 
@@ -540,6 +711,8 @@ use rtk_broker::succession::fresh::Assembly as Archive;
 
 /// Metadata only. Read the original references through the usual view gates.
 pub struct FreshArchive {
+    /// What was lost with the old server and which changes did or did not come along.
+    pub lost: Option<String>,
     pub active: bool,
     pub plan: Plan,
     pub name: String,
@@ -617,10 +790,13 @@ pub(super) fn opened(
         .tx
         .get(ARCHIVE, destination.as_bytes())?
         .ok_or(Outcome::Fenced)?;
-    let policy = ctx
-        .tx
-        .get(crate::join::BROKER_POLICY, source.as_bytes())?
-        .ok_or(Outcome::PolicyInputStale)?;
+    let policy = match &archive.certificate.offer.statement.lost {
+        Some(lost) => lost.policy.clone(),
+        None => ctx
+            .tx
+            .get(crate::join::BROKER_POLICY, source.as_bytes())?
+            .ok_or(Outcome::PolicyInputStale)?,
+    };
     let decision = rtk_broker::succession::Appointment {
         statement: active.plan.statement,
         votes: archive
@@ -724,6 +900,7 @@ fn participant_history<'a>(
     // Earlier material is covered by the first admission checkpoint,
     // compared to this member's own record in verify_admissions.
     let first = common.keys().next().ok_or(Outcome::Fenced)?;
+    let unseen = proposal.rebuilt.unwrap_or(Seq(0));
     let mut page = rtk_broker::succession::PageCheck::default();
     let last_page = proposal
         .pages
@@ -732,7 +909,7 @@ fn participant_history<'a>(
     for n in held.joined_at.0.max(first.0)..=at.0 {
         let own = receive::shown(ctx.tx, source, Seq(n))?
             .ok_or(HistoryGap::Unverified { position: n })?;
-        if Seq(n) <= last_page {
+        if Seq(n) > unseen && Seq(n) <= last_page {
             let seen = sequencer::verify_item(ctx, &own)?;
             if seen.seq != Seq(n)
                 || matches!(
@@ -776,13 +953,31 @@ fn current_agreement(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<Agreement>> {
     Ok(Some(prior))
 }
 
-fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -> Result<()> {
+fn verify_agreements(
+    ctx: &mut Ctx<'_>,
+    plan: &Plan,
+    agreements: &[Agreement],
+    offer: &Offer,
+    accounts: &[Signed<LaterChanges>],
+) -> Result<()> {
     let devices = space::shown_roster(ctx, plan.statement.space)?
         .into_iter()
-        .map(|cert| (cert.device, (cert.principal, cert.device_key)))
+        .map(|cert| (person_device(&cert), (cert.principal, cert.device_key)))
         .collect();
     plan.verify_agreements(&devices, agreements, ctx.now)
         .map_err(refused)?;
+    if let Some(lost) = &offer.lost {
+        let at = plan.statement.anchor.seq;
+        let later: Vec<_> = past::known(offer, &lost.devices(), accounts, at)?
+            .into_iter()
+            .map(|(later, _)| later)
+            .collect();
+        let (_, gone) = past::gone(&later);
+        for agreement in agreements {
+            let own = &agreement.statement;
+            super::lost::was_here(ctx, offer, (own.principal, own.device), at, &gone)?;
+        }
+    }
     if !plan.members.contains(&ctx.principal()?) {
         // An administrator can vote without continuing in the destination.
         return Ok(());
@@ -795,6 +990,12 @@ fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
+}
+
+/// Two people can share a device number. This names one device of one person wherever no order of
+/// admission is known yet.
+fn person_device(cert: &rtk_proto::DeviceCertificate) -> rtk_types::DeviceId {
+    rtk_proto::qualified_device(cert.principal, cert.device)
 }
 
 fn pending_sends(ctx: &Ctx<'_>, space: SpaceId) -> Result<u64> {
@@ -831,6 +1032,11 @@ impl From<Certificate> for FreshDraft {
     fn from(certificate: Certificate) -> Self {
         Self {
             members: certificate.ballots.first().map(|b| b.members.clone()),
+            later: certificate
+                .ballots
+                .first()
+                .map(|b| b.later.clone())
+                .unwrap_or_default(),
             offer: certificate.offer,
             reports: certificate.ballots.into_iter().map(|b| b.report).collect(),
         }
@@ -915,12 +1121,19 @@ impl Endpoint {
                 return Err(Outcome::HeaderMismatch.into());
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
+            let deletions = match plan.lost {
+                Some(_) => {
+                    super::lost::deletions(ctx, plan.statement.space, plan.statement.anchor.seq)?
+                }
+                None => Vec::new(),
+            };
             let agreement = Signed::sign(
                 crate::RecoveryAgreement {
                     plan: agreement_id(&plan)?,
                     principal: ctx.principal()?,
                     device: ctx.inner.device,
                     expires: ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    deletions,
                 },
                 ctx.inner.keys().signing(),
             )?;
@@ -953,7 +1166,8 @@ impl Endpoint {
                 // delayed past expiry can bring a renewed set of consents.
                 // Check every signature again before replacing the set.
             }
-            verify_agreements(ctx, &plan, &agreements)?;
+            let later = certificate.ballots.first().map_or(&[][..], |b| &b.later);
+            verify_agreements(ctx, &plan, &agreements, &certificate.offer.statement, later)?;
             let source = plan.statement.space.as_bytes();
             if ctx
                 .tx
@@ -1008,7 +1222,15 @@ impl Endpoint {
                     carried.push(row.reference());
                 }
             }
-            let starting = rules::derive(ctx, source, plan.statement.anchor.seq, &plan.members)?;
+            let saved: Archive = ctx
+                .tx
+                .get(ARCHIVE, destination.as_bytes())?
+                .ok_or(Outcome::Fenced)?;
+            let at = plan.statement.anchor.seq;
+            let certificate = &saved.certificate;
+            let later = agreed_later(&certificate.offer.statement, &certificate.ballots, at)?;
+            let starting = rules::derive(ctx, source, at, &plan.members, later.as_deref())?;
+            let lost = super::lost::told(ctx, &plan)?;
             let role_holders: std::collections::BTreeMap<_, Vec<_>> = starting
                 .roles
                 .iter()
@@ -1016,6 +1238,7 @@ impl Endpoint {
                 .map(|(name, role)| (name.clone(), role.holders.iter().copied().collect()))
                 .collect();
             Ok(Some(FreshArchive {
+                lost,
                 active: ctx.tx.exists(ACTIVE, destination.as_bytes())?,
                 plan,
                 name: record.shown_name(),

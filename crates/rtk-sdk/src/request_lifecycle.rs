@@ -166,8 +166,7 @@ pub(crate) fn authorize(
     }
     if let Change::DeadLetter { generation, .. } | Change::Redrive { generation, .. } = change {
         if held.claim.is_none_or(|claim| {
-            claim.principal != sender
-                || claim.device != device
+            !claim.held_by(sender, device)
                 || claim.generation != *generation
                 || claim.expires() <= at
         }) {
@@ -340,7 +339,7 @@ pub(crate) fn follow(
             if held.claim.is_none_or(|claim| {
                 claim.expires() <= at
                     || (request == header.subject_request()
-                        && claim.device == header.sender_device
+                        && claim.held_by(sender, header.sender_device)
                         && header.claim_generation == claim.generation)
             }) =>
         {

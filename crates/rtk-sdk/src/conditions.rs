@@ -324,8 +324,12 @@ fn comparison(
 }
 
 fn posture(ctx: &Ctx<'_>, facts: &mut Observations) -> Result<()> {
-    let Some(posture) =
-        crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+    let Some(posture) = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
     else {
         let why = Basis::now("the organization signed no current classes for this device");
         for name in [

@@ -95,6 +95,7 @@ struct Carrier {
 struct Final {
     gift: SecretGift,
     devices: BTreeSet<DeviceId>,
+    /// By [`rtk_proto::qualified_device`]: two people's devices can have one number, and each hears it.
     ended: BTreeMap<DeviceId, OutboxId>,
 }
 #[derive(Serialize, Deserialize)]
@@ -173,7 +174,7 @@ pub(crate) fn root(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     ctx.tx
         .put(SOURCE, &rtk_codec::to_vec(&gift.for_delivery()?)?, &gift)?;
     let key = crate::store::seq_key(message.space, message.seq);
-    if gift.device == ctx.inner.device && !ctx.tx.exists(FINAL, &key)? {
+    if secret_standing::made_here(ctx, &gift)? && !ctx.tx.exists(FINAL, &key)? {
         let devices = signed.statement.onward.iter().flatten().copied().collect();
         let to = Final {
             gift,
@@ -247,7 +248,7 @@ fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<Outward> {
 /// What proves `row`, where it is a gift of this device's that can still be used outside its space.
 fn leaves(ctx: &Ctx<'_>, row: &GivenSecret) -> Result<Option<(Subject, [u8; 32])>> {
     let gift = row.gift;
-    if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
+    if !row.onward || !secret_standing::made_here(ctx, &gift)? || gift.expires <= ctx.now {
         return Ok(None);
     }
     subject(ctx, row.message)
@@ -263,7 +264,9 @@ fn outward_proof(
     let gift = row.gift;
     // Derive the end from precisely the records that govern the maker's own copy.
     let mut end = secret_standing::end(ctx, &gift, generations)?;
-    if end.is_none() && !secret_standing::stayed(ctx, gift.space, gift.device, gift.after)? {
+    if end.is_none()
+        && !secret_standing::stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?
+    {
         end = Some(SecretEnd::CreatorAway);
     }
     Ok(Some(Proof {
@@ -322,8 +325,14 @@ fn carriers(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<(SpaceId, De
     })?;
     Ok(all)
 }
-fn carrier_key(space: SpaceId, via: DeviceId) -> Vec<u8> {
-    joined(space.as_bytes(), via.as_bytes())
+/// Two people who carry can have one device number.
+fn carrier_key(space: SpaceId, (person, via): (PrincipalId, DeviceId)) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        via.as_bytes(),
+        person.as_bytes(),
+    ]
+    .concat()
 }
 
 /// Hand `proofs` to the device they name. This one keeps its own for what it carries itself.
@@ -333,7 +342,7 @@ fn hand_over(
     (to, via): (PrincipalId, DeviceId),
     proofs: &[Signed<Proof>],
 ) -> Result<Option<OutboxId>> {
-    if via == ctx.inner.device {
+    if (to, via) == (ctx.principal()?, ctx.inner.device) {
         for proof in proofs {
             remember(ctx, proof, ctx.clock)?;
         }
@@ -357,7 +366,7 @@ fn end_for(
     mut carrier: Carrier,
 ) -> Result<Vec<OutboxId>> {
     let known = outward(ctx, space)?;
-    let key = carrier_key(space, via);
+    let key = carrier_key(space, (carrier.principal, via));
     let before = carrier.subjects.len();
     if known.whole {
         carrier.subjects.retain(|one| known.gifts.contains_key(one));
@@ -428,20 +437,20 @@ fn tell_recipients(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<Outbo
             return Ok(());
         };
         for device in to.devices {
-            if let Some(sent) = to.ended.get(&device)
-                && went(ctx, *sent)?
-            {
-                continue;
-            }
-            let Some(principal) = crate::facts::principal_of(ctx.tx, device)? else {
-                continue;
-            };
-            if principal != me
-                && let Some(space) = crate::space::direct_with(ctx, principal)?
-            {
-                let signed = Signed::sign(proof.clone(), ctx.inner.keys().signing())?;
-                let ends = due.entry((space, principal)).or_default();
-                ends.push((key.to_vec(), device, signed));
+            for principal in crate::facts::holders(ctx.tx, device)? {
+                let told = rtk_proto::qualified_device(principal, device);
+                if let Some(sent) = to.ended.get(&told)
+                    && went(ctx, *sent)?
+                {
+                    continue;
+                }
+                if principal != me
+                    && let Some(space) = crate::space::direct_with(ctx, principal)?
+                {
+                    let signed = Signed::sign(proof.clone(), ctx.inner.keys().signing())?;
+                    let ends = due.entry((space, principal)).or_default();
+                    ends.push((key.to_vec(), told, signed));
+                }
             }
         }
         Ok(())
@@ -489,7 +498,12 @@ fn renew_for(
     for (subject, proof) in outward(ctx, space)?.gifts {
         if proof.end.is_some()
             || !carrier.subjects.contains(&subject)
-            || !secret_standing::stayed(ctx, space, via, source(ctx, proof.gift)?.after)?
+            || !secret_standing::stayed(
+                ctx,
+                space,
+                (carrier.principal, via),
+                source(ctx, proof.gift)?.after,
+            )?
         {
             continue;
         }
@@ -509,7 +523,7 @@ fn renew_for(
     }
     if !proofs.is_empty() {
         ctx.tx
-            .put(CARRIER, &carrier_key(space, via), &(space, via, carrier))?;
+            .put(CARRIER, &carrier_key(space, to), &(space, via, carrier))?;
     }
     Ok(sent)
 }
@@ -542,7 +556,7 @@ fn carrying(
         let ours = leaves(ctx, row)?.map(|(subject, _)| subject);
         subjects.extend(ours.filter(|one| said.contains(one)));
     }
-    let key = carrier_key(space, via);
+    let key = carrier_key(space, (principal, via));
     let old = ctx.tx.get::<(SpaceId, DeviceId, Carrier)>(CARRIER, &key);
     // One that cannot be read is written anew here.
     let old = old.ok().flatten().map(|(_, _, old)| old);
@@ -683,7 +697,7 @@ pub(crate) fn may_carry(
         // It may hold a place too, so nobody can say that one is free.
         return Err(outcome.into());
     }
-    let others = loads.remove(&(gift.space, gift.device));
+    let others = loads.remove(&(gift.space, (gift.creator, gift.device)));
     let mut subjects = others.map(|load| load.subjects).unwrap_or_default();
     subjects.insert(subject);
     if subjects.len() > MOST_CARRIED {
@@ -736,13 +750,12 @@ pub(crate) fn carried_into(ctx: &Ctx<'_>, message: MessageRef, space: SpaceId) -
 
 /// What this device carries of one maker's out of one space, and has not heard the end of.
 struct Load {
-    principal: PrincipalId,
     subjects: BTreeSet<Subject>,
     /// Whether the maker's last word on one of them runs out.
     low: bool,
 }
 /// What this device carries, by space and maker.
-type Loads = BTreeMap<(SpaceId, DeviceId), Load>;
+type Loads = BTreeMap<(SpaceId, (PrincipalId, DeviceId)), Load>;
 /// All it carries, and why it cannot read all of it, if so.
 fn carried(ctx: &mut Ctx<'_>) -> Result<(Loads, Option<Outcome>)> {
     let mut all = BTreeMap::new();
@@ -761,9 +774,8 @@ fn carried(ctx: &mut Ctx<'_>) -> Result<(Loads, Option<Outcome>)> {
             return Ok(());
         }
         let load = all
-            .entry((route.gift.space, route.gift.device))
+            .entry((route.gift.space, (route.gift.creator, route.gift.device)))
             .or_insert_with(|| Load {
-                principal: route.gift.creator,
                 subjects: BTreeSet::new(),
                 low: false,
             });
@@ -784,8 +796,8 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
     for ((space, maker), load) in carried(ctx)?.0 {
         let id = apart(ctx, |ctx| {
-            if maker == ctx.inner.device {
-                carrying(ctx, space, (load.principal, maker), load.subjects)?;
+            if maker == (ctx.principal()?, ctx.inner.device) {
+                carrying(ctx, space, maker, load.subjects)?;
                 return Ok(None);
             }
             let key = carrier_key(space, maker);
@@ -802,7 +814,7 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
                 }
             }
             let word = Word::Carrying(load.subjects.clone());
-            let id = queue(ctx, space, [load.principal].into(), &word)?;
+            let id = queue(ctx, space, [maker.0].into(), &word)?;
             let told = Told {
                 at: ctx.clock,
                 subjects: load.subjects,
@@ -883,7 +895,7 @@ pub(crate) fn forwarders(
     ctx: &mut Ctx<'_>,
     payload: &SecretPayload,
     space: SpaceId,
-) -> Result<BTreeMap<DeviceId, PrincipalId>> {
+) -> Result<Vec<(DeviceId, PrincipalId)>> {
     let prefix = route_key(&Proof::subject(payload)?, space);
     let rows = ctx
         .tx
@@ -939,14 +951,18 @@ pub(crate) fn check_delivery(ctx: &Ctx<'_>, given: &GivenSecret) -> Result<()> {
     Ok(())
 }
 
+fn maker_row((person, device): (PrincipalId, DeviceId)) -> Vec<u8> {
+    joined(person.as_bytes(), device.as_bytes())
+}
 pub(crate) fn verified_maker(
     ctx: &mut Ctx<'_>,
-    maker: rtk_types::DeviceId,
+    maker: (PrincipalId, DeviceId),
     key: rtk_crypto::VerifyingKey,
 ) -> Result<()> {
-    ctx.tx.put(MAKER, maker.as_bytes(), &key)?;
+    let maker = maker_row(maker);
+    ctx.tx.put(MAKER, &maker, &key)?;
     ctx.recover_records(PENDING, |ctx, index| {
-        if index.starts_with(maker.as_bytes()) {
+        if index.starts_with(&maker) {
             let (space, at, proof) = ctx.tx.require(PENDING, index, "unchecked proof")?;
             ctx.tx.delete(PENDING, index)?;
             receive_one(ctx, space, at, &proof)?;
@@ -1008,11 +1024,21 @@ fn receive_one(
 }
 
 fn take(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: &Signed<Proof>) -> Result<()> {
-    if proof.statement.via == ctx.inner.device {
-        heard(ctx, space, proof, at)
-    } else {
-        apply(ctx, space, at, proof)
+    let p = &proof.statement;
+    if p.via == ctx.inner.device {
+        heard(ctx, space, proof, at)?;
+        // Another person who forwarded it here can have this device's number.
+        let copy = candidate_key(&p.subject, space, p.via);
+        let Some((message, _)) = ctx.tx.get::<(MessageRef, SecretGift)>(CANDIDATE, &copy)? else {
+            return Ok(());
+        };
+        let held = crate::receive::message(ctx.tx, message.space, message.seq)?;
+        let me = ctx.principal()?;
+        if held.is_none_or(|held| held.sender == me) {
+            return Ok(());
+        }
     }
+    apply(ctx, space, at, proof)
 }
 
 pub(crate) fn maker_key(
@@ -1029,7 +1055,7 @@ pub(crate) fn maker_key(
         ))?
         .ok())
     } else {
-        ctx.tx.get(MAKER, gift.device.as_bytes())
+        ctx.tx.get(MAKER, &maker_row((gift.creator, gift.device)))
     }
 }
 fn apply(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: &Signed<Proof>) -> Result<()> {
@@ -1056,7 +1082,7 @@ fn apply(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, proof: &Signed<Proof>) ->
     let Some(key) = maker_key(ctx, &gift)? else {
         // A renewal must not replace an unchecked end before we learn the maker's key.
         let index = [
-            gift.device.as_bytes().as_slice(),
+            maker_row((gift.creator, gift.device)).as_slice(),
             &[u8::from(p.end.is_none())],
             p.subject.as_slice(),
         ]
@@ -1116,7 +1142,12 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
     if ctx.now >= gift.expires {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Expired)));
     }
-    if !secret_standing::stayed(ctx, space, ctx.inner.device, local.message.seq)? {
+    if !secret_standing::stayed(
+        ctx,
+        space,
+        (ctx.principal()?, ctx.inner.device),
+        local.message.seq,
+    )? {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Outside)));
     }
     if let Some(given) = secret_standing::delivery_in(ctx, local.message)?

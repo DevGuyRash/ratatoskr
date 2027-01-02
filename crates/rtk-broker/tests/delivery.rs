@@ -4845,40 +4845,6 @@ async fn timed_blob_holds(env: Env) {
     broker.stop().await;
 }
 
-async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
-    upload_ciphertext(a, space).await.ciphertext_hash
-}
-
-async fn upload_ciphertext(
-    a: &mut Client,
-    space: rtk_types::SpaceId,
-) -> rtk_crypto::SealedAttachment {
-    let (chunks, file) =
-        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
-    let blob = file.ciphertext_hash;
-    open_or_refusal::<Accepted>(
-        &a.call(&BlobPut {
-            cards: None,
-            space,
-            blob,
-            index: 0,
-            chunk: chunks[0].clone(),
-        })
-        .await,
-    )
-    .unwrap();
-    open_or_refusal::<Accepted>(
-        &a.call(&BlobSeal {
-            space,
-            blob,
-            chunks: 1,
-        })
-        .await,
-    )
-    .unwrap();
-    file
-}
-
 async fn durable_timers(env: Env) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {

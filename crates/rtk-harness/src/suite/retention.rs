@@ -334,6 +334,7 @@ pub(super) fn compare_winners(
                     Checkpoint {
                         readmission: None,
                         burns: None,
+                        later_holders: Vec::new(),
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],
@@ -993,6 +994,7 @@ fn succession_after_burn(
             to: home,
             exporter: [19; 32],
             at: head.at,
+            key_changes: Vec::new(),
         },
         &successor,
     )?);

@@ -166,10 +166,15 @@ pub(crate) fn reject_commit(
     (annotation, header): (&SignedAnnotation, &SignedHeader),
     breaks_lock: bool,
 ) -> Result<()> {
-    let roster = space::roster(ctx, space)?;
-    let committer = roster
-        .into_iter()
-        .find(|member| member.device == header.statement.sender_device);
+    let mut holders = space::roster(ctx, space)?;
+    holders.retain(|member| member.device == header.statement.sender_device);
+    let committer = match holders.len() {
+        0 | 1 => holders.pop(),
+        // Of two people with one device number, the key says whose commit it is.
+        _ => holders
+            .into_iter()
+            .find(|member| header.verify(&member.device_key).is_ok()),
+    };
     if let Some(member) = &committer {
         concerns(ctx, space, member.principal)?;
     }

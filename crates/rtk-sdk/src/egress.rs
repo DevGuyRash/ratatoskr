@@ -67,9 +67,10 @@ pub(crate) fn authorize(ctx: &Ctx<'_>, space: SpaceId, destination: DestinationI
     let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
     crate::facts::require_fresh_in(ctx, space)?;
+    let own = (ctx.principal()?, ctx.inner.device);
     let declaration = declarations(ctx, space)?
         .into_iter()
-        .find(|d| d.declaration().device == ctx.inner.device)
+        .find(|d| (d.declaration().member, d.declaration().device) == own)
         .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
     declaration
         .authorize_destination(
@@ -103,7 +104,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let org = member.credential.statement.org;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
-            &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, d.member, d.device)?,
         )?;
         let class = match attestation {
             Some(_) => crate::posture::enforced(ctx, d.member, d.device)?
@@ -176,13 +177,13 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
 pub(crate) fn last_issue(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    (member, device): (rtk_types::PrincipalId, DeviceId),
 ) -> Result<Option<rtk_types::Timestamp>> {
     Ok(ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>(
             "egress-sequenced",
-            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, member, device)?,
         )?
         .map(|(_, old)| old.statement.issued_at))
 }
@@ -206,7 +207,7 @@ pub(crate) fn check_publication(
     if let Some(approved) = &record.policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if last_issue(ctx, space, d.device)?.is_some_and(|old| old > d.issued_at) {
+    if last_issue(ctx, space, (d.member, d.device))?.is_some_and(|old| old > d.issued_at) {
         return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
@@ -225,7 +226,7 @@ pub(crate) fn applied(
     declaration: &Signed<EgressDeclaration>,
 ) -> Result<()> {
     let d = &declaration.statement;
-    let key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    let key = crate::chain::member_key(ctx.tx, space, d.member, d.device)?;
     let old = ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
@@ -243,7 +244,9 @@ pub(crate) fn applied(
             .map(|dest| (dest.id, dest.clone()))
             .collect(),
     };
-    if d.device != ctx.inner.device && (!event.added.is_empty() || !event.paths.is_empty()) {
+    if (d.device != ctx.inner.device || d.member != ctx.principal()?)
+        && (!event.added.is_empty() || !event.paths.is_empty())
+    {
         record_growth(ctx, space, event)?;
     }
     Ok(())
@@ -423,11 +426,15 @@ pub(crate) fn posture_allows(
         let mut peer = crate::consent::world(ctx, record, member.principal, thread)?;
         if check_class {
             peer.peer_enforcement = Some(
-                crate::posture::current(ctx.tx, &ctx.inner.trust, member.device, ctx.now)?
-                    .filter(|p| p.principal == member.principal)
-                    .map_or(rtk_types::EnforcementClass::X0, |p| {
-                        p.declaration.enforcement
-                    }),
+                crate::posture::current(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    (member.principal, member.device),
+                    ctx.now,
+                )?
+                .map_or(rtk_types::EnforcementClass::X0, |p| {
+                    p.declaration.enforcement
+                }),
             );
         }
         if !allows(&peer)? {
@@ -616,7 +623,8 @@ impl Endpoint {
             let host_parties = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
+                    let of = &inventory.statement.declaration.statement;
+                    (of.member, of.device) == (declaration.member, declaration.device)
                 })
                 .map(|inventory| inventory.statement.host_parties)
                 .unwrap_or_default();
@@ -654,7 +662,14 @@ impl Endpoint {
     ) -> Result<rtk_types::ProposalId> {
         self.run_changed(move |ctx| hold_proposal(ctx, space)).await
     }
-    pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+    /// Vouch for a member's device after a comparison outside this program. Two members' devices can
+    /// have one number, and then `member` says whose was compared.
+    pub async fn reattest_admission(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        member: Option<rtk_types::PrincipalId>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -664,9 +679,26 @@ impl Endpoint {
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
                 Ok(rtk_mls::Group::from_space(space).info(p, v)?)
             })?;
-            if !snapshot.members.iter().any(|m| m.device == device) {
-                return Err(Outcome::NotFound.into());
+            // The statement names the place. A bare number would vouch for one of two on the strength
+            // of a comparison with the other.
+            let mut meant = Vec::new();
+            for m in &snapshot.members {
+                let place = crate::chain::slot(ctx.tx, space, m.principal, m.device)?;
+                if (m.device == device || place == device)
+                    && member.is_none_or(|member| member == m.principal)
+                {
+                    meant.push(place);
+                }
             }
+            let device = match meant.as_slice() {
+                [] => return Err(Outcome::NotFound.into()),
+                [one] => *one,
+                _ => {
+                    return Err(SdkError::Invalid(
+                        "two members' devices have this number, so name the person too",
+                    ));
+                }
+            };
             // This public method is a caller's explicit out-of-band verification assertion;
             // its signature identifies the inviter who made that assertion to every peer.
             let record_signed = Signed::sign(
@@ -781,11 +813,11 @@ impl Endpoint {
             {
                 return Ok(false);
             }
-            let device = ctx.inner.device;
+            let own = (ctx.principal()?, ctx.inner.device);
             let published = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .map(|inventory| inventory.statement.declaration.statement)
-                .find(|declaration| declaration.device == device);
+                .find(|declaration| (declaration.member, declaration.device) == own);
             let told = match published {
                 Some(declaration) => runs_at(&declaration, &placement),
                 None => prepared_at(ctx, space, &placement)?,

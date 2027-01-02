@@ -407,14 +407,8 @@ impl WitnessedHeads {
         self.check_positions(old, now)
     }
 
-    /// The caller verified the owner's signed succession. Each set of inclusion proofs
-    /// must still verify under its own origin, with the same signing key and witnesses.
-    pub(crate) fn check_after_succession(&self, old: &Self, now: Timestamp) -> BrokerResult<()> {
-        if old.log_key != self.log_key || old.policy != self.policy {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        self.check_positions(Some(old), now)
-    }
+    /// Every set of positions verifies under its own origin, log key and witnesses. The caller
+    /// checked what leads from the ones of `old` to these.
     pub(crate) fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (kind, current, previous) in [
             (
@@ -619,6 +613,7 @@ pub(crate) struct Journals<P, J> {
     /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
     /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
     pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
+    pub(crate) former: crate::keys::Former,
 }
 
 impl<P, J> Journals<P, J> {
@@ -662,7 +657,14 @@ where
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
             unrepaired: Default::default(),
             pending_e1: std::sync::Mutex::new(BTreeSet::new()),
+            former: Default::default(),
         }
+    }
+
+    /// The key changes of the servers that wrote these stores (§18.4).
+    pub(crate) fn with_former(mut self, former: crate::keys::Former) -> Self {
+        self.former = former;
+        self
     }
 
     /// The current serving mode.

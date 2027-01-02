@@ -1596,6 +1596,37 @@ pub enum OperatorCommand {
         #[arg(long, conflicts_with_all=["space","vote","appointment","agreements","open"])]
         retire: Option<PathBuf>,
     },
+    /// Make a further node of the cluster that took conversations over, in the empty state
+    /// directory that its configuration names.
+    AddNode {
+        /// The new node's configuration, with the same successor number and a [lease].
+        #[arg(long)]
+        config: PathBuf,
+        /// The state directory of the node that the appointment was installed in.
+        #[arg(long)]
+        from: PathBuf,
+        /// That node's audit log, if it lies beside its retained witnessed heads.
+        #[arg(long)]
+        audit: Option<PathBuf>,
+    },
+    /// Take over a space whose server is lost with its stores, from a member's rebuild step. Shows
+    /// what will be missing. Nothing is signed without --accept.
+    Rebuild {
+        #[arg(long)]
+        config: PathBuf,
+        /// The result of the member's rebuild step.
+        #[arg(long)]
+        report: PathBuf,
+        /// The lost server's configuration, if its authority journal can still be read.
+        #[arg(long)]
+        former: Option<PathBuf>,
+        /// The key of the server that answers for the members' organization now, if there is one.
+        #[arg(long)]
+        home: Option<String>,
+        /// Agree to what the command shows, and sign the offer.
+        #[arg(long)]
+        accept: bool,
+    },
     /// Print a file as JSON: its `value`, in which a byte string is `base64:…`, and the `digest`
     /// of the file it was read from.
     Show(OperatorFileArgs),
@@ -5886,6 +5917,46 @@ where
                 Err(_) => Err(LocalRefusal(
                     Outcome::Malformed,
                     Some("Give the JSON result of retire-vote.".into()),
+                )),
+            };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::AddNode {
+                    config,
+                    from,
+                    audit,
+                },
+        } => {
+            let result = rtkd_core::succession::add_node(config, from, audit.as_deref())
+                .await
+                .map_err(LocalRefusal::from);
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::Rebuild {
+                    config,
+                    report: file,
+                    former,
+                    home,
+                    accept,
+                },
+        } => {
+            let result = match carried_files(std::slice::from_ref(file), "appointment") {
+                Ok(files) => rtkd_core::succession::rebuild(
+                    config,
+                    &files[0],
+                    former.as_deref(),
+                    home.as_deref(),
+                    *accept,
+                )
+                .await
+                .map_err(LocalRefusal::from),
+                Err(_) => Err(LocalRefusal(
+                    Outcome::Malformed,
+                    Some("Give the JSON result of the rebuild step of rtk space recover.".into()),
                 )),
             };
             Some((result, "succession"))

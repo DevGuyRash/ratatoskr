@@ -21,7 +21,7 @@ pub(super) fn queue(ctx: &mut Ctx<'_>, log: &AttemptLog) -> Result<()> {
         return Ok(());
     };
     if !log.record_acked
-        || record.statement.executor != ctx.inner.device
+        || !crate::device_rotation::signed_here(ctx, record.statement.executor, record)?
         || !matches!(
             intent.statement.path,
             DisclosurePath::Webhook | DisclosurePath::Bridge(_) | DisclosurePath::Notify(_)

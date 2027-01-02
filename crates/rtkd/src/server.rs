@@ -33,6 +33,7 @@ pub enum Step {
         #[arg(long)]
         config: PathBuf,
         /// The new cluster.seed that the first node's change made. Leave it out on the first node.
+        /// For a cluster that took conversations over it is the new sequencer-N/broker.seed there.
         #[arg(long)]
         cluster_seed: Option<PathBuf>,
         /// Finish publishing the last step without generating more keys.
@@ -221,6 +222,22 @@ pub enum PeerStep {
         #[arg(long)]
         fingerprint: String,
     },
+    /// Reach the server that took over shared spaces after a partner's server was lost. The partner
+    /// stays pinned: its organization is known by the lost server.
+    Replace {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The organization's ID.
+        #[arg(long)]
+        organization: rtk_types::OrgId,
+        /// The replacement's peering file: its address and certificate authority for partners.
+        #[arg(long)]
+        peering: PathBuf,
+        /// The replacement's public key (64 hex digits), as its operator told you over a channel
+        /// that did not carry the file.
+        #[arg(long)]
+        key: String,
+    },
     /// Stop peering after installing a list without this organization on every machine.
     /// Restart each member daemon with that list before restarting this server.
     Remove {
@@ -379,7 +396,7 @@ pub async fn run(step: Step) -> Result<()> {
         } => {
             let file = upkeep::rotate_node(&config, cluster_seed.as_deref(), resume).await?;
             println!(
-                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. Give the change to every independent witness before you start the nodes. Members follow by themselves when they connect.",
+                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. With Raft, name the change in key_changes of this node's entry on each other node. Give it to every independent witness before you start the nodes. Members follow by themselves when they connect.",
                 file.display()
             );
             Ok(())
@@ -666,6 +683,18 @@ async fn peer(step: PeerStep) -> Result<()> {
                 org = partner.broker.anchor.org,
                 dir = dir.display(),
                 operator = layout.operator().display(),
+            );
+        }
+        PeerStep::Replace {
+            dir,
+            organization,
+            peering: file,
+            key,
+        } => {
+            peering::replace_server(&Layout::new(&dir)?, organization, &file, &key)?;
+            println!(
+                "This server will pass requests for the spaces that moved to the replacement of {organization}'s server. It takes no word about people from it.\n\nRestart with rtkd server run --dir {}. Members here take the move themselves, by the votes: they run rtk space successors with --follow and the files the voters send them.",
+                dir.display()
             );
         }
         PeerStep::Remove { dir, organization } => {

@@ -452,6 +452,13 @@ fn apply_notice_payload(
                 annotation.space.as_bytes(),
             )?;
             check_policy_notice(annotation.space, old.as_ref(), policy)?;
+            crate::succession::past::server_changed(
+                ctx.tx,
+                annotation.space,
+                old.as_ref(),
+                policy,
+                annotation.seq,
+            )?;
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
             crate::space::broker_generation_began(

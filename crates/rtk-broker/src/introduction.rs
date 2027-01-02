@@ -334,7 +334,7 @@ where
             _ => error,
         };
 
-        if sequencer != shared.broker_id() {
+        if !shared.keys.is_own_id(&sequencer) {
             let federation = shared.federation.as_ref().ok_or_else(closed)?;
             federation
                 .shared_membership(
@@ -342,7 +342,7 @@ where
                     space,
                     caller,
                     request.recipient,
-                    shared.keys.verifying_key(),
+                    &shared.keys.own_line(),
                 )
                 .await
                 .map_err(uniform)?;

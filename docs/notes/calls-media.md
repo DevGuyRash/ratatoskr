@@ -67,7 +67,7 @@ let pt = ef.validated_decrypt(&dec, &mut replay)?;     // replay: ReplayAttackPr
 
 Checked 2026-12-30 against [RFC 9605](https://www.rfc-editor.org/rfc/rfc9605), [the MLS wrapper](../../crates/rtk-mls/src/group.rs) and [the media implementation](../../crates/rtk-calls/src/keys.rs). The §3 probe used a different exporter and KID layout. For interoperability use this profile.
 
-After each committed epoch, the daemon asks the active group for 32 bytes with label `ratatoskr.sframe.v1` and the RCE encoding of (space ID, epoch as u64, call ID as a byte slice). It sends the zeroizing root and `KeyContext` over authenticated IPC only to a participating device's media process. The context carries the call, space, epoch, local device, sorted MLS device IDs and reserved stream instance.
+After each committed epoch, the daemon asks the active group for 32 bytes with label `ratatoskr.sframe.v1` and the RCE encoding of (space ID, epoch as u64, call ID as a byte slice). It sends the zeroizing root and `KeyContext` over authenticated IPC only to a participating device's media process. The context carries the call, space, epoch, local device, sorted MLS device IDs and reserved stream instance. Where two members have one device ID, the second holder stands under an ID derived from person and device, so each has an ordinal and keys of its own.
 
 The AES-GCM-128/SHA-256 keys use `derive_from` with that root and the KID `(1u64 << 56) | (epoch << 16) | ordinal`. Ordinals start at zero in the full sorted device roster for that epoch. The epoch must fit 40 bits. The receiver checks the complete KID and validates replay before releasing plaintext.
 

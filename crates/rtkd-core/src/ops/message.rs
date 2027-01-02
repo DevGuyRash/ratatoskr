@@ -555,9 +555,11 @@ pub(super) async fn dispatch(
                 None => local.spaces().await.map_err(domain)?,
             };
             for space in spaces {
+                items.extend(super::recovery::waiting(local, space).await?);
                 let asks = local.approval_asks(space).await.map_err(domain)?;
                 items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
                     reply_review: false,
+                    later_changes: false,
                     message: ask.message,
                     requester: ask.requester,
                     operation: ask.request.op,
@@ -587,7 +589,7 @@ pub(super) async fn dispatch(
                     for message in agent.endpoint().reply_reviews().await.map_err(domain)? {
                         if page.space.is_none_or(|space| space == message.space) {
                             items.push(rtk_api::dto::ApprovalAskView {
-                                reply_review: true, message, requester: agent.principal(),
+                                reply_review: true, later_changes: false, message, requester: agent.principal(),
                                 operation: "reply-review".into(),
                                 rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue. To dismiss by deleting your local copy, use rtk burn-own-copy.".into(),
                             });

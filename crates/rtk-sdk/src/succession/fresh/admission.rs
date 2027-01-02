@@ -1,6 +1,7 @@
 //! Ordinary join consent for an agreed successor (PRD §§4.3, 7.7, 18.4).
 //! Policy issuance, invitation and KeyPackage creation are separate durable
 //! transactions. Only the appointed server’s receipt enables activation.
+use super::super::past;
 use super::{ARCHIVE, Archive, Plan, prepared, rules};
 use crate::{
     AuthoritySnapshot, Endpoint, Invitation, JoinDecision, JoinOffer, PolicyStatement,
@@ -26,7 +27,7 @@ struct Opening {
 
 /// The archive binds the principal and the device that actually agreed.
 /// Other devices of that person need their own ordinary admission later.
-pub(super) fn agreed_device(
+pub(in crate::succession) fn agreed_device(
     ctx: &Ctx<'_>,
     id: SpaceId,
     principal: PrincipalId,
@@ -57,6 +58,20 @@ fn authorize_start(ctx: &mut Ctx<'_>, dest: SpaceId, saved: &Archive) -> Result<
     Ok(())
 }
 
+/// The agreed changes from after the common history, where the old server left no stores.
+fn later(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<Vec<past::Later>>> {
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, plan.destination.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let certificate = &saved.certificate;
+    super::agreed_later(
+        &certificate.offer.statement,
+        &certificate.ballots,
+        plan.statement.anchor.seq,
+    )
+}
+
 struct Initial {
     policy: SpacePolicy,
     group: rtk_mls::GroupPolicy,
@@ -74,7 +89,9 @@ fn starting(
     at: Timestamp,
 ) -> Result<Initial> {
     let source = plan.statement.space;
-    let mut rules = rules::derive(ctx, source, plan.statement.anchor.seq, &plan.members)?;
+    let at_agreed = plan.statement.anchor.seq;
+    let later = later(ctx, plan)?;
+    let mut rules = rules::derive(ctx, source, at_agreed, &plan.members, later.as_deref())?;
     if rules.digest()? != plan.rules || root == space::load(ctx.tx, source)?.policy.capability_root
     {
         return Err(Outcome::HeaderMismatch.into());
@@ -199,6 +216,39 @@ pub(crate) fn invited(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
         return Err(Outcome::NotAdmitted.into());
     }
     Ok(true)
+}
+
+/// The partner whose space the group `dest` goes on from, with the server that the group was opened
+/// at. `None` where the own server ordered the space before.
+pub(crate) fn opened_with(
+    ctx: &Ctx<'_>,
+    dest: SpaceId,
+) -> Result<Option<crate::sequencer::Partner>> {
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, dest.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let proposal = saved.certificate.offer.statement.proposal;
+    let Some(partner) = crate::sequencer::partner(ctx.tx, proposal.space)? else {
+        return Ok(None);
+    };
+    let key = crate::server_keys::newest(ctx.tx, proposal.successor)?;
+    Ok(Some(crate::sequencer::Partner { key, ..partner }))
+}
+
+/// The key of the server that vouches for the people of `person`'s org: the own home, or the one the
+/// installed list names for a partner.
+fn home_of(ctx: &Ctx<'_>, person: PrincipalId) -> Result<rtk_crypto::VerifyingKey> {
+    let org = crate::facts::load(ctx.tx, person)?
+        .ok_or(Outcome::PolicyInputStale)?
+        .credential
+        .statement
+        .org;
+    if ctx.identity()?.credential.statement.org == org {
+        return Ok(ctx.inner.trust.broker);
+    }
+    let listed = crate::partner::find(ctx.tx, org)?.ok_or(Outcome::NotAdmitted)?;
+    crate::server_keys::newest(ctx.tx, listed.broker.broker)
 }
 
 fn check_letter(ctx: &Ctx<'_>, plan: &Plan, letter: &Invitation) -> Result<()> {
@@ -452,7 +502,16 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
         crate::facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, plan.organizer, device)?;
     let opening = ready.opening.verify(&issuer)?;
     opening
-        .check_home(&ctx.inner.trust.broker, ready.at)
+        .check_home(
+            &super::super::lost::home_key(
+                ctx,
+                &plan,
+                &saved.certificate,
+                &opening.home,
+                home_of(ctx, plan.organizer)?,
+            )?,
+            ready.at,
+        )
         .map_err(super::refused)?;
     if super::renewal(ctx.tx, dest)?.is_some_and(|prior| &prior != receipt)
         || plan.destination != dest
@@ -491,6 +550,12 @@ fn activate(
         return Ok(dest);
     }
     let (plan, saved) = decision(ctx, &receipt)?;
+    // First what the others know to be deleted, then anything of the new conversation.
+    super::super::lost::apply_deletions(
+        ctx,
+        &saved.certificate.offer.statement,
+        saved.agreements.iter().flat_map(|a| &a.statement.deletions),
+    )?;
     let key = saved.certificate.offer.statement.proposal.successor;
     let source = plan.statement.space;
     let ready = &receipt.statement;
@@ -527,12 +592,15 @@ fn activate(
     let mut pending = rtk_broker::succession::Devices::new();
     let previous = space::shown_roster(ctx, source)?;
     for cert in &previous {
-        if cert.device != device
+        if cert.principal != plan.organizer
             && saved.agreements.iter().any(|a| {
                 a.statement.principal == cert.principal && a.statement.device == cert.device
             })
         {
-            pending.insert(cert.device, (cert.principal, cert.device_key));
+            pending.insert(
+                super::person_device(cert),
+                (cert.principal, cert.device_key),
+            );
         }
     }
     if pending.len() + 1 != plan.members.len() {
@@ -546,10 +614,15 @@ fn activate(
             pending,
         },
     )?;
-    let policy = ctx
-        .tx
-        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
-        .ok_or(Outcome::PolicyInputStale)?;
+    let later = later(ctx, &plan)?;
+    let policy = match &saved.certificate.offer.statement.lost {
+        // The operator opened it from these rules. Everybody checked them against the own copy.
+        Some(lost) => lost.policy.clone(),
+        None => ctx
+            .tx
+            .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
+            .ok_or(Outcome::PolicyInputStale)?,
+    };
     let header = plan
         .initial_header(&policy, &ready.remaining)
         .map_err(super::refused)?;
@@ -558,8 +631,14 @@ fn activate(
     ctx.recovery_start = Some(source);
     crate::outbox::retire_sends(ctx, source)?;
     ctx.recovery_start = Some(dest);
-    let held = crate::andon::held(ctx.tx, source)?;
-
+    let held = match &later {
+        Some(later) => {
+            super::super::lost::apply_deadlines(ctx, source, &past::deadlines(later))?;
+            let at = plan.statement.anchor.seq;
+            rules::derive(ctx, source, at, &plan.members, Some(later))?.andons
+        }
+        None => crate::andon::held(ctx.tx, source)?,
+    };
     ctx.tx.put(
         ACTIVE,
         dest.as_bytes(),
@@ -579,6 +658,7 @@ fn activate(
     match (group, welcome) {
         (Some(group), None) => {
             let sealed = group.policy.generation;
+            crate::sequencer::joined(ctx, dest, opened_with(ctx, dest)?)?;
             space::materialize(ctx, group)?;
             crate::andon::replace(ctx.tx, dest, &held)?;
             space::begin_broker_generation(ctx.tx, dest, header.generation, sealed)?;
@@ -593,7 +673,9 @@ fn activate(
             let group = space::load(ctx.tx, dest)?;
             let members = space::shown_roster(ctx, dest)?;
             if binding(&group.policy, &group.group, group.main_thread)? != expected
-                || !members.iter().any(|c| c.device == ctx.inner.device)
+                || !members
+                    .iter()
+                    .any(|c| c.device_key == ctx.inner.keys().verifying_key())
                 || members.iter().any(|cert| {
                     !previous.contains(cert)
                         || !saved.agreements.iter().any(|a| {
@@ -604,7 +686,7 @@ fn activate(
             {
                 return Err(Outcome::NotAdmitted.into());
             }
-            consume(ctx.tx, dest, members.iter().map(|m| m.device))?;
+            consume(ctx.tx, dest, &members)?;
             // A Welcome cannot drop a stop that was agreed at the cut.
             let now = crate::andon::held(ctx.tx, dest)?;
             if held.iter().any(|(scope, stop)| {
@@ -687,7 +769,7 @@ pub(crate) fn agreed_add(
         && match cert {
             Some(c) => {
                 c.principal == person
-                    && list.pending.get(&c.device) == Some(&(person, c.device_key))
+                    && list.pending.get(&super::person_device(c)) == Some(&(person, c.device_key))
             }
             None => list.pending.values().any(|(p, _)| *p == person),
         })
@@ -697,11 +779,11 @@ pub(crate) fn agreed_add(
 pub(crate) fn consume(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
-    devices: impl Iterator<Item = DeviceId>,
+    admitted: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
     if let Some(mut list) = tx.get::<Admissions>(PENDING, space.as_bytes())? {
-        for device in devices {
-            list.pending.remove(&device);
+        for cert in admitted {
+            list.pending.remove(&super::person_device(cert));
         }
         tx.put(PENDING, space.as_bytes(), &list)?;
     }
@@ -767,7 +849,10 @@ impl Endpoint {
         offer: JoinOffer,
     ) -> Result<crate::Welcome> {
         let dest = offer.invitation.statement.space;
-        if client.successor_space != Some(dest) {
+        let elsewhere = self
+            .run(move |ctx| crate::sequencer::through_home(ctx.tx, dest))
+            .await?;
+        if client.successor_space != (!elsewhere).then_some(dest) {
             return Err(Outcome::Fenced.into());
         }
         let check = offer.clone();

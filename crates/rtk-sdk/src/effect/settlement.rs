@@ -334,7 +334,7 @@ impl EffectRunner {
             return Ok(None);
         };
         let attempt = record.statement.attempt_id;
-        if (record.statement.executor != self.endpoint.device() && log.extension.is_none())
+        if (!self.made_here(&record).await? && log.extension.is_none())
             || self.latest_attempt(space, request).await? != Some(attempt)
         {
             return Ok(None);
@@ -470,12 +470,22 @@ impl EffectRunner {
             return Ok(None);
         };
         match &log.record {
-            Some(record) if record.statement.executor == self.endpoint.device() => {
+            Some(record) if self.made_here(record).await? => {
                 let attempt = record.statement.attempt_id;
                 self.permit_by_key(&log, attempt).await
             }
             _ => Ok(None),
         }
+    }
+
+    async fn made_here(&self, record: &Signed<AttemptRecord>) -> Result<bool> {
+        let record = record.clone();
+        self.endpoint
+            .run(move |ctx| {
+                let executor = record.statement.executor;
+                crate::device_rotation::signed_here(ctx, executor, &record)
+            })
+            .await
     }
 
     pub(super) async fn permit_by_key(
@@ -837,7 +847,7 @@ impl EffectRunner {
                 move |ctx| {
                     let held = crate::request::require(ctx.tx, space, request)?;
                     if !held.claim.is_some_and(|claim| {
-                        claim.device == ctx.inner.device
+                        claim.is_own(ctx)
                             && claim.generation == generation
                             && claim.expires() > ctx.now
                     }) {
@@ -1222,8 +1232,8 @@ fn recorded_response(
     let Some(seq) = record.details_seq else {
         return Ok(None);
     };
-    let executor = record.executor;
-    match details(ctx, space, seq, attempt, executor)? {
+    let signer = crate::facts::signed_by(ctx.tx, record.executor, &outcome)?;
+    match details(ctx, space, seq, attempt, (signer, record.executor))? {
         Details::Answer(_, response) => Ok(Some(response)),
         Details::Unreadable => Ok(None),
         Details::Foreign => Err(Outcome::PolicyDenied.into()),
@@ -1245,7 +1255,7 @@ fn details(
     space: SpaceId,
     seq: rtk_types::Seq,
     attempt: &AttemptRecord,
-    executor: rtk_types::DeviceId,
+    (signer, executor): (Option<rtk_types::PrincipalId>, rtk_types::DeviceId),
 ) -> Result<Details> {
     let Some(message) = crate::receive::message(ctx.tx, space, seq)?.filter(|m| {
         matches!(
@@ -1255,7 +1265,8 @@ fn details(
     }) else {
         return Ok(Details::Unreadable);
     };
-    if message.header.statement.sender_device != executor
+    if Some(message.sender) != signer
+        || message.header.statement.sender_device != executor
         || message.header.statement.audience
             != crate::request::require(ctx.tx, space, attempt.request_id)?.audience()
     {
@@ -1282,28 +1293,32 @@ fn details(
 pub(super) fn sent_answer(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    attempt: &AttemptRecord,
+    attempt: &Signed<AttemptRecord>,
 ) -> Result<Option<(Timestamp, ExternalResponse)>> {
+    let Some(signer) = crate::facts::signed_by(ctx.tx, attempt.statement.executor, attempt)? else {
+        return Ok(None);
+    };
+    let attempt = &attempt.statement;
+    let place = crate::chain::slot(ctx.tx, space, signer, attempt.executor)?;
     let journaled = ctx.tx.exists(
         crate::evidence::OUTCOME,
         &crate::evidence::outcome_key(space, attempt.attempt_id),
     )?;
     let sent: Option<MessageRef> = ctx.tx.get(
         kind::OUTCOME_DETAILS,
-        &details_key(attempt.attempt_id, attempt.executor),
+        &details_key(attempt.attempt_id, place),
     )?;
     let held = crate::request::load(ctx.tx, space, attempt.request_id)?.is_some();
     let Some(sent) = sent.filter(|sent| held && !journaled && sent.space == space) else {
         return Ok(None);
     };
-    Ok(
-        match details(ctx, space, sent.seq, attempt, attempt.executor)? {
-            Details::Answer(at, response) if response != ExternalResponse::none() => {
-                Some((at, response))
-            }
-            _ => None,
-        },
-    )
+    let executor = (Some(signer), attempt.executor);
+    Ok(match details(ctx, space, sent.seq, attempt, executor)? {
+        Details::Answer(at, response) if response != ExternalResponse::none() => {
+            Some((at, response))
+        }
+        _ => None,
+    })
 }
 
 /// A recovery observation never authorizes a retry, closes an original
@@ -1390,7 +1405,7 @@ impl EffectRunner {
         let space = decision.space;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
         let destination = decision.destination.ok_or(Outcome::Fenced)?;
-        if Some(destination) != client.successor_space
+        if client.successor_space != self.endpoint.session_of(destination).await?
             || self.endpoint.archive_holder(space).await? != Some(destination)
         {
             return Err(Outcome::Fenced.into());
@@ -1542,6 +1557,11 @@ impl EffectRunner {
         observed: &Observation,
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let event = EvidenceEvent::Reconciliation(observed.record.clone()).dedup_key()?;
+        let destination = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         let reply = client
             .domain_request(
                 rtk_proto::caps::SIGNATURE_BINDING
@@ -1550,7 +1570,7 @@ impl EffectRunner {
                 rtk_broker::succession::fresh::SETTLE.into(),
                 rtk_broker::succession::fresh::Settlement {
                     source: space,
-                    destination: client.successor_space.ok_or(Outcome::Fenced)?,
+                    destination,
                     agreement: plan
                         .agreement_id()
                         .map_err(|_| SdkError::Outcome(Outcome::Fenced))?,
@@ -1828,8 +1848,13 @@ impl EffectRunner {
     ) -> Result<Signed<rtk_proto::ReconciliationCommit>> {
         let _guard = self.lock(space, request).await;
         let (plan, _) = self.endpoint.appointed_space(space).await?;
+        let holder = self
+            .endpoint
+            .archive_holder(space)
+            .await?
+            .ok_or(Outcome::Fenced)?;
         if self.endpoint.retired_destination(space).await? != Some(plan.destination)
-            || client.successor_space != self.endpoint.archive_holder(space).await?
+            || client.successor_space != self.endpoint.session_of(holder).await?
         {
             return Err(Outcome::Fenced.into());
         }

@@ -11,6 +11,8 @@ mod common;
 mod gifts;
 #[path = "../../rtk-sdk/tests/common/join_runtime.rs"]
 mod join_runtime;
+#[path = "federated_space/moved.rs"]
+mod moved;
 #[path = "federated_space/removals.rs"]
 mod removals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
@@ -1275,7 +1277,7 @@ async fn members_of_two_orgs_talk_at_one_broker() {
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
     let endpoint = &alice.member.endpoint;
-    assert_eq!(endpoint.left_behind_by_succession(space).await.unwrap(), 0);
+    assert_eq!(endpoint.people_behind_partners(space).await.unwrap(), 0);
     world.close([alice, bob]).await;
 }
 
@@ -1337,9 +1339,11 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
-    // Bob's home could not reach a replacement of Alice's server, and she can know that early.
+    // Bob would need his own operator to reach a replacement of this server. Both know that early.
+    let other = &bob.member.endpoint;
+    assert_eq!(other.people_behind_partners(space).await.unwrap(), 1);
     let endpoint = &alice.member.endpoint;
-    assert_eq!(endpoint.left_behind_by_succession(space).await.unwrap(), 1);
+    assert_eq!(endpoint.people_behind_partners(space).await.unwrap(), 1);
     // What the sequencer says of revocations and burns there is as current as at home.
     bob.client.refresh_authority().await.unwrap();
     bob.client.follow_partners().await.unwrap();
@@ -2638,6 +2642,10 @@ async fn colleague_invitation() {
     let host = &alice.member.endpoint;
     let label = host.space_info(space).await.unwrap().label_text;
     assert!(label.contains("Member home broker"), "control: {label}");
+    assert!(
+        label.contains(rtk_sdk::PARTNER_EXPOSURE),
+        "the space itself says who sees what of it: {label}"
+    );
     let invitation = host.invite(space, dora.member.principal).await.unwrap();
     let endpoint = &dora.member.endpoint;
     let decision = endpoint.consider_invitation(invitation).await.unwrap();

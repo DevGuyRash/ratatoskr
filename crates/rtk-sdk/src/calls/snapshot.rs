@@ -88,7 +88,8 @@ pub(crate) fn install(
         },
     )?;
     if let Some(standing) = state.call {
-        let devices: BTreeSet<DeviceId> = group.members.iter().map(|m| m.device).collect();
+        let members = crate::chain::placed(ctx.tx, space, &group.members)?;
+        let devices: BTreeSet<DeviceId> = members.iter().map(|m| m.device).collect();
         if let Some(logging) = &standing.forwarded_by {
             logging
                 .verify(standing.forwarder.ip())
@@ -115,6 +116,7 @@ pub(crate) fn install(
                 recordings: standing.recordings,
                 phones: standing.phones,
                 checked: standing.checked,
+                own: None,
             },
         )?;
     }

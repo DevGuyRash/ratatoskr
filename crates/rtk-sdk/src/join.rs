@@ -69,6 +69,7 @@ const UNREAD: &str = "join-request-unread";
 #[derive(Serialize, Deserialize)]
 struct Unread {
     device: DeviceId,
+    principal: PrincipalId,
     expires: Timestamp,
 }
 /// Remember that such a request came. The broker holds a space to a limited number of them.
@@ -88,6 +89,7 @@ fn note_unread(ctx: &Ctx<'_>, sealed: &SealedJoinRequest) -> Result<()> {
         &request_key(space, sealed.request),
         &Unread {
             device: sealed.sealed.device,
+            principal: sealed.sealed.requester,
             expires,
         },
     )
@@ -111,10 +113,14 @@ pub(crate) fn forget_unread(
     }
     Ok(())
 }
-/// The same for whatever `device` asked, once it is in.
-pub(crate) fn forget_unread_of(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+/// The same for whatever `member` asked, once it is in.
+pub(crate) fn forget_unread_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
     for (key, unread) in ctx.tx.scan::<Unread>(UNREAD, space.as_bytes())? {
-        if unread.device == device {
+        if (unread.principal, unread.device) == (member.principal, member.device) {
             ctx.tx.delete(UNREAD, &key)?;
         }
     }
@@ -159,7 +165,9 @@ fn unread_notice(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Option<Stri
         let (readers, _) = crate::admission_key::readers(ctx, space)?;
         let mut earlier = BTreeSet::new();
         for member in crate::space::roster(ctx, space)? {
-            if readers.contains(&member.device) && member.principal != me {
+            if member.principal != me
+                && readers.contains(&crate::chain::slot_of(ctx.tx, space, &member)?)
+            {
                 earlier.insert(member.principal);
             }
         }
@@ -383,6 +391,12 @@ pub(crate) struct SealedJoinRequest {
     pub request: RequestId,
     pub sealed: crate::EncryptedJoinRequest,
     pub intent: Signed<JoinIntent>,
+}
+impl SealedJoinRequest {
+    /// Whether this device sent it.
+    pub fn is_own(&self, ctx: &Ctx<'_>) -> Result<bool> {
+        Ok((self.sealed.requester, self.sealed.device) == (ctx.principal()?, ctx.inner.device))
+    }
 }
 
 /// A pending request as those who decide it see it. Everything the requester wrote is untrusted
@@ -832,7 +846,7 @@ pub(crate) fn receive_join_notice(
         return Err(Outcome::Malformed.into());
     }
     // This device's own request, from before it came in.
-    if sealed_request.sealed.device == ctx.inner.device {
+    if sealed_request.is_own(ctx)? {
         return Ok(());
     }
     // Whoever cannot read it yet may be asked to decide it before it lapses.

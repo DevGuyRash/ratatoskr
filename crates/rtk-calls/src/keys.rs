@@ -90,8 +90,12 @@ impl EpochKeys {
         if snapshot.epoch != call.epoch() {
             return Err(Error::EpochStale);
         }
-        let mut members: Vec<_> = snapshot.members.iter().map(|m| m.device).collect();
-        members.sort();
+        // The call's roster holds the members by their places: two of them can have one device number,
+        // and with one ordinal they would send under the same keys.
+        let members: Vec<_> = call.roster().iter().copied().collect();
+        if members.len() != snapshot.members.len() {
+            return Err(Error::Malformed);
+        }
         let context = KeyContext {
             call: call.id(),
             space: call.space(),

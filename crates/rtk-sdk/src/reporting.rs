@@ -469,7 +469,7 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result
         ),
     )
 }
-fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
+pub(crate) fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
     crate::facts::require_fresh_in(ctx, policy.space)?;
     // Validate without publishing an unsequenced policy.
     let record = crate::space::load(ctx.tx, policy.space)?;
@@ -625,8 +625,8 @@ fn authenticated(
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
-    let sender = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender =
+        crate::facts::sender(ctx.tx, header)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     // The sender may have rotated its key or left since.
     let key = crate::evidence::historical_signer(ctx, device, header)?;
     let roster = [(

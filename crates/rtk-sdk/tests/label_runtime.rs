@@ -710,7 +710,7 @@ async fn admission_provenance_and_custody_are_real_and_closing_policy_preserves_
     assert_eq!(member.admission, provenance);
     let id = alice
         .endpoint
-        .reattest_admission(space, bob.device)
+        .reattest_admission(space, bob.device, None)
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();

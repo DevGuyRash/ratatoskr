@@ -1,5 +1,4 @@
 //! A holder posts to an existing plain drop box and a member sees it (§13.5).
-pub use crate::support::local_https as holder_trusting;
 use crate::support::{self, Daemon, completed};
 use rtk_api::{dto::*, ops};
 use rtk_links::urls::OpenUrl;

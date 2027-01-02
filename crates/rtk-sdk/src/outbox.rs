@@ -1318,7 +1318,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         // What this device seals to itself is no gift: a bridge's own platform credential.
         let given = secret.envelopes.iter();
         for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
-            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
+            for recipient in crate::space::holders(ctx, compose.space, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
                 crate::probation::require_no_stranger(ctx, recipient)?;
             }
@@ -2912,6 +2912,7 @@ pub(crate) fn for_release(
     let mut declaration = None;
     let mut audit = None;
     let mut parent_proof = None;
+    let mut unproven = false;
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
         None if excerpt_burned(ctx.tx, &entry)? => {
@@ -3032,7 +3033,15 @@ pub(crate) fn for_release(
                         {
                             return Err(Outcome::PolicyInputStale.into());
                         }
+                        // Ask again once the server has said what its replaced key vouched for.
+                        let Some(vouched) =
+                            crate::server_keys::shown_to_others(ctx, &held.annotation)?
+                        else {
+                            unproven = true;
+                            return Ok(None);
+                        };
                         parent_proof = Some(Box::new(rtk_proto::ParentProof {
+                            vouched,
                             header: held.header,
                             annotation: held.annotation,
                         }));
@@ -3048,6 +3057,9 @@ pub(crate) fn for_release(
         )? {
             Ok(event) => audit = event,
             Err(outcome) => refusal = Some(outcome),
+        }
+        if unproven {
+            return Ok(None);
         }
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {

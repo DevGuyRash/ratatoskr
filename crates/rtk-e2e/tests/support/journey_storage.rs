@@ -35,7 +35,8 @@ impl Journals {
             .try_into()
             .unwrap();
         let heads = env.path("heads.rce");
-        let (witnessing, witnesses) = objects::witnesses(env, &seed, &heads).await;
+        let (witnessing, witnesses) =
+            objects::witnesses(env, "small.example/journals", &seed, &heads).await;
         let path = env.path("witnessing.json");
         fs::write(&path, serde_json::to_vec(&witnessing).unwrap()).unwrap();
         let (endpoint, store, server) = rtk_testkit::s3::serve_s3(

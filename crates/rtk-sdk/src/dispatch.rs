@@ -699,7 +699,8 @@ pub(crate) fn roster(
         if let Ok(set) = facts.device_set_with_trust(tx, now, trust) {
             for device in set.active_devices().collect::<Vec<_>>() {
                 if let Some(entry) = set.device(device) {
-                    roster.insert(
+                    rtk_retention::integrity::enroll(
+                        &mut roster,
                         device,
                         DeviceAuthority {
                             principal,
@@ -817,7 +818,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
     // What that means for an effect outside, the device of whoever asked knows ([`crate::request::became`]).
     let own = held
         .claim
-        .filter(|claim| claim.device == ctx.inner.device && claim.expires() > ctx.now);
+        .filter(|claim| claim.is_own(ctx) && claim.expires() > ctx.now);
     let ended = match own {
         Some(claim) => {
             let result = rtk_proto::ResultPayload {
@@ -2239,7 +2240,7 @@ fn evaluate_gate(
 /// Queue a receipt for the broker.
 pub(crate) fn queue_receipt(ctx: &Ctx<'_>, receipt: Signed<rtk_proto::Receipt>) -> Result<()> {
     let id = rtk_proto::tagged_digest("ratatoskr.sdk.receipt-out", &receipt)?;
-    crate::activation::keep_receipt(ctx.tx, &receipt)?;
+    crate::activation::keep_receipt(ctx, &receipt)?;
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
 
@@ -2605,9 +2606,7 @@ impl Endpoint {
             {
                 return Ok(Err(error.outcome()));
             }
-            if request
-                .claim
-                .is_some_and(|claim| claim.device == ctx.inner.device)
+            if request.claim.is_some_and(|claim| claim.is_own(ctx))
                 && let Err(outcome) = still_claims(ctx, &record)?
             {
                 return Ok(Err(outcome));

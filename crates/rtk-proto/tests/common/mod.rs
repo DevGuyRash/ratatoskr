@@ -568,6 +568,7 @@ pub fn checkpoint() -> Checkpoint {
     Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(42),
         chain_heads: vec![ChainHead {

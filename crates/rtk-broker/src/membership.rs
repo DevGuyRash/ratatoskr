@@ -32,6 +32,9 @@ pub(crate) struct Change {
     pub(crate) departed: BTreeMap<DeviceId, Departure>,
     /// Older stays that the roster has no more room for. They are kept beside it.
     pub(crate) moved: Vec<(DeviceId, Departure)>,
+    /// Who held the number of an added device first ([`Roster::first_holders`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) first_holders: BTreeMap<DeviceId, rtk_types::PrincipalId>,
 }
 
 impl Change {
@@ -43,6 +46,7 @@ impl Change {
         for (device, _) in &self.moved {
             roster.departed.remove(device);
         }
+        roster.first_holders.extend(&self.first_holders);
         for (device, entry) in &self.members {
             roster.members.insert(*device, entry.clone());
         }
@@ -83,7 +87,7 @@ impl Creator {
         let roster = Roster {
             epoch: self.epoch,
             members: BTreeMap::from([(self.device, self.entry)]),
-            departed: BTreeMap::new(),
+            ..Roster::default()
         };
         state.epoch = self.epoch;
         state.roster_version = state.roster_version.saturating_add(1);

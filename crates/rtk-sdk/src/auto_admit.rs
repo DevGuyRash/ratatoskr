@@ -123,7 +123,7 @@ pub(crate) fn judge_request(
     // Another device of a member may ask to come in as well.
     let inside = space::roster(ctx, record.space)?
         .iter()
-        .any(|member| member.device == asked.device);
+        .any(|member| (member.principal, member.device) == (requester, asked.device));
     if inside || record.policy.policy.join_mode == rtk_proto::JoinMode::InviteOnly {
         return Err(Outcome::NotAdmitted.into());
     }
