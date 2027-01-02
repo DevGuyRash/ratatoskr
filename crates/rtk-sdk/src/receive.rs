@@ -1898,7 +1898,7 @@ pub(crate) fn retry_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 /// ([`crate::store::missing`]) or one that fails its integrity check
 /// ([`crate::store::corrupt`]), and a local invariant that fails ([`SdkError::Invalid`]); a
 /// decoding error of wire input is the item's.
-pub(crate) fn item_error(error: &SdkError) -> bool {
+pub fn item_error(error: &SdkError) -> bool {
     !matches!(
         error,
         SdkError::Store(_)

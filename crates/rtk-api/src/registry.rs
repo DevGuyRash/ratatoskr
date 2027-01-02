@@ -1082,6 +1082,7 @@ catalogue! {
     BridgeDetach: "bridge.detach", 3, RegistrationRequest => BridgeDetached, Registration, false, "Detach a bridge journal-first: one of your own, or any as a space administrator. The bridge is also taken out of the space, and the reply says if it is still in it.";
     BridgeList: "bridge.list", 4, PageRequest => Page<BridgeView>, Read, false, "List visible bridge attachments and plaintext recipients, and your own that ended without being detached.";
     BridgeLink: "bridge.link", 3, BridgeLinkRequest => ProposalView, Identity, false, "Prepare a two-sided platform-account-linking ceremony.";
+    BridgeUnlink: "bridge.unlink", 1, BridgeUnlinkRequest => Empty, Identity, false, "End your platform account link or one made in a space you administer.";
     BridgeConfirm: "bridge.confirm", 3, ConfirmRequest => Committed, Identity, false, "Confirm a bridge-proposed operation on the principal's enrolled device.";
     BridgeProposals: "bridge.proposals", 1, PageRequest => Page<BridgeProposalView>, Read, false, "List operations platform users proposed that wait for the caller's confirmation.";
     ContactSet: "contact.set", 1, ContactRequest => ContactView, Write, false, "Name a principal in the caller's own contact list, or forget the name.";

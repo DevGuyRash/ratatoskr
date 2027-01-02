@@ -210,6 +210,11 @@
   "bridge.detach": {
     "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "bridge.unlink": {
+    "platform_account": "",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "registration": "registration:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "bridge.link": {
     "code": null,
     "confirmation": null,

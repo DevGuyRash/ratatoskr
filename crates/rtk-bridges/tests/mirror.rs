@@ -42,6 +42,11 @@ async fn an_opted_in_authors_message_is_posted_once_with_its_disclosure_journale
     let registration = s.adopted().await;
     s.bob_opts_in().await;
     s.says(&s.bob, &s.b, "release notes are ready").await;
+    rtk_env::failpoints::set("locator.create", rtk_env::failpoints::Action::Error);
+    let stalled = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("locator.create");
+    assert!(stalled.unwrap().deferred.is_some());
+    assert!(s.texts().is_empty());
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(
         report,
@@ -1556,6 +1561,18 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
         .unwrap();
     let until = bob.now().saturating_add(DurationMs::from_mins(2));
     compose.attachments.push(file.expire_at(until).unwrap());
+    let permanent = bob
+        .prepare_attachment(
+            s.space,
+            std::io::Cursor::new(b"keep".to_vec()),
+            "keep.txt".into(),
+            "text/plain".into(),
+            1024,
+            s.b.as_ref(),
+        )
+        .await
+        .unwrap();
+    compose.attachments.push(permanent);
     let sent = bob.send(compose).await.unwrap();
     s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
     let message = bob.sent_ref(sent).await.unwrap();
@@ -1572,6 +1589,11 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
             .as_slice(),
         bytes.as_bytes()
     );
+    rtk_env::failpoints::set("bridge.mirror.file", rtk_env::failpoints::Action::Error);
+    let stalled = s.bridge.mirror_pass(&registration).await;
+    rtk_env::failpoints::remove("bridge.mirror.file");
+    assert!(stalled.unwrap().deferred.is_some());
+    assert!(s.texts().is_empty());
     rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
     let first = s.bridge.mirror_pass(&registration).await;
     rtk_env::failpoints::remove("executor.pb2");

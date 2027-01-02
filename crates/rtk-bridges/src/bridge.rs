@@ -170,7 +170,7 @@ impl<T> Bridge<T> {
         Ok(destination)
     }
     pub fn identities(&self) -> Identities {
-        Identities::new(self.store.clone())
+        Identities::new(self.store.clone()).at(&self.endpoint)
     }
     pub fn endpoint(&self) -> &Endpoint {
         &self.endpoint
@@ -348,9 +348,13 @@ impl<T> Bridge<T> {
         }
         // Adoption is a resumable transition: a registration this bridge already persisted is
         // remembered if a crash lost that, and its readiness is finished by the pending pass.
-        if Registration::open(self.store.clone(), id).await.is_ok() {
-            retry(self.remember(id).await)?;
-            return Ok(None);
+        match Registration::open(self.store.clone(), id).await {
+            Ok(_) => {
+                retry(self.remember(id).await)?;
+                return Ok(None);
+            }
+            Err(Error(Outcome::NotFound)) => {}
+            Err(_) => return Err(Outcome::JournalUnavailable.into()),
         }
         let now = self.clock.now();
         let attacher = (held.attachment.attacher, held.device);
@@ -393,10 +397,18 @@ impl<T> Bridge<T> {
         }
         // One conversation is mirrored into one space at a time.
         for existing in self.attachments().await? {
-            if let Ok(registration) = Registration::open(self.store.clone(), existing).await
-                && registration.is_live(now).await
+            let registration = retry(self.registration(existing).await)?;
+            if registration.config().space == space
+                || retry(registration.is_pair().await)?
+                || retry(registration.ended(now).await)?
             {
-                return refuse(Outcome::Overloaded);
+                continue;
+            }
+            retry(self.sync(&registration).await)?;
+            if !retry(registration.ended(now).await)? {
+                // A different group's reader still owns the conversation. Retry this
+                // announcement when it lets go, without advancing the scan.
+                return Err(Outcome::Overloaded.into());
             }
         }
         // Relay-sealed mail needs the attacher's certificate; it is checked against the
@@ -413,6 +425,7 @@ impl<T> Bridge<T> {
         self.store
             .put(key("standing-grant", &id)?, approved.reach_bound)
             .await?;
+        retry(self.store.put(key("mirror-begun", &id)?, held.begun).await)?;
         self.store.put(key("adopted-at", &id)?, now).await?;
         let registration = match Registration::adopt(
             &declaration,
@@ -549,7 +562,7 @@ impl<T> Bridge<T> {
             .await
             .map_err(mapped)?;
         boundary("bridge.ready.accepted")?;
-        self.store.put(key("bridge-ready", &config.id)?, true).await
+        self.begin_mirroring(registration).await
     }
 
     /// Whether this bridge may act for `registration` now: it is live, declared to the space, and
@@ -990,6 +1003,17 @@ fn declaration_mode_relay(declaration: &Declaration) -> bool {
     )
 }
 
+/// Only a closed pair or a removal frees the conversation for replacement.
+/// A publication interrupted before the initial offer can still be completed.
+pub(crate) async fn pair_stands(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
+    use rtk_sdk::SpaceState;
+    match endpoint.space_info(space).await.map_err(read_error)?.state {
+        SpaceState::Active | SpaceState::PendingPublication => Ok(true),
+        SpaceState::Removed | SpaceState::Closed => Ok(false),
+        _ => Err(Outcome::PolicyInputStale.into()),
+    }
+}
+
 /// Whether `registration` may still carry anything, asked on every pass and again right before each
 /// post. An attachment stands while the space's state says so, the device that made it is its
 /// attacher's, and neither the authority journal nor a revocation has ended it (PRD §4.7, §17.6,
@@ -1003,10 +1027,7 @@ pub(crate) async fn stands(
     if registration.is_pair().await? {
         // A bridged pair has no administrator to detach it: it ends when the bridge is no longer a
         // live party of the locked space.
-        return Ok(endpoint
-            .space_info(config.space)
-            .await
-            .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Active));
+        return pair_stands(endpoint, config.space).await;
     }
     if !endpoint
         .attachment_stands(config.space, config.id)
@@ -1043,11 +1064,28 @@ pub async fn journal_ended(
     Ok(status.removed || status.registrant != attacher)
 }
 
+/// A local fault says nothing about the item. Preserve a more specific retry
+/// outcome when the SDK has one, before losing the SDK error type.
+pub(crate) fn read_error(error: rtk_sdk::SdkError) -> Error {
+    use rtk_types::HasOutcome;
+    let outcome = error.outcome();
+    if rtk_sdk::item_error(&error) || transient(&outcome) {
+        Error(outcome)
+    } else {
+        Error(Outcome::TargetUnavailable)
+    }
+}
+
 /// Faults that say nothing about the declaration or message itself: a later pass retries.
 pub fn transient(outcome: &Outcome) -> bool {
     matches!(
         outcome,
         Outcome::JournalUnavailable
+            | Outcome::EpochStale
+            | Outcome::VerificationStale
+            | Outcome::OfflineStale
+            | Outcome::Fenced
+            | Outcome::QuoteHiddenSyncRequired
             | Outcome::TargetUnavailable
             | Outcome::DurablyQueued
             | Outcome::TimedOut

@@ -148,7 +148,11 @@ impl Gateway {
     /// last told something else, told it under an older policy, or told it long ago. One space's
     /// refusal does not hold up the others; the first is returned.
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
-        let mut queued = self.declarations.lock().await;
+        // A delegate is announcing a change. Reconcile on the next feed turn
+        // instead of waiting behind its broker acknowledgment.
+        let Ok(mut queued) = self.declarations.try_lock() else {
+            return Ok(());
+        };
         let registrations = self.auth.registrations().await?;
         let host = self.endpoint.broker_operating_parties().await?;
         let mut failure = None;
@@ -174,6 +178,18 @@ impl Gateway {
             return Err(Outcome::UnsupportedForReachClass.into());
         }
         let mut queued = self.declarations.lock().await;
+        let check = rtk_sdk::services::policy::CapabilityToken::from_bytes(token.to_bytes())
+            .map_err(|e| Error::from(e.outcome()))?;
+        if let Err(error) = self.auth.registration(delegate.clone(), check, false).await {
+            use rtk_sdk::services::env::log::{Step, note};
+            note!(
+                Refused,
+                Step::Gateway,
+                "delegate cannot be announced",
+                outcome = error.outcome
+            );
+            return Err(error);
+        }
         let mut registrations = self.auth.registrations().await?;
         registrations.push(delegate.clone());
         let host = self.endpoint.broker_operating_parties().await?;
@@ -272,7 +288,7 @@ impl Gateway {
         let joined = self.spaces().await?;
         let served: BTreeSet<_> = self
             .auth
-            .registrations()
+            .registered(false)
             .await?
             .into_iter()
             .map(|delegate| delegate.space)

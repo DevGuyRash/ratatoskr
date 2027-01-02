@@ -325,7 +325,17 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
             Ok(r) => r,
             Err(e) => return failure(e.outcome),
         };
+        let room_post = matches!(
+            &request,
+            Request::MatrixRelay {
+                action: Relay::Post { only: None, .. },
+                ..
+            }
+        );
         match self.use_bound(handle, request, Some(permit)).await {
+            // The custodian has not posted or uploaded anything. The next
+            // plan must check membership, device pins and consent again.
+            Ok((409, _)) if room_post => failure(Outcome::VerificationStale),
             Ok((status, body)) => {
                 let response = ExternalResponse {
                     status: Some(status),

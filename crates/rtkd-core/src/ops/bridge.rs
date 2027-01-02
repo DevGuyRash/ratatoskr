@@ -289,6 +289,7 @@ pub(crate) mod enabled {
             operator: attachment.operator,
             infrastructure: attachment.infrastructure,
             state,
+            held: None,
             withdrawn: None,
         })
     }
@@ -541,6 +542,7 @@ pub(crate) mod enabled {
                 detach(operation, input.registration, &context, &runtime, changes).await
             }
             Request::BridgeList(page) => list(operation, page, &context, &runtime).await,
+            Request::BridgeUnlink(input) => unlink(operation, input, &runtime).await,
             Request::BridgeLink(input) => link(operation, input, &runtime).await,
             Request::BridgeProposals(page) => proposals(operation, page, &context, &runtime).await,
             Request::BridgeConfirm(input) => confirm(operation, input, &context, &runtime).await,
@@ -1064,6 +1066,38 @@ pub(crate) mod enabled {
                 None => items.push(own),
             }
         }
+        for item in &mut items {
+            if item.platform == Platform::Matrix
+                && item.mode == rtk_proto::BridgeMode::RelaySealed
+                && item.state == BridgeState::Joined
+            {
+                let records = rtk_bridges::dialogue::read_all(
+                    runtime.endpoint(),
+                    item.space,
+                    rtk_types::Seq(0),
+                )
+                .await
+                .map_err(domain)?;
+                let held =
+                    records
+                        .into_iter()
+                        .rev()
+                        .find_map(|(record, dialogue)| match dialogue {
+                            Some(rtk_bridges::dialogue::Dialogue::MatrixHold {
+                                registration,
+                                held,
+                            }) if registration == item.registration
+                                && record.sender == item.principal =>
+                            {
+                                Some(held)
+                            }
+                            _ => None,
+                        });
+                if held == Some(true) {
+                    item.held = Some("Posts are waiting because a Matrix room member or device is missing a verified key or its key changed. Ask the bridge operator to verify device fingerprints independently and update the pins, or remove the unverified device or member. The bridge retries automatically.".into());
+                }
+            }
+        }
         Ok(items)
     }
 
@@ -1090,6 +1124,48 @@ pub(crate) mod enabled {
             workspace: workspace.into(),
             user: user.into(),
         })
+    }
+
+    async fn unlink(
+        operation: OperationId,
+        input: rtk_api::dto::BridgeUnlinkRequest,
+        runtime: &EndpointRuntime,
+    ) -> Result<Value> {
+        let attachment = find(runtime, input.registration).await?;
+        let account = account(&attachment, &input.platform_account)?;
+        let endpoint = runtime.endpoint();
+        let client = runtime.sequencer().await?;
+        let sent = principal::unlink(
+            endpoint,
+            &client,
+            attachment.space,
+            input.registration,
+            account,
+            input.principal,
+        )
+        .await
+        .map_err(domain)?;
+        let answer = wait(|| async {
+            principal::link_result(endpoint, attachment.space, attachment.principal, sent)
+                .await
+                .map_err(domain)
+        })
+        .await?;
+        match answer {
+            Some(None) => crate::api::completed(operation, rtk_api::dto::Empty {}),
+            Some(Some(outcome)) => crate::api::reported(
+                operation,
+                outcome,
+                None,
+                Some("the bridge refused to end that account link"),
+            ),
+            None => crate::api::reported(
+                operation,
+                Outcome::TargetUnavailable,
+                None,
+                Some("the bridge has not answered the unlink request yet"),
+            ),
+        }
     }
 
     async fn link(
@@ -1389,11 +1465,12 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let mut found = Vec::new();
         for view in visible(runtime, only).await? {
-            let held = principal::operation_proposals(
+            let held = principal::operation_proposals_for(
                 runtime.endpoint(),
                 &store,
                 view.space,
                 view.principal,
+                Some(view.registration),
             )
             .await
             .map_err(domain)?;

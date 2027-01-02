@@ -178,6 +178,23 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         seen.then_some(())
     })
     .await;
+    let fault = format!("endpoint.describe.{pair}");
+    rtk_env::failpoints::set(&fault, rtk_env::failpoints::Action::Error);
+    let failed = s.bridge.sync(&pair_registration).await;
+    let restarted = s
+        .bridge
+        .start_talking(
+            &registration,
+            dan(),
+            s.bob.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            false,
+        )
+        .await;
+    rtk_env::failpoints::remove(&fault);
+    assert!(failed.is_err());
+    assert!(restarted.is_err());
+    assert!(pair_registration.is_live(s.world.pki.now()).await);
     writes_to_dan(&s, &pair_registration, "hello Dan").await;
     // Everything said there names both readers, the counterpart's own words too, and nothing said
     // in the mirrored space does.

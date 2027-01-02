@@ -1045,7 +1045,7 @@ async fn dispatch_scoped(
         }
         WebhookRegister | WebhookGet | WebhookList | WebhookRemove | WebhookVerify
         | WebhookRotate | WebhookRedrive | BridgeAttach | BridgeDetach | BridgeList
-        | BridgeLink | BridgeProposals | BridgeConfirm | DirectorySearch => {
+        | BridgeLink | BridgeUnlink | BridgeProposals | BridgeConfirm | DirectorySearch => {
             apart(move || integration::dispatch(operation, request, context))
         }
         ContactSet | ContactList => apart(move || notify::contacts(operation, request, context)),
