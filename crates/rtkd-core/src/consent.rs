@@ -669,8 +669,10 @@ pub(crate) async fn review(
                 "It is approved on the device that holds the controller key, and not here. Give `rtkd device sign --state-dir DIRECTORY` there this line:\n{next}\nSave what it prints after your confirmation, bring it here, and run `rtk consent replace --args @FILE`."
             )
         } else {
-            "It is your own review of your own version, made on a machine your agents share."
-                .to_owned()
+            format!(
+                "It is your own review of your own version, made on a machine your agents share. {}",
+                crate::ceremony::SHARED_MEANS
+            )
         };
         let now = endpoint.now();
         let timing = match &shown.review {
