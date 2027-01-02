@@ -178,7 +178,7 @@ pub async fn run_managed(path: &Path) -> Result<()> {
 
 /// Only the installed service account uses the supervisor's channel. No file
 /// or command argument selects a custodian class (§17.5).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 fn installed_state() -> Result<&'static Path> {
     use rtk_sdk::services::ipc;
     let uid = ipc::current_user_id();
@@ -194,12 +194,17 @@ fn installed_state() -> Result<&'static Path> {
 
 /// Public recipient keys and conformance digest to be certified by the organization.
 /// This alone makes no class claim. The gateway checks publication at startup.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub async fn installed_evidence() -> Result<serde_json::Value> {
     evidence(installed_state()?).await
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) async fn evidence(state: &Path) -> Result<serde_json::Value> {
     use rtk_sdk::services::custodian::protocol::GateCall;
     let reply =
@@ -209,7 +214,7 @@ pub(crate) async fn evidence(state: &Path) -> Result<serde_json::Value> {
     Ok(serde_json::json!([reply.identity, digest]))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub async fn installed() -> Result<()> {
     let state = installed_state()?;
     #[cfg(target_os = "macos")]
@@ -220,7 +225,12 @@ pub async fn installed() -> Result<()> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) async fn run_installed(state: &Path, channel: &Path) -> Result<()> {
     let path = state.join("gateway.json");
     if !path.try_exists().map_err(|_| Outcome::Failed)? {

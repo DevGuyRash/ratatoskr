@@ -174,6 +174,8 @@ winapi-util = { version = "0.1.11", default-features = false }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 win-custody = { version = "=0.1.7", default-features = false }
 widestring = { version = "1.2.1", default-features = false, features = ["alloc"] }
+# FreeBSD only: entering capability mode without unsafe code of our own (§17.5).
+capsicum = { version = "0.4.5", default-features = false }
 nix = { version = "0.31", default-features = false, features = ["user", "socket"] }
 rustix = { version = "1.1.5", default-features = false, features = ["std", "net"] }
 clap = { version = "4", default-features = false, features = ["std", "derive", "env", "help", "usage", "error-context"] }

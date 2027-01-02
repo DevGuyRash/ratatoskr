@@ -65,7 +65,7 @@ oidc = ["dep:rustls-webpki", "dep:der"]
 webauthn = ["dep:passkey-auth", "dep:data-encoding", "dep:url", "dep:ciborium"]
 
 [target.'cfg(unix)'.dependencies]
-nix.workspace = true
+nix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-dpapi.workspace = true

@@ -131,7 +131,8 @@ windows-service.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "freebsd")'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+capsicum.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["mount", "sched", "term"] }

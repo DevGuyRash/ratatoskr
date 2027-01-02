@@ -20,9 +20,8 @@ use std::path::Path;
 const MARKER: &str = "successor.wanted";
 const KEYS: &str = "keys.rce";
 
-fn ask(directory: &Path) -> Result<()> {
-    std::fs::File::create(directory.join(MARKER))?.sync_all()?;
-    Ok(rtk_crypto::private_fs::sync_directory(directory)?)
+fn ask(directory: &super::room::Kept) -> Result<()> {
+    directory.replace(MARKER, &[])
 }
 
 /// Make room for a new custodian if somebody asked for one.
@@ -87,7 +86,7 @@ pub async fn succeed(state: &Path, discard: bool) -> Result<()> {
         Err(error) => return Err(error),
     };
     if discard {
-        ask(&directory)?;
+        ask(&super::room::Kept::open(&directory)?)?;
     }
     show(held.as_deref(), discard, "start the daemon again")
 }

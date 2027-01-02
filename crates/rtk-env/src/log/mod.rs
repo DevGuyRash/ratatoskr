@@ -50,7 +50,7 @@ pub use crate::note;
 #[doc(hidden)]
 pub use fields::{__write_note, Form};
 mod files;
-pub use files::{Files, Filter, LEVELS, human, read, select};
+pub use files::{Files, Filter, LEVELS, human, next_segment as segment, read, select};
 use rtk_types::{AttemptId, HasOutcome, MessageRef, Outcome, RequestId};
 use serde::Serialize;
 use std::{

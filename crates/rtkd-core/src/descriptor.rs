@@ -1,41 +1,50 @@
 //! Transfer one descriptor between trusted local processes, without raw-FD ownership: the
 //! namespace-bound proxy listener, and the confined tool's output socket, which only the
 //! custodian's session reads (§17.5: the endpoint never receives a secret value).
+#[cfg(target_os = "linux")]
 use crate::{Error, Result};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags};
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
 use std::{
-    io::{IoSlice, IoSliceMut},
+    io::{self, IoSlice, IoSliceMut},
     mem::MaybeUninit,
-    net::TcpListener,
     os::fd::{AsFd, BorrowedFd, OwnedFd},
 };
 
+#[cfg(target_os = "linux")]
+use std::net::TcpListener;
+
+#[cfg(target_os = "linux")]
 const LISTENER: u8 = b'L';
-#[cfg(feature = "egress-proxy")]
+#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 const OUTPUT: u8 = b'O';
 
-fn send_fd(socket: impl AsFd, descriptor: BorrowedFd<'_>, tag: u8) -> Result<()> {
+/// Send one descriptor and what it is, in one byte.
+pub(crate) fn send_tagged(
+    socket: impl AsFd,
+    descriptor: BorrowedFd<'_>,
+    tag: u8,
+) -> io::Result<()> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut space);
     let fds = [descriptor];
     if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
-        return Err(Error::malformed("descriptor bounds"));
+        return Err(io::ErrorKind::InvalidInput.into());
     }
     let sent = rustix::net::sendmsg(
         socket,
         &[IoSlice::new(&[tag])],
         &mut control,
         SendFlags::NOSIGNAL,
-    )
-    .map_err(|_| Error::malformed("descriptor send"))?;
+    )?;
     if sent != 1 {
-        return Err(Error::malformed("descriptor send"));
+        return Err(io::ErrorKind::WriteZero.into());
     }
     Ok(())
 }
 
-fn receive_fd(socket: impl AsFd, tag: u8) -> Result<OwnedFd> {
+/// Receive one descriptor that was sent as `tag`. `UnexpectedEof` says that the other end is gone.
+pub(crate) fn receive_tagged(socket: impl AsFd, tag: u8) -> io::Result<OwnedFd> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut received_tag = [0];
@@ -43,37 +52,45 @@ fn receive_fd(socket: impl AsFd, tag: u8) -> Result<OwnedFd> {
         socket,
         &mut [IoSliceMut::new(&mut received_tag)],
         &mut control,
+        // Elsewhere the descriptor is closed for new programs right after it came.
+        #[cfg(target_os = "linux")]
         RecvFlags::CMSG_CLOEXEC,
-    )
-    .map_err(|_| Error::malformed("descriptor receive"))?;
-    if received.bytes != 1
-        || received.flags.contains(rustix::net::ReturnFlags::CTRUNC)
-        || received_tag != [tag]
-    {
-        return Err(Error::malformed("descriptor bounds"));
+        #[cfg(not(target_os = "linux"))]
+        RecvFlags::empty(),
+    )?;
+    if received.bytes == 0 {
+        return Err(io::ErrorKind::UnexpectedEof.into());
     }
+    let wrong = || io::Error::from(io::ErrorKind::InvalidData);
     let mut descriptor = None;
     for message in control.drain() {
         let RecvAncillaryMessage::ScmRights(fds) = message else {
-            return Err(Error::malformed("descriptor type"));
+            return Err(wrong());
         };
         for fd in fds {
+            #[cfg(not(target_os = "linux"))]
+            rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
             if descriptor.replace(fd).is_some() {
-                return Err(Error::malformed("multiple descriptors"));
+                return Err(wrong());
             }
         }
     }
-    descriptor.ok_or_else(|| Error::malformed("missing descriptor"))
+    if received.flags.contains(rustix::net::ReturnFlags::CTRUNC) || received_tag != [tag] {
+        return Err(wrong());
+    }
+    descriptor.ok_or_else(wrong)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn send(socket: impl AsFd, listener: &TcpListener) -> Result<()> {
-    send_fd(socket, listener.as_fd(), LISTENER)
+    Ok(send_tagged(socket, listener.as_fd(), LISTENER)?)
 }
 
+#[cfg(target_os = "linux")]
 /// Receive the loopback listener a confined program's launcher made in the program's own network
 /// namespace.
 pub(crate) fn receive(socket: impl AsFd) -> Result<TcpListener> {
-    let listener = TcpListener::from(receive_fd(socket, LISTENER)?);
+    let listener = TcpListener::from(receive_tagged(socket, LISTENER)?);
     if !listener.local_addr()?.ip().is_loopback() {
         return Err(Error::denied("proxy listener must be loopback"));
     }
@@ -82,18 +99,18 @@ pub(crate) fn receive(socket: impl AsFd) -> Result<TcpListener> {
 }
 
 /// Hand the confined tool's output socket to the custodian's pass-through session.
-#[cfg(feature = "egress-proxy")]
+#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) fn send_output(
     socket: impl AsFd,
     output: &std::os::unix::net::UnixStream,
 ) -> Result<()> {
-    send_fd(socket, output.as_fd(), OUTPUT)
+    Ok(send_tagged(socket, output.as_fd(), OUTPUT)?)
 }
 
 /// Receive the confined tool's output socket in the custodian's pass-through session.
-#[cfg(feature = "egress-proxy")]
+#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
 pub(crate) fn receive_output(socket: impl AsFd) -> Result<std::os::unix::net::UnixStream> {
-    let output = std::os::unix::net::UnixStream::from(receive_fd(socket, OUTPUT)?);
+    let output = std::os::unix::net::UnixStream::from(receive_tagged(socket, OUTPUT)?);
     output.set_nonblocking(true)?;
     Ok(output)
 }

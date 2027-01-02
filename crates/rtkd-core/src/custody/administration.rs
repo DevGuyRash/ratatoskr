@@ -14,10 +14,7 @@ use rtk_ipc::AuthenticatedStream;
 use rtk_proto::{CustodyBackup, Signed};
 use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Read, Write},
-    sync::Mutex,
-};
+use std::{io::Read, sync::Mutex};
 use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
@@ -46,8 +43,13 @@ struct Pin {
     key: X25519Public,
 }
 
+/// The file [`Pin`] is kept in.
+const SIGNER: &str = "backup-signer.rce";
+
 pub(super) struct Administered {
     pub service: Service,
+    /// The custodian's own directory.
+    pub kept: super::room::Kept,
     pub updating: Mutex<()>,
 }
 
@@ -59,22 +61,14 @@ impl Administered {
     }
 
     fn read(&self) -> Result<Option<Pin>> {
-        match std::fs::read(self.service.custodian_state().join("backup-signer.rce")) {
-            Ok(bytes) => decode(&bytes).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.kept
+            .read(SIGNER)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
     }
 
     fn save(&self, pin: &Pin) -> Result<()> {
-        let directory = self.service.custodian_state();
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
-        file.write_all(&encode(pin)?)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join("backup-signer.rce"))
-            .map_err(|e| e.error)?;
-        rtk_crypto::private_fs::sync_directory(directory)?;
-        Ok(())
+        self.kept.replace(SIGNER, &encode(pin)?)
     }
 
     fn compare(&self, signer: VerifyingKey, binding: Signed<BackupKeyBinding>) -> Result<()> {

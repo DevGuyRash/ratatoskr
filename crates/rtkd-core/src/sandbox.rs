@@ -6,6 +6,7 @@
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
+#[cfg(target_os = "linux")]
 use rtk_env::log::{Step, note};
 #[cfg(target_os = "linux")]
 use rtk_types::HasOutcome;
@@ -16,7 +17,7 @@ use std::{collections::BTreeMap, path::PathBuf};
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod guest;
 #[cfg(target_os = "freebsd")]
-mod jail;
+pub mod jail;
 #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
 pub mod launcher;
 #[cfg(any(unix, windows))]

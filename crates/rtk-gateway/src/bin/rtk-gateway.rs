@@ -90,9 +90,9 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
             rtk_sdk::services::env::build_description("rtk-gateway", env!("CARGO_PKG_VERSION"))
         ),
         ["notices"] => println!("{}", rtk_sdk::services::env::notices()),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         ["installed-evidence"] => println!("{}", launch::installed_evidence().await?),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
         ["installed"] => launch::installed().await?,
         #[cfg(windows)]
         ["installed", state] => rtk_gateway::windows_service::run(Path::new(state)).await?,

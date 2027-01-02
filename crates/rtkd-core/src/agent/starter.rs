@@ -564,6 +564,12 @@ impl Reach {
     }
 }
 
+/// The workspaces of the administrator's list. The endpoint itself reports a list that cannot be read.
+#[cfg(target_os = "freebsd")]
+pub(crate) fn listed_workspaces() -> std::collections::BTreeSet<PathBuf> {
+    Programs::installed().unwrap_or_default().workspaces()
+}
+
 // ---- The operator's end -----------------------------------------------------------------------
 
 /// What the operator starts for one agent, in `agents.toml`.
@@ -596,6 +602,15 @@ impl Programs {
             .map_err(|error| format!("{shown} cannot be read: {error}"))?
             .map(|bytes| Self::parse(&bytes).map_err(|error| format!("{shown}: {error}")))
             .transpose()
+    }
+    /// Every workspace this list names.
+    #[cfg(any(target_os = "freebsd", test))]
+    fn workspaces(&self) -> std::collections::BTreeSet<PathBuf> {
+        self.agent
+            .iter()
+            .chain(self.agents.values())
+            .filter_map(|program| program.workspace.clone())
+            .collect()
     }
     fn load(path: &Path) -> std::result::Result<Self, String> {
         let shown = path.display();
@@ -1047,4 +1062,28 @@ fn claim(state: &Path) -> Result<std::fs::File> {
     lock.try_lock()
         .map_err(|_| Error::refused(Outcome::Overloaded, "another agent starter is running"))?;
     Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a FreeBSD service's jail shows beside the service's own directories.
+    #[test]
+    fn a_list_names_each_workspace_once() {
+        let list = Programs::parse(
+            b"[agent]\ncommand = [\"/bin/a\"]\nworkspace = \"/srv/agents/own\"\n\
+              [agents.bob]\ncommand = [\"/bin/b\"]\nworkspace = \"/srv/agents/bob\"\n\
+              [agents.ann]\ncommand = [\"/bin/c\"]\nworkspace = \"/srv/agents/bob\"\n\
+              [agents.eve]\ncommand = [\"/bin/d\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            list.workspaces(),
+            ["/srv/agents/bob", "/srv/agents/own"]
+                .map(PathBuf::from)
+                .into()
+        );
+        assert!(Programs::default().workspaces().is_empty());
+    }
 }
