@@ -334,7 +334,8 @@ What a touch cannot do anywhere:
 
 - **Show a stored secret.** Every program of this computer could read the screen. Run `rtkd device reveal` on another device of yours.
 - **Sign a controller grant.** Passing a secret through to an agent, making a high-value write that requires a grant, issuing a cloud token with a held key and increasing a use count enough to need a second signature all require a controller grant. Give the proposal to `rtkd device confirm` on a separate device.
-- **Approve an agent that enrolls by device code.** `rtk enroll --approve-device-code` signs on the device where it runs, and that has to be one without agents.
+
+To approve a headless agent from the installed person’s session, run `rtk --service endpoint enroll --approve-device-code TICKET --args @approval.json --security-key`. Enter the short code and compare the agent’s device, principal and plan before touching the key. The daemon signs the certificate with your enrolled device key. The authority also checks the touch and your session’s separation.
 
 Where a touch counts as CC-2, it also activates a secret and answers a review of your organization. For a proposal that reached you as a file, run `rtk confirm PROPOSAL --security-key --proposal-file FILE` and send back the confirmation it prints.
 

@@ -2435,6 +2435,41 @@ pub async fn key_step_locally(
 ) -> Result<Value> {
     shell_post(socket, uid, token, "/v1/security-key", step).await
 }
+/// Confirm a pending §4.2 device code from the person's session. The
+/// daemon sees only the code digest. The PIN stays with the authenticator.
+pub async fn approve_by_key(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    ticket: &str,
+    selection: Value,
+) -> Result<Value> {
+    use crate::security_key::{Answered, KeyStep, answer};
+    let code = crate::roles::enrollment::approval::read_code(
+        &mut crate::secret_confirmation::DeviceInput::stdin(),
+    )
+    .await?;
+    let digest = rtk_crypto::sha256(code.as_bytes());
+    let ask = async |touch| {
+        let step = KeyStep::DeviceCode {
+            ticket: ticket.to_owned(),
+            selection: selection.clone(),
+            digest,
+            touch,
+        };
+        key_step_locally(socket, uid, token, &step).await
+    };
+    let said = ask(None).await?;
+    let Ok(shown) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let Answered::Decided(touch) = answer(&shown, devices, false)? else {
+        return Err(Error::malformed("device admission"));
+    };
+    ask(Some(touch)).await
+}
+
 /// Make the security keys at `devices`, or those that are plugged in, the controllers of the
 /// installation's principal: the person's side of [`crate::security_key::enroll`].
 pub async fn enroll_security_keys(

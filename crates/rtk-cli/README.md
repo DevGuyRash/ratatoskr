@@ -20,7 +20,7 @@ Use `rtk --json open URL` for binary or untrusted content. Human output renders 
 
 ## Enrolling a headless agent
 
-Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollment) before opening a fresh agent state directory. Run `rtk --start-daemon enroll --device-code` and show the code, principal, device and public ticket to the human approver. On a separate trusted human device stop its daemon and use `rtk enroll --approve-device-code TICKET --args @approval.json`. In the same agent state and workspace use `rtk --start-daemon enroll --poll-device-code TICKET` with the public `pending_device_code.ticket` value. The CLI binds the workspace only when it receives the installed credential.
+Follow the [operator and device setup](../rtkd-core/README.md#headless-enrollment) before opening a fresh agent state directory. Run `rtk --start-daemon enroll --device-code` and show the code, principal, device and public ticket to the human approver. On a separate trusted human device stop its daemon and use `rtk enroll --approve-device-code TICKET --args @approval.json`. In the same agent state and workspace use `rtk --start-daemon enroll --poll-device-code TICKET` with the public `pending_device_code.ticket` value. The CLI binds the workspace only when it receives the installed credential. With an enrolled security key and a separated session, leave the human daemon running and use `rtk --service endpoint enroll --approve-device-code TICKET --args @approval.json --security-key` from the person’s account. Compare the agent and plan before touching the key.
 
 ## Working with the local API
 

@@ -48,6 +48,14 @@ pub struct Touch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum KeyStep {
+    /// Select the pending admission again on confirmation. Only the
+    /// authority supplies the certificate this device will sign.
+    DeviceCode {
+        ticket: String,
+        selection: serde_json::Value,
+        digest: [u8; 32],
+        touch: Option<Touched>,
+    },
     /// Which security keys are controllers already.
     Held,
     /// What has to be signed so that `keys` are the controllers.
@@ -268,6 +276,14 @@ pub(crate) fn rendered(
             reason: format!("{what} {}", crate::ceremony::SECOND_DEVICE),
         })
     };
+    if proposal.class == CeremonyClass::ApproveOnRedeem
+        && let Ok(decision) =
+            rtk_codec::from_slice::<rtk_authority::DeviceCodeDecision>(&proposal.decision)
+    {
+        let text = decision.render().map_err(domain)?;
+        let digest = rtk_proto::rendered_digest(proposal, &text).map_err(domain)?;
+        return Ok((text, digest));
+    }
     match proposal.class {
         // What this screen shows, every program of this computer could read (§25 F1).
         CeremonyClass::SecretReveal => elsewhere(

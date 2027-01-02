@@ -8284,3 +8284,49 @@ async fn every_member_accepts_an_admission_that_a_touch_confirmed() {
     c.close().await;
     f.close().await;
 }
+
+/// §4.11. A controller still listed in the set cannot make a new decision
+/// once the binding expires, even on a device with separated agents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_touch_stops_counting_at_the_controller_role_deadline() {
+    let daemon = Clocked::start().await;
+    daemon.read_feeds().await;
+    let api = api::Api::start(daemon.dir.path(), daemon.runtime.clone()).await;
+    let (context, owner) = owner_shell(&api);
+    let context = Arc::new(context);
+    let key = identity::Passkey::new();
+    identity::decide_with(&context, owner, &[&key], None).await;
+    identity::agents_apart(&daemon.runtime, true).await;
+    maintain_clocked(&daemon).await;
+    let endpoint = daemon.runtime.endpoint();
+    let (_, _, expiry) = bindings_of(&daemon)
+        .await
+        .into_iter()
+        .find(|(material, _, _)| *material == key.material())
+        .unwrap();
+    let proposal = needs_a_person(&daemon.runtime).await;
+    let (statement, presence) = identity::touch(&context, owner, proposal, &key, None).await;
+    let confirmation = statement.confirmed_with(presence);
+    endpoint
+        .secret_activating_device(confirmation.clone())
+        .await
+        .unwrap();
+    daemon.clock.set(expiry);
+    daemon.read_feeds().await;
+    assert!(
+        endpoint
+            .controller_set()
+            .await
+            .unwrap()
+            .keys()
+            .contains(&key.material())
+    );
+    assert_eq!(
+        endpoint
+            .secret_activating_device(confirmation)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+}
