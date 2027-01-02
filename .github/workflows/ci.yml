@@ -653,6 +653,9 @@
         },
         {
           "name": "Build the programs for release",
+          "env": {
+            "CARGO_BUILD_JOBS": "2"
+          },
           "run": "cargo build --release --locked -p rtk-cli -p rtkd -p rtk-mcp\n"
         },
         {
