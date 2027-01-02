@@ -1,7 +1,7 @@
 //! Family membership and authorization of parent-issued agent tickets (PRD §4.2).
 use rtk_crypto::{KeyClass, StatementClass, X25519Public};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Statement};
-use rtk_types::{DeviceId, HasOutcome, Outcome, PrincipalId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,6 +88,12 @@ pub struct AgentTicketRequest {
     /// Whether the agent may add agents of its own.
     pub may_add_agents: bool,
     pub asked_at: Timestamp,
+}
+impl AgentTicketRequest {
+    /// Both authorities accept requests for less than a ticket's lifetime so a repeat is still known.
+    pub fn is_fresh(&self, now: Timestamp) -> bool {
+        self.asked_at.is_fresh(now, DurationMs::from_mins(10))
+    }
 }
 impl Statement for AgentTicketRequest {
     fn statement_class(&self) -> StatementClass {
