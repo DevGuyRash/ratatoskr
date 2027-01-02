@@ -1755,6 +1755,17 @@ async fn conditional_chain_survives_a_base_expiring_while_one_member_is_away() {
     })
     .await;
     clock.advance(DurationMs::from_mins(2));
+    // A position newer than the head of a different register is still
+    // ineligible if its deadline passed before this comparison.
+    let late = alice
+        .endpoint
+        .write_register(space, thread, "other".into(), vec![1], Some(base))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.wait_accepted(late, WAIT).await.unwrap_err().outcome(),
+        Outcome::CasConflict
+    );
     // Export after expiry so the courier carries only the signed header at base.
     for file in alice
         .endpoint
@@ -1774,6 +1785,14 @@ async fn conditional_chain_survives_a_base_expiring_while_one_member_is_away() {
         assert_eq!((value.seq, value.value.as_slice()), (last, &b"last"[..]));
         assert_eq!(value.unseen_base, unseen);
     }
+    assert!(
+        carol
+            .endpoint
+            .register(space, "other".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let history = carol
         .endpoint
         .register_versions(space, "status".into(), Some(old), 10)

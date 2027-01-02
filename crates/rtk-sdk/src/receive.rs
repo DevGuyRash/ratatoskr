@@ -2462,7 +2462,7 @@ fn header_only(
             roles: None,
         },
     )?;
-    if addressed && header.statement.kind == rtk_types::Kind::State {
+    if header.statement.kind == rtk_types::Kind::State {
         // Keep this distinction even after erasure. A rejected or previously
         // opened write must never become an unknown comparison base.
         ctx.tx.put(

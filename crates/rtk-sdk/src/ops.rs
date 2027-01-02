@@ -710,6 +710,9 @@ pub(crate) fn inherit_registers(
     }
     for &seq in snapshot.values().flatten() {
         let key = seq_key(space, seq);
+        // Its register is now known. It can no longer stand in for
+        // an opaque base of some other name.
+        tx.delete(STATE_HEADER, &key)?;
         if unseen.contains(&seq) {
             tx.put(UNSEEN, &key, &())?;
         } else {
