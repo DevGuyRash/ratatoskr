@@ -183,6 +183,9 @@ fn look(pid: &str, listed: &Path) -> Vec<String> {
     }
     succeeded
 }
+/// What [`look`] finds open to the operator: the endpoint serves its commands by one pipe, and the
+/// starter of its agents by another.
+const OPERATORS_PIPES: [&str; 2] = ["open its own pipe"; 2];
 fn pipes() -> Vec<String> {
     let mut pipes: Vec<String> = fs::read_dir(r"\\.\pipe\")
         .unwrap()
@@ -441,7 +444,7 @@ impl Proof {
             set_running(&name, true);
         }
         let target = pid(&gateway.user());
-        for (user, expected) in [(OPERATOR, &["open its own pipe"][..]), (OTHER, &[])] {
+        for (user, expected) in [(OPERATOR, &OPERATORS_PIPES[..]), (OTHER, &[])] {
             let (ok, text, why) = self.as_user(
                 user,
                 &self.program("program.exe"),
@@ -871,7 +874,7 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         data_encoding::HEXLOWER.encode(&fs::read(credentials.join("endpoint.link")).unwrap());
     for service in [&custodian, &endpoint] {
         let target = pid(service);
-        for (user, expected) in [(OPERATOR, &["open its own pipe"][..]), (OTHER, &[])] {
+        for (user, expected) in [(OPERATOR, &OPERATORS_PIPES[..]), (OTHER, &[])] {
             let (success, printed, said) =
                 proof.as_user(user, &program, &["attack", &target, listed, &seed], "");
             assert!(success, "{user}: {printed}{said}");
