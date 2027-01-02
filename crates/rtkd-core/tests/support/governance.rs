@@ -395,13 +395,22 @@ impl Fixture {
         .unwrap();
         let mut facts = Vec::new();
         let mut postures = Vec::new();
+        // Recording a peer's facts advances the observer's known head.
+        // Make every lookup against the same complete roster, so the
+        // first member's own observation cannot replay an earlier head.
+        if !live_log {
+            for member in &members {
+                let (_, entry, _) = member.endpoint().monitoring_inputs().await.unwrap();
+                log.append(LookupIdentifier::Principal(member.principal()), entry, now)
+                    .unwrap();
+            }
+        }
         for member in &members {
             let identity = member.endpoint().identity().await.unwrap();
             let kt = if live_log {
                 Vec::new()
             } else {
-                let (_, entry, _) = member.endpoint().monitoring_inputs().await.unwrap();
-                vec![shown(&mut log, entry)]
+                vec![shown(&log, member.principal())]
             };
             facts.push(PrincipalFacts {
                 credential: identity.credential.clone(),
@@ -758,7 +767,16 @@ impl Fixture {
             .iter()
             .map(|entry| entry.certificate.statement.clone())
             .collect();
-        facts.kt.push(shown(&mut self.log.lock().unwrap(), entry));
+        {
+            let mut log = self.log.lock().unwrap();
+            log.append(
+                LookupIdentifier::Principal(principal),
+                entry,
+                SystemClock.now(),
+            )
+            .unwrap();
+            facts.kt.push(shown(&log, principal));
+        }
         runtime.endpoint().record_principal(facts).await.unwrap();
     }
     pub async fn publish_card(&self) {
@@ -799,13 +817,12 @@ impl Fixture {
     }
 }
 
-/// Enter the principal's complete declaration in the log and supply the proof signed by its
-/// witnesses.
-fn shown(log: &mut TransparencyLog<MemoryStore>, entry: KtEntry) -> rtk_sdk::KtProof {
+/// Prove the principal's entry at the current head signed by both witnesses.
+fn shown(
+    log: &TransparencyLog<MemoryStore>,
+    principal: rtk_types::PrincipalId,
+) -> rtk_sdk::KtProof {
     let now = SystemClock.now();
-    let principal = entry.principal;
-    log.append(LookupIdentifier::Principal(principal), entry, now)
-        .unwrap();
     let log_key =
         TransparencySigningKey::from_seed(rtk_broker::KT_KEY_NAME, NoteRole::Log, &[0x31; 32])
             .unwrap();
