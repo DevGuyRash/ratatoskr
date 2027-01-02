@@ -554,7 +554,7 @@ mod shared_database {
             .unwrap()
             .write_all(shown.key_pem().as_bytes())
             .unwrap();
-        let session = async |client| {
+        let session = async |client, beside: Option<&Path>| {
             let provision = NetworkProvision {
                 ca: servers.cert_der().to_vec(),
                 destinations: vec![],
@@ -569,7 +569,20 @@ mod shared_database {
                 ports: Vec::new(),
                 bounds: Default::default(),
             };
-            let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
+            let store = match beside {
+                None => provision.store(),
+                // The process beside it reads the same file.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                Some(state) => {
+                    let bytes = rtk_codec::to_vec(&provision).unwrap();
+                    std::fs::write(Path::new(state).join(NETWORK_FILE), bytes).unwrap();
+                    let (outside, _) = crate::outside::tests::both(state);
+                    provision.store_from(outside)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                Some(_) => unreachable!("only a custodian on FreeBSD has one"),
+            };
+            let Some(StoreConfig::Postgres(pool)) = store.unwrap() else {
                 panic!("the custodian keeps its state in PostgreSQL");
             };
             let row = pool
@@ -584,8 +597,18 @@ mod shared_database {
                 .unwrap();
             row.get::<_, Option<String>>(0)
         };
-        assert_eq!(session(Some(client)).await.as_deref(), Some("TLSv1.3"));
-        assert_eq!(session(None).await, None);
+        let secured = Some("TLSv1.3");
+        assert_eq!(
+            session(Some(client.clone()), None).await.as_deref(),
+            secured
+        );
+        assert_eq!(session(None, None).await, None);
+        // A custodian that can name nothing reaches it through the process beside it.
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            let state = Some(dir.path());
+            assert_eq!(session(Some(client), state).await.as_deref(), secured);
+            assert_eq!(session(None, state).await, None);
+        }
     }
 }
 
@@ -835,53 +858,19 @@ impl NetworkProvision {
 
     /// Its PostgreSQL store, when it names one.
     pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
+        #[cfg(all(feature = "postgres", any(target_os = "linux", target_os = "freebsd")))]
+        if let Some(outside) = crate::outside::held() {
+            return self.store_from(outside);
+        }
         #[cfg(feature = "postgres")]
         {
-            #[cfg_attr(
-                not(any(target_os = "linux", target_os = "freebsd")),
-                allow(unused_mut)
-            )]
-            let Some((mut config, database)) = self.database()? else {
+            let Some((config, database)) = self.database()? else {
                 return Ok(None);
             };
-            let local = |host: &tokio_postgres::config::Host| match host {
-                tokio_postgres::config::Host::Tcp(_) => false,
-                #[cfg(unix)]
-                tokio_postgres::config::Host::Unix(_) => true,
-            };
-            let remote =
-                !config.get_hostaddrs().is_empty() || !config.get_hosts().iter().all(local);
-            let pool = |manager| {
-                deadpool_postgres::Pool::builder(manager)
-                    .max_size(8)
-                    .build()
-                    .map(|pool| Some(StoreConfig::Postgres(pool)))
-                    .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
-            };
-            let root = || database.ca.as_ref().unwrap_or(&self.ca).clone().into();
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            if let Some(outside) = crate::outside::held() {
-                let tls = match remote {
-                    true => Some(
-                        rtk_broker::pg::Handed::new(&mut config, vec![root()]).map_err(domain)?,
-                    ),
-                    false => None,
-                };
-                let servers = crate::outside::Servers {
-                    outside,
-                    tls,
-                    certificate: database.client.is_some(),
-                };
-                return pool(deadpool_postgres::Manager::from_connect(
-                    config,
-                    servers,
-                    deadpool_postgres::ManagerConfig::default(),
-                ));
-            }
-            if remote {
+            if elsewhere(&config) {
                 return rtk_broker::pg::pool_with_roots(
                     &database.connection,
-                    vec![root()],
+                    vec![self.database_root(database).into()],
                     database.client.as_ref(),
                     8,
                 )
@@ -889,7 +878,7 @@ impl NetworkProvision {
                 .map_err(domain);
             }
             // A socket on this machine carries no TLS.
-            pool(deadpool_postgres::Manager::new(
+            pooled(deadpool_postgres::Manager::new(
                 config,
                 tokio_postgres::NoTls,
             ))
@@ -900,6 +889,52 @@ impl NetworkProvision {
             None => Ok(None),
         }
     }
+    /// The same store, whose servers only the process beside this one can reach.
+    #[cfg(all(feature = "postgres", any(target_os = "linux", target_os = "freebsd")))]
+    fn store_from(&self, outside: &'static crate::outside::Outside) -> Result<Option<StoreConfig>> {
+        let Some((mut config, database)) = self.database()? else {
+            return Ok(None);
+        };
+        let tls = if elsewhere(&config) {
+            let roots = vec![self.database_root(database).into()];
+            Some(rtk_broker::pg::Handed::new(&mut config, roots).map_err(domain)?)
+        } else {
+            None
+        };
+        let servers = crate::outside::Servers {
+            outside,
+            tls,
+            certificate: database.client.is_some(),
+        };
+        pooled(deadpool_postgres::Manager::from_connect(
+            config,
+            servers,
+            deadpool_postgres::ManagerConfig::default(),
+        ))
+    }
+    #[cfg(feature = "postgres")]
+    fn database_root(&self, database: &CustodianDatabase) -> Vec<u8> {
+        database.ca.as_ref().unwrap_or(&self.ca).clone()
+    }
+}
+/// Whether a server of `config` is reached over a network, and so with TLS.
+#[cfg(feature = "postgres")]
+fn elsewhere(config: &tokio_postgres::Config) -> bool {
+    use tokio_postgres::config::Host;
+    !config.get_hostaddrs().is_empty()
+        || config.get_hosts().iter().any(|host| match host {
+            Host::Tcp(_) => true,
+            #[cfg(unix)]
+            Host::Unix(_) => false,
+        })
+}
+#[cfg(feature = "postgres")]
+fn pooled(manager: deadpool_postgres::Manager) -> Result<Option<StoreConfig>> {
+    deadpool_postgres::Pool::builder(manager)
+        .max_size(8)
+        .build()
+        .map(|pool| Some(StoreConfig::Postgres(pool)))
+        .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
 }
 
 /// Whether the network file in `state` is one a custodian starts with.

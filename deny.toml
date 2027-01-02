@@ -1,7 +1,8 @@
 # §22.1 license policy and §22.8 supply-chain rules, enforced with cargo-deny.
 [graph]
 all-features = true
-# The tier-1 platforms (§22.8 ED-24): every artifact is built for these, and only these.
+# The tier-1 platforms (§22.8 ED-24): every artifact is built for these, and only these. What is
+# built for FreeBSD from source is held to the same rules.
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -9,6 +10,7 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
+    "x86_64-unknown-freebsd",
 ]
 
 [licenses]

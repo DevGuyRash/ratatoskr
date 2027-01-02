@@ -735,7 +735,7 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 ### `capsicum`
 
-- **Version · license:** 0.4.5 · `MPL-2.0`, which §22.1 admits case by case. It is used unmodified, on FreeBSD only, on the same terms as the MPL-2.0 crates above. The owner decided this case: the library may be used under that license, for FreeBSD only. `deny.toml` names this version alone. Its license text stands among the third-party notices of every release, with the address of its source.
+- **Version · license:** 0.4.5 · `MPL-2.0`, which §22.1 admits case by case. It is used unmodified, on FreeBSD only, on the same terms as the MPL-2.0 crates above. The owner decided this case: the library may be used under that license, for FreeBSD only. `deny.toml` names this version alone and checks the packages of a FreeBSD build too. Its license text stands among the third-party notices of every release, with the address of its source.
 - **Why:** `cap_enter(2)` and `cap_sandboxed(2)` without `unsafe` code of our own: a process of a FreeBSD system install gives up every global name, and then observes that it did (PRD §17.5 "FreeBSD").
 - **Alternatives considered:** `nix` and `rustix` have no wrapper for it; `libc` directly needs `unsafe`, which only `rtk-ffi` may hold, and that crate depends on `rtkd-core`; `cap-std` resolves paths in the process and does not make the kernel refuse them.
 - **Attack surface:** privileged position — called by processes that hold keys, and only gives rights up; unsafe/native — one libc call behind each function used; reachable code — `enter` and `sandboxed`; build — a script that refuses other systems and asks for the compiler's version (`version_check`); maintenance — active, release of June 2026; ownership — one author.

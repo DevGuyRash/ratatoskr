@@ -15,7 +15,7 @@ fn office(runtime: &Path) -> Office {
 pub(crate) async fn answer(channel: UnixStream, runtime: std::path::PathBuf) -> Result<()> {
     serve(channel, Arc::new(office(&runtime))).await
 }
-fn both(runtime: &Path) -> (&'static Outside, tokio::task::JoinHandle<Result<()>>) {
+pub(crate) fn both(runtime: &Path) -> (&'static Outside, tokio::task::JoinHandle<Result<()>>) {
     let (near, far) = UnixStream::pair().unwrap();
     let serving = tokio::spawn(serve(far, Arc::new(office(runtime))));
     // The process that asks has one for as long as it lasts.
@@ -35,15 +35,18 @@ async fn a_connection_opened_outside_is_used_here() {
     for _ in 0..20 {
         opened.spawn(async move { outside.connect(address, None).await });
     }
-    for number in 0..20u8 {
-        let (mut accepted, _) = listener.accept().await.unwrap();
-        let mut stream = opened.join_next().await.unwrap().unwrap().unwrap();
-        // Which of the accepted ones it is does not matter: each end writes, one reads.
-        accepted.write_u8(number).await.unwrap();
-        stream.write_u8(number).await.unwrap();
-        assert_eq!(accepted.peer_addr().unwrap().ip(), address.ip());
-        drop((accepted, stream));
+    let mut accepted = std::collections::BTreeMap::new();
+    for _ in 0..20 {
+        let (stream, from) = listener.accept().await.unwrap();
+        accepted.insert(from, stream);
     }
+    while let Some(stream) = opened.join_next().await {
+        let mut stream = stream.unwrap().unwrap();
+        let mut other = accepted.remove(&stream.local_addr().unwrap()).unwrap();
+        stream.write_u8(7).await.unwrap();
+        assert_eq!(other.read_u8().await.unwrap(), 7);
+    }
+    assert!(accepted.is_empty());
     drop(listener);
     assert!(outside.connect(address, None).await.is_err());
     // A family that the source is not of is refused, not replaced.
