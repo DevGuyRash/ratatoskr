@@ -243,6 +243,10 @@ impl Custodian {
             .as_ref()
             .ok_or_else(|| Error::from(Outcome::CeremonyRequired))?;
         let confirmed = self.confirmed_creation(creator, &child.policy, approval)?;
+        // Issuance needs the controller's own grant. A security key cannot sign it.
+        if confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice {
+            return Err(Outcome::SeparationRequired.into());
+        }
         let controllers = if self.stands_apart() {
             let evidence = approval
                 .delivery

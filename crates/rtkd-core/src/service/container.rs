@@ -182,7 +182,7 @@ pub fn prepare() -> Result<()> {
         ));
     }
     let services = installation.services()?;
-    credentials(Path::new("/"), &services, installation.operator_uid())?;
+    credentials(Path::new("/"), &services, installation.operator_uid(), None)?;
     let administered = Path::new(ADMINISTERED);
     directory(administered, 0o755, 0)?;
     let machine = administered.join(MACHINE);

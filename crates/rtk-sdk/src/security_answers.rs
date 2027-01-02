@@ -454,65 +454,45 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
 pub(crate) fn checked_conditions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
     let record = space::load(ctx.tx, space)?;
     let (epoch, roster) = space::shown_membership(ctx, space)?;
-    let (labels, _) = space::label_inputs(ctx, space, &record.policy, &roster, epoch)?;
-    observe(ctx, &record, &labels)
+    let assessed =
+        crate::label_state::assess(ctx, space, &record.policy, &record.group, &roster, epoch)?;
+    observe(ctx, &record, &assessed, epoch)
 }
 
+/// The label's own decision, and beside it what only this endpoint can read.
 pub(crate) fn observe(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
-    labels: &rtk_labels::LabelInputs,
+    assessed: &crate::label_state::Assessment,
+    epoch: u64,
 ) -> Result<CheckedConditions> {
     use rtk_labels::basis::{self, Basis};
-    use rtk_labels::labels::DisclosurePath::*;
     use rtk_types::Param;
+    let labels = &assessed.input;
     let marks = crate::facts::marks_in(ctx, record.space)?;
     let mut facts = CheckedConditions::default();
     crate::conditions::add(ctx, record, labels, &marks, &mut facts)?;
-    let decision = rtk_labels::labels::evaluate(labels, ctx.now);
     let bounds = ctx.bounds()?;
-    if let Some(at) = labels.kt.head_at {
-        let fresh = labels.kt.fresh(ctx.now)
-            && !decision.unavailable_bounds.contains(&Param::KtMaxStaleness);
-        let seen = Basis::since("the key log head held here", at, ctx.now)
-            .within(bounds.kt_max_staleness());
-        facts.observe(basis::KT_FRESH, fresh, seen.clone());
-        facts.observe_bound(Param::KtMaxStaleness, fresh, seen);
-        let (seen, needed) = (
-            labels.kt.independent_witnesses,
-            labels.kt.required_witnesses,
-        );
-        let enough = seen >= needed && !decision.unavailable_bounds.contains(&Param::KtWitnessK);
-        let seen = Basis::since(
-            format!("{seen} independent witnesses signed that head and {needed} are required"),
-            at,
-            ctx.now,
-        );
-        facts.observe(basis::KT_WITNESSED, enough, seen.clone());
-        facts.observe_bound(Param::KtWitnessK, enough, seen);
-    } else {
-        let seen = Basis::now("no witnessed head of the key log is held here");
-        for name in [basis::KT_FRESH, basis::KT_WITNESSED] {
-            facts.unknown(name, seen.clone());
-        }
-        for parameter in [Param::KtMaxStaleness, Param::KtWitnessK] {
-            facts.unknown_bound(parameter, seen.clone());
-        }
-    }
-    for &parameter in &decision.unavailable_bounds {
-        if facts.parameters.get(&parameter) != Some(&false) {
-            let seen = Basis::now("this space's settings or evidence break the bound");
-            facts.observe_bound(parameter, false, seen.clone());
-            for (bound, name) in [
-                (Param::KtMaxStaleness, basis::KT_FRESH),
-                (Param::KtWitnessK, basis::KT_WITNESSED),
-            ] {
-                if bound == parameter {
-                    facts.observe(name, false, seen.clone());
-                }
-            }
-        }
-    }
+    let decision = crate::label_state::current_decision(
+        ctx,
+        labels,
+        &assessed.facts,
+        &crate::label_state::history(ctx.tx, record.space)?,
+        epoch,
+    );
+    let bridged = space::bridged_label(&record.group.membership).map(|(_, reads)| reads);
+    let seen = rtk_labels::host_confidentiality::Assessed {
+        input: labels,
+        decision: &decision,
+        bridged: bridged.as_deref(),
+        inventory: &assessed.inventory,
+        admission_known: !labels.roster.is_empty()
+            && labels
+                .roster
+                .iter()
+                .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION),
+    };
+    facts.host_confidentiality(&seen, ctx.now);
     if let Some((_, at)) = marks.burn {
         let limit = bounds.burn_sync_max_staleness();
         let fresh = at.is_fresh(ctx.now, limit);
@@ -551,71 +531,6 @@ pub(crate) fn observe(
         }
     }
     crate::conditions::direct(&mut facts, record);
-    let open = |path| decision.open_paths.iter().any(|p| p.path == Some(path));
-    // An incomplete roster or a missing declaration cannot certify a closed path.
-    let admission_known = !labels.roster.is_empty()
-        && labels
-            .roster
-            .iter()
-            .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION);
-    let sequencer = crate::sequencer::key(ctx, record.space)?;
-    let declared = crate::operator_labels::observations(ctx, record.space)?
-        .iter()
-        .any(|statement| statement.verify(&sequencer).is_ok());
-    let host_admits = open(HostSatisfiableAdmission) || open(FraudulentDevice);
-    if open(FraudulentDevice) || admission_known && (host_admits || declared) {
-        facts.observe(
-            basis::HOST_INDEPENDENT,
-            !host_admits,
-            Basis::now(if host_admits {
-                "the host alone could have admitted a device of this space"
-            } else {
-                "every admission held here needed somebody beside the host, by its own signed statement of what it runs"
-            }),
-        );
-    } else {
-        facts.unknown(
-            basis::HOST_INDEPENDENT,
-            Basis::now(if admission_known {
-                "the server's signed statement of what it runs is not held here"
-            } else {
-                "how some device was admitted is not held here"
-            }),
-        );
-    }
-    if labels.broker_readable || open(HostOperatedPlaintextService) {
-        facts.observe(
-            basis::NO_HOST_PATH,
-            false,
-            Basis::now("the host runs the space's server in clear or a service that reads it"),
-        );
-    } else if declared {
-        facts.unknown(
-            basis::NO_HOST_PATH,
-            Basis::now("no such path is declared; an undeclared one cannot be seen from here"),
-        );
-    } else {
-        facts.unknown(
-            basis::NO_HOST_PATH,
-            Basis::now("the server's signed statement of what it runs is not held here"),
-        );
-    }
-    if labels.operator.declares_release_signer || labels.release_trust_independent {
-        facts.observe(
-            basis::RELEASE_INDEPENDENT,
-            !open(HostServedClient),
-            Basis::now(if labels.operator.declares_release_signer {
-                "the host's signed statement names it as a signer of releases"
-            } else {
-                "the release signers trusted here are none of the host's"
-            }),
-        );
-    } else {
-        facts.unknown(
-            basis::RELEASE_INDEPENDENT,
-            Basis::now("who signs this program's releases was not checked here"),
-        );
-    }
     Ok(facts)
 }
 

@@ -66,6 +66,7 @@ on_both! {
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
     a_closed_space_refuses_new_ingest_and_new_bindings => closed_ingest;
     host_terminated_events_wait_for_their_member_across_a_restart => host_ingest;
+    a_webhook_secret_made_after_a_restore_is_not_the_one_the_restore_lost => restored_ingest;
 }
 
 fn right(name: &str) -> Right {
@@ -3267,14 +3268,27 @@ async fn key_rotation(env: Env) {
 /// registered through a restart, and is gone once that device has sealed it. The secret outlives
 /// the restart too, though it is stored nowhere, and a removed registration takes nothing.
 async fn closed_ingest(env: Env) {
-    ingest_in(env, true).await;
+    ingest_in(env, Ingest::Closed).await;
 }
 
 async fn host_ingest(env: Env) {
-    ingest_in(env, false).await;
+    ingest_in(env, Ingest::Served).await;
 }
 
-async fn ingest_in(env: Env, closed: bool) {
+/// PRD §17.3 "Key rotation". A backup knows the secret of its own time. Whoever knows a later one
+/// is refused, also after the next rotation, which must not make the lost secret again: whoever
+/// has the seed and the count of rotations could have made it too.
+async fn restored_ingest(env: Env) {
+    ingest_in(env, Ingest::Restored).await;
+}
+#[derive(PartialEq)]
+enum Ingest {
+    Served,
+    Closed,
+    Restored,
+}
+
+async fn ingest_in(env: Env, course: Ingest) {
     use rtk_broker::wire::{
         IngestHook, IngestHookAction as Action, IngestHookStatus, WebhookRemove, WebhookRemoved,
     };
@@ -3348,7 +3362,52 @@ async fn ingest_in(env: Env, closed: bool) {
     owner.abort();
     member.abort();
 
-    if closed {
+    let rotate = async |owner: &mut Client| {
+        open_or_refusal::<IngestHookStatus>(
+            &owner
+                .call(&ask(Action::Rotate {
+                    registration: id,
+                    key: None,
+                }))
+                .await,
+        )
+        .unwrap()
+        .secret
+        .unwrap()
+    };
+    if course == Ingest::Restored {
+        let backup = older_primary(&env).await;
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let lost = rotate(&mut owner).await;
+        owner.close().await;
+        broker.stop().await;
+
+        let broker = env
+            .start_with(&backup, env.seed, Start::default(), None)
+            .await;
+        let https = Https::new(broker.addr, &env.ca);
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let body = "running again";
+        assert_eq!(
+            post(&https, &event(&secret, "evt-2", body), body).await,
+            200
+        );
+        assert_eq!(post(&https, &event(&lost, "evt-3", body), body).await, 401);
+        let made = rotate(&mut owner).await;
+        assert_ne!(made, lost);
+        for (secret, id, status) in [
+            (&made, "evt-4", 200),
+            (&secret, "evt-5", 200),
+            (&lost, "evt-6", 401),
+        ] {
+            assert_eq!(post(&https, &event(secret, id, body), body).await, status);
+        }
+        owner.close().await;
+        broker.stop().await;
+        return;
+    }
+    if course == Ingest::Closed {
         let backup = older_primary(&env).await;
         let broker = env.start(Start::default()).await;
         let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
@@ -3434,17 +3493,7 @@ async fn ingest_in(env: Env, closed: bool) {
     let empty =
         open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await).unwrap();
     assert!(empty.event.is_none());
-    let rotated = open_or_refusal::<IngestHookStatus>(
-        &owner
-            .call(&ask(Action::Rotate {
-                registration: id,
-                key: None,
-            }))
-            .await,
-    )
-    .unwrap()
-    .secret
-    .unwrap();
+    let rotated = rotate(&mut owner).await;
     assert_ne!(rotated, secret);
     for (secret, id) in [(&rotated, "evt-3"), (&secret, "evt-4")] {
         assert_eq!(post(&https, &event(secret, id, "both"), "both").await, 200);

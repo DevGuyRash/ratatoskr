@@ -578,6 +578,33 @@ async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_ea
         .require_secret_enforcement(space)
         .await
         .unwrap();
+    // What the device says of itself counts before its organization's next posture says it too: an
+    // agent out of its confinement ends S2 secrets here, and one confined again brings them back.
+    for (enforcement, expected) in [
+        (X2, Ok(())),
+        (X1, Err(Outcome::UnsupportedForRecipient)),
+        (X2, Ok(())),
+    ] {
+        bob.endpoint
+            .state_standing(
+                &b,
+                rtk_identity::HostMark::new(bob.principal, Some(b"machine"), None),
+                Some(rtk_identity::DeviceClasses {
+                    device: bob.device,
+                    enforcement,
+                    unmediated_paths: Default::default(),
+                    wake_tier: rtk_types::WakeTier::E,
+                }),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        common::eventually(&bob.endpoint, || async {
+            let held = bob.endpoint.require_secret_enforcement(space).await;
+            held.map_err(|error| error.outcome()) == expected
+        })
+        .await;
+    }
     // Each use is held to the class its path really has, and to the uses its authority names.
     let limits = bob.endpoint.secret_delivery_constraints(space).await;
     let limits = limits.unwrap();

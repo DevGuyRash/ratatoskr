@@ -57,6 +57,9 @@ pub enum SdkError {
         "Copy restrictions for this space exceed 16 KiB. You can still deny copies for the whole space."
     )]
     CopyRestrictionTooLarge,
+    /// None of the organization's signatures given with a declaration covers it now.
+    #[error("The organization's signature does not count: {}.", .0.shortfall().unwrap_or_default())]
+    OrgSignature(rtk_labels::inventory::OrgSignature),
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -140,6 +143,11 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A space's policy named an amount as its budget, which nothing would hold anybody to (§6.15).
+    #[error(
+        "policy-denied: a space's policy only says that requests need a budget claim (swarm_budget 1). Amounts are set with `rtk budget apply`."
+    )]
+    BudgetAmount,
     /// A change of the members or the policy waits, because this device may have lost the right to it
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
@@ -320,7 +328,7 @@ impl From<rtk_env::FailpointError> for SdkError {
 
 impl From<rusqlite::Error> for SdkError {
     fn from(error: rusqlite::Error) -> Self {
-        SdkError::Store(rtk_store::StoreError::Backend(error.to_string()))
+        SdkError::Store(rtk_store::StoreError::from_sqlite(error))
     }
 }
 
@@ -363,9 +371,14 @@ impl HasOutcome for SdkError {
             SdkError::EnrollmentUnresolved => Outcome::OutcomeUnknown { reason: None },
             SdkError::ReplacementEnrolled(_)
             | SdkError::SpaceIsPublic
+            | SdkError::BudgetAmount
             | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::OrgSignature(rtk_labels::inventory::OrgSignature::Expired) => {
+                Outcome::PolicyInputStale
+            }
+            SdkError::OrgSignature(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
             SdkError::LookupLimited(_)
@@ -393,7 +406,7 @@ impl HasOutcome for SdkError {
             SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending | SdkError::OnProbation(_) => Some(self.to_string()),
             SdkError::RetiredSigner { .. } => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
-            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
+            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::BudgetAmount | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),
@@ -404,7 +417,7 @@ impl HasOutcome for SdkError {
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
             Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
-            Self::CopyRestrictionTooLarge => Some(self.to_string()),
+            Self::CopyRestrictionTooLarge | Self::OrgSignature(_) => Some(self.to_string()),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),

@@ -60,6 +60,8 @@ pub struct CustodianConfig {
 }
 
 pub(crate) struct Inner {
+    #[cfg(feature = "test-support")]
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     #[cfg(feature = "adapter-reference")]
     pub test_read: std::sync::OnceLock<crate::adapter::twin_review::Review>,
     #[cfg(feature = "adapter-platform")]
@@ -259,6 +261,8 @@ impl Custodian {
                 advance_counter(counter_store.as_ref(), first)?;
                 durable.state.hold_to(&bounds)?;
                 let inner = Arc::new(Inner {
+                    #[cfg(feature = "test-support")]
+                    trace: Default::default(),
                     counter,
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
@@ -343,6 +347,8 @@ impl Custodian {
         let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let server_keys = std::sync::RwLock::new(durable.state.meta.server_keys.clone());
         let inner = Arc::new(Inner {
+            #[cfg(feature = "test-support")]
+            trace: Default::default(),
             counter,
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),

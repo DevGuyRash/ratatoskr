@@ -49,6 +49,87 @@ fn host_statement() -> IndependenceStatement {
     witness("host", 97, "host", "hosth").independence
 }
 
+/// §20.1, §25 B3: whoever goes by the log takes a touch for a separate confirmation only from a
+/// security key whose role as a controller stands, on a device that no agent reaches.
+#[test]
+fn a_touch_counts_while_the_key_decides_on_a_device_apart() {
+    use rtk_proto::{BindingRole, ControllerSet, KeyMaterial};
+    let device = rtk_types::DeviceId::from_bytes([3; 16]);
+    let key = KeyMaterial::Passkey {
+        credential_id: vec![4; 16],
+        cose_key: vec![5; 77],
+    };
+    let id = key.id().unwrap();
+    let now = Timestamp::from_millis(1_000);
+    let confirmed = rtk_proto::PresenceStatement {
+        proposal: rtk_types::ProposalId::from_bytes([6; 16]),
+        class: rtk_proto::CeremonyClass::SecretActivation,
+        decision: rtk_proto::CeremonyDecision::Confirm,
+        rendered: rtk_proto::RenderedDigest([7; 32]),
+        device,
+        confirmed_at: now,
+    }
+    .confirmed_with(rtk_proto::Presence {
+        key: id,
+        signature: rtk_proto::ControllerSignature::WebAuthn {
+            authenticator_data: Vec::new(),
+            client_data_json: Vec::new(),
+            signature: Vec::new(),
+        },
+    });
+    let role = ExternalKeyRoleBinding {
+        key_fingerprint: id.0.to_vec(),
+        role: BindingRole::Controller.kt_name().into(),
+        kt_position: 1,
+        valid_from: Timestamp::from_millis(500),
+        expires_at: Some(Timestamp::from_millis(2_000)),
+        revoked_at: None,
+        compromised_since: None,
+    };
+    let with = |change: &dyn Fn(&mut ExternalKeyRoleBinding)| {
+        let mut role = role.clone();
+        change(&mut role);
+        let mut listed = entry(PrincipalId::from_bytes([7; 16]));
+        listed.controller_set = Some(ControllerSet::new(1, vec![key.clone()], 1, 1).unwrap());
+        listed.attributes = vec![
+            KtAttribute::TouchDevice(device),
+            KtAttribute::ExternalKeyRole(role),
+        ];
+        listed
+    };
+    let good = with(&|_| ());
+    assert_eq!(good.touch_key(&confirmed, now), Some(&key));
+
+    let ended: [(&str, KtEntry); 5] = [
+        ("revoked", with(&|role| role.revoked_at = Some(2))),
+        (
+            "compromised",
+            with(&|role| role.compromised_since = Some(2)),
+        ),
+        ("ended", with(&|role| role.expires_at = Some(now))),
+        (
+            "not begun",
+            with(&|role| role.valid_from = Timestamp::from_millis(1_001)),
+        ),
+        (
+            "another role",
+            with(&|role| role.role = BindingRole::MailSigning.kt_name().into()),
+        ),
+    ];
+    for (why, listed) in &ended {
+        assert_eq!(listed.touch_key(&confirmed, now), None, "{why}");
+    }
+    let mut shared = good.clone();
+    shared.attributes.remove(0);
+    assert_eq!(shared.touch_key(&confirmed, now), None, "agents reach it");
+    let mut replaced = good.clone();
+    replaced.controller_set = None;
+    assert_eq!(replaced.touch_key(&confirmed, now), None, "no controller");
+    let mut separate = confirmed.clone();
+    separate.channel = rtk_proto::CeremonyChannel::SeparateDevice;
+    assert_eq!(good.touch_key(&separate, now), None, "no touch");
+}
+
 #[test]
 fn vrf_indexed_log_returns_proofs_and_consistency() {
     let principal = PrincipalId::from_bytes([7; 16]);

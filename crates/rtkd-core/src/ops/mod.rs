@@ -296,6 +296,7 @@ impl DispatchContext {
             token: token.id(),
             frontend: None,
             administrator: false,
+            person: false,
         };
         let result =
             dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
@@ -499,6 +500,12 @@ fn plainly(outcome: &Outcome) -> &'static str {
         }
         Outcome::CapabilityAbsent => {
             "Check this build and the selected session with the operator. Verify that the needed driver is installed and its evidence available."
+        }
+        Outcome::JournalUnavailable => {
+            "The server or this device cannot record this decision now, so it was not carried out. `rtk daemon status` shows under `server_restricted` whether the server refuses everything of the kind until its operator acts. Otherwise repeat it in a minute with the same key."
+        }
+        Outcome::BrokerRecordRegressed => {
+            "The server's record is older than what this device or another member saw. Work with outside effects stops until a person decides: read `rtk space recovery` for the space, and ask whoever runs the server whether it was restored."
         }
         Outcome::CeremonyRequired => {
             "Give the proposal ID to the named human approver for confirmation on their own device. Resume the original operation with that proposal where requested."
@@ -1186,6 +1193,8 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        secret_destination_gaps: Vec::new(),
+        secret_destination_check: None,
         handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
             principal: change.principal, from: change.from.clone(), to: change.to.clone(),
             initiator: change.initiator.clone(), at: change.at,
@@ -1229,6 +1238,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         } else {
             "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, it asks a member who may invite to let it in again, and its agents go on once a second member confirms the state. If it knew of a stop that it is no longer told of, that also ends when somebody who may do so lifts the stop once more. If nobody can let it in, agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
+        undeclared: None,
         verification: verification_view(info),
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),

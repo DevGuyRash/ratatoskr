@@ -1672,7 +1672,7 @@ fn replay(
         windows: &facts.credential.statement.objection_windows,
         suspect: &suspect,
         recorded: &recorded,
-        verifier: ctx.inner.webauthn(),
+        verifier: Some(ctx.inner.webauthn()),
     };
     let read = rtk_identity::JournalPoint {
         position: through,
@@ -2249,12 +2249,13 @@ impl Endpoint {
 
     /// Journal what this device, which serves agents, states about itself (§12.6, §12.9): the
     /// machine it runs on, its classes, and the controller keys it holds, each signing for it.
-    /// Only the keys of the principal's set in force are stated. Stating what is already journaled changes nothing.
+    /// Only the keys of the principal's set in force are stated. Without `classes` those it stated
+    /// last stand. Stating what is already journaled changes nothing.
     pub async fn state_standing(
         &self,
         client: &BrokerClient,
         host: rtk_identity::HostMark,
-        classes: rtk_identity::DeviceClasses,
+        classes: Option<rtk_identity::DeviceClasses>,
         keys: Vec<rtk_crypto::SigningKey>,
     ) -> Result<()> {
         let record = self
@@ -2270,10 +2271,11 @@ impl Endpoint {
                             .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
                     })
                     .collect();
-                let standing = standing(ctx, principal, host, Some(classes), &keys)?;
                 let (records, _) = custody(ctx, principal)?;
-                Ok(records
-                    .latest(ctx.inner.device)
+                let held = records.latest(ctx.inner.device);
+                let classes = classes.or_else(|| Some(held?.classes.as_ref()?.statement.clone()));
+                let standing = standing(ctx, principal, host, classes, &keys)?;
+                Ok(held
                     .is_none_or(|held| !standing.statement.same_as(held))
                     .then_some(IdentityRecord::DeviceStanding(standing)))
             })

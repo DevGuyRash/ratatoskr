@@ -34,6 +34,7 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
             } else {
                 String::new()
             },
+            flushes: true,
         };
         let mode = topology.durability();
         let mut contract = crate::trace::Contract::rehearsal(EffectClass::E1, E3Stance::AtMostOnce);

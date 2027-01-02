@@ -66,7 +66,7 @@ pub(super) async fn run(digest: [u8; 32]) -> Result<(), Error> {
                 class: proposal.class,
                 decision: CeremonyDecision::Confirm,
                 rendered,
-                channel,
+                channel: channel.clone(),
                 device: approver,
                 confirmed_at: f.clock.now(),
             },

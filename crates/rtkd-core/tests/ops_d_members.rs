@@ -2285,6 +2285,8 @@ async fn approved_copy(separate_export: bool) {
             &rtkd_core::ceremony::ShellDecision {
                 code,
                 decline: false,
+                key: None,
+                given: None,
             },
         )
         .await

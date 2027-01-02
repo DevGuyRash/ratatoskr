@@ -548,3 +548,53 @@ fn the_commands_review_the_witnesses_and_sign_the_first_list() {
     }
     show(&genesis).unwrap();
 }
+
+/// §25 A2: a witness is removed on proven equivocation. The signers prove it from two releases.
+#[test]
+fn two_releases_of_one_size_prove_which_witness_signed_both() {
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let room = tempfile::tempdir().unwrap();
+    let now = rtk_env::SystemClock.now();
+    let save = |name: &str, bytes: Vec<u8>| {
+        let file = room.path().join(name);
+        std::fs::write(&file, bytes).unwrap();
+        file
+    };
+    // Each log holds one release, and a different one.
+    let release = |name: &str, build: &[u8], witnesses: &[u8]| {
+        let mut log = RecordLog::open(ORIGIN.into(), MemoryStore::new()).unwrap();
+        let update = support::package(&mut log, 1, build, None).update;
+        let record = ReleaseRecord {
+            update: ReleaseUpdate {
+                checkpoint: signed_head(&log, now, witnesses),
+                ..update
+            },
+            rotations: vec![],
+            trust_changes: vec![],
+            consistency: Default::default(),
+        };
+        save(name, rtk_codec::to_vec(&record).unwrap())
+    };
+    let shown = release("shown.rce", b"the build everybody reviewed", &[1, 2]);
+    let hidden = release("hidden.rce", b"the build one person got", &[1, 4]);
+    let proven = |seed: u8, second: &std::path::Path| {
+        let witness = save(
+            "witness.json",
+            serde_json::to_vec(&support::witness(seed)).unwrap(),
+        );
+        std::process::Command::new(&binary)
+            .args(["release", "prove-equivocation", "--witness"])
+            .arg(witness)
+            .arg("--first")
+            .arg(&shown)
+            .arg("--second")
+            .arg(second)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(proven(1, &hidden), "it co-signed both");
+    assert!(!proven(2, &hidden), "it co-signed one of them");
+    assert!(!proven(1, &shown), "one head contradicts nothing");
+}

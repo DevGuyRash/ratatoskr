@@ -1035,6 +1035,98 @@ pub(crate) async fn sign_destinations(
     print(&serde_json::json!({"organization": org, "generation": generation, "list": out}))
 }
 
+/// Sign what managed devices declare, offline (§7.5 "Locally enforced").
+pub async fn declaration(
+    directory: &Path,
+    days: u64,
+    declarations: &[String],
+    out: &Path,
+) -> Result<()> {
+    let (anchor, root) = present(&mut DeviceInput::stdin(), directory).await?;
+    sign_declarations(anchor.org, &root, days, declarations, out).await
+}
+
+/// The signature counts only for the device and space each declaration names, so whoever handed it
+/// over cannot use it for another. The root sees no member's key: the person who confirms compares
+/// the device with the one their organization manages.
+pub(crate) async fn sign_declarations(
+    org: OrgId,
+    root: &SigningKey,
+    days: u64,
+    declarations: &[String],
+    out: &Path,
+) -> Result<()> {
+    use rtk_labels::inventory::{EgressDeclaration, OrgEgressAttestation};
+    if declarations.is_empty() || declarations.len() > 256 {
+        return Err(Error::malformed("one to 256 declarations"));
+    }
+    let lifetime = rtk_types::DurationMs::from_days(days);
+    let at = now();
+    let mut shown = Vec::new();
+    let mut signed = Vec::new();
+    for text in declarations {
+        let encoded: rtk_api::dto::Rce<Signed<EgressDeclaration>> =
+            serde_json::from_value(serde_json::Value::String(text.trim().to_owned()))
+                .map_err(|_| Error::malformed("declaration"))?;
+        let declaration = encoded.decode().map_err(domain)?.statement;
+        shown.push(described(&declaration));
+        let attestation =
+            OrgEgressAttestation::sign_for(org, &declaration, at, lifetime).map_err(domain)?;
+        signed.push(
+            rtk_api::dto::Rce::new(&Signed::sign(attestation, root).map_err(domain)?)
+                .map_err(domain)?,
+        );
+    }
+    confirmed(&mut DeviceInput::stdin(), format!(
+        "Organization {org} signs for {days} days that it manages what these devices send out, and that this is all of it. The members of each space read it as locally enforced while the device runs its agents confined. Sign only for devices whose configuration your organization controls.\n{}",
+        shown.join("\n")
+    )).await?;
+    write(
+        out,
+        &serde_json::to_vec(&signed).map_err(|_| Error::malformed("signatures"))?,
+    )?;
+    print(&serde_json::json!({
+        "organization": org,
+        "declarations": signed.len(),
+        "expires": at.saturating_add(lifetime).rfc3339(),
+        "signatures": out,
+    }))
+}
+
+/// A declaration for the person who signs it. Its names come from the device, so they are quoted.
+fn described(d: &rtk_labels::inventory::EgressDeclaration) -> String {
+    let mut says: Vec<_> = d
+        .destinations
+        .iter()
+        .map(|destination| destination.display_name())
+        .collect();
+    for (holds, what) in [
+        (d.persists_plaintext_to_disk, "plaintext on its disk"),
+        (d.user_backup, "a backup"),
+        (
+            d.backup_includes_custodian_keys,
+            "a backup of the keys of its secrets",
+        ),
+    ] {
+        if holds {
+            says.push(what.into());
+        }
+    }
+    let unnamed = d.unmediated_paths.iter().chain(&d.unknown_paths);
+    says.extend(unnamed.map(|path| format!("without a name: {path:?}")));
+    format!(
+        "Device {} of member {}, space {}: {}",
+        d.device,
+        d.member,
+        d.space,
+        if says.is_empty() {
+            "nothing".to_owned()
+        } else {
+            says.join(", ")
+        }
+    )
+}
+
 pub(crate) fn warning(
     org: rtk_types::OrgId,
     (since, generation, issued): (Timestamp, u64, Timestamp),

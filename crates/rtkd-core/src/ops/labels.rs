@@ -1,5 +1,87 @@
 //! Thin local API assembly for PRD §3.5, §7.5, and §7.10; the SDK owns every decision.
 use super::*;
+use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+
+/// §2 P2. Never put observations in a declaration, a shared label or a log.
+/// Only the local owner can inspect them and explicitly select one for publication.
+async fn local_owner(context: &DispatchContext) -> bool {
+    let Some(caller) = context.caller else {
+        return false;
+    };
+    caller.frontend.is_none() && context.agents.is_owner(caller.token).await
+}
+
+async fn used_destinations(
+    context: &DispatchContext,
+    space: rtk_types::SpaceId,
+) -> Result<Vec<String>> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let principal = context.endpoint()?.principal();
+    let peer = context
+        .custodian
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian"))?;
+    match peer
+        .gate(GateCall::UsedDestinations { principal, space })
+        .await?
+    {
+        GateAnswer::UsedDestinations(names) => Ok(names),
+        GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "local use ledger")),
+        _ => Err(Error::malformed("local use ledger")),
+    }
+}
+
+// Keep names out of shell history. The reference grants no authority and never goes to the space.
+fn local_id(name: &str) -> String {
+    data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(name.as_bytes()))
+}
+
+pub(super) async fn check_secret_destinations(
+    context: &DispatchContext,
+    view: &mut rtk_api::dto::SpaceView,
+) {
+    if !local_owner(context).await {
+        return;
+    }
+    let space = view.space;
+    let gaps = async {
+        let names = used_destinations(context, space).await?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let runtime = context.endpoint()?;
+        let inventory = runtime.endpoint().space_inventories(space).await.map_err(domain)?;
+        let declared = inventory.declarations.iter()
+            .filter(|(_, d)| d.statement.device == runtime.device())
+            .flat_map(|(_, d)| &d.statement.destinations)
+            .filter(|d| d.kind == DestinationKind::SecretUseDestination)
+            .map(|d| d.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        if names.len() > rtk_types::defaults::MAX_DECLARED_DESTINATIONS {
+            view.secret_destination_gaps.push("The use ledger names more destinations than one declaration can hold. Only the most recent distinct destinations are checked here.".into());
+        }
+        for name in names {
+            if declared.contains(name.as_str()) {
+                continue;
+            }
+            let id = local_id(&name);
+            view.secret_destination_gaps.push(format!(
+                r#"This device's use ledger names {name:?}, absent from its declaration. If this device has never declared here, state its models with `rtk egress declare` first. To share that destination with the members, fill in the operator and infrastructure provider and run `rtk egress refresh --args '{{"space":"{space}","secret_destination":{{"id":"{id}","operator":"","infrastructure":""}}}}'`."#
+            ));
+        }
+        Ok::<_, Error>(())
+    }.await;
+    if let Err(error) = gaps {
+        view.secret_destination_check = Some(error.outcome());
+        rtk_env::note!(
+            Warn,
+            rtk_env::log::Step::Disclosure,
+            "could not compare local use history with the member declaration",
+            outcome = error.outcome()
+        );
+    }
+}
+
 /// The ledger can describe only disclosures held here. Replace its live link counts
 /// from a single sequencer observation without importing any pre-admission evidence.
 pub(super) async fn room_links(
@@ -162,6 +244,7 @@ pub(super) async fn dispatch(
                                 }
                                 .into()
                             }),
+                            org_signature: d.org_signature.map(|s| s.as_str().to_owned()),
                         })
                         .collect(),
                     reductions: inventory
@@ -225,17 +308,69 @@ pub(super) async fn dispatch(
             committed(operation, endpoint, space, seq).await
         }
         Request::EgressRefresh(input) => {
-            let outbox = endpoint
-                .refresh_egress_declaration(input.space)
-                .await
-                .map_err(domain)?;
+            let given = !input.org_attestations.is_empty();
+            let outbox = if let Some(service) = input.secret_destination {
+                if input.models.is_some() || given {
+                    return Err(Error::malformed("declare a secret-use destination separately from models or organization signatures"));
+                }
+                if !local_owner(&context).await {
+                    return Err(Error::denied("only the local owner can declare from the use ledger"));
+                }
+                let name = used_destinations(&context, input.space).await?
+                    .into_iter()
+                    .find(|name| local_id(name) == service.id)
+                    .ok_or_else(|| Error::refused(Outcome::NotFound, "local destination"))?;
+                let mut destination = Destination {
+                    id: DestinationId([0; 16]),
+                    name,
+                    kind: DestinationKind::SecretUseDestination,
+                    placement: Placement::Service {
+                        operator: Some(service.operator),
+                        infrastructure: Some(service.infrastructure),
+                    },
+                };
+                destination.id = destination.expected_id().map_err(domain)?;
+                rtk_env::note!(Debug, rtk_env::log::Step::Disclosure, "the owner selected a secret-use destination for the ordinary declaration checks");
+                endpoint.update_egress_destinations(input.space, vec![], vec![destination]).await
+            } else {
+                let models = input.models.map(|models| {
+                    models
+                        .into_iter()
+                        .map(|model| match model.trim() {
+                            "local" => rtk_sdk::StatedModel::Local,
+                            name => rtk_sdk::StatedModel::Provider(name.to_owned()),
+                        })
+                        .collect()
+                });
+                let signed = input
+                    .org_attestations
+                    .into_iter()
+                    .map(|signed| signed.decode())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(domain)?;
+                endpoint
+                    .declare_egress(input.space, models, signed)
+                    .await
+            }.map_err(domain)?;
             let seq = runtime
                 .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
                 .map_err(domain)?;
-            committed(operation, endpoint, input.space, seq).await
+            let confined = runtime
+                .device_classes()
+                .await
+                .is_some_and(|classes| classes.enforcement == rtk_types::EnforcementClass::X2);
+            let info = endpoint.space_info(input.space).await.map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::EgressRefreshResult {
+                    generation: info.policy_generation,
+                    seq,
+                    next_step: (given && !confined).then(|| UNCONFINED.to_owned()),
+                },
+            )
         }
         Request::EgressAcknowledge(input) => {
             let id = endpoint
@@ -284,6 +419,9 @@ pub(super) async fn dispatch(
         _ => Err(Error::malformed("label operation mismatch")),
     }
 }
+/// What the signer of a declaration hears where the device cannot say that its agents are confined.
+const UNCONFINED: &str = "The declaration is out, but the organization's signature does not count yet: this device's agents are not known to run confined (class X2), so the members read \"declared\". On a Linux user install, give each agent of this account a command and a workspace in its daemon.toml, leave confined at its default, set neither terminal nor file_drop, and restart the daemon. If a program outside confinement ever acted as one of them, run rtk custodian rotate after that. The device then says so by itself within about two minutes, and nothing has to be signed again. Check org_signature in rtk space inventory.";
+
 async fn committed(
     operation: OperationId,
     endpoint: &rtk_sdk::Endpoint,

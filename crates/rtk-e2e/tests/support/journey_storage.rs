@@ -146,6 +146,13 @@ pub struct Evidence {
     entries: std::collections::HashMap<String, (Vec<u8>, String)>,
 }
 
+impl Evidence {
+    /// Every journal object as the store holds it.
+    pub fn objects(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.values().map(|(bytes, _)| bytes.as_slice())
+    }
+}
+
 /// The primary files are separate from the broker directory on both backends.
 pub async fn backup(env: &Env, address: SocketAddr) -> PathBuf {
     let state = env.path(STATE);

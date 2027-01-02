@@ -103,7 +103,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -119,7 +119,7 @@ impl SpaceTemplate {
                 history_none: true,
                 expansion_hold: true,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -151,7 +151,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -167,7 +167,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -183,7 +183,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -199,7 +199,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: true,
@@ -275,6 +275,8 @@ pub struct TemplatePolicy {
     pub history_none: bool,
     pub expansion_hold: bool,
     pub agents_only: bool,
+    /// A message to a role wakes one claimant. Every space does this (§11.5), so it is shown and
+    /// not chosen.
     pub anycast: bool,
     pub approvals_on_e3: bool,
     pub min_s2_enforcement: Option<EnforcementClass>,
@@ -284,6 +286,8 @@ pub struct TemplatePolicy {
     pub min_label: ConfidentialityLabel,
     pub floor: TemplateFloor,
     /// Optional policy details shown by previews for specialized templates.
+    /// `1` when a request to somebody else needs a budget claim. It is no amount: amounts are in
+    /// the ledgers the claims name (§14.3), and another number is refused.
     #[serde(default)]
     pub swarm_budget: Option<u32>,
     #[serde(default)]
@@ -340,6 +344,7 @@ impl TemplatePolicy {
     pub fn set_axes(&mut self, confidentiality: Confidentiality, discoverability: Discoverability) {
         self.confidentiality = confidentiality;
         self.discoverability = discoverability;
+        self.anycast = true;
         let readable = confidentiality == Confidentiality::Transparent;
         let public = readable && discoverability == Discoverability::Listed;
         self.forum_search = readable;
@@ -390,7 +395,7 @@ impl Default for TemplatePolicy {
             history_none: false,
             expansion_hold: false,
             agents_only: false,
-            anycast: false,
+            anycast: true,
             approvals_on_e3: false,
             min_s2_enforcement: None,
             publishers_only: false,

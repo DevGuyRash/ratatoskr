@@ -63,7 +63,7 @@ pub(super) async fn ask_controllers(
         }
         Body::Veto { change } => (
             rtk_sdk::proposal_id(&change),
-            "Any device of the principal vetoes a change: run `rtk controller object` there with this proposal.",
+            crate::appeal::STATEMENT_OBJECTION,
         ),
         body => {
             if let Some(elsewhere) = crate::second_device::decided_elsewhere(&body) {
@@ -1551,10 +1551,7 @@ async fn accept_invitation(
         .find(|item| item.proposal == proposal)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
-    let channel = match confirmation.statement.channel {
-        rtk_proto::CeremonyChannel::SharedShell => format!(" {}", crate::ceremony::SHARED_LABEL),
-        _ => String::new(),
-    };
+    let channel = crate::ceremony::label(endpoint, &confirmation.statement).await?;
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
         sdk.decline_invitation(space, proposal)
             .await

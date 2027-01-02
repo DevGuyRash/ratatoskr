@@ -123,6 +123,31 @@ pub struct WitnessRecord {
     pub declaration_signature: Option<rtk_crypto::Signature>,
 }
 impl WitnessRecord {
+    /// Whether this witness co-signed both of two heads that one log cannot have: the same origin
+    /// and size with different roots (§25 A2, "removal on proven equivocation").
+    pub fn proves_equivocation(
+        &self,
+        first: &CheckpointNote,
+        second: &CheckpointNote,
+    ) -> Result<(), KtError> {
+        let (a, b) = (first.head(), second.head());
+        if a.origin != b.origin || a.size != b.size || a.root == b.root {
+            return Err(KtError::PoolRegistrationDenied);
+        }
+        let signed = |note: &CheckpointNote| {
+            note.signatures()
+                .iter()
+                .filter(|line| line.key_id == self.public_key.key_id_with_type(4))
+                .filter_map(|line| Cosignature::from_note_signature(line).ok())
+                .any(|cosignature| cosignature.verify(note.text(), &self.public_key))
+        };
+        if signed(first) && signed(second) {
+            Ok(())
+        } else {
+            Err(KtError::SignatureInvalid)
+        }
+    }
+
     /// The first timely signature on this note that matches the pinned witness.
     pub fn timely_signature<'a>(
         &self,

@@ -82,41 +82,18 @@ fn cached_inputs(
         return Ok(cached);
     }
     tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
-    let declarations = crate::egress::declarations(ctx, record.space)?;
-    let input = inputs(
+    let Assessment {
+        declarations,
+        input,
+        facts,
+        ..
+    } = assess(
         ctx,
         record.space,
         &record.policy,
         &record.group,
         members,
         epoch,
-        &declarations,
-    )?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                record.policy.generation,
-            )
-        })
-        .collect();
-    let inventory = rtk_labels::inventory::plaintext_inventory(
-        record.space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        record.space,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &input,
-        &inventory,
     )?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
@@ -257,6 +234,59 @@ fn live(
         &decision,
     )?;
     Ok((decision.label, lost))
+}
+
+/// What the label of a space is computed from (§3.5), read once for the label and for every answer
+/// that rests on it.
+pub(crate) struct Assessment {
+    pub declarations: Vec<rtk_labels::inventory::SequencedDeclaration>,
+    pub input: LabelInputs,
+    pub inventory: rtk_labels::PlaintextInventory,
+    pub facts: rtk_labels::ConfigFacts,
+}
+
+pub(crate) fn assess(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
+    members: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<Assessment> {
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input = inputs(ctx, space, policy, group, members, epoch, &declarations)?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                policy.generation,
+            )
+        })
+        .collect();
+    let inventory = rtk_labels::inventory::plaintext_inventory(
+        space,
+        &input.roster,
+        &declarations,
+        &generations,
+        ctx.now,
+    );
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        space,
+        &declarations,
+        policy,
+        &group.history,
+        &input,
+        &inventory,
+    )?;
+    Ok(Assessment {
+        declarations,
+        input,
+        inventory,
+        facts,
+    })
 }
 
 pub(crate) fn current_decision(
@@ -533,6 +563,12 @@ pub(crate) fn inputs(
         crate::operator_labels::merge(&mut operator, observed);
     }
     operator.statements.extend(route.disclosure());
+    operator.held = crate::operator_labels::sequencer_stated(ctx, space)?;
+    if !operator.held {
+        operator.statements.push(
+            "No signed statement of what this space's server runs is held here, so nothing is known of the services its operator runs.".into(),
+        );
+    }
     let (join_links, standing_host_readable_paths) =
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
@@ -1065,42 +1101,12 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     let (epoch, members) = snapshot
         .map(|snapshot| (snapshot.epoch, snapshot.members))
         .unwrap_or_else(|| (0, Vec::new()));
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input = inputs(
-        ctx,
-        space,
-        &record.policy,
-        &record.group,
-        &members,
-        epoch,
-        &declarations,
-    )?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                record.policy.generation,
-            )
-        })
-        .collect();
-    let plaintext = rtk_labels::inventory::plaintext_inventory(
-        space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        space,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &input,
-        &plaintext,
-    )?;
+    let Assessment {
+        declarations,
+        input,
+        inventory: plaintext,
+        facts,
+    } = assess(ctx, space, &record.policy, &record.group, &members, epoch)?;
     let mut combinations = rtk_labels::combinations::validate(&facts);
     crate::runtime_facts::scope_to_space(&mut combinations);
     let (ledger, history) = ledger(ctx.tx, space)?;

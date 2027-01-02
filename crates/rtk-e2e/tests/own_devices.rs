@@ -57,10 +57,16 @@ async fn a_running_daemon_cannot_sign_with_a_controller_it_handed_over() {
     assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
     let proposal = json!({"proposal": asked["proposal_id"]}).to_string();
     let proposal = done(&daemon, &["proposal", "get", "--args", &proposal]).await;
-    let (_, signed) = phone.confirm(
+    let (preview, signed) = phone.confirm(
         daemon.executable(),
         "sign",
         &proposal["proposal"].to_string(),
+    );
+    assert!(
+        preview["local_context"]
+            .as_str()
+            .unwrap()
+            .contains("local fingerprint")
     );
     let changed = reply(&daemon, &["controller", "change", "--args", &signed]).await;
     assert_eq!(changed["outcome"], "durably-queued");

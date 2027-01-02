@@ -151,7 +151,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     creation.messages.clear();
     creation.verb = rtk_policy::LinkVerb::Post;
     creation.uses = Some(3);
-    completed(daemon.call::<ops::LinkCreate>(&creation).await);
+    let inbound = completed(daemon.call::<ops::LinkCreate>(&creation).await).link;
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -197,11 +197,23 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             SecurityQuestion::Readers { space },
         )
         .await;
-    assert!(matches!(
-        readers.answer(),
-        TypedAnswer::Confidentiality(answer)
-            if answer.roster.len() == 1 && answer.roster[0].device == device
-    ));
+    let TypedAnswer::Confidentiality(answer) = readers.answer() else {
+        panic!("expected the space inventories");
+    };
+    assert_eq!(answer.roster.len(), 1);
+    assert_eq!(answer.roster[0].device, device);
+    for disclosure in [
+        "couriers see file presence",
+        "sequencer sees the ordered references",
+        "link files to senders, threads, audiences",
+        "readable backups can learn the associations",
+        "transfer operators see ciphertext references",
+        "proxies that terminate a transfer",
+        "A download does not establish a read",
+    ] {
+        assert!(answer.file_visibility.contains(disclosure));
+        assert!(readers.text().contains(disclosure));
+    }
 
     assert!(
         readers
@@ -310,7 +322,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let TypedAnswer::Link(answer) = panel.answer() else {
         panic!("UX-7")
     };
-    assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
+    assert_eq!((answer.level.as_str(), answer.live), ("L1", Some(true)));
     assert!(!answer.host_proof_paths.is_empty());
 
     // The reference manifest (Appendix F3) says nothing about waking or requests, which the defaults
@@ -540,6 +552,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         "Pass-through uses are reveal-equivalent",
         "T-ROOT",
         "Sequencer equivocation (verified)",
+        "whether the header is truthful",
+        "whether a person, an operator or a model",
+        "compare sequence continuity and witnessed checkpoints",
+        "a final message withheld from every member",
+        "Maximum overshoot: no bound",
     ] {
         assert!(all.text().contains(line), "missing {line}");
     }
@@ -548,6 +565,9 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         panic!("a guarantee answer")
     };
     for line in &answer.guarantees {
+        for fact in [&line.scope, &line.issuer, &line.failure_mode] {
+            assert!(!fact.is_empty() && all.text().contains(fact), "{}", line.id);
+        }
         for (name, holds) in &line.conditions {
             let basis = &line.bases[name];
             assert_ne!(basis.seen, "not observed here", "{}: {name}", line.id);
@@ -591,6 +611,11 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     .await
     .expect("the server's report about its journals is read");
     assert_eq!(journal.in_force, Some(false));
+    assert_eq!(journal.issuer, "the independent authority journal");
+    assert_eq!(
+        journal.scope,
+        "authority events and primary-store application"
+    );
     let basis = &journal.bases[rtk_labels::basis::JOURNAL_DURABLE];
     let effects = completed(
         asked
@@ -684,6 +709,36 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     asked.seen.sort();
     asked.seen.dedup();
     assert_eq!(asked.seen.len(), 16);
+
+    // A restart with an unreadable primary leaves the endpoint and its own
+    // committed declarations available. Nobody here knows if the link still works.
+    use std::os::unix::fs::PermissionsExt;
+    drop(asked.daemon.process.take());
+    let primary = asked.daemon.state.path().join("broker/primary.db");
+    std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o000)).unwrap();
+    asked.daemon.restart().await;
+    let offline = asked
+        .ask(
+            &["security", "link", &inbound.to_string()],
+            SecurityQuestion::Link { link: inbound },
+        )
+        .await;
+    std::fs::set_permissions(primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let TypedAnswer::Link(panel) = offline.answer() else {
+        panic!("UX-7 offline")
+    };
+    assert_eq!(panel.uses_allowed, Some(3));
+    assert_eq!(
+        (panel.live, panel.fetches, panel.redemptions),
+        (None, None, None)
+    );
+    assert!(offline.text().contains("may still be able to open"));
+    assert!(
+        offline
+            .not_established()
+            .iter()
+            .any(|line| line.contains("sequencer"))
+    );
 }
 
 fn refused_with(response: Response<RehearseResult>) -> Outcome {

@@ -217,6 +217,59 @@ pub(crate) async fn notices(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expi
         .collect()
 }
 
+/// When the caller only has a digest, refer to the notice that has the controller set (§12.9).
+pub(crate) const STATEMENT_OBJECTION: &str = "Check `rtk daemon status` for the deadline and who can object. Use `rtk controller object` on an active device only when the notice offers it.";
+
+/// What this daemon's person is told about each signed decision of this principal that waits for
+/// objections (§12.9), with the command that objects. The window protects nobody who isn't told.
+pub(crate) async fn waiting(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
+    use rtk_proto::ControllerStatementBody as Body;
+    let Ok(state) = runtime.endpoint().identity_state().await else {
+        return Vec::new();
+    };
+    state
+        .pending()
+        .filter_map(|record| {
+            let rtk_identity::StatementState::Pending(change) = &record.state else {
+                return None;
+            };
+            let what = match &record.statement.statement.body {
+                Body::ControllerChange { .. } => "a change of the keys that decide for this identity",
+                Body::RoleBinding(_) => "another key that may act for this identity",
+                Body::Reveal { .. } | Body::RevealAllow { .. } => "showing a secret in plain",
+                _ => "a decision of this identity's controllers",
+            };
+            let lapsed = runtime.endpoint().now() >= change.window_ends;
+            let proposal = rtk_sdk::proposal_id(&change.digest);
+            let remedy = if lapsed {
+                rtk_env::note!(
+                    Debug,
+                    rtk_env::log::Step::Journal,
+                    "objection deadline reached without a complete journal read, decision still unknown"
+                );
+                format!("whether {what} ({proposal}) took effect is unknown. Reconnect and check `rtk security controller`")
+            } else if state.controller_set.as_ref().is_some_and(rtk_proto::ControllerSet::is_single_key) {
+                format!(
+                    "{what} is pending. With one controller key, only the identity authority can object. If you did not decide this, ask it to veto proposal {proposal} before {}.",
+                    change.window_ends.rfc3339()
+                )
+            } else {
+                format!(
+                    "{what} is pending. If you did not decide that, object from an active device before {} with `rtk controller object --args '{{\"proposal\": \"{proposal}\"}}'`",
+                    change.window_ends.rfc3339()
+                )
+            };
+            Some(rtk_api::dto::Expiring {
+                principal: change.principal,
+                what: rtk_api::dto::ExpiringThing::StatementObjection,
+                expires: change.window_ends,
+                lapsed,
+                remedy,
+            })
+        })
+        .collect()
+}
+
 /// On a person's own device: show the recoveries of its principal, object to them once the person
 /// confirmed that, and with `remove` take the devices out that they brought. That needs the
 /// controllers in force, and settles the contest.

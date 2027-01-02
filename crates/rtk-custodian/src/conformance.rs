@@ -88,6 +88,17 @@ impl ConformanceStatement {
 }
 
 impl Custodian {
+    /// This custodian's word that no agent reaches the session of the person who decides on its
+    /// installation (§12.9, §25 B3). The caller read that in the receipt of the installation.
+    pub fn agents_apart(&self) -> Result<Signed<rtk_identity::AgentsApart>> {
+        Ok(Signed::sign(
+            rtk_identity::AgentsApart {
+                custodian: self.inner.keys.custodian_key(),
+            },
+            self.inner.keys.device(),
+        )?)
+    }
+
     /// Reproduce the published document, including its fixed issuance time. Current
     /// custody is evaluated separately by `custody()` using the clock and expiry.
     pub fn conformance_statement(

@@ -442,6 +442,8 @@ pub const LINK_L3_LIFETIME: DurationMs = DurationMs::from_hours(1);
 pub const TICKET_LIFETIME: DurationMs = DurationMs::from_hours(24);
 /// `max-auto-reply-depth` (§6.7, §25 C1).
 pub const MAX_AUTO_REPLY_DEPTH: u64 = 8;
+/// Maximum distinct destinations on one device's egress declaration (§7.5).
+pub const MAX_DECLARED_DESTINATIONS: usize = 64;
 /// Automatic replies per sender per thread in an unverified-depth chain (§25 C1).
 pub const UNVERIFIED_DEPTH_AUTO_REPLIES: u64 = 4;
 /// The window for [`UNVERIFIED_DEPTH_AUTO_REPLIES`] (§25 C1).

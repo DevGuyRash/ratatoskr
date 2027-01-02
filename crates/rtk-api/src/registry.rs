@@ -398,6 +398,16 @@ impl OperationSpec {
         if matches!(self.id, SpaceSuccession | SpaceRecover) {
             result.extend([F::DependencyMissing, F::HeaderMismatch]);
         }
+        if self.id == SecurityAnswer {
+            // The S1 answer checks the source message and the envelope's current standing
+            // through the same gates as secret.forward (§7.11, §20).
+            result.extend([
+                F::TargetBurned,
+                F::BurnedBeforeDelivery,
+                F::UnsupportedForRecipient,
+                F::SecretUseDenied { reason: None },
+            ]);
+        }
         if self.id == SpaceRecover {
             // A recovered membership commit and its Welcome go through MLS.
             result.extend([F::DecryptFailed, F::EpochStale]);
@@ -868,7 +878,7 @@ catalogue! {
     SpaceLabelsSet: "space.labels.set", 1, LabelPolicyRequest => Committed, Identity, false, "Sequence admission and approved-destination policy before it affects labels or admissions.";
     EgressPrepareJoin: "egress.prepare_join", 1, EgressPublishRequest => Empty, Write, false, "Prepare the member declaration carried by a signed join offer, before approved-destination admission.";
     EgressPublish: "egress.publish", 1, EgressPublishRequest => Committed, Write, false, "Sign and sequence the local member's complete plaintext declaration before using new destinations.";
-    EgressRefresh: "egress.refresh", 1, SpaceRequest => Committed, Write, false, "Refresh the member declaration at the current time and policy generation.";
+    EgressRefresh: "egress.refresh", 1, EgressRefreshRequest => EgressRefreshResult, Write, false, "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.";
     EgressAcknowledge: "egress.acknowledge", 1, SpaceRequest => ProposalView, Identity, false, "Prepare the exact sequenced destination growth for a separated confirmation.";
     AdmissionReattest: "admission.reattest", 1, AdmissionReattestRequest => Committed, Identity, false, "Record an inviter's signed out-of-band re-attestation; historical ranges remain immutable.";
     DisclosureDetail: "disclosure.detail", 1, DisclosureDetailRequest => DisclosureDetailResult, Read, false, "Read authorized sink detail while its per-entry data key remains live.";
