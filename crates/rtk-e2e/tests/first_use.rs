@@ -1897,7 +1897,8 @@ fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
     let command = format!("rtk egress declare --space {id} --model PROVIDER");
     assert!(hint.contains(&command), "{hint}");
     // What the device adds itself is in the hint, so that nobody has to look for it.
-    assert!(hint.contains(rtk_env::log::NOTICE), "{hint}");
+    // The daemon built by bin_path has dev-logs, independently of this test process.
+    assert!(hint.contains("RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account"), "{hint}");
     let answer = || {
         let guarantee = ["--guarantee", "host-confidentiality"];
         let asked = [&["security", "guarantee", id][..], &guarantee].concat();
