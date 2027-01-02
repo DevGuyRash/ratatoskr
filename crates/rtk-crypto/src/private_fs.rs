@@ -6,6 +6,17 @@ use std::{
     path::Path,
 };
 
+/// Where a child's output goes that nobody reads, and input that is empty. Windows refuses the `NUL`
+/// device to a program in an AppContainer. An installed service has it as its standard error, from
+/// the process that started it outside, and passes that on.
+pub fn nowhere() -> std::process::Stdio {
+    #[cfg(windows)]
+    if in_container() {
+        return io::stderr().into();
+    }
+    std::process::Stdio::null()
+}
+
 /// Sync directory entries on Unix after a file has been flushed and published.
 /// Windows has no equivalent directory fsync through std. The caller must
 /// flush its writable file handle before renaming it on either platform.

@@ -4,7 +4,6 @@
 use super::*;
 
 use rtk_api::dto::{RehearsalBackend, RehearseRequest};
-use std::process::Stdio;
 
 /// A run uses every processor, so one at a time.
 static RUNNING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -52,8 +51,8 @@ pub(super) async fn run(input: RehearseRequest, state_dir: &std::path::Path) -> 
         .arg(format!("--backend={backend}"))
         .env_clear()
         .envs(crate::process::child_environment())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(rtk_crypto::private_fs::nowhere())
+        .stderr(rtk_crypto::private_fs::nowhere())
         .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(LONGEST, run).await.map_err(|_| {

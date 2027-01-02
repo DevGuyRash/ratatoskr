@@ -18,7 +18,7 @@ fn run(command: &mut Command, input: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(crate::private_fs::nowhere())
         .spawn()
         .map_err(|_| unavailable())?;
     let mut output = Zeroizing::new(Vec::with_capacity(16385));

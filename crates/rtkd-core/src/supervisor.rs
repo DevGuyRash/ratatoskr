@@ -833,8 +833,8 @@ mod local {
             // What stops or fails this daemon at a chosen step does so in its roles as well.
             .envs(std::env::var_os(FAILPOINTS).map(|spec| (FAILPOINTS, spec)))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(rtk_crypto::private_fs::nowhere())
+            .stderr(rtk_crypto::private_fs::nowhere())
             .kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);

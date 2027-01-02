@@ -2212,7 +2212,7 @@ impl EndpointRuntime {
         let child = command
             .arg("--config")
             .arg(directory.join("broker.toml"))
-            .stdout(std::process::Stdio::null())
+            .stdout(rtk_crypto::private_fs::nowhere())
             .stderr(std::process::Stdio::inherit())
             .spawn()
             .map_err(failed!("could not start the own broker's process"))?;

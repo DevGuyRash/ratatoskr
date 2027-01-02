@@ -81,6 +81,11 @@ async fn contained_part() {
     private_fs::open(state.join("file")).unwrap();
     tempfile::tempfile_in(&state).unwrap();
     tempfile::tempfile().unwrap();
+    // A broker holds its state by a directory among the temporary files, and one beside its own.
+    for above in [std::env::temp_dir(), place.join("server")] {
+        private_fs::directory(above.join("held"))
+            .unwrap_or_else(|error| panic!("{}: {error}", above.display()));
+    }
 
     // One that others may use is still refused, by name.
     let open = place.join("server").join("open");
@@ -95,7 +100,7 @@ async fn contained_part() {
         .env_clear()
         .env("SystemRoot", std::env::var_os("SystemRoot").unwrap())
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(private_fs::nowhere())
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();

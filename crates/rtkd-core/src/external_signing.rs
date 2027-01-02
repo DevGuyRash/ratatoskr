@@ -175,7 +175,7 @@ impl Agent {
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(rtk_crypto::private_fs::nowhere())
             .spawn()
             .map_err(|_| unavailable())?;
         let mut input = child.stdin.take().ok_or_else(unavailable)?;
