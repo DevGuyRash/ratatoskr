@@ -7010,7 +7010,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
- "tracing",
  "url",
  "webpki-roots",
  "x509-parser",
