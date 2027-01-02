@@ -175,6 +175,14 @@ impl PlatformTransport for FakeTransport {
         request: PlatformRequest,
         permit: &rtk_sdk::EffectPermit,
     ) -> rtk_sdk::CallResult {
+        if rtk_env::failpoint!("bridge.test.hold").is_err() {
+            return rtk_sdk::CallResult::Refused(rtk_sdk::ExternalResponse {
+                status: Some(403),
+                body: rtk_types::Outcome::VerificationStale
+                    .to_string()
+                    .into_bytes(),
+            });
+        }
         if let Some(ledger) = permit.disclosure {
             assert!(
                 self.endpoint

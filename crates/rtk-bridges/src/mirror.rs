@@ -35,6 +35,13 @@ const SCAN_LIMIT: usize = 64;
 /// The largest attachment mirrored (PRD §17.6 platform limits).
 const MAX_FILE: u64 = 512 * 1024;
 
+fn refusal(body: &[u8]) -> Outcome {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(Outcome::Failed)
+}
+
 /// What a pass did for one attachment.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MirrorReport {
@@ -1056,6 +1063,16 @@ impl<T: PlatformTransport> Bridge<T> {
     }
     /// Apply a finished effect: post bookkeeping on success, nothing on a definite refusal,
     /// and an unresolved effect keeps its flight (never retried silently).
+    async fn erase_unsent(&self, id: RegistrationId, flight: &Flight) -> Result<()> {
+        self.burn_carried(&Posted {
+            message: flight.message,
+            request: flight.request,
+        })
+        .await?;
+        crate::bridge::boundary("bridge.mirror.erased_unsent")?;
+        self.store.delete(attempt_key(id, flight.message)?).await
+    }
+
     async fn settle(
         &self,
         registration: &Registration,
@@ -1076,14 +1093,15 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await
             }
             Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                let outcome = refusal(&response.body);
                 if !flight.deletion {
-                    self.not_posted(id, message).await?;
+                    if transient(&outcome) {
+                        self.erase_unsent(id, &flight).await?;
+                    } else {
+                        self.not_posted(id, message).await?;
+                    }
                 }
                 self.set_flight(id, None).await?;
-                let outcome = std::str::from_utf8(&response.body)
-                    .ok()
-                    .and_then(|body| body.parse::<Outcome>().ok())
-                    .unwrap_or(Outcome::Failed);
                 Err(Error(outcome))
             }
             Ok(EffectOutcome::Abandoned) => {
@@ -1129,17 +1147,16 @@ impl<T: PlatformTransport> Bridge<T> {
         else {
             return Ok(Some(flight));
         };
-        if standing == rtk_sdk::EffectStanding::NotDone {
-            // A new plan replaces this message's burn watch. Erase the old
-            // copy first, leaving both the source cursor and deletion watch intact.
+        let retry = standing == rtk_sdk::EffectStanding::Ended
+            && !flight.deletion
+            && runner
+                .last_response(self.carrier, flight.request)
+                .await
+                .map_err(read_error)?
+                .is_some_and(|response| transient(&refusal(&response.body)));
+        if standing == rtk_sdk::EffectStanding::NotDone || retry {
             if !flight.deletion {
-                self.burn_carried(&Posted {
-                    message: flight.message,
-                    request: flight.request,
-                })
-                .await?;
-                crate::bridge::boundary("bridge.mirror.erased_unsent")?;
-                self.store.delete(attempt_key(id, flight.message)?).await?;
+                self.erase_unsent(id, &flight).await?;
             }
             self.set_flight(id, None).await?;
             return Ok(None);
