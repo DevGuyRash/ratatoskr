@@ -34,6 +34,8 @@ mod release_records;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
 #[cfg(target_os = "linux")]
+#[path = "support/service_diagnostics.rs"]
+mod service_diagnostics;
 #[path = "support/mod.rs"]
 mod support;
 #[cfg(target_os = "linux")]

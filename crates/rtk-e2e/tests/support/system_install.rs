@@ -657,6 +657,11 @@ pub fn guest() {
             );
             println!("---- {unit}\n{status}");
         }
+        for state in fs::read_dir("/var/lib").unwrap().flatten() {
+            if state.file_name().to_string_lossy().starts_with("rtk-") {
+                crate::service_diagnostics::print(&state.path());
+            }
+        }
     }
     report.write(passed);
 }
@@ -957,11 +962,12 @@ async fn base(report: &mut Report, personal: bool) {
                 .then_some(())
                 .ok_or_else(|| up.to_string())
         });
+        // Every endpoint makes the keys for a broker of its own; only one that starts it takes a port.
         assert!(
             !Service::parse("bridge-discord")
                 .unwrap()
                 .state()
-                .join("broker")
+                .join("broker/port")
                 .exists()
         );
         let organization = |state: &Path| {

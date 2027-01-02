@@ -2,6 +2,8 @@
 
 PRD §17.5 names a mechanism for each system, in the rows of installations an administrator makes. It limits what one of our own services can do once it was taken over. It is never counted as the confinement of an agent (X2), and a user install has none of it. `rtk --service endpoint daemon status` says for the endpoint and its custodian what each process saw of its own confinement, and `rtk gateway` says it for the gateway. @@STATE@@
 
+**What a custodian still takes on its service's word.** An installed service that runs its own broker tells the custodian that broker's key. The first key stays, a later one needs the broker's signed change, and an administrator's `--broker` always wins. The custodian takes no secret without the key of its space's server, and refuses another server for a space it already holds a secret of. But which server a space is at, the service says. Once taken over, it can name its own broker for a new secret of a space the custodian holds nothing of yet, and then hide that secret's revocation. Secrets that came in before are safe from that. [What closes it](../FOLLOWUPS.md) is the server's key inside the secret's envelope.
+
 ## Windows
 
 Each service and each custodian gets an AppContainer of its own, and its token is write-restricted. No certificate is needed.
