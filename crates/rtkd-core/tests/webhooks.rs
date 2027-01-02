@@ -2559,15 +2559,30 @@ async fn egress() {
         .ensure_solo()
         .await
         .unwrap();
-    assert!(
-        !r.base
-            .alice
-            .endpoint
-            .disclosures(solo, None, 16)
+    let ledger = r
+        .base
+        .alice
+        .endpoint
+        .disclosures(solo, None, 16)
+        .await
+        .unwrap();
+    let sent_entry = ledger
+        .iter()
+        .find(|row| row.intent.statement.webhook.is_some())
+        .unwrap();
+    let detail = completed(
+        r.alice
+            .call::<ops::DisclosureDetail>(&rtk_api::dto::DisclosureDetailRequest {
+                space: solo,
+                ledger: sent_entry.intent.statement.ledger_id.into(),
+            })
             .await
-            .unwrap()
-            .is_empty()
+            .reply,
     );
+    let rtk_labels::ledger::DetailView::Full(held) = detail.detail.decode().unwrap() else {
+        panic!("new disclosure detail already reduced");
+    };
+    assert_eq!(held.url, r.url);
 
     // The author has no access to the executor's private request.
     awaited("the signed exposure in the source space", || async {
