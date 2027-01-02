@@ -1481,6 +1481,10 @@ pub struct KeyView {
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
     pub external_status_warning: Option<String>,
+    /// Your own recovery role in force. Keep it as the `binding_file` of `--signer`: it is public
+    /// and no recovery with this key works without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_binding: Option<KeyBindRequest>,
 }
 
 /// Read or rotate this endpoint's custodian key.

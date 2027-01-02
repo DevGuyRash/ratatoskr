@@ -630,6 +630,7 @@ impl IdentityAttestation {
             external_signature: self.external_signature.clone(),
             openpgp_certificate,
             external_key_expiry,
+            status: None,
         }
     }
 

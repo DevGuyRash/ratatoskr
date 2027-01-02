@@ -515,9 +515,11 @@ impl Recoveries {
             // the code in force and may be used only for this exact announcement.
             let action =
                 rtk_identity::RecoveryAction::Admit(Box::new(certificate.statement.clone()));
-            self.checked.is_some()
-                && directory.and_then(|entry| recovery_delegate(entry, role, &action, at))
-                    == Some(code.signer)
+            self.checked.as_ref().is_some_and(|set| {
+                directory.and_then(|entry| {
+                    recovery_delegate(entry, set.history_root(), role, &action, at)
+                }) == Some(code.signer)
+            })
         } else {
             match self.codes.current() {
                 Some(held) => held == code.signer,
@@ -1346,13 +1348,14 @@ where
 
 fn recovery_delegate(
     entry: &rtk_kt::KtEntry,
+    root: Option<&rtk_identity::OrgRoot>,
     role: &rtk_identity::RecoveryRoleUse,
     action: &rtk_identity::RecoveryAction,
     at: rtk_types::Timestamp,
 ) -> Option<rtk_crypto::VerifyingKey> {
     let initial = entry.credentials.first()?.controller_set.as_ref()?;
     let grant = role
-        .required_role(entry.principal, action, at, initial)
+        .required_role(entry.principal, action, at, initial, root)
         .ok()?;
     entry.holds_role(&grant).then_some(role.mandate.delegate)
 }
@@ -1499,7 +1502,12 @@ where
             )
         }
         Some(rtk_identity::IdentityRecord::RecoveryVeto(veto)) if principal == caller.principal => {
-            let key = recoveries(shared, principal).await?.codes.current();
+            let known = recoveries(shared, principal).await?;
+            let key = known.codes.current();
+            let root = known
+                .checked
+                .as_ref()
+                .and_then(|set| set.history_root().cloned());
             let veto = veto.clone();
             let entry = if veto.statement.role.is_some() {
                 crate::kt::held(shared, principal).await?
@@ -1513,7 +1521,7 @@ where
                         entry.as_ref().and_then(|entry| {
                             let action =
                                 rtk_identity::RecoveryAction::Object(veto.statement.change);
-                            recovery_delegate(entry, role, &action, now)
+                            recovery_delegate(entry, root.as_ref(), role, &action, now)
                         })
                     } else {
                         key

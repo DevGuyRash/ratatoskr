@@ -39,6 +39,10 @@ pub(super) async fn dispatch(
                 .evidence
                 .decode()
                 .map_err(|_| Error::malformed("binding evidence"))?;
+            let evidence = endpoint
+                .with_controller_status(statement.clone(), evidence)
+                .await
+                .map_err(domain)?;
             super::device::prepare(
                 operation,
                 endpoint,
@@ -253,6 +257,17 @@ pub(super) async fn views(
                 .map(rtk_authority::ForgeObservation::advisory),
         );
     }
+    for (key, statement, evidence) in endpoint.recovery_grants().await.map_err(domain)? {
+        if let Some(item) = items
+            .iter_mut()
+            .find(|item| item.key == rtk_api::dto::ControllerKeyId::from(key))
+        {
+            item.recovery_binding = Some(rtk_api::dto::KeyBindRequest {
+                statement: rtk_api::dto::Rce::new(&statement).map_err(domain)?,
+                evidence: rtk_api::dto::Rce::new(&evidence).map_err(domain)?,
+            });
+        }
+    }
     #[cfg(feature = "openpgp")]
     for (key, issuers) in endpoint.certification_claims().await.map_err(domain)? {
         if let Some(item) = items
@@ -287,6 +302,7 @@ fn key_view(material: &rtk_proto::KeyMaterial) -> Result<rtk_api::dto::KeyView> 
         revoked: false,
         external_status_checked_at: None,
         external_status_warning: None,
+        recovery_binding: None,
         attestations: Vec::new(),
     })
 }

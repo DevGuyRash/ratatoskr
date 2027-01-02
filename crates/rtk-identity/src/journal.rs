@@ -2400,6 +2400,23 @@ pub(crate) fn grant_applied(
     })
 }
 
+/// The controller set that `prefix` leaves in force at `point`.
+pub(crate) fn controllers_at(
+    prefix: &[&JournaledIdentity],
+    cx: &IdentityContext<'_>,
+    at: Timestamp,
+    point: JournalPoint,
+) -> Option<ControllerSet> {
+    let (state, _) = replay(prefix, cx, at, at.into(), false).ok()?;
+    state
+        .history
+        .into_iter()
+        .filter(|version| version.point < point)
+        .max_by_key(|version| version.point)
+        .map(|version| version.set)
+        .or_else(|| Some(cx.initial_set.clone()))
+}
+
 /// Replay the supplied prefix. An unrelated receipt can neither open a window earlier nor extend it.
 /// Only advance pending decisions as far as every remaining decision and the reader's clock allow.
 fn replay(
