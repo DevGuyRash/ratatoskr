@@ -675,7 +675,7 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
 }
 
 /// The spaces with work, and a word in the log where they could not be read.
-fn due<T: Default>(found: Result<T>) -> T {
+fn readable<T: Default>(found: Result<T>) -> T {
     found.unwrap_or_else(|error| {
         rtk_env::log::note!(
             Warn,
@@ -712,7 +712,7 @@ impl crate::BrokerClient {
                 self.align_rights().await;
                 aligned = tokio::time::Instant::now();
             }
-            for space in due(self.grants_due().await) {
+            for space in readable(self.grants_due().await) {
                 if let Err(error) = self.endpoint.align_broker_rights(self, space).await {
                     rtk_env::log::note!(
                         Debug,
@@ -723,7 +723,7 @@ impl crate::BrokerClient {
                     );
                 }
             }
-            for space in due(self.pages_due().await) {
+            for space in readable(self.pages_due().await) {
                 if let Err(error) = self.keep_page(space).await {
                     rtk_env::log::note!(
                         Debug,

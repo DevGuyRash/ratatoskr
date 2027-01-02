@@ -1216,7 +1216,7 @@ fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, signer: PrincipalId, epoch: u64) 
         return space::contradict_with(ctx, space, "newcomer-state");
     }
     let id = queue_anchor(ctx, space, epoch)?;
-    space::contradict_after(ctx, space, "newcomer-state", id)?;
+    space::contradict_after(ctx, space, "newcomer-state")?;
     ctx.tx.put(EVIDENCE, space.as_bytes(), &id)
 }
 

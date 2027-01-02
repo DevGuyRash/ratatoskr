@@ -72,7 +72,7 @@ fn storage(e: rusqlite::Error) -> BrokerError {
         Warn,
         Step::Storage,
         "partner journal storage unavailable",
-        sqlite = e.sqlite_error().map(|error| error.extended_code),
+        sqlite = e.sqlite_error().map(|error| error.extended_code.get()),
         development_detail = rtk_env::log::causes(&e)
     );
     BrokerError::Failed("partner journal storage or quota")

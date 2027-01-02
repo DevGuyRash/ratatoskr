@@ -91,7 +91,12 @@ impl Lifecycle {
                     note!(Info, Step::Custodian, "custodian available again");
                 }
                 if let Some(reason) = info.veiled_unavailable() {
-                    note!(Warn, Step::Custodian, "veiled use is unavailable");
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "veiled use is unavailable",
+                        development_detail = reason.to_owned()
+                    );
                     true
                 } else {
                     false

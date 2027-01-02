@@ -7144,15 +7144,10 @@ pub(crate) fn contradict_with(ctx: &mut Ctx<'_>, space: SpaceId, evidence: &str)
     contradict(ctx, space)
 }
 
-/// Move a space to `contradicted`, except that `last`, this device's own signed side of the
-/// conflict, still goes out: the evidence identifies who conflicted (§7.7). The group keeps
+/// Move a space to `contradicted`, except that this device's own signed side of the
+/// conflict still goes out: the evidence identifies who conflicted (§7.7). The group keeps
 /// following commits until it has, so that a commit racing it does not suppress it.
-pub(crate) fn contradict_after(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-    evidence: &str,
-    last: OutboxId,
-) -> Result<()> {
+pub(crate) fn contradict_after(ctx: &mut Ctx<'_>, space: SpaceId, evidence: &str) -> Result<()> {
     suspend(ctx, space, evidence)?;
     note!(
         Warn,

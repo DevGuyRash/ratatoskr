@@ -105,8 +105,8 @@ fn write_story() {
     }
     use rtk_crypto::log::{self, Context, Program, Step, note};
     use rtk_types::{
-        DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, MessageRef, Outcome, Seq,
-        SpaceId, Timestamp,
+        BrokerId, Contradiction, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest,
+        MessageRef, OrgId, Outcome, SandboxLayer, Seq, SpaceId, Timestamp, X2Withheld,
     };
     use std::time::Duration;
     log::init(Program::Broker, None);
@@ -124,7 +124,12 @@ fn write_story() {
             "checking delivery",
             message,
             at = Timestamp::from_millis(123),
-            class = EffectClass::E2
+            class = EffectClass::E2,
+            peer = BrokerId::from_bytes([4; 32]),
+            withheld = X2Withheld::CustodianSilent,
+            layer = SandboxLayer::Landlock,
+            found = Contradiction::MissingControl,
+            org = None::<OrgId>
         );
         note!(
             Change,
@@ -220,6 +225,14 @@ fn find_story_by_space_and_device() {
     );
     assert_eq!(rows[0]["fields"]["at"]["unix_ms"], 123);
     assert_eq!(rows[0]["fields"]["class"], "E2");
+    // A broker stands there as an operator sees it, and selects the story by that.
+    let broker = "04".repeat(32);
+    assert_eq!(rows[0]["fields"]["peer"]["broker"], broker);
+    assert_eq!(json, read(&broker, &[]));
+    assert_eq!(rows[0]["fields"]["withheld"], "custodian-silent");
+    assert_eq!(rows[0]["fields"]["layer"], "landlock");
+    assert_eq!(rows[0]["fields"]["found"], "missing-control");
+    assert!(rows[0]["fields"].get("org").is_none());
     assert_eq!(rows[1]["event"], "change");
     assert_eq!(rows[1]["fields"]["from"]["generation"], 3);
     assert_eq!(rows[1]["fields"]["to"]["generation"], 4);

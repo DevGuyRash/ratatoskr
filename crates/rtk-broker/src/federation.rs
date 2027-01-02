@@ -87,7 +87,7 @@ use rtk_proto::{
     Statement,
 };
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{DurationMs, OrgId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
@@ -2162,12 +2162,8 @@ impl Drop for Forget<'_> {
     }
 }
 
-/// Send `message` on the link; false when that fails or the link is reset first (a write blocked
-/// on a peer that stopped reading still ends with a reset, or at shutdown). Both ends may be
-/// writing more than the socket buffers hold, so the heartbeat in the link loop cannot enforce
-/// this deadline. A timed-out, possibly partial frame ends the link; it is never reused.
 /// A peer asked for more at one time than it may. It waits for the answer until its own limit.
-fn unanswered(peer: BrokerId) {
+fn too_many_questions(peer: BrokerId) {
     note!(
         Refused,
         Step::Network,
@@ -2176,6 +2172,10 @@ fn unanswered(peer: BrokerId) {
     );
 }
 
+/// Send `message` on the link; false when that fails or the link is reset first (a write blocked
+/// on a peer that stopped reading still ends with a reset, or at shutdown). Both ends may be
+/// writing more than the socket buffers hold, so the heartbeat in the link loop cannot enforce
+/// this deadline. A timed-out, possibly partial frame ends the link; it is never reused.
 async fn send_or_reset(
     wire: &mut Wire,
     message: &PeerMessage,
@@ -3453,7 +3453,7 @@ where
                 return false;
             }
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3482,7 +3482,7 @@ where
         #[cfg(feature = "raft")]
         PeerMessage::RaftRequest { id, body } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let Ok(request) = crate::wire::decode::<crate::raft::Rpc>(&body) else {
@@ -3542,7 +3542,7 @@ where
             }
             // Past the budget a query goes unanswered and the asker's wait runs out.
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3892,7 +3892,7 @@ where
             credential,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3934,7 +3934,7 @@ where
         }
         PeerMessage::CheckMembership { id, question } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -3994,7 +3994,7 @@ where
             permission,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();
@@ -4028,7 +4028,7 @@ where
             admissions,
         } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
-                unanswered(peer);
+                too_many_questions(peer);
                 return true;
             };
             let shared = shared.clone();

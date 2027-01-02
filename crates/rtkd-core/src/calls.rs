@@ -2155,7 +2155,7 @@ impl Worker {
     }
 }
 
-/// A component that does not stop in order is killed with its handle.
+/// Say that a process of a call did not stop in order. Nothing waits for it any longer.
 fn stopped<T, E: HasOutcome>(stopped: std::result::Result<T, E>) {
     if let Err(error) = stopped {
         note!(
@@ -2167,7 +2167,7 @@ fn stopped<T, E: HasOutcome>(stopped: std::result::Result<T, E>) {
     }
 }
 
-/// A start that cannot be taken back is settled by the next pass.
+/// Say that the start of a call could not be taken back.
 fn abandoned<T, E: HasOutcome>(abandoned: std::result::Result<T, E>) {
     if let Err(error) = abandoned {
         note!(

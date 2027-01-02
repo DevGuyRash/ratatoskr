@@ -407,7 +407,7 @@ fn export_items(
                     Warn,
                     Step::Outbox,
                     "a change of membership holds up what is exported behind it",
-                    space = commit.space,
+                    space = commit.header.statement.space,
                     outcome
                 );
                 break;

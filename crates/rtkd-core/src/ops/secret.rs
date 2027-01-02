@@ -1259,16 +1259,13 @@ async fn plan_record(
             "two of these recipients keep their secrets with the same custodian, as agents of one installation do: put the value once for each of them, and it still counts as one",
         ));
     }
-    if *local
-        && !metadata.policy.veiled_uses.is_empty()
-        && let Some(reason) = info.veiled_unavailable()
-    {
+    if *local && !metadata.policy.veiled_uses.is_empty() && info.veiled_unavailable().is_some() {
         note!(
             Refused,
             Step::Custodian,
             "refused a secret with a veiled use",
             space = metadata.space,
-            handle = metadata.policy.handle
+            outcome = Outcome::CapabilityAbsent
         );
     }
     // The message burns at the retention ceiling (§8.5). Its sequencing time

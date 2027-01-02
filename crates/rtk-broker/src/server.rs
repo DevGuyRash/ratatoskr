@@ -32,7 +32,7 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -106,41 +106,60 @@ impl<P, J> Server<P, J> {
     }
 }
 
-/// What keeps a listener from taking connections, logged when it begins and when it ends: anybody
-/// can connect as often as they like, and a log of each refusal would push out everything else.
+/// What keeps a listener from taking connections, logged when it begins and when it has been over
+/// for a while: anybody can connect as often as they like, and a log of each refusal would push out
+/// everything else.
 #[derive(Default)]
 pub(crate) struct Door {
-    failing: bool,
-    full: bool,
+    failing: Trouble,
+    full: Trouble,
+}
+
+#[derive(Default)]
+struct Trouble {
+    last: Option<Instant>,
+    noted: bool,
+}
+
+impl Trouble {
+    /// Whether it began or ended with what was `seen` now.
+    fn turned(&mut self, seen: bool, now: Instant) -> bool {
+        const OVER: Duration = Duration::from_secs(60);
+        if seen {
+            self.last = Some(now);
+        }
+        let lasts = self
+            .last
+            .is_some_and(|last| now.duration_since(last) < OVER);
+        std::mem::replace(&mut self.noted, lasts) != lasts
+    }
 }
 
 impl Door {
     pub(crate) fn accepted<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
         let error = accepted.as_ref().err();
-        if error.is_some() != self.failing {
+        if self.failing.turned(error.is_some(), Instant::now()) {
             note!(
                 Change,
                 Step::Listener,
                 "connections cannot be accepted",
-                from = self.failing,
-                to = error.is_some(),
+                from = !self.failing.noted,
+                to = self.failing.noted,
                 os_error = error.and_then(std::io::Error::raw_os_error)
             );
-            self.failing = error.is_some();
         }
         accepted.ok()
     }
 
     pub(crate) fn full(&mut self, full: bool) {
-        if full != self.full {
+        if self.full.turned(full, Instant::now()) {
             note!(
                 Change,
                 Step::Listener,
                 "connections refused at the limit",
-                from = self.full,
-                to = full
+                from = !self.full.noted,
+                to = self.full.noted
             );
-            self.full = full;
         }
     }
 }
@@ -2769,5 +2788,20 @@ mod tests {
         assert_eq!(body.0.len(), 4112);
         assert_eq!(&body.0[..16], &[7; 16]);
         assert_eq!(&body.0[16..], &[8; 4096]);
+    }
+
+    #[test]
+    fn a_closed_door_is_noted_once_however_often_it_is_tried() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut door = super::Trouble::default();
+        assert!(!door.turned(false, at(0)));
+        assert!(door.turned(true, at(1)));
+        for second in 2..50 {
+            assert!(!door.turned(second % 2 == 0, at(second)));
+        }
+        assert!(!door.turned(false, at(107)));
+        assert!(door.turned(false, at(108)));
+        assert!(!door.turned(false, at(109)));
     }
 }

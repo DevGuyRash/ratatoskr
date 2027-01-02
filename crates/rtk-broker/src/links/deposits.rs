@@ -273,7 +273,7 @@ where
                             rtk_env::log::Step::Storage,
                             "lapsed deposits not deleted",
                             space,
-                            outcome = error.outcome(),
+                            outcome = rtk_types::HasOutcome::outcome(&error),
                             development_detail = rtk_env::log::causes(&error)
                         );
                     }
@@ -285,7 +285,7 @@ where
                         rtk_env::log::Step::Storage,
                         "waiting deposits not read",
                         space,
-                        outcome = error.outcome()
+                        outcome = error.outcome
                     );
                 }
             }
