@@ -541,6 +541,138 @@ async fn invite_after_move<
     second.shutdown().await;
 }
 
+/// §13.3: only the home speaks about a person's probation. A server that takes over a conversation
+/// learns it from what the home signed for each device, and one that knows nothing of it doesn't end
+/// it at the person's own device.
+#[test]
+fn a_replacement_holds_to_what_the_home_said_of_a_probation() {
+    run_journey(probation_after_move);
+}
+
+async fn probation_after_move() {
+    let world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &first, 9311).await;
+    let mut b = Seat::new(&world.env, &world.pki, &first, 9312).await;
+    let mut c = Seat::new(&world.env, &world.pki, &first, 9313).await;
+    for guest in [&b, &c] {
+        sdk::introduce(&a.member, &guest.member).await;
+    }
+    let status = wire::PrincipalStatus {
+        principal: b.member.principal,
+        org: world.pki.authority_cert.org,
+        version: 1,
+        probationary: true,
+        issued_at: world.pki.now(),
+    };
+    let status = rtk_proto::Signed::sign(status, &world.pki.authority).unwrap();
+    a.client
+        .request::<_, wire::AuthorityAck>(&wire::PrincipalStatusSubmit { status }, sdk::WAIT)
+        .await
+        .unwrap();
+    let on_probation = async |seat: &Seat| {
+        let own = seat.member.endpoint.own_probation().await.unwrap();
+        own.is_some()
+    };
+    sdk::eventually(&b.member.endpoint, || on_probation(&b)).await;
+
+    let owner = a.member.endpoint.clone();
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    name_successor(&a, space).await;
+    a.client.register_endpoint_state().await.unwrap();
+    for seat in [&a, &b, &c] {
+        seat.client.refresh_authority().await.unwrap();
+        seat.client.stop().await.unwrap();
+    }
+    first.shutdown().await;
+
+    // Nothing the replacement holds says that anybody is on probation.
+    let stored =
+        rusqlite::Connection::open(world.env.path(&Stores::main(&world.env).primary)).unwrap();
+    let rows: Vec<(i64, Vec<u8>)> = stored
+        .prepare("SELECT rowid, value FROM journal_state")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let statuses: Vec<i64> = rows
+        .into_iter()
+        .filter(|(_, value)| {
+            rtk_codec::from_slice::<rtk_proto::Signed<wire::PrincipalStatus>>(value).is_ok()
+        })
+        .map(|(row, _)| row)
+        .collect();
+    assert_eq!(statuses.len(), 1);
+    stored
+        .execute("DELETE FROM journal_state WHERE rowid = ?1", [statuses[0]])
+        .unwrap();
+    drop(stored);
+
+    let second = moves(&world, &a, space, SECOND).await;
+    a.connect(&world, space, second.local_addr()).await;
+    a.client.refresh_authority().await.unwrap();
+    for guest in [&mut b, &mut c] {
+        joins(&a, guest, space).await;
+        guest.connect(&world, space, second.local_addr()).await;
+    }
+    assert!(on_probation(&b).await);
+    assert!(!on_probation(&a).await && !on_probation(&c).await);
+
+    // Both may wake several members at once by their role. Nobody on probation does.
+    let role = rtk_sdk::RoleWrite {
+        role: "caller".into(),
+        expected: Generation(0),
+        rights: [rtk_policy::Right::new("wake:multicast").unwrap()].into(),
+        constraints: Default::default(),
+        holders: [a.member.principal, b.member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "call everybody".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    for seat in [&a, &b, &c] {
+        let endpoint = &seat.member.endpoint;
+        sdk::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+    }
+    owner.align_broker_rights(&a.client, space).await.unwrap();
+    let calls = async |from: &Seat, to: [&Seat; 2]| {
+        let endpoint = &from.member.endpoint;
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let text = rtk_proto::TextPayload {
+            text: "everyone up".into(),
+            supersedes: None,
+        };
+        let mut compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.wake = rtk_types::WakeLevel::Normal;
+        compose.wake_targets = to.map(|seat| seat.member.principal).into();
+        let id = endpoint.send(compose).await.unwrap();
+        from.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        endpoint.wake_granted(id).await.unwrap()
+    };
+    assert_eq!(calls(&a, [&b, &c]).await, rtk_types::WakeLevel::Normal);
+    assert_eq!(calls(&b, [&a, &c]).await, rtk_types::WakeLevel::None);
+    for seat in [a, b, c] {
+        seat.client.stop().await.unwrap();
+    }
+    second.shutdown().await;
+}
+
 #[test]
 fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
     run_journey(|| async {

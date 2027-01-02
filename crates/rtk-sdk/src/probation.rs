@@ -6,7 +6,8 @@
 //! It has no end by time: the PRD names none, and whoever holds a link that went astray would only
 //! have to wait. A person ends it in a ceremony (§20.1), for each principal by name.
 //!
-//! Every endpoint knows of its own probation, because its server says so with each session.
+//! Every endpoint knows of its own probation, because its home server says so with each
+//! session. A server that was appointed to one of its conversations has no say in it.
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::kind;
 use crate::{Result, SdkError};
@@ -64,10 +65,27 @@ pub(crate) fn began(ctx: &Ctx<'_>, status: Signed<PrincipalStatus>, sent: bool) 
     ctx.tx.put(MEMBER, principal.as_bytes(), &held)
 }
 
-/// Since when `principal` is on probation here.
-fn since(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<Timestamp>> {
-    let held = ctx.tx.get::<Held>(MEMBER, principal.as_bytes())?;
-    Ok(held.filter(|held| !held.ending).and_then(|held| held.since))
+/// Whether `principal` is on probation, or may be. An authority that was set up again from its
+/// recovery code no longer holds whom it put on probation, nor whom it let in.
+fn may_be_on(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<bool> {
+    if let Some(held) = ctx.tx.get::<Held>(MEMBER, principal.as_bytes())? {
+        return Ok(!held.ending);
+    }
+    if principal == ctx.principal()? {
+        return Ok(false);
+    }
+    // Whoever came in with a ticket was not on it, unless the ticket was a link's: nobody kept a
+    // record of those at first.
+    for (id, (_, approval)) in ctx
+        .tx
+        .scan::<([u8; 32], rtk_identity::LinkApproval)>(kind::TICKET_REDEEMED, &[])?
+    {
+        if approval.certificate.statement.principal == principal {
+            let id = crate::store::exact(&id, "ticket ID")?;
+            return crate::link_enroll::behind_link(ctx, rtk_identity::EnrollmentTicketId(id));
+        }
+    }
+    Ok(true)
 }
 
 /// `principal` begins on probation where `from`, which added it or which it replaces, is on it.
@@ -80,7 +98,7 @@ pub(crate) fn inherit(
     let Some(from) = from else {
         return Ok(());
     };
-    if since(ctx, from)?.is_none() {
+    if !may_be_on(ctx, from)? {
         return Ok(());
     }
     let org = ctx.identity()?.credential.statement.org;

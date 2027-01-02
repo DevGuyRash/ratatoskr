@@ -647,13 +647,8 @@ pub(crate) fn project_rights(
                     &rtk_policy::Right::new(*name)?,
                 )?;
             }
-            if may
-                && (matches!(
-                    name,
-                    rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
-                ) || level != rtk_types::WakeLevel::None)
-                && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
-            {
+            // Whatever rests on a role or grant ends with it at the sequencer too.
+            if may && let Some(end) = record.policy.runs_out(*principal, names, ctx.now) {
                 expires
                     .entry(*principal)
                     .or_insert_with(BTreeMap::new)

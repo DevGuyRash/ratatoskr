@@ -862,6 +862,12 @@ pub(crate) async fn read_organizer_home(
 const DIRECTORY: &str = "home-directory-device";
 type DirectoryProof = rtk_proto::Signed<rtk_proto::endpoint_feeds::HomeCheck>;
 
+/// The home's last word on this device, for a server appointed to a conversation. It judges for
+/// itself what an old one still says.
+pub(crate) fn last_directory(ctx: &Ctx<'_>) -> Result<Option<DirectoryProof>> {
+    ctx.tx.get(DIRECTORY, ctx.inner.device.as_bytes())
+}
+
 pub(crate) fn directory(ctx: &Ctx<'_>) -> Result<Option<DirectoryProof>> {
     let Some(proof) = ctx
         .tx

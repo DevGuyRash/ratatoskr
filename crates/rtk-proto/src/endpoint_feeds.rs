@@ -211,6 +211,10 @@ pub struct HomeCheck {
     /// this, because no home answers any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<[u8; 32]>,
+    /// Whether the home holds the principal of this device on probation (§13.3). A server that was
+    /// appointed to a conversation is no home and has nobody else to ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probationary: Option<bool>,
 }
 impl Statement for HomeCheck {
     fn statement_class(&self) -> StatementClass {

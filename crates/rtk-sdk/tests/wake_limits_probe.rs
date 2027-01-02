@@ -1594,3 +1594,54 @@ async fn a_held_request_releases_its_wake_reservation() {
     assert!(held.pending_window.is_none());
     p.close().await;
 }
+
+/// §11.3, §12.2: whatever a role gives for a time ends at the sequencer at that time too, though
+/// nobody publishes the space's rights again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sequencer_ends_every_right_of_a_role_when_the_role_ends() {
+    let p = probe().await;
+    let lent = ["link:create:L2", "invite", "reconcile", "send"];
+    let ends = p.clock.now().saturating_add(DurationMs::from_mins(10));
+    let role = RoleWrite {
+        role: "for-the-evening".into(),
+        expected: Generation(0),
+        rights: lent.iter().map(|r| Right::new(*r).unwrap()).collect(),
+        constraints: Default::default(),
+        holders: [p.bob.principal].into(),
+        parents: Vec::new(),
+        expires: Some(ends),
+        reason: "a probe".into(),
+        stop: Default::default(),
+    };
+    let alice = &p.world.alice;
+    let written = alice
+        .endpoint
+        .write_role(p.space, role, RoleMutation::Create)
+        .await;
+    let client = &p.world.client;
+    client.wait_accepted(written.unwrap(), WAIT).await.unwrap();
+    assert_eq!(p.align(alice, client).await, Ok(true));
+
+    // What the sequencer keeps, as it applies it to whoever asks it directly.
+    let stored = rusqlite::Connection::open(p.world._dir.path().join("primary.db")).unwrap();
+    let policy: rtk_broker::SpacePolicy = stored
+        .prepare("SELECT value FROM journal_state")
+        .unwrap()
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .unwrap()
+        .filter_map(|value| rtk_codec::from_slice(&value.unwrap()).ok())
+        .find(|policy: &rtk_broker::SpacePolicy| {
+            !policy.rights_at(p.bob.principal, p.clock.now()).is_empty()
+        })
+        .unwrap();
+    let holds = |right: &str, at| {
+        let held = policy.rights_at(p.bob.principal, at);
+        held.contains(&Right::new(right).unwrap())
+    };
+    let before = ends.checked_sub(DurationMs::from_mins(1)).unwrap();
+    assert!(holds("link:create:L2", before) && holds("invite", before));
+    assert!(!holds("link:create:L2", ends) && !holds("invite", ends));
+    // What every member has by default doesn't rest on the role.
+    assert!(holds("claim", before) && holds("claim", ends) && holds("send", ends));
+    p.close().await;
+}

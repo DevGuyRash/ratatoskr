@@ -820,6 +820,7 @@ where
         let shared = Arc::new(Shared {
             sources,
             appointed,
+            home_words: Default::default(),
             archive,
             operator,
             trace: Default::default(),

@@ -819,6 +819,62 @@ async fn andon_controls_from_two_holders_merge_in_sequence_order() {
     b.close().await;
 }
 
+/// §14.5: a stop of execution ends what runs, also where the device reads of the stop and of its end
+/// at once, as after a while without its server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_ends_by_a_stop_that_was_lifted_before_its_device_read_of_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9163, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9164, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    b.close().await;
+    for (scope, control, ends) in [
+        // Whatever holds somebody else, or only new work, leaves the run alone.
+        (
+            AndonScope::Principal(alice.principal),
+            AndonControl::StopExecution,
+            false,
+        ),
+        (AndonScope::Space, AndonControl::PauseDispatch, false),
+        (AndonScope::Space, AndonControl::StopExecution, true),
+        (
+            AndonScope::Principal(bob.principal),
+            AndonControl::StopExecution,
+            true,
+        ),
+    ] {
+        let before = bob.endpoint.space_info(space).await.unwrap().cursor;
+        let run = bob.endpoint.execution_stopped([space].into());
+        tokio::pin!(run);
+        let short = std::time::Duration::from_secs(1);
+        assert!(tokio::time::timeout(short, &mut run).await.is_err());
+        for raised in [true, false] {
+            let id = alice.endpoint.andon(space, scope, control, raised).await;
+            a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
+        }
+        for delivery in broker.log(space).await {
+            if delivery.annotation.statement.seq > before {
+                bob.endpoint.process_delivery(delivery).await.unwrap();
+            }
+        }
+        assert!(bob.endpoint.andons(space).await.unwrap().is_empty());
+        let ended = tokio::time::timeout(short, &mut run).await.is_ok();
+        assert_eq!(ended, ends, "{scope:?} {control:?}");
+    }
+    a.close().await;
+}
+
 /// An andon control as the first release encoded it: `(scope, andon)`, the sender's whole record
 /// for the scope, under the name `rtk-sdk.andon`. The bytes are fixed so that no change to the
 /// types can make signed messages of that release undecodable.

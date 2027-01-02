@@ -343,6 +343,16 @@ enum OrgRootStep {
         #[arg(long)]
         key_dir: PathBuf,
     },
+    /// List the invitations nobody used yet, at the local authority service.
+    Tickets {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        /// Cancel the one with this ID first.
+        #[arg(long, value_name = "ID")]
+        cancel: Option<String>,
+    },
     /// End the probation of a member that came in through an invitation link, at the local
     /// authority service.
     EndProbation {
@@ -1669,6 +1679,13 @@ fn execute(cli: Cli) -> Result<()> {
                 } => rtkd_core::org_operator::invite(&state_dir, &key_dir, &out).await,
                 OrgRootStep::Members { state_dir, key_dir } => {
                     rtkd_core::org_operator::members(&state_dir, &key_dir).await
+                }
+                OrgRootStep::Tickets {
+                    state_dir,
+                    key_dir,
+                    cancel,
+                } => {
+                    rtkd_core::org_operator::tickets(&state_dir, &key_dir, cancel.as_deref()).await
                 }
                 OrgRootStep::EndProbation {
                     state_dir,

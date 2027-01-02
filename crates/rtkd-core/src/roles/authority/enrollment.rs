@@ -94,6 +94,7 @@ pub(super) async fn listing<P: JournalApplier, J: JournalStore>(
 #[derive(Serialize, Deserialize)]
 enum Step {
     AgentTicket(Box<Signed<rtk_identity::AgentTicketRequest>>),
+    OpenTickets(Box<Signed<rtk_identity::OpenTicketsRequest>>),
     Agent(Box<rtk_identity::TicketClaim>),
     Human(Box<rtk_identity::TicketClaim>),
     Begin(PrincipalId),
@@ -162,6 +163,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     // Which code admits a device, and where the controllers are, only the journal says.
     let parent = match &step {
         Step::AgentTicket(asked) => Some((asked.statement.parent, asked.statement.device)),
+        Step::OpenTickets(asked) => Some((asked.statement.parent, asked.statement.device)),
         Step::Agent(claim) => Some(
             service
                 .agent_parent(claim.presentation.proof.ticket)
@@ -200,6 +202,10 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
                 .issue_agent_ticket(*asked, &mut bearer.rng())
                 .await?;
             return Ok((AuthorityResponse::AgentTicket(Box::new(grant)), None));
+        }
+        Step::OpenTickets(asked) => {
+            let tickets = service.member_tickets(*asked).await?;
+            return Ok((AuthorityResponse::OpenTickets(tickets), None));
         }
         Step::Agent(claim) => {
             let result = service.enroll_agent(*claim, verifier()?).await?;
@@ -1203,6 +1209,21 @@ pub(crate) async fn agent_ticket(
         return Err(Error::denied("agent ticket issuer"));
     }
     Ok(grant)
+}
+
+/// Ask a separate authority about this member's open tickets.
+pub(crate) async fn open_tickets(
+    runtime: &EndpointRuntime,
+    asked: Signed<rtk_identity::OpenTicketsRequest>,
+) -> DaemonResult<rtk_identity::OpenTickets> {
+    let (AuthorityResponse::OpenTickets(tickets), None) = Client::new(runtime.enrollment()?)?
+        .call(Step::OpenTickets(Box::new(asked)), None)
+        .await
+        .map_err(super::domain)?
+    else {
+        return Err(Error::malformed("open tickets reply"));
+    };
+    Ok(tickets)
 }
 
 /// Redeem a first-device presentation through the broker beside the authority.

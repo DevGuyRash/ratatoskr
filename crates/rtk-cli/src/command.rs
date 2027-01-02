@@ -794,7 +794,11 @@ pub struct EnrollArgs {
     /// With `--expel`: only those agents go. The principal stays, because its owner recovered it.
     #[arg(long, requires = "expel")]
     pub keep_principal: bool,
-    /// Cancel an invitation that nobody used yet (`@FILE` reads it).
+    /// List the invitations that nobody used yet: in the organization this installation runs all of
+    /// them, elsewhere those for your agents and the agents that came in through them.
+    #[arg(long, conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args", "expel", "end_probation", "cancel_ticket"])]
+    pub tickets: bool,
+    /// Cancel an invitation that nobody used yet (`@FILE` reads it, or the ID from `--tickets`).
     #[arg(long, value_name = "INVITATION", conflicts_with_all = ["new_device", "issue_ticket", "ticket", "args"])]
     pub cancel_ticket: Option<String>,
     /// On the operator's daemon: redeem a claim that was carried here (`@FILE` reads it), and
@@ -2472,6 +2476,10 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
                 "keep_principal": args.keep_principal,
             }))
         }
+        (None, None, Some(id)) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(serde_json::json!({ "step": "tickets", "withdraw": id }))
+        }
+        (None, None, None) if args.tickets => Some(serde_json::json!({ "step": "tickets" })),
         (None, None, Some(invitation)) => {
             let ticket = crate::ticket::public(invitation).map_err(|_| SurfaceError::Malformed)?;
             Some(serde_json::json!({ "step": "cancel-ticket", "ticket": ticket }))

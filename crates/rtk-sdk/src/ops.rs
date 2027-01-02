@@ -2036,9 +2036,22 @@ fn keep_locator_key(
 ) -> Result<()> {
     let mut storage_key = space.as_bytes().to_vec();
     storage_key.extend_from_slice(&id.0);
-    // Members keep every locator key the space has had (append-only, §6.12).
-    if !tx.exists(kind::LOCATOR_KEY, &storage_key)? {
-        tx.put_with_secret(kind::LOCATOR_KEY, &storage_key, &id, Some(key.as_slice()))?;
+    let keep = |at: &[u8], key: &[u8]| tx.put_with_secret(kind::LOCATOR_KEY, at, &id, Some(key));
+    // Members keep every locator key the space has had (append-only, §6.12). Any member can send
+    // another key under an ID that is in use, and a newcomer can't tell which one came first. It
+    // keeps both, and only the right one opens a locator.
+    match tx.get_secret(kind::LOCATOR_KEY, &storage_key)? {
+        None => keep(&storage_key, key.as_slice())?,
+        Some(held) if held.as_slice() == key.as_slice() => {}
+        Some(held) => {
+            let further = |key: &[u8]| [storage_key.as_slice(), &rtk_crypto::sha256(key)].concat();
+            if current {
+                keep(&further(&held), &held)?;
+                keep(&storage_key, key.as_slice())?;
+            } else {
+                keep(&further(key.as_slice()), key.as_slice())?;
+            }
+        }
     }
     if current {
         tx.put(kind::LOCATOR_CURRENT, space.as_bytes(), &id)?;
@@ -4193,12 +4206,13 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
     if !matches!(record.group.history, rtk_mls::HistoryPolicy::Archive { .. }) {
         return Ok(());
     }
+    let now = [space.as_bytes().as_slice(), &id.0].concat();
     let mut earlier = Zeroizing::new(Vec::new());
     for (at, other) in ctx
         .tx
         .scan::<LocatorKeyId>(kind::LOCATOR_KEY, space.as_bytes())?
     {
-        if other != id
+        if at != now
             && let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &at)?
         {
             earlier.extend_from_slice(&other.0);

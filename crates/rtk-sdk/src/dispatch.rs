@@ -555,19 +555,25 @@ fn mention_flag(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let limits = runtime.limits;
-            let limiter = runtime
-                .mentions
-                .entry((record.space, sender))
-                .or_insert_with(|| {
-                    rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
-                        limits.per_sender,
-                        limits.window,
-                    ))
-                });
             // Counted when the space took them: whoever was away reads a week at once, and that is no
             // flood.
+            let at = validated.annotation().statement.delivered_at;
+            let who = (record.space, sender);
+            if !runtime.mentions.contains_key(&who) {
+                // A window that ran out counts for nothing any more, and a space's messages come in
+                // the order it took them.
+                runtime
+                    .mentions
+                    .retain(|(space, _), held| *space != record.space || held.counts_at(at));
+            }
+            let limiter = runtime.mentions.entry(who).or_insert_with(|| {
+                rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
+                    limits.per_sender,
+                    limits.window,
+                ))
+            });
             rtk_wake::resolve_mention(
-                validated.annotation().statement.delivered_at,
+                at,
                 &rtk_wake::MentionRequest {
                     target,
                     recipients: std::slice::from_ref(&recipient),

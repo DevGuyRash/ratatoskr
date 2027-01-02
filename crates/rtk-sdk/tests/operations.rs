@@ -1948,3 +1948,80 @@ async fn agents_that_answer_each_other_stop_and_people_do_not() {
     );
     p.close().await;
 }
+
+/// §6.12: anybody who sees a locator reads its key's ID, and any member can send another key under it.
+/// Whoever gets that one first still opens the space's locators once the right one comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wrong_locator_key_that_comes_first_hides_no_later_one() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9741, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9742, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 9743, PrincipalKind::Human).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    for (one, other) in [(&alice, &bob), (&alice, &carol), (&bob, &carol)] {
+        common::introduce(one, other).await;
+    }
+    let space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    common::join(&pki, &alice, &a, &carol, space).await;
+
+    // Alice changes the key while she is away, and shows a locator under it elsewhere.
+    a.close().await;
+    let rotated = alice.endpoint.rotate_locator_key(space).await.unwrap();
+    let locator = alice.endpoint.create_space_locator(space).await.unwrap();
+    let id = rtk_sdk::parse_locator(&locator).unwrap().key_id;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let wrong = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+            name: "rtk-sdk.locator-key".into(),
+            body: rtk_codec::to_vec(&(id, [7_u8; 32])).unwrap(),
+        }),
+    );
+    let sent = bob.endpoint.send(wrong).await.unwrap();
+    let seq = b.wait_accepted(sent, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        carol
+            .endpoint
+            .resolve_locator(locator.clone())
+            .await
+            .is_err()
+    );
+
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.wait_accepted(rotated, WAIT).await.unwrap();
+    for member in [&alice, &bob, &carol] {
+        eventually(&member.endpoint, || async {
+            let opened = member.endpoint.resolve_locator(locator.clone()).await;
+            opened.is_ok_and(|found| found == LocatorResolution::Space(space))
+        })
+        .await;
+    }
+    // What they make from now on is sealed under the right one.
+    let own = carol.endpoint.create_space_locator(space).await.unwrap();
+    assert_eq!(
+        alice.endpoint.resolve_locator(own).await.unwrap(),
+        LocatorResolution::Space(space)
+    );
+    for client in [a, b, c] {
+        client.close().await;
+    }
+}
