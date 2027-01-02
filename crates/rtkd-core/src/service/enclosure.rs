@@ -27,6 +27,7 @@ pub(crate) fn sees(service: Service) -> Vec<(PathBuf, bool)> {
 
 /// What its jail is, beside its name and path. The network is the computer's: a service reaches
 /// servers, and is reached, as its operator configured.
+#[cfg(target_os = "freebsd")]
 pub(crate) const PARAMETERS: [&str; 14] = [
     // A key file is bound to the machine, which the jail is part of.
     "host=inherit",
@@ -46,6 +47,7 @@ pub(crate) const PARAMETERS: [&str; 14] = [
 ];
 
 /// The arguments its program runs with.
+#[cfg(target_os = "freebsd")]
 pub(crate) fn arguments(service: Service) -> Vec<String> {
     let words: &[&str] = match service {
         Service::Endpoint => &["run", "--service"],
