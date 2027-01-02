@@ -979,3 +979,95 @@ async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
         .saturating_add(DurationMs::from_mins(1));
     assert!(through(Some(later)).await.is_empty());
 }
+
+/// §4.2 and §4.7. The parent's authority must still hold when its agent arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expulsion_ends_both_pending_requests_and_unused_agent_tickets() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.keep_journal(vec![]);
+    let operator = Member::enroll(&pki, 9391, PrincipalKind::Human).await;
+    let parent = Member::enroll(&pki, 9392, PrincipalKind::Human).await;
+    introduce(&operator, &parent).await;
+    let mut rng = SeededRng::from_u64(9393);
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rng);
+    let ask = async |key| {
+        parent
+            .endpoint
+            .request_agent_ticket(key, false)
+            .await
+            .unwrap()
+    };
+    let authority = &operator.endpoint;
+    let grant = authority
+        .issue_agent_ticket(ask(recipient.public_key()).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let waiting = ask(rtk_crypto::X25519Secret::generate(&mut rng).public_key()).await;
+    let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+    let agent = common::NewDevice::create(&pki, 9394).await;
+    let id = handoff.ticket.principal.unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = agent
+        .endpoint
+        .present_enrollment_ticket(handoff.ticket, common::controllers(id), None, None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("agent presentation")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    let client = BrokerClient::start(authority.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let access = AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: pki.org,
+                principal: parent.principal,
+                issued_at: pki.now(),
+            },
+            &pki.authority,
+        )
+        .unwrap(),
+        authority: pki.authority_cert.clone(),
+    };
+    authority
+        .authority_submit(
+            &client,
+            access,
+            rtk_identity::IdentityRecord::Expulsion {
+                expulsion: Signed::sign(
+                    rtk_identity::Expulsion {
+                        org: pki.org,
+                        principal: parent.principal,
+                        device: None,
+                        at: pki.now(),
+                    },
+                    &pki.authority,
+                )
+                .unwrap(),
+                authority: pki.authority_cert.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        authority
+            .issue_agent_ticket(waiting)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        authority
+            .redeem_enrollment_ticket(claim, pki.authority.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    client.stop().await.unwrap();
+}
