@@ -504,6 +504,15 @@ impl<K: MlsKv> StorageProvider<CURRENT_VERSION> for KvStorage<K> {
         leaf_index: u32,
         key_pairs: &[HpkeKeyPair],
     ) -> Result<(), Self::Error> {
+        // The storage trait can request all epochs on retirement, including a
+        // previous leaf after removal. Keep only addresses in this group-local
+        // index, in the very same transaction as the secret rows.
+        let address = (serde_json::to_value(epoch)?, leaf_index);
+        let mut addresses = self.list("epoch-addresses", group_id)?;
+        if !addresses.contains(&address) {
+            addresses.push(address);
+            self.write("epoch-addresses", group_id, &addresses)?;
+        }
         self.write("epoch-keys", &(group_id, epoch, leaf_index), key_pairs)
     }
 
@@ -529,7 +538,26 @@ impl<K: MlsKv> StorageProvider<CURRENT_VERSION> for KvStorage<K> {
         epoch: &EpochKey,
         leaf_index: u32,
     ) -> Result<(), Self::Error> {
-        self.erase("epoch-keys", &(group_id, epoch, leaf_index))
+        self.erase("epoch-keys", &(group_id, epoch, leaf_index))?;
+        let address = (serde_json::to_value(epoch)?, leaf_index);
+        let mut addresses: Vec<(serde_json::Value, u32)> =
+            self.list("epoch-addresses", group_id)?;
+        addresses.retain(|entry| entry != &address);
+        if addresses.is_empty() {
+            return self.erase("epoch-addresses", group_id);
+        }
+        self.write("epoch-addresses", group_id, &addresses)
+    }
+
+    fn delete_all_encryption_epoch_key_pairs<GroupId: traits::GroupId<CURRENT_VERSION>>(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<(), Self::Error> {
+        let addresses: Vec<(serde_json::Value, u32)> = self.list("epoch-addresses", group_id)?;
+        for (epoch, leaf_index) in addresses {
+            self.erase("epoch-keys", &(group_id, epoch, leaf_index))?;
+        }
+        self.erase("epoch-addresses", group_id)
     }
 
     fn clear_proposal_queue<

@@ -4,7 +4,6 @@ use crate::{
 };
 use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
-use openmls_traits::storage::StorageProvider as _;
 use rtk_proto::{DeviceCertificate, KeyPackageRef, SignedHeader};
 use rtk_types::{CapabilityId, DeviceId, DurationMs, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -1114,17 +1113,6 @@ impl Group {
     /// secrets; history remains the SDK's responsibility and keeps its original profile.
     pub fn retire<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<(), Error> {
         let mut group = self.load(p)?;
-        // OpenMLS advances only public state on self-removal. Its delete() addresses
-        // the new epoch, while the removed endpoint still has the preceding HPKE keys.
-        if !group.is_active()
-            && let Some(previous) = group.epoch().as_u64().checked_sub(1)
-        {
-            p.storage().delete_encryption_epoch_key_pairs(
-                &self.id(),
-                &GroupEpoch::from(previous),
-                group.own_leaf_index().u32(),
-            )?;
-        }
         let retired = Some((
             group.epoch().as_u64(),
             GroupPolicy::from_extensions(group.extensions())?,
