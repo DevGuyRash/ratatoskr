@@ -2494,13 +2494,13 @@ async fn a_partner_server_is_followed_only_through_the_log_its_witnesses_saw() {
     };
 
     let holder = env.open().await;
-    let org = Org::new();
-    holder.pin_keys(org.pins());
+    let home = OrgId::from_bytes([2; 16]);
+    holder.pin_keys(Org::new().pins());
     holder
         .pin_feed(key(KeyClass::Broker).verifying_key())
         .unwrap();
     holder
-        .pin_partners(org.id, vec![(first.verifying_key(), pins)])
+        .pin_partners(home, vec![(first.verifying_key(), pins)])
         .unwrap();
 
     // The copied key signs another change, beside a head that the witnesses did sign.

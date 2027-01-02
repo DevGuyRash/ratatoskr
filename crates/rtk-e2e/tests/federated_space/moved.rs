@@ -395,6 +395,14 @@ fn the_partner_follows_a_replacement_to_its_new_key() {
 async fn changed_key() {
     let (mut world, mut alice, bob, space, moving, second) = goes_on().await;
     let (ours, theirs) = (&alice.member.endpoint, &bob.member.endpoint);
+    // Nobody independent watches this organization's log. Where somebody did, they would know the
+    // lost server's log only, and the partner's members would wait for the change in a file.
+    let pins = &mut world.a_pki.kt_trust;
+    let host = pins.witnesses.witnesses[0].clone();
+    pins.witnesses = rtk_kt::WitnessPolicy::member_operated(host).unwrap();
+    pins.origin = "rtk.broker/kt".into();
+    let [_, list] = lists(&world, &moving);
+    theirs.trust_partners(Some(list)).await.unwrap();
     alice.client.stop().await.unwrap();
     second.shutdown().await;
     let old = moving.site.key;

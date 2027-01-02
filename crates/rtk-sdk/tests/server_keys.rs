@@ -149,7 +149,7 @@ impl Connector for Shows {
             let hello: ClientHello = far.recv().await.unwrap().open().unwrap();
             let challenge = BrokerChallenge {
                 broker: rtk_proto::BrokerId::from_key(&key.verifying_key()),
-                session: rtk_types::SessionId::from_bytes([3; 16]),
+                session: rtk_proto::SessionId::from_bytes([3; 16]),
                 hello: hello.digest().unwrap(),
                 nonce: [4; 32],
                 offer: hello.offer.clone(),

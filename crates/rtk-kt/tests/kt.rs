@@ -191,8 +191,7 @@ fn a_key_change_stands_in_the_log_and_leaves_the_directory_as_it_was() {
         .unwrap()
     };
     let vrf = VrfKey::from_secret(&[9; 32]).public_key();
-    let principal = PrincipalId::from_bytes([7; 16]);
-    let handle = || LookupIdentifier::Handle("alice@example".to_owned());
+    let [principal, other] = [7, 8].map(|n| PrincipalId::from_bytes([n; 16]));
     let mut log = open();
     let change = [5; 32];
     assert_eq!(log.logged_key_change(&change).unwrap(), None);
@@ -218,8 +217,12 @@ fn a_key_change_stands_in_the_log_and_leaves_the_directory_as_it_was() {
     place.verify(&log.head(), &change).unwrap();
     assert!(place.verify(&log.head(), &[6; 32]).is_err());
     assert!(place.verify(&old, &change).is_err());
-    log.append(handle(), entry(principal), Timestamp::from_millis(30))
-        .unwrap();
+    log.append(
+        LookupIdentifier::Principal(other),
+        entry(other),
+        Timestamp::from_millis(30),
+    )
+    .unwrap();
     let (head, place) = (log.head(), log.logged_key_change(&change).unwrap());
     drop(log);
 
@@ -228,7 +231,7 @@ fn a_key_change_stands_in_the_log_and_leaves_the_directory_as_it_was() {
     assert_eq!(log.logged_key_change(&change).unwrap(), place);
     place.unwrap().verify(&head, &change).unwrap();
     listed(&log, LookupIdentifier::Principal(principal));
-    listed(&log, handle());
+    listed(&log, LookupIdentifier::Principal(other));
 }
 
 #[test]
