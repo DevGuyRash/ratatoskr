@@ -317,12 +317,11 @@ fn clean_restarts_do_not_wait_for_the_previous_device_owner() {
     let mut machine = Installation::new();
     let first = machine.done(None, &["up"]);
     // The foreground daemon also lets an agent stop and start just the broker.
-    let path = machine.work.path().join("startup.log");
+    let logs = rtk_testkit::private_tempdir().unwrap();
     machine.daemon = Some(
         machine
             .command(None, &["daemon", "run"])
-            .env("RUST_LOG", "rtk_startup=debug")
-            .stderr(std::fs::File::create(&path).unwrap())
+            .env("RTK_LOG_DIRECTORY", logs.path())
             .spawn()
             .unwrap(),
     );
@@ -334,42 +333,48 @@ fn clean_restarts_do_not_wait_for_the_previous_device_owner() {
     assert_eq!(machine.done(None, &["up"])["principal"], first["principal"]);
     machine.done(None, &["daemon", "stop", "--role", "endpoint"]);
     machine.daemon.take().unwrap().wait().unwrap();
-    let log = std::fs::read_to_string(path).unwrap();
-    assert!(
-        log.matches("device ownership acquired").count() >= 2,
-        "{log}"
-    );
-    let mut waits = log.matches("waiting for previous device owner").count();
+    let check = |directory: &Path, sessions: usize| {
+        let rows =
+            rtk_crypto::log::read(rtk_crypto::log::PRIVATE, directory, Default::default()).unwrap();
+        let completed = |step: &str| {
+            rows.iter()
+                .filter(|row| {
+                    row["event"] == "stop" && row["step"] == step && row["outcome"].is_null()
+                })
+                .count()
+        };
+        for step in ["ownership", "challenge", "proof"] {
+            assert!(
+                completed(step) >= sessions,
+                "missing {step} for {sessions} sessions"
+            );
+        }
+        assert!(
+            !rows
+                .iter()
+                .any(|row| row["step"] == "ownership" && row["event"] == "retry"),
+            "a clean stop left a device lease behind"
+        );
+    };
+    check(logs.path(), 2);
 
-    for restart in 1..=3 {
+    for _ in 1..=3 {
+        let logs = rtk_testkit::private_tempdir().unwrap();
         let output = machine
             .command(None, &["--start-daemon", "daemon", "status"])
-            .env("RUST_LOG", "rtk_startup=trace")
+            .env("RTK_LOG_DIRECTORY", logs.path())
             .output()
             .unwrap();
-        let log = String::from_utf8_lossy(&output.stderr);
-        let Some((startup, _)) = log.split_once("serving local API") else {
-            panic!("daemon failed to start: {log}");
-        };
-        let probes = startup.matches("waiting for previous device owner").count();
-        let replies = startup.matches("broker request answered").count();
-        eprintln!("restart {restart}: {probes} ownership waits, {replies} control replies");
-        for line in log
-            .lines()
-            .filter(|line| !line.contains("broker request answered"))
-        {
-            eprintln!("{line}");
-        }
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
         let roles = answer["reply"]["result"]["running"].as_array().unwrap();
         assert!(roles.iter().any(|role| role == "broker"));
-        assert!(startup.contains("device ownership acquired"), "{log}");
-        assert!(startup.contains("broker challenge received"));
-        assert!(startup.contains("broker accepted device proof"));
-        waits += probes;
+        check(logs.path(), 1);
     }
-
-    assert_eq!(waits, 0, "a clean stop left a device lease behind");
 }
 
 #[test]
