@@ -319,7 +319,18 @@ pub(crate) fn stored<T: Serialize + DeserializeOwned>(kind: &str, bytes: &[u8]) 
 /// endpoint composed it or opened it, so bytes that no longer decode are a fault of the
 /// endpoint's own storage ([`undecodable`]), never a verdict about the message.
 pub(crate) fn stored_body(plaintext: &[u8]) -> Result<rtk_proto::SealedBody> {
-    rtk_proto::SealedBody::from_plaintext(plaintext).map_err(|_| undecodable("message body"))
+    rtk_proto::SealedBody::from_plaintext(plaintext).map_err(|error| {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "a stored message body could not be decoded",
+            invalid_option_tag = matches!(
+                error,
+                rtk_proto::ProtoError::Codec(rtk_codec::Error::InvalidOptionTag(_))
+            )
+        );
+        undecodable("message body")
+    })
 }
 
 /// The endpoint database.

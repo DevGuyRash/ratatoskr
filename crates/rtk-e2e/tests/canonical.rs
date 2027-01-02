@@ -243,8 +243,18 @@ async fn journey(case: &str, backend: Backend, pb: u8, fault: Fault) {
         // The first key was made before the build was proven, so another one takes its place.
         let rotated = rtk(person, &["custodian", "rotate"]).await;
         assert_eq!(rotated["status"], "completed", "{rotated}");
-        until("SC-2", || async {
-            class(person).await == CustodianClass::Sc2
+        let mut last = None;
+        until("SC-2", async || {
+            let observed = status(person).await;
+            if observed.classes.custodian == CustodianClass::Sc2 {
+                return true;
+            }
+            let reason = (observed.classes.s2_guidance, observed.secrets_unavailable);
+            if last.as_ref() != Some(&reason) {
+                eprintln!("waiting for SC-2 on {}: {reason:?}", person.up.principal);
+                last = Some(reason);
+            }
+            false
         })
         .await;
     }
@@ -725,9 +735,6 @@ async fn rtk(person: &Fixture, arguments: &[&str]) -> Value {
 
 async fn status(person: &Fixture) -> DaemonStatus {
     completed(person.daemon.call::<ops::DaemonStatus>(&Empty {}).await)
-}
-async fn class(person: &Fixture) -> CustodianClass {
-    status(person).await.classes.custodian
 }
 
 /// As `space`'s creator, give each of `members` these rights beside the ones they have.

@@ -788,15 +788,23 @@ impl AuthorizationDecision {
     }
 }
 
-/// Compute effective authority as the intersection of exactly six terms.
-pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision {
+/// Check only the sender's part of a typed request (§6.4 step 4). The target still
+/// scopes the token, grants and restrictions. Success permits proceeding to the
+/// recipient's consent check (step 5), never dispatch or execution on its own.
+pub fn check_request_sender(input: &AuthorityInput<'_>) -> Result<(), Outcome> {
+    sender_scope(input)
+        .map(|_| ())
+        .map_err(|denial| denial.outcome.unwrap_or(Outcome::PolicyDenied))
+}
+
+fn sender_scope(input: &AuthorityInput<'_>) -> Result<OperationDescriptor, AuthorizationDecision> {
     let descriptor = input.registry.resolve(&input.operation.op);
     let Ok(required) = input.operation.required_rights(&descriptor) else {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::OperationScope,
             Outcome::PolicyDenied,
-        );
+        ));
     };
     let granted: BTreeSet<Right> = match input.token {
         Some(token) => token.rights.clone(),
@@ -827,11 +835,11 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
                 && token.scopes_operation(input.operation)
         });
     if !token_or_grant {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::TokenOrGrantScope,
             Outcome::PolicyDenied,
-        );
+        ));
     }
 
     // Restrictions apply to the authority actually exercised, including its parameters, not
@@ -862,65 +870,74 @@ pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision 
             .flat_map(|token| token.constraints.iter().cloned()),
     );
     if !inherited.permits(input.operation, input.member, descriptor.effect_class) {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::DelegationConstraints,
             Outcome::PolicyDenied,
-        );
+        ));
     }
 
     if !input.restrictions.permits(input.operation, &exercised) {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::MandatoryRestrictions,
             Outcome::PolicyDenied,
-        );
+        ));
     }
 
     if input.revoked {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::NotRevoked,
             Outcome::PolicyDenied,
-        );
+        ));
     }
 
     if input.operation.args.len() > MAX_OPERATION_ARGS {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::OperationScope,
             Outcome::PolicyDenied,
-        );
+        ));
     }
     if descriptor.op_class == rtk_types::OpClass::Spend && input.operation.budget.is_none() {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::OperationScope,
             Outcome::BudgetUnboundable,
-        );
+        ));
     }
 
     if let Some(minimums) = input.space_minimums {
         let member = input.member.cloned().unwrap_or_default();
         if !minimums.permits(&exercised, &member) {
-            return AuthorizationDecision::deny(
+            return Err(AuthorizationDecision::deny(
                 input.boundary,
                 AuthorityConjunct::OperationScope,
                 Outcome::PolicyDenied,
-            );
+            ));
         }
     }
 
     if let Some(token) = input.token
         && !token.scopes_operation(input.operation)
     {
-        return AuthorizationDecision::deny(
+        return Err(AuthorizationDecision::deny(
             input.boundary,
             AuthorityConjunct::OperationScope,
             Outcome::PolicyDenied,
-        );
+        ));
     }
 
+    Ok(descriptor)
+}
+
+/// Compute effective authority as the intersection of exactly six terms.
+pub fn effective_authority(input: &AuthorityInput<'_>) -> AuthorizationDecision {
+    let descriptor = match sender_scope(input) {
+        Ok(descriptor) => descriptor,
+        Err(denial) => return denial,
+    };
     if input.operation.target.is_some() && input.consent.is_none() && !descriptor.consent_exempt {
         return AuthorizationDecision::deny(
             input.boundary,

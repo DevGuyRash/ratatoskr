@@ -213,6 +213,22 @@ impl Endpoint {
             .await
     }
 
+    /// Position reflected by this authority before the principal's first KT publication.
+    /// No device can connect yet. Count only the initial probation record that the
+    /// broker acknowledged. It rejects publication if the journal has advanced.
+    pub async fn initial_journal_position(&self, principal: PrincipalId) -> Result<u64> {
+        self.run(move |ctx| {
+            let held = ctx.tx.get::<Held>(MEMBER, principal.as_bytes())?;
+            Ok(u64::from(held.is_some_and(|held| {
+                held.sent
+                    && held.status.is_some_and(|status| {
+                        status.statement.probationary && status.statement.version == 1
+                    })
+            })))
+        })
+        .await
+    }
+
     /// The word on the probation of `principal` that its broker doesn't have yet, signed with the
     /// organization's `authority`.
     pub async fn unsent_probation(

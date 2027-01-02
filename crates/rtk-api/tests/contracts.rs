@@ -332,6 +332,32 @@ proptest::proptest! {
 }
 
 #[test]
+fn declarations_waiting_for_sequence_can_report_the_durable_queue() {
+    for operation in [
+        OperationId::EgressPublish,
+        OperationId::EgressRefresh,
+        OperationId::AdmissionReattest,
+    ] {
+        let spec = operation.spec();
+        let body = json!({
+            "operation": operation,
+            "schema": spec.schema_id(),
+            "reply": {
+                "status": "reported",
+                "outcome": "durably-queued",
+                "result": null,
+                "proposal_id": null,
+                "retry_after": null,
+                "reason": null
+            }
+        });
+        spec.validate_response(&serde_json::to_vec(&body).unwrap())
+            .unwrap();
+    }
+    assert!(!ops::EgressPrepareJoin::spec().allows(&Outcome::DurablyQueued));
+}
+
+#[test]
 fn serialization_enforces_outcomes_and_mandatory_details() {
     for outcome in [
         Outcome::CeremonyRequired,

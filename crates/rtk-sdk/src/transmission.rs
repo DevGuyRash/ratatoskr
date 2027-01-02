@@ -115,6 +115,12 @@ pub(crate) fn decision(
 ) -> Result<Decision> {
     let id = entry.id;
     if settling(ctx.tx, id)? {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "settlement pending",
+            space = entry.space
+        );
         return Ok(Decision::Wait);
     }
     let Some(retry) = current(ctx, id)? else {
@@ -125,6 +131,12 @@ pub(crate) fn decision(
             return Ok(Decision::Fail(reason));
         }
         if before_read != Some(generation(ctx.tx, entry.space)?) {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Outbox,
+                "retries spent pending full read",
+                space = entry.space
+            );
             return Ok(Decision::Wait);
         }
         again(ctx, id)?;
@@ -132,6 +144,12 @@ pub(crate) fn decision(
     Ok(if retry.due <= ctx.now {
         Decision::Send
     } else {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "retry not due",
+            space = entry.space
+        );
         Decision::Wait
     })
 }
@@ -203,6 +221,12 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         Ok(false)
     })?;
     if settling(ctx.tx, id)? || !matches!(entry.state, EntryState::Prepared { .. }) {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "admission awaits preparation or settlement",
+            space = entry.space
+        );
         return Ok(None);
     }
     let mut policy = crate::handling::policy(ctx)?;
@@ -216,6 +240,12 @@ pub(crate) fn admit(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<Option<Admission>
         manual: false,
     });
     if retry.exhausted || retry.due > ctx.now {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Outbox,
+            "retry not admissible",
+            space = entry.space
+        );
         return Ok(None);
     }
     let next = generation(ctx.tx, entry.space)?

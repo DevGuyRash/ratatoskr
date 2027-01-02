@@ -584,6 +584,29 @@ const ALL_RIGHTS: [&str; 5] = [
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_supervisor_reports_why_the_extension_host_could_not_start() {
+    let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
+    e.authorize(&ALL_RIGHTS).await;
+    // The daemon loaded the catalog. The new child must still read its own copy.
+    std::fs::remove_file(e.daemon.state.path().join("extensions.rce")).unwrap();
+    let response = e
+        .daemon
+        .call::<ops::ExtInstall>(&ExtensionInstallRequest {
+            space: e.space,
+            namespace: "test.ext".into(),
+        })
+        .await;
+    assert_eq!(outcome_of(response.reply), Outcome::TargetUnavailable);
+    let rows = e.daemon.process.as_ref().unwrap().logged();
+    assert!(rows.iter().any(|row| {
+        row["step"] == "extension"
+            && row["event"] == "refused"
+            && row["fields"]["provision"] == true
+            && row["outcome"] == "target-unavailable"
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant() {
     let e = endpoint(vec![package(state_and_output(), ECHO)], unhurried()).await;
     e.authorize(&ALL_RIGHTS).await;

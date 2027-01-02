@@ -236,7 +236,19 @@ async fn an_endpoint_ahead_of_a_restored_broker_reports_broker_record_regressed(
         .send_text(space, thread, "held".into())
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = rtk_testkit::logged();
+    assert_eq!(
+        a.wait_accepted(queued, Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::DurablyQueued
+    );
+    assert!(rtk_testkit::logged().iter().any(|row| {
+        row["step"] == "outbox"
+            && row["fields"]["space"] == serde_json::to_value(space).unwrap()
+            && row["fields"]["regressed"] == true
+    }));
     assert_eq!(
         alice.endpoint.outbox_status(queued).await.unwrap(),
         OutboxStatus::Queued

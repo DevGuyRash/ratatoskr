@@ -869,6 +869,8 @@ async fn enroll_by_code() {
     // The link's use brought the server the word on the first. That on its agent is still to go.
     assert_eq!(unsent(principal).await, None);
     assert_eq!(unsent(child).await, Some((1, true)));
+    assert_eq!(alice.initial_journal_position(principal).await.unwrap(), 1);
+    assert_eq!(alice.initial_journal_position(child).await.unwrap(), 0);
     // Its end is for the one that is named.
     alice.end_probation(vec![principal]).await.unwrap();
     assert_eq!(on_probation().await, BTreeSet::from([child]));

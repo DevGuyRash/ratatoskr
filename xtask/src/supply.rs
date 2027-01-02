@@ -168,15 +168,17 @@ pub fn release_build(
             ));
         }
         let mut command = Command::new(cargo);
-        // Leave room for thin LTO on the hosted runners. Keep a lower
-        // operator limit and leave ordinary development builds alone.
-        if std::env::var_os("GITHUB_ACTIONS").is_some()
-            && std::env::var("CARGO_BUILD_JOBS")
+        // Leave room for thin LTO on hosted runners. The daemon links all
+        // shipped adapters and both stores, so give it the runner to itself.
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            let limit = if program.name == "rtkd" { 1 } else { 2 };
+            if std::env::var("CARGO_BUILD_JOBS")
                 .ok()
                 .and_then(|jobs| jobs.parse::<usize>().ok())
-                .is_none_or(|jobs| jobs > 2)
-        {
-            command.env("CARGO_BUILD_JOBS", "2");
+                .is_none_or(|jobs| jobs > limit)
+            {
+                command.env("CARGO_BUILD_JOBS", limit.to_string());
+            }
         }
         command
             .current_dir(&source)
