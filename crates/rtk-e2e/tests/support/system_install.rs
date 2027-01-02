@@ -984,6 +984,11 @@ async fn base(report: &mut Report, personal: bool) {
         report.step("a bridge installed with the endpoint's own connection file joins the organization that the endpoint founded");
         with_a_security_key(&with(release.options(&rtkd, true), &["--person", "other"]));
         report.step("a person whose agents run under another account decides with a security key from their own, which counts as apart from the agents; the same touch in the agents' account does not");
+        beside_its_own_broker(&with(
+            release.options(&rtkd, true),
+            &["--operator", "operator", &pin, &trust],
+        ));
+        report.step("a service that runs its own broker uses a secret that the person's admitted device decided on, says who named the broker's key, and refuses the secret once it is revoked");
         full_parent(&env).await;
         report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
         report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
@@ -1133,22 +1138,11 @@ async fn base(report: &mut Report, personal: bool) {
         let device = phone(service);
         let invitation = step(&["enroll".into(), "--add-device".into()]);
         let answer = device.join(&rtkd, &invitation);
-        let admit = |user: u32| {
-            let mut child = as_user(user, "/opt/ratatoskr/rtkd")
-                .args(["device", "admit", "--service", &name, "--code", &answer[4]])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            writeln!(child.stdin.take().unwrap(), "{}", answer[2]).ok();
-            child.wait_with_output().unwrap()
-        };
-        let by_operator = admit(OPERATOR);
+        let by_operator = admit(OPERATOR, service, &answer);
         let said = String::from_utf8_lossy(&by_operator.stderr);
         let reason = said.lines().next_back().unwrap_or_default();
         assert!(reason.starts_with("policy-denied: "), "{said}");
-        let admitted = admit(0);
+        let admitted = admit(0, service, &answer);
         assert!(
             admitted.status.success(),
             "{}",
@@ -2217,6 +2211,19 @@ async fn organized_bridge(build: Vec<String>) {
 fn phone(service: Service) -> SecondDevice {
     machine("phone", PHONE, service)
 }
+/// `user` admits the device that gave `answer` as the one that decides for `service`'s principal.
+fn admit(user: u32, service: Service, answer: &[String]) -> std::process::Output {
+    let mut child = as_user(user, "/opt/ratatoskr/rtkd")
+        .args(["device", "admit", "--service", &service.name()])
+        .args(["--code", &answer[4]])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{}", answer[2]).ok();
+    child.wait_with_output().unwrap()
+}
 /// What passes for a machine of its own, run by `user`, with a device for `service`'s principal.
 fn machine(name: &str, user: u32, service: Service) -> SecondDevice {
     let state = Path::new("/home").join(name).join(service.name());
@@ -2294,47 +2301,58 @@ fn with_a_security_key(options: &[String]) {
     );
     assert_eq!(key.touches(), before + 1);
 
-    // §20.1: the custodian takes the touch for what a secret may be used for. A secret that would be
-    // passed through also takes a separate touch for its controller grant.
+    // The custodian takes no key on the word of the service. Nobody it trusts told it whose key this
+    // is: no administrator admitted a device, or named the organization and its log. So it takes in
+    // no secret, and nobody is asked for a touch that would lead to nothing.
     let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
-    let value = hex(&rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng)
-        .public_key()
-        .to_bytes());
-    let put = |uses: &dyn Fn(&mut Value)| {
-        let put = put_with("endpoint", &up, &up["solo"]["space"], &value, uses);
-        refused(&put, "imported, pending-activation");
-        put
-    };
-    let proposal = |put: &Value| put["reply"]["proposal_id"].as_str().unwrap().to_owned();
-    let asked = put(&|policy| {
-        policy["bound_uses"] = json!([{
-            "adapter": "webhook-verify",
-            "operation": "verify",
-            "parameters": {
-                "msg_id": {"kind": "text", "max_bytes": 512},
-                "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
-                "signature": {"kind": "text", "max_bytes": 2048},
-            },
-            "charged": false,
-            "twin": null,
-            "destination": {"kind": "origin", "origin": "https://hooks.example", "method": null, "path_prefix": null},
-            "rate": {"uses": 1000, "per": 60_000},
-        }]);
-    });
-    let bound = proposal(&asked);
-    let confirm = ["confirm", bound.as_str(), "--security-key"];
-    refused(&with_key(OPERATOR, &confirm), "separation-required");
     let before = key.touches();
-    let activated = with_key(PERSON, &confirm);
-    assert_eq!(activated["reply"]["status"], "completed", "{activated}");
-    assert_eq!(key.touches(), before + 1);
-    // Nobody but this endpoint could tell the custodian whose feed of revocations to read: it runs
-    // its own broker, and no administrator named another.
-    let (_, policy) = activation("endpoint", &asked);
+    let put = put_with(
+        "endpoint",
+        &up,
+        &up["solo"]["space"],
+        &random_value(),
+        judges_webhooks,
+    );
+    refused(&put, "capability-absent");
+    let reason = put["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("rtkd device admit"), "{put}");
+    assert_eq!(key.touches(), before);
+}
+
+/// An installed service without `--broker`: nobody but the service can tell its custodian whose feed
+/// of revocations to read.
+fn beside_its_own_broker(options: &[String]) {
+    installed(&["--uninstall".into()]);
+    installed(options);
+    eventually("the endpoint beside its own broker", || {
+        let up = rtk(OPERATOR, &["--service", "endpoint", "up"], b"");
+        (up["reply"]["status"] == "completed")
+            .then_some(())
+            .ok_or_else(|| up.to_string())
+    });
+    let device = phone(Service::Endpoint);
+    let rtkd = program("rtkd");
+    let invitation = result(rtk(
+        OPERATOR,
+        &["--service", "endpoint", "enroll", "--add-device"],
+        b"",
+    ));
+    let answer = device.join(&rtkd, &invitation);
+    let admitted = admit(0, Service::Endpoint, &answer);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+    device.finish(&rtkd, &serde_json::from_slice(&admitted.stdout).unwrap());
+    earns_sc2("endpoint");
+
+    let up = result(rtk(OPERATOR, &["--service", "endpoint", "up"], b""));
+    let handle = create_with("endpoint", &up, &random_value(), judges_webhooks);
     let judge = || {
         secret_use(
             &up["solo"]["space"],
-            &policy.handle,
+            &handle,
             "bound:webhook-verify:verify",
             json!({
                 "parameters": {
@@ -2364,26 +2382,31 @@ fn with_a_security_key(options: &[String]) {
             "secret",
             "revoke",
             "--args",
-            &json!({ "handle": policy.handle }).to_string(),
+            &json!({ "handle": handle }).to_string(),
         ],
         b"",
     ));
     refused(&judge(), "secret-use-denied");
-    let through = put(&|policy| {
-        policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
-        policy["contained_uses"] = json!([{
-            "form": {"kind": "http-header", "name": "authorization"},
-            "destination": {"kind": "origin", "origin": "https://api.example", "method": "GET", "path_prefix": "/resource"},
-            "rate": {"uses": 100, "per": 60_000},
-        }]);
-    });
-    let through = proposal(&through);
-    let confirm = ["confirm", through.as_str(), "--security-key"];
-    refused(&with_key(OPERATOR, &confirm), "separation-required");
-    let before = key.touches();
-    let activated = with_key(PERSON, &confirm);
-    assert_eq!(activated["reply"]["status"], "completed", "{activated}");
-    assert_eq!(key.touches(), before + 2);
+}
+
+fn random_value() -> String {
+    hex(&common::random16()) + &hex(&common::random16())
+}
+/// A policy whose one use leaves the computer for nowhere: the custodian judges a signature.
+fn judges_webhooks(policy: &mut Value) {
+    policy["bound_uses"] = json!([{
+        "adapter": "webhook-verify",
+        "operation": "verify",
+        "parameters": {
+            "msg_id": {"kind": "text", "max_bytes": 512},
+            "timestamp": {"kind": "integer", "min": 0, "max": 17_179_869_184_u64},
+            "signature": {"kind": "text", "max_bytes": 2048},
+        },
+        "charged": false,
+        "twin": null,
+        "destination": {"kind": "origin", "origin": "https://hooks.example", "method": null, "path_prefix": null},
+        "rate": {"uses": 1000, "per": 60_000},
+    }]);
 }
 
 /// The operator asks `service` for a space of several parties.
