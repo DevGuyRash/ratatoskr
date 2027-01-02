@@ -762,6 +762,14 @@ fn sandboxed_launchd_services_start_by_their_own_signed_program_and_reach_only_t
         }
         let keys = format!("/private/var/lib/{}/", own.account);
         assert!(!custodian.entitlements.contains(&keys));
+        // A session of the custodian has a directory of its own, named while it runs.
+        let talks = format!(
+            "(subpath \"/private/var/lib/rtk-run/{}\"))</string>",
+            custodian.account
+        );
+        assert!(own.entitlements.contains(&talks), "{}", own.entitlements);
+        let back = format!("/private/var/lib/rtk-run/{}", own.account);
+        assert!(!custodian.entitlements.contains(&back));
     }
 }
 

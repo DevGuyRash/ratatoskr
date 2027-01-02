@@ -232,7 +232,9 @@ impl Service {
                 &user,
                 self.launchd_label(),
                 &[format!("/private/var/lib/{custodian}/")],
-                &[format!("{runtime}/{custodian}/control.sock")],
+                // The custodian makes the sockets of its sessions while it runs, in directories whose
+                // names nobody knows before. It decides at each of them whom it answers.
+                &[format!("{runtime}/{custodian}/")],
             ),
             starter(&custodian, self.custodian_launchd_label(), &[], &[]),
         ]
