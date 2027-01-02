@@ -5,6 +5,7 @@
 //! may do anything with it. The person's own account must never be the owner, also when that
 //! person installed it: an owner can change the list.
 use crate::{Error, Result};
+use rtk_crypto::private_fs::CONTAINERS;
 use std::{
     fs::{File, OpenOptions},
     io::Read,
@@ -90,6 +91,21 @@ fn policy(owner: Option<&str>, directory: bool, others: &[(&str, Right)]) -> Str
         };
         policy.push_str(&format!("(A;{inherited};{:#x};;;{account})", right.mask()));
     }
+    // Access requires both halves. The account entries above still decide which
+    // service may write, and who may only inspect. Keep operator files out.
+    let mut package = 0;
+    for &(account, right) in others {
+        if account == EVERYONE || account.starts_with("S-1-5-80-") {
+            package |= match right {
+                Right::Change => FILE_ALL_ACCESS,
+                Right::Read => READ,
+                Right::Inspect => 0,
+            };
+        }
+    }
+    if package != 0 {
+        policy.push_str(&format!("(A;{inherited};{package:#x};;;{CONTAINERS})"));
+    }
     policy
 }
 
@@ -124,7 +140,9 @@ pub(super) fn hand_to(file: &mut File, reader: &str) -> Result<()> {
     let own = rtk_ipc::current_account()?;
     apply(
         file,
-        &format!("D:P(A;;{FILE_ALL_ACCESS:#x};;;{own})(A;;{FILE_GENERIC_READ:#x};;;{reader})"),
+        &format!(
+            "D:P(A;;{FILE_ALL_ACCESS:#x};;;{own})(A;;{FILE_GENERIC_READ:#x};;;{reader})(A;;FA;;;{CONTAINERS})"
+        ),
     )
 }
 
@@ -157,10 +175,11 @@ fn others(file: &File) -> Result<Vec<(String, u32)>> {
 
 /// Refuse an object that anybody but the administrators, or `writer`, can change.
 fn check(file: &File, writer: Option<&str>) -> Result<()> {
-    if others(file)?
-        .iter()
-        .any(|(account, mask)| mask & !READ != 0 && Some(account.as_str()) != writer)
-    {
+    if others(file)?.iter().any(|(account, mask)| {
+        mask & !READ != 0
+            && Some(account.as_str()) != writer
+            && !(writer.is_some() && account == CONTAINERS)
+    }) {
         return Err(denied());
     }
     Ok(())
@@ -182,7 +201,7 @@ pub(crate) fn check_private(path: &Path, account: &str) -> Result<()> {
     if !directory.metadata()?.is_dir()
         || others(&directory)?
             .iter()
-            .any(|(other, mask)| other != account && mask & !INSPECT != 0)
+            .any(|(other, mask)| other != account && other != CONTAINERS && mask & !INSPECT != 0)
     {
         return Err(Error::absent(
             "the custodian's keys are not private to its own account",

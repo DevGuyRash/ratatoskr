@@ -154,6 +154,81 @@ impl Timestamp {
     }
 }
 
+/// How long a machine has been running, sleep included, and which of its runs that is. Setting the
+/// machine's clock changes neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Uptime {
+    run: [u8; 16],
+    ran: DurationMs,
+}
+
+impl Uptime {
+    /// `ran` since the run named `run` began.
+    pub const fn new(run: [u8; 16], ran: DurationMs) -> Self {
+        Self { run, ran }
+    }
+
+    /// The same run, `by` later.
+    #[must_use]
+    pub const fn later(self, by: DurationMs) -> Self {
+        Self {
+            ran: DurationMs(self.ran.0.saturating_add(by.0)),
+            ..self
+        }
+    }
+
+    /// What passed since `earlier`. `None` across a restart of the machine: nothing measured that.
+    pub fn since(self, earlier: Self) -> Option<DurationMs> {
+        (self.run == earlier.run)
+            .then(|| self.ran.0.checked_sub(earlier.ran.0))
+            .flatten()
+            .map(DurationMs)
+    }
+}
+
+/// What another machine dated, with what this one needs to tell its age later even where its own
+/// clock was set back meanwhile. After a restart of the machine the age is unknown, and it has to be
+/// received again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Received {
+    at: Timestamp,
+    /// How old it was when it came.
+    aged: DurationMs,
+    up: Uptime,
+}
+
+impl Received {
+    /// Something dated `at` that came at `now`.
+    pub const fn new(at: Timestamp, now: Timestamp, up: Uptime) -> Self {
+        Self {
+            at,
+            aged: now.saturating_since(at),
+            up,
+        }
+    }
+
+    /// Its date.
+    pub const fn at(self) -> Timestamp {
+        self.at
+    }
+
+    /// The time it is at least: what the clock says, or later where more than that has passed since
+    /// this came. `None` where that can't be told.
+    pub fn time(self, now: Timestamp, up: Uptime) -> Option<Timestamp> {
+        let passed = up.since(self.up)?;
+        let least = self.at.saturating_add(self.aged).saturating_add(passed);
+        Some(now.max(least))
+    }
+
+    /// [`Timestamp::is_fresh`], by the clock and by what has passed.
+    pub fn is_fresh(self, now: Timestamp, up: Uptime, bound: DurationMs) -> bool {
+        !self.at.is_ahead_of(now)
+            && self
+                .time(now, up)
+                .is_some_and(|time| time.saturating_since(self.at).0 <= bound.0)
+    }
+}
+
 /// Days since 1970-01-01 to a proleptic Gregorian date (Hinnant's `civil_from_days`).
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;

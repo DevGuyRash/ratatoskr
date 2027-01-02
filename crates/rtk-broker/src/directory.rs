@@ -13,7 +13,7 @@ use std::sync::RwLock;
 
 use rtk_proto::{Card, CardSubject, Signed};
 
-/// The most cards one search returns.
+/// The most cards one answer holds. A searcher reads on from where a full answer ends.
 pub const MAX_RESULTS: usize = 50;
 
 /// Where a card sorts: spaces, then principals, each by ID.
@@ -89,15 +89,16 @@ impl Directory {
             .cloned()
     }
 
-    /// Listed cards whose fields contain `query` (case-insensitive). An empty query matches
-    /// every listed card.
-    pub fn search(&self, query: &str) -> Vec<Signed<Card>> {
+    /// Listed cards whose fields contain `query` (case-insensitive), without the first `from`.
+    /// An empty query matches every listed card.
+    pub fn search(&self, query: &str, from: usize) -> Vec<Signed<Card>> {
         let needle = query.to_lowercase();
         self.cards
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|card| matches(&card.statement, &needle))
+            .skip(from)
             .take(MAX_RESULTS)
             .cloned()
             .collect()

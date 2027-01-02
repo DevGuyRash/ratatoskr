@@ -17,9 +17,10 @@ use super::{
 use crate::{
     Error, Result,
     platform::ServiceSeparation,
-    service::{CONSTRUCTION, Installation, Service, credential, notify_ready},
+    service::{Installation, Service, credential, notify_ready},
     supervisor::token_from_entropy,
 };
+use rtk_env::log::{Step, note};
 use rtk_ipc::{AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization};
 use rtk_types::Outcome;
 #[cfg(unix)]
@@ -29,7 +30,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -67,6 +67,12 @@ pub(crate) fn whole(installation: &Installation, service: Service) -> Result<()>
             "the custodian's keys are not private to its own user",
         ));
     }
+    #[cfg(target_os = "linux")]
+    if installation.in_container() && crate::service::container::custody_volume().is_none() {
+        return Err(Error::absent(
+            "the custodian's keys are on no volume of their own",
+        ));
+    }
     Ok(())
 }
 
@@ -87,7 +93,7 @@ async fn still_whole(installation: &Arc<Installation>, service: Service) -> Resu
 /// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
 /// conformance record says the construction was proved with, and the programs the administrator
 /// put beside them.
-fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
+fn cells(installation: &Installation, service: Service) -> rtk_custodian::CellBackend {
     #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
     {
         let named = installation
@@ -96,7 +102,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
             .and_then(|record| record.conformance.cell_init);
         match named {
             Some(digest) => rtk_custodian::CellBackend::hypervisor_signed(
-                &crate::service::cell_init(),
+                &service.cell_init(),
                 &crate::service::veiled_programs(),
                 digest,
             ),
@@ -107,14 +113,14 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
     #[cfg(not(all(target_os = "linux", feature = "cell-hypervisor")))]
     {
-        let _ = installation;
+        let _ = (installation, service);
         rtk_custodian::CellBackend::Unavailable
     }
 }
 
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
-    let installation = Arc::new(Installation::for_service()?);
+    let installation = Arc::new(Installation::for_service(service)?);
     if rtk_ipc::current_user_id() != installation.custodian_uid(service)? {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
@@ -134,13 +140,13 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         restores,
     } = open_role(
         &state,
-        Some(cells(&installation)),
+        Some(cells(&installation, service)),
         None,
         |build| {
             recorded(
                 installation.conformance(),
                 CustodianClass::Sc2,
-                CONSTRUCTION,
+                installation.construction(),
                 build,
             )
         },
@@ -155,16 +161,22 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         crate::partners::pin_at_start(
             &custodian,
             &broker,
-            move || crate::partners::readable(crate::service::partner_list(service)),
+            move || crate::service::partner_list(service),
             cancellation.clone(),
-        )?;
+        )
+        .await?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}
         // It serves on, and lets nothing out to a key somebody names.
         Err(error) => {
-            tracing::warn!(target: "rtk_service", %error, "this custodian cannot check named keys");
+            note!(
+                Warn,
+                Step::Custodian,
+                "this custodian cannot check named keys and lets nothing out to them",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
     }
     custodian.establish_conformance(false);
@@ -177,7 +189,6 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         PeerAuthorization::new(rtk_ipc::ADMINISTRATORS, tokens.clone()),
     )
     .await?;
-    let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Arc::new(Calls {
         custodian: custodian.clone(),
         info: std::sync::RwLock::new(Arc::new(info)),
@@ -197,8 +208,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             updating: Mutex::new(()),
         }),
         cancellation: cancellation.clone(),
-        sessions: TaskTracker::new(),
-        failed,
+        failed: None,
     });
     // As for its client: the check that reads the whole executable comes before the first call.
     let _ = installation.verify();
@@ -227,23 +237,31 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             () = &mut stop => break,
             () = cancellation.cancelled() => break,
             () = &mut monitor => break,
-            Some(error) = failures.recv() => {
-                // One creator's or tool's session ended badly; the custodian serves on.
-                tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
-            }
             accepted = administrators.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok(connection) = accepted else { continue };
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        note!(Warn, Step::Ipc, "an administrator's connection was not accepted", outcome = rtk_types::HasOutcome::outcome(&error));
+                        continue;
+                    }
+                };
                 let (calls, installation) = (calls.clone(), installation.clone());
                 connections.spawn(async move {
                     let Ok(stream) = connection.authenticate().await else { return };
                     if still_whole(&installation, service).await.is_ok()
                         && let Err(error) = super::administration::serve(stream, &calls).await {
-                        tracing::debug!(%error, "custody administration");
+                        note!(Warn, Step::Ipc, "a custody administration connection ended early", outcome = rtk_types::HasOutcome::outcome(&error));
                     }
                 });
             }
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok(connection) = accepted else { continue };
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        note!(Warn, Step::Ipc, "a connection to the custodian was not accepted", outcome = rtk_types::HasOutcome::outcome(&error));
+                        continue;
+                    }
+                };
                 let (calls, installation) = (calls.clone(), installation.clone());
                 connections.spawn(async move {
                     // Another user, or one without the seed, ends here.
@@ -251,7 +269,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
                         return;
                     };
                     if let Err(error) = serve_call(stream, &calls, &installation, service).await {
-                        tracing::debug!(%error, "custodian call");
+                        note!(Warn, Step::Custodian, "a call to the custodian was not answered", outcome = rtk_types::HasOutcome::outcome(&error));
                     }
                 });
             }
@@ -296,12 +314,22 @@ async fn serve_call(
             .statement
             .digest()
             .map_err(domain)?;
+    // A client whose processes this custodian could see would see its processes as well (§17.5).
+    #[cfg(target_os = "linux")]
+    let evidence = evidence
+        && (!installation.in_container()
+            || crate::service::container::hidden(&stream.peer_credentials()));
     let mut established = evidence;
     if established {
         established = match still_whole(installation, service).await {
             Ok(()) => true,
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %error, "this custodian reports SC-3");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "this custodian reports SC-3: its installation is not whole",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 false
             }
         };
@@ -364,7 +392,7 @@ pub(super) async fn hand_off(
 
 /// The client's side of the installed custodian that serves `service`.
 pub struct ServicePeer {
-    service: Service,
+    pub(super) service: Service,
     installation: Arc<Installation>,
     /// The custodian's user, which every connection to it must find.
     custodian: u32,
@@ -383,7 +411,7 @@ pub struct ServicePeer {
 impl ServicePeer {
     /// The custodian installed for `service`, which this process runs as.
     pub fn open(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::for_service(service)?;
         if rtk_ipc::current_user_id() != installation.service_uid(service)? {
             return Err(Error::denied(
                 "an installed service runs only as its own user",
@@ -436,20 +464,26 @@ impl ServicePeer {
         let whole = tokio::task::spawn_blocking(move || installation.verify())
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "installation check"))?;
-        let separation = if self.container {
-            Err(Error::absent(
-                "separate-container custodian construction is not built",
-            ))
+        let separation = if self.container != self.installation.in_container() {
+            Err(Error::absent(if self.container {
+                "this installation is in one container with its custodian; run the image that `rtkd install --container` makes"
+            } else {
+                "this installation is made for containers and does not run in one"
+            }))
         } else {
             whole.and_then(|()| {
                 if self.service == Service::Gateway {
                     self.installation.verify_gateway_account()?;
                 }
+                #[cfg(target_os = "linux")]
+                if self.container {
+                    return ServiceSeparation::observe_container(&stream, self.custodian);
+                }
                 #[cfg(unix)]
-                let observed = ServiceSeparation::observe_account(
+                let observed = ServiceSeparation::observe(
                     &stream,
                     &self.service.custody_root(),
-                    self.service.custody_account(),
+                    &self.service.custody_account(),
                 );
                 #[cfg(windows)]
                 let observed = ServiceSeparation::observe(&stream, &self.service.custody_root());
@@ -520,13 +554,17 @@ impl ServicePeer {
     /// signer recorded as proved with that build.
     fn accept(&self, info: &CustodianInfo) -> Result<[u8; 32]> {
         self.installation.conformance()?;
+        #[cfg(target_os = "linux")]
+        if self.installation.in_container() {
+            crate::service::container::sees_no_custody(info.volume.as_deref())?;
+        }
         let statement = info
             .conformance
             .verify(&info.identity.statement_key)
             .map_err(|_| Error::absent("the custodian's conformance statement is not its own"))?;
         if statement.custodian_key != info.identity.custodian_key
             || statement.build_digest != self.installation.build()
-            || statement.constructions != [CONSTRUCTION]
+            || statement.constructions != [self.installation.construction()]
             || statement.claimed != CustodianClass::Sc2
             || statement.earned_once_published != CustodianClass::Sc2
         {
@@ -564,6 +602,11 @@ impl ServicePeer {
                 info.conformance.statement.digest().map_err(domain)?,
             )
             .await
+            .map_err(domain)?;
+        // Only an installed custodian that earns SC-2 says where the agents are (§25 B3).
+        endpoint
+            .state_agents_apart(info.apart.filter(|_| accepted.is_some()))
+            .await
             .map_err(domain)
     }
 
@@ -586,11 +629,22 @@ impl ServicePeer {
 
     /// The classes this installation provides now, with the reason when SC-2 is not among them.
     /// `veiled_unavailable` is the custodian's most recent report.
-    pub async fn classes(&self, veiled_unavailable: bool) -> Result<rtk_api::dto::ClassReport> {
+    /// `beside`: for an agent of these containers that has none of its own ([`Self::in_containers`]).
+    pub(crate) async fn classes(
+        &self,
+        veiled_unavailable: bool,
+        beside: bool,
+    ) -> Result<rtk_api::dto::ClassReport> {
         use crate::platform::{
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,
         };
-        let separation = self.separation().await;
+        let separation = if beside {
+            Err(Error::absent(
+                "this agent does not run in a container of its own that the service had started, so nothing shows that it shares no volume with the custodian (`rtk adapter status`)",
+            ))
+        } else {
+            self.separation().await
+        };
         let mut host = HostProbe::unsupported(Platform::current());
         host.container_detected = self.container;
         let mut report = class_report(
@@ -607,10 +661,25 @@ impl ServicePeer {
             ),
             veiled_unavailable,
         )?;
-        if let Err(error) = separation {
-            report.s2_guidance = Some(format!(
-                "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
-            ));
+        if self.container && separation.is_ok() {
+            // Said while the class is in force, because it is the one part of it nobody here can see.
+            report.s2_guidance = Some(
+                "SC-2 is in force between this service, the agents it starts in containers of their own, and the custodian. It does not see other containers: give the volume `custody` to none. `podman ps --all --filter volume=ratatoskr_custody` (or `docker`) lists every container that has it; only `custodian` and the ended `volumes` may be there.".into(),
+            );
+        }
+        match separation {
+            Err(error) => {
+                report.s2_guidance = Some(format!(
+                    "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
+                ));
+            }
+            // The class is earned, and this is what it does not cover here (§17.5).
+            #[cfg(target_os = "macos")]
+            Ok(_) => {
+                report.s2_guidance = Some(crate::service::STILL_REACHES_THE_KEYS.to_owned());
+            }
+            #[cfg(not(target_os = "macos"))]
+            Ok(_) => {}
         }
         #[cfg(not(target_os = "linux"))]
         if crate::sandbox::machine::Runtime::of_daemon().is_err() {
@@ -623,6 +692,12 @@ impl ServicePeer {
             }
         }
         Ok(report)
+    }
+
+    /// Whether the services have containers of their own. An agent that the service did not have started
+    /// in one too shares a volume with the custodian, or may: it gets SC-3 (§17.5, the container row).
+    pub(crate) fn in_containers(&self) -> bool {
+        self.container
     }
 
     /// The evidence for SC-2 as it stands now, or why there is none (`capability-absent`).

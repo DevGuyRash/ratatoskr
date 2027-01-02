@@ -5,7 +5,8 @@
 
 use rtk_crypto::{StatementClass, VerifyingKey, X25519Public};
 use rtk_types::{
-    ClientClass, CustodianClass, DeviceId, KeyCustody, OrgId, PrincipalId, SpaceId, Timestamp,
+    ClientClass, CustodianClass, DeviceId, DurationMs, KeyCustody, OrgId, PrincipalId, SpaceId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -328,6 +329,90 @@ impl PasskeyKind {
     }
 }
 
+/// Public role snapshot when the credential was signed (§4.1, §4.11).
+/// Never substitutes for the live journal, status monitor and KT checks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialRole {
+    /// Commitment to the exact external key including its provider, if any.
+    pub key: ControllerKeyId,
+    /// Only this purpose was granted.
+    pub role: crate::BindingRole,
+    /// Inclusive start of the two-way binding.
+    pub valid_from: Timestamp,
+    /// Exclusive end, independently of credential renewal.
+    pub expires: Timestamp,
+}
+
+/// The objection windows an org chose for its principals (§3.9, §12.9), oldest first: each stands for
+/// what is sequenced from its time on, and the shipped one before the first. Whoever judges a journal
+/// again therefore judges every entry by the window it was made under.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectionWindows(Vec<(Timestamp, DurationMs)>);
+
+impl ObjectionWindows {
+    /// The window for what was sequenced at `at`.
+    pub fn at(&self, at: Timestamp) -> DurationMs {
+        let chosen = self.0.iter().rev().find(|(from, _)| *from <= at);
+        chosen.map_or(
+            rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+            |(_, window)| *window,
+        )
+    }
+
+    /// Those of a principal whose credential is issued at `now` where `window` is in force.
+    pub fn issued(window: DurationMs, now: Timestamp) -> Self {
+        Self::default().changed_to(window, now).unwrap_or_default()
+    }
+
+    /// These with `window` in force from `now` on; nothing where it is in force already.
+    pub fn changed_to(&self, window: DurationMs, now: Timestamp) -> Option<Self> {
+        let last = self
+            .0
+            .last()
+            .map_or(Timestamp::UNIX_EPOCH, |(from, _)| *from);
+        if self.at(last.max(now)) == window {
+            return None;
+        }
+        let mut next = self.clone();
+        next.0.retain(|(from, _)| *from < now);
+        next.0.push((now, window));
+        Some(next)
+    }
+
+    /// Whether these say all that `held` says, and at most something for later.
+    pub fn extends(&self, held: &Self) -> bool {
+        self.0.starts_with(&held.0)
+    }
+
+    /// Whether each window is within its bound and they are in order.
+    pub fn is_valid(&self) -> bool {
+        let bound = rtk_types::defaults::Param::ControllerObjectionWindow;
+        self.0.is_sorted_by(|a, b| a.0 < b.0)
+            && self.0.iter().all(|(_, window)| {
+                bound
+                    .check(rtk_types::defaults::Value::Duration(*window))
+                    .is_ok()
+            })
+    }
+
+    fn is_shipped(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// One window for everything.
+impl From<DurationMs> for ObjectionWindows {
+    fn from(window: DurationMs) -> Self {
+        Self(vec![(Timestamp::UNIX_EPOCH, window)])
+    }
+}
+
+impl From<&Self> for ObjectionWindows {
+    fn from(windows: &Self) -> Self {
+        windows.clone()
+    }
+}
+
 /// A principal credential (§4.1), issued by the identity authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalCredential {
@@ -338,9 +423,23 @@ pub struct PrincipalCredential {
     /// Older credentials without it can be used within their own org only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_nonce: Option<[u8; 16]>,
+    /// The member whose agent this is, because it added it (§4.2). Whoever sees the agent's name sees
+    /// this. Nobody's for whom the organization itself let in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<PrincipalId>,
+    /// An agent that may add agents of its own: whoever added it allowed that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_add_agents: bool,
     /// Kind only, never the credential ID of the first-device authenticator (§4.11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_passkey: Option<PasskeyKind>,
+    /// Digests of completed recovery mandates (§4.6). A receipt survives renewal and
+    /// certifies only that action, never a continuing role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_receipts: Vec<[u8; 32]>,
+    /// Public attributes as issued. Status sources and private proofs stay with the monitor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_roles: Vec<CredentialRole>,
     /// The principal.
     pub principal_id: PrincipalId,
     /// Its kind.
@@ -352,6 +451,9 @@ pub struct PrincipalCredential {
     /// The controller set: for agents and services; for a human, the controller keys of its
     /// user-verified devices plus the recovery signer.
     pub controller_set: Option<ControllerSet>,
+    /// How long the principal and its devices may object to a change of its controllers (§12.9).
+    #[serde(default, skip_serializing_if = "ObjectionWindows::is_shipped")]
+    pub objection_windows: ObjectionWindows,
     /// When it was issued.
     pub issued_at: Timestamp,
     /// When it expires.
@@ -448,5 +550,21 @@ impl<'de> Deserialize<'de> for JoinConsent {
 impl Statement for JoinConsent {
     fn statement_class(&self) -> StatementClass {
         classes::JOIN_CONSENT
+    }
+}
+
+/// A device's signed, public GroupInfo, kept separately from all MLS secrets (§4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejoinPoint {
+    pub space: SpaceId,
+    pub certificate: DeviceCertificate,
+    pub epoch: u64,
+    pub members: Vec<DeviceCertificate>,
+    #[serde(with = "serde_bytes")]
+    pub info: Vec<u8>,
+}
+impl Statement for RejoinPoint {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new("ratatoskr.mls.rejoin-point", rtk_crypto::KeyClass::Device)
     }
 }

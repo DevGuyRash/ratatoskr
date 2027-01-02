@@ -1,5 +1,6 @@
 //! The broker's one error type.
 
+use rtk_env::log::{Step, note};
 use rtk_types::{DurationMs, HasOutcome, Outcome};
 
 /// Why the broker refused or could not complete an operation.
@@ -9,6 +10,9 @@ use rtk_types::{DurationMs, HasOutcome, Outcome};
 /// bytes, keys or sealed content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerError {
+    /// The appointment would omit positions or require records this server lacks.
+    #[error(transparent)]
+    SuccessionHistory(#[from] crate::succession::HistoryGap),
     /// An older primary cannot be served, even in read-only mode.
     #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
     IncompatiblePrimary,
@@ -73,6 +77,7 @@ impl BrokerError {
 impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
+            BrokerError::SuccessionHistory(gap) => gap.outcome(),
             BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
             BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
             BrokerError::OtherMachine => Outcome::PolicyDenied,
@@ -84,7 +89,11 @@ impl HasOutcome for BrokerError {
     }
 
     fn explanation(&self) -> Option<String> {
-        matches!(self, Self::IncompatiblePrimary).then(|| self.to_string())
+        match self {
+            Self::SuccessionHistory(gap) => gap.explanation(),
+            Self::IncompatiblePrimary => Some(self.to_string()),
+            _ => None,
+        }
     }
 }
 
@@ -94,7 +103,12 @@ impl From<rtk_store::StoreError> for BrokerError {
             return Self::IncompatiblePrimary;
         }
         if matches!(error, rtk_store::StoreError::E1Unavailable) {
-            tracing::warn!(%error, "refusing operation requiring E1");
+            note!(
+                Refused,
+                Step::Storage,
+                "operation needs a database that confirms each write on a second server (E1)",
+                outcome = error.outcome()
+            );
         }
         BrokerError::from_outcome(&error)
     }

@@ -15,6 +15,7 @@ path = "src/bin/rtk-broker.rs"
 test = false
 
 [features]
+test-clock = ["rtk-env/test-clock"]
 dev-logs = ["rtk-env/dev-logs"]
 default = ["postgres", "raft", "gateway-links", "acme", "ohttp"]
 acme = ["rtk-net/acme"]
@@ -35,6 +36,7 @@ rtk-env.workspace = true
 rtk-crypto.workspace = true
 rtk-proto.workspace = true
 rtk-identity.workspace = true
+rtk-ipc.workspace = true
 rtk-policy.workspace = true
 rtk-retention.workspace = true
 rtk-wake.workspace = true
@@ -95,6 +97,14 @@ name = "journals"
 required-features = ["postgres"]
 
 [[test]]
+name = "journal_cluster"
+required-features = ["postgres"]
+
+[[test]]
+name = "pg_certificates"
+required-features = ["postgres"]
+
+[[test]]
 name = "fencing"
 required-features = ["postgres"]
 
@@ -108,6 +118,10 @@ required-features = ["postgres"]
 
 [[test]]
 name = "requests"
+required-features = ["postgres"]
+
+[[test]]
+name = "file_privacy"
 required-features = ["postgres"]
 
 [[test]]

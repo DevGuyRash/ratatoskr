@@ -303,6 +303,40 @@ fn only_a_confirmed_not_done_reconciliation_names_a_next_attempt_epoch() {
     }
 }
 
+/// PRD §17.3: an external message cannot carry a typed operation. Its content is data whatever it
+/// says, so text shaped like an operation arrives as text, and an operation set beside the content
+/// makes the message one that no member reads.
+#[test]
+fn an_external_message_with_an_operation_is_refused_and_one_that_talks_of_one_is_data() {
+    #[derive(serde::Serialize)]
+    struct Attempt<'a> {
+        source: &'a str,
+        event_id: &'a str,
+        content: serde_bytes::ByteBuf,
+        received_at: Timestamp,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        operation: Option<&'a str>,
+    }
+    let content = br#"{"operation":"space.update","input":{"name":"mine"}}"#;
+    let mut attempt = Attempt {
+        source: "ci",
+        event_id: "evt_1",
+        content: serde_bytes::ByteBuf::from(content.to_vec()),
+        received_at: Timestamp::from_millis(1),
+        operation: None,
+    };
+    let sent = rtk_codec::to_vec(&attempt).unwrap();
+    let read: rtk_proto::ExternalPayload = rtk_codec::from_slice(&sent).unwrap();
+    assert_eq!(read.content, content);
+    assert_eq!(
+        rtk_proto::Payload::External(read).kind(),
+        rtk_types::Kind::External
+    );
+    attempt.operation = Some("space.update");
+    let sent = rtk_codec::to_vec(&attempt).unwrap();
+    assert!(rtk_codec::from_slice::<rtk_proto::ExternalPayload>(&sent).is_err());
+}
+
 #[test]
 fn journal_dedup_keys_recognize_retries() {
     let keys = keys();
@@ -737,4 +771,114 @@ fn a_use_request_for_an_external_effect_carries_its_journal_evidence() {
     let passport = Signed::sign(request, &keys.session).unwrap();
     assert!(passport.verify(&keys.session.verifying_key()).is_ok());
     assert!(Signed::sign(passport.statement.clone(), &keys.device).is_err());
+}
+
+/// A reader who holds only a copy follows its original from one server to the next (§8.8, §18.4).
+#[test]
+fn a_deletion_reaches_a_copy_only_through_every_former_sequencer() {
+    let mut rng = rtk_crypto::SeededRng::from_u64(8);
+    let [old, next, last, stranger] =
+        [(); 4].map(|()| rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Broker));
+    let sources = [message_ref()];
+    let source = sources[0].space;
+    let binding = ProjectionBinding {
+        salt: [21; 16],
+        opening: [22; 16],
+        sequencer: old.verifying_key(),
+    };
+    let mut copy = header(rtk_types::Kind::External, rtk_types::OpClass::Act);
+    copy.space = rtk_types::SpaceId::from_bytes([23; 16]);
+    copy.claimed_state_change = Some(StateChange::FollowBurn {
+        grant: ProjectionEnd::for_copy(
+            binding.grant(&sources).unwrap(),
+            copy.space,
+            copy.sender_device,
+            copy.request_id,
+            copy.idempotency_key,
+        )
+        .unwrap(),
+    });
+    let copy = Signed::sign(copy, &keys().device).unwrap();
+    let step = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey, space, generation| {
+        Signed::sign(
+            SequencerHandover {
+                source: SequencerHandover::source(space).unwrap(),
+                former: from.verifying_key(),
+                successor: to.verifying_key(),
+                generation: Generation(generation),
+            },
+            from,
+        )
+        .unwrap()
+    };
+    let answer = |key: &rtk_crypto::SigningKey| {
+        Signed::sign(
+            ProjectionEnd {
+                selection: ProjectionEnd::selection(binding.salt, &sources).unwrap(),
+                sequencer: key.verifying_key(),
+                checked_at: T0,
+                burned: true,
+            },
+            key,
+        )
+        .unwrap()
+    };
+    let follow = |key, steps| {
+        ProjectionProof::following(
+            answer(key),
+            steps,
+            binding.opening,
+            &binding.sequencer,
+            source,
+        )
+    };
+    let whole = vec![step(&old, &next, source, 2), step(&next, &last, source, 3)];
+    let proof = follow(&last, whole.clone()).unwrap();
+    proof.authorizes(&copy).unwrap();
+    // Changes from before the copy was made say nothing about it and are left out.
+    let mut earlier = vec![step(&stranger, &old, source, 1)];
+    earlier.extend(whole.clone());
+    assert_eq!(follow(&last, earlier).unwrap(), proof);
+    // Without a move the proof is what it always was.
+    let unmoved = follow(&old, Vec::new()).unwrap();
+    unmoved.authorizes(&copy).unwrap();
+    let bytes = rtk_codec::to_vec(&unmoved).unwrap();
+    assert!(!bytes.windows(9).any(|part| part == b"handovers"));
+
+    let elsewhere = rtk_types::SpaceId::from_bytes([24; 16]);
+    let mut forged = step(&stranger, &last, source, 3);
+    forged.statement.former = next.verifying_key();
+    let broken = [
+        ("no link", Vec::new()),
+        ("the first link is missing", vec![whole[1].clone()]),
+        ("the last link is missing", vec![whole[0].clone()]),
+        (
+            "out of order",
+            whole.iter().rev().cloned().collect::<Vec<_>>(),
+        ),
+        ("another signer", vec![whole[0].clone(), forged]),
+        (
+            "another space",
+            vec![whole[0].clone(), step(&next, &last, elsewhere, 3)],
+        ),
+        (
+            "only about another space",
+            vec![
+                step(&old, &next, elsewhere, 2),
+                step(&next, &last, elsewhere, 3),
+            ],
+        ),
+    ];
+    for (what, steps) in broken {
+        assert!(follow(&last, steps).is_err(), "{what}");
+    }
+    // The server of the copy cannot know the space, and still accepts no gap.
+    for handovers in [Vec::new(), vec![whole[1].clone()], vec![whole[0].clone()]] {
+        let proof = ProjectionProof {
+            answer: answer(&last),
+            opening: binding.opening,
+            handovers,
+        };
+        assert!(proof.authorizes(&copy).is_err());
+    }
 }

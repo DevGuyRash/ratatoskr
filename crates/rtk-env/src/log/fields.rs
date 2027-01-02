@@ -41,7 +41,7 @@ macro_rules! fields {
 fields!(
     SpaceId, DeviceId, PrincipalId, OrgId, ThreadId, RequestId, AttemptId, EffectId,
     ProposalId, HeaderDigest, MessageRef, SecretHandleId, RegistrationId,
-    Step, OpClass, EffectClass, E3Stance, WakeLevel, Discoverability, Confidentiality,
+    Param, Step, OpClass, EffectClass, E3Stance, WakeLevel, Discoverability, Confidentiality,
     EnforcementClass, CustodianClass, ControllerSeparation, DelegateClass, WakeTier,
     ReachClass, LinkLevel, MraClass, ClientClass, SecretKind, ConfidentialityLabel,
     EvidenceStatus, MeterAxis, UnknownReason, WakeReason, SecretUseDeniedReason;

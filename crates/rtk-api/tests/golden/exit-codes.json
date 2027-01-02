@@ -292,6 +292,10 @@
     9
   ],
   [
+    "wake-denied: unreported",
+    9
+  ],
+  [
     "wake-downgraded",
     9
   ],
@@ -309,6 +313,10 @@
   ],
   [
     "wake-downgraded: not-in-space",
+    9
+  ],
+  [
+    "wake-downgraded: unreported",
     9
   ],
   [

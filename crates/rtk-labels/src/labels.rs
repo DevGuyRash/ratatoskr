@@ -6,8 +6,8 @@ use crate::{
 };
 use rtk_proto::{Admitter, DisclosedObject, LedgerId};
 use rtk_types::{
-    ClientClass, ConfidentialityLabel, DeviceId, DurationMs, Generation, OperatingParty, Outcome,
-    Param, Seq, Timestamp, defaults::Value,
+    ClientClass, ConfidentialityLabel, CryptoProfile, DeviceId, DurationMs, Generation,
+    OperatingParty, Outcome, Param, Seq, Timestamp, defaults::Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -103,6 +103,10 @@ pub struct OperatorStatementEffects {
     pub declares_release_signer: bool,
     pub declares_enrollment_service: bool,
     pub declares_plaintext_services: Vec<String>,
+    /// Whether a signed statement of the server that runs the space is held here. Without one
+    /// nothing is known of what the host runs beside it.
+    #[serde(default)]
+    pub held: bool,
 }
 /// Explicit current inputs. Past marks are deliberately absent from this type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +126,9 @@ pub struct LabelInputs {
     /// Results from other §3.9 bound evaluators. Only parameters that affect the selected
     /// host-confidentiality claim are consumed here.
     pub violated_bounds: BTreeSet<Param>,
+    /// What the group encrypts under (§7.2). It changes no label, and the history names it.
+    #[serde(default)]
+    pub profile: CryptoProfile,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPath {
@@ -149,6 +156,20 @@ impl LabelDecision {
         } else {
             Some(self.label)
         }
+    }
+    /// Every way by which this decision lets the host read content through something it runs
+    /// (§3.4, path 4). The answer about host confidentiality reads the same list as the label.
+    pub fn host_paths(&self) -> impl Iterator<Item = &str> {
+        // The reductions and the wait for an epoch carry no path of their own.
+        const READS: [&str; 2] = ["LR-03: ", "LR-14: "];
+        self.open_paths
+            .iter()
+            .filter(|open| {
+                open.path == Some(DisclosurePath::HostOperatedPlaintextService)
+                    || open.description == AWAITING_EPOCH
+                    || READS.iter().any(|rule| open.description.starts_with(rule))
+            })
+            .map(|open| open.description.as_str())
     }
     pub fn render(&self) -> String {
         let mut rendered = self.render_base();
@@ -250,6 +271,8 @@ pub struct RenderedLabel {
 }
 const WITNESS_SHORTFALL: &str =
     "fewer than k independent witnesses; host confidentiality unavailable";
+
+const AWAITING_EPOCH: &str = "MLS epoch must advance after removal of the weakening cause";
 
 pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
     let mut paths = vec![];
@@ -452,9 +475,13 @@ pub struct HistoryRecord {
     pub host_exports_enabled: bool,
     /// Present roster devices whose provenance can open a host-readable path.
     pub weakening_devices: BTreeSet<DeviceId>,
+    /// The profile everything of this range was encrypted under. Old ciphertext keeps it (§7.2).
+    #[serde(default)]
+    pub profile: CryptoProfile,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExposureMark {
+    pub path: rtk_proto::DisclosurePath,
     pub ledger: LedgerId,
     pub object: DisclosedObject,
     pub time: Timestamp,
@@ -464,6 +491,7 @@ pub struct ExposureMark {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExposureRecord {
     Mark(ExposureMark),
+    Refused { ledger: LedgerId, at: Timestamp },
     ConfirmedNotOccurred { ledger: LedgerId, at: Timestamp },
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -562,6 +590,7 @@ impl LabelHistory {
                     local.decision != peer.decision
                         || local.host_exports_enabled != peer.host_exports_enabled
                         || local.weakening_devices != peer.weakening_devices
+                        || local.profile != peer.profile
                 })
             {
                 let mut continuation = peer.clone();
@@ -655,7 +684,7 @@ impl LabelHistory {
             decision.label = ConfidentialityLabel::Sealed;
             decision.open_paths.push(OpenPath {
                 path: None,
-                description: "MLS epoch must advance after removal of the weakening cause".into(),
+                description: AWAITING_EPOCH.into(),
             });
         }
         self.last_advance = Some((from, generation, observed_at));
@@ -664,6 +693,7 @@ impl LabelHistory {
             previous.decision == decision
                 && previous.host_exports_enabled == input.host_readable_exports_enabled
                 && previous.weakening_devices == weakening_devices
+                && previous.profile == input.profile
         });
         if should_coalesce {
             return self
@@ -677,6 +707,7 @@ impl LabelHistory {
             decision,
             host_exports_enabled: input.host_readable_exports_enabled,
             weakening_devices,
+            profile: input.profile,
         });
         self.current()
             .ok_or_else(|| Error::invalid("empty label history"))
@@ -702,7 +733,7 @@ impl LabelHistory {
             decision.label = ConfidentialityLabel::Sealed;
             decision.open_paths.push(OpenPath {
                 path: None,
-                description: "MLS epoch must advance after removal of the weakening cause".into(),
+                description: AWAITING_EPOCH.into(),
             });
         }
     }
@@ -772,9 +803,51 @@ impl LabelHistory {
             self.exposures.push(ExposureRecord::Mark(mark));
         }
     }
+    pub(crate) fn refused(&mut self, ledger: LedgerId, at: Timestamp) {
+        let refusal = ExposureRecord::Refused { ledger, at };
+        if !self.exposures.contains(&refusal) {
+            self.exposures.push(refusal);
+        }
+    }
     pub(crate) fn not_occurred(&mut self, ledger: LedgerId, at: Timestamp) {
         self.exposures
             .push(ExposureRecord::ConfirmedNotOccurred { ledger, at });
+    }
+    /// Which profile each range was encrypted under (§7.2).
+    pub fn render_profiles(&self) -> String {
+        let mut starts: Vec<&HistoryRecord> = Vec::new();
+        for range in &self.ranges {
+            if starts
+                .last()
+                .is_none_or(|last| last.profile != range.profile)
+            {
+                starts.push(range);
+            }
+        }
+        let mut out = String::new();
+        for (index, range) in starts.iter().enumerate() {
+            let until = starts.get(index + 1);
+            out.push_str(&match (index, until) {
+                (0, None) => format!("Encryption profile: `{}`.", range.profile.name()),
+                (_, None) => format!(
+                    " Encryption profile since epoch {}: `{}`.",
+                    range.from.epoch.0,
+                    range.profile.name()
+                ),
+                (index, Some(next)) => format!(
+                    "{}Encryption profile in epochs {} to {}: `{}`.",
+                    if index == 0 { "" } else { " " },
+                    range.from.epoch.0,
+                    next.from.epoch.0.saturating_sub(1),
+                    range.profile.name()
+                ),
+            });
+        }
+        if let Some(last) = starts.last() {
+            out.push(' ');
+            out.push_str(last.profile.protection());
+        }
+        out
     }
     pub fn render(&self) -> String {
         let Some(last) = self.current() else {
@@ -839,7 +912,7 @@ impl LabelHistory {
             }
         }
         let mut latest_marks = BTreeMap::new();
-        let mut not_occurred = Vec::new();
+        let mut ended = BTreeMap::new();
         for exposure in &self.exposures {
             match exposure {
                 ExposureRecord::Mark(mark) => {
@@ -848,10 +921,35 @@ impl LabelHistory {
                         .and_modify(|(latest, _)| *latest = mark)
                         .or_insert((mark, mark.time));
                 }
-                ExposureRecord::ConfirmedNotOccurred { ledger, .. } => not_occurred.push(*ledger),
+                ExposureRecord::Refused { ledger, at } => {
+                    ended.insert(*ledger, ("was refused", *at));
+                }
+                ExposureRecord::ConfirmedNotOccurred { ledger, at } => {
+                    ended.insert(*ledger, ("did not occur according to the reconciler", *at));
+                }
             }
         }
         for (mark, first_at) in latest_marks.values() {
+            if ended.contains_key(&mark.ledger) {
+                continue;
+            }
+            match &mark.path {
+                rtk_proto::DisclosurePath::HostEnlistment(service) => {
+                    out.push_str(&format!(
+                        " Host service enrollment ({service:?}) recorded on {}.",
+                        date_text(*first_at)
+                    ));
+                    continue;
+                }
+                rtk_proto::DisclosurePath::HostIngest => {
+                    out.push_str(&format!(
+                        " Host-terminated inbound event recorded on {}.",
+                        date_text(*first_at)
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
             out.push_str(&format!(
                 " {} {}delivered to a host-operated sink on {}.",
                 object_text(&mark.object),
@@ -859,10 +957,15 @@ impl LabelHistory {
                 date_text(*first_at)
             ));
         }
-        for ledger in not_occurred {
+        for (ledger, (status, at)) in ended {
+            let object = latest_marks
+                .get(&ledger)
+                .map(|(mark, _)| object_text(&mark.object))
+                .unwrap_or_else(|| "Host disclosure attempt".into());
             out.push_str(&format!(
-                " Reconciler confirmed ledger {} did not occur; the original exposure record is retained.",
-                ledger_text(ledger)
+                " {object} (ledger {}) {status} on {}. The audit record is retained.",
+                ledger_text(ledger),
+                date_text(at)
             ));
         }
         out.trim().to_owned()

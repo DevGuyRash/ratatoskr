@@ -8,7 +8,9 @@
 
 use crate::{
     Error, Result,
-    release::{MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord},
+    release::{
+        ListingRecord, MAX_PACKAGE, ReleaseConfiguration, ReleasePackage, ReleaseRecord, in_force,
+    },
 };
 pub use rtk_broker::witnessing::WitnessNetwork;
 use rtk_crypto::{
@@ -47,6 +49,13 @@ pub struct SignedRelease {
     pub signature: ReleaseSignature,
     /// Present when installations of this later version may go back to this release.
     pub downgrade: Option<(u64, ReleaseSignature)>,
+}
+/// One signer's part of a tier C listing, carried to the log's operator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedListing {
+    pub listing: rtk_adapters::pty::TierCListing,
+    pub signature: ReleaseSignature,
 }
 /// One remaining signer's part of a change of signers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -89,6 +98,9 @@ struct Current {
 
 /// This signer's public key, made on first use. The key never leaves `state`.
 pub fn signer_key(state: &Path) -> Result<VerifyingKey> {
+    if let Some(key) = crate::provider::offline(state, "release-signer", KeyClass::ReleaseSigner)? {
+        return Ok(key.verifying_key());
+    }
     let keys = crate::custody::key_store(&state.join("release-signer"))?;
     if let Some(key) = keys.signing_key(SIGNER_KEY).map_err(domain)? {
         return Ok(key.verifying_key());
@@ -99,6 +111,9 @@ pub fn signer_key(state: &Path) -> Result<VerifyingKey> {
 }
 
 fn signer(state: &Path) -> Result<SigningKey> {
+    if let Some(key) = crate::provider::offline(state, "release-signer", KeyClass::ReleaseSigner)? {
+        return Ok(key);
+    }
     let directory = state.join("release-signer");
     if !directory.is_dir() {
         return Err(Error::refused(Outcome::NotFound, "release signer key"));
@@ -184,6 +199,133 @@ pub fn sign_rotation(
     let signature =
         rtk_kt::sign_release_signer_rotation(&signer(state)?, current, &next).map_err(domain)?;
     Ok(SignedRotation { next, signature })
+}
+
+/// What a release signer established about a witness operator (§25 A2).
+pub struct WitnessReview {
+    /// What `rtkd witness-configure` and `rtkd witness-statement` printed for the operator.
+    pub record: rtk_kt::WitnessRecord,
+    pub statement: crate::roles::WitnessStatement,
+    pub verifier_key: Option<VerifyingKey>,
+    /// Where the reviews of the identity and of the durable state are kept.
+    pub identity_review: String,
+    pub state_review: String,
+}
+
+/// Put together the review of one witness operator, still unsigned. `first` and `latest` are two
+/// `release.rce` files of the line in `channel`, at least 30 days apart. The later one brings the
+/// proof that its log continues the earlier one.
+pub fn review_witness(
+    channel: &Path,
+    review: WitnessReview,
+    first: &Path,
+    latest: &Path,
+) -> Result<rtk_kt::CuratedPoolMember> {
+    let first: ReleaseRecord = read(first)?;
+    let latest: ReleaseRecord = read(latest)?;
+    let history = [first.update.checkpoint, latest.update.checkpoint];
+    let consistency_proof = if history[0].head().size == history[1].head().size {
+        Vec::new()
+    } else {
+        latest
+            .consistency
+            .get(&history[0].head().size)
+            .cloned()
+            .ok_or_else(|| {
+                Error::malformed("the later release does not continue the earlier one")
+            })?
+    };
+    let member = rtk_kt::CuratedPoolMember {
+        verifier_key: review.verifier_key,
+        witness: review.record,
+        operator_statement: review.statement.operator_statement,
+        operator_key: review.statement.operator_key,
+        identity_review_record: review.identity_review,
+        durable_state_review_record: review.state_review,
+        release_history: history,
+        consistency_proof,
+        signatures: Vec::new(),
+    };
+    check_review(channel, &member)?;
+    Ok(member)
+}
+
+/// Check that the releases of two records prove a witness co-signed contradicting heads of one log
+/// (§25 A2). The signers then leave it out of the next trust.
+pub fn prove_equivocation(
+    witness: rtk_kt::WitnessRecord,
+    first: &Path,
+    second: &Path,
+) -> Result<rtk_kt::WitnessRecord> {
+    let first: ReleaseRecord = read(first)?;
+    let second: ReleaseRecord = read(second)?;
+    witness
+        .proves_equivocation(&first.update.checkpoint, &second.update.checkpoint)
+        .map_err(domain)?;
+    Ok(witness)
+}
+
+fn check_review(channel: &Path, member: &rtk_kt::CuratedPoolMember) -> Result<()> {
+    let trust = read::<ReleaseConfiguration>(channel)?.trust;
+    member
+        .check(
+            &trust.signers.keys,
+            &trust.origin,
+            &trust.log_key,
+            rtk_env::SystemClock.now(),
+        )
+        .map_err(domain)
+}
+
+/// Add this signer's signature to a review. The signers pass one file from hand to hand.
+pub fn sign_review(
+    state: &Path,
+    channel: &Path,
+    mut member: rtk_kt::CuratedPoolMember,
+) -> Result<rtk_kt::CuratedPoolMember> {
+    check_review(channel, &member)?;
+    let signature = rtk_kt::sign_pool_curation(&signer(state)?, &member).map_err(domain)?;
+    add_signature(&mut member.signatures, signature);
+    Ok(member)
+}
+
+/// The first list of witnesses, of these reviewed operators, still unsigned (§25 A2).
+pub fn genesis(members: Vec<rtk_kt::CuratedPoolMember>, required: u8) -> crate::release::Genesis {
+    let witnesses = members
+        .iter()
+        .map(|member| member.witness.clone())
+        .collect();
+    crate::release::Genesis {
+        list: rtk_kt::WitnessList::new(0, required, witnesses, None),
+        members,
+    }
+}
+
+/// Add this signer's signature to the first list of witnesses.
+pub fn sign_genesis(
+    state: &Path,
+    mut genesis: crate::release::Genesis,
+) -> Result<crate::release::Genesis> {
+    let list = &genesis.list;
+    if list.version != 0
+        || list.previous_digest.is_some()
+        || !list
+            .witnesses
+            .iter()
+            .eq(genesis.members.iter().map(|member| &member.witness))
+    {
+        return Err(Error::malformed(
+            "a first list of exactly the reviewed witnesses",
+        ));
+    }
+    let signature = rtk_kt::sign_witness_list(&signer(state)?, list).map_err(domain)?;
+    add_signature(&mut genesis.list.signatures, signature);
+    Ok(genesis)
+}
+
+fn add_signature(signatures: &mut Vec<ReleaseSignature>, signature: ReleaseSignature) {
+    signatures.retain(|known| known.signer != signature.signer);
+    signatures.push(signature);
 }
 
 /// Sign that installations which trust the channel file `previous` trust `next` from now on (§7.8,
@@ -606,6 +748,7 @@ pub async fn publish(
     network: WitnessNetwork,
     release: Option<(Vec<u8>, Vec<SignedRelease>)>,
     rotation: Vec<SignedRotation>,
+    conformance: Option<ConformanceRecord>,
     output: &Path,
 ) -> Result<Published> {
     let pool = crate::custody::pool()?;
@@ -613,10 +756,11 @@ pub async fn publish(
     let configuration: ReleaseConfiguration = read(configuration)?;
     let trust = configuration.trust.clone();
     let directory = line(state, &trust.origin)?;
+    let kept = directory.join(crate::release::CONFORMANCE);
     let now = clock.now();
     let (log, heads, checkpoint, index, current, history) = pool
         .submit({
-            let (trust, state) = (trust.clone(), state.to_owned());
+            let (trust, state, directory) = (trust.clone(), state.to_owned(), directory.clone());
             move || -> Result<_> {
                 let key = own_log_key(&state, &trust)?;
                 let (current, history) = accept(&directory, &trust, release, rotation, now)?;
@@ -678,7 +822,33 @@ pub async fn publish(
             crate::release::accept(&mut channel, &trust, &record, &current.bytes, now)?;
         }
 
+        // Witnessing the same release again keeps the record that came with it.
+        let conformance = match conformance {
+            Some(record) => {
+                record
+                    .check(
+                        rtk_custodian::CONFINEMENT,
+                        current.artifact.digest,
+                        &trust.signers,
+                    )
+                    .map_err(|_| {
+                        Error::denied(
+                            "the conformance record is not the signers' of this release on an ordinary Linux install",
+                        )
+                    })?;
+                write(
+                    &directory,
+                    crate::release::CONFORMANCE,
+                    &rtk_codec::to_vec(&record).map_err(domain)?,
+                )?;
+                Some(record)
+            }
+            None if kept.is_file() => Some(read::<ConformanceRecord>(&kept)?)
+                .filter(|record| record.conformance.sha256 == current.artifact.digest),
+            None => None,
+        };
         let package = rtk_codec::to_vec(&ReleasePackage {
+            conformance,
             update: record.update.clone(),
             rotations: record.rotations.clone(),
             trust_changes: record.trust_changes.clone(),
@@ -723,16 +893,6 @@ impl History {
     }
 }
 
-/// The signers after `rotations`, each of which the ones before it allowed.
-fn in_force(first: &ReleaseSignerSet, rotations: &Rotations) -> Result<ReleaseSignerSet> {
-    let mut signers = first.clone();
-    for (next, signatures) in rotations {
-        signers.accept_rotation(next, signatures).map_err(domain)?;
-        signers = next.clone();
-    }
-    Ok(signers)
-}
-
 /// The broker operator gives only this public digest to the release desk (§3.8).
 pub fn operator_digest(config: &Path) -> Result<String> {
     let config = rtk_broker::config::BrokerConfig::load(config).map_err(domain)?;
@@ -761,6 +921,16 @@ pub async fn publish_operator(
     let directory = line(state, &trust.origin)?;
     let key = own_log_key(state, &trust)?;
     let (mut log, heads, last) = replay(&directory, &trust.origin)?;
+    let mut leaves = Vec::new();
+    rtk_kt::LogStore::visit_leaves(
+        &SqliteStore::open(directory.join("log.db")).map_err(domain)?,
+        &trust.origin,
+        &mut |leaf| {
+            leaves.push(leaf.to_vec());
+            Ok(())
+        },
+    )
+    .map_err(domain)?;
     let log_index = if last.as_deref() == Some(digest.as_slice()) {
         log.head().size - 1
     } else {
@@ -781,9 +951,123 @@ pub async fn publish_operator(
             inclusion_proof: log.inclusion(log_index).map_err(domain)?,
         },
         consistency: consistency_proofs(&log, &heads)?,
+        earlier: rtk_broker::earlier_entries(&log, &leaves, log_index).map_err(domain)?,
     };
     std::fs::write(output, rtk_codec::to_vec(&release).map_err(domain)?)?;
     Ok(())
+}
+
+/// Sign, as a release signer, that the harness in `listing` passed the tier C suite in the
+/// environment it names (PRD §17.1, §25 E2). `artifact` is the harness this signer tested.
+pub fn sign_listing(
+    state: &Path,
+    listing: rtk_adapters::pty::TierCListing,
+    artifact: &Path,
+) -> Result<SignedListing> {
+    listing.verify_artifact(artifact).map_err(domain)?;
+    let signature = listing
+        .statement()
+        .map_err(domain)?
+        .sign(&signer(state)?)
+        .map_err(domain)?;
+    Ok(SignedListing { listing, signature })
+}
+
+/// Log a listing the signers in force signed, and write the record a daemon takes. Run again with
+/// the same signatures it only has the witnesses confirm the log once more: a record is taken for
+/// as long as the channel lets a witnessed head count.
+pub async fn log_listing(
+    state: &Path,
+    configuration: &Path,
+    network: WitnessNetwork,
+    parts: Vec<SignedListing>,
+    output: &Path,
+) -> Result<()> {
+    let trust = read::<ReleaseConfiguration>(configuration)?.trust;
+    check_trust(&trust)?;
+    let listing = parts
+        .first()
+        .ok_or_else(|| Error::malformed("a listing without signatures"))?
+        .listing
+        .clone();
+    if parts.iter().any(|part| part.listing != listing) {
+        return Err(Error::malformed("signatures for different listings"));
+    }
+    let signatures: Vec<_> = parts.into_iter().map(|part| part.signature).collect();
+    let statement = listing.statement().map_err(domain)?;
+    let directory = line(state, &trust.origin)?;
+    // An installation takes a release only from the end of its log.
+    if stored::<Current>(&directory, CURRENT)?.is_some() {
+        return Err(Error::denied(
+            "listings need a line of their own, which releases no package",
+        ));
+    }
+    let rotations = History::read(&directory)?.rotations;
+    let signers = in_force(&trust.signers, &rotations)?;
+    statement.verify(&signers, &signatures).map_err(domain)?;
+    let leaf = statement.digest().map_err(domain)?.to_vec();
+    let key = own_log_key(state, &trust)?;
+    let (mut log, _, _) = replay(&directory, &trust.origin)?;
+    let log_index = match entry(&directory, &trust.origin, &leaf)? {
+        Some(index) => index,
+        None => log.append(leaf.clone()).map_err(domain)?,
+    };
+    let checkpoint = log.checkpoint(&key).map_err(domain)?;
+    let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+    let (log, checkpoint) =
+        cosign(network, &trust, &trust.log_key, log, checkpoint, &clock).await?;
+    let inclusion_proof = log
+        .lock()
+        .map_err(|_| Error::refused(Outcome::Failed, "release log lock"))?
+        .inclusion(log_index)
+        .map_err(domain)?;
+    let release = rtk_kt::TestedListing {
+        component: statement.component,
+        build_digest: statement.build_digest,
+        envelope_digest: statement.envelope_digest,
+        hosted: statement.hosted,
+        last_pass: statement.last_pass,
+        signatures,
+        log_leaf: leaf,
+        log_index,
+        inclusion_proof,
+        checkpoint,
+    };
+    // Exactly the rule a daemon applies.
+    release
+        .verify(
+            &signers,
+            &trust.witnesses,
+            clock.now(),
+            trust.max_staleness,
+            &trust.origin,
+            &trust.log_key,
+        )
+        .map_err(domain)?;
+    let record = ListingRecord {
+        listing,
+        release,
+        rotations,
+    };
+    std::fs::write(output, rtk_codec::to_vec(&record).map_err(domain)?)?;
+    Ok(())
+}
+
+/// Where the log at `directory` has `leaf`.
+fn entry(directory: &Path, origin: &str, leaf: &[u8]) -> Result<Option<u64>> {
+    use rtk_kt::LogStore;
+    let (mut at, mut found) = (0, None);
+    SqliteStore::open(directory.join("log.db"))
+        .map_err(domain)?
+        .visit_leaves(origin, &mut |held| {
+            if held == leaf {
+                found.get_or_insert(at);
+            }
+            at += 1;
+            Ok(())
+        })
+        .map_err(domain)?;
+    Ok(found)
 }
 
 fn consistency_proofs(
@@ -1207,9 +1491,36 @@ fn write(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 }
 
 /// Installer input for the evidence operation (§23.2).
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub struct SignedEvidence {
     pub manifest: rtk_labels::EvidenceManifest,
+}
+
+/// Join what the signers signed of one evidence manifest (PRD §7.8: k of n). Each part is the
+/// output of [`sign_evidence`]; parts that say different things are refused, and so is a result
+/// that the signers in force would not believe.
+pub fn join_evidence(
+    signers: &rtk_kt::ReleaseSignerSet,
+    parts: Vec<SignedEvidence>,
+) -> Result<SignedEvidence> {
+    let mut parts = parts.into_iter();
+    let mut whole = parts
+        .next()
+        .ok_or_else(|| Error::malformed("no signed evidence was given"))?;
+    for part in parts {
+        whole.manifest.cosign(part.manifest).map_err(domain)?;
+    }
+    let (build, configuration) = (whole.manifest.build_hash, &whole.manifest.configuration);
+    whole
+        .manifest
+        .verify_threshold(
+            &signers.keys,
+            usize::from(signers.threshold),
+            &build,
+            configuration,
+        )
+        .map_err(domain)?;
+    Ok(whole)
 }
 
 /// Promote only a file the signer inspected independently. The ephemeral collector key

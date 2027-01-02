@@ -26,8 +26,8 @@ use crate::{Endpoint, Result, SdkError};
 use rtk_broker::wire::SecretRevocationAck;
 use rtk_proto::{SecretAuthority, SecretPayload};
 use rtk_types::{
-    DeviceId, Generation, MessageRef, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId,
-    Timestamp, defaults,
+    DeviceId, Generation, MessageRef, Outcome, PrincipalId, Received, SecretHandleId, Seq, SpaceId,
+    Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,12 +68,12 @@ pub enum SecretStanding {
 /// Up to when this device has read a space's authority feed and its log.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 struct ReadThrough {
-    proven: Option<Timestamp>,
+    proven: Option<Received>,
     /// The time and the log's head of a feed snapshot whose log positions are not all applied.
-    pending: Option<(Timestamp, Seq)>,
+    pending: Option<(Received, Seq)>,
 }
 impl ReadThrough {
-    fn at(&self, cursor: Seq) -> Option<Timestamp> {
+    fn at(&self, cursor: Seq) -> Option<Received> {
         match self.pending {
             Some((at, head)) if head <= cursor => Some(at),
             _ => self.proven,
@@ -163,7 +163,12 @@ pub(crate) fn given(
                 .is_some_and(|ids| ids.contains(&ctx.inner.device));
         if foreign
             || root.is_some_and(|root| gift.expires <= root.gift.expires)
-                && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
+                && stayed(
+                    ctx,
+                    gift.space,
+                    (ctx.principal()?, ctx.inner.device),
+                    gift.after,
+                )?
         {
             if foreign {
                 crate::secret_proof::arrived(ctx, gift, message, device, payload)?;
@@ -189,6 +194,7 @@ pub(crate) fn given(
     {
         crate::secret_proof::root(ctx, message, payload)?;
     }
+    crate::secret_audit::given(ctx, gift, payload)?;
     let key = given_key(&gift, message.seq);
     ctx.tx
         .put(GIVEN_IN, &seq_key(message.space, message.seq), &key)?;
@@ -205,7 +211,7 @@ pub(crate) fn given(
 }
 
 /// Follow a change of the roster at `seq` that left `members`. A device in `adds` came in there,
-/// also where the same commit took its earlier leaf out (§4.6).
+/// also where the same commit took its earlier leaf out (§4.6). Both go by place.
 pub(crate) fn roster_changed(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -239,7 +245,8 @@ pub(crate) fn joined(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     ctx.tx.delete_prefix(SINCE, space.as_bytes())?;
     ctx.tx.delete(READ, space.as_bytes())?;
     crate::secret_word::joined(ctx.tx, space)?;
-    roster_changed(ctx, space, seq, &members, &[])
+    let here = crate::chain::placed(ctx.tx, space, &members)?;
+    roster_changed(ctx, space, seq, &here, &[])
 }
 
 /// Record that the authority feed of `space` was applied as it stood at `at`, when the space's log
@@ -254,14 +261,26 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
         space.as_bytes(),
         &ReadThrough {
             proven: read.at(record.cursor),
-            pending: Some((at, head)),
+            pending: Some((Received::new(at, ctx.clock, ctx.inner.clock.uptime()), head)),
         },
     )
 }
 
-/// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
-fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
-    at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
+/// Whether `read` is no older than a revocation may be when it is acted on (§3.9). A clock that was
+/// set back makes nothing younger, and what was read before this machine started again is too old.
+fn recent(ctx: &Ctx<'_>, read: Received) -> Result<bool> {
+    let bound = ctx.bounds()?.revocation_feed_freshness();
+    Ok(read.is_fresh(ctx.now, ctx.inner.clock.uptime(), bound))
+}
+
+/// The time to judge a use in `space` by: this device's own, or later where more has passed since
+/// the space's feed was read.
+fn time(ctx: &Ctx<'_>, space: SpaceId) -> Result<Timestamp> {
+    let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
+    Ok(read
+        .pending
+        .and_then(|(read, _)| read.time(ctx.now, ctx.inner.clock.uptime()))
+        .unwrap_or(ctx.now))
 }
 
 /// A complete, recent read, dated by the feed rather than the forwarding device.
@@ -273,7 +292,10 @@ pub(crate) fn read_at(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Timestamp>
         return Ok(None);
     }
     let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
-    Ok(read.at(record.cursor).filter(|at| recent(ctx, *at)))
+    match read.at(record.cursor) {
+        Some(read) if recent(ctx, read)? => Ok(Some(read.at())),
+        _ => Ok(None),
+    }
 }
 
 /// Whether this device has read the feed and the log of `record`'s space lately.
@@ -282,7 +304,10 @@ pub(crate) fn read_lately(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
         .tx
         .get(READ, record.space.as_bytes())?
         .unwrap_or_default();
-    Ok(read.at(record.cursor).is_some_and(|at| recent(ctx, at)))
+    match read.at(record.cursor) {
+        Some(read) => recent(ctx, read),
+        None => Ok(false),
+    }
 }
 
 /// Record that `issuer` ended `handle` in `space`, whole or only its generations up to `through`.
@@ -412,16 +437,29 @@ pub(crate) fn end(
     }
     // What this device made itself is its own through a restore; only its copies elsewhere end
     // with its stay.
-    if gift.device != ctx.inner.device && !stayed(ctx, gift.space, gift.device, gift.after)? {
+    if !made_here(ctx, gift)? && !stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?
+    {
         return Ok(Some(SecretEnd::CreatorAway));
     }
     Ok(None)
 }
 
-/// Whether `device` has been in `space` without a break since it had read the log up to `after`.
-pub(crate) fn stayed(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, after: Seq) -> Result<bool> {
-    let since: Option<Seq> = ctx.tx.get(SINCE, &device_key(space, device))?;
+/// Whether the `device` of `principal` has been in `space` without a break since it had read the log
+/// up to `after`.
+pub(crate) fn stayed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (principal, device): (PrincipalId, DeviceId),
+    after: Seq,
+) -> Result<bool> {
+    let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
+    let since: Option<Seq> = ctx.tx.get(SINCE, &device_key(space, slot))?;
     Ok(since.is_some_and(|since| since <= after))
+}
+
+/// Whether this device made the secret, and not another person's with the same number.
+pub(crate) fn made_here(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<bool> {
+    Ok(gift.device == ctx.inner.device && gift.creator == ctx.principal()?)
 }
 
 pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStanding> {
@@ -439,18 +477,18 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
         return Ok(SecretStanding::Unknown);
     }
     let read: ReadThrough = ctx.tx.get(READ, gift.space.as_bytes())?.unwrap_or_default();
-    let read_at = if gift.device == ctx.inner.device {
+    let read_at = if made_here(ctx, gift)? {
         // Whatever ends this device's own secret is in the feed.
         read.pending.map(|(at, _)| at)
     } else {
         read.at(record.cursor)
     };
     Ok(match read_at {
-        Some(as_of)
-            if recent(ctx, as_of)
-                && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
+        Some(read)
+            if recent(ctx, read)?
+                && (made_here(ctx, gift)? || crate::secret_word::vouched(ctx, gift)?) =>
         {
-            SecretStanding::Stands { as_of }
+            SecretStanding::Stands { as_of: read.at() }
         }
         _ => SecretStanding::Unknown,
     })
@@ -467,7 +505,7 @@ pub(crate) fn over_unsent(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool
     let elsewhere = payload.envelopes.iter().any(|to| to.device != gift.device);
     Ok(
         end(ctx, &gift, &gifts(ctx, gift.space, gift.handle)?)?.is_some()
-            || elsewhere && !stayed(ctx, gift.space, gift.device, gift.after)?,
+            || elsewhere && !stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?,
     )
 }
 
@@ -571,16 +609,18 @@ impl Endpoint {
     pub async fn secret_relayer_stayed(
         &self,
         space: SpaceId,
+        principal: PrincipalId,
         device: DeviceId,
         after: Seq,
     ) -> Result<bool> {
-        self.run(move |ctx| stayed(ctx, space, device, after)).await
+        self.run(move |ctx| stayed(ctx, space, (principal, device), after))
+            .await
     }
 
     /// Whether this device has been in `space` without a break since it had read the log up to
     /// `after`. A handle lives for one such stay: holders end what was given before a return.
     pub async fn secret_maker_stayed(&self, space: SpaceId, after: Seq) -> Result<bool> {
-        self.run(move |ctx| stayed(ctx, space, ctx.inner.device, after))
+        self.run(move |ctx| stayed(ctx, space, (ctx.principal()?, ctx.inner.device), after))
             .await
     }
 
@@ -686,8 +726,9 @@ impl Endpoint {
             for given in given {
                 let mut to_others = false;
                 for device in given.recipients {
-                    to_others |= crate::facts::principal_of(ctx.tx, device)?
-                        .is_some_and(|recipient| recipient != creator);
+                    to_others |= crate::space::holders(ctx, space, device)?
+                        .iter()
+                        .any(|recipient| *recipient != creator);
                 }
                 shared += u32::from(to_others);
             }
@@ -700,8 +741,10 @@ impl Endpoint {
     /// standing. The custodian still verifies the request and enforces the creator's policy.
     pub async fn secret_use_state(&self, gift: SecretGift) -> Result<crate::SecretGateState> {
         self.run(move |ctx| {
-            let as_of = require(ctx, &gift)?;
             let local = crate::secret_proof::local_space(ctx, &gift)?;
+            // Everything is judged by the time it is at least, also where the clock was set back.
+            ctx.now = time(ctx, local)?;
+            let as_of = require(ctx, &gift)?;
             let mut state = crate::secret_gate::gate_state(ctx, local, "secret:use")?;
             state.revocation_as_of = as_of;
             Ok(state)

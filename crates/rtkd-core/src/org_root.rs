@@ -29,7 +29,7 @@ use crate::{
     secret_confirmation::DeviceInput,
 };
 use rtk_authority::OrgConfiguration;
-use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
+use rtk_crypto::{KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey};
 use rtk_identity::{
     IdentityAuthorityKeyCertificate, OrgNamespace, OrgRootRotation, OrgRootStatement, OrgSigners,
     RootCompromiseStatement, SignedOrgRootRotation,
@@ -216,10 +216,9 @@ pub(crate) fn print(value: &serde_json::Value) -> Result<()> {
 /// Show `rendered`, and go on once the person typed back the code under it.
 pub(crate) async fn confirmed(input: &mut DeviceInput, rendered: String) -> Result<()> {
     input
-        .confirmed_by_human(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(15 * 60),
-            |code| print(&serde_json::json!({ "rendered": rendered, "code": code })),
-        )
+        .confirmed_by_human(None, |code| {
+            print(&serde_json::json!({ "rendered": rendered, "code": code }))
+        })
         .await
 }
 
@@ -227,14 +226,24 @@ fn now() -> Timestamp {
     rtk_env::Clock::now(&rtk_env::SystemClock)
 }
 
-fn held(keys: &FileKeyStore, name: &'static str) -> Result<SigningKey> {
-    keys.signing_key(name)
+fn held(directory: &Path) -> Result<SigningKey> {
+    if let Some(key) = crate::provider::offline(directory, ROOT, KeyClass::OrgRoot)? {
+        return Ok(key);
+    }
+    let name = ROOT;
+    key_store(directory)?
+        .signing_key(name)
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, name))
 }
 
 /// The key `name` in `directory`, made there first if the directory has none.
 pub(crate) fn made(directory: &Path, name: &str, class: KeyClass) -> Result<SigningKey> {
+    if class == KeyClass::OrgRoot
+        && let Some(key) = crate::provider::offline(directory, name, class)?
+    {
+        return Ok(key);
+    }
     let keys = key_store(directory)?;
     if let Some(key) = keys.signing_key(name).map_err(domain)? {
         return Ok(key);
@@ -281,7 +290,7 @@ pub async fn certify(directory: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let line = input.text(MAX_TEXT, "new org").await?;
     let new: NewOrg = serde_json::from_slice(&line).map_err(|_| Error::malformed("new org"))?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     // One root is one org.
     let digest = rtk_crypto::sha256(&root.verifying_key().to_bytes());
     let org = OrgId::from_bytes(
@@ -345,6 +354,7 @@ pub async fn certify(directory: &Path) -> Result<()> {
             postgres: None,
             restored: false,
             last_verified_journal_head: None,
+            bounds: rtk_types::SecurityBounds::default(),
         },
     };
     print(&serde_json::json!({
@@ -413,7 +423,11 @@ fn reissued(current: &OrgTrust, root: &SigningKey, signers: OrgSigners) -> Resul
             recertified.push(again(certificate)?);
         }
     }
-    let name = organization.namespace.clone();
+    let name = anchor
+        .namespace
+        .as_ref()
+        .map(|ns| ns.statement.domain.clone())
+        .unwrap_or_else(|| organization.namespace.clone());
     configuration.root = root.verifying_key();
     configuration.organization = Signed::sign(organization, root).map_err(domain)?;
     configuration.recertified = recertified.clone();
@@ -479,7 +493,7 @@ fn extended(current: &OrgTrust, root: &SigningKey, expiry: Timestamp) -> Result<
 pub async fn renew(directory: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -522,7 +536,11 @@ pub(crate) fn next_signers(
     let threshold = threshold
         .or(present.map(|present| present.threshold))
         .ok_or_else(|| Error::malformed("the next root's signer threshold"))?;
-    OrgSigners::new(keys, threshold).map_err(domain)
+    let set = OrgSigners::new(keys, threshold).map_err(domain)?;
+    match present {
+        Some(previous) => set.after(previous).map_err(domain),
+        None => Ok(set),
+    }
 }
 
 /// Rotate the root in `directory` to one made in `next`: sign the change with the old root. The
@@ -535,7 +553,13 @@ pub async fn rotate(
 ) -> Result<()> {
     let mut input = DeviceInput::stdin();
     let current: OrgTrust = carried(&mut input, "trust", "org trust").await?;
-    let old = held(key_store(directory)?.as_ref(), ROOT)?;
+    current
+        .configuration
+        .organization
+        .verify(&current.anchor.root)
+        .map_err(domain)?;
+    current.anchor.org_root().map_err(domain)?;
+    let old = held(directory)?;
     if old.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -684,6 +708,14 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     declare(&mut input, statement, &root).await
 }
 
+/// Publish templates using the current offline root (§6.15).
+#[cfg(any(unix, windows))]
+pub async fn templates(directory: &Path, out: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (anchor, root) = present(&mut input, directory).await?;
+    crate::templates::sign(&mut input, &anchor, &root, out).await
+}
+
 /// Sign the list of the org's partners with the root in `directory` ([`crate::partners`]).
 #[cfg(any(unix, windows))]
 pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
@@ -697,7 +729,7 @@ pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path
 /// The anchor of the org whose trust a person hands in, and its present root from `directory`.
 async fn present(input: &mut DeviceInput, directory: &Path) -> Result<(TrustAnchor, SigningKey)> {
     let current: OrgTrust = carried(input, "trust", "org trust").await?;
-    let root = held(key_store(directory)?.as_ref(), ROOT)?;
+    let root = held(directory)?;
     if root.verifying_key() != current.anchor.root {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -1001,4 +1033,122 @@ pub(crate) async fn sign_destinations(
     let signed = Signed::sign(list, root).map_err(domain)?;
     write(out, &rtk_codec::to_vec(&signed).map_err(domain)?)?;
     print(&serde_json::json!({"organization": org, "generation": generation, "list": out}))
+}
+
+/// Sign what managed devices declare, offline (§7.5 "Locally enforced").
+pub async fn declaration(
+    directory: &Path,
+    days: u64,
+    declarations: &[String],
+    out: &Path,
+) -> Result<()> {
+    let (anchor, root) = present(&mut DeviceInput::stdin(), directory).await?;
+    sign_declarations(anchor.org, &root, days, declarations, out).await
+}
+
+/// The signature counts only for the device and space each declaration names, so whoever handed it
+/// over cannot use it for another. The root sees no member's key: the person who confirms compares
+/// the device with the one their organization manages.
+pub(crate) async fn sign_declarations(
+    org: OrgId,
+    root: &SigningKey,
+    days: u64,
+    declarations: &[String],
+    out: &Path,
+) -> Result<()> {
+    use rtk_labels::inventory::{EgressDeclaration, OrgEgressAttestation};
+    if declarations.is_empty() || declarations.len() > 256 {
+        return Err(Error::malformed("one to 256 declarations"));
+    }
+    let lifetime = rtk_types::DurationMs::from_days(days);
+    let at = now();
+    let mut shown = Vec::new();
+    let mut signed = Vec::new();
+    for text in declarations {
+        let encoded: rtk_api::dto::Rce<Signed<EgressDeclaration>> =
+            serde_json::from_value(serde_json::Value::String(text.trim().to_owned()))
+                .map_err(|_| Error::malformed("declaration"))?;
+        let declaration = encoded.decode().map_err(domain)?.statement;
+        shown.push(described(&declaration));
+        let attestation =
+            OrgEgressAttestation::sign_for(org, &declaration, at, lifetime).map_err(domain)?;
+        signed.push(
+            rtk_api::dto::Rce::new(&Signed::sign(attestation, root).map_err(domain)?)
+                .map_err(domain)?,
+        );
+    }
+    confirmed(&mut DeviceInput::stdin(), format!(
+        "Organization {org} signs for {days} days that it manages what these devices send out, and that this is all of it. The members of each space read it as locally enforced while the device runs its agents confined. Sign only for devices whose configuration your organization controls.\n{}",
+        shown.join("\n")
+    )).await?;
+    write(
+        out,
+        &serde_json::to_vec(&signed).map_err(|_| Error::malformed("signatures"))?,
+    )?;
+    print(&serde_json::json!({
+        "organization": org,
+        "declarations": signed.len(),
+        "expires": at.saturating_add(lifetime).rfc3339(),
+        "signatures": out,
+    }))
+}
+
+/// A declaration for the person who signs it. Its names come from the device, so they are quoted.
+fn described(d: &rtk_labels::inventory::EgressDeclaration) -> String {
+    let mut says: Vec<_> = d
+        .destinations
+        .iter()
+        .map(|destination| destination.display_name())
+        .collect();
+    for (holds, what) in [
+        (d.persists_plaintext_to_disk, "plaintext on its disk"),
+        (d.user_backup, "a backup"),
+        (
+            d.backup_includes_custodian_keys,
+            "a backup of the keys of its secrets",
+        ),
+    ] {
+        if holds {
+            says.push(what.into());
+        }
+    }
+    let unnamed = d.unmediated_paths.iter().chain(&d.unknown_paths);
+    says.extend(unnamed.map(|path| format!("without a name: {path:?}")));
+    format!(
+        "Device {} of member {}, space {}: {}",
+        d.device,
+        d.member,
+        d.space,
+        if says.is_empty() {
+            "nothing".to_owned()
+        } else {
+            says.join(", ")
+        }
+    )
+}
+
+pub(crate) fn warning(
+    org: rtk_types::OrgId,
+    (since, generation, issued): (Timestamp, u64, Timestamp),
+) -> String {
+    format!(
+        "The root compromise declaration for {org} begins at {} and covers the signed rotation to generation {generation} dated {}. Admissions stay stale. Compare the replacement fingerprint with the operator separately and run rtkd org-root repin.",
+        since.rfc3339(),
+        issued.rfc3339()
+    )
+}
+
+pub(crate) fn covered(org: rtk_types::OrgId, dates: (Timestamp, u64, Timestamp)) -> Error {
+    use rtk_env::log::{Step, note};
+    note!(
+        Warn,
+        Step::Admission,
+        "root compromise covers the proposed rotation, independent pin required",
+        org,
+        outcome = Outcome::PolicyDenied
+    );
+    Error::Explained {
+        outcome: Outcome::PolicyDenied,
+        reason: warning(org, dates),
+    }
 }

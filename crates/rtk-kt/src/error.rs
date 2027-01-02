@@ -9,6 +9,8 @@ pub enum WitnessRefusalClause {
     RegistrationRateLimit,
     CheckpointRateLimit,
     LogKeyChange,
+    /// The operator ended it for this log, with a published reason.
+    StoppedByOperator,
 }
 impl std::fmt::Display for WitnessRefusalClause {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -16,6 +18,7 @@ impl std::fmt::Display for WitnessRefusalClause {
             Self::RegistrationRateLimit => "registration-rate-limit",
             Self::CheckpointRateLimit => "checkpoint-rate-limit",
             Self::LogKeyChange => "log-key-change",
+            Self::StoppedByOperator => "stopped-by-operator",
         })
     }
 }

@@ -1,0 +1,11 @@
+{
+  "component": "matrix-sdk-crypto",
+  "release": "0.21.0",
+  "olm": "vodozemac 0.12.0",
+  "features": [],
+  "scope": "Ratatoskr Matrix relay v1 including custody, identity, files, lifecycle and wire protocol",
+  "reviewer": "",
+  "date": "",
+  "open_findings": ["Independent review pending"],
+  "update_policy": "Recheck locked dependencies and require renewed independent review on change"
+}

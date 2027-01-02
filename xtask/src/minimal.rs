@@ -1,7 +1,7 @@
 //! The minimal daemon build (PRD §22.8, T-MINIMAL-1; docs/ARCHITECTURE.md §3.1 rule 9):
 //! `rtkd --no-default-features` builds, and its normal dependency tree carries none of the
-//! optional surfaces — bridges, calls, the gateway, PostgreSQL, OpenPGP, bound-use adapters,
-//! ACME, OHTTP, wasmtime.
+//! optional surfaces — bridges, calls, the gateway, PostgreSQL, OpenPGP, OPAQUE, bound-use
+//! adapters, ACME, OHTTP, wasmtime.
 
 /// Crates that must not be in the minimal `rtkd` tree.
 pub const FORBIDDEN_CRATES: &[&str] = &[
@@ -15,12 +15,15 @@ pub const FORBIDDEN_CRATES: &[&str] = &[
     "lettre",
     "str0m",
     "ohttp",
+    "opaque-ke",
     "wasmtime",
 ];
 
 /// (crate, feature prefix) pairs that must not be enabled in the minimal `rtkd` tree.
 pub const FORBIDDEN_FEATURES: &[(&str, &str)] = &[
     ("rtk-custodian", "adapter-"),
+    ("rtk-crypto", "opaque"),
+    ("rtk-crypto", "openpgp"),
     ("rtk-net", "acme"),
     ("rtk-net", "ohttp"),
     ("rtk-wasm", "wasmtime"),

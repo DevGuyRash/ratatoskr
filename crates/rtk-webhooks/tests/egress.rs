@@ -115,6 +115,7 @@ async fn another_registrations_failed_challenges_do_not_trip_this_sink() {
     bad.publish(&f.host, f.clock.now()).await.unwrap();
     bad.challenge(
         &f.executor.signer,
+        None,
         &mut rtk_crypto::SeededRng::from_u64(1),
         f.clock.now(),
     )
@@ -156,7 +157,7 @@ async fn short_e2_window_is_registered_as_e3_at_most_once() {
         idempotency_window: DurationMs::from_days(8),
     };
     let reg = f.with_config(cfg).await;
-    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    assert!(matches!(reg.config().stance, Stance::ShortWindow { .. }));
     let mut signing = keys();
     let job = f.job(&reg, 1, &mut signing).await;
     assert_eq!(
@@ -169,8 +170,39 @@ async fn short_e2_window_is_registered_as_e3_at_most_once() {
 async fn approval_discloses_compat_forgeability_and_human_expiry() {
     let f = Fixture::new().await;
     let mut cfg = config(&f.origin.url, registration::Kind::Egress, 1);
+    for suffix in [
+        "?token=value",
+        "/token/value",
+        "/%73ecret/value",
+        "/credential=value",
+    ] {
+        let mut invalid = cfg.clone();
+        invalid.sink_url.push_str(suffix);
+        assert!(invalid.approval_text().is_err());
+        assert!(
+            registration::Registration::propose(
+                invalid,
+                checks(),
+                &f.dispatcher.network,
+                f.clock.now()
+            )
+            .await
+            .is_err()
+        );
+    }
+    cfg.stance = Stance::E2 {
+        lookup_url: format!("{}?key=value", cfg.sink_url),
+        idempotency_window: DurationMs::from_days(10),
+    };
+    assert!(cfg.approval_text().is_err());
+    cfg.stance = Stance::AtMostOnce;
     cfg.signing_mode = SigningMode::CompatHmac;
     let reg = f.with_config(cfg).await;
+    assert!(
+        reg.approval_text()
+            .unwrap()
+            .contains("staleness bound plus transmission time")
+    );
     assert!(
         reg.approval_text()
             .unwrap()
@@ -521,9 +553,11 @@ async fn definite_refusals_and_ambiguous_statuses_use_delivery_machine() {
     let f = Fixture::new().await;
     let reg = f.registration(registration::Kind::Egress, 1).await;
     let mut keys = keys();
-    for (i, status) in [400, 401, 403, 404, 410, 413, 422, 408, 425, 429, 500, 503]
-        .into_iter()
-        .enumerate()
+    for (i, status) in [
+        400, 401, 403, 404, 405, 410, 413, 415, 422, 408, 425, 429, 500, 503,
+    ]
+    .into_iter()
+    .enumerate()
     {
         f.clock.advance(DurationMs::from_mins(1));
         f.origin.sink.set_reply(rtk_testkit::Reply::Fail(status));
@@ -722,6 +756,7 @@ async fn challenge_lapse_rotation_and_journaled_removal() {
     );
     reg.challenge(
         &signer,
+        None,
         &mut rtk_crypto::SeededRng::from_u64(3),
         f.clock.now(),
     )
@@ -1885,7 +1920,7 @@ async fn configured_webhook_retention_covers_implemented_and_requested_horizons(
     .unwrap();
     // C1's still-implemented 24-hour retry plus 7-day redrive window exceeds
     // this sink's seven days. Requesting two hours cannot silently strengthen E3 to E2.
-    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    assert!(matches!(reg.config().stance, Stance::ShortWindow { .. }));
     let payload = event(&reg, 1);
     let error = dispatcher::DeliveryJob::new(
         &reg,
@@ -2011,4 +2046,31 @@ async fn configured_egress_size_allows_a_larger_complete_event_and_preserves_its
         dispatcher::DeliveryJob::restore(&reg, &job.snapshot().unwrap(), job.event().digest())
             .unwrap();
     assert_eq!(restored.event().bytes(), job.event().bytes());
+}
+
+#[test]
+fn changing_paths_or_registration_ids_cannot_bypass_the_sink_breaker() {
+    let pool = workers::Workers::new(worker_limits()).unwrap();
+    let one = config(
+        "https://sink.example.org/one",
+        registration::Kind::Egress,
+        1,
+    );
+    let two = config(
+        "https://sink.example.org/two",
+        registration::Kind::Egress,
+        2,
+    );
+    let other = config(
+        "https://elsewhere.example.org/two",
+        registration::Kind::Egress,
+        3,
+    );
+    for _ in 0..2 {
+        pool.acquire_sink(&one, common::now())
+            .unwrap()
+            .complete(false, common::now());
+    }
+    assert!(pool.acquire_sink(&two, common::now()).is_err());
+    assert!(pool.acquire_sink(&other, common::now()).is_ok());
 }

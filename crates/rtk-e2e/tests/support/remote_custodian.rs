@@ -67,48 +67,7 @@ fn records(directory: &Path, rtkd: &Path) {
 /// Connect the daemon in `state` to a custodian this machine itself runs, with the same commands:
 /// it works, and separates nothing.
 pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process, Value) {
-    let work = tempfile::tempdir_in(custodian).unwrap();
-    records(work.path(), rtkd);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let home = custodian.join("custodian");
-    let record = |name: &str| work.path().join("records").join(name).display().to_string();
-    let made = step(
-        rtkd,
-        &[
-            "init",
-            "--url",
-            &format!("https://127.0.0.1:{port}"),
-            "--address",
-            "127.0.0.1",
-        ],
-        &home,
-        None,
-    );
-    assert_eq!(made["states"], "SC-3", "without the records: {made}");
-    let recorded = step(
-        rtkd,
-        &[
-            "records",
-            "--release-trust",
-            &record("release-trust.rce"),
-            "--conformance",
-            &record("conformance.rce"),
-        ],
-        &home,
-        None,
-    );
-    assert_eq!(recorded["states"], "SC-3", "{recorded}");
-    let request = step(rtkd, &["request"], state, None);
-    let answer = step(
-        rtkd,
-        &["admit", "--code", request["code"].as_str().unwrap()],
-        &home,
-        request["handover"].as_str(),
-    );
+    let (home, port, answer) = provision(rtkd, rtkd, custodian, state);
     let mut serve = Command::new(rtkd);
     serve
         .args(["remote-custodian", "serve", "--state-dir"])
@@ -194,7 +153,8 @@ async fn snapshot(directory: &Path) -> String {
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await
@@ -304,12 +264,7 @@ impl Machine {
     /// Carry the daemon's request there and the answer back, each with its code.
     pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
         // The test operator provisions the guest before handing it the daemon request.
-        let pins = rtk_sdk::provision::Connection {
-            broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
-                .unwrap(),
-            kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
-            witness_routes: Default::default(),
-        };
+        let pins = recipient_pins(state);
         std::fs::write(self.path("fingerprint"), pins.fingerprint().unwrap()).unwrap();
         std::fs::write(self.path("recipients.toml"), pins.to_toml().unwrap()).unwrap();
         let request = step(rtkd, &["request"], state, None);
@@ -323,22 +278,7 @@ impl Machine {
         let proposal: Value = serde_json::from_slice(&self.wait("proposal")).unwrap();
         let unsigned: Value = serde_json::from_slice(&self.wait("unsigned")).unwrap();
         assert_eq!(unsigned["states"], "SC-3", "{unsigned}");
-        // Synthetic ownership for exercising the protocol. This guest is controlled by the test host.
-        let desk = rtk_testkit::private_tempdir().unwrap();
-        let endorsement = step(
-            rtkd,
-            &[
-                "endorse",
-                "--code",
-                proposal["code"].as_str().unwrap(),
-                "--daemon-controller",
-                "fixture-a",
-                "--custodian-controller",
-                "fixture-b",
-            ],
-            desk.path(),
-            proposal["handover"].as_str(),
-        );
+        let endorsement = endorse(rtkd, &proposal);
         let owner = endorsement["owner"].as_str().unwrap();
         std::fs::write(self.path("owner"), owner).unwrap();
         std::fs::write(
@@ -394,4 +334,113 @@ impl Drop for Machine {
             let _ = guest.join();
         }
     }
+}
+
+/// Register the build that will serve and admit this daemon.
+fn provision(
+    rtkd: &Path,
+    executable: &Path,
+    custodian: &Path,
+    state: &Path,
+) -> (PathBuf, u16, Value) {
+    let work = tempfile::tempdir_in(custodian).unwrap();
+    records(work.path(), executable);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let home = custodian.join("custodian");
+    let record = |name: &str| work.path().join("records").join(name).display().to_string();
+    let made = step(
+        rtkd,
+        &[
+            "init",
+            "--url",
+            &format!("https://127.0.0.1:{port}"),
+            "--address",
+            "127.0.0.1",
+        ],
+        &home,
+        None,
+    );
+    assert_eq!(made["states"], "SC-3", "without the records: {made}");
+    let recorded = step(
+        rtkd,
+        &[
+            "records",
+            "--release-trust",
+            &record("release-trust.rce"),
+            "--conformance",
+            &record("conformance.rce"),
+        ],
+        &home,
+        None,
+    );
+    assert_eq!(recorded["states"], "SC-3", "{recorded}");
+    let request = step(rtkd, &["request"], state, None);
+    let answer = step(
+        rtkd,
+        &["admit", "--code", request["code"].as_str().unwrap()],
+        &home,
+        request["handover"].as_str(),
+    );
+    (home, port, answer)
+}
+
+fn recipient_pins(state: &Path) -> rtk_sdk::provision::Connection {
+    rtk_sdk::provision::Connection {
+        broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
+            .unwrap(),
+        kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
+        witness_routes: Default::default(),
+    }
+}
+fn endorse(rtkd: &Path, proposal: &Value) -> Value {
+    // Synthetic ownership for exercising the protocol. This guest is controlled by the test host.
+    let desk = rtk_testkit::private_tempdir().unwrap();
+    step(
+        rtkd,
+        &[
+            "endorse",
+            "--code",
+            proposal["code"].as_str().unwrap(),
+            "--daemon-controller",
+            "fixture-a",
+            "--custodian-controller",
+            "fixture-b",
+        ],
+        desk.path(),
+        proposal["handover"].as_str(),
+    )
+}
+
+/// Exercise the same independent placement and broker trust checks as the guest.
+pub fn placed(rtkd: &Path, custodian: &Path, state: &Path) -> (PathBuf, u16, Value, String) {
+    let (home, port, proposal) =
+        provision(rtkd, &std::env::current_exe().unwrap(), custodian, state);
+    let pins = recipient_pins(state);
+    let path = custodian.join("recipients.toml");
+    std::fs::write(&path, pins.to_toml().unwrap()).unwrap();
+    step(
+        rtkd,
+        &[
+            "trust",
+            "--connection",
+            path.to_str().unwrap(),
+            "--fingerprint",
+            &pins.fingerprint().unwrap(),
+        ],
+        &home,
+        None,
+    );
+    let endorsement = endorse(rtkd, &proposal);
+    let owner = endorsement["owner"].as_str().unwrap();
+    let answer = step(
+        rtkd,
+        &["place", "--owner", owner],
+        &home,
+        endorsement["handover"].as_str(),
+    );
+    (home, port, answer, owner.to_owned())
 }

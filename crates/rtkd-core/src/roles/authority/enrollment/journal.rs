@@ -147,6 +147,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
         let news = expelled(service, principal, record).await?;
         return Ok(AuthorityResponse::Followed {
             through: head,
+            status: None,
             news: Some(Box::new(news)),
         });
     }
@@ -175,6 +176,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     };
     Ok(AuthorityResponse::Followed {
         through: held.through,
+        status: service.link_status(principal).await?.map(Box::new),
         news,
     })
 }
@@ -198,8 +200,14 @@ impl Held {
                 continue;
             };
             match &event {
-                IdentityEvent::Record(IdentityRecord::Posture { declaration, .. }) => {
-                    if let Ok(signed) = rtk_codec::from_slice::<Signed<MemberPosture>>(declaration)
+                IdentityEvent::Record(IdentityRecord::Posture {
+                    declaration,
+                    status,
+                    ..
+                }) => {
+                    if status.is_some()
+                        && let Ok(signed) =
+                            rtk_codec::from_slice::<Signed<MemberPosture>>(declaration)
                         && signed.statement.principal == principal
                         && signed.verify(authority).is_ok()
                     {
@@ -227,16 +235,10 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
 ) -> Result<Option<rtk_authority::JournalStanding>, AuthorityFailure> {
     let verifier = super::verifier()?;
     Ok(service
-        .follow_journal_with(principal, entries, |entries, context, now| {
-            rtk_sdk::replay_authority(
-                entries,
-                &rtk_identity::IdentityContext {
-                    verifier: Some(&verifier),
-                    ..*context
-                },
-                now,
-            )
-            .map_err(|error| rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error)))
+        .follow_journal_verified(principal, entries, &verifier, |entries, context, now| {
+            rtk_sdk::replay_authority(entries, context, now).map_err(|error| {
+                rtk_authority::Error::Refused(rtk_types::HasOutcome::outcome(&error))
+            })
         })
         .await?)
 }
@@ -268,6 +270,7 @@ async fn judged<P: JournalApplier, J: JournalStore>(
                 set,
                 &standing.active,
                 &standing.custody,
+                &standing.settled,
             );
             let Some(posture) = MemberPosture::issue(
                 principal,
@@ -282,8 +285,19 @@ async fn judged<P: JournalApplier, J: JournalStore>(
             ) else {
                 continue;
             };
+            let status = posture
+                .controller_status(&standing.custody)
+                .map_err(super::super::domain)?;
+            let status = service.sign_declaration(principal, status).await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "certified public controller status",
+                principal
+            );
             let signed = super::sign_posture(service, posture, keys).await?;
             declarations.push(IdentityRecord::Posture {
+                status: Some(Box::new(status)),
                 principal,
                 declaration: rtk_codec::to_vec(&signed).map_err(super::super::domain)?,
             });

@@ -103,7 +103,8 @@ pub fn check_egress(id: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The content-free data carried by a ping. Burn-classed pings leave `cursor` and `kind` absent.
+/// The content-free data carried by a ping. One about something burn-classed tells only that there
+/// was activity: it leaves out `cursor`, `kind` and `wake_granted`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PingData {
     /// Subscription identifier or opaque subscription label.
@@ -116,7 +117,8 @@ pub struct PingData {
     /// Registrant-selected metadata kind, omitted for burned content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// Registrant-selected: the highest wake level the broker granted for what it is about.
+    /// Registrant-selected: the highest wake level the broker granted for what it is about, omitted
+    /// for burned content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_granted: Option<rtk_types::WakeLevel>,
 }
@@ -133,6 +135,7 @@ pub fn ping_event(
     if burned {
         data.cursor = None;
         data.kind = None;
+        data.wake_granted = None;
     }
     let id = event_id.into();
     let source = broker_source.into();

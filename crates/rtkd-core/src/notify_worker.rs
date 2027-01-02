@@ -23,15 +23,17 @@ use rtk_custodian::{
     adapter::platform::{Profile, Request},
     protocol::{GateAnswer, GateCall, UseCall},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{Signed, UseEffect};
 use rtk_secrets::policy::{Destination, Parameter, ParameterRule, UseClause};
-use rtk_types::{DurationMs, HasOutcome, MraClass, Outcome, SecretHandleId, UseClass};
+use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId};
 use rtk_webhooks::workers::{WorkerLimits, Workers};
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-/// All registrations belong to one principal. Admit no more than its transport limit.
-const PER_REGISTRANT: usize = crate::supervisor::PLATFORM_LIMIT;
+/// All registrations belong to one principal, whose notices leave most of the custodian's places
+/// for uses to others.
+const PER_REGISTRANT: usize = crate::supervisor::PLATFORM_LIMIT / 4;
 /// How often to look for more work when the previous scan has been admitted.
 const TICK: Duration = Duration::from_secs(5);
 const CLAUSE: &str = "bound:bridge-platform:";
@@ -120,7 +122,12 @@ async fn run<G: Gate + 'static>(
     }) {
         Ok(workers) => workers,
         Err(error) => {
-            tracing::error!(outcome = %error.outcome(), "notify worker limits");
+            note!(
+                Error,
+                Step::Worker,
+                "notify workers do not start",
+                outcome = error.outcome()
+            );
             return;
         }
     };
@@ -140,17 +147,28 @@ async fn run<G: Gate + 'static>(
         }
         let scan = async {
             let runtime = context.endpoint()?;
+            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
+            // An agent that registered nothing needs no note-to-self for its notices.
+            if records.is_empty() {
+                return Ok(None);
+            }
             let client = runtime.sequencer().await?;
             let (carrier, _) = runtime.ensure_solo().await?;
-            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
-            Ok::<_, Error>((runtime, client, carrier, records))
+            Ok::<_, Error>(Some((runtime, client, carrier, records)))
         }
         .await;
         let (runtime, client, carrier, records) = match scan {
-            Ok(scan) => scan,
+            Ok(Some(scan)) => scan,
+            Ok(None) => continue,
             Err(error) => {
                 // No endpoint, broker or carrier yet is normal during startup.
-                tracing::debug!(outcome = %error.outcome(), "notify pass skipped");
+                note!(
+                    Debug,
+                    Step::Worker,
+                    "notify pass skipped",
+                    retry = TICK,
+                    outcome = error.outcome()
+                );
                 continue;
             }
         };
@@ -159,6 +177,7 @@ async fn run<G: Gate + 'static>(
             // A slow sink may span ticks. Never scan its cursor or flight twice concurrently.
             if record.owner != runtime.principal()
                 || record.removed
+                || record.unfinished
                 || active.values().any(|running| *running == id)
             {
                 continue;
@@ -184,9 +203,24 @@ async fn run<G: Gate + 'static>(
                         break;
                     }
                     if let Err(error) = deliver(
-                        &context, &uses, &workers, &runtime, client.clone(), carrier, id, destination,
-                    ).await {
-                        tracing::warn!(outcome = %error.outcome(), "notify registration pass failed");
+                        &context,
+                        &uses,
+                        &workers,
+                        &runtime,
+                        client.clone(),
+                        carrier,
+                        id,
+                        destination,
+                    )
+                    .await
+                    {
+                        note!(
+                            Warn,
+                            Step::Delivery,
+                            "notify registration pass failed",
+                            registration = id,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             });
@@ -205,7 +239,12 @@ fn finished(
     let id = match done {
         Ok((id, ())) => id,
         Err(error) => {
-            tracing::warn!("notify registration task failed");
+            note!(
+                Error,
+                Step::Worker,
+                "notify registration task failed",
+                panicked = error.is_panic()
+            );
             error.id()
         }
     };
@@ -223,6 +262,7 @@ async fn deliver<G: Gate + 'static>(
     registration: rtk_types::RegistrationId,
     destination: &rtk_api::dto::NotifySpace,
 ) -> Result<()> {
+    let id = registration;
     let registration = Registration::open(
         crate::ops::notify::enabled::store(context, destination.space)?,
         registration,
@@ -264,7 +304,13 @@ async fn deliver<G: Gate + 'static>(
         .await
         .map_err(|error| Error::refused(error.outcome(), "notify sender"))?;
     if let Some(outcome) = report.deferred {
-        tracing::info!(%outcome, "notice not delivered; kept for the next due pass");
+        note!(
+            Info,
+            Step::Delivery,
+            "notice not delivered yet",
+            registration = id,
+            outcome
+        );
     }
     Ok(())
 }
@@ -319,40 +365,47 @@ pub(crate) struct SecretUse<G> {
     context: Arc<DispatchContext>,
     pub(crate) gate: Arc<G>,
     uses: BoundUses,
+    pub(crate) request: Option<(rtk_types::SpaceId, rtk_types::RequestId)>,
     behalf: Option<Arc<crate::delegates::Live>>,
-    rejected: std::sync::Mutex<BTreeMap<(SecretHandleId, rtk_types::Generation), Rejections>>,
 }
 /// Verification uses that found no valid signature, since the space was last told of any. Anyone who
 /// knows a callback's URL can cause one, so the space gets one message of a fixed size for an
 /// interval, however many there were. The custodian keeps each by itself, and the sequence numbers
-/// say which (PRD §7.11).
-#[derive(Default)]
-struct Rejections {
-    told: Option<tokio::time::Instant>,
-    since: Option<RejectedUses>,
+/// say which (PRD §7.11). It is kept with the endpoint's state for each secret, so that a sudden stop
+/// loses none and every worker of the endpoint keeps the same interval.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Rejections {
+    told: Option<rtk_types::Timestamp>,
+    since: Vec<Untold>,
+}
+/// What is counted for one generation of a secret, and who may read it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Untold {
+    readers: std::collections::BTreeSet<rtk_types::PrincipalId>,
+    scope: rtk_custodian::LedgerScope,
+    uses: RejectedUses,
 }
 impl Rejections {
-    fn count(&mut self, more: RejectedUses) {
-        self.since = Some(match self.since.take() {
-            None => more,
-            Some(held) => RejectedUses {
-                count: held.count.saturating_add(more.count),
-                first: held.first.min(more.first),
-                last: held.last.max(more.last),
-                first_seq: held.first_seq.min(more.first_seq),
-                last_seq: held.last_seq.max(more.last_seq),
-                ..held
-            },
-        });
+    fn count(&mut self, more: Untold) {
+        let held = self
+            .since
+            .iter_mut()
+            .find(|held| held.scope.generation == more.scope.generation);
+        let Some(held) = held else {
+            self.since.push(more);
+            return;
+        };
+        let (held, more) = (&mut held.uses, more.uses);
+        held.count = held.count.saturating_add(more.count);
+        held.first = held.first.min(more.first);
+        held.last = held.last.max(more.last);
+        held.first_seq = held.first_seq.min(more.first_seq);
+        held.last_seq = held.last_seq.max(more.last_seq);
     }
 }
 /// What a secret's space is told of the signatures refused under it.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RejectedUses {
-    #[serde(skip)]
-    readers: std::collections::BTreeSet<rtk_types::PrincipalId>,
-    #[serde(skip)]
-    scope: rtk_custodian::LedgerScope,
     handle: SecretHandleId,
     use_name: String,
     count: u64,
@@ -364,7 +417,11 @@ struct RejectedUses {
     last_seq: u64,
 }
 /// The space is told of the first at once, and of what followed after this long.
-const REJECTIONS_TOLD: Duration = Duration::from_mins(10);
+const REJECTIONS_TOLD: DurationMs = DurationMs::from_mins(10);
+/// What the space could not be told in this time, because the secret or the space is gone, is dropped.
+const REJECTIONS_KEPT: DurationMs = DurationMs::from_days(7);
+/// One change or telling of them at a time in this process.
+static REJECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct BridgeGate<'a, G>(&'a G);
 impl<G: Gate> UseGate for BridgeGate<'_, G> {
@@ -383,8 +440,8 @@ impl<G: Gate> SecretUse<G> {
             context,
             gate,
             uses: Default::default(),
+            request: None,
             behalf: None,
-            rejected: Default::default(),
         }
     }
 
@@ -401,6 +458,21 @@ impl<G: Gate> SecretUse<G> {
         performed
     }
 
+    /// What the custodian has on record of this endpoint's call under `ext_key`.
+    pub(crate) async fn attempted(
+        &self,
+        ext_key: rtk_proto::ExtKey,
+    ) -> Result<rtk_custodian::protocol::AttemptReport> {
+        let principal = self.context.endpoint()?.principal();
+        match BridgeGate(self.gate.as_ref())
+            .ask(GateCall::Attempted { principal, ext_key })
+            .await?
+        {
+            GateAnswer::Attempted(report) => Ok(report),
+            _ => Err(Error::malformed("custodian attempt reply")),
+        }
+    }
+
     /// The same for a local delegate of the endpoint, while it can act (§12.5).
     pub(crate) fn on_behalf_of(self, behalf: Option<Arc<crate::delegates::Live>>) -> Self {
         Self { behalf, ..self }
@@ -409,50 +481,56 @@ impl<G: Gate> SecretUse<G> {
     /// Tell the secret's space of the rejections that have waited long enough, or with `all`, of
     /// every one.
     pub(crate) async fn tell_rejections(&self, all: bool) -> Result<()> {
-        let due: Vec<_> = {
-            let mut rejected = self
-                .rejected
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            rejected
-                .values_mut()
-                .filter(|held| {
-                    all || held
-                        .told
-                        .is_none_or(|told| told.elapsed() >= REJECTIONS_TOLD)
-                })
-                .filter_map(|held| {
-                    let since = held.since.take()?;
-                    held.told = Some(tokio::time::Instant::now());
-                    Some(since)
-                })
-                .collect()
-        };
+        let state = &self.context.state_dir;
+        let _one = REJECTING.lock().await;
         let mut result = Ok(());
-        for uses in due {
-            let told = async {
-                let runtime = self.context.endpoint()?;
-                let record = usable(&self.context, uses.handle).await?;
-                if uses.scope.principal != runtime.principal() || uses.scope.space != record.space {
-                    return Err(Error::refused(Outcome::PolicyDenied, "use ledger owner"));
-                }
-                crate::ops::secret::queue_rejections(
-                    runtime.endpoint(),
-                    uses.scope.space,
-                    &uses.readers,
-                    &uses,
-                )
-                .await
+        for handle in secret_state::rejected(state).collect::<Vec<_>>() {
+            let handle = handle?;
+            let Some(mut held) = secret_state::load_rejected(state, handle)? else {
+                continue;
             };
-            if let Err(error) = told.await {
-                // Not told, so still owed, with what was refused meanwhile.
-                self.rejected
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry((uses.handle, uses.scope.generation))
-                    .or_default()
-                    .count(uses);
-                result = Err(error);
+            let runtime = self.context.endpoint()?;
+            let now = runtime.endpoint().now();
+            let waits = held
+                .told
+                .is_some_and(|told| told.saturating_add(REJECTIONS_TOLD) > now);
+            if waits && !(all && !held.since.is_empty()) {
+                continue;
+            }
+            let mut untold = Vec::new();
+            for since in std::mem::take(&mut held.since) {
+                let told = async {
+                    let record = usable(&self.context, handle).await?;
+                    if since.scope.principal != runtime.principal()
+                        || since.scope.space != record.space
+                    {
+                        return Err(Error::refused(Outcome::PolicyDenied, "use ledger owner"));
+                    }
+                    crate::ops::secret::queue_rejections(
+                        runtime.endpoint(),
+                        since.scope.space,
+                        &since.readers,
+                        &since.uses,
+                    )
+                    .await
+                };
+                match told.await {
+                    Ok(_) => held.told = Some(now),
+                    Err(error) => {
+                        // Not told, so still owed.
+                        if since.uses.last.saturating_add(REJECTIONS_KEPT) > now {
+                            untold.push(since);
+                        }
+                        result = Err(error);
+                    }
+                }
+            }
+            held.since = untold;
+            // Once the interval is over nothing has to be remembered.
+            if held.since.is_empty() && held.told != Some(now) {
+                secret_state::remove_rejected(state, handle)?;
+            } else {
+                secret_state::save_rejected(state, handle, &held)?;
             }
         }
         result
@@ -460,25 +538,43 @@ impl<G: Gate> SecretUse<G> {
     async fn reject(&self, ledger: Signed<rtk_custodian::UseLedgerEntry>) {
         let entry = ledger.statement;
         let Some(scope) = entry.scope else { return };
-        self.rejected
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry((entry.handle, scope.generation))
-            .or_default()
-            .count(RejectedUses {
+        let counted = async {
+            let state = &self.context.state_dir;
+            let _one = REJECTING.lock().await;
+            let mut held = secret_state::load_rejected(state, entry.handle)?.unwrap_or_default();
+            held.count(Untold {
                 scope,
                 readers: entry.readers,
-                handle: entry.handle,
-                use_name: entry.use_name.clone(),
-                count: 1,
-                first: entry.at,
-                last: entry.at,
-                first_seq: entry.seq,
-                last_seq: entry.seq,
+                uses: RejectedUses {
+                    handle: entry.handle,
+                    use_name: entry.use_name.clone(),
+                    count: 1,
+                    first: entry.at,
+                    last: entry.at,
+                    first_seq: entry.seq,
+                    last_seq: entry.seq,
+                },
             });
+            secret_state::save_rejected(state, entry.handle, &held)
+        };
+        if let Err(error) = counted.await {
+            note!(
+                Warn,
+                Step::Custodian,
+                "a rejected signature is on the custodian's record only",
+                handle = entry.handle,
+                outcome = error.outcome()
+            );
+        }
         // The signature is no better for the space not knowing yet.
         if let Err(error) = self.tell_rejections(false).await {
-            tracing::warn!(outcome = %error.outcome(), "rejected signatures not yet on the space's record");
+            note!(
+                Warn,
+                Step::Custodian,
+                "rejected signatures not yet on the space's record",
+                handle = entry.handle,
+                outcome = error.outcome()
+            );
         }
     }
 
@@ -516,10 +612,12 @@ impl<G: Gate> SecretUse<G> {
     async fn grant(&self, handle: SecretHandleId, wanted: &BoundUse) -> Result<()> {
         let name = wanted.name.clone();
         let (call, record) = self.call(handle, wanted, UseEffect::Internal, None).await?;
-        let reveal_equivalent = record.policy.uses.iter().any(|clause| {
-            clause.name == name && clause.class == UseClass::Mediated(MraClass::Mra4)
-        });
-        // A pass-through grant records exposure to an agent recipient (PRD §7.11 D4). A service
+        let granted = record
+            .policy
+            .uses
+            .iter()
+            .any(|clause| clause.name == name && record.policy.needed_grant(clause).is_some());
+        // A grant records what an agent recipient got (PRD §25 D3, D4). A service
         // or a person using their own credential has no such exposure to record, and the
         // custodian refuses a grant for one.
         let me = self.context.endpoint()?.principal();
@@ -528,7 +626,7 @@ impl<G: Gate> SecretUse<G> {
             .recipients
             .iter()
             .any(|recipient| recipient.agent && recipient.principal == me);
-        if !agent || !reveal_equivalent {
+        if !agent || !granted {
             return Ok(());
         }
         match self
@@ -565,10 +663,7 @@ impl<G: Gate> SecretUse<G> {
                 .await
                 .map(drop);
         }
-        let client = runtime.sequencer().await?;
-        crate::ops::secret::post_ledger(runtime.endpoint(), &client, space, ledger)
-            .await
-            .map(|_| ())
+        crate::secret_reception::tell_use(&runtime, space, ledger).await
     }
 }
 /// One use as the secret's policy names it (PRD §7.11): a bound one with its adapter's parameters, a
@@ -593,9 +688,11 @@ enum Answers {
     Symbol,
 }
 impl Answers {
-    fn read(self, output: &[u8]) -> Option<serde_json::Value> {
+    fn read(self, clause: &UseClause, output: &[u8]) -> Option<serde_json::Value> {
         match self {
-            Self::Projection => serde_json::from_slice(output).ok(),
+            Self::Projection => {
+                serde_json::from_slice(&rtk_custodian::adapter::readable(clause, output)?).ok()
+            }
             #[cfg(feature = "egress-proxy")]
             Self::Response => {
                 let response: rtk_custodian::sidecar::HttpOutput =
@@ -670,9 +767,17 @@ impl BoundUse {
     pub(crate) fn content_digest(&self) -> Option<[u8; 32]> {
         self.content.as_deref().map(rtk_crypto::sha256)
     }
+    /// What an attempt that makes this use of `handle` commits to (§7.11 step 4).
+    pub(crate) fn digest(&self, handle: SecretHandleId) -> Option<[u8; 32]> {
+        rtk_sdk::secret_driver::bound::uses(handle, &self.name, &self.parameters)
+    }
     /// What the use signs: its parameters, a document by its digest.
     pub(crate) fn parameters(&self) -> &rtk_custodian::adapter::ParamMap {
         &self.parameters
+    }
+    /// The document the use consumes.
+    pub(crate) fn content(&self) -> Option<&[u8]> {
+        self.content.as_deref()
     }
 }
 /// Whether the use `name` only judges a signature someone presented.
@@ -701,8 +806,20 @@ pub(crate) enum Used {
     /// It may have happened.
     Unknown,
 }
+pub(crate) struct WebhookCheck<'a> {
+    pub internal: bool,
+    pub source: Option<std::net::IpAddr>,
+    pub check: std::pin::Pin<Box<dyn Future<Output = rtk_webhooks::Result<()>> + Send + 'a>>,
+}
 /// A custodian's gate for a caller that need not know which one it is.
 pub(crate) trait Custody: Send + Sync {
+    fn webhook<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: &'a rtk_sdk::EffectPermit,
+        check: WebhookCheck<'a>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>>;
     fn run<'a>(
         &'a self,
         handle: SecretHandleId,
@@ -711,6 +828,19 @@ pub(crate) trait Custody: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>>;
 }
 impl<G: Gate> Custody for SecretUse<G> {
+    fn webhook<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: &'a rtk_sdk::EffectPermit,
+        check: WebhookCheck<'a>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>> {
+        Box::pin(async move {
+            self.perform_checked(handle, wanted, Some(permit), Some(check))
+                .await
+                .used
+        })
+    }
     fn run<'a>(
         &'a self,
         handle: SecretHandleId,
@@ -741,6 +871,15 @@ impl<G: Gate> SecretUse<G> {
         handle: SecretHandleId,
         wanted: BoundUse,
         permit: Option<&rtk_sdk::EffectPermit>,
+    ) -> Performed {
+        self.perform_checked(handle, wanted, permit, None).await
+    }
+    async fn perform_checked(
+        &self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+        check: Option<WebhookCheck<'_>>,
     ) -> Performed {
         let verdict = verifies(&wanted.name);
         let (call, record) = match self.authorized(handle, &wanted, permit).await {
@@ -780,14 +919,32 @@ impl<G: Gate> SecretUse<G> {
                         };
                         return peer.veiled(call, gate).await;
                     }
-                    BridgeGate(self.gate.as_ref())
-                        .ask(GateCall::Use(Box::new(call)))
-                        .await
+                    let gate = BridgeGate(self.gate.as_ref());
+                    let Some(check) = check else {
+                        return gate.ask(GateCall::Use(Box::new(call))).await;
+                    };
+                    let nonce = call.passport.statement.nonce;
+                    let ready = gate
+                        .ask(GateCall::ConnectWebhook {
+                            call: Box::new(call),
+                            internal: check.internal,
+                            source: check.source,
+                        })
+                        .await?;
+                    if ready != GateAnswer::Done {
+                        return Ok(ready);
+                    }
+                    let allowed = check.check.await.is_ok();
+                    gate.ask(GateCall::ReleaseWebhook { nonce, allowed }).await
                 };
                 let answer = tokio::time::timeout(wait, work).await;
                 match answer {
                     Ok(Ok(GateAnswer::Use(answer))) => answer,
-                    Ok(Ok(GateAnswer::Refused(outcome))) => return Performed::refused(outcome),
+                    Ok(Ok(GateAnswer::Refused(outcome)))
+                        if !matches!(outcome, Outcome::OutcomeUnknown { .. }) =>
+                    {
+                        return Performed::refused(outcome);
+                    }
                     _ => {
                         return Performed {
                             used: Used::Unknown,
@@ -800,9 +957,12 @@ impl<G: Gate> SecretUse<G> {
         let in_doubt = answer.in_doubt();
         let nothing_sent = before || answer.before_call;
         let mut used = match answer.result {
-            rtk_proto::UseResult::Done { output, .. } => wanted
-                .answers
-                .read(&output)
+            rtk_proto::UseResult::Done { output, .. } => record
+                .policy
+                .uses
+                .iter()
+                .find(|clause| clause.name == wanted.name)
+                .and_then(|clause| wanted.answers.read(clause, &output))
                 .map_or(Used::Unknown, Used::Done),
             _ if in_doubt => Used::Unknown,
             rtk_proto::UseResult::Refused(outcome) => Used::Refused(outcome),
@@ -869,7 +1029,9 @@ impl<G: Gate> SecretUse<G> {
             handle,
             wanted,
             effect,
-            permit.map(|permit| (permit.space, permit.request)),
+            permit
+                .map(|permit| (permit.space, permit.request))
+                .or(self.request),
         )
         .await
     }
@@ -913,5 +1075,59 @@ impl<G: Gate> BoundUseAuthorizer for SecretUse<G> {
     ) -> rtk_bridges::Result<()> {
         self.reject(ledger).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtk_types::{Generation, PrincipalId, SpaceId, Timestamp};
+
+    #[test]
+    fn what_a_space_is_owed_survives_a_sudden_stop() {
+        let state = tempfile::tempdir().unwrap();
+        let handle = SecretHandleId::from_bytes([1; 16]);
+        let forged = |generation, seq| Untold {
+            readers: [PrincipalId::from_bytes([2; 16])].into(),
+            scope: rtk_custodian::LedgerScope {
+                space: SpaceId::from_bytes([3; 16]),
+                principal: PrincipalId::from_bytes([2; 16]),
+                generation: Generation(generation),
+                grantee: None,
+                grant_digest: None,
+            },
+            uses: RejectedUses {
+                handle,
+                use_name: "verify".into(),
+                count: 1,
+                first: Timestamp::from_millis(seq),
+                last: Timestamp::from_millis(seq),
+                first_seq: seq,
+                last_seq: seq,
+            },
+        };
+        for (generation, seq) in [(1, 5), (1, 7), (2, 9)] {
+            // Each is counted by a program that knows only what was kept.
+            let held = secret_state::load_rejected(state.path(), handle).unwrap();
+            let mut held = held.unwrap_or_default();
+            held.count(forged(generation, seq));
+            secret_state::save_rejected(state.path(), handle, &held).unwrap();
+        }
+        let kept: Vec<_> = secret_state::rejected(state.path())
+            .map(|handle| handle.unwrap())
+            .collect();
+        assert_eq!(kept, [handle]);
+        let held = secret_state::load_rejected(state.path(), handle).unwrap();
+        let owed: Vec<_> = held
+            .unwrap()
+            .since
+            .into_iter()
+            .map(|held| held.uses)
+            .collect();
+        let told: Vec<_> = owed
+            .iter()
+            .map(|uses| (uses.count, uses.first_seq, uses.last_seq))
+            .collect();
+        assert_eq!(told, [(2, 5, 7), (1, 9, 9)]);
     }
 }

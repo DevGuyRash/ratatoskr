@@ -19,7 +19,38 @@ pub enum Step {
     /// Set up a broker, an organization with its identity authority, and the connection file other
     /// machines join with.
     Init(InitArgs),
+    /// Replace the stopped server's signing and transparency log keys.
+    RotateKeys {
+        #[arg(long)]
+        dir: PathBuf,
+        /// Finish publishing the last step without generating more keys.
+        #[arg(long)]
+        resume: bool,
+    },
+    /// Replace the keys of one node of a cluster. Stop all its nodes first and change each one.
+    RotateNodeKeys {
+        /// The node's broker.toml.
+        #[arg(long)]
+        config: PathBuf,
+        /// The new cluster.seed that the first node's change made. Leave it out on the first node.
+        /// For a cluster that took conversations over it is the new sequencer-N/broker.seed there.
+        #[arg(long)]
+        cluster_seed: Option<PathBuf>,
+        /// Finish publishing the last step without generating more keys.
+        #[arg(long, conflicts_with = "cluster_seed")]
+        resume: bool,
+    },
+    /// Follow a signed key change on a stopped member or witness.
+    FollowKeys {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        change: PathBuf,
+        #[arg(long)]
+        witness: bool,
+    },
     /// Run the broker and the operator's daemon in the foreground until interrupted.
+    /// For automatic restart, have your service manager restart this command on failure.
     Run {
         #[arg(long)]
         dir: PathBuf,
@@ -90,6 +121,20 @@ pub enum Step {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Move the journals of a stopped server from its own disk into an object store, so that it can
+    /// come back after the disk is lost. Every entry is checked in the store before the server
+    /// uses it. Repeat the command if it was interrupted.
+    Journals {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The file with the [journal.object_store] tables, as for `init --journals`.
+        #[arg(long)]
+        to: PathBuf,
+        /// How many days after deletion can a message remain in backups? Needed unless broker.toml
+        /// says it. The store's lock must last seven days longer.
+        #[arg(long)]
+        backup_retention_days: Option<u64>,
+    },
     /// Check the complete sealed journals held for a partner and optionally export them.
     Mirror {
         #[arg(long)]
@@ -101,8 +146,19 @@ pub enum Step {
         #[arg(long)]
         to: Option<PathBuf>,
     },
-    /// Go on from a restored backup, after the server's disk was lost. That takes journals in an
-    /// object store, which the broker first shows to be complete.
+    /// Have the connection file follow `proxy_ca` in broker.toml, after you put a TLS-terminating
+    /// reverse proxy in front of the broker or took it away.
+    Proxy {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The authority (PEM) of the certificate members see from now on, when it is not a public
+        /// one.
+        #[arg(long, value_name = "FILE")]
+        tls_authority: Option<PathBuf>,
+    },
+    /// Go on from a restored backup, after the server's disk was lost. Journals in an object store
+    /// show that nothing is missing. With journals on the server's own disk nothing can, and you
+    /// are shown what you would have to accept.
     Resume {
         #[arg(long)]
         dir: PathBuf,
@@ -116,6 +172,9 @@ pub enum Step {
         /// Use the sealed file returned by the partner's server mirror command.
         #[arg(long)]
         from_mirror: Option<PathBuf>,
+        /// Accept what the copy may miss, by the code that this command showed without it.
+        #[arg(long, value_name = "CODE")]
+        accept_loss: Option<String>,
     },
     /// Write the connection file of the broker inside one person's own installation (`rtk up`),
     /// for another program on the same machine, such as a gateway. It works nowhere else.
@@ -131,6 +190,11 @@ pub enum Step {
 
 #[derive(Subcommand)]
 pub enum PeerStep {
+    /// Publish the installed signed partner list, including connection addresses, to everyone.
+    Publish {
+        #[arg(long)]
+        dir: PathBuf,
+    },
     /// Listen for partners' servers, and write the file each partner's operator needs beside your
     /// connection file.
     Open {
@@ -157,6 +221,22 @@ pub enum PeerStep {
         /// channel that did not carry the file.
         #[arg(long)]
         fingerprint: String,
+    },
+    /// Reach the server that took over shared spaces after a partner's server was lost. The partner
+    /// stays pinned: its organization is known by the lost server.
+    Replace {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The organization's ID.
+        #[arg(long)]
+        organization: rtk_types::OrgId,
+        /// The replacement's peering file: its address and certificate authority for partners.
+        #[arg(long)]
+        peering: PathBuf,
+        /// The replacement's public key (64 hex digits), as its operator told you over a channel
+        /// that did not carry the file.
+        #[arg(long)]
+        key: String,
     },
     /// Stop peering after installing a list without this organization on every machine.
     /// Restart each member daemon with that list before restarting this server.
@@ -190,7 +270,7 @@ pub struct InitArgs {
     member_addresses: Vec<IpAddr>,
     /// Keep the journals in an object store, so that the server can come back after its disk is
     /// lost: a file with the [journal.object_store] tables, which name the file with the store's
-    /// credential. This can't be changed later.
+    /// credential. `rtkd server journals` does it later.
     #[arg(long, value_name = "FILE")]
     journals: Option<PathBuf>,
     /// Which layer encrypts stored metadata? Choose volume, storage-layer or none.
@@ -222,6 +302,13 @@ pub struct InitArgs {
     /// The authority (PEM) your certificate or ACME server chains to, when it is not a public one.
     #[arg(long)]
     tls_authority: Option<PathBuf>,
+    /// A reverse proxy ends TLS in front of the broker: the authority (PEM) of the client
+    /// certificate it shows the broker, which then takes no other connection.
+    #[arg(long, value_name = "FILE", conflicts_with = "acme")]
+    proxy_ca: Option<PathBuf>,
+    /// The authority (PEM) the proxy's own certificate chains to, when it is not a public one.
+    #[arg(long, value_name = "FILE", requires = "proxy_ca")]
+    proxy_authority: Option<PathBuf>,
     /// Order and renew the certificate from this ACME directory.
     #[arg(long, value_name = "URL", requires = "accept_terms")]
     acme: Option<String>,
@@ -275,6 +362,10 @@ impl InitArgs {
                 .unwrap_or_else(|| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))),
             addresses: self.member_addresses,
             certificate,
+            proxy: self.proxy_ca.map(|clients| server::Proxy {
+                clients,
+                authority: self.proxy_authority,
+            }),
             journals: self.journals,
             encryption_layer: self.encryption_layer,
             at_rest_encryption: self.at_rest_encryption,
@@ -290,11 +381,57 @@ pub async fn run(step: Step) -> Result<()> {
     match step {
         Step::Init(args) => init(args.setup()?).await,
         Step::Run { dir } => serve(&dir).await,
+        Step::RotateKeys { dir, resume } => {
+            let file = upkeep::rotate_keys(&Layout::new(&dir)?, resume).await?;
+            println!(
+                "Give {} to every independent witness for `rtkd server follow-keys --witness`, and start the server once they have it. Members follow by themselves when they connect. Keep each step in order. Issue the new connection file to new members.",
+                file.display()
+            );
+            Ok(())
+        }
+        Step::RotateNodeKeys {
+            config,
+            cluster_seed,
+            resume,
+        } => {
+            let file = upkeep::rotate_node(&config, cluster_seed.as_deref(), resume).await?;
+            println!(
+                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. With Raft, name the change in key_changes of this node's entry on each other node. Give it to every independent witness before you start the nodes. Members follow by themselves when they connect.",
+                file.display()
+            );
+            Ok(())
+        }
+        Step::FollowKeys {
+            state_dir,
+            change,
+            witness,
+        } => {
+            upkeep::follow_keys(&state_dir, &change, witness)?;
+            println!("Verified and installed the server key change. Restart this service.");
+            Ok(())
+        }
         Step::Check { dir } => check(&dir).await,
         Step::Certificate { dir } => {
             upkeep::renew_certificate(&Layout::new(&dir)?)?;
             println!(
                 "Issued a new certificate for 397 days. The broker still serves the old one.\n\nNext: restart `rtkd server run --dir {}`. Members need nothing new.",
+                dir.display()
+            );
+            Ok(())
+        }
+        Step::Proxy { dir, tls_authority } => {
+            let layout = Layout::new(&dir)?;
+            layout.require()?;
+            let connection = upkeep::follow_proxy(&layout, tls_authority.as_deref())?;
+            println!(
+                "{} now says that {}. Its fingerprint is {}.\n\nNext: restart `rtkd server run --dir {}` and hand the file out. Members can't connect with the earlier one.",
+                layout.connection().display(),
+                if connection.broker.behind_proxy {
+                    "a proxy ends TLS in front of the broker"
+                } else {
+                    "members reach the broker itself"
+                },
+                fingerprint(&connection)?,
                 dir.display()
             );
             Ok(())
@@ -316,6 +453,21 @@ pub async fn run(step: Step) -> Result<()> {
             println!(
                 "Copied what the witnesses signed last to {}. It is public, and it is of use only while it is kept apart from the server's disk.",
                 to.display()
+            );
+            Ok(())
+        }
+        Step::Journals {
+            dir,
+            to,
+            backup_retention_days,
+        } => {
+            let layout = Layout::new(&dir)?;
+            let [authority, evidence] =
+                server::move_journals(&layout, &to, backup_retention_days).await?;
+            println!(
+                "The store holds the server's journals now: {authority} entries about people and rights, {evidence} about actions. The server uses them from its next start. {} is a copy of the store's credential: remove the file you made it from. Make a new backup (rtkd server backup) once the server runs: one from before does not know the store. The old journals in {} are not used any more and can be deleted after that.",
+                layout.broker().join("object-store.credentials").display(),
+                layout.broker().display(),
             );
             Ok(())
         }
@@ -346,13 +498,14 @@ pub async fn run(step: Step) -> Result<()> {
             original_is_gone,
             from_peer,
             from_mirror,
+            accept_loss,
         } => {
             use rtk_broker::mirror::Source;
             let source = from_peer
                 .as_deref()
                 .map(Source::Partner)
                 .or_else(|| from_mirror.as_deref().map(Source::File));
-            resume(&dir, original_is_gone, source).await
+            resume(&dir, original_is_gone, source, accept_loss.as_deref()).await
         }
         Step::LocalConnection { state_dir, out } => local_connection(&state_dir, &out),
     }
@@ -380,7 +533,7 @@ async fn init(setup: Setup) -> Result<()> {
             ),
         ),
         None => (
-            "on this disk: if it is lost, the server is".into(),
+            "on this disk: if it is lost, nothing shows what happened since the last backup".into(),
             "This server belongs to this disk and this machine.".into(),
         ),
     };
@@ -402,7 +555,7 @@ async fn init(setup: Setup) -> Result<()> {
         for_good = if setup.journals.is_some() {
             " until you resume it"
         } else {
-            ", for good"
+            " until you accept what the copy may miss (rtkd server resume)"
         },
         domain = connection.domain().unwrap_or_default(),
         dir = setup.directory.display(),
@@ -492,6 +645,12 @@ fn set_witnesses(dir: &Path, required: u8, given: &[String]) -> Result<()> {
 
 async fn peer(step: PeerStep) -> Result<()> {
     match step {
+        PeerStep::Publish { dir } => {
+            rtkd_core::partners::publish(&Layout::new(&dir)?)?;
+            println!(
+                "The signed partner list is public. Members can run rtk install --fetch-partners and restart their daemon."
+            );
+        }
         PeerStep::Open {
             dir,
             listen,
@@ -524,6 +683,18 @@ async fn peer(step: PeerStep) -> Result<()> {
                 org = partner.broker.anchor.org,
                 dir = dir.display(),
                 operator = layout.operator().display(),
+            );
+        }
+        PeerStep::Replace {
+            dir,
+            organization,
+            peering: file,
+            key,
+        } => {
+            peering::replace_server(&Layout::new(&dir)?, organization, &file, &key)?;
+            println!(
+                "This server will pass requests for the spaces that moved to the replacement of {organization}'s server. It takes no word about people from it.\n\nRestart with rtkd server run --dir {}. Members here take the move themselves, by the votes: they run rtk space successors with --follow and the files the voters send them.",
+                dir.display()
             );
         }
         PeerStep::Remove { dir, organization } => {
@@ -577,7 +748,7 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
         return Ok(());
     }
     println!(
-        "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing, unless the broker can prove from journals kept elsewhere that nothing is missing."
+        "The copy is in {dir}. It may miss what happened after it was made, such as revocations.\n\n{why}Next: rtkd server run --dir {dir}. Members can read there and write nothing. If the original is gone for good, rtkd server resume --dir {dir} --original-is-gone says what may be missing and makes this the server once you accept that."
     );
     Ok(())
 }
@@ -586,6 +757,7 @@ async fn resume(
     dir: &Path,
     original_is_gone: bool,
     source: Option<rtk_broker::mirror::Source<'_>>,
+    accept: Option<&str>,
 ) -> Result<()> {
     if !original_is_gone {
         return Err(Error::refused(
@@ -594,7 +766,7 @@ async fn resume(
         ));
     }
     let layout = Layout::new(dir)?;
-    let resumed = server::resume_with(&layout, source).await?;
+    let resumed = server::resume_with(&layout, source, accept).await?;
     let summary = layout.broker().join(rtk_broker::mirror::RETURN_REPORT);
     if summary.try_exists()? {
         println!("{}", std::fs::read_to_string(summary)?);
@@ -614,15 +786,16 @@ async fn resume(
         );
     }
     println!(
-        "This is the server now. It applied the journals through the verified heads.\n\
-         \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
+        "This is the server now. It applied the journals through the verified heads.\n{files}\n\
+         \nNot brought back: messages and attachments from after the backup. A space made since has its members again.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\
          3. Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal. Keep the original objection deadline. If the replacement already enrolled, use its principal for any further re-issue.\n\
-         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. If a space has a gap that the journals cannot fill, its members start a new one.\n\
+         4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space whose positions are all accounted for can continue here. Members return signed evidence of missing positions when they reconnect, without message contents. If the last position cannot be established, find a newer backup before writing or use `rtk space recover` with propose to start a new space.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
         dir = dir.display(),
+        files = file_report(&resumed.files),
         closed = closed(&resumed.closed_spaces),
         unwitnessed = match resumed.unwitnessed {
             0 => String::new(),
@@ -638,6 +811,36 @@ async fn resume(
         },
     );
     Ok(())
+}
+
+/// `rtkd broker --accept-loss`: show what the operator would accept, or carry it out (§19 step 3).
+pub async fn accept_loss(
+    config: &rtk_broker::BrokerConfig,
+    restored: bool,
+    code: &str,
+) -> std::result::Result<(), rtk_broker::BrokerError> {
+    let report =
+        rtk_broker::accept_loss(config, restored, (!code.is_empty()).then_some(code)).await?;
+    if let Some(code) = &report.acceptance {
+        println!(
+            "{}\nNothing has changed yet. To accept this, repeat the command with --accept-loss {code}",
+            report.loss()
+        );
+        return Ok(());
+    }
+    if report.mode == rtk_broker::ServingMode::Serving {
+        println!(
+            "This is the server now. Start it as usual, and repeat what you removed, revoked or deleted after the copy was made."
+        );
+        return Ok(());
+    }
+    let mut reason = String::from(
+        "the journals show that something is missing, which nobody can accept. Fill them from a verified copy instead",
+    );
+    for (journal, scope, failure) in &report.failures {
+        reason.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
+    }
+    Err(rtk_broker::BrokerError::Config(reason))
 }
 
 /// The spaces that the backup is too old for, and what is possible with them.
@@ -712,6 +915,18 @@ async fn serve(dir: &Path) -> Result<()> {
             "this is a copy: `rtkd server resume` makes it the server",
         ));
     }
+    // Do not announce the previous daemon's socket as ready or start a broker beside it.
+    // The new daemon still takes and holds its own lock before opening the state.
+    if whole
+        && rtk_broker::place::hold_for_start(&layout.operator())
+            .await?
+            .is_none()
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the operator's daemon is still running: stop it before starting the server",
+        ));
+    }
     if whole && let Some(connection) = upkeep::follow_root(&layout)? {
         eprintln!(
             "The organization's root changed, and {} names the new one. Its fingerprint is now {}. Nobody may join with an earlier file any more: hand this one out, and tell the fingerprint over another channel.",
@@ -732,6 +947,10 @@ async fn serve(dir: &Path) -> Result<()> {
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    // Child::wait closes stdin before waiting. Keep the only writer ourselves, including
+    // when serving a copy, so EOF means the server really has gone away.
+    #[cfg(not(target_os = "linux"))]
+    let _broker_lifetime = broker.stdin.take();
     if !whole {
         eprintln!(
             "Only the broker of {} runs, without the operator's daemon: this directory is a copy. `rtkd server check` says more. Stop it with Ctrl-C.",
@@ -752,11 +971,13 @@ async fn serve(dir: &Path) -> Result<()> {
     // Left alone by a server that was killed, it would keep the next one from starting.
     #[cfg(target_os = "linux")]
     daemon.args(["--parent-pid", &std::process::id().to_string()]);
+    #[cfg(not(target_os = "linux"))]
+    daemon.arg("--parent-stdin");
     let mut daemon = daemon
         .stdin(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    {
+    let _daemon_lifetime = {
         use tokio::io::AsyncWriteExt;
         let mut seed = zeroize::Zeroizing::new([0_u8; 32]);
         rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut *seed);
@@ -765,7 +986,8 @@ async fn serve(dir: &Path) -> Result<()> {
             .take()
             .ok_or_else(|| Error::refused(Outcome::Failed, "daemon input"))?;
         input.write_all(&*seed).await?;
-    }
+        input
+    };
     let operator = layout.operator();
     // Whoever reads that they run types the next command, which needs the daemon's answer.
     let announced = async {
@@ -821,13 +1043,28 @@ async fn stop(child: &mut tokio::process::Child) {
     let _ = child.kill().await;
 }
 
+fn file_report(files: &rtk_broker::blob::FileRecovery) -> String {
+    let due = match files.deferred_until {
+        Some(at) if at.as_millis() == u64::MAX => "Cleanup deferred until the hold ends.".into(),
+        Some(at) => format!(
+            "Cleanup deferred through {}, subject to later holds.",
+            at.rfc3339()
+        ),
+        None => "No deferred cleanup.".into(),
+    };
+    format!(
+        "File recovery gap. Files withheld ({}). Missing files ({}). {due}",
+        files.withheld, files.missing
+    )
+}
+
 /// What the broker of a copy found in its journals, for the person who started it (§19).
 pub fn restored(report: &rtk_broker::RestoreReport, why: &rtk_broker::place::Copied) -> String {
     use rtk_broker::ServingMode;
     let mut text = format!("This is a copy of a broker: {why}.\n");
     text.push_str(match report.mode {
         ServingMode::Serving => {
-            return "The restored broker has complete journals and serves.".into();
+            return format!("The restored broker has complete journals and serves. {}", file_report(&report.files));
         }
         ServingMode::EvidenceGap => {
             "The restored broker delivers messages. It accepts no change of members or rights and no request with an effect outside, because its journals do not prove that nothing is missing:"
@@ -850,6 +1087,6 @@ pub fn restored(report: &rtk_broker::RestoreReport, why: &rtk_broker::place::Cop
         text.push('\n');
         text.push_str(server::WAY_BACK);
     }
-    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, set up a new server and invite them again.");
+    text.push_str("\nThis ends by itself at a start that finds both journals complete, which only journals in an independent store can show. With journals on this machine, stop this and accept what may be missing: `rtkd server resume` for a server, and `rtkd broker --config FILE --accept-loss` for any other broker. Or set up a new server and invite them again.");
     text
 }

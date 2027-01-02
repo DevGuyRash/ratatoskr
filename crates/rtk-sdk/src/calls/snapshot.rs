@@ -3,9 +3,7 @@
 use super::{CallPhone, CallSession, MODE, STATE, SpeakingPolicy, save, speaking_policy};
 use crate::{Result, endpoint::Ctx};
 use rtk_calls::machine::Call;
-use rtk_types::{
-    DeviceId, MessageRef, OperatingParty, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp,
-};
+use rtk_types::{DeviceId, MessageRef, Outcome, PrincipalId, SpaceId, ThreadId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,7 +23,7 @@ struct Standing {
     call: Call,
     forwarder: SocketAddr,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    forwarded_by: Option<OperatingParty>,
+    forwarded_by: Option<Box<rtk_calls::service::Logging>>,
     thread: ThreadId,
     muted: BTreeSet<DeviceId>,
     silenced: BTreeSet<PrincipalId>,
@@ -90,7 +88,13 @@ pub(crate) fn install(
         },
     )?;
     if let Some(standing) = state.call {
-        let devices: BTreeSet<DeviceId> = group.members.iter().map(|m| m.device).collect();
+        let members = crate::chain::placed(ctx.tx, space, &group.members)?;
+        let devices: BTreeSet<DeviceId> = members.iter().map(|m| m.device).collect();
+        if let Some(logging) = &standing.forwarded_by {
+            logging
+                .verify(standing.forwarder.ip())
+                .map_err(super::error)?;
+        }
         if standing.call.space() != space
             || standing.call.epoch() != group.epoch
             || standing.call.roster() != &devices
@@ -112,6 +116,7 @@ pub(crate) fn install(
                 recordings: standing.recordings,
                 phones: standing.phones,
                 checked: standing.checked,
+                own: None,
             },
         )?;
     }

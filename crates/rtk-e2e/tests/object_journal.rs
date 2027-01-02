@@ -295,7 +295,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .unwrap()
         .try_into()
         .unwrap();
-    let (witnessing, _witnesses) = journals::witnesses(&env, &seed, &heads).await;
+    let (witnessing, _witnesses) =
+        journals::witnesses(&env, "small.example/journals", &seed, &heads).await;
     std::fs::write(
         independent.path().join("witnessing.json"),
         serde_json::to_vec(&witnessing).unwrap(),
@@ -320,6 +321,22 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut laptop, &mut [&mut bob]).await;
+    use rtk_broker::wire::{NotifyDeclare, NotifyGet, NotifyRemove, NotifyRemoved, NotifyStatus};
+    let registration = rtk_types::RegistrationId::from_bytes(random16());
+    let declare = NotifyDeclare {
+        space,
+        registration,
+    };
+    let status = NotifyGet {
+        space,
+        registration,
+    };
+    open_or_refusal::<AuthorityAck>(&bob.call(&declare).await).unwrap();
+    assert!(
+        !open_or_refusal::<NotifyStatus>(&bob.call(&status).await)
+            .unwrap()
+            .removed
+    );
     let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let earlier = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let tablet: AuthorityAck = open_or_refusal(&laptop.call(&revoke(&tablet_id)).await).unwrap();
@@ -373,6 +390,14 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
     phone.close().await;
+    open_or_refusal::<NotifyRemoved>(
+        &bob.call(&NotifyRemove {
+            space,
+            registration,
+        })
+        .await,
+    )
+    .unwrap();
     let revocation = revoke(&phone_id);
     let first: AuthorityAck = open_or_refusal(&laptop.call(&revocation).await).unwrap();
     let attempted = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
@@ -517,6 +542,12 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     );
     let mut laptop = Client::connect(restored.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(restored.addr, &env.ca, &bob_id).await;
+    assert!(
+        open_or_refusal::<NotifyStatus>(&bob.call(&status).await)
+            .unwrap()
+            .removed
+    );
+    assert_eq!(refused(&bob.call(&declare).await), Outcome::PolicyDenied);
     let again: AuthorityAck = open_or_refusal(&laptop.call(&revocation).await).unwrap();
     assert!(again.deduplicated);
     assert_eq!(again.position, first.position);
@@ -1048,6 +1079,7 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     laptop.close().await;
     process.stop().await;
 
+    let first_config = config;
     // The second node: a disk and a seed of its own.
     let second = env.dir.path().join("second");
     broker_directory(&second);
@@ -1082,16 +1114,22 @@ async fn a_cluster_over_an_object_store_shares_one_key() {
     process.stop().await;
     std::fs::remove_file(second.join("journal.key")).unwrap();
     private_file(&second.join("journal.key"), key.as_bytes());
-    let process = Process::spawn(&config, None, false).await;
-    assert_eq!(process.mode, "Serving");
-    assert_eq!(
-        Client::establish(process.addr, &env.ca, &phone_id, Binding::Exporter)
-            .await
-            .err(),
-        Some(Outcome::PolicyDenied),
-        "the second node enforces what the first journaled"
+    // Both nodes probe the same prefixes. Each must independently enforce
+    // the removal, including on the node with a fresh primary.
+    let (first, second) = tokio::join!(
+        Process::spawn(&first_config, None, false),
+        Process::spawn(&config, None, false)
     );
-    process.stop().await;
+    for process in [first, second] {
+        assert_eq!(process.mode, "Serving");
+        assert_eq!(
+            Client::establish(process.addr, &env.ca, &phone_id, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::PolicyDenied),
+        );
+        process.stop().await;
+    }
 }
 
 /// Run `rtk-broker` with `args` to its end: whether it succeeded, and its standard error.

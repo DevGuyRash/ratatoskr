@@ -79,6 +79,7 @@ async fn only_the_current_committing_device_can_authenticate_a_claim() {
         .unwrap();
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: alice.principal,
             device: alice.device,
             removed_at: pki.now(),
@@ -491,6 +492,7 @@ impl Pair {
             retention_class: Default::default(),
             effect_class: None,
             idempotency_key: rtk_proto::IdempotencyKey([75; 16]),
+            file_commitment: None,
             content_commitment: rtk_crypto::ContentCommitment([0; 32]),
             policy_generation: info.policy_generation,
             capability_ref: None,
@@ -890,6 +892,15 @@ async fn incompatible_controls_stop_before_consent_and_before_add() {
         }
     );
     raw.supported.insert(controls);
+    // Its build doesn't know the platforms bridges go to. It may join, and is named before a bridge is
+    // attached that it would refuse (PRD §17.6, §23.4).
+    let platforms = rtk_types::capabilities::BRIDGE_PLATFORMS.parse().unwrap();
+    raw.supported.remove(&platforms);
+    let without = async || {
+        let without = alice.endpoint.members_without_platform(space, "slack");
+        without.await.unwrap()
+    };
+    assert!(without().await.is_empty());
     let pending = alice
         .endpoint
         .admit(raw.offer(&pki, invitation))
@@ -907,6 +918,7 @@ async fn incompatible_controls_stop_before_consent_and_before_add() {
             .len(),
         2
     );
+    assert_eq!(without().await, [raw.principal].into());
     client.close().await;
 }
 

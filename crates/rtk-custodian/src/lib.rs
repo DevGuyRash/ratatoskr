@@ -67,20 +67,33 @@
 
 mod accept;
 pub mod adapter;
+pub mod assurance;
 mod authority;
 mod authorize;
 pub mod backup;
+mod bridge;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 pub mod cell_guest;
 pub mod cells;
 mod commit;
 pub mod conformance;
+pub mod counter;
 mod custodian;
 mod delivery;
+mod designations;
+#[cfg(all(
+    any(feature = "adapter-pkcs11", feature = "remote-custodian"),
+    target_os = "linux"
+))]
+pub mod device;
+mod dpop;
+pub use designations::Designations;
 mod entropy;
 mod envelope;
 mod error;
+mod evidence;
 mod feed;
+pub mod follow;
 mod grant;
 #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
 mod hypervisor;
@@ -92,7 +105,9 @@ pub mod model;
 mod named;
 mod net;
 pub mod pair;
+mod server_keys;
 pub use model::ModelReservation;
+mod probe;
 pub mod protocol;
 mod remote_config;
 pub use remote_config::{Ownership, Placement, REMOTE, RemoteConfig, host_mark};
@@ -107,23 +122,30 @@ pub mod serve;
 pub mod settle;
 #[cfg(feature = "egress-proxy")]
 pub mod sidecar;
+#[cfg(feature = "test-support")]
+pub mod spend_register;
+#[cfg(not(feature = "test-support"))]
+mod spend_register;
 mod state;
 mod store;
 #[cfg(feature = "postgres")]
 mod store_pg;
 mod twin;
+#[cfg(feature = "test-support")]
+mod use_trace;
 mod usepath;
 mod value;
 pub mod verifier;
 
+pub use bridge::ServedBridge;
 pub use cells::{CellBackend, TCellStatus};
-pub use conformance::{ConformanceInput, ConformanceStatement};
+pub use conformance::{CONFINEMENT, ConformanceInput, ConformanceStatement};
 pub use custodian::{Custodian, CustodianConfig};
 pub use envelope::{LeakGrant, PolicyBundle};
 pub use error::{Error, Result};
 pub use lifecycle::Explanation;
 pub use named::{KeyEvidence, KeyPins};
-pub use net::NetworkConfig;
+pub use net::{NetworkConfig, note_closed_port};
 pub use rotation::KeyRotation;
 pub use state::{CellAttestationRecord, CellKind, LedgerEvent, LedgerScope, UseLedgerEntry};
 pub use store::StoreConfig;

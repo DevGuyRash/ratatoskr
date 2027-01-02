@@ -54,7 +54,7 @@ Model as an `Actor` enum with, per variant, "trusted for" and "not trusted for /
 
 | Actor | Trusted for | Not trusted for; how misbehavior surfaces |
 |---|---|---|
-| **Broker / host operator** | Availability. Ordering of each space's MLS handshake and application messages. Enforcing header-level policy. Storing ciphertext. | Reading sealed content. Forging messages. Deciding admission (endpoints validate admission themselves, §4.3). Serving code to native clients (it has **no update channel**, §7.8). Honest deletion (§8). Honest statements about its own logging (§3.8). Withholding and equivocation are **verified**, not prevented (§7.7). |
+| **Broker / host operator** | Availability. Ordering of each space's MLS handshake and application messages. Enforcing header policy and file lifetimes (§7.9). Storing ciphertext. | Reading sealed content. Forging messages. Deciding admission (endpoints validate admission themselves, §4.3). Serving code to native clients (it has **no update channel**, §7.8). Honest deletion (§8). Honest statements about its own logging (§3.8). Withholding and equivocation are **verified**, not prevented (§7.7). |
 | **Identity authority** (logically separate from the broker; may be run by the org) | Issuing and revoking principal credentials. Publishing role definitions. Operating the key-transparency (KT) log, and the status monitor for external keys (§4.11). | Adding devices to a **human** principal's device set; that requires one of the principal's own devices or its recovery signer (§4.3). Exception: for **org-managed agents** the org's enrollment service *is* the admission authority, and that is disclosed (§4.2). Misbehavior detected through witnessed KT (§7.6). |
 | **Admission authority** (per space) | Deciding who may join: members holding `invite` or `admit`, an admission agent, or org policy. | Host confidentiality depends on this authority being one the host operator cannot satisfy (§3.4 path 2). |
 | **Controller** (operator authority of an agent/service, or the human for a human principal) | Signing consent loosening, manifest replacement, and controller-set changes with **controller keys** separate from the agent's device keys (§12.9). A controller-set change needs the set's **change threshold**, or **one signature plus an unvetoed objection window**. | A compromised or malicious controller defeats the principal's consent by design. Controller/agent separation is enforced only in the deployment classes §12.9 lists. A principal whose controller set has a **single key** can be taken over permanently by whoever obtains that key, and **its card says so in those words** (§12.9). |
@@ -97,7 +97,7 @@ Model as an `Actor` enum with, per variant, "trusted for" and "not trusted for /
 1. The space ID.
 2. The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).
 3. Recipients and timestamps, the thread ID, each message's audience and wake targets. Audience expansions and subscription changes are visible as such.
-4. Sizes, padded to the space's size buckets.
+4. Message sizes, padded to the space's size buckets.
 5. The message kind and operation class, including that a message carries a sealed secret (`kind: secret`) or a register write (`kind: state`), including the reservation writes of a sequenced secret budget (§7.11).
 6. Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.
 7. The requested wake level and the level the broker granted.
@@ -110,10 +110,12 @@ Model as an `Actor` enum with, per variant, "trusted for" and "not trusted for /
 14. For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables it, speaking activity (§6.14).
 15. Any consent rule a principal chose to have the broker enforce (§12.9).
 16. Connection IP addresses and session timing, **except** for unauthenticated reads made through an oblivious relay (§5).
+17. File presence at every hop, including couriers. Only the designated sequencer reads the submitted grouping and terms, including rejected submissions it opens. It can correlate uploader, sender, audience, thread and reuse. Timing and sizes may still reveal relationships.
+18. Storage and transfer terminators see ciphertext references, sizes, chunk counts, timing and any exposed device, space, purpose or deadline. A fetch does not prove reading. Successors receive live obligations. Operators can combine roles and see accessible replicas and readable backups.
 
 Push providers (APNs, FCM) see that a ping was sent to a device, and when.
 
-`HostInvisible` (must never reach the broker in plaintext): message bodies; operation arguments; attachments; thread titles; reply references; mentions; the targets of locators (§6.12); register names and values; secret values, their use policies and their budgets; call media; consent manifests (other than the broker-enforced subset); members' egress declarations (sealed control messages); payloads of egress webhooks and notify notices sent by endpoints; sealed outcome details of attempts; any field inside the encrypted envelope.
+`HostInvisible` (must never reach the broker in plaintext): message bodies; operation arguments; attachment plaintext, keys, names and media types; thread titles; reply references; mentions; the targets of locators (§6.12); register names and values; secret values, their use policies and their budgets; call media; consent manifests (other than the broker-enforced subset); members' egress declarations (sealed control messages); payloads of egress webhooks and notify notices sent by endpoints; sealed outcome details of attempts; sealed fields except values independently disclosed above (including file references and terms).
 
 `HostCapabilities` (threat-model inputs for the harness, §21.2): withhold or delay delivery, or refuse service; reorder messages before they are sequenced; equivocate (show different members different histories), which is also the one way a host can make two custodians both spend the last use of a sequenced secret budget, and it is detected the same way (§7.11); generate network traffic, content-free push pings, and forged ping webhooks; correlate metadata over time; serve malicious code to host-trusting sessions; read content whenever it also controls one of the plaintext paths in §3.4.
 
@@ -195,7 +197,7 @@ Model as a static `GuaranteeId` table, each with assurance level, scope, issuer/
 | Authority journal | enforced-conditional on the independent store | An authority event is committed exactly when durable in the independent authority journal; the primary store is derived from it; a crash or restore can neither lose a committed revocation nor apply an uncommitted one (§19). |
 | Receipts | issuer-labeled | Each receipt names who issued it and what that issuer observed. No receipt implies another (§9.2). |
 | Budgets (cost, §14.3) | enforced-conditional / advisory | Enforced-conditional with controlled credentials; advisory with **no bound** with uncontrolled credentials. |
-| Burn and expiry | see §8 | Burn = compliant deletion, signed deletion claims, and cryptographic erasure conditional on all key copies destroyed. **Never** deletion provable against a hostile host. Managed-quote deletion converges for compliant endpoints that sync the burn feed, and is bounded by a staleness window otherwise (§8.5), within §3.9's bound. |
+| Burn and expiry | see §8 | Burn = compliant deletion, signed deletion claims, and cryptographic erasure conditional on all key copies destroyed, including recoverable file keys. **Never** deletion provable against a hostile host. Managed-quote deletion converges for compliant endpoints that sync the burn feed, and is bounded by a staleness window otherwise (§8.5), within §3.9's bound. |
 | Exposure | enforced for creation; advisory for completeness | Every link, webhook, bridge delivery, notify notice, and gateway read Ratatoskr creates is declared and recorded before it takes effect. Cannot record a copy a member makes by other means (§7.10). |
 | Human ceremonies | enforced-conditional on a ceremony channel | A decision that needs a human is complete only when confirmed on a channel the agent cannot drive; otherwise the dependent guarantee is unavailable (§20.1). |
 | Wake | see §11 | Endpoints enforce semantic dispatch. The broker can suppress, delay, downgrade (visibly), and generate content-free traffic. |
@@ -227,6 +229,7 @@ Each is an instance of one of the four paths or is metadata. Model as a `Deliber
 | Thread ID in the header (§6.3) | Which messages belong together; per-thread activity | The host | Metadata | Always |
 | Audience expansion, subscription changes, burn notices (§6.8, §8.5) | Who was added to a delivery; which messages burned | The host | Metadata | Always |
 | Broker-enforced consent rule (§12.9) | Whom the principal blocks, allows, or limits | The host | Metadata | Off; opt-in per rule |
+| Files (§7.9) | Presence, transfers, grouping and reuse by role (§3.3) | Declared operators | Sensitive metadata | Show on the label before send and on change |
 | Gateway delegate (§17.4) | Everything the gateway reads for its delegates | Gateway operator and the delegate's own fetch and model services | Path 4 | Declared |
 
 **Excluded by design:** any link level that serves plaintext from the host, and any link whose credential travels in the URL path (§13.5).
@@ -237,6 +240,7 @@ Signed by every broker. Fields:
 - operator identity and jurisdiction;
 - retention for each metadata category: connection IP addresses, session logs, the audit log, delivery records, link and webhook logs, join requests, call metadata;
 - backup retention *B* (§19);
+- file sequencing, storage, transfer and recovery operators, finite limits and clock origins for drafts, cards, transfer records, instruction transport, key validity and retirement, association lifetime (including indefinite uses), backup exposure and maximum cleanup delay from release with availability assumptions and overrun reporting;
 - storage encryption used (§19);
 - role flags: whether the operator is a release signer, an enrollment service, a KT witness, or the operator of any proxy, custodian, gateway, bridge, oblivious relay, OPAQUE server, or media forwarder;
 - policy for legal demands;
@@ -462,6 +466,10 @@ Non-transitions: link expiry, link revocation, policy change — mark persists.
 | V quorum | 1 operator-run V (documented bootstrap exception: dependent guarantee unavailable and labeled until independent quorum or hardware counter present) | > half of independent Vs (k_ind > n_ind/2, n_ind ≥ 1), or hardware monotonic counter outside the operator's control | Q_L against the operator; commit ordering and anchor integrity (§7.11) |
 | `Q_L` (lineage lifetime cap on charged-channel bits) | L_ℓ: 48 bits for Tier H at M = 80; H_ℓ − M for Tier M; 0 for Tier L | ≤ L_ℓ, hence ≤ 48 and ≤ H_ℓ − M; never rises | ≤ Q_L bits per live lineage via charged channels; per-lineage recovery ≤ 2^(Q_L − H_ℓ) ≤ 2^−M; slot recovery Σ_live 2^(spent − H) ≤ 2^(1−M) with the `unevidenced-live-values-per-slot` row; holds against the operator only under the V-quorum row and only while no registered H falls below spent_ℓ + M |
 | Lifetime of authority minted through the gate (where issuer supports expiry) | 24 hours | ≤ 7 days | Lifetime of orphaned or misclassified gate-minted authority (§7.11) |
+| Files per message | 64 | fixed | Instruction padding (§7.9) |
+| Permitted transit of a file-use instruction | 7 days | fixed | Sequencer key retirement |
+| Draft lifetime from first byte | 14 days | never shorter than permitted transit | Delayed sends |
+| Time from release to chunk removal | 24 hours | at most 24 hours | Active storage (§7.9) |
 
 Glossary formula (Appendix B): Q_L ≤ L_ℓ = max(0, min(48, H_ℓ − M)), H_ℓ = lowest H of any version ever registered to ℓ.
 
@@ -497,7 +505,7 @@ Vision (§1)
 Principles (§2)
 13. P1: every guarantee states scope, issuer, failure mode, and label; no mechanism is presented as the guarantee it supports. In particular the product never claims: MLS decides admission; a signature makes a header truthful or attributes human/operator/model causation; fencing makes an external API transactional; a deletion receipt proves deletion; a digest is confidentiality; a registration is continuing authorization; an authenticated history is evidence of current deletion state; a passing simulator establishes properties outside its model; keeping a value out of context keeps it secret from an extracting agent (only some use classes do); a machine-reachable typed result is a human-understood decision.
 14. P2: cryptographic membership (the set of MLS devices that hold group keys; MLS enforces it) and plaintext exposure are tracked as separate inventories. Plaintext exposure covers every party that receives plaintext: members' model providers, credential proxies, secret custodians and the destinations of secret uses, endpoint extensions, delegates, projection recipients, bridges and the platforms behind them, gateways and the fetch or model services their delegates use, link holders, webhook sinks, moderators receiving reports, and backups. Members *declare* it, and the product presents it as declared, not verified (§7.5).
-15. P3: the host is trusted for availability, ordering, and header-level policy, and for nothing about content. The host can delay, drop, reorder, withhold, equivocate, and generate traffic; it cannot forge signed content; it cannot read sealed content unless one of the §3.4 paths is open; withholding and equivocation are detected (§7.7), not prevented.
+15. P3: the host is trusted for availability, ordering, and header policy and file lifetimes (§7.9), and for nothing about content. The host can delay, drop, reorder, withhold, equivocate, and generate traffic; it cannot forge signed content; it cannot read sealed content unless one of the §3.4 paths is open; withholding and equivocation are detected (§7.7), not prevented.
 16. P4: Ratatoskr writes no cryptographic primitives, no group key agreement, and no original security protocol unless built on a published, analyzed construction and independently reviewed (§22.3). Capability tokens, franking, key transparency, archive encryption, link boxes, locators, secret custody, bound-use adapters, secret budgets, key-material bindings, device admission, recovery, controller-set changes, the authority-journal commit protocol, and the attempt-journal commitment all count as security protocols, **even when they are assembled from adopted primitives**.
 16a. P4: Ratatoskr writes its own protocol, broker, policy engine, storage layer, and tooling (it builds the platform and adopts security components).
 17. P5: every protocol decision (sequencing, claims, ledger, burn, wake, authorization, consent evaluation, register resolution, retry scheduling, secret budgets) runs on an injectable scheduler, clock, randomness source, and I/O layer, and can be replayed from recorded external outcomes; code outside the deterministic domain (§15.4) is tested, not replayed.
@@ -508,7 +516,7 @@ Principles (§2)
 22. P9: registrations that reach sinks outside Ratatoskr declare their external effect scope and are approved as external effects (§17.3).
 23. P10: any check whose purpose is preventing harm runs before the affected action at a boundary Ratatoskr controls; reports, franking, audit, reputation, and output scrubbing are labeled detection or accountability, never prevention.
 24. P11: consent only narrows; only roles, grants, and capability tokens give rights; safety and governance controls sit outside consent and a principal's recourse against them is to leave.
-25. P12: anything carrying content or metadata outside the MLS group requires an explicit act by a principal holding a named right, appears in the space's declared destinations, has an expiry, and is recorded in the disclosure ledger **before** it happens; this includes notifications.
+25. P12: apart from required file metadata authorized by a send or transfer (§7.9), anything carrying content or metadata outside the MLS group requires an explicit act by a principal holding a named right, appears in the space's declared destinations, has an expiry, and is recorded in the disclosure ledger **before** it happens; this includes notifications.
 25a. P12: a notice that says only that something happened is metadata, and it is ledgered like any other exposure (§17.6).
 26. P12: revocation stops future exposure and never recalls past exposure; expiry never erases the record of it.
 27. P13: the record that an external effect was attempted is held to the same restoration standard as a revocation record, both committed by the same journal-first protocol.
@@ -642,7 +650,8 @@ Labels and paths
 - **AT-23 Operator statement.** Given a broker statement, When the operator edits retention, Then the change appears in the release transparency log and a monitoring client surfaces it; When the statement declares the host operates a bridge used by a space, Then that space's label drops; When a statement claims nothing about a declarationless gateway, Then the gateway is still host-operated (statement cannot raise a label).
 
 Host view
-- **AT-24 Host canary scan.** Given messages, operation arguments, attachments, thread titles, replies, mentions, locator targets, register names/values, secret values, use policies, budgets, consent manifests (non-broker-enforced), egress declarations, egress webhook and notify payloads, and sealed attempt outcome details all seeded with unique canaries, When the broker's database (SQLite and PostgreSQL), logs, and annotations are scanned, Then no canary appears.
+- **AT-24 Host canary scan.** Given messages, operation arguments, attachment plaintext, keys, names and media types, thread titles, replies, mentions, locator targets, register names/values, secret values, use policies, budgets, consent manifests (non-broker-enforced), egress declarations, egress webhook and notify payloads, and sealed attempt outcome details all seeded with unique canaries, When the broker's database (SQLite and PostgreSQL), logs, headers and annotations are scanned, Then no canary appears.
+- **AT-24a File metadata.** Inspect a sealed send, a rejection and a reuse. Verify the declared observations per role and combined. Neither public metadata nor transit reveals a readable grouping, reusable reference, count or individual end from the submission. No association enters logs, tombstones, journal mirrors, the disclosure ledger or diagnostics. Verify rejection discards it, live state forgets it after enforcement and backups age out within *B*.
 - **AT-25 Padding.** Given messages of varied lengths, Then broker-observed sizes are only bucket values.
 - **AT-26 Withholding detected.** Given a hostile host that withholds one message, When a later message or checkpoint arrives, Then the recipient detects the gap (completeness: verified); a withheld final message is detected only at the next checkpoint exchange.
 - **AT-27 Equivocation on sequenced budget.** Given a sequenced secret budget with one use left and a host that equivocates to two custodians, Then the double spend is detected (two winning reservations for the same slot → `contradicted`).
@@ -673,7 +682,7 @@ Bounds
 
 Spaces and exposure defaults
 - **AT-46 Direct-space lock.** Given a direct space, When any member commits a device of a third principal or a bridge, Then every compliant endpoint rejects the commit.
-- **AT-47 Paste.** Given a paste, Then the broker receives only ciphertext and fetch metadata (the fragment key never reaches the broker), retrieval succeeds once and then fails, and the creator's disclosure ledger has the entry naming the creator.
+- **AT-47 Paste.** Given a paste, Then for the paste box the broker receives only ciphertext and fetch metadata (the fragment key never reaches the broker), retrieval succeeds once and then fails, and the creator's disclosure ledger has the entry naming the creator.
 - **AT-48 Defaults off.** Given a fresh space, Then no egress webhook, bridge, notify registration, OPAQUE retrieval, broker-enforced consent rule, or shortener is active; enabling an egress webhook without `webhook:register:egress` or without approval is refused; attaching a bridge without `bridge:attach`, approval, or an author's opt-in does not mirror that author's messages.
 - **AT-49 Speaking activity.** Given a call in a host-confidential space, Then the forwarder receives no speaking-activity signal.
 - **AT-50 Non-discoverability.** Given an unknown space ID and a private existing space ID, When a non-member queries each, Then the responses are identical.
@@ -685,7 +694,7 @@ Controller and evidence
 
 Added by completeness review
 - **AT-54 Host-served integrity does not upgrade trust (path 3).** Given a web client served from a host origin whose page carries valid Subresource Integrity attributes and displays a build hash matching a signed release, When its session is linked, Then its certificate is still `client-class: host-trusting`, it is still rejected from host-confidential spaces, and it still shows the on-screen trust notice before first sealed I/O.
-- **AT-55 Operator-statement assurance split (§3.8).** Given a space label, When `rtk explain` renders the operator statement, Then the host's retention promises are presented as advisory and "statement changed at ⟨time⟩" is presented as verified through the release transparency log; a client that does not monitor the log does not present the change as verified.
+- **AT-55 Operator-statement assurance split (§3.8).** Given a space label, When `rtk explain` renders the operator statement, Then the host's retention promises are presented as advisory and "statement changed at ⟨time⟩" is presented as verified through the release transparency log; a client that does not monitor the log does not present the change as verified. Verify the file operators and limits before sending and after a change.
 - **AT-56 Secrets claims never merged (§3.6).** Given a secret handle for each use class (veiled, mediated key-bound, twin-gated bearer read, bearer write or twinless read, pass-through), When its handle and card are rendered (`rtk --json` and `rtk explain`), Then containment, opacity (with its class-specific assurance), use policy and pinning, and budgets appear as four separate claims, and pass-through is shown as opacity **not provided** (reveal-equivalent), never as contained-therefore-opaque.
 
 ## 8. Gated / unavailable in this build

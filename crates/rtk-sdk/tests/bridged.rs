@@ -226,6 +226,32 @@ where
                 .replied_to,
             !linked
         );
+        // What a bridge vouches for is one step above `external`, and so is what a member makes of
+        // it (PRD §14.8).
+        let floor = rtk_proto::TrustFloor::BridgeAsserted;
+        assert_eq!(
+            bob.endpoint.body(reply).await.unwrap().lineage.trust_floor,
+            floor
+        );
+        let mut made = rtk_sdk::Compose::new(
+            space,
+            info.main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: "what they answered".into(),
+                supersedes: None,
+            }),
+        );
+        made.derived_from.insert(reply);
+        let sent = bob.endpoint.send(made).await.unwrap();
+        b.wait_accepted(sent, WAIT).await.unwrap();
+        let made = bob.endpoint.sent_ref(sent).await.unwrap();
+        common::eventually(&bridge.endpoint, || async {
+            bridge.endpoint.inbox_entry(made).await.unwrap().is_some()
+        })
+        .await;
+        let read = bridge.endpoint.body(made).await.unwrap();
+        assert_eq!(read.lineage.trust_floor, floor);
+        assert!(read.lineage.derived_from.contains(&reply));
     }
     let next = bridge
         .endpoint

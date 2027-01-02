@@ -4,9 +4,13 @@ use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Record a rollback floor with the sequencer of just one space (§4.6, §18.4).
+/// This does not replace the signed device registration held at home.
+pub const OBSERVE_SPACE: &str = "endpoint.space-generation";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -49,6 +53,30 @@ impl Statement for StartupEvidence {
     }
 }
 
+/// The same two durable observations for startup and a disconnected ballot.
+pub(crate) async fn observed_generation<T: ApplyTxn>(
+    tx: &mut T,
+    device: DeviceId,
+) -> BrokerResult<(Option<u64>, Option<u64>)> {
+    let registered = tx
+        .get(crate::wire::state_key(
+            "sdk-device-state",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
+        .transpose()?;
+    let sent: Option<u64> = tx
+        .get(crate::wire::state_key(
+            "sdk-device-generation",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()?;
+    Ok((registered.map(|state| state.statement.generation), sent))
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -62,6 +90,25 @@ where
     if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
+    if frame.op == REJOIN_POINT {
+        return rejoin_point(shared, caller, frame).await;
+    }
+    if frame.op == OBSERVE_SPACE {
+        let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
+        let state = signed.verify(&caller.key)?;
+        let [(space, _)] = state.epochs.as_slice() else {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        };
+        if state.device != caller.device {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        crate::session::member_of(shared, caller, *space).await?;
+        observe(shared, caller, state.generation).await?;
+        return Ok(Frame {
+            body: rtk_codec::to_vec(&())?,
+            ..frame.clone()
+        });
+    }
     if frame.op == "endpoint.checkpoint" {
         return exchange(shared, caller, frame).await;
     }
@@ -69,7 +116,7 @@ where
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
     let guard = lock.lock().await;
-    let body = if matches!(frame.op.as_str(), "endpoint.register" | "gateway.register") {
+    let body = if frame.op == "endpoint.register" {
         let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
         let state = signed.verify(&caller.key)?;
         if state.device != caller.device || state.epochs.len() > 1024 {
@@ -111,21 +158,9 @@ where
             .primary
             .begin_apply(JournalKind::Authority, scope, None)
             .await?;
-        let registered = tx
-            .get(state_key)
-            .await?
-            .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
-            .transpose()?;
-        let sent: Option<u64> = tx
-            .get(crate::wire::state_key(
-                "sdk-device-generation",
-                caller.device.as_bytes(),
-            ))
-            .await?
-            .map(|bytes| crate::wire::decode(&bytes))
-            .transpose()?;
+        let (registered, sent) = observed_generation(&mut tx, caller.device).await?;
         let generation = match registered {
-            Some(prior) => prior.statement.generation.max(sent.unwrap_or(0)),
+            Some(prior) => prior.max(sent.unwrap_or(0)),
             None if local.epochs.is_empty() && local.generation == 0 => sent.unwrap_or(0),
             // A device registers with its home broker alone. A peer's device is told what it sent
             // here, which is all this broker knows of it (§18.1).
@@ -216,10 +251,8 @@ where
 /// stay it is in: it learns of its end from the log, which it reads only after this comparison, and
 /// takes up the next stay after that.
 ///
-/// Only receipts for messages move the cursor. A copy that is older by nothing but commits it had
-/// received therefore passes for a device that was off, and reads them again. It sent nothing under
-/// the newer state, so it repeats no key. A commit the device made itself counts as sent: its
-/// generation is recorded, and finds the copy out.
+/// Message receipts move the cursor. The separate signed device generation
+/// covers commits the device received as well as those it made itself.
 async fn observe_epoch<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
@@ -244,7 +277,7 @@ where
     };
     // Startup precedes reading the commit that confirms a rotation. Match the
     // space reader's keys for both the current stay and a stay that ended.
-    let device = caller.device;
+    let device = roster.slot(caller.principal, caller.device);
     let matches = |entry: &crate::wire::RosterEntry| {
         entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
     };
@@ -369,13 +402,14 @@ where
     let query = signed.verify(&caller.key)?;
     let current = query.current.verify(&caller.key)?;
     let space = current.space;
-    let members = roster(shared, space).await?.members;
+    let roster = roster(shared, space).await?;
+    let members = &roster.members;
     let other = query.recipient;
     if current.device != caller.device
         || current.observer != caller.device
         || other == caller.device
-        || !members
-            .get(&caller.device)
+        || !roster
+            .member(caller.principal, caller.device)
             .is_some_and(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
     {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
@@ -409,6 +443,134 @@ where
         .await?;
     Ok(Frame {
         body: answer.unwrap_or_default(),
+        ..frame.clone()
+    })
+}
+
+/// A member publishes its signed public tree or asks for the current epoch (§4.6).
+pub const REJOIN_POINT: &str = "endpoint.rejoin-point";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct RejoinQuery {
+    pub space: SpaceId,
+    pub point: Option<Signed<rtk_proto::RejoinPoint>>,
+}
+impl Statement for RejoinQuery {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.rejoin-query", KeyClass::Device)
+    }
+}
+
+/// Like the generation exchange, this cache grants no rights. Check the current
+/// roster on reads as well as writes. Each member can overwrite only its own copy.
+async fn rejoin_point<P, J>(
+    shared: &Shared<P, J>,
+    caller: &crate::Caller,
+    frame: &Frame,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let signed: Signed<RejoinQuery> = crate::wire::decode(&frame.body)?;
+    let query = signed.verify(&caller.key)?;
+    let space = query.space;
+    let roster = roster(shared, space).await?;
+    let member = roster
+        .member(caller.principal, caller.device)
+        .filter(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
+        .ok_or_else(BrokerError::not_found)?;
+    let policy = shared
+        .journals
+        .authority_state(Scope::Space(space), crate::journal::policy_key())
+        .await?
+        .ok_or_else(BrokerError::not_found)?;
+    if !crate::wire::decode::<crate::policy::SpacePolicy>(&policy)?.external_rejoin {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    let key = |device: DeviceId| {
+        crate::wire::state_key(
+            "public-rejoin-point",
+            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+        )
+    };
+    let primary = &shared.journals.primary;
+    let epoch = roster.epoch;
+    let body = if let Some(point) = &query.point {
+        let report = point.verify(&caller.key)?;
+        let mut seen = std::collections::BTreeSet::new();
+        if report.space != space
+            || report.epoch != epoch
+            || report.certificate != member.certificate.statement
+            || report.members.len() != roster.members.len()
+            || !report.members.iter().all(|m| {
+                seen.insert((m.principal, m.device))
+                    && roster
+                        .member(m.principal, m.device)
+                        .is_some_and(|held| held.certificate.statement == *m)
+            })
+        {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Admission,
+                "rejoin checkpoint differs from sequenced membership",
+                space,
+                epoch
+            );
+            return Err(BrokerError::refused(Outcome::EpochStale));
+        }
+        let scope = Scope::Principal(caller.principal);
+        let lock = shared.scope_lock(scope);
+        let _guard = lock.lock().await;
+        let mut tx = primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        tx.put(key(caller.device), rtk_codec::to_vec(point)?)
+            .await?;
+        tx.commit().await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "stored public rejoin checkpoint",
+            space,
+            epoch
+        );
+        rtk_codec::to_vec(&())?
+    } else {
+        let mut found = None;
+        // Prefer the returning device's own signed copy, then peers who
+        // joined earliest and are most likely to be in its saved roster.
+        let mut peers: Vec<_> = roster.members.iter().collect();
+        peers.sort_by_key(|(_, peer)| {
+            (
+                peer.principal != caller.principal
+                    || peer.certificate.statement.device != caller.device,
+                peer.joined_at,
+            )
+        });
+        for (_, peer) in peers {
+            if let Some(bytes) = primary
+                .state(
+                    JournalKind::Authority,
+                    Scope::Principal(peer.principal),
+                    key(peer.certificate.statement.device),
+                )
+                .await?
+            {
+                let point: Signed<rtk_proto::RejoinPoint> = crate::wire::decode(&bytes)?;
+                if point.statement.epoch == epoch
+                    && point.statement.space == space
+                    && point.statement.certificate == peer.certificate.statement
+                {
+                    found = Some(point);
+                    break;
+                }
+            }
+        }
+        rtk_codec::to_vec(&(epoch, found))?
+    };
+    Ok(Frame {
+        body,
         ..frame.clone()
     })
 }

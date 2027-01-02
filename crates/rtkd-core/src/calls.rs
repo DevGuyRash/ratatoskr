@@ -32,11 +32,9 @@ use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
 };
-use rtk_types::{
-    DeviceId, DurationMs, HasOutcome, MessageRef, OperatingParty, Outcome, SpaceId, Timestamp,
-};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use serde_json::Value;
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -120,10 +118,74 @@ enum Then {
     Recorded,
 }
 
+fn route(request: &Request) -> Option<SpaceId> {
+    Some(match request {
+        Request::CallStart(v) => v.space,
+        Request::CallSetSpeakingMode(v) => v.space,
+        Request::CallJoin(v) => v.announcement.space,
+        Request::CallLeave(v) => v.announcement.space,
+        Request::CallEnd(v) => v.announcement.space,
+        Request::CallMute(v) => v.announcement.space,
+        Request::CallRecord(v) => v.announcement.space,
+        Request::CallMediaStatus(v) => v.announcement.space,
+        Request::CallAudioWrite(v) => v.announcement.space,
+        Request::CallAudioRead(v) => v.announcement.space,
+        Request::CallVideoWrite(v) => v.announcement.space,
+        Request::CallVideoRead(v) => v.announcement.space,
+        Request::CallSpeechRead(v) => v.announcement.space,
+        _ => return None,
+    })
+}
+
 struct Envelope {
+    space: Option<SpaceId>,
     op: OperationId,
     act: Act,
     response: oneshot::Sender<Result<Turn>>,
+    /// Present on the first turn of a start. Covers the gap between turns too.
+    caller: Option<oneshot::Receiver<()>>,
+}
+
+impl Act {
+    fn settling_start(&self) -> bool {
+        matches!(
+            self,
+            Self::Settled {
+                then: Then::Started(_),
+                ..
+            }
+        )
+    }
+}
+
+impl Envelope {
+    async fn run(self, worker: Arc<Mutex<Worker>>) {
+        let mut active = worker.lock().await;
+        if self.op == OperationId::CallStart && self.response.is_closed() && self.caller.is_some() {
+            return;
+        }
+        let turn = active.turn(self.op, self.act, &self.response).await;
+        active.update_pending();
+        drop(active);
+
+        // The caller needs this same worker for the second turn. Watch for
+        // cancellation across both turns without holding the space lock.
+        let started = match &turn {
+            Ok(Turn::Wait {
+                id,
+                then: Then::Started(space),
+            }) => Some((*space, *id)),
+            _ => None,
+        };
+        let _ = self.response.send(turn);
+        if let (Some(caller), Some((space, id))) = (self.caller, started)
+            && caller.await.is_err()
+        {
+            let mut active = worker.lock().await;
+            active.lost_caller(space, id).await;
+            active.update_pending();
+        }
+    }
 }
 
 /// The endpoint owns the actor, its bounded queue, and every component it starts.
@@ -145,39 +207,75 @@ impl CallDriver {
         let (sender, mut requests) = mpsc::channel::<Envelope>(16);
         let (stop, mut stopped) = watch::channel(false);
         let mut changes = runtime.endpoint().changes();
-        let mut worker = Worker {
-            recording_root: runtime.state_directory().join("call-recordings"),
-            runtime: runtime.clone(),
-            config,
-            directory,
-            starting: BTreeMap::new(),
-            calls: BTreeMap::new(),
+        let local = runtime.clone();
+        let pending = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let make_worker = move |space| {
+            Arc::new(Mutex::new(Worker {
+                space,
+                pending: pending.clone(),
+                recording_root: local.state_directory().join("call-recordings"),
+                runtime: local.clone(),
+                config: config.clone(),
+                directory: directory.clone(),
+                starting: BTreeMap::new(),
+                calls: BTreeMap::new(),
+            }))
         };
         let mut tasks = JoinSet::new();
+        let endpoint = runtime.clone();
         tasks.spawn(async move {
-            // What the daemon left behind when it last went away is settled first.
+            // Serialize commands and reconciliation within one space only. A distant
+            // forwarder must not hold up playback, mute or discovery in another call.
+            let mut workers = BTreeMap::new();
+            let mut jobs = JoinSet::new();
             let mut watchdog = tokio::time::interval(WATCHDOG);
             watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
-                    request = requests.recv() => match request {
-                        Some(request) => {
-                            let turn = worker.turn(request.op, request.act).await;
-                            let _ = request.response.send(turn);
+                    Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                    request = requests.recv() => {
+                        let Some(request) = request else { break };
+                        let worker = workers.entry(request.space).or_insert_with(|| make_worker(request.space));
+                        // A queued start already owns a place until its caller takes the answer.
+                        if !request.act.settling_start() && (Arc::strong_count(worker) > 16 || jobs.len() >= 256) {
+                            let _ = request.response.send(Err(Error::refused(Outcome::Overloaded, "call queue")));
+                            continue;
                         }
-                        None => break,
-                    },
+                        jobs.spawn(request.run(worker.clone()));
+                        continue;
+                    }
                     changed = changes.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                        worker.sync().await;
                     }
-                    _ = watchdog.tick() => worker.sync().await,
+                    _ = watchdog.tick() => {}
+                }
+                workers.retain(|_, worker| Arc::strong_count(worker) > 1 ||
+                    worker.try_lock().map_or(true, |w| !w.starting.is_empty() || !w.calls.is_empty()));
+                if let Ok(sessions) = endpoint.endpoint().call_sessions().await {
+                    for (space, state) in sessions {
+                        if state.is_ok_and(|s| s.call.is_active() &&
+                            (s.is_owner() || s.own_stream().is_some())) {
+                            workers.entry(Some(space)).or_insert_with(|| make_worker(Some(space)));
+                        }
+                    }
+                }
+                for (space, worker) in &workers {
+                    if space.is_some() && let Ok(mut ready) = worker.clone().try_lock_owned() {
+                        jobs.spawn(async move { ready.sync().await; ready.update_pending(); });
+                    }
                 }
             }
-            worker.farewell().await;
+            drop(requests);
+            while jobs.join_next().await.is_some() {}
+            for (space, worker) in workers {
+                if space.is_some() {
+                    jobs.spawn(async move { worker.lock().await.farewell().await; });
+                }
+            }
+            while jobs.join_next().await.is_some() {}
         });
         Ok(Self {
             runtime,
@@ -187,17 +285,51 @@ impl CallDriver {
         })
     }
     pub async fn dispatch(&self, op: OperationId, request: Request) -> Result<Value> {
+        let space = route(&request);
+        let (mut receipt, mut caller) = if op == OperationId::CallStart {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut act = Act::Begin(Box::new(request));
         loop {
             let (response, turn) = oneshot::channel();
-            self.sender
-                .try_send(Envelope { op, act, response })
-                .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
-            let turn = turn
-                .await
-                .map_err(|_| Error::refused(Outcome::TargetUnavailable, "call driver stopped"))??;
+            let settling_start = act.settling_start();
+            let request = Envelope {
+                space,
+                op,
+                act,
+                response,
+                caller: caller.take(),
+            };
+            let stopped = || {
+                Error::refused(
+                    if settling_start {
+                        Outcome::OutcomeUnknown { reason: None }
+                    } else {
+                        Outcome::TargetUnavailable
+                    },
+                    "call driver stopped",
+                )
+            };
+            if settling_start {
+                // The start is already queued. Finish its decision even if
+                // a burst of other operations filled the actor's mailbox.
+                self.sender.send(request).await.map_err(|_| stopped())?;
+            } else {
+                self.sender
+                    .try_send(request)
+                    .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
+            }
+            let turn = turn.await.map_err(|_| stopped())??;
             match turn {
-                Turn::Done(value) => return Ok(value),
+                Turn::Done(value) => {
+                    if let Some(receipt) = receipt.take() {
+                        let _ = receipt.send(());
+                    }
+                    return Ok(value);
+                }
                 Turn::Wait { id, then } => {
                     let deadline = match then {
                         Then::Local(_) => LOCAL_DEADLINE,
@@ -224,8 +356,10 @@ impl CallDriver {
         let (response, turn) = oneshot::channel();
         self.sender
             .send(Envelope {
+                space: Some(announcement.space),
                 op: OperationId::CallAudioRead,
                 act: Act::Voice(announcement, frames, told),
+                caller: None,
                 response,
             })
             .await
@@ -267,6 +401,7 @@ struct Media {
     joining: Option<OutboxId>,
     answered: bool,
     silenced: bool,
+    muted_sources: std::collections::BTreeSet<DeviceId>,
     recording: Option<rtk_proto::LedgerId>,
     connected: bool,
     /// Since when the process has had no connection to the forwarder.
@@ -306,6 +441,7 @@ struct LiveCall {
     call: CallId,
     /// Only the daemon that started the call controls its forwarder.
     forwarder: Option<Component>,
+    start_id: Option<OutboxId>,
     media: Option<Media>,
     /// Devices whose offer the forwarder has answered.
     negotiated: BTreeMap<DeviceId, Negotiated>,
@@ -334,6 +470,7 @@ impl LiveCall {
         Self {
             call,
             forwarder: None,
+            start_id: None,
             media: None,
             negotiated: BTreeMap::new(),
             quiet: false,
@@ -384,11 +521,15 @@ struct Starting {
     forwarder: Component,
     local: std::net::SocketAddr,
     id: OutboxId,
-    /// Whoever asked for the call was told that it did not start.
-    given_up: bool,
 }
 
+// Discovery must still report an unannounced local mute, end or leave
+// while the space worker waits on the network. Never hold this lock over I/O.
+type Pending = Arc<std::sync::Mutex<BTreeMap<SpaceId, (CallId, Outcome)>>>;
+
 struct Worker {
+    pending: Pending,
+    space: Option<SpaceId>,
     runtime: EndpointRuntime,
     config: CallConfig,
     directory: PathBuf,
@@ -397,9 +538,6 @@ struct Worker {
     calls: BTreeMap<SpaceId, LiveCall>,
 }
 impl Worker {
-    fn device(&self) -> DeviceId {
-        self.runtime.device()
-    }
     fn endpoint(&self) -> &rtk_sdk::Endpoint {
         self.runtime.endpoint()
     }
@@ -422,7 +560,7 @@ impl Worker {
         &self,
         space: SpaceId,
         id: CallId,
-    ) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
+    ) -> Result<(Component, IpAddr, Option<Box<rtk_calls::service::Logging>>)> {
         let Some(path) = &self.config.forwarder_access else {
             let bind_ip = self.bind_ip()?;
             return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
@@ -452,7 +590,11 @@ impl Worker {
             };
             Error::refused(error.outcome(), why)
         })?;
-        Ok((forwarder, access.address(), Some(access.operator().clone())))
+        Ok((
+            forwarder,
+            access.address(),
+            Some(Box::new(access.logging().clone())),
+        ))
     }
     /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
     /// so there is no fabricated default.
@@ -465,6 +607,8 @@ impl Worker {
         })?;
         Ok(Bandwidth {
             downlink_bps,
+            // The cap survives an explicit speaking-mode change. Reserve for the
+            // largest constant profile with a B4 record from the start.
             stream_bps: CALL_STREAM_BPS,
         })
     }
@@ -533,18 +677,23 @@ impl Worker {
         queued.map(|_| ())
     }
 
-    async fn turn(&mut self, op: OperationId, act: Act) -> Result<Turn> {
+    async fn turn(
+        &mut self,
+        op: OperationId,
+        act: Act,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         match act {
             Act::Begin(request) if op != request.operation() => {
                 Err(Error::malformed("call operation mismatch"))
             }
-            Act::Begin(request) => self.begin(op, *request).await,
+            Act::Begin(request) => self.begin(op, *request, response).await,
             Act::Settled { then, id, result } => self.settled(op, then, id, result).await,
             #[cfg(all(unix, feature = "voice"))]
             Act::Voice(announcement, frames, told) => {
                 rtk_env::failpoint!("calls.voice").map_err(domain)?;
                 let state = self.session(announcement).await?;
-                let (media, voice) = self.media(announcement).await?;
+                let (media, voice) = self.media(announcement, false).await?;
                 // Without a connection nothing is heard, and what waits for one is stale by then.
                 if !media.connected {
                     return Err(unreachable());
@@ -575,12 +724,17 @@ impl Worker {
         }
     }
 
-    async fn begin(&mut self, op: OperationId, request: Request) -> Result<Turn> {
+    async fn begin(
+        &mut self,
+        op: OperationId,
+        request: Request,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         match request {
             Request::CallList(input) => self.list(op, &input).await,
             Request::CallStart(input) => match self.held(op, input.space).await? {
                 Some(refusal) => Ok(refusal),
-                None => self.start(input).await,
+                None => self.start(input, response).await,
             },
             Request::CallJoin(input) => match self.held(op, input.announcement.space).await? {
                 Some(refusal) => Ok(refusal),
@@ -663,7 +817,7 @@ impl Worker {
                 let frames: Vec<_> = frames
                     .map(|samples| PcmFrame::new(samples.to_vec()).map_err(domain))
                     .collect::<Result<_>>()?;
-                let (media, voice) = self.media(input.announcement).await?;
+                let (media, voice) = self.media(input.announcement, false).await?;
                 if voice == dto::CallVoice::Sending {
                     for frame in frames {
                         let audio = Command::Audio(frame);
@@ -672,32 +826,81 @@ impl Worker {
                 }
                 done(op, dto::CallAudioQueued { voice })
             }
-            Request::CallAudioRead(input) => {
-                let (media, _) = self.media(input.announcement).await?;
-                let Response::Audio(frames) = media
+            Request::CallVideoWrite(input) => {
+                if !input.pixels.is_empty() && input.pixels.len() != rtk_calls::video::I420_BYTES {
+                    return Err(Error::malformed(
+                        "expected a 640 by 360 I420 picture or an empty camera stop",
+                    ));
+                }
+                let (media, voice) = self.media(input.announcement, true).await?;
+                if voice == dto::CallVoice::Sending {
+                    media
+                        .component
+                        .request(Command::Video(zeroize::Zeroizing::new(input.pixels)))
+                        .await
+                        .map_err(domain)?;
+                }
+                done(op, dto::CallAudioQueued { voice })
+            }
+            Request::CallVideoRead(input) => {
+                let (media, _) = self.media(input.announcement, true).await?;
+                let Response::Video(frames) = media
                     .component
-                    .control(Control::ReadAudio)
+                    .control(Control::ReadVideo)
                     .await
                     .map_err(domain)?
                 else {
-                    return Err(Error::malformed("media playback"));
+                    return Err(Error::malformed("video playback"));
                 };
                 done(
                     op,
-                    dto::CallAudioBatch {
+                    dto::CallVideoBatch {
                         frames: frames
                             .into_iter()
-                            .map(|f| dto::CallAudioFrame {
+                            .map(|mut f| dto::CallVideoFrame {
                                 sender: f.sender,
                                 timestamp: f.timestamp,
-                                samples: f.pcm.samples().to_vec(),
+                                pixels: std::mem::take(&mut f.pixels),
                             })
                             .collect(),
                     },
                 )
             }
+            Request::CallSpeechRead(input) => {
+                self.endpoint()
+                    .authorize_call_speech(input.announcement, input.provider)
+                    .await
+                    .map_err(domain)?;
+                self.playback(op, input.announcement).await
+            }
+            Request::CallAudioRead(input) => self.playback(op, input.announcement).await,
             _ => Err(Error::malformed("call operation mismatch")),
         }
+    }
+
+    async fn playback(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        let (media, _) = self.media(announcement, false).await?;
+        let Response::Audio(frames) = media
+            .component
+            .control(Control::ReadAudio)
+            .await
+            .map_err(domain)?
+        else {
+            return Err(Error::malformed("media playback"));
+        };
+        done(
+            op,
+            dto::CallAudioBatch {
+                frames: frames
+                    .into_iter()
+                    .map(|f| dto::CallAudioFrame {
+                        sender: f.sender,
+                        timestamp: f.timestamp,
+                        samples: f.pcm.samples().to_vec(),
+                    })
+                    .collect(),
+            },
+        )
     }
 
     async fn settled(
@@ -705,20 +908,36 @@ impl Worker {
         op: OperationId,
         then: Then,
         id: OutboxId,
-        result: Result<MessageRef>,
+        mut result: Result<MessageRef>,
     ) -> Result<Turn> {
+        if let Then::Started(space) = &then
+            && result.is_err()
+        {
+            // Decide under the same fence as admission and late acceptance.
+            // Do this in the worker, before it can serve a lost start.
+            match self.endpoint().abandon_call_start(id).await {
+                Ok(OutboxStatus::Accepted { .. }) => {
+                    result = self.endpoint().sent_ref(id).await.map_err(domain);
+                }
+                status => {
+                    self.stop_start(*space, id).await;
+                    result = match status {
+                        Ok(OutboxStatus::Failed(Outcome::TimedOut)) => result,
+                        Ok(OutboxStatus::Failed(outcome)) => {
+                            Err(Error::refused(outcome, "call start"))
+                        }
+                        _ => Err(Error::refused(
+                            Outcome::OutcomeUnknown { reason: None },
+                            "call start could not be confirmed",
+                        )),
+                    };
+                }
+            }
+        }
         self.sync().await;
         match then {
             Then::Started(space) => {
-                let announcement = match result {
-                    Ok(announcement) => announcement,
-                    Err(error) => {
-                        if error.outcome() == Outcome::TimedOut {
-                            self.give_up_start(space, id).await;
-                        }
-                        return Err(error);
-                    }
-                };
+                let announcement = result?;
                 if let Some(live) = self.calls.get(&space)
                     && live.forwarder.is_none()
                     && let Some(outcome) = &live.held
@@ -732,7 +951,7 @@ impl Worker {
             Then::Joined(announcement) => {
                 result?;
                 let state = self.session(announcement).await?;
-                if !state.call.participants().contains_key(&self.device()) {
+                if state.own_stream().is_none() {
                     return Err(Error::refused(
                         Outcome::TargetUnavailable,
                         "the call moved on while this device joined",
@@ -817,9 +1036,37 @@ impl Worker {
         done(op, crate::ops::thread::page(calls, input)?)
     }
 
+    // The API future disappeared before taking its answer. The forwarder
+    // might already have moved into the live call by the time we run.
+    async fn lost_caller(&mut self, space: SpaceId, id: OutboxId) {
+        let _ = self.endpoint().abandon_call_start(id).await;
+        self.stop_start(space, id).await;
+        if let Some(live) = self.calls.get_mut(&space)
+            && live.start_id == Some(id)
+        {
+            live.stop().await;
+        }
+        self.sync().await;
+    }
+
+    async fn stop_start(&mut self, space: SpaceId, id: OutboxId) {
+        if self
+            .starting
+            .get(&space)
+            .is_some_and(|start| start.id == id)
+            && let Some(start) = self.starting.remove(&space)
+        {
+            let _ = start.forwarder.stop().await;
+        }
+    }
+
     /// Bind the forwarder and announce the call with its address. The forwarder is handed the
     /// call once the sequencer accepted it, however long that takes.
-    async fn start(&mut self, input: dto::CallStartRequest) -> Result<Turn> {
+    async fn start(
+        &mut self,
+        input: dto::CallStartRequest,
+        response: &oneshot::Sender<Result<Turn>>,
+    ) -> Result<Turn> {
         let bandwidth = self.bandwidth()?;
         if self.starting.contains_key(&input.space) {
             return Err(Error::refused(
@@ -832,6 +1079,14 @@ impl Worker {
         if let Some(state) = running {
             return Err(self.occupied(&state).await);
         }
+        let speaking = match input.hidden_speaking {
+            Some(hidden) => mode(hidden),
+            None => self
+                .endpoint()
+                .call_speaking_default(input.space)
+                .await
+                .map_err(domain)?,
+        };
         let id = nonce();
         let (mut forwarder, bind_ip, forwarded_by) = self.forwarder(input.space, id).await?;
         let bound = forwarder
@@ -839,6 +1094,11 @@ impl Worker {
                 bind: (bind_ip, 0).into(),
             })
             .await;
+        rtk_env::failpoints::rendezvous("calls.before_start_queue").await;
+        if response.is_closed() {
+            let _ = forwarder.stop().await;
+            return Err(Error::refused(Outcome::TimedOut, "call request expired"));
+        }
         let queued = match bound {
             // Every participant sends to this address: only the agreed one, whoever forwards.
             Ok(Response::Ready { local, .. }) if local.ip() == bind_ip => self
@@ -851,7 +1111,7 @@ impl Worker {
                         forwarder: local,
                         forwarded_by,
                         bandwidth,
-                        mode: mode(input.hidden_speaking),
+                        mode: speaking,
                     },
                     input.wake,
                     input.wake_targets.into_iter().collect(),
@@ -870,7 +1130,6 @@ impl Worker {
                         forwarder,
                         local,
                         id,
-                        given_up: false,
                     },
                 );
                 self.flush().await;
@@ -883,20 +1142,6 @@ impl Worker {
                 let _ = forwarder.stop().await;
                 Err(error)
             }
-        }
-    }
-    /// The caller was told that the call did not start, so it must not ring when the sequencer is
-    /// reached again. A start the sequencer may have already is ended as soon as it says so.
-    async fn give_up_start(&mut self, space: SpaceId, id: OutboxId) {
-        let withdrawn = self.endpoint().withdraw_call_start(id).await;
-        let Some(starting) = self.starting.get_mut(&space).filter(|held| held.id == id) else {
-            return;
-        };
-        starting.given_up = true;
-        if withdrawn.is_ok_and(|withdrawn| withdrawn)
-            && let Some(starting) = self.starting.remove(&space)
-        {
-            let _ = starting.forwarder.stop().await;
         }
     }
     /// The call running in `space`, if there is one.
@@ -914,7 +1159,7 @@ impl Worker {
     /// Refuse a start while another call runs. One whose starter may be gone is asked about, and
     /// ends by itself when nobody answers, so that a later start finds the space free.
     async fn occupied(&mut self, state: &CallSession) -> Error {
-        if state.call.owner() != self.device() && self.give_up(state).await.is_ok() {
+        if !state.is_owner() && self.give_up(state).await.is_ok() {
             return Error::refused(
                 Outcome::CasConflict,
                 "a call is running here (call.list): join it, or start again in half a minute if its starter does not answer",
@@ -979,7 +1224,7 @@ impl Worker {
                 "calls.bind_ip cannot reach the call's forwarder: one of them is loopback, or their address families differ",
             ));
         }
-        let mine = state.call.participants().get(&self.device()).copied();
+        let mine = state.own_stream();
         let mut live = self.take(&state).await;
         // Media that is up, or still coming up, serves this participation; media that has lost
         // the forwarder is negotiated afresh.
@@ -1071,6 +1316,7 @@ impl Worker {
                     joining: Some(id),
                     answered: false,
                     silenced: false,
+                    muted_sources: Default::default(),
                     recording: None,
                     connected: false,
                     lost: None,
@@ -1092,7 +1338,7 @@ impl Worker {
         live.stop_media().await;
         live.quiet = false;
         live.ending = false;
-        let participant = state.call.participants().contains_key(&self.device());
+        let participant = state.own_stream().is_some();
         if participant {
             let leave = CallCommand::Leave { announcement };
             // Told now or later: this device has left either way.
@@ -1116,7 +1362,7 @@ impl Worker {
             return Err(Error::refused(Outcome::TargetUnavailable, "call has ended"));
         }
         let end = CallCommand::End { announcement };
-        if state.call.owner() == self.device() {
+        if state.is_owner() {
             // Without its forwarder the call is over, whenever the others hear of it.
             let mut live = self.take(&state).await;
             live.stop().await;
@@ -1161,7 +1407,7 @@ impl Worker {
             device: input.device,
             muted: input.muted,
         };
-        if input.device != self.device() {
+        if !state.is_own(input.device) {
             let id = self.queue(&state, command).await?;
             return Ok(Turn::Wait {
                 id,
@@ -1207,13 +1453,35 @@ impl Worker {
     }
 
     /// The call with what this device has not been able to tell the others.
+    fn update_pending(&self) {
+        let Some(space) = self.space else {
+            return;
+        };
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(live) = self.calls.get(&space)
+            && let Some(why) = live.awaiting()
+        {
+            pending.insert(space, (live.call, why));
+        } else {
+            pending.remove(&space);
+        }
+    }
+
     fn view(&self, state: &CallSession) -> dto::CallView {
         dto::CallView {
             announcement: state.announcement,
             thread: state.thread,
             starter: state.call.owner(),
-            forwarded_by: state.forwarded_by.as_ref().map(ToString::to_string),
+            forwarded_by: state
+                .forwarded_by
+                .as_ref()
+                .map(|log| log.operator().to_string()),
+            forwarder_logging: state.forwarded_by.as_ref().map(|log| log.description()),
             participants: state.call.participants().keys().copied().collect(),
+            own: state.own_stream().and(state.own_place()),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
             phones: state
@@ -1228,23 +1496,48 @@ impl Worker {
             active: state.call.is_active(),
             hidden_speaking: state.call.mode() == SpeakingMode::Hidden,
             assurance: state.assurance(),
-            awaiting: self
-                .calls
-                .get(&state.call.space())
-                .filter(|live| live.call == state.call.id())
-                .and_then(LiveCall::awaiting),
+            awaiting: if self.space.is_none() {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&state.call.space())
+                    .filter(|(id, _)| *id == state.call.id())
+                    .map(|(_, why)| why.clone())
+            } else {
+                self.calls
+                    .get(&state.call.space())
+                    .filter(|live| live.call == state.call.id())
+                    .and_then(LiveCall::awaiting)
+            },
         }
     }
 
-    /// The live media of a call this device is in, for audio, and whether it is heard now. Media
+    /// The live media of a call this device is in and whether it is heard now. Media
     /// that may no longer be in the call stops here, not at the next pass.
-    async fn media(&mut self, announcement: MessageRef) -> Result<(&mut Media, dto::CallVoice)> {
+    async fn media(
+        &mut self,
+        announcement: MessageRef,
+        video: bool,
+    ) -> Result<(&mut Media, dto::CallVoice)> {
         let absent = || Error::refused(Outcome::TargetUnavailable, "media is not joined");
         let standing = self
             .endpoint()
             .call_standing(announcement)
             .await
             .map_err(domain)?;
+        let state = self.session(announcement).await?;
+        if video && state.call.mode() == SpeakingMode::Hidden {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Media,
+                "hidden video lacks traffic evidence",
+                hidden = true
+            );
+            return Err(Error::refused(
+                Outcome::CapabilityAbsent,
+                "hidden video lacks B4 traffic and bandwidth evidence",
+            ));
+        }
         let live = self.calls.get_mut(&announcement.space).ok_or_else(absent)?;
         match &standing {
             CallStanding::Out(_) if live.media.as_ref().is_some_and(|m| m.joining.is_some()) => {
@@ -1265,6 +1558,7 @@ impl Worker {
         }
         let voice = voice(&standing, live.quiet);
         let media = live.media.as_mut().ok_or_else(absent)?;
+        mute_sources(media, &state).await?;
         // Whether a telephone's voice may go on is decided with each turn of its own exchange.
         if voice != dto::CallVoice::Sending || media.told.is_none() {
             silence(media, voice != dto::CallVoice::Sending).await?;
@@ -1340,6 +1634,9 @@ impl Worker {
 
     /// One reconcile pass over every call this device knows. A fault stays with its call.
     async fn sync(&mut self) {
+        if self.space.is_none() {
+            return;
+        }
         // What the sequencer has answered is read before the calls are, so that they show it.
         self.serve_started().await;
         for live in self.calls.values_mut() {
@@ -1362,6 +1659,9 @@ impl Worker {
         };
         let mut seen = Vec::new();
         for (space, state) in sessions {
+            if Some(space) != self.space {
+                continue;
+            }
             seen.push(space);
             let Ok(state) = state else {
                 if let Some(mut live) = self.calls.remove(&space) {
@@ -1374,11 +1674,7 @@ impl Worker {
                 live.stop().await;
                 continue;
             }
-            let own = self.device();
-            if !live.concerns()
-                && state.call.owner() != own
-                && !state.call.participants().contains_key(&own)
-            {
+            if !live.concerns() && !state.is_owner() && state.own_stream().is_none() {
                 continue;
             }
             let result = self.reconcile(&state, &mut live).await;
@@ -1424,11 +1720,6 @@ impl Worker {
             let Some(mut starting) = self.starting.remove(&space) else {
                 continue;
             };
-            if starting.given_up {
-                // The pass ends a call of this device's that has no forwarder.
-                let _ = starting.forwarder.stop().await;
-                continue;
-            }
             let served = async {
                 let announcement = self.endpoint().sent_ref(id).await.map_err(domain)?;
                 let state = self.session(announcement).await?;
@@ -1447,6 +1738,7 @@ impl Worker {
                 Ok(state) => {
                     let mut live = self.take(&state).await;
                     live.forwarder = Some(starting.forwarder);
+                    live.start_id = Some(id);
                     self.calls.insert(space, live);
                 }
                 // Refused, or announced and not to be served: the pass ends a call of this
@@ -1464,8 +1756,7 @@ impl Worker {
     /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
         tracing::debug!(space = %state.call.space(), "call pass");
-        let own = self.device();
-        let mine = state.call.participants().get(&own).copied();
+        let mine = state.own_stream();
         let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself. One whose
         // Join the sequencer has not answered yet is no participant and does not send.
@@ -1511,6 +1802,7 @@ impl Worker {
         let quiet = voice(&standing, live.quiet) != dto::CallVoice::Sending;
         if let Some(media) = joined_media(live)
             && let Err(error) = async {
+                mute_sources(media, state).await?;
                 let quiet = quiet || media.withheld(state);
                 silence(media, quiet).await?;
                 match keys {
@@ -1533,7 +1825,11 @@ impl Worker {
         } else {
             live.leave = None;
         }
-        if live.quiet && live.media.is_some() && mine.is_some() && !state.muted.contains(&own) {
+        if live.quiet
+            && live.media.is_some()
+            && mine.is_some()
+            && let Some(own) = state.own_place().filter(|own| !state.muted.contains(own))
+        {
             let mute = CallCommand::Mute {
                 announcement: state.announcement,
                 device: own,
@@ -1545,7 +1841,7 @@ impl Worker {
         }
         // A start accepted since this pass asked for it gets its waiting forwarder in the next one.
         let handed_next = self.starting.contains_key(&state.call.space());
-        if state.call.owner() == own && live.forwarder.is_none() && !handed_next {
+        if state.is_owner() && live.forwarder.is_none() && !handed_next {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
@@ -1558,7 +1854,7 @@ impl Worker {
         if let Some(media) = joined_media(live) {
             keep(&mut held, self.reconcile_media(state, media).await);
         }
-        if state.call.owner() != own {
+        if !state.is_owner() {
             keep(&mut held, self.reconcile_starter(state, live).await);
         } else if joined_media(live).is_some_and(|media| self.is_lost(media)) {
             hold(&mut held, unreachable());
@@ -1693,7 +1989,9 @@ impl Worker {
     }
 
     async fn reconcile_media(&self, state: &CallSession, media: &mut Media) -> Result<()> {
-        let own = self.device();
+        let Some(own) = state.own_place() else {
+            return Ok(());
+        };
         if !media.answered
             && let Some(sdp) = state.answers.get(&own)
         {
@@ -1749,19 +2047,22 @@ impl Worker {
             live.stop().await;
         }
         for (_, starting) in std::mem::take(&mut self.starting) {
+            let _ = self.endpoint().abandon_call_start(starting.id).await;
             let _ = starting.forwarder.stop().await;
         }
-        let own = self.device();
         let mut told = Vec::new();
-        for (_, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+        for (space, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+            if Some(space) != self.space {
+                continue;
+            }
             let Ok(state) = state else { continue };
             if !state.call.is_active() {
                 continue;
             }
             let announcement = state.announcement;
-            let command = if state.call.owner() == own {
+            let command = if state.is_owner() {
                 CallCommand::End { announcement }
-            } else if state.call.participants().contains_key(&own) {
+            } else if state.own_stream().is_some() {
                 CallCommand::Leave { announcement }
             } else {
                 continue;
@@ -1805,6 +2106,25 @@ fn voice(standing: &CallStanding, quiet: bool) -> dto::CallVoice {
         CallStanding::Speaking => dto::CallVoice::Sending,
     }
 }
+async fn mute_sources(media: &mut Media, state: &CallSession) -> Result<()> {
+    if state.muted != media.muted_sources {
+        media
+            .component
+            .control(Control::MuteSources(state.muted.clone()))
+            .await
+            .map_err(domain)?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Media,
+            "receiver applied sequenced mutes before playback and recording",
+            from = media.muted_sources.len(),
+            to = state.muted.len()
+        );
+        media.muted_sources.clone_from(&state.muted);
+    }
+    Ok(())
+}
+
 /// Hidden mode keeps sending encoded silence, so going quiet changes nothing the forwarder sees.
 async fn silence(media: &mut Media, quiet: bool) -> Result<()> {
     if media.silenced != quiet {

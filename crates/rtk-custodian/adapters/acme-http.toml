@@ -21,9 +21,11 @@ class = "MRA-2"
 safe_idempotent = true
 params = [{ name = "order", type = "text", max = 32, charset = "id" }]
 projection = [
-    { name = "id", type = "text", max = 64, rule = "compared", near_uniform_bits = 0 },
+    # The order that was asked for: the custodian knows it without the answer.
+    { name = "id", type = "text", max = 64, rule = "identifier", scheme = "recomputed", from = "order", capacity_bits = 0 },
     { name = "status", type = "enum", values = ["pending", "paid", "packed", "shipped", "delivered", "cancelled"], rule = "compared", near_uniform_bits = 0 },
     { name = "total_cents", type = "integer", min = 0, max = 1000000000, rule = "compared", near_uniform_bits = 0 },
+    { name = "items", type = "list", items = 50, max = 32, rule = "compared", near_uniform_bits = 0 },
     { name = "request_id", type = "text", max = 64, rule = "volatile" },
 ]
 

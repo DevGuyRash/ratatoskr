@@ -201,6 +201,16 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         ),
         // Outside the alphabet: the error symbol.
         clause(digest, ContainedForm::Env, "OUT_OF_ALPHABET", "echo 9"),
+        // How a program ends is no symbol of its own: one that fails after its request keeps
+        // it, and a crash or an exhausted memory is the same error as a wrong symbol.
+        clause(digest, ContainedForm::Env, "FAILS", "echo 2; exit 7"),
+        clause(digest, ContainedForm::Env, "CRASHES", "kill -SEGV $$"),
+        clause(
+            digest,
+            ContainedForm::Env,
+            "EATS_MEMORY",
+            r#"v=0123456789abcdef; while :; do v="$v$v"; done"#,
+        ),
         // Runs past the run budget: destroyed, the error symbol at its slot.
         clause(digest, ContainedForm::Env, "FOREVER", "while :; do :; done"),
         // A program provisioned under a digest that is not its own never runs.
@@ -253,16 +263,22 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         custodian.explain(policy.handle).await.unwrap().spent_bits,
         0.0
     );
+    let mut released = std::collections::BTreeMap::new();
     for (name, expected) in [
         ("veiled:API_TOKEN", 2),
         ("veiled:-run-secret-token", 2),
         ("veiled:", 3),
+        ("veiled:FAILS", 2),
         ("veiled:OUT_OF_ALPHABET", 1),
+        ("veiled:CRASHES", 1),
+        ("veiled:EATS_MEMORY", 1),
     ] {
         let answer = authorize(name).await;
         let output = done(&answer);
         assert_eq!(output.len(), 16, "a fixed-length observable");
         assert_eq!(symbol(&output), expected, "{name}");
+        // Two runs with one symbol are the same event, its scheduled time included (CI-5).
+        assert_eq!(*released.entry(expected).or_insert(output.clone()), output);
         let encoded = rtk_codec::to_vec(&answer).unwrap();
         assert!(!encoded.windows(value.len()).any(|w| w == value.as_slice()));
     }
@@ -305,8 +321,8 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     );
     let explanation = custodian.explain(policy.handle).await.unwrap();
     assert_eq!(
-        explanation.spent_bits, 10.0,
-        "two bits for each of five runs"
+        explanation.spent_bits, 16.0,
+        "two bits for each of eight runs, however each ended"
     );
     assert!(matches!(explanation.t_cell, TCellStatus::Hypervisor { .. }));
     // No cell outlives its run.

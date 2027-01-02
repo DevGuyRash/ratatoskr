@@ -9,6 +9,7 @@ const STATE: &str = "provisioned-broker";
 
 pub struct Journals {
     config: String,
+    endpoint: String,
     heads: PathBuf,
     store: rtk_testkit::s3::FakeStore,
     _witnesses: objects::Witnesses,
@@ -34,7 +35,8 @@ impl Journals {
             .try_into()
             .unwrap();
         let heads = env.path("heads.rce");
-        let (witnessing, witnesses) = objects::witnesses(env, &seed, &heads).await;
+        let (witnessing, witnesses) =
+            objects::witnesses(env, "small.example/journals", &seed, &heads).await;
         let path = env.path("witnessing.json");
         fs::write(&path, serde_json::to_vec(&witnessing).unwrap()).unwrap();
         let (endpoint, store, server) = rtk_testkit::s3::serve_s3(
@@ -49,6 +51,7 @@ impl Journals {
         );
         Self {
             config,
+            endpoint,
             heads,
             store,
             _witnesses: witnesses,
@@ -146,6 +149,70 @@ pub struct Evidence {
     entries: std::collections::HashMap<String, (Vec<u8>, String)>,
 }
 
+impl Evidence {
+    /// Every journal object as the store holds it.
+    pub fn objects(&self) -> impl Iterator<Item = &[u8]> {
+        self.entries.values().map(|(bytes, _)| bytes.as_slice())
+    }
+}
+
+/// A second copy of the broker that an operator runs beside the first to tell somebody another
+/// history. It has the same key, an older primary and journals of its own. The operator leaves out
+/// the witnesses, who would refuse a second history.
+pub struct Twin {
+    pub address: SocketAddr,
+    process: Option<Process>,
+    server: tokio::task::JoinHandle<()>,
+}
+impl Drop for Twin {
+    fn drop(&mut self) {
+        drop(self.process.take());
+        self.server.abort();
+    }
+}
+
+impl Journals {
+    /// Every journal as it is now.
+    pub fn copy(&self) -> rtk_testkit::s3::FakeStore {
+        let copy = rtk_testkit::s3::FakeStore::default();
+        copy.copy_from(&self.store);
+        copy
+    }
+    /// Serve `backup`, taken when the journals were as in `then`, under another address.
+    pub async fn twin(&self, env: &Env, backup: &Path, then: rtk_testkit::s3::FakeStore) -> Twin {
+        let credentials = fs::read_to_string(backup.join("object-store.credentials")).unwrap();
+        let (_, secret) = credentials.trim().split_once('\n').unwrap();
+        let (endpoint, store, server) = rtk_testkit::s3::serve_s3(
+            &env.ca,
+            rtk_testkit::s3::Authentication::SigV4(secret.to_owned()),
+        )
+        .await;
+        store.copy_from(&then);
+        let path = backup.join("broker.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        let own = config
+            .split_inclusive('\n')
+            .filter(|line| !line.starts_with("witnessing = "))
+            .map(|line| match line.starts_with("listen = ") {
+                true => "listen = \"127.0.0.1:0\"\n",
+                false => line,
+            })
+            .collect::<String>()
+            .replace(&self.endpoint, &endpoint)
+            .replace(env.path(STATE).to_str().unwrap(), backup.to_str().unwrap());
+        assert!(!own.contains(&self.endpoint) && !own.contains(env.path(STATE).to_str().unwrap()));
+        fs::write(&path, own).unwrap();
+        let captures = env.path("twin-captures");
+        let (process, address, mode) = Process::broker(&path, &captures, None, false).await;
+        assert_eq!(mode, "Serving", "the copy serves like any server");
+        Twin {
+            address,
+            process: Some(process),
+            server,
+        }
+    }
+}
+
 /// The primary files are separate from the broker directory on both backends.
 pub async fn backup(env: &Env, address: SocketAddr) -> PathBuf {
     let state = env.path(STATE);
@@ -189,6 +256,16 @@ pub fn restore(env: &Env, backup: &Path) {
     let state = env.path(STATE);
     fs::remove_dir_all(&state).unwrap();
     objects::copy_directory(backup, &state);
+}
+
+/// The database's volume lost what it had acknowledged since the backup. The broker's own
+/// directory is on another one and keeps everything, so the broker sees itself as the same server.
+pub fn lose_writes(env: &Env, backup: &Path) {
+    fs::copy(
+        backup.join("broker.toml"),
+        env.path(STATE).join("broker.toml"),
+    )
+    .unwrap();
 }
 
 pub async fn restart(

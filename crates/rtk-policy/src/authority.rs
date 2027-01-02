@@ -241,6 +241,15 @@ pub enum Constraint {
     NoExternalEffects,
     /// A free-form, signed restriction for a future registry operation.
     Named(String),
+    /// Role-only restriction on wake grants, independent of delivery (§11.3).
+    WakeTargets(BTreeSet<PrincipalId>),
+    /// Maximum grants per holder in one minute (§11.5).
+    WakeBudget(u32),
+    /// A signed sender limit with its own counting interval (§11.3).
+    WakeBudgetOver {
+        maximum: u32,
+        window: rtk_types::DurationMs,
+    },
 }
 
 /// Constraints accumulated over a delegation chain.
@@ -296,7 +305,10 @@ impl InheritedConstraints {
             Constraint::NoExternalEffects => effect_class == EffectClass::E1,
             // A free-form constraint has no policy handler in this crate. Unknown constraints
             // therefore deny until a named operation-specific handler is added at the boundary.
-            Constraint::Named(_) => false,
+            Constraint::Named(_)
+            | Constraint::WakeTargets(_)
+            | Constraint::WakeBudget(_)
+            | Constraint::WakeBudgetOver { .. } => false,
         })
     }
 
@@ -331,7 +343,10 @@ impl InheritedConstraints {
                 Constraint::MinimumEnforcement(_) | Constraint::MinimumControllerSeparation(_) => {
                     true
                 }
-                Constraint::Named(_) => false,
+                Constraint::Named(_)
+                | Constraint::WakeTargets(_)
+                | Constraint::WakeBudget(_)
+                | Constraint::WakeBudgetOver { .. } => false,
             })
     }
 }
@@ -351,6 +366,12 @@ pub struct ScopedGrant {
     pub expiry: Timestamp,
     /// Authority generation at issuance.
     pub authority_generation: Generation,
+}
+
+impl rtk_proto::Statement for ScopedGrant {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.template.apply/1", KeyClass::OrgRoot)
+    }
 }
 
 impl ScopedGrant {
@@ -407,17 +428,30 @@ impl ScopedGrant {
         principal: PrincipalId,
         operation: &OperationRequest,
     ) -> bool {
+        self.active_for(registry, now, principal) && self.target.matches(operation)
+    }
+
+    pub(crate) fn active_for(
+        &self,
+        registry: &crate::OperationRegistry,
+        now: Timestamp,
+        principal: PrincipalId,
+    ) -> bool {
         self.validate_lifetime(registry).is_ok()
             && self.grantee == principal
-            && now >= self.issued_at
+            && !self.issued_at.is_ahead_of(now)
             && now <= self.expiry
-            && self.target.matches(operation)
     }
 }
 
 /// The target part of a scoped grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GrantTarget {
+    /// Applying templates before the space exists (§6.15). Never a right within a space.
+    TemplatePublisher {
+        issuer: rtk_types::OrgId,
+        publisher: rtk_types::OrgId,
+    },
     /// One space.
     Space(SpaceId),
     /// One thread in one space.
@@ -435,6 +469,7 @@ pub enum GrantTarget {
 impl GrantTarget {
     pub fn matches(&self, operation: &OperationRequest) -> bool {
         match self {
+            Self::TemplatePublisher { .. } => false,
             Self::Space(space) => operation.space == Some(*space),
             Self::Thread(space, thread) => {
                 operation.space == Some(*space) && operation.thread == Some(*thread)

@@ -31,7 +31,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
-const PEER: &str = "peer-checkpoint";
+pub(crate) const PEER: &str = "peer-checkpoint";
 /// How many of each device's claims are kept to compare its next one with.
 const CLAIMS: usize = 16;
 const VIEW: &str = "verification-view";
@@ -185,6 +185,7 @@ pub(crate) fn epoch_started(
     epoch: u64,
     members: &[DeviceCertificate],
 ) -> Result<()> {
+    crate::rejoin::checkpoint(ctx, space)?;
     crate::security_answers::note_readers(ctx, space, epoch, members)?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
     ctx.tx
@@ -217,13 +218,14 @@ pub(crate) fn required(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<Durat
     if !exchange(tx, record.space)?.others {
         return Ok(None);
     }
+    let bounds = crate::operational::bounds(tx)?;
     Ok(match record.policy.verified_within {
         VerifiedWithin::Off => None,
         VerifiedWithin::Within(within) => Some(within),
         VerifiedWithin::ByLabel => (record.policy.policy.min_label
             == rtk_types::ConfidentialityLabel::HostConfidential
-            && witnesses_seen(tx)? >= record.policy.witness_k)
-            .then_some(record.policy.kt_max_staleness),
+            && witnesses_seen(tx)? >= bounds.kt_witnesses_in(record.policy.witness_k))
+        .then_some(bounds.kt_staleness_in(record.policy.kt_max_staleness)),
     })
 }
 
@@ -277,7 +279,7 @@ pub(crate) fn kt_conflict(
                             &[],
                             &trust.witnesses,
                             now,
-                            rtk_types::defaults::KT_MAX_STALENESS,
+                            crate::operational::bounds(tx)?.kt_max_staleness(),
                             &trust.origin,
                             &trust.log_key,
                         )?
@@ -299,10 +301,9 @@ struct Compared {
     left_device: DeviceCertificate,
     right_device: DeviceCertificate,
 }
-fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    let mut key = space.as_bytes().to_vec();
-    key.extend_from_slice(device.as_bytes());
-    key
+/// The rows of one member device. Two members' devices can have one number, and each has its own.
+fn key(tx: &Tx<'_>, space: SpaceId, member: (PrincipalId, DeviceId)) -> Result<Vec<u8>> {
+    crate::chain::member_key(tx, space, member.0, member.1)
 }
 /// Compare the two sides of `pair`. The right one is a peer's, or a device's later claim. Its KT
 /// head and what is held against it are heads of the log of its own org.
@@ -311,6 +312,8 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
     let record = crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?;
     let founder = log_of_principal(ctx.tx, &ctx.inner.trust, record.policy.creator)?;
     let same_log = log.partner() == founder.partner();
+    let bounds = ctx.bounds()?;
+    let max_staleness = bounds.kt_staleness_in(record.policy.kt_max_staleness);
     let trust = log.kt;
     let state = rtk_kt::compare_views(
         &VerificationState::Unchecked,
@@ -323,7 +326,7 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &trust.log_key,
         &trust.origin,
         now,
-        record.policy.kt_max_staleness,
+        max_staleness,
     )?;
     // A broker-relayed agreement cannot restore contact with the witnesses (§7.6).
     if matches!(state, VerificationState::Verified { .. }) {
@@ -334,12 +337,8 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         if crate::transparency::isolated(ctx, &record)?
             || (!record.group.witness_keys.is_empty()
                 && [&pair.left, &pair.right].iter().any(|view| {
-                    (pins.count_independent(
-                        &view.kt_checkpoint,
-                        now,
-                        record.policy.kt_max_staleness,
-                    ) as u64)
-                        < record.policy.witness_k
+                    (pins.count_independent(&view.kt_checkpoint, now, max_staleness) as u64)
+                        < bounds.kt_witnesses_in(record.policy.witness_k)
                 }))
         {
             return Ok(VerificationState::Stale {
@@ -393,8 +392,12 @@ fn signed_by(
     if claim.verify(&member.device_key).is_ok() {
         return Ok(Some(member.clone()));
     }
-    let earlier = crate::receive::verdict(crate::evidence::historical_signer(
-        ctx,
+    // Only this member's own keys: another person's device can have the same number.
+    let Some(facts) = crate::facts::load(ctx.tx, member.principal)? else {
+        return Ok(None);
+    };
+    let earlier = crate::receive::verdict(crate::evidence::historical_signer_in(
+        &facts,
         member.device,
         claim,
     ))?;
@@ -414,19 +417,20 @@ pub(crate) fn convicts(
     (left, right): &(ComparisonArtifacts, ComparisonArtifacts),
 ) -> Result<Option<PrincipalId>> {
     let claim = &left.checkpoint.statement;
-    let Some(signer) = crate::space::roster(ctx, space)?
-        .into_iter()
-        .find(|member| member.device == claim.signer)
-    else {
-        return Ok(None);
-    };
     if claim.space != space || right.checkpoint.statement.signer != claim.signer {
         return Ok(None);
     }
-    let (Some(left_device), Some(right_device)) = (
-        signed_by(ctx, &signer, &left.checkpoint)?,
-        signed_by(ctx, &signer, &right.checkpoint)?,
-    ) else {
+    let mut both = None;
+    for member in crate::space::roster(ctx, space)? {
+        if member.device == claim.signer
+            && let Some(left) = signed_by(ctx, &member, &left.checkpoint)?
+            && let Some(right) = signed_by(ctx, &member, &right.checkpoint)?
+        {
+            both = Some((left, right));
+            break;
+        }
+    }
+    let Some((left_device, right_device)) = both else {
         return Ok(None);
     };
     let pair = Compared {
@@ -475,12 +479,13 @@ pub(crate) fn member_view(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     epoch: u64,
-    device: DeviceId,
+    member: (PrincipalId, DeviceId),
 ) -> Result<Option<VerificationState>> {
-    if device == ctx.inner.device {
+    if member == (ctx.principal()?, ctx.inner.device) {
         return Ok(None);
     }
-    read_view(ctx, space, &key(space, device), Some(epoch)).map(Some)
+    let at = key(ctx.tx, space, member)?;
+    read_view(ctx, space, &at, Some(epoch)).map(Some)
 }
 
 fn read_view(
@@ -518,15 +523,19 @@ fn read_view(
             Ok(rtk_kt::refresh_state(
                 &state,
                 ctx.now,
-                crate::space::load(ctx.tx, space)?.policy.kt_max_staleness,
+                ctx.bounds()?
+                    .kt_staleness_in(crate::space::load(ctx.tx, space)?.policy.kt_max_staleness),
             ))
         }
         None => Ok(VerificationState::Unchecked),
     }
 }
-/// The latest checkpoint this device accepted of the log that names `device`.
-pub(crate) fn note_for(ctx: &Ctx<'_>, device: DeviceId) -> Result<rtk_kt::CheckpointNote> {
-    let log = match crate::facts::principal_of(ctx.tx, device)? {
+/// The latest checkpoint this device accepted of the log that names `principal`.
+pub(crate) fn note_for(
+    ctx: &Ctx<'_>,
+    principal: Option<PrincipalId>,
+) -> Result<rtk_kt::CheckpointNote> {
+    let log = match principal {
         Some(principal) => log_of_principal(ctx.tx, &ctx.inner.trust, principal)?,
         None => OrgLog::own(&ctx.inner.trust),
     };
@@ -535,14 +544,22 @@ pub(crate) fn note_for(ctx: &Ctx<'_>, device: DeviceId) -> Result<rtk_kt::Checkp
 fn note(tx: &Tx<'_>, log: &OrgLog) -> Result<Option<rtk_kt::CheckpointNote>> {
     tx.get(kind::SINGLETON, &log.key(KT_NOTE))
 }
-fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
+pub(crate) fn own_checkpoint(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Signed<Checkpoint>> {
     let position = crate::space::load(ctx.tx, space)?.cursor;
     let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
-    sign_checkpoint(ctx, space, position, (epoch, authenticator))?
+    sign_checkpoint(ctx, space, position, (epoch, authenticator), None)?
         .ok_or_else(|| crate::store::corrupt("sender chains at the cursor"))
+}
+/// The authenticator of `epoch` of `space`, while this device remembers it.
+pub(crate) fn authenticator_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    epoch: u64,
+) -> Result<Option<[u8; 32]>> {
+    tx.get(AUTHENTICATORS, &seq_key(space, Seq(epoch)))
 }
 /// The last epoch this device was in, in any stay in `space`, and its authenticator there.
 pub(crate) fn last_epoch(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(u64, [u8; 32])>> {
@@ -582,7 +599,7 @@ pub(crate) fn held_at(
         None => last_epoch(ctx.tx, space)?,
     };
     match known {
-        Some(state) => sign_checkpoint(ctx, space, position, state),
+        Some(state) => sign_checkpoint(ctx, space, position, state, None),
         None => Ok(None),
     }
 }
@@ -593,10 +610,17 @@ fn sign_checkpoint(
     space: SpaceId,
     position: Seq,
     (epoch, epoch_authenticator): (u64, [u8; 32]),
+    burn_position: Option<u64>,
 ) -> Result<Option<Signed<Checkpoint>>> {
     let Some(chain_heads) = crate::chain::heads_at(ctx.tx, space, position)? else {
         return Ok(None);
     };
+    let burns = ctx
+        .tx
+        .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
+        .and_then(|feed| {
+            feed.burn_checkpoint(burn_position.unwrap_or(feed.journal_head().position))
+        });
     let readmission = crate::chain::readmission(ctx, space)?;
     if readmission
         .as_ref()
@@ -615,6 +639,8 @@ fn sign_checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
             readmission,
+            burns,
+            later_holders: Vec::new(),
         },
         ctx.inner.keys().signing(),
     )?))
@@ -622,7 +648,7 @@ fn sign_checkpoint(
 fn own(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<ComparisonArtifacts> {
     Ok(ComparisonArtifacts {
         checkpoint: own_checkpoint(ctx, space)?,
-        kt_checkpoint: note_for(ctx, ctx.inner.device)?,
+        kt_checkpoint: note_for(ctx, Some(ctx.principal()?))?,
     })
 }
 /// This device's side of a comparison with `remote`, a view of `peer`'s: its view at the position and
@@ -646,7 +672,13 @@ fn own_against(
     let Some(known) = note_at(ctx.tx, &log, head.size)? else {
         return Ok(None);
     };
-    let checkpoint = sign_checkpoint(ctx, space, theirs.position, (theirs.epoch, authenticator))?;
+    let checkpoint = sign_checkpoint(
+        ctx,
+        space,
+        theirs.position,
+        (theirs.epoch, authenticator),
+        theirs.burns.map(|head| head.position),
+    )?;
     Ok(checkpoint.map(|checkpoint| ComparisonArtifacts {
         checkpoint,
         kt_checkpoint: if known.head() == head {
@@ -665,7 +697,7 @@ pub(crate) fn receive(
     (seq, at): (Seq, Timestamp),
     bytes: &[u8],
 ) -> Result<()> {
-    if device == ctx.inner.device {
+    if (sender, device) == (ctx.principal()?, ctx.inner.device) {
         return Ok(());
     }
     let Comparison { view, asks } = rtk_codec::from_slice(bytes)?;
@@ -692,7 +724,7 @@ pub(crate) fn receive(
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
-        && !asked_too_soon(ctx, carrier, device, at)?
+        && !asked_too_soon(ctx, carrier, (sender, device), at)?
         && answers(ctx, space, seq, sender, round)?
     {
         if carrier == space {
@@ -764,17 +796,24 @@ pub(crate) fn observe(
     let space = remote.checkpoint.statement.space;
     let previous = state(ctx, space)?;
     let device = remote.checkpoint.statement.signer;
+    let mut signer = Err(Outcome::NotAdmitted);
+    for member in crate::space::roster(ctx, space)? {
+        if member.device == device {
+            signer = signed_by(ctx, &member, &remote.checkpoint)?
+                .map(|certificate| (member, certificate))
+                .ok_or(Outcome::SignatureInvalid);
+            if signer.is_ok() {
+                break;
+            }
+        }
+    }
     // A device's agreement with itself says nothing.
-    if device == ctx.inner.device {
+    let me = ctx.principal()?;
+    if device == ctx.inner.device && !signer.as_ref().is_ok_and(|(by, _)| by.principal != me) {
         return Ok(previous);
     }
-    let roster = crate::space::roster(ctx, space)?;
-    let member = roster
-        .iter()
-        .find(|c| c.device == device)
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    let certificate = signed_by(ctx, member, &remote.checkpoint)?
-        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
+    let (member, certificate) = signer?;
+    crate::compaction::signed(ctx, &certificate, &remote.checkpoint)?;
     // Even a claim whose epoch we cannot compare yet must be safe to retain.
     remote
         .checkpoint
@@ -786,12 +825,12 @@ pub(crate) fn observe(
     // Compare two claims from the same signer first: this can attribute equivocation, unlike
     // a mere mismatch between independent peers. An earlier claim counts as well as the last one,
     // or a true statement between two false ones would hide them.
-    let own_claims = key(space, device);
+    let own_claims = key(ctx.tx, space, (member.principal, device))?;
     let earlier = ctx.tx.scan::<ComparisonArtifacts>(PEER, &own_claims)?;
     let mut repeated = None;
     for (_, left) in earlier.iter().rev() {
         // One that can't be checked any more convicts nobody, and hides nothing either.
-        let Some(left_device) = signed_by(ctx, member, &left.checkpoint)? else {
+        let Some(left_device) = signed_by(ctx, &member, &left.checkpoint)? else {
             continue;
         };
         let pair = Compared {
@@ -846,7 +885,13 @@ pub(crate) fn observe(
         ctx.tx.put(UNJUDGED, &own_claims, &(remote, at))?;
         return state(ctx, space);
     };
-    ctx.tx.delete(UNJUDGED, &own_claims)?;
+    let waiting_for_burns =
+        remote.checkpoint.statement.burns.is_some() && left.checkpoint.statement.burns.is_none();
+    if waiting_for_burns && !guest {
+        ctx.tx.put(UNJUDGED, &own_claims, &(&remote, at))?;
+    } else {
+        ctx.tx.delete(UNJUDGED, &own_claims)?;
+    }
     let pair = Compared {
         at: ctx.now,
         left,
@@ -856,7 +901,7 @@ pub(crate) fn observe(
     };
     let result = compare(ctx, &pair, ctx.now)?;
     let contradicts = matches!(result, VerificationState::Contradicted { .. });
-    if guest && !proves_itself(&result) || at.is_none() && !contradicts {
+    if guest && !proves_itself(&result) || (at.is_none() || waiting_for_burns) && !contradicts {
         return state(ctx, space);
     }
     ctx.tx.put(VIEW, &own_claims, &pair)?;
@@ -895,7 +940,8 @@ fn chosen(ctx: &Ctx<'_>, partner: Option<OrgId>) -> Result<OrgLog> {
 }
 /// Whether `view` was made by somebody whom `log` names.
 fn speaks_of(ctx: &Ctx<'_>, log: &OrgLog, view: &ComparisonArtifacts) -> Result<bool> {
-    let signer = crate::facts::principal_of(ctx.tx, view.checkpoint.statement.signer)?;
+    let signer =
+        crate::facts::signed_by(ctx.tx, view.checkpoint.statement.signer, &view.checkpoint)?;
     let signer = match signer {
         Some(signer) => log_of_principal(ctx.tx, &ctx.inner.trust, signer),
         None => return Ok(log.partner().is_none()),
@@ -903,7 +949,7 @@ fn speaks_of(ctx: &Ctx<'_>, log: &OrgLog, view: &ComparisonArtifacts) -> Result<
     Ok(crate::receive::verdict(signer)?.is_ok_and(|found| found.partner() == log.partner()))
 }
 
-/// The KT log is known further: judge the peers' views that waited for it.
+/// The KT log or burn feed advanced. Judge views waiting for that prefix.
 pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
     for (_, (view, at)) in ctx
         .tx
@@ -918,8 +964,13 @@ pub(crate) fn judge_waiting(ctx: &mut Ctx<'_>) -> Result<()> {
 const ASKED: &str = "comparison-asked";
 /// Whether `device` asks again much sooner than an honest one does, since its last question that
 /// counted. It names the round itself, so without this one member could keep everybody answering.
-fn asked_too_soon(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, at: Timestamp) -> Result<bool> {
-    let key = key(space, device);
+fn asked_too_soon(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: (PrincipalId, DeviceId),
+    at: Timestamp,
+) -> Result<bool> {
+    let key = key(ctx.tx, space, member)?;
     let last: Option<Timestamp> = ctx.tx.get(ASKED, &key)?;
     if last.is_some_and(|last| at.saturating_since(last).as_millis() < GAP.as_millis() / 2) {
         return Ok(true);
@@ -1076,12 +1127,13 @@ fn ask(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
 /// Whether the exchange specifically required for this send is still missing.
 pub(crate) fn waiting_for_peer(ctx: &Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<bool> {
     let state = exchange(ctx.tx, record.space)?;
+    let bound = ctx
+        .bounds()?
+        .kt_staleness_in(record.policy.kt_max_staleness);
     Ok(!state.before.is_some_and(|before| {
         before.entry == id
             && before.generation == record.policy.generation
-            && before
-                .agreed
-                .is_some_and(|at| at.is_fresh(ctx.now, record.policy.kt_max_staleness))
+            && before.agreed.is_some_and(|at| at.is_fresh(ctx.now, bound))
     }) || crate::transparency::isolated(ctx, record)?)
 }
 
@@ -1177,7 +1229,8 @@ impl Endpoint {
     }
     /// Keep every space's comparisons fresh (§7.7): ask wherever the last one is older than half
     /// the time the space allows. A driver calls this periodically. In a deployment without
-    /// witnessed KT no comparison can succeed, so only a space that demands one asks there.
+    /// witnessed KT no comparison can succeed, so only a space that demands one asks there, or one that
+    /// reduces its tombstones under the members' checkpoints (§8.6).
     pub async fn exchange_comparisons(&self) -> Result<Vec<OutboxId>> {
         self.run_changed(|ctx| {
             let mut asked = Vec::new();
@@ -1185,10 +1238,14 @@ impl Endpoint {
                 if !record.is_operational() || !exchange(ctx.tx, record.space)?.others {
                     continue;
                 }
+                let bounds = ctx.bounds()?;
                 let within = match required(ctx.tx, &record)? {
                     Some(within) => within,
-                    None if witnesses_seen(ctx.tx)? >= record.policy.witness_k => {
-                        record.policy.kt_max_staleness
+                    None if witnesses_seen(ctx.tx)?
+                        >= bounds.kt_witnesses_in(record.policy.witness_k)
+                        || crate::compaction::chosen(&record) =>
+                    {
+                        bounds.kt_staleness_in(record.policy.kt_max_staleness)
                     }
                     None => continue,
                 };

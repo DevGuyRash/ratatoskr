@@ -26,12 +26,11 @@ pub struct ExportGrant {
     pub expiry: Timestamp,
 }
 impl ExportGrant {
-    fn validate(&self, now: Timestamp) -> Result<()> {
+    fn validate(&self, now: Timestamp, longest: rtk_types::DurationMs) -> Result<()> {
         if !matches!(self.right.as_str(), "project" | "declassify")
             || self.issued_at > now.saturating_add(crate::governance::CLOCK_SKEW)
             || self.expiry <= self.issued_at
-            || self.expiry.saturating_since(self.issued_at)
-                > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
+            || self.expiry.saturating_since(self.issued_at) > longest
             || self.audience.is_empty()
             || self.audience.len() > 1024
         {
@@ -135,7 +134,7 @@ impl Statement for AuthoritySnapshot {
         StatementClass::new("ratatoskr.sdk.authority", KeyClass::Device)
     }
 }
-pub(crate) const CONTROL: &str = "rtk-sdk.authority/2";
+pub(crate) use rtk_proto::custody::AUTHORITY_CONTROL as CONTROL;
 
 pub(crate) fn verify(
     ctx: &Ctx<'_>,
@@ -143,7 +142,9 @@ pub(crate) fn verify(
     creator: PrincipalId,
     signed: &Signed<AuthoritySnapshot>,
 ) -> Result<()> {
-    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))? {
+    if !crate::governance::signed_by(ctx, creator, |key| Ok(signed.verify(key).map(|_| ())?))?
+        && !crate::succession::agreed_snapshot(ctx, space, signed)?
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     check(ctx, space, &signed.statement)
@@ -165,7 +166,11 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, value: &AuthoritySnapshot) -> Result<()>
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     for grant in &value.rules.export_grants {
-        grant.validate(value.at)?;
+        // Every member judges the space's rules alike, so by the registry's bound.
+        grant.validate(
+            value.at,
+            rtk_types::SecurityBounds::default().longest_token(true),
+        )?;
     }
     Ok(())
 }
@@ -190,7 +195,10 @@ fn validate_rules(
         .clone()
         .unwrap_or_else(|| record.policy.rights_at(principal, ctx.now));
     for grant in &rules.grants {
-        if grant.grantee != principal
+        if matches!(
+            grant.target,
+            rtk_policy::GrantTarget::TemplatePublisher { .. }
+        ) || grant.grantee != principal
             || grant.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         {
             return Err(Outcome::PolicyDenied.into());
@@ -207,7 +215,7 @@ fn validate_rules(
         granted.insert(grant.right.clone());
     }
     for grant in &rules.export_grants {
-        grant.validate(ctx.now)?;
+        grant.validate(ctx.now, ctx.bounds()?.longest_token(true))?;
         granted.insert(grant.right.clone());
     }
     if rules.revoked {
@@ -256,7 +264,12 @@ pub(crate) fn postures(
             continue;
         }
         let facts = crate::facts::load(ctx.tx, member.principal)?.ok_or(Outcome::NotAdmitted)?;
-        match crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)? {
+        match crate::posture::signed(
+            ctx.tx,
+            &ctx.inner.trust,
+            (member.principal, member.device),
+            ctx.now,
+        )? {
             Some(posture) => postures.push(posture),
             None if floor.without_separation() => {
                 crate::posture::enough_keys(&floor, &facts)?;
@@ -291,9 +304,10 @@ pub(crate) fn check_floor(
             return Err(Outcome::SeparationRequired.into());
         }
         for member in devices {
-            let presented = postures
-                .iter()
-                .find(|posture| posture.statement.device == member.device);
+            let presented = postures.iter().find(|posture| {
+                let of = &posture.statement;
+                (of.principal, of.device) == (member.principal, member.device)
+            });
             let device = (*principal, member.device);
             check_device_floor(ctx, record, device, rights, presented, ctx.now)?;
         }
@@ -347,20 +361,157 @@ fn rules_of(
     record.policy.rules(principal)
 }
 
-/// The highest wake level the constraints on `principal` leave it (§11.2, §12.2).
-pub(crate) fn wake_restriction(
+/// Role restrictions apply to activation, never to ordinary delivery. Intersect
+/// every live role, including inherited roles, before projecting to the broker (§11.3).
+pub(crate) fn role_limits(
+    policy: &crate::space::SpacePolicy,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_wake::WakeBounds {
+    let rules = policy.rules(principal);
+    let inherited = rules.iter().flat_map(|rules| rules.inherited.as_set());
+    let roles = policy
+        .roles_of(principal, Some(now))
+        .flat_map(|role| &role.constraints);
+    bounds(inherited.chain(roles))
+}
+
+fn bounds<'a>(constraints: impl Iterator<Item = &'a Constraint>) -> rtk_wake::WakeBounds {
+    let mut result = rtk_wake::WakeBounds::default();
+    for constraint in constraints {
+        let mut limit = rtk_wake::WakeBounds::default();
+        match constraint {
+            Constraint::WakeCeiling(level) => limit.ceiling = Some(*level),
+            Constraint::WakeTargets(allowed) => limit.targets = Some(allowed.clone()),
+            Constraint::WakeBudget(maximum) => limit.maximum = Some(*maximum),
+            Constraint::WakeBudgetOver { maximum, window } => {
+                limit.maximum = Some(*maximum);
+                limit.window = Some(*window);
+            }
+            _ => continue,
+        }
+        result.intersect(&limit);
+    }
+    result
+}
+
+/// A borrowed level can be justified by any one grant. Each is bounded by its
+/// signed terms, subsequent tightening and the issuer's current restrictions.
+pub(crate) fn wake_limits(
+    policy: &crate::space::SpacePolicy,
+    principal: PrincipalId,
+    now: Timestamp,
+) -> rtk_broker::policy::WakeLimits {
+    use rtk_types::WakeLevel;
+    let mut limits = rtk_broker::policy::WakeLimits {
+        direct: role_limits(policy, principal, now),
+        ..Default::default()
+    };
+    if policy.grants.is_empty() {
+        return limits;
+    }
+    let rules = policy.rules(principal);
+    let inherited = rtk_wake::WakeBounds {
+        targets: bounds(rules.iter().flat_map(|rules| rules.inherited.as_set())).targets,
+        ..Default::default()
+    };
+    for (level, names) in [
+        (WakeLevel::Normal, &["wake:normal", "wake:urgent"][..]),
+        (WakeLevel::Urgent, &["wake:urgent"]),
+        (WakeLevel::Interrupt, &["interrupt", "wake:interrupt"]),
+    ] {
+        let direct = names
+            .iter()
+            .any(|name| policy.exercises(principal, name, now));
+        if direct && limits.direct.targets.is_none() {
+            continue;
+        }
+        for issuance in policy.live_issuances(principal, now) {
+            let Some(id) = issuance.revocation.first() else {
+                continue;
+            };
+            for grant in &issuance.grants {
+                if !matches!(grant.target, rtk_policy::GrantTarget::Space(_))
+                    || grant.issued_at.is_ahead_of(now)
+                    || now > grant.expiry
+                    || !names.iter().any(|name| {
+                        policy.permitted(principal, name)
+                            && Right::new(*name).is_ok_and(|right| grant.right.covers(&right))
+                    })
+                {
+                    continue;
+                }
+                let mut bounds = role_limits(policy, issuance.issuer, now);
+                bounds.intersect(&inherited);
+                if let Some(issued) = &issuance.wake_bounds {
+                    bounds.intersect(issued);
+                }
+                if let Some(kept) = policy.grant_wake_bounds.get(id) {
+                    bounds.intersect(kept);
+                }
+                // Name the signed right, not its index, current bounds or fallback level.
+                let key = [id.as_slice(), grant.right.as_str().as_bytes()].concat();
+                let sources = limits.borrowed.entry(level).or_default();
+                sources.direct = direct;
+                sources.loans.push(rtk_wake::WakeLoan {
+                    id: rtk_wake::WakeLoanId(rtk_crypto::sha256(&key)),
+                    bounds,
+                    expiry: grant.expiry,
+                });
+            }
+        }
+    }
+    limits
+}
+
+/// Project only changes in effective limits. Re-evaluate at each live role's end
+/// so that expiry of a child also releases any limits it alone inherited.
+pub(crate) fn wake_schedule(
     record: &SpaceRecord,
     principal: PrincipalId,
     now: Timestamp,
-) -> rtk_types::WakeLevel {
-    constraints_on(record, principal, now)
-        .into_iter()
-        .filter_map(|constraint| match constraint {
-            rtk_policy::Constraint::WakeCeiling(level) => Some(level),
-            _ => None,
-        })
-        .min()
-        .unwrap_or(rtk_types::WakeLevel::Interrupt)
+) -> BTreeMap<Timestamp, rtk_broker::policy::WakeLimits> {
+    let initial = wake_limits(&record.policy, principal, now);
+    if initial == rtk_broker::policy::WakeLimits::default() && record.policy.grants.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut steps = BTreeMap::from([(Timestamp::from_millis(0), initial)]);
+    let mut ends: BTreeSet<_> = record
+        .policy
+        .roles_of(principal, Some(now))
+        .filter_map(|role| role.expires)
+        .collect();
+    for issuance in record.policy.live_issuances(principal, now) {
+        ends.extend(
+            issuance
+                .grants
+                .iter()
+                .map(|g| {
+                    g.expiry
+                        .saturating_add(rtk_types::DurationMs::from_millis(1))
+                })
+                .filter(|end| *end > now),
+        );
+        ends.extend(
+            record
+                .policy
+                .roles_of(issuance.issuer, Some(now))
+                .filter_map(|role| role.expires),
+        );
+    }
+    for end in ends {
+        let limits = wake_limits(&record.policy, principal, end);
+        if steps
+            .last_key_value()
+            .is_none_or(|(_, prior)| *prior != limits)
+        {
+            steps.insert(end, limits);
+        }
+    }
+    if steps.len() == 1 && steps.values().all(|v| v == &Default::default()) {
+        steps.clear();
+    }
+    steps
 }
 
 /// Every restriction `principal` acts under in the space whatever it does: those it inherited and
@@ -377,7 +528,19 @@ pub(crate) fn constraints_on(
             record
                 .policy
                 .roles_of(principal, Some(now))
-                .flat_map(|role| role.constraints.iter().cloned()),
+                .flat_map(|role| &role.constraints)
+                // A role caps the grant (§11.2), never delivery. Independently
+                // inherited ceilings above still constrain operation authority.
+                .filter(|c| {
+                    !matches!(
+                        c,
+                        Constraint::WakeCeiling(_)
+                            | Constraint::WakeTargets(_)
+                            | Constraint::WakeBudget(_)
+                            | Constraint::WakeBudgetOver { .. }
+                    )
+                })
+                .cloned(),
         )
         .collect()
 }
@@ -419,7 +582,16 @@ pub(crate) fn may(
     principal: PrincipalId,
     right: &Right,
 ) -> Result<bool> {
-    if !record.policy.holds_at(principal, right.as_str(), ctx.now) {
+    may_at(record, principal, right, ctx.now)
+}
+
+pub(crate) fn may_at(
+    record: &SpaceRecord,
+    principal: PrincipalId,
+    right: &Right,
+    at: Timestamp,
+) -> Result<bool> {
+    if !record.policy.holds_at(principal, right.as_str(), at) {
         return Ok(false);
     }
     let rules = rules_of(record, principal);
@@ -430,7 +602,7 @@ pub(crate) fn may(
     Ok(!rules
         .as_ref()
         .is_some_and(|rules| rules.restrictions.stops(right.as_str()))
-        && InheritedConstraints::new(constraints_on(record, principal, ctx.now)).permits(
+        && InheritedConstraints::new(constraints_on(record, principal, at)).permits(
             &operation,
             rules.as_ref().and_then(|rules| rules.member.as_ref()),
             rtk_types::EffectClass::E1,
@@ -476,6 +648,12 @@ pub(crate) fn grants_for(
         .map(|rules| rules.grants.clone())
         .unwrap_or_default();
     for issuance in record.policy.live_issuances(principal, ctx.now) {
+        // A principal's inventory is shared. Local action and preflight must use this device.
+        if principal == ctx.principal()?
+            && !issuance.held_by(record, ctx.inner.keys().verifying_key())?
+        {
+            continue;
+        }
         if issuer_permits(
             ctx,
             record,
@@ -492,48 +670,123 @@ pub(crate) fn grants_for(
     Ok(grants)
 }
 
-/// Effective authority (§12.1) for an action of `principal` in a space that no capability token
-/// carries: its rights now through member rights and held roles, the scoped grants that count,
-/// its sequenced restrictions with the andon state in force, its revocation, its current
-/// declaration and the space's minimum classes, at `boundary`, now.
-pub(crate) fn decide(
+/// Use the declaration of the actual device, respecting any class pinned by the space.
+pub(crate) fn device_member(
     ctx: &Ctx<'_>,
-    record: &SpaceRecord,
     principal: PrincipalId,
-    operation: &OperationRequest,
-    boundary: Boundary,
-) -> Result<rtk_policy::AuthorizationDecision> {
-    let rules = rules_of(record, principal).unwrap_or_default();
-    let member = rules.member.as_ref();
-    let mut rights = record.policy.rights_at(principal, ctx.now);
-    // A guest's `send` is in the threads its link names (§13.5).
-    if operation.op == "send"
-        && record.policy.is_guest(principal)
-        && operation.thread.is_some_and(|thread| {
-            let kind = rtk_types::Kind::Text;
-            record.policy.posts(principal, &kind, thread, ctx.now)
-        })
+    device: DeviceId,
+    rules: &AuthorityRules,
+) -> Result<Option<MemberDeclaration>> {
+    let declared = crate::posture::enforced(ctx, principal, device)?.map(|p| p.declaration);
+    if rules
+        .member
+        .as_ref()
+        .is_some_and(|expected| Some(expected) != declared.as_ref())
     {
-        rights.extend(rtk_policy::guest_rights());
+        return Err(Outcome::PolicyDenied.into());
     }
-    Ok(rtk_policy::effective_authority(
-        &rtk_policy::AuthorityInput {
-            registry: &ctx.inner.registry,
-            principal,
-            operation,
-            role_rights: &rights,
-            grants: &grants_for(ctx, record, principal, operation, boundary, member)?,
-            token: None,
-            inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
-            restrictions: &restrictions_on(ctx, record, principal, boundary)?,
-            member,
-            space_minimums: Some(&rules.minimums),
-            consent: None,
+    Ok(declared)
+}
+
+/// Immutable inputs from the same transaction as the role table (§12.1, §22.8).
+pub(crate) struct DecisionFacts {
+    grants: Vec<ScopedGrant>,
+    restrictions: MandatoryRestrictions,
+    inherited: InheritedConstraints,
+    declared: Option<MemberDeclaration>,
+    minimums: Option<SpaceMinimums>,
+    revoked: bool,
+    boundary: Boundary,
+    now: Timestamp,
+}
+
+impl DecisionFacts {
+    pub(crate) fn read(
+        ctx: &Ctx<'_>,
+        record: &SpaceRecord,
+        principal: PrincipalId,
+        operation: &OperationRequest,
+        boundary: Boundary,
+        device: Option<DeviceId>,
+        lineage: Option<rtk_types::RequestId>,
+    ) -> Result<Self> {
+        let rules = rules_of(record, principal).unwrap_or_default();
+        let declared = if let Some(device) = device {
+            if record.policy.kind == crate::SpaceKind::Group {
+                crate::posture::floor(
+                    ctx.tx,
+                    ctx.now,
+                    &ctx.inner.trust,
+                    &record.policy.policy,
+                    principal,
+                    device,
+                    &ctx.inner.registry.resolve(&operation.op).required_rights,
+                )?;
+            }
+            device_member(ctx, principal, device, &rules)?
+        } else {
+            rules.member.clone()
+        };
+        let member = declared.as_ref();
+        let mut inherited = constraints_on(record, principal, ctx.now);
+        if let Some(request) = lineage {
+            inherited.extend(
+                crate::safety::constraints(ctx, record.space, request)?
+                    .as_set()
+                    .iter()
+                    .cloned(),
+            );
+        }
+
+        Ok(Self {
+            grants: grants_for(ctx, record, principal, operation, boundary, member)?,
+            restrictions: restrictions_on(ctx, record, principal, boundary)?,
+            inherited: InheritedConstraints::new(inherited),
+            declared,
+            // The broker projects a principal. Only the endpoint knows the spending device.
+            minimums: (device.is_some() || !matches!(boundary, Boundary::BudgetReservation))
+                .then(|| rules.minimums.clone()),
             revoked: rules.revoked,
             boundary,
             now: ctx.now,
-        },
-    ))
+        })
+    }
+
+    pub(crate) fn evaluate(
+        &self,
+        registry: &OperationRegistry,
+        record: &SpaceRecord,
+        principal: PrincipalId,
+        operation: &OperationRequest,
+    ) -> rtk_policy::AuthorizationDecision {
+        let mut rights = record.policy.rights_at(principal, self.now);
+        // A guest's `send` is in the threads its link names (§13.5).
+        if operation.op == "send"
+            && record.policy.is_guest(principal)
+            && operation.thread.is_some_and(|thread| {
+                let kind = rtk_types::Kind::Text;
+                record.policy.posts(principal, &kind, thread, self.now)
+            })
+        {
+            rights.extend(rtk_policy::guest_rights());
+        }
+        rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
+            registry,
+            principal,
+            operation,
+            role_rights: &rights,
+            grants: &self.grants,
+            token: None,
+            inherited: &self.inherited,
+            restrictions: &self.restrictions,
+            member: self.declared.as_ref(),
+            space_minimums: self.minimums.as_ref(),
+            consent: None,
+            revoked: self.revoked,
+            boundary: self.boundary,
+            now: self.now,
+        })
+    }
 }
 
 /// Apply a sequenced authority snapshot, checked as every member checks it at the sequenced time:
@@ -602,64 +855,80 @@ impl Endpoint {
         principal: PrincipalId,
         action: Option<AuthorityAction>,
     ) -> Result<AuthorityView> {
-        self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.rights.contains_key(&ctx.principal()?) {
-                return Err(Outcome::NotVisible.into());
-            }
-            if !record.policy.rights.contains_key(&principal) {
-                return Err(Outcome::NotFound.into());
-            }
-            let decision = match action {
-                Some(action) => {
-                    let decision = decide(
+        let (record, now, evaluation) = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                if !record.policy.rights.contains_key(&ctx.principal()?) {
+                    return Err(Outcome::NotVisible.into());
+                }
+                if !record.policy.rights.contains_key(&principal) {
+                    return Err(Outcome::NotFound.into());
+                }
+                let evaluation = if let Some(action) = action {
+                    let operation = action.request(space);
+                    let facts = DecisionFacts::read(
                         ctx,
                         &record,
                         principal,
-                        &action.request(space),
+                        &operation,
                         Boundary::Dispatch,
+                        None,
+                        None,
                     )?;
-                    Some((
-                        action.operation,
+                    Some((action.operation, operation, facts))
+                } else {
+                    None
+                };
+                Ok((record, ctx.now, evaluation))
+            })
+            .await?;
+        // Evaluating the immutable snapshot holds neither the database nor the RNG lock.
+        // A later action still rechecks authority in its own transaction.
+        let inner = self.inner.clone();
+        self.pool
+            .submit(move || -> Result<_> {
+                rtk_env::failpoint!("endpoint.authority_snapshot")?;
+                let decision = evaluation.map(|(name, operation, facts)| {
+                    let decision = facts.evaluate(&inner.registry, &record, principal, &operation);
+                    (
+                        name,
                         (!decision.allowed)
                             .then(|| decision.outcome.unwrap_or(Outcome::PolicyDenied)),
-                    ))
-                }
-                None => None,
-            };
-            Ok(AuthorityView {
-                guest: record.policy.guest(principal).cloned(),
-                rules: rules_of(&record, principal)
-                    .unwrap_or_default()
-                    .into_owned(),
-                generation: record.policy.generation,
-                rights: record.policy.rights_at(principal, ctx.now),
-                grants: rules_of(&record, principal)
-                    .into_iter()
-                    .flat_map(|rules| rules.grants.clone())
-                    .chain(
-                        record
-                            .policy
-                            .live_issuances(principal, ctx.now)
-                            .flat_map(|issuance| issuance.grants.iter().cloned()),
                     )
-                    .collect(),
-                roles: record
-                    .policy
-                    .roles
-                    .values()
-                    .map(|signed| &signed.statement)
-                    .filter(|edit| {
-                        edit.holders.contains(&principal)
-                            && !record.policy.lapsed(&edit.role, principal)
-                    })
-                    .map(|edit| (edit.role.clone(), edit.version))
-                    .collect(),
-                authority_generation: record.policy.authority_generation(),
-                decision,
-            })
-        })
-        .await
+                });
+                Ok(AuthorityView {
+                    guest: record.policy.guest(principal).cloned(),
+                    rules: rules_of(&record, principal)
+                        .unwrap_or_default()
+                        .into_owned(),
+                    generation: record.policy.generation,
+                    rights: record.policy.rights_at(principal, now),
+                    grants: rules_of(&record, principal)
+                        .into_iter()
+                        .flat_map(|rules| rules.grants.clone())
+                        .chain(
+                            record
+                                .policy
+                                .live_issuances(principal, now)
+                                .flat_map(|issuance| issuance.grants.iter().cloned()),
+                        )
+                        .collect(),
+                    roles: record
+                        .policy
+                        .roles
+                        .values()
+                        .map(|signed| &signed.statement)
+                        .filter(|edit| {
+                            edit.holders.contains(&principal)
+                                && !record.policy.lapsed(&edit.role, principal)
+                        })
+                        .map(|edit| (edit.role.clone(), edit.version))
+                        .collect(),
+                    authority_generation: record.policy.authority_generation(),
+                    decision,
+                })
+            })?
+            .await?
     }
 
     /// As the space's policy issuer, change what `principal`'s authority snapshot states, made at the
@@ -712,6 +981,9 @@ impl Endpoint {
     /// ([`follow_partners`](crate::BrokerClient::follow_partners)) for the spaces it sequences.
     pub async fn partners_due(&self) -> Result<bool> {
         self.run(|ctx| {
+            if !crate::succession::awaited(ctx)?.is_empty() {
+                return Ok(true);
+            }
             for partner in crate::sequencer::partners(ctx)? {
                 if !crate::sequencer::is_compared(ctx, &partner)
                     || crate::facts::partner_due(ctx.tx, ctx.now, &partner)?
@@ -732,10 +1004,20 @@ impl Endpoint {
         })
         .await
     }
+
+    /// [`Self::require_fresh_authority`] for something that starts in `space`, whose own server's
+    /// word has to be current too where a partner sequences it (§5.1, §18.1).
+    pub async fn require_fresh_authority_in(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            crate::recovery_evidence::require_ready(ctx)?;
+            crate::facts::require_fresh_in(ctx, space)
+        })
+        .await
+    }
 }
 
 /// Sign and queue one complete authority revision as the space's policy issuer.
-fn queue_authority(
+pub(crate) fn queue_authority(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     principal: PrincipalId,
@@ -840,6 +1122,12 @@ impl Endpoint {
                 .request(&change, std::time::Duration::from_secs(10))
                 .await?;
             self.run_changed(move |ctx| {
+                if let Some(old) = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
+                {
+                    crate::succession::past::publishing(ctx.tx, space, &old)?;
+                }
                 ctx.tx
                     .put("native-broker-policy", space.as_bytes(), &change.policy)
             })

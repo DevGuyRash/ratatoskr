@@ -50,7 +50,10 @@ pub fn dispatch_trusted(
     body.lineage.trust_floor = trust;
     let (size_bucket, plaintext) = body.to_plaintext(&[]).unwrap();
     let space = SpaceId::from_bytes([1; 16]);
-    let request_id = RequestId::from_bytes([3; 16]);
+    let request_id = match &body.payload {
+        Payload::Progress(progress) => progress.request,
+        _ => RequestId::from_bytes([3; 16]),
+    };
     let mut header = PublicHeader {
         space,
         thread: ThreadId::from_bytes([2; 16]),
@@ -76,6 +79,7 @@ pub fn dispatch_trusted(
         retention_class: RetentionClass::default(),
         effect_class: None,
         idempotency_key: IdempotencyKey([13; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: Generation(0),
         capability_ref: None,
@@ -90,7 +94,10 @@ pub fn dispatch_trusted(
     let aad = signed.aad().unwrap();
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(seq),

@@ -11,11 +11,16 @@ mod managed_gateway;
 mod organization;
 #[path = "support/release.rs"]
 mod release;
+#[cfg(target_os = "linux")]
+#[path = "support/second_device.rs"]
+mod second_device;
 mod support;
 
 use gateway_service::{Curl, GatewayService, rand_id, request_id};
 use organization::Organization;
 use rtk_types::{DurationMs, PrincipalId, SpaceId, ThreadId};
+#[cfg(target_os = "linux")]
+use second_device::SecondDevice;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -49,6 +54,46 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
 
 /// Ask to join `space`; returns the request. A space takes requests as soon as those who decide them
 /// have shared its admission key, which their daemon does by itself after the space was made.
+/// The operator's own device, which none of their agents reaches.
+#[cfg(target_os = "linux")]
+fn deciding_device(organization: &Organization, state: &std::path::Path) -> SecondDevice {
+    let phone = SecondDevice::new(state, None);
+    let invitation = organization.rtk(&["enroll", "--add-device"]);
+    let admit = phone.join(organization.rtkd(), &invitation);
+    let admitted = organization.rtk(&admit.each_ref().map(String::as_str));
+    phone.finish(organization.rtkd(), &admitted);
+    phone
+}
+
+/// Create a gateway link. Each one needs a person's approval (PRD §6.9, §13.8): they read on `phone`
+/// what it opens, and the same creation then goes through. The right and the declaration of the
+/// device may still be on their way.
+#[cfg(target_os = "linux")]
+async fn approved_link(
+    organization: &Organization,
+    phone: &SecondDevice,
+    request: &Value,
+) -> Value {
+    let mut asked = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        let mut reply = organization.reply("link.create", request);
+        if reply["status"] == "completed" {
+            assert!(asked, "no gateway link without a person: {reply}");
+            return reply["result"].take();
+        }
+        if reply["outcome"] == "ceremony-required" {
+            asked = true;
+            let proposal = json!({"proposal": reply["proposal_id"]});
+            let proposal = organization.operation("proposal.get", &proposal);
+            let (_, answer) = phone.confirm(organization.rtkd(), "confirm", &proposal.to_string());
+            reply = organization.answer(&["confirm", "--args", &answer])["reply"].take();
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
 async fn request_to_join(gateway: &GatewayService, space: SpaceId, note: &str) -> Value {
     let mut request = Value::Null;
     until("the space takes requests", || {
@@ -98,6 +143,10 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let ca = rtk_testkit::TestCa::new();
     let organization = Organization::start().await;
     let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    let evidence = gateway.evidence_case(
+        "an_operator_brings_a_gateway_into_service_and_takes_it_out_again",
+        &["reach.r1"],
+    );
 
     // B2: nothing runs before the operator said who operates it, and nothing before enrollment.
     let undeclared = gateway.ask("run", &[]).unwrap_err();
@@ -196,6 +245,9 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
     let status = gateway.call("gateway.status", &json!({}));
     assert_eq!(status["closed"][0]["space"], json!(space), "{status}");
     assert_eq!(status["closed"][0]["authors"], json!([author]), "{status}");
+    let help = status["closed"][0]["explanation"].as_str().unwrap();
+    assert!(help.contains(&format!("rtk consent widen {space}")));
+    assert!(help.contains("publish-derivatives --args"));
     let open = |space| {
         let answer = organization.operation(
             "consent.publish-derivatives",
@@ -264,10 +316,30 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
             &json!([{"name": "Example model API", "operator": "Example AI"}]),
         )
         .unwrap();
+    // The operator reads for each delegate that a copy of its credential is as good as the delegate.
+    let status = gateway.call("gateway.status", &json!({}));
+    assert_eq!(status["details"].as_array().unwrap().len(), 2, "{status}");
+    for delegate in status["details"].as_array().unwrap() {
+        assert_eq!(delegate["proof"]["signs_requests"], false, "{status}");
+        assert_eq!(delegate["proof"]["tool"], Value::Null, "{status}");
+    }
     let ended = gateway.call("delegate.revoke", &json!({"principal": agent}));
     assert_eq!(ended["state"], "revoked", "{ended}");
     let refused = curl.operation("message.read", &authorization, &json!({"message": task}));
     assert_eq!(refused["outcome"], "policy-denied", "{refused}");
+    // The delegate that is left may only read. Whoever asks for work now is told that nobody here
+    // carries it out, and not that somebody declined.
+    let unclaimed = organization.request(space, work);
+    until("the requester learns that nobody here can claim", || {
+        let explained = organization.operation(
+            "explain",
+            &json!({"target": {"kind": "request", "id": unclaimed}, "diagram": false}),
+        );
+        explained["denials"]
+            .to_string()
+            .contains("capability-absent")
+    })
+    .await;
     assert_eq!(
         curl.operation("message.read", &other, &json!({"message": task}))["status"],
         "completed"
@@ -333,15 +405,22 @@ async fn an_operator_brings_a_gateway_into_service_and_takes_it_out_again() {
         !log.windows(URL_MARKER.len())
             .any(|w| w == URL_MARKER.as_bytes())
     );
+    evidence.passed();
 }
 
 /// §13.5, §17.4 (R1): somebody who can send a header and a body, and nothing else, leaves a message
-/// in a drop box that the gateway serves for its creator.
+/// in a drop box that the gateway serves for its creator. The device that approves the links runs as
+/// a machine of its own, which takes Linux.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let ca = rtk_testkit::TestCa::new();
     let organization = Organization::start().await;
     let mut gateway = GatewayService::new(&organization.connection(), &ca).await;
+    let evidence = gateway.evidence_case(
+        "a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway",
+        &["reach.r1"],
+    );
     gateway.ask("declare", &[OPERATOR, INFRASTRUCTURE]).unwrap();
     let principal = enroll(&organization, &gateway);
     gateway.start().await;
@@ -369,23 +448,20 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
             "host_independent": true,
         },
     });
-    let mut created = Value::Null;
-    until("the role lets its holder create L3 links", || {
-        created = organization.reply("link.create", &request);
-        created["status"] == "completed"
-    })
-    .await;
-    let created = &created["result"];
+    // Said while this computer still holds the controller keys, which go to the phone next.
+    organization.operation(
+        "consent.publish-derivatives",
+        &json!({"space": space, "value": "allow"}),
+    );
+    let place = tempfile::tempdir().unwrap();
+    let phone = deciding_device(&organization, &place.path().join("phone"));
+    let created = &approved_link(&organization, &phone, &request).await;
     let link = created["link"].clone();
     let url = created["share_url"].as_str().unwrap();
     let path = url.strip_prefix(gateway.origin.as_str()).unwrap();
     let authorization = created["authorization"].as_str().unwrap();
     // Publish one message for both retrieval modes, using the same operator
     // handoff as the drop box. The agent receives only each URL and header.
-    organization.operation(
-        "consent.publish-derivatives",
-        &json!({"space": space, "value": "allow"}),
-    );
     let thread = organization.thread(space, "bulletins");
     let source = organization.send(space, thread, "The archive opens tomorrow");
     let mut views = Vec::new();
@@ -395,7 +471,7 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         view["mode"] = json!(mode);
         view["uses"] = Value::Null;
         view["messages"] = json!([source]);
-        let created = organization.operation("link.create", &view);
+        let created = approved_link(&organization, &phone, &view).await;
         assert_eq!(created["mode"], mode);
         views.push(created);
     }
@@ -432,6 +508,18 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
         } else {
             assert_eq!(again, (status, body));
         }
+    }
+    // §13.8: the creator reads where the readers were, and these read from this machine.
+    for view in &views {
+        let explained = organization.operation(
+            "explain",
+            &json!({"target": {"kind": "link", "id": view["link"]}, "diagram": false}),
+        );
+        assert_eq!(
+            explained["registration"]["coarse_ip_classes"],
+            json!(["private"]),
+            "{explained}"
+        );
     }
     // Without the credential, or with another, there is no drop box here.
     let wrong = format!("Bearer {}", "A".repeat(22));
@@ -495,6 +583,7 @@ async fn a_header_only_client_leaves_a_message_in_a_drop_box_of_the_gateway() {
     let third = curl.deposit(path, Some(authorization), "one too many", None);
     assert_eq!(third.0, 404);
     gateway.stop().await;
+    evidence.passed();
 }
 
 /// Leave `space`: another member has to carry it out, and then it is done.

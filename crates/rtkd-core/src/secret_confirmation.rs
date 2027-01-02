@@ -8,8 +8,8 @@
 use crate::{Error, Result};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
-use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal};
-use rtk_types::{HasOutcome, MraClass, Outcome, UseClass};
+use rtk_secrets::policy::{ControllerGrant, ControllerGrantKind, Destination, Reveal, SignedGrant};
+use rtk_types::{HasOutcome, Outcome};
 use std::{
     io::{Read, Write},
     path::Path,
@@ -148,15 +148,7 @@ impl DeviceInput {
         let line = self.text(1024 * 1024, what).await?;
         let value: serde_json::Value =
             serde_json::from_slice(&line).map_err(|_| Error::malformed(what))?;
-        let artifact = value
-            .pointer("/reply/result")
-            .unwrap_or(&value)
-            .get(field)
-            .ok_or_else(|| Error::malformed(what))?;
-        serde_json::from_value::<rtk_api::dto::Rce<T>>(artifact.clone())
-            .ok()
-            .and_then(|artifact| artifact.decode().ok())
-            .ok_or_else(|| Error::malformed(what))
+        printed(&value, field, what)
     }
     pub(crate) async fn line(&mut self, deadline: tokio::time::Instant) -> Result<Vec<u8>> {
         const WHAT: &str = "separate device input";
@@ -176,12 +168,18 @@ impl DeviceInput {
     /// Show the person a decision with `show`, and wait until they type back the code that goes
     /// with it; anything else declines. The code is made here and now: whoever wrote what was
     /// carried to this device cannot know it, and whatever came in before it is shown is dropped,
-    /// so only somebody who reads this device's display answers (§20.1 conditions 1 and 3).
+    /// so only somebody who reads this device's display answers (§20.1 conditions 1 and 3). The
+    /// deadline is when the decision itself lapses; one that never does has none (condition 4).
     pub(crate) async fn confirmed_by_human(
         &mut self,
-        deadline: tokio::time::Instant,
+        deadline: impl Into<Option<tokio::time::Instant>>,
         show: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
+        // tokio's clock has no last instant. A year is longer than anybody leaves this open.
+        const OPEN: std::time::Duration = std::time::Duration::from_secs(365 * 24 * 60 * 60);
+        let deadline = deadline
+            .into()
+            .unwrap_or_else(|| tokio::time::Instant::now() + OPEN);
         const WHAT: &str = "that was not the code shown under the decision, so nothing was signed: run the command again and type the new code it shows";
         let mut random = [0u8; 5];
         rand_core::RngCore::try_fill_bytes(&mut rtk_crypto::OsRng, &mut random)
@@ -200,6 +198,23 @@ impl DeviceInput {
         }
         Ok(())
     }
+}
+
+/// The artifact `rtk` printed as `field` in the answer `value`.
+fn printed<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
+    value: &serde_json::Value,
+    field: &str,
+    what: &'static str,
+) -> Result<T> {
+    let artifact = value
+        .pointer("/reply/result")
+        .unwrap_or(value)
+        .get(field)
+        .ok_or_else(|| Error::malformed(what))?;
+    serde_json::from_value::<rtk_api::dto::Rce<T>>(artifact.clone())
+        .ok()
+        .and_then(|artifact| artifact.decode().ok())
+        .ok_or_else(|| Error::malformed(what))
 }
 
 /// When the human's decision on `proposal` lapses, as a deadline on this device's clock.
@@ -314,6 +329,50 @@ impl ConfirmingDevice {
     }
 }
 
+/// The proposal in what `rtk` or an organization's authority printed, as `rtkd device confirm` takes it.
+pub fn printed_proposal(bytes: &[u8]) -> Result<rtk_api::dto::Rce<rtk_proto::Proposal>> {
+    const WHAT: &str = "confirmation proposal";
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| Error::malformed(WHAT))?;
+    let proposal: rtk_proto::Proposal = printed(&value, "proposal", WHAT)?;
+    rtk_api::dto::Rce::new(&proposal).map_err(|_| Error::malformed(WHAT))
+}
+
+/// Exactly the statements a controller signs, on either separated channel (§25 D3/D4).
+pub(crate) fn activation_grants(proposal: &rtk_proto::Proposal) -> Result<Vec<ControllerGrant>> {
+    let (policy, created) = crate::ops::secret::activation_decision(&proposal.decision)?;
+    let mut grants = Vec::new();
+    let recipients = crate::ops::secret::grantees(&policy);
+    for clause in &policy.uses {
+        let Some(kind) = policy.needed_grant(clause) else {
+            continue;
+        };
+        for recipient in &recipients {
+            grants.push(ControllerGrant {
+                acknowledgment: kind.acknowledgment().into(),
+                kind: kind.clone(),
+                creator: policy.creator,
+                handle: policy.handle,
+                generation: policy.generation,
+                recipient: *recipient,
+                destination: clause.destination.clone(),
+                use_name: clause.name.clone(),
+                expires: policy.expires,
+            });
+            if grants.len() > crate::ops::secret::MAX_GRANTS {
+                return Err(Error::malformed("secret controller grant bounds"));
+            }
+        }
+    }
+    if let Some(crate::ops::secret::Creation::Mint(target)) =
+        created.as_ref().map(|created| &created.creation)
+    {
+        grants.push(target.grant(policy.creator, proposal.expiry));
+    }
+    grants.extend(ControllerGrant::top_up(&policy));
+    Ok(grants)
+}
+
 pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
     let device = ConfirmingDevice::open(state).await?;
     let ConfirmingDevice {
@@ -332,38 +391,15 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
         return print_confirmation(&proposal, &confirmation, &[]);
     }
     let (policy, _) = crate::ops::secret::activation_decision(&proposal.decision)?;
-    // The grants are rendered and covered by the confirmed digest; they leave this device
-    // only together with the human's confirmation of exactly this rendering.
+    let statements = activation_grants(&proposal)?;
     let mut grants = Vec::new();
-    let pass_through: Vec<_> = policy
-        .uses
-        .iter()
-        .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
-        .collect();
-    if !pass_through.is_empty() {
+    if !statements.is_empty() {
         let controllers = controller_keys(endpoint, keys.as_ref()).await?;
-        let recipients = crate::ops::secret::pass_through_grantees(&policy);
-        for (clause, recipient) in pass_through
-            .into_iter()
-            .flat_map(|clause| recipients.iter().map(move |recipient| (clause, *recipient)))
-        {
+        for statement in statements {
             for controller in &controllers {
                 grants.push(
-                    Signed::sign(
-                        ControllerGrant {
-                            kind: ControllerGrantKind::PassThrough,
-                            creator: policy.creator,
-                            handle: policy.handle,
-                            generation: policy.generation,
-                            recipient,
-                            destination: clause.destination.clone(),
-                            use_name: clause.name.clone(),
-                            expires: policy.expires,
-                            acknowledgment: "acknowledged: reveal-equivalent".into(),
-                        },
-                        controller,
-                    )
-                    .map_err(super::custody::domain)?,
+                    SignedGrant::sign(statement.clone(), controller)
+                        .map_err(super::custody::domain)?,
                 );
             }
         }
@@ -391,6 +427,14 @@ pub fn render(proposal: &rtk_proto::Proposal) -> Result<(String, rtk_proto::Rend
     use rtk_proto::CeremonyClass;
     // Everything the endpoint itself asks a person is one of its typed decisions.
     let unknown = match rtk_sdk::render_proposal(proposal) {
+        Ok(_)
+            if matches!(
+                rtk_sdk::proposal_decision(proposal),
+                Ok(rtk_sdk::TypedDecision::ControllerStatement(_))
+            ) =>
+        {
+            return Err(Error::malformed(crate::ceremony::CONTROLLERS_SIGN));
+        }
         Ok(rendered) => return Ok((rendered.text, rendered.digest)),
         Err(error) => super::custody::domain(error),
     };
@@ -478,7 +522,7 @@ async fn confirmed(
 fn print_confirmation(
     proposal: &rtk_proto::Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
-    grants: &[Signed<ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> Result<()> {
     let grants = grants
         .iter()
@@ -509,7 +553,9 @@ fn print_confirmation(
 /// to and hands out its public half, renders the proposal made for exactly that key, signs the
 /// controller's reveal grant where the policy needs one, and after the human confirms the
 /// rendered code, returns the confirmation. When the caller brings back the value sealed to
-/// this device's key, it is opened and shown here, and nowhere else.
+/// this device's key, it is opened and shown here, and nowhere else. With too few controller keys to
+/// reveal at once (§12.9), it also signs the statement the principal's devices can object to, keeps
+/// the key in its key store and ends: [`finish_reveal`] shows the value.
 async fn confirm_reveal(
     endpoint: &crate::endpoint::EndpointRuntime,
     keys: &dyn KeyStore,
@@ -543,6 +589,7 @@ async fn confirm_reveal(
     }
     let policy = &decision.policy;
     let mut grants = Vec::new();
+    let mut controllers = Vec::new();
     if policy.reveal == Reveal::Controller {
         // One statement, signed by every controller key of the current set this device holds.
         let grant = ControllerGrant {
@@ -561,11 +608,27 @@ async fn confirm_reveal(
             expires: proposal.expiry,
             acknowledgment: "reveal".into(),
         };
-        for controller in controller_keys(endpoint, keys).await? {
-            grants.push(Signed::sign(grant.clone(), &controller).map_err(super::custody::domain)?);
+        controllers = controller_keys(endpoint, keys).await?;
+        for controller in &controllers {
+            grants.push(
+                SignedGrant::sign(grant.clone(), controller).map_err(super::custody::domain)?,
+            );
         }
     }
-    let (text, digest) = crate::ops::secret::render_reveal(&proposal, endpoint.device(), &grants)?;
+    let (mut text, digest) =
+        crate::ops::secret::render_reveal(&proposal, endpoint.device(), &grants)?;
+    let allow = rtk_proto::ControllerStatementBody::RevealAllow {
+        secret: policy.handle,
+        decision: digest.0,
+    };
+    let waits = policy.reveal == Reveal::Controller && {
+        let set = endpoint.endpoint().controller_set().await;
+        let set = set.map_err(super::custody::domain)?;
+        !rtk_identity::effective_without_window(&set, &allow, controllers.len())
+    };
+    if waits {
+        text.push_str("This device holds too few controller keys to show the value at once. It prints a confirmation and then a statement. From when you hand in the statement with `rtk consent answer`, every device of yours can object for 72 hours. If none does, hand in the confirmation with `rtk confirm` within two days after that, and show the value here with `rtkd device reveal --finish`. This device keeps the key for it until then.\n");
+    }
     let digest_text = data_encoding::HEXLOWER.encode(&digest.0);
     input
         .confirmed_by_human(decision_deadline(endpoint, &proposal), |code| {
@@ -603,13 +666,78 @@ async fn confirm_reveal(
             })
             .collect::<Result<Vec<_>>>()?,
     };
-    writeln!(
-        output,
-        "{}",
-        serde_json::to_string(&request).map_err(|_| Error::malformed("secret reveal reply"))?
-    )?;
+    let request =
+        serde_json::to_string(&request).map_err(|_| Error::malformed("secret reveal reply"))?;
+    if waits {
+        let statement = rtk_proto::SignedControllerStatement::sign_ed25519(
+            rtk_proto::ControllerStatement {
+                principal: endpoint.principal(),
+                body: allow,
+                signed_at: endpoint.endpoint().now(),
+            },
+            &controllers.iter().collect::<Vec<_>>(),
+        )
+        .map_err(super::custody::domain)?;
+        keys.put_agreement_key(&waiting_key(policy.handle), &reveal_key)
+            .map_err(super::custody::domain)?;
+        let statement = rtk_api::dto::Rce::new(&statement).map_err(super::custody::domain)?;
+        let statement = serde_json::json!({ "statement": statement });
+        writeln!(output, "{request}\n{statement}")?;
+        return Ok(output.flush()?);
+    }
+    writeln!(output, "{request}")?;
     output.flush()?;
     let sealed: rtk_proto::SecretEnvelope = input.artifact("sealed", "sealed reveal").await?;
+    show(endpoint, &reveal_key, &decision, &sealed)
+}
+
+/// Where this device keeps the key of a reveal of `secret` that waits for objections. A later reveal
+/// of the same secret takes its place.
+fn waiting_key(secret: rtk_types::SecretHandleId) -> String {
+    format!("daemon-reveal-{}", secret.to_bare_string())
+}
+
+/// Show the value of a reveal this device confirmed before its objection window (§12.9), from what
+/// `rtk secret reveal` prints once the daemon confirmed it. The key it was sealed to is destroyed.
+pub async fn finish_reveal(state: &Path) -> Result<()> {
+    const WHAT: &str = "sealed reveal";
+    let device = ConfirmingDevice::open(state).await?;
+    let line = DeviceInput::stdin().text(1024 * 1024, WHAT).await?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(&line).map_err(|_| Error::malformed(WHAT))?;
+    let proposal: rtk_proto::Proposal = printed(&answer, "proposal", WHAT)?;
+    let decision: crate::ops::secret::RevealDecision = rtk_codec::from_slice(&proposal.decision)
+        .map_err(|_| Error::malformed("secret reveal decision"))?;
+    let name = waiting_key(decision.policy.handle);
+    let key = device
+        .keys
+        .agreement_key(&name)
+        .map_err(super::custody::domain)?
+        .ok_or_else(|| {
+            Error::refused(
+                Outcome::NotFound,
+                "no reveal of this secret waits on this device",
+            )
+        })?;
+    let sealed = printed(&answer, "sealed", WHAT).map_err(|_| {
+        Error::refused(
+            Outcome::CeremonyRequired,
+            "the value is not sealed yet: run `rtk confirm` with what this device printed, then `rtk secret reveal` again",
+        )
+    })?;
+    show(&device.endpoint, &key, &decision, &sealed)?;
+    device.keys.remove(&name).map_err(super::custody::domain)?;
+    Ok(())
+}
+
+/// Open the value sealed to `reveal_key`, a key of this device, and show it here.
+fn show(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    reveal_key: &rtk_crypto::X25519Secret,
+    decision: &crate::ops::secret::RevealDecision,
+    sealed: &rtk_proto::SecretEnvelope,
+) -> Result<()> {
+    let mut output = std::io::stdout().lock();
     if sealed.device != endpoint.device() || sealed.custodian_key != reveal_key.public_key() {
         return Err(Error::refused(
             Outcome::DecryptFailed,
@@ -617,9 +745,9 @@ async fn confirm_reveal(
         ));
     }
     let value = rtk_crypto::hpke_open(
-        &reveal_key,
+        reveal_key,
         rtk_custodian::reveal::REVEAL_INFO,
-        &rtk_custodian::reveal::reveal_aad(policy, decision.recipient, endpoint.device()),
+        &rtk_custodian::reveal::reveal_aad(&decision.policy, decision.recipient, endpoint.device()),
         &sealed.envelope,
     )
     .map_err(|_| Error::refused(Outcome::DecryptFailed, "sealed reveal"))?;

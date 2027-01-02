@@ -10,6 +10,9 @@ mod api;
 mod daemon;
 #[path = "support/governance.rs"]
 mod governance;
+#[allow(dead_code)]
+#[path = "../../rtk-e2e/tests/support/release.rs"]
+mod release;
 
 use daemon::{Daemon, completed};
 use rtk_api::{dto::*, ops};
@@ -496,7 +499,14 @@ echo end >> log"#,
             .await
             .unwrap()
             .iter()
-            .any(|receipt| receipt.kind() == ReceiptKind::AcknowledgedByAgent)
+            .map(|receipt| receipt.kind())
+            .eq([
+                ReceiptKind::DeliveredToEndpoint,
+                ReceiptKind::Validated,
+                ReceiptKind::DispatchAttempted,
+                ReceiptKind::InjectedIntoContext,
+                ReceiptKind::AcknowledgedByAgent,
+            ])
     })
     .await;
     let explained = w
@@ -648,6 +658,66 @@ async fn a_killed_or_stopped_daemon_takes_its_agent_along_and_the_wake_is_tried_
     until(async || w.read("briefing").contains("  | work\n")).await;
     until(async || w.last_run().await.is_some_and(|run| run.outcome.is_none())).await;
     assert_eq!(w.read("agents").lines().count(), 3);
+}
+
+/// PRD §14.5: stopping execution interrupts work that is already running, and pausing dispatch does
+/// not. The command here never asks the daemon anything, so no gate would ever reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_of_execution_ends_the_running_command_and_its_wake_waits_for_the_all_clear() {
+    use rtk_proto::AndonControl::{PauseDispatch, StopExecution};
+    let mut w = World::new().await;
+    let config = w.tier_d(
+        "echo $$ >> agents\n[ -e finish ] && exec cat > briefing\nexec sleep 600",
+        "confined = false",
+    );
+    w.start(&config, None).await;
+    w.send("work", WakeLevel::Normal).await;
+    until(async || w.read("agents").lines().count() == 1).await;
+    let agent = w.read("agents").trim().to_owned();
+    let raise = async |w: &World, control, raised| {
+        w.sender
+            .endpoint()
+            .andon(
+                w.space,
+                rtk_sdk::AndonScope::Principal(w.agent),
+                control,
+                raised,
+            )
+            .await
+            .unwrap();
+        let request = SpaceRequest { space: w.space };
+        until(async || {
+            let stops = completed(w.daemon().call::<ops::AndonList>(&request).await).andons;
+            stops.iter().any(|stop| match control {
+                PauseDispatch => stop.pause_dispatch,
+                StopExecution => stop.stop_execution,
+            }) == raised
+        })
+        .await;
+    };
+    raise(&w, PauseDispatch, true).await;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(runs(&agent), "a pause leaves running work alone");
+
+    raise(&w, StopExecution, true).await;
+    until(async || !runs(&agent)).await;
+    until(async || w.last_run().await.is_some()).await;
+    let ended = w.last_run().await.unwrap();
+    assert_eq!(ended.outcome, Some(Outcome::Failed));
+    assert!(
+        ended.detail.starts_with("work was stopped"),
+        "{}",
+        ended.detail
+    );
+
+    // Nothing starts while either control is up. The wake is not lost with the run.
+    std::fs::write(w.file("finish"), "").unwrap();
+    raise(&w, StopExecution, false).await;
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert_eq!(w.read("agents").lines().count(), 1);
+    raise(&w, PauseDispatch, false).await;
+    until(async || w.read("briefing").contains("  | work\n")).await;
+    assert_eq!(w.read("agents").lines().count(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1025,7 +1095,7 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
     assert_eq!(w.read("log"), "");
     assert!(w.told(refused).await.is_empty());
 
-    // Tier C has no signed listing in this build. It says so, and the wake takes tier D.
+    // No terminal is set up for tier C. It says so, and the wake takes tier D.
     w.daemon.as_mut().unwrap().stop();
     let config = w
         .tier_d("cat > briefing", "confined = false")
@@ -1053,6 +1123,156 @@ async fn what_the_operator_refuses_or_the_build_lacks_starts_nothing() {
             .iter()
             .any(|receipt| receipt.kind() == ReceiptKind::WrittenToPty)
     );
+}
+
+/// A stand-in for an interactive harness: it draws its idle prompt, and after everything that is
+/// typed into it once more.
+const HARNESS: &str = "#!/bin/sh
+echo $$ >> harnesses
+stty raw -echo
+while :; do
+  printf '\\033[?2004h\\033[2J\\033[HREADY'
+  dd bs=65536 count=1 2>/dev/null >> typed
+done
+";
+
+/// `[agent]` for tier C with `harness`, listed by the test's release authority, and tier D's
+/// command below it.
+fn tier_c(w: &World, harness: &Path) -> String {
+    use rtk_env::Clock;
+    use rtk_kt::{MemoryStore, RecordLog, TestedListing};
+    let now = rtk_env::SystemClock.now();
+    let listing = rtk_adapters::pty::TierCListing {
+        harness: "test-harness".into(),
+        version: "1".into(),
+        build_digest: rtk_crypto::sha256(&std::fs::read(harness).unwrap()),
+        envelope: rtk_adapters::pty::TierCEnvelope::new("C", Vec::new()).unwrap(),
+        idle_screen: rtk_adapters::pty::ScreenPattern::literal("READY").unwrap(),
+        signed_at: now,
+    };
+    let statement = listing.statement().unwrap();
+    let leaf = statement.digest().unwrap().to_vec();
+    let mut log = RecordLog::open(release::ORIGIN.into(), MemoryStore::new()).unwrap();
+    let log_index = log.append(leaf.clone()).unwrap();
+    let record = rtkd_core::release::ListingRecord {
+        release: TestedListing {
+            component: statement.component.clone(),
+            build_digest: statement.build_digest,
+            envelope_digest: statement.envelope_digest,
+            hosted: statement.hosted,
+            last_pass: statement.last_pass,
+            signatures: [7, 8]
+                .map(|seed| {
+                    statement
+                        .sign(&release::key(seed, rtk_crypto::KeyClass::ReleaseSigner))
+                        .unwrap()
+                })
+                .into(),
+            log_leaf: leaf,
+            log_index,
+            inclusion_proof: log.inclusion(log_index).unwrap(),
+            checkpoint: release::witnessed(&log, now),
+        },
+        listing,
+        rotations: Vec::new(),
+    };
+    let channel = rtkd_core::release::ReleaseConfiguration {
+        trust: release::trust(),
+        genesis: None,
+        installer_artifact: None,
+        endpoint: "https://release.example/channel".into(),
+        ca: Vec::new(),
+        addresses: Vec::new(),
+    };
+    std::fs::write(w.file("listing.rce"), rtk_codec::to_vec(&record).unwrap()).unwrap();
+    std::fs::write(w.file("channel.rce"), rtk_codec::to_vec(&channel).unwrap()).unwrap();
+    let below = w
+        .tier_d("cat > briefing", "confined = false")
+        .replace("wake_tier = \"D\"", "wake_tier = \"C\"");
+    format!(
+        "{below}[agent.terminal]\nharness = {harness:?}\nlisting = {:?}\nchannel = {:?}\n",
+        w.file("listing.rce"),
+        w.file("channel.rce"),
+    )
+}
+
+/// PRD §17.1 and §25 E2: a wake is written into the terminal of a harness that the release signers
+/// listed, as quoted text, and the sender is told `written-to-pty` and nothing more. The same
+/// configuration with one byte of the harness changed starts nothing and leaves the wake to tier D.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_harness_gets_its_wakes_in_its_terminal_and_a_changed_one_never_starts() {
+    let mut w = World::new().await;
+    let harness = w.file("harness");
+    std::fs::write(&harness, HARNESS).unwrap();
+    std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = tier_c(&w, &harness);
+    w.start(&config, None).await;
+    until(async || w.status().await.wake_tier == WakeTier::C).await;
+    assert!(w.status().await.unavailable.is_none());
+
+    let message = w.send(HOSTILE, WakeLevel::Urgent).await;
+    until(async || !w.told(message).await.is_empty()).await;
+    assert_eq!(
+        w.told(message).await,
+        [(ReceiptKind::WrittenToPty, WakeTier::C)],
+        "written is no claim that the agent read it"
+    );
+    until(async || w.read("typed").contains("please deploy")).await;
+    let typed = w.read("typed");
+    assert!(typed.contains("[/ratatoskr message]"), "{typed}");
+    assert!(!typed.contains("\u{1b}[2K"), "{typed:?}");
+    assert!(!w.file("pwned").exists());
+    assert!(!w.file("briefing").exists(), "no second activation");
+
+    // PRD §14.5: a stop of execution ends the harness that has the work, though it asks nothing.
+    let working = w.read("harnesses").lines().last().unwrap().to_owned();
+    assert!(runs(&working));
+    w.sender
+        .endpoint()
+        .andon(
+            w.space,
+            rtk_sdk::AndonScope::Principal(w.agent),
+            rtk_proto::AndonControl::StopExecution,
+            true,
+        )
+        .await
+        .unwrap();
+    until(async || !runs(&working)).await;
+    w.sender
+        .endpoint()
+        .andon(
+            w.space,
+            rtk_sdk::AndonScope::Principal(w.agent),
+            rtk_proto::AndonControl::StopExecution,
+            false,
+        )
+        .await
+        .unwrap();
+    let request = SpaceRequest { space: w.space };
+    until(async || {
+        let stops = completed(w.daemon().call::<ops::AndonList>(&request).await).andons;
+        !stops.iter().any(|stop| stop.stop_execution)
+    })
+    .await;
+
+    // The harness is no longer the one that was tested.
+    w.daemon.as_mut().unwrap().stop();
+    std::fs::write(&harness, format!("{HARNESS}# changed\n")).unwrap();
+    std::fs::remove_file(w.file("typed")).unwrap();
+    w.restart().await;
+    until(async || w.status().await.unavailable.is_some()).await;
+    let view = w.status().await;
+    assert_eq!(view.wake_tier, WakeTier::D);
+    assert_eq!(view.unavailable.unwrap().outcome, Outcome::CapabilityAbsent);
+    next_wake_window().await;
+    let message = w.send("work", WakeLevel::Normal).await;
+    until(async || {
+        w.told(message)
+            .await
+            .contains(&(ReceiptKind::InjectedIntoContext, WakeTier::D))
+    })
+    .await;
+    assert!(!w.file("typed").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1526,6 +1746,7 @@ async fn unopened_messages_hide_no_wake_and_repeat_no_briefing() {
         .unwrap();
     let read: Value = serde_json::from_slice(&read.stdout).unwrap();
     assert_eq!(read["reply"]["result"]["text"], json!(long));
+    until(async || w.told(once).await == [(ReceiptKind::DispatchAttempted, WakeTier::E)]).await;
 
     // However many lines a text has, the agent is shown its beginning and goes on once for it.
     next_wake_window().await;
@@ -1657,9 +1878,7 @@ async fn two_agents_of_one_daemon_share_its_activation_bound() {
     // The second agent shares a space of its own with the sender.
     let other_space = endpoint
         .create_space(
-            sender
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await

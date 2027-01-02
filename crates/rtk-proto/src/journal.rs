@@ -41,6 +41,14 @@ impl EntryHash {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DedupKey(pub [u8; 32]);
 
+/// Last Remove of this device in this space, including Remove + Add on a fresh
+/// leaf (§4.6). Brokers must record it even when built without enrollment links.
+pub fn enrollment_departure_key(device: rtk_types::DeviceId) -> DedupKey {
+    DedupKey(rtk_crypto::sha256(
+        &[b"ratatoskr.link.departure/1".as_slice(), device.as_bytes()].concat(),
+    ))
+}
+
 /// One journal entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawEntry")]

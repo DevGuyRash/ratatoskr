@@ -383,6 +383,34 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(())
     }
+    /// §20.1 condition 1 for `confirmed`, which a device of `person` signed: a separate device, or a
+    /// security key that is their controller, touched where no agent reaches them (§25 B3). The
+    /// entry this authority keeps of them says both, from their journal.
+    pub(crate) async fn require_separated(
+        &self,
+        person: &PrincipalRecord,
+        confirmed: &CeremonyConfirmation,
+    ) -> Result<()> {
+        let refused = || Error::Refused(Outcome::SeparationRequired);
+        match confirmed.channel {
+            CeremonyChannel::SeparateDevice => Ok(()),
+            CeremonyChannel::HardwareAuthenticator(_) => {
+                let entry = self.kt_entry(person).await?;
+                let key = entry
+                    .touch_key(confirmed, self.clock.now())
+                    .ok_or_else(refused)?;
+                rtk_identity::verify_listed_presence(key, confirmed)?;
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Admission,
+                    "a security key confirmed a decision where no agent reaches its person",
+                    device = confirmed.device
+                );
+                Ok(())
+            }
+            CeremonyChannel::SharedShell => Err(refused()),
+        }
+    }
     pub(crate) async fn ceremony(
         &self,
         proposal: &Proposal,
@@ -402,12 +430,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .read(key("principal", &principal)?)
             .await?
             .ok_or_else(missing)?;
-        if human.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human
-            || c.channel == CeremonyChannel::SharedShell
-        {
+        if human.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Human {
             return Err(Error::Refused(Outcome::SeparationRequired));
         }
-        if proposal.class == CeremonyClass::HumanApproval {
+        self.require_separated(&human, c).await?;
+        if proposal.class == CeremonyClass::HumanApproval
+            && c.channel == CeremonyChannel::SeparateDevice
+        {
             let set = self.device_set(&human).await?.ok_or_else(denied)?;
             rtk_identity::require_human_separation(
                 Some(confirmation),
@@ -423,7 +452,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || c.class != proposal.class
             || c.decision != CeremonyDecision::Confirm
             || c.confirmed_at < proposal.created_at
-            || c.confirmed_at > now
+            || c.confirmed_at.is_ahead_of(now)
             || now >= proposal.expiry
             || c.rendered != rtk_proto::rendered_digest(proposal, rendered)?
         {

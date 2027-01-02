@@ -10,6 +10,14 @@ pub struct Lifecycle {
     veiled_available: Arc<AtomicBool>,
     custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
+    /// What an ordinary install's custodian earns for the daemon's own work (§17.5).
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub confinement: Arc<std::sync::OnceLock<Arc<crate::custody::ConfinedPeer>>>,
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
     pub(crate) adapters: Arc<crate::agent::Adapters>,
@@ -25,6 +33,13 @@ impl Default for Lifecycle {
             veiled_available: Default::default(),
             custody_failure: Default::default(),
             shutdown: Default::default(),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            confinement: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
             introductions: Default::default(),
@@ -232,6 +247,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             }
         }
     }
+    let mut custodian_confinement = None;
     // An installed custodian is its own service: it runs if it answers its client.
     #[cfg(any(
         target_os = "linux",
@@ -242,7 +258,10 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
         match peer.describe().await {
-            Ok(_) => running.push(rtk_api::dto::DaemonRole::Custodian),
+            Ok(info) => {
+                custodian_confinement = info.service_confinement.clone();
+                running.push(rtk_api::dto::DaemonRole::Custodian);
+            }
             Err(error) => {
                 secrets_unavailable =
                     Some(format!("The installed custodian is unavailable ({error})."))
@@ -326,6 +345,8 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
+    let mut identity_alerts = Vec::new();
+    let mut stopped: Vec<rtk_api::dto::StoppedSpace> = Vec::new();
     for agent in context
         .endpoint
         .iter()
@@ -337,6 +358,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 expiring.push(overdue);
             }
         }
+        stopped.extend(crate::contradictions::stopped(&agent).await?);
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
             let mut description = code.describe();
@@ -356,14 +378,31 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             });
         }
         let watched = agent.endpoint().transparency_status().await;
-        for alert in watched.map_err(domain)?.alerts {
+        let watched = watched.map_err(domain)?;
+        let mut codes = Vec::new();
+        for alert in &watched.alerts {
             if matches!(alert, rtk_kt::MonitorAlert::UnexpectedRecoveryKey { .. }) {
+                let id = rtk_sdk::alert_id(alert).map_err(domain)?;
+                codes.push(id.clone());
                 foreign_codes.push(rtk_api::dto::ForeignRecoveryCode {
                     principal: agent.principal(),
-                    alert: rtk_sdk::alert_id(&alert).map_err(domain)?,
-                    description: rtk_sdk::describe_alert(&alert),
+                    alert: id,
+                    description: rtk_sdk::describe_alert(alert),
                 });
             }
+        }
+        for alert in super::device::alerts(&watched)? {
+            if codes.contains(&alert.id) {
+                continue;
+            }
+            let forked =
+                (watched.forks.iter()).any(|fork| fork.id().is_ok_and(|id| id == alert.id));
+            identity_alerts.push(rtk_api::dto::IdentityWarning {
+                principal: agent.principal(),
+                remedy: if forked { FORKED_LOG } else { NOT_DONE_HERE }.into(),
+                alert: alert.id,
+                description: alert.description,
+            });
         }
     }
     let mut org_roots = Vec::new();
@@ -391,9 +430,27 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         Some(endpoint) => partner_organizations(endpoint).await?,
         None => Default::default(),
     };
+    let custodian_partners_refused = match &context.custodian {
+        Some(peer) => custodian_partners(peer, !partners.is_empty()).await,
+        None => None,
+    };
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            service_confinement: rtk_ipc::service_confinement(),
+            custodian_confinement,
+            probation: match &context.endpoint {
+                Some(runtime) => runtime
+                    .endpoint()
+                    .own_probation()
+                    .await
+                    .map_err(domain)?
+                    .map(|own| rtk_api::dto::Probation {
+                        since: own.since,
+                        note: own.to_string(),
+                    }),
+                None => None,
+            },
             device_checkpoint: match &context.endpoint {
                 Some(runtime) => {
                     let (local, broker, member, regressed) = runtime
@@ -441,6 +498,14 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 || context.agents.disclosure_retirement_overdue().await,
             running,
             secrets_unavailable,
+            server_restricted: match &context.endpoint {
+                Some(runtime) => runtime
+                    .endpoint()
+                    .server_restriction()
+                    .await
+                    .map_err(domain)?,
+                None => None,
+            },
             classes: context.current_classes().await,
             held,
             expiring,
@@ -448,14 +513,20 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             rejoining,
             removals,
             unpublished,
+            stopped,
             org_roots,
             partners,
             partners_refused,
+            custodian_partners_refused,
             foreign_codes,
             accepted_codes,
+            identity_alerts,
         },
     )
 }
+
+const NOT_DONE_HERE: &str = "If you did it on another device of yours, accept it with `rtk device accept-alerts`. If you did not, somebody else acts in your name, or the server or the organization's authority says so falsely: accept nothing, remove a device you do not know with `rtk device revoke` from another one of yours, and tell whoever runs the organization, outside this server.";
+const FORKED_LOG: &str = "Whoever runs the log showed two histories. Tell the members and whoever runs the organization, outside this server, and compare the roots. Until independent witnesses settle it, nobody new is admitted here.";
 
 /// How long the status tells of a removal after this device learned of it.
 const REMOVAL_TOLD: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
@@ -505,6 +576,59 @@ async fn unpublished_spaces(
             })
         })
         .collect())
+}
+
+/// The endpoint cannot speak for the custodian, which can run under a
+/// different root or on a separate host (§18.1).
+async fn custodian_partners(
+    peer: &CustodianPeer,
+    expected: bool,
+) -> Option<rtk_api::dto::PartnersRefused> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let outcome = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        peer.gate(GateCall::PartnerStatus),
+    )
+    .await
+    {
+        Ok(Ok(
+            GateAnswer::PartnerStatus {
+                refused: Some(outcome),
+                ..
+            }
+            | GateAnswer::Refused(outcome),
+        )) => outcome,
+        Ok(Ok(GateAnswer::PartnerStatus {
+            listed,
+            refused: None,
+        })) => {
+            if listed || !expected {
+                return None;
+            }
+            Outcome::NotFound
+        }
+        Ok(Err(error)) => error.outcome(),
+        Ok(Ok(_)) => Outcome::Malformed,
+        Err(_) => Outcome::TimedOut,
+    };
+    let remedy = match outcome {
+        Outcome::PolicyInputStale => {
+            "Check the custodian host clock and the date of its installed list. The custodian retries a future date."
+        }
+        Outcome::NotFound | Outcome::Malformed => {
+            "Install a readable signed partner list on the custodian host and restart the custodian."
+        }
+        Outcome::TimedOut | Outcome::TargetUnavailable => {
+            "The custodian could not report its decision. Check its connection and retry."
+        }
+        _ => {
+            "Check the custodian host's organization root and reinstall a list signed by that root. Restart the custodian."
+        }
+    };
+    Some(rtk_api::dto::PartnersRefused {
+        outcome,
+        remedy: remedy.into(),
+    })
 }
 
 /// The partners the installed list names, or why it does not count (§18.1).

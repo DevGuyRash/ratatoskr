@@ -222,6 +222,7 @@ impl BoundaryChecks for StaleConsent {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: Timestamp::from_millis(0),
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let decision = rtk_policy::evaluate_derivative_export_kind(
@@ -236,6 +237,7 @@ impl BoundaryChecks for StaleConsent {
             &projections,
             rtk_policy::DerivativeKind::Bridge {
                 platform: registration.config().platform.name().into(),
+                thread: None,
             },
             Some(registration.config().id),
             rtk_types::defaults::CONSENT_FRESHNESS,
@@ -398,6 +400,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         origin: MessageOrigin::Native,
         content,
         locator: locator(),
+        thread: rtk_types::ThreadId::from_bytes([7; 16]),
     };
     let canary = "only an opted-in author can disclose this text";
     let hidden = Delivery::mirror(
@@ -409,6 +412,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let rendered = String::from_utf8(slack_request(&hidden, &mirror).unwrap().body).unwrap();
@@ -422,6 +426,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             value: rtk_proto::DerivativeValue::Allow,
             bridge_attachments: BTreeSet::from([mirror.config().id]),
             published_at: now,
+            bridge_threads: Default::default(),
         })
         .unwrap();
     let visible = Delivery::mirror(
@@ -433,6 +438,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     store
@@ -472,6 +478,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     let bounded_body = String::from_utf8(slack_request(&bounded, &mirror).unwrap().body).unwrap();
@@ -485,8 +492,15 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         incoming.origin = MessageOrigin::BridgeAsserted {
             registration: origin,
         };
-        let delivery =
-            Delivery::mirror(&mirror, incoming, bridge_auth(), &projections, now).unwrap();
+        let delivery = Delivery::mirror(
+            &mirror,
+            incoming,
+            bridge_auth(),
+            &projections,
+            now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .unwrap();
         let request = slack_request(&delivery, &mirror).unwrap();
         assert_eq!(
             String::from_utf8_lossy(&request.body).contains(canary),
@@ -500,6 +514,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now,
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -522,6 +537,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
             authorization,
             &projections,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap();
         for request in [
@@ -549,6 +565,7 @@ async fn registrations_digests_withholding_and_removal_survive_reopen() {
         bridge_auth(),
         &projections,
         now.saturating_add(DurationMs::from_hours(2)),
+        rtk_types::defaults::CONSENT_FRESHNESS,
     )
     .unwrap();
     assert!(
@@ -1267,7 +1284,13 @@ where
     };
     let (proposal, code) = ingest
         .identities
-        .challenge(linked_account, bob.principal, pki.now(), &mut link_rng)
+        .challenge(
+            linked_account,
+            Default::default(),
+            bob.principal,
+            pki.now(),
+            &mut link_rng,
+        )
         .await
         .unwrap();
     let confirmation = rtk_proto::Signed::sign(
@@ -1340,6 +1363,58 @@ where
             on_behalf_of: bob.principal,
         }
     );
+    // §17.6: what a linked account says wakes nobody until the space's policy names that ceiling,
+    // and what an unlinked one says never does.
+    let mention = async |event: &str, user: &str| {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "event_id": event, "team_id": "team",
+            "event": {"user": user, "channel": "channel", "ts": event, "text": "look <@U123>"},
+        }))
+        .unwrap();
+        let event = verifier
+            .verify(
+                "slack/team",
+                &slack_headers(&body, pki.now()),
+                zeroize::Zeroizing::new(body.clone()),
+                pki.now(),
+                &ProviderMac,
+                &pki.pool,
+            )
+            .await
+            .unwrap();
+        let id = ingest
+            .accept(&alice.endpoint, event, "team", pki.now())
+            .await
+            .unwrap();
+        a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        alice.endpoint.wake_granted(id).await.unwrap()
+    };
+    assert_eq!(mention("guest-ceiling", "U123").await, WakeLevel::None);
+    let before = alice.endpoint.space_info(group).await.unwrap();
+    let ceiling = |right: &str| rtk_sdk::space_management::PolicyChange {
+        linked_ceiling: Some([rtk_policy::Right::new(right).unwrap()].into()),
+        ..Default::default()
+    };
+    let refused = alice
+        .endpoint
+        .change_space_policy(group, before.policy_generation, ceiling("space:admin"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let (changed, _) = alice
+        .endpoint
+        .change_space_policy(group, before.policy_generation, ceiling("wake:normal"))
+        .await
+        .unwrap();
+    let changed = a.wait_accepted(changed, sdk::WAIT).await.unwrap();
+    sdk::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(group).await.unwrap().cursor >= changed
+    })
+    .await;
+    let described = alice.endpoint.space_info(group).await.unwrap().label_text;
+    assert!(described.contains("linked platform account"), "{described}");
+    assert_eq!(mention("named-ceiling", "U123").await, WakeLevel::Normal);
+    assert_eq!(mention("unlinked", "U999").await, WakeLevel::None);
     let presence = bob
         .endpoint
         .send_text(
@@ -1746,7 +1821,7 @@ where
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
         info.label_text
-            .contains("bridge operator and slack read everything here")
+            .contains("bridge operator and Slack read everything here")
     );
     assert!(!info.label_text.contains("direct"));
     assert_eq!(
@@ -2066,8 +2141,20 @@ async fn slow_ingest_removal(
             control
         );
         assert_eq!(source.calls.load(Ordering::SeqCst), 1);
-        let decisions: Vec<bool> = trace
-            .take()
+        let records = trace.take();
+        let addressed: Vec<_> = records
+            .iter()
+            .filter(|row| row.machine == rtk_bridges::trace::GATE)
+            .collect();
+        // Removal stops a serialized retry before it can consider addressing.
+        assert_eq!(addressed.len(), if removed { 1 } else { 2 });
+        for row in addressed {
+            assert_eq!(
+                row.decision,
+                rtk_bridges::trace::replay(row, Default::default()).unwrap()
+            );
+        }
+        let decisions: Vec<bool> = records
             .into_iter()
             .filter(|row| row.machine == "runtime.bridge.live")
             .map(|row| rtk_codec::from_slice(&row.decision).unwrap())
@@ -2524,6 +2611,7 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                 value: rtk_proto::DerivativeValue::Allow,
                 bridge_attachments: [registration.config().id].into(),
                 published_at: now,
+                bridge_threads: Default::default(),
             })
             .unwrap();
         let policy = rtk_proto::DerivativePolicy {
@@ -2556,10 +2644,12 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                         }
                     },
                     locator: locator(),
+                    thread: rtk_types::ThreadId::from_bytes([7; 16]),
                 },
                 bridge_auth(),
                 &consent,
                 now,
+                rtk_types::defaults::CONSENT_FRESHNESS,
             )
             .unwrap()
         };
@@ -2683,10 +2773,12 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
                     }],
                 },
                 locator: locator(),
+                thread: rtk_types::ThreadId::from_bytes([7; 16]),
             },
             bridge_auth(),
             &consent,
             now,
+            rtk_types::defaults::CONSENT_FRESHNESS,
         )
         .unwrap()
         .bound_request(&registration, "sender")
@@ -2699,6 +2791,13 @@ async fn platform_bounds_and_mms_urls_preserve_filtered_content() {
         assert!(text.contains("text survives invalid attachment metadata"));
         assert!(text.contains(WITHHELD_PLACEHOLDER));
         assert!(files.is_empty());
+        if platform == Platform::Telegram {
+            // Each name gains one character on the way, and Telegram takes 4,096.
+            let whole = |text: String| delivery(text, vec![], false).carries_content();
+            assert!(whole("@ann ".repeat(682)));
+            assert!(!whole("@ann ".repeat(683)));
+            assert!(whole("anna ".repeat(819)));
+        }
         if platform == Platform::Sms {
             let files_only = delivery("x".repeat(1531), vec![3], false);
             assert!(files_only.carries_content());
@@ -3093,9 +3192,6 @@ impl rtk_sdk::BlobTransport for FailingBlobs {
         Err(Outcome::TargetUnavailable.into())
     }
     async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
-        Err(Outcome::TargetUnavailable.into())
-    }
-    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
         Err(Outcome::TargetUnavailable.into())
     }
 }

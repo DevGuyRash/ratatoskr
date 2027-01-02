@@ -606,25 +606,7 @@ impl Team {
         .await;
     }
     pub async fn join_command(&self, member: &Member, message: MessageRef) -> CallCommand {
-        let keys = member.endpoint.prepare_call_media(message).await.unwrap();
-        let stream = keys.context().stream;
-        let epoch = keys.context().epoch;
-        let state = member.endpoint.call_session(message).await.unwrap();
-        let (_, offer, _) = rtk_calls::media::Endpoint::new(
-            keys,
-            state.call.cap(),
-            state.call.mode(),
-            "127.0.0.1:41002".parse().unwrap(),
-            state.forwarder,
-            std::time::Instant::now(),
-        )
-        .unwrap();
-        CallCommand::Join {
-            announcement: message,
-            epoch,
-            stream,
-            offer: Sdp::new(offer).unwrap(),
-        }
+        join_command(member, message).await
     }
     /// The answer the call's forwarder gives `device` for the offer sequenced for it.
     pub async fn forwarder_answer(&self, message: MessageRef, device: rtk_types::DeviceId) -> Sdp {
@@ -644,6 +626,29 @@ impl Team {
 }
 
 /// The announcement of a hidden call for up to three participants.
+/// `member`'s request to join the call that `message` announced.
+pub async fn join_command(member: &Member, message: MessageRef) -> CallCommand {
+    let keys = member.endpoint.prepare_call_media(message).await.unwrap();
+    let stream = keys.context().stream;
+    let epoch = keys.context().epoch;
+    let state = member.endpoint.call_session(message).await.unwrap();
+    let (_, offer, _) = rtk_calls::media::Endpoint::new(
+        keys,
+        state.call.cap(),
+        state.call.mode(),
+        "127.0.0.1:41002".parse().unwrap(),
+        state.forwarder,
+        std::time::Instant::now(),
+    )
+    .unwrap();
+    CallCommand::Join {
+        announcement: message,
+        epoch,
+        stream,
+        offer: Sdp::new(offer).unwrap(),
+    }
+}
+
 pub fn start_command() -> CallCommand {
     CallCommand::Start {
         id: CallId([7; 16]),

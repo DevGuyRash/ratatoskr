@@ -38,10 +38,21 @@ struct Setup {
 }
 
 async fn setup(clock: Arc<dyn Clock>, seed: u64) -> Setup {
+    setup_consent(clock, seed, None).await
+}
+
+async fn setup_consent(
+    clock: Arc<dyn Clock>,
+    seed: u64,
+    rule: Option<rtk_proto::ConsentRule>,
+) -> Setup {
     let pki = Pki::new(clock);
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let bob = match rule {
+        Some(rule) => Member::enroll_with_rule(&pki, seed + 1, PrincipalKind::Human, rule).await,
+        None => Member::enroll(&pki, seed + 1, PrincipalKind::Human).await,
+    };
     introduce(&alice, &bob).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
@@ -246,6 +257,8 @@ async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority
         .authorize_tool(typed, CHARGE_E2.into(), args.clone())
         .await
         .unwrap();
+    let pending = text(&s, "accepted before removal").await;
+    assert!(s.alice.endpoint.denial(pending).await.unwrap().is_none());
     let signer = s
         .alice
         .keystore
@@ -254,6 +267,7 @@ async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: s.alice.principal,
             device: s.alice.device,
             removed_at: s.pki.now(),
@@ -266,6 +280,17 @@ async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority
         .record_device_removal(removal, signer.verifying_key())
         .await
         .unwrap();
+    let refused = s
+        .bob
+        .endpoint
+        .dispatch(pending)
+        .await
+        .expect_err("no injection");
+    assert_eq!(refused.outcome(), Outcome::NotAdmitted);
+    eventually(&s.alice.endpoint, || async {
+        s.alice.endpoint.denial(pending).await.unwrap() == Some(Outcome::NotAdmitted)
+    })
+    .await;
     assert!(
         s.bob
             .endpoint
@@ -683,6 +708,94 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
     s.b.close().await;
 }
 
+/// PRD §3.9, P17: what a deployment requires beyond the shipped bounds decides on the paths they
+/// bound, from the setting on, and no other endpoint is held to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployments_stricter_bounds_hold_its_effects_and_its_tokens() {
+    use rtk_types::{Param, SecurityBounds, defaults::Value};
+    let start = SystemClock.now().as_millis() - DurationMs::from_mins(20).as_millis();
+    let clock = ManualClock::new(rtk_types::Timestamp::from_millis(start));
+    let s = setup(Arc::new(clock.clone()), 148).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let target = EffectTarget {
+        effect_url: fake.effect_url(),
+        lookup_url: Some(fake.outcome_url("")),
+        declaration: ExternalDeclaration {
+            durable_external_keys: true,
+            external_lookup: true,
+            external_retention: DurationMs::from_days(30),
+            duplicate_tolerant: false,
+        },
+    };
+    let network = loopback_network(&ca, s.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (request, _) = request(&s, CHARGE_E2, capability, vec![2]).await;
+
+    for (member, parameter, minutes) in [
+        (&s.bob, Param::RevocationFeedFreshness, 1),
+        (&s.alice, Param::CapabilityTokenLifetimeSensitive, 10),
+    ] {
+        let mut strict = SecurityBounds::default();
+        strict
+            .set(parameter, Value::Duration(DurationMs::from_mins(minutes)))
+            .unwrap();
+        member
+            .endpoint
+            .configure_security_bounds(strict)
+            .await
+            .unwrap();
+    }
+
+    // Two minutes: fresh by the shipped five minutes, and not by this deployment's one.
+    clock.advance(DurationMs::from_mins(2));
+    let system = HttpSystem::new(network, Limits::default(), target);
+    let runner = EffectRunner::new(s.bob.endpoint.clone());
+    runner
+        .claim(&s.b, s.space, request, Generation(1))
+        .await
+        .unwrap();
+    let refused = runner
+        .run(&s.b, s.space, request, &system)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    assert_eq!(fake.counts().requests, 0);
+
+    let grant = |minutes| {
+        s.alice.endpoint.grant_capability(
+            s.space,
+            s.alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(minutes),
+        )
+    };
+    assert_eq!(
+        grant(11).await.unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::CapabilityTokenLifetimeSensitive
+        }
+    );
+    grant(10).await.unwrap();
+
+    // The same evidence is enough again once the deployment asks for no more than the shipped bound.
+    s.bob
+        .endpoint
+        .configure_security_bounds(SecurityBounds::default())
+        .await
+        .unwrap();
+    let outcome = runner.run(&s.b, s.space, request, &system).await.unwrap();
+    assert!(matches!(outcome, rtk_sdk::EffectOutcome::Done { .. }));
+    s.a.close().await;
+    s.b.close().await;
+}
+
 /// A clock whose next reader, once armed, is held after it has read the time.
 #[derive(Default)]
 struct HoldingClock {
@@ -927,77 +1040,47 @@ async fn narrowing_snapshot_applies_without_posture() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_principal_grant_can_be_bound_to_another_active_device_but_not_a_foreign_one() {
+async fn only_the_named_device_can_present_a_capability() {
     let mut s = setup(Arc::new(SystemClock), 3671).await;
     let phone = s.alice.link_device(&s.pki, 3673).await;
     introduce(&s.alice, &s.bob).await;
     let args = rtk_codec::to_vec(&5u32).unwrap();
-    let capability = s
-        .alice
-        .endpoint
-        .grant_capability(
-            s.space,
-            phone.endpoint.device_key(),
-            [Right::new(CHARGE_E2).unwrap()].into(),
-            DurationMs::from_mins(30),
-        )
-        .await
-        .unwrap();
-    let (_, message) = request(&s, CHARGE_E2, capability, args.clone()).await;
+    for holder in [phone.endpoint.device_key(), s.bob.endpoint.device_key()] {
+        let capability = s
+            .alice
+            .endpoint
+            .grant_capability(
+                s.space,
+                holder,
+                [Right::new(CHARGE_E2).unwrap()].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .unwrap();
+        let (_, message) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
+        eventually(&s.alice.endpoint, || async {
+            s.alice.endpoint.denial(message).await.unwrap().is_some()
+        })
+        .await;
+        assert_eq!(
+            s.alice.endpoint.denial(message).await.unwrap(),
+            Some(Outcome::PolicyDenied)
+        );
+        assert!(
+            s.bob
+                .endpoint
+                .authorize_tool(message, CHARGE_E2.into(), args.clone())
+                .await
+                .is_err()
+        );
+    }
+    let own = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, message) = request(&s, CHARGE_E2, own, args.clone()).await;
     s.bob
         .endpoint
-        .authorize_tool(message, CHARGE_E2.into(), args.clone())
+        .authorize_tool(message, CHARGE_E2.into(), args)
         .await
         .unwrap();
-    let capability = s
-        .alice
-        .endpoint
-        .grant_capability(
-            s.space,
-            s.bob.endpoint.device_key(),
-            [Right::new(CHARGE_E2).unwrap()].into(),
-            DurationMs::from_mins(30),
-        )
-        .await
-        .unwrap();
-    let thread = s
-        .alice
-        .endpoint
-        .space_info(s.space)
-        .await
-        .unwrap()
-        .main_thread;
-    let (id, _) = s
-        .alice
-        .endpoint
-        .request(RequestSpec {
-            space: s.space,
-            thread,
-            op: CHARGE_E2.into(),
-            args,
-            capability,
-            deadline: s
-                .alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
-            parent: None,
-            audience: Audience::ThreadSubscribers,
-            wake: WakeLevel::Normal,
-            wake_targets: [s.bob.principal].into(),
-        })
-        .await
-        .unwrap();
-    s.a.wait_accepted(id, WAIT).await.unwrap();
-    let message = s.alice.endpoint.sent_ref(id).await.unwrap();
-    eventually(&s.alice.endpoint, || async {
-        s.alice.endpoint.denial(message).await.unwrap().is_some()
-    })
-    .await;
-    assert_eq!(
-        s.alice.endpoint.denial(message).await.unwrap(),
-        Some(Outcome::PolicyDenied)
-    );
     s.a.close().await;
     s.b.close().await;
 }
@@ -1181,7 +1264,7 @@ async fn stale_revocations_hold_a_request_until_the_feed_or_its_deadline() {
         s.b = BrokerClient::start_bootstrap(ep.clone(), s.broker.connector());
         s.b.connected(WAIT).await.unwrap();
         let args = rtk_codec::to_vec(&5u32).unwrap();
-        let (_, message) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
+        let (request, message) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
         let after = ep.space_position(s.space).await.unwrap().cursor;
         // A completed page is a barrier after the request was delivered.
         let end: rtk_proto::CursorEnd =
@@ -1208,6 +1291,18 @@ async fn stale_revocations_hold_a_request_until_the_feed_or_its_deadline() {
             assert_eq!(
                 ep.refusal(message).await.unwrap().unwrap().outcome,
                 Outcome::TimedOut
+            );
+            assert!(
+                ep.request_snapshot(s.space, request)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(ep.inbox_entry(message).await.unwrap().is_none());
+            assert!(
+                ep.authorize_tool(message, CHARGE_E2.into(), args)
+                    .await
+                    .is_err()
             );
         } else {
             ep.apply_feeds(s.pki.feeds(2)).await.unwrap();
@@ -1266,4 +1361,61 @@ async fn review_expiry_wins_when_feeds_arrive_before_the_next_tick() {
     );
     assert!(ep.inbox_entry(message).await.unwrap().is_none());
     s.a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dispatch_ask_releases_only_the_answered_request() {
+    let rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let s = setup_consent(clock.clone(), 8560, Some(rule)).await;
+    let args = rtk_codec::to_vec(&5u32).unwrap();
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (_, first) = send_request(&s, CHARGE_E2, capability.clone(), args.clone()).await;
+    let (_, second) = send_request(&s, CHARGE_E2, capability, args.clone()).await;
+    let endpoint = &s.bob.endpoint;
+    eventually(endpoint, || async {
+        endpoint.space_info(s.space).await.unwrap().cursor >= second.seq
+    })
+    .await;
+    let items = endpoint.airlock().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(endpoint.body(first).await.is_err());
+    assert!(endpoint.inbox_entry(second).await.unwrap().is_none());
+    let proposal = items[0].proposal;
+    let statement = rtk_proto::ControllerStatement {
+        principal: s.bob.principal,
+        body: rtk_proto::ControllerStatementBody::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Allow,
+        },
+        signed_at: endpoint.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(s.bob.principal)],
+    )
+    .unwrap();
+    endpoint.apply_controller_statement(signed).await.unwrap();
+    assert!(endpoint.inbox_entry(first).await.unwrap().is_some());
+    endpoint
+        .authorize_tool(first, CHARGE_E2.into(), args)
+        .await
+        .unwrap();
+    assert!(endpoint.body(second).await.is_err());
+    clock.advance(DurationMs::from_hours(2));
+    assert!(endpoint.airlock().await.unwrap().is_empty());
+    assert!(endpoint.body(second).await.is_err());
+    s.a.close().await;
+    s.b.close().await;
 }

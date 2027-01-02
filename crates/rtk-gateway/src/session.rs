@@ -3,12 +3,11 @@
 //! §8.5), owned by the gateway's own process.
 use crate::{Error, Result};
 use rtk_sdk::services::{
-    crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey, VerifyingKey},
+    crypto::{self, ComputePool, KeyClass, KeyStore, SigningKey},
     env::Clock,
     mls, policy,
-    proto::Signed,
     store::EndpointStore,
-    types::{Generation, HasOutcome, Outcome},
+    types::{HasOutcome, Outcome},
 };
 use rtk_sdk::{
     BrokerClient, Endpoint, EndpointConfig, SdkError, StartupState, TrustAnchors, WssConnector,
@@ -16,7 +15,6 @@ use rtk_sdk::{
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
-const RELEASE_KEY: &str = "gateway-release-signer";
 /// How long the first session may take to come up.
 const CONNECT: Duration = Duration::from_secs(30);
 
@@ -43,10 +41,6 @@ impl Trust {
         Ok(self.0.fingerprint()?)
     }
 
-    pub fn broker_key(&self) -> VerifyingKey {
-        self.0.broker.broker
-    }
-
     pub fn connector(&self, clock: Arc<dyn Clock>) -> Result<WssConnector> {
         self.0
             .connector(clock)
@@ -67,7 +61,6 @@ impl Trust {
         pool: Arc<ComputePool>,
         clock: Arc<dyn Clock>,
     ) -> Result<Endpoint> {
-        let release = signing_key(keys.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
         // With its generation and signers, so that this gateway can follow a rotation (§18.6), and
         // with the authority keys the organization certified again after one.
         let root = self.0.broker.anchor.org_root().map_err(|e| {
@@ -78,25 +71,28 @@ impl Trust {
         })?;
         let path = state.join("endpoint.db");
         let store = pool.submit(move || EndpointStore::open(path))?.await??;
-        Ok(Endpoint::open_or_create(
+        let endpoint = Endpoint::open_or_create(
             store,
             EndpointConfig {
                 keystore: keys,
                 clock,
                 rng: Box::new(crypto::OsRng),
                 pool,
-                profiles: approved_profiles(&release)?,
+                profiles: mls::ApprovedProfiles::of_this_build(),
                 trust: TrustAnchors {
                     kt: self.0.kt.clone(),
                     org_roots: vec![root],
                     broker: self.0.broker.broker,
-                    release_signers: vec![release.verifying_key()],
+                    release_signers: Vec::new(),
                 },
                 operations: policy::OperationRegistry::core(),
                 wake: Default::default(),
             },
         )
-        .await?)
+        .await?;
+        // A connection file issued after the server replaced its keys carries the signed changes.
+        endpoint.take_installed_changes(&self.0.broker).await?;
+        Ok(endpoint)
     }
 }
 
@@ -108,26 +104,6 @@ pub(crate) fn signing_key(keys: &dyn KeyStore, name: &str, class: KeyClass) -> R
     let key = SigningKey::generate(&mut crypto::OsRng, class);
     keys.put_signing_key(name, &key).map_err(unavailable)?;
     Ok(key)
-}
-
-/// This installation's own approval of the one MLS suite it runs, as every daemon makes it.
-fn approved_profiles(release: &SigningKey) -> Result<mls::ApprovedProfiles> {
-    let refused = |outcome: Outcome| Error::new(outcome, "MLS profile approval");
-    let record = Signed::sign(
-        mls::ProfileRegistry {
-            generation: Generation(1),
-            suites: vec![mls::SuiteApproval {
-                suite: 1,
-                published_specification: "RFC 9420".into(),
-                independent_interop: "gateway bootstrap".into(),
-                review_record: "gateway bootstrap".into(),
-            }],
-        },
-        release,
-    )
-    .map_err(|_| refused(Outcome::Failed))?;
-    mls::ApprovedProfiles::verify(&[record], &[release.verifying_key()], 1, None)
-        .map_err(|e| refused(e.outcome()))
 }
 
 /// Connect, compare this device with what the broker last saw of it, and take up every

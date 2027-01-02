@@ -70,6 +70,7 @@ impl Message {
             retention_class: envelope.retention,
             effect_class: None,
             idempotency_key: IdempotencyKey([3; 16]),
+            file_commitment: None,
             content_commitment: ContentCommitment([0; 32]),
             policy_generation: Generation(1),
             capability_ref: None,
@@ -80,7 +81,10 @@ impl Message {
         let header = Signed::sign(h, &sender)?;
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space: space(),
                 seq: Seq(1),
@@ -132,6 +136,7 @@ impl Message {
     }
     fn context(&self) -> BurnVerification<'_> {
         BurnVerification {
+            prior_sequencers: &[],
             broker_key: &self.broker_key,
             devices: &self.devices,
             annotation: &self.annotation,
@@ -328,6 +333,8 @@ pub(super) fn compare_winners(
                 Signed::sign(
                     Checkpoint {
                         readmission: None,
+                        burns: None,
+                        later_holders: Vec::new(),
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],
@@ -754,6 +761,7 @@ fn tier_c(f: &Message, results: &mut Results, rng: &mut SeededRng) -> Result<(),
     let header = Signed::sign(h, &f.sender)?;
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             header_digest: header.digest()?,
             ..f.annotation.statement.clone()
         },
@@ -827,6 +835,7 @@ pub(super) fn export_source(
     let header = Signed::sign(header, sender)?;
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             header_digest: header.digest()?,
             ..f.annotation.statement
         },
@@ -875,7 +884,7 @@ fn succession_after_burn(
 ) -> Result<bool, Error> {
     use rtk_delivery::{
         Anchor, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
-        SuccessionStatement, SuccessionVote,
+        SuccessionStatement,
     };
     let head = checkpoint.verify(&message.broker_key)?;
     let anchor = Anchor {
@@ -906,6 +915,7 @@ fn succession_after_burn(
     )?)?;
     let successor = SigningKey::generate(rng, KeyClass::Broker);
     let statement = SuccessionStatement {
+        selection: None,
         space: space(),
         new_broker: BrokerId::from_key(&successor.verifying_key()),
         generation: Generation(2),
@@ -940,10 +950,14 @@ fn succession_after_burn(
         .into(),
     };
     let vote = |device, key: &SigningKey| -> Result<_, Error> {
-        Ok(SuccessionVote {
-            device,
-            statement: Signed::sign(statement.clone(), key)?,
-        })
+        Ok(rtk_proto::Signed::sign(
+            rtk_delivery::BindingVote {
+                retirement: None,
+                device,
+                decision: statement.clone(),
+            },
+            key,
+        )?)
     };
     let home = BrokerId::from_key(&message.broker_key);
     let mut view = SequencerView::new(space(), Generation(1), home);
@@ -980,6 +994,7 @@ fn succession_after_burn(
             to: home,
             exporter: [19; 32],
             at: head.at,
+            key_changes: Vec::new(),
         },
         &successor,
     )?);
@@ -995,6 +1010,7 @@ fn succession_after_burn(
         return Ok(false);
     }
     let query = Query {
+        witnessed: None,
         space: target.space,
         after: head.journal.position,
         nonce: [71; 32],

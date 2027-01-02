@@ -163,8 +163,6 @@ fn durable_barrier_exact_bytes_fencing_and_multi_lineage_provenance() {
 fn capacity_refusal_is_sealed_before_computation_and_certified_outputs_do_not_taint() {
     let mut l = ledger();
     l.lower_cap(2).unwrap();
-    l.reconcile_slices(&BTreeMap::from([(SliceId([1; 16]), 2)]))
-        .unwrap();
     let mut ledgers = BTreeMap::from([(l.id(), l)]);
     let mut b = ReleaseBook::default();
     let cell = CellId([1; 16]);
@@ -220,6 +218,36 @@ fn capacity_refusal_is_sealed_before_computation_and_certified_outputs_do_not_ta
             .unwrap(),
         (0, 0)
     );
+}
+#[test]
+fn a_cell_pays_for_what_it_supplies_once_it_holds_an_uncertified_projection() {
+    let id = LineageId::from_bytes([1; 16]);
+    let mut ledgers = BTreeMap::from([(id, ledger())]);
+    let mut b = ReleaseBook::default();
+    let cell = CellId([1; 16]);
+    b.create_cell(cell, Charge::bits(0).unwrap(), 1).unwrap();
+    let supply = |b: &ReleaseBook, ledgers: &mut BTreeMap<_, _>, n: u8, alphabet| {
+        b.supply(cell, 1, ReleaseId([n; 16]), alphabet, &sources(), ledgers)
+    };
+    let deliver = |b: &mut ReleaseBook, ledgers: &BTreeMap<_, _>, provenance| {
+        b.deliver(cell, 1, id, provenance, ledgers, &sources())
+            .unwrap()
+    };
+    supply(&b, &mut ledgers, 1, None).unwrap();
+    deliver(&mut b, &ledgers, Provenance::Contained);
+    supply(&b, &mut ledgers, 2, None).unwrap();
+    assert_eq!(ledgers[&id].spent_bits(), 0.0);
+
+    deliver(&mut b, &ledgers, Provenance::UncertifiedMediated);
+    supply(&b, &mut ledgers, 3, Some(Charge::bits(5).unwrap())).unwrap();
+    assert_eq!(ledgers[&id].spent_bits(), 5.0);
+    // One value to choose from says nothing, and free text says more than any budget covers.
+    supply(&b, &mut ledgers, 4, Some(Charge::bits(0).unwrap())).unwrap();
+    assert_eq!(
+        supply(&b, &mut ledgers, 5, None).unwrap_err().outcome(),
+        Outcome::SecretBudgetExhausted
+    );
+    assert_eq!(ledgers[&id].spent_bits(), 5.0);
 }
 proptest! {
  #[test]

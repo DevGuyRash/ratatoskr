@@ -32,7 +32,7 @@ pub enum AuthorityCategory {
     ControllerSet,
     /// 4. Burns and the burn feed.
     Burn,
-    /// 5. Device removals and custodian-key revocations.
+    /// 5. Device removals, the membership of spaces, and custodian-key revocations.
     DeviceRemoval,
     /// 6. Policy generations and consent generations.
     Generation,
@@ -184,6 +184,9 @@ pub enum AuthorityEvent {
         space: SpaceId,
         sender: DeviceId,
         receipt: Box<crate::Signed<crate::Receipt>>,
+        /// For a recipient-local burn, the broker's claim for the affected queue slot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        queue: Option<Box<crate::Signed<crate::Receipt>>>,
     },
     /// A burn: the burn-feed entry.
     Burn(BurnNotice),
@@ -195,6 +198,19 @@ pub enum AuthorityEvent {
     },
     /// Sequenced close control and its delivery position (§8.4).
     SpaceClosed {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
+    /// Every device of the space signed that it needs the full tombstones of these messages no more:
+    /// they are reduced to their number and link (§8.6).
+    TombstonesCompacted {
+        compaction: Box<crate::Compaction>,
+        signers: Vec<crate::CompactSigner>,
+    },
+    /// A member-visible change of authority (§12.2, §19). Only the sealed control
+    /// and the data needed to replay its acceptance are visible to the host.
+    SealedAuthority {
         space: SpaceId,
         #[serde(with = "serde_bytes")]
         record: Vec<u8>,
@@ -281,6 +297,9 @@ pub enum AuthorityEvent {
     },
     /// The durable owner binding of a registration; replay must retain it before removal.
     RegistrationDeclared {
+        /// The authenticated device of an endpoint or transport webhook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
         space: SpaceId,
         registration: RegistrationId,
         kind: RegistrationKind,
@@ -314,6 +333,13 @@ pub enum AuthorityEvent {
         /// The hours, or none.
         hours: Option<rtk_types::QuietHours>,
     },
+    /// A commit that changed who is in a space or under which key, with everything its acceptance
+    /// changed. A restored broker revives no member that was removed (§19).
+    Membership {
+        space: SpaceId,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
 }
 
 impl AuthorityEvent {
@@ -322,15 +348,19 @@ impl AuthorityEvent {
         match self {
             AuthorityEvent::RequestForceClose { .. } => AuthorityCategory::RequestForceClose,
             AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
-            AuthorityEvent::RoleDowngrade { .. } => AuthorityCategory::RoleDowngrade,
+            AuthorityEvent::RoleDowngrade { .. } | AuthorityEvent::SealedAuthority { .. } => {
+                AuthorityCategory::RoleDowngrade
+            }
             AuthorityEvent::ControllerSetChange(_)
             | AuthorityEvent::ControllerVeto(_)
             | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,
             AuthorityEvent::Burn(_)
             | AuthorityEvent::DeletionClaim { .. }
             | AuthorityEvent::ViewConsumed { .. }
+            | AuthorityEvent::TombstonesCompacted { .. }
             | AuthorityEvent::SpaceClosed { .. } => AuthorityCategory::Burn,
-            AuthorityEvent::DeviceRemoval { .. }
+            AuthorityEvent::Membership { .. }
+            | AuthorityEvent::DeviceRemoval { .. }
             | AuthorityEvent::CustodianKeyRevocation { .. } => AuthorityCategory::DeviceRemoval,
             AuthorityEvent::PolicyGeneration { .. } | AuthorityEvent::ConsentGeneration { .. } => {
                 AuthorityCategory::Generation
@@ -351,8 +381,13 @@ impl AuthorityEvent {
     /// The journal scope whose sequencer owns the event.
     pub fn scope(&self) -> Scope {
         match self {
+            AuthorityEvent::TombstonesCompacted { compaction, .. } => {
+                Scope::Space(compaction.space)
+            }
             AuthorityEvent::DeletionClaim { space, .. }
             | AuthorityEvent::ViewConsumed { space, .. }
+            | AuthorityEvent::SealedAuthority { space, .. }
+            | AuthorityEvent::Membership { space, .. }
             | AuthorityEvent::SpaceClosed { space, .. }
             | AuthorityEvent::RequestForceClose { space, .. } => Scope::Space(*space),
             AuthorityEvent::Revocation { target, .. } => match target {

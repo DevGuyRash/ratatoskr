@@ -6,13 +6,15 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use common::{Member, WAIT, eventually, introduce, join};
+use common::recovery::{signed, with_code};
+use common::{Member, NewDevice, WAIT, eventually, introduce, join};
 use rtk_crypto::{KeyClass, SeededRng, SigningKey};
+use rtk_identity::{RecoveryCode, RecoveryKeyRotation};
 use rtk_policy::{CapabilityWithdrawal, SpaceTemplate, adapter_capability};
-use rtk_proto::{PrincipalKind, Signed};
+use rtk_proto::{Admitter, DeviceCertificate, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, SpaceKind};
 use rtk_types::capabilities::CapabilityId;
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{ClientClass, HasOutcome, KeyCustody, Outcome};
 
 fn options(required: &[&CapabilityId]) -> rtk_sdk::space_management::CreationOptions {
     rtk_sdk::space_management::CreationOptions {
@@ -107,6 +109,21 @@ async fn a_withdrawn_mechanism_is_refused_by_every_member_it_reaches() {
             .await
             .unwrap()
     );
+    // A withdrawn requirement must not prevent an edit for the other space.
+    let mut policy = alice.endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    alice
+        .endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    policy.operation_allow_list.clear();
+    alice
+        .endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    assert_eq!(alice.endpoint.agent_policy().await.unwrap(), Some(policy));
     let withdrawn = Outcome::CapabilityWithdrawn {
         id: locator.clone(),
     };
@@ -719,6 +736,95 @@ async fn local_mechanisms_are_checked_without_a_group_requirement() {
     assert!(
         matches!(endpoint.publish_contact_consent(space).await, Err(error) if error.outcome() == refused)
     );
+
+    let proposal = rtk_proto::Proposal {
+        id: rtk_types::ProposalId::from_bytes([7; 16]),
+        class: rtk_proto::CeremonyClass::Pairing,
+        principal: member.principal,
+        decision: Vec::new(),
+        created_at: pki.now(),
+        expiry: pki.now(),
+    };
+    let confirm = || {
+        endpoint.confirm_proposal(
+            proposal.clone(),
+            rtk_proto::CeremonyDecision::Confirm,
+            rtk_proto::CeremonyChannel::SeparateDevice,
+        )
+    };
+    assert!(matches!(
+        confirm().await,
+        Err(rtk_sdk::SdkError::CeremonyRequired(_))
+    ));
+    let refused = withdraw("ceremony.frontend").await;
+    assert_eq!(confirm().await.unwrap_err().outcome(), refused);
+}
+
+/// §23.4: once recovery is withdrawn, neither the new device nor whoever admits it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_recovery_admits_no_device() {
+    let pki = common::system_pki();
+    let mut member = Member::enroll(&pki, 9909, PrincipalKind::Human).await;
+    let code = with_code(&mut member).await;
+    let made = NewDevice::create(&pki, 9910).await;
+    let now = pki.now();
+    let certificate = signed(
+        DeviceCertificate {
+            device: made.endpoint.device(),
+            principal: member.principal,
+            device_key: made.endpoint.device_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::RecoverySigner(member.principal),
+            issued_at: now,
+        },
+        &code,
+    );
+    let rotation = signed(
+        RecoveryKeyRotation {
+            role: None,
+            controllers: None,
+            backup_key: None,
+            principal: member.principal,
+            old_key: Some(code.verifying_key()),
+            new_key: RecoveryCode::generate(&mut SeededRng::from_u64(9911)).verifying_key(),
+            rotated_at: now,
+        },
+        &code,
+    );
+    let prepare = || {
+        made.endpoint
+            .prepare_recovery_admission(certificate.clone(), rotation.clone(), None)
+    };
+    let admission = prepare().await.unwrap();
+
+    let id: CapabilityId = "identity.recovery".parse().unwrap();
+    let withdrawal = Signed::sign(
+        CapabilityWithdrawal {
+            capability: id.clone(),
+            withdrawn_at: now,
+            reason: "a way around the objection was found".into(),
+        },
+        &pki.release,
+    )
+    .unwrap();
+    for endpoint in [&member.endpoint, &made.endpoint] {
+        endpoint
+            .withdraw_capability(withdrawal.clone())
+            .await
+            .unwrap();
+    }
+    let refused = Outcome::CapabilityWithdrawn { id };
+    assert_eq!(prepare().await.unwrap_err().outcome(), refused);
+    assert_eq!(
+        member
+            .endpoint
+            .admit_recovered_device(admission, pki.authority_cert.key)
+            .await
+            .unwrap_err()
+            .outcome(),
+        refused
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1012,4 +1118,30 @@ async fn members_can_require_their_implemented_optional_mechanisms() {
     }
     a.close().await;
     b.close().await;
+}
+
+/// PRD §23.4: whose withdrawal counts is what the deployment's configuration says, and changes
+/// with it.
+#[tokio::test]
+async fn a_release_signer_the_deployment_names_withdraws() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 9811, PrincipalKind::Human).await;
+    let signer = SigningKey::generate(&mut SeededRng::from_u64(9812), KeyClass::ReleaseSigner);
+    let signed = Signed::sign(
+        CapabilityWithdrawal {
+            capability: "locator".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "found broken".into(),
+        },
+        &signer,
+    )
+    .unwrap();
+    let withdraw = || alice.endpoint.withdraw_capability(signed.clone());
+    assert!(withdraw().await.is_err());
+    alice
+        .endpoint
+        .configure_release_signers(vec![signer.verifying_key()])
+        .await
+        .unwrap();
+    assert!(withdraw().await.unwrap());
 }

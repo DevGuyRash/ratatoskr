@@ -4,6 +4,7 @@
 //! on its sequence and fencing token (§7.11 custodian fencing: "delivery/commit proceeds only if
 //! head token equals presented token").
 use crate::error::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_secrets::epoch::AnchoredHead;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,12 @@ pub(crate) enum Store {
 
 fn store_error(reason: &'static str) -> impl Fn(rusqlite::Error) -> Error {
     move |e| {
-        tracing::warn!(error = %e, "custodian store");
+        note!(
+            Error,
+            Step::Storage,
+            "custodian store operation failed",
+            code = e.sqlite_error().map_or(0, |e| e.extended_code.get())
+        );
         Error::new(Outcome::Failed, reason)
     }
 }
@@ -136,6 +142,7 @@ impl Store {
                     let conn = conn
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rtk_env::failpoint!("custodian.store.before_head")?;
                     optional_blob(&conn, "SELECT head FROM custodian_head WHERE id = 1")?
                         .map(|bytes| rtk_codec::from_slice(&bytes).map_err(Error::unreadable))
                         .transpose()
@@ -199,6 +206,9 @@ fn open_sqlite(path: &Path) -> Result<rusqlite::Connection> {
     // No file beside the store's own three, which stay open: a process in capability mode opens none.
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(store_error("custodian store temporary files"))?;
+    // On macOS a plain fsync leaves the drive's own cache unwritten.
+    conn.pragma_update(None, "fullfsync", true)
+        .map_err(store_error("custodian store full sync"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .map_err(store_error("custodian store busy timeout"))?;
     conn.execute_batch(SQLITE_SCHEMA)

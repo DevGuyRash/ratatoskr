@@ -136,7 +136,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         };
         let now = self.clock.now();
-        if request.issued_at > now
+        if request.issued_at.is_ahead_of(now)
             || request.expiry <= now
             || request.expiry <= request.issued_at
             || request.expiry.saturating_since(request.issued_at)
@@ -373,6 +373,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 if !found {
                     return Err(missing());
                 }
+                self.refresh_roles(&mut record, &mut entry).await?;
             }
             _ => return Err(denied()),
         }
@@ -481,10 +482,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             old: request.old,
             new: request.replacement.principal,
             at: now,
-            objection_until: rtk_identity::objection_window_end(
-                now,
-                rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-            )?,
+            objection_until: rtk_identity::objection_window_end(now, self.objection_window)?,
             vetoed: false,
             finalized: false,
             ticket: ticket.id,

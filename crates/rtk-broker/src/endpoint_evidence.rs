@@ -55,6 +55,14 @@ pub struct EvidencePage {
     pub head: Signed<EvidenceHead>,
 }
 
+/// §9.2. From the verified journal chain, a signed 2xx observation. A ping
+/// reports aggregate activity, so it is never evidence against one message.
+pub fn ping_response(
+    entry: &rtk_proto::JournalEntry,
+) -> BrokerResult<Option<(rtk_types::RegistrationId, rtk_types::Timestamp)>> {
+    Ok(crate::ping_hook::Evidence::from_entry(entry)?.and_then(|event| event.response()))
+}
+
 /// Decode the broker's recorded evidence domains without inventing a second effect evaluator.
 /// E1 ledger settlements contain no external attempt; their approvals remain broker-owned.
 pub fn evidence_event(
@@ -213,6 +221,21 @@ where
         let all = tx.claims().await?;
         // The backup may predate a claim whose mark was in a returned journal.
         gaps.extend(rtk_store::locked_evidence_marks(&mut tx).await?.into_keys());
+        // Somebody else's device can have the same number. Its key tells its claims apart.
+        let roster: Option<crate::wire::Roster> = tx
+            .get_sequenced(rtk_store::StateTable::Registers, crate::space::roster_key())
+            .await?
+            .map(|bytes| crate::wire::decode(&bytes))
+            .transpose()?;
+        let others: BTreeSet<_> = roster
+            .iter()
+            .flat_map(|roster| roster.members.values())
+            .filter(|entry| {
+                entry.principal != caller.principal
+                    && entry.certificate.statement.device == caller.device
+            })
+            .map(|entry| entry.key().to_bytes())
+            .collect();
         drop(tx);
         // Nor what came before a claim that was made since. The caller goes on reading to this head.
         head = shared
@@ -220,7 +243,11 @@ where
             .evidence
             .head(Scope::Space(query.space))
             .await?;
-        relevant_claims(all, caller.device)
+        relevant_claims(
+            all.into_iter()
+                .filter(|claim| !others.contains(&claim.executor_key.to_bytes())),
+            caller.device,
+        )
     } else {
         std::collections::BTreeMap::new()
     };

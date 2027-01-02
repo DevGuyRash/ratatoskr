@@ -154,6 +154,8 @@ impl Party {
             facts: gate_facts(self.env.now()),
             content: None,
             register: None,
+            attempt: None,
+            taken_in: None,
         }
     }
     /// This party's relay of `policy` to `child`'s recipient.
@@ -162,6 +164,7 @@ impl Party {
             .verifying_key()
             .to_bytes();
         RelayCall {
+            approved_by: None,
             intent: [0; 32],
             after: rtk_types::Seq(1),
             evidence: None,
@@ -200,6 +203,7 @@ fn slice(custodian: CustodianId, size: u64) -> SliceGrant {
 fn partitioned(slices: Vec<SliceGrant>) -> BudgetPolicy {
     BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(slices.iter().map(|slice| slice.size).sum()),
         slices,
@@ -237,6 +241,7 @@ fn policy_for(
             .map(|party| RelayTarget::Principal(party.principal))
             .collect(),
         maximum_depth: depth,
+        approvers: Default::default(),
     });
     policy
 }
@@ -585,6 +590,17 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     );
     assert_eq!(ledger.statement.destination, c.principal.to_string());
     assert_eq!(ledger.statement.scope.unwrap().principal, b.principal);
+    // What the policy makes of each use is on the handle that travels, before C holds anything.
+    let held = b.custodian.explain(policy.handle).await.unwrap().handle;
+    let adapters: Vec<_> = held
+        .labels()
+        .iter()
+        .filter(|label| label.contains(": adapter "))
+        .collect();
+    assert!(!adapters.is_empty());
+    for told in adapters {
+        assert!(to_c.handle.labels().contains(told), "{told}");
+    }
     // Without the relayer's published statement key the chain proves nothing.
     assert!(
         c.custodian
@@ -633,6 +649,69 @@ async fn relays_move_uses_along_a_chain_and_stop_at_its_depth() {
     ));
 }
 
+/// §7.11 `sequenced`, AT-T42-3: two recipients with a custodian and a store of their own share one
+/// count. Both reserve the last use; the space's order decides, and each learns it from its own
+/// replay.
+#[tokio::test]
+async fn two_custodians_race_for_the_last_use_of_one_count() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let sequencer = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let mut policy = policy_for(&creator, &[(&b, 1), (&c, 1)], &[], 0);
+    policy.budget = BudgetPolicy {
+        carry: None,
+        grown: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(1),
+        slices: vec![],
+    };
+    let payload = seal(&creator, &policy, &[&b, &c]).await;
+    let mut calls = Vec::new();
+    let mut proposals = Vec::new();
+    for (party, other) in [(&b, &c), (&c, &b)] {
+        let mut facts = party.facts(&creator, &[other]);
+        facts.sequencer = Some(sequencer.verifying_key());
+        party
+            .custodian
+            .accept(payload.clone(), facts)
+            .await
+            .unwrap();
+        let cell = party.cell().await;
+        let call = party.call(&cell, &policy);
+        let asked = party.custodian.preflight_reserve(call.clone()).await;
+        assert!(asked.unwrap().and_then(|answer| answer.reserve).is_some());
+        let proposal = party.custodian.prepare_reserve(&call.passport).await;
+        proposals.push(proposal.unwrap());
+        calls.push(call);
+    }
+    let same = |at: usize| (proposals[at].statement.slot, proposals[at].statement.if_seq);
+    assert_eq!(same(0), same(1), "both want the same free slot");
+    let now = b.env.now();
+    let page = [
+        reserve_message(&proposals[1], &sequencer, 1, now),
+        reserve_message(&proposals[0], &sequencer, 2, now),
+    ];
+    for (party, call, wins) in [(&b, &calls[0], false), (&c, &calls[1], true)] {
+        let progress = party
+            .custodian
+            .replay_reserve(&call.passport, Seq(2), &page)
+            .await
+            .unwrap();
+        assert_eq!(
+            (progress.through, progress.winner.is_some()),
+            (Seq(2), wins)
+        );
+        let answer = party.custodian.use_secret(call.clone()).await;
+        if wins {
+            done(&answer);
+        } else {
+            assert_eq!(refusal(&answer), Outcome::SecretBudgetUnreachable);
+        }
+        let again = party.custodian.prepare_reserve(&call.passport).await;
+        assert!(again.is_err(), "the shared count is spent for both");
+    }
+}
+
 /// §7.11 `sequenced`: a relay of a sequenced secret first wins the transferred uses in the
 /// creating space's register, then hands on a partitioned slice of that size.
 #[tokio::test]
@@ -643,6 +722,7 @@ async fn a_sequenced_relay_transfers_only_what_the_register_granted() {
     let mut policy = policy_for(&creator, &[(&b, 5)], &[&c], 1);
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(5),
         slices: vec![],
@@ -724,6 +804,38 @@ async fn a_relayed_share_reaches_a_recipient_whose_clock_is_a_second_behind() {
         .await
         .unwrap();
     assert_eq!(remaining(&c, &policy).await, Some(4));
+}
+
+/// §6.9: where the policy names who approves a relay, one of them has to have approved this one.
+#[tokio::test]
+async fn a_relay_waits_for_an_approver_the_policy_names() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let mut policy = policy_for(&creator, &[(&b, 10)], &[&c], 1);
+    let named = principal(7);
+    policy.relay.as_mut().unwrap().approvers = [named].into();
+    let payload = seal(&creator, &policy, &[&b]).await;
+    b.custodian
+        .accept(payload, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let mut dropped = child_of(&policy, &c, 4);
+    dropped.relay.as_mut().unwrap().approvers.clear();
+    let mut unnamed = b.relay(&policy, &dropped, &c);
+    unnamed.approved_by = Some(named);
+    assert!(
+        b.custodian.relay(unnamed).await.is_err(),
+        "whoever passes it on keeps the condition in it"
+    );
+    let mut call = b.relay(&policy, &child_of(&policy, &c, 4), &c);
+    for by in [None, Some(b.principal), Some(c.principal)] {
+        call.approved_by = by;
+        assert!(b.custodian.relay(call.clone()).await.is_err(), "{by:?}");
+    }
+    assert_eq!(remaining(&b, &policy).await, Some(10));
+    call.approved_by = Some(named);
+    assert_eq!(b.custodian.relay(call).await.unwrap().1, 4);
+    assert_eq!(remaining(&b, &policy).await, Some(6));
 }
 
 /// SEC-7.11-RELAY: a custodian that dies after the transfer and before the child leaves it has
@@ -999,6 +1111,7 @@ async fn a_secret_handed_over_again_after_a_loss_brings_no_budget_back() {
     let mut uncounted = policy_for(&creator, &[(&b, 1)], &[], 0);
     uncounted.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::None,
         count: None,
         slices: Vec::new(),
@@ -1008,6 +1121,123 @@ async fn a_secret_handed_over_again_after_a_loss_brings_no_budget_back() {
     assert_eq!(b.custodian.explain(uncounted.handle).await.unwrap().cap, 0);
 }
 
+/// Import `value` at a custodian of the creator's that is no recipient, sealed to `to`.
+async fn import_for(
+    creator: &Creator,
+    policy: &UsePolicy,
+    value: &[u8],
+    to: &Party,
+) -> SecretPayload {
+    let home = Party::new(0xEE).await;
+    let mut request = creator.request(
+        policy,
+        IngestOrigin::ImportFromDevice,
+        home.custodian.identity().custodian_key,
+        value.len(),
+        home.env.now(),
+    );
+    request.recipients = vec![to.target()];
+    let value = zeroize::Zeroizing::new(value.to_vec());
+    let answer = home.custodian.put(&creator.context(), request, value).await;
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
+    let device = device_key();
+    sealed(
+        home.custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &creator.confirm(&device, policy.handle, policy.generation, home.env.now()),
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    )
+}
+
+/// CI-3′, SEC-7.11 relay: a value given twice is one secret here, under the lineage it came with
+/// first. The second handle can be passed on too, and what goes along leaves the one budget.
+#[tokio::test]
+async fn a_value_held_twice_is_relayed_from_its_one_leakage_budget() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let value = random32();
+    let policies = [(); 2].map(|()| policy_for(&creator, &[(&b, 3)], &[&c], 1));
+    assert_ne!(policies[0].lineage, policies[1].lineage);
+    for policy in &policies {
+        let payload = import_for(&creator, policy, &value, &b).await;
+        b.custodian
+            .accept(payload, b.facts(&creator, &[]))
+            .await
+            .unwrap();
+    }
+    let second = &policies[1];
+    let whole = b.custodian.explain(second.handle).await.unwrap();
+    assert_eq!(whole.remaining_bits, f64::from(whole.cap));
+
+    let child = child_of(second, &c, 1);
+    let call = b.relay(second, &child, &c);
+    let (payload, _, _) = b.custodian.relay(call).await.unwrap();
+    c.custodian
+        .accept(payload, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    let given = c.custodian.explain(second.handle).await.unwrap();
+    for policy in &policies {
+        let kept = b.custodian.explain(policy.handle).await.unwrap();
+        assert!(kept.remaining_bits < whole.remaining_bits);
+        assert!(kept.remaining_bits + given.remaining_bits <= f64::from(whole.cap));
+    }
+}
+
+/// SEC-7.11-LEDGER, "one budget per lineage, held in slices": the custodians of one lineage together
+/// never hold more than its cap. One that a rotation adds may use the secret, and gets no part of a
+/// budget that is given out already; a rotation that divides it again is refused.
+#[tokio::test]
+async fn a_recipient_added_by_a_rotation_gets_no_second_leakage_budget() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let first = policy_for(&creator, &[(&b, 2)], &[], 0);
+    b.custodian
+        .accept(seal(&creator, &first, &[&b]).await, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let alone = b.custodian.explain(first.handle).await.unwrap();
+    assert_eq!(alone.remaining_bits, f64::from(alone.cap));
+
+    let both = policy_for(&creator, &[(&b, 2), (&c, 2)], &[], 0);
+    let mut second = first.clone();
+    second.generation = rtk_types::Generation(2);
+    second.recipients = both.recipients;
+    second.budget = both.budget;
+    let divided = seal(&creator, &second, &[&b, &c]).await;
+    let refused = b
+        .custodian
+        .accept(divided, b.facts(&creator, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::PolicyDenied);
+
+    second.leak_holders = Some(first.leak_holders());
+    let payload = seal(&creator, &second, &[&b, &c]).await;
+    let mut held = 0.0;
+    for party in [&b, &c] {
+        party
+            .custodian
+            .accept(payload.clone(), party.facts(&creator, &[]))
+            .await
+            .unwrap();
+        let shown = party.custodian.explain(second.handle).await.unwrap();
+        assert_eq!(shown.cap, alone.cap);
+        held += shown.remaining_bits;
+        let cell = party.cell().await;
+        done(&party.custodian.use_secret(party.call(&cell, &second)).await);
+    }
+    assert!(held <= f64::from(alone.cap), "{held} bits are held");
+}
+
 /// SEC-7.11-LEDGER, R-IND': a creator that calls a value generated does not win a fresh leakage
 /// budget for one this custodian holds already, whatever lineage the rotation names.
 #[tokio::test]
@@ -1015,41 +1245,7 @@ async fn a_known_value_called_generated_starts_no_lineage_of_its_own() {
     let creator = Creator::new(1);
     let b = Party::new(3).await;
     let value = random32();
-    let sealed_again = async |policy: &UsePolicy| {
-        let home = Party::new(0xEE).await;
-        let mut request = creator.request(
-            policy,
-            IngestOrigin::ImportFromDevice,
-            home.custodian.identity().custodian_key,
-            value.len(),
-            home.env.now(),
-        );
-        request.recipients = vec![b.target()];
-        let answer = home
-            .custodian
-            .put(
-                &creator.context(),
-                request,
-                zeroize::Zeroizing::new(value.to_vec()),
-            )
-            .await;
-        assert!(
-            matches!(answer, IngestAnswer::PendingActivation { .. }),
-            "{answer:?}"
-        );
-        let device = device_key();
-        sealed(
-            home.custodian
-                .activate(
-                    &creator.context(),
-                    policy.handle,
-                    &creator.confirm(&device, policy.handle, policy.generation, home.env.now()),
-                    &device.verifying_key(),
-                    &[],
-                )
-                .await,
-        )
-    };
+    let sealed_again = async |policy: &UsePolicy| import_for(&creator, policy, &value, &b).await;
     let first = policy_for(&creator, &[(&b, 2)], &[], 0);
     let payload = sealed_again(&first).await;
     b.custodian
@@ -1258,11 +1454,7 @@ async fn a_carried_gift_requires_the_makers_fresh_observation_even_with_a_live_l
         assert_eq!(
             answer_gate(
                 c,
-                GateCall::ApplyFeed {
-                    handle,
-                    snapshot: fixture_snapshot(query, &broker, b.env.now()),
-                    admission: None,
-                }
+                SignedSpace::default().page(handle, query, &broker, b.env.now())
             )
             .await,
             GateAnswer::Done
@@ -1395,4 +1587,61 @@ async fn a_rotated_gift_is_taken_from_another_space() {
         panic!("missing challenge");
     };
     assert_eq!(query.spaces, [space]);
+}
+
+#[tokio::test]
+async fn saved_relay_and_redelivery_recheck_destination_after_restart() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall, RelayLookup};
+    use rtk_custodian::serve::answer_gate;
+    let creator = Creator::new(1);
+    let (carrier, user) = (Party::new(3).await, Party::new(4).await);
+    let mut parent = policy_for(&creator, &[(&carrier, 5)], &[&user], 1);
+    parent.uses[0].destination = rtk_secrets::policy::Destination::Origin {
+        origin: "https://issuer.test".into(),
+        identity_pin: [3; 32],
+    };
+    carrier
+        .custodian
+        .accept(
+            seal(&creator, &parent, &[&carrier]).await,
+            carrier.facts(&creator, &[]),
+        )
+        .await
+        .unwrap();
+    let mut child = child_of(&parent, &user, 2);
+    child.recipients[0].device = Some(user.target().device);
+    let call = carrier.relay(&parent, &child, &user);
+    let (payload, _, _) = carrier.custodian.relay(call.clone()).await.unwrap();
+    let id = payload.envelopes[0].delivery_id().unwrap();
+    let next = user.custodian.next_key().await.unwrap();
+    carrier.custodian.redeliver(id, next, None).await.unwrap();
+    drop(carrier.custodian);
+    carrier.env.closed().await;
+    std::fs::write(
+        carrier.env.dir.path().join("custody-policy.json"),
+        r#"{"minting":["https://issuer.test"]}"#,
+    )
+    .unwrap();
+    let home = Party::open(&carrier.env).await;
+    let copy = answer_gate(
+        &home,
+        GateCall::RelayCopy {
+            principal: call.caller,
+            lookup: RelayLookup::Request(call.request.request_id),
+        },
+    )
+    .await;
+    let retried = home.relay(call).await;
+    let delivered = home.redeliver(id, next, None).await;
+    assert_eq!(delivered.unwrap_err().outcome, Outcome::PolicyDenied);
+    assert_eq!(retried.unwrap_err().outcome, Outcome::PolicyDenied);
+    assert_eq!(copy, GateAnswer::Refused(Outcome::PolicyDenied));
+    assert_eq!(
+        home.explain(parent.handle)
+            .await
+            .unwrap()
+            .handle
+            .budget_remaining(),
+        Some(3)
+    );
 }

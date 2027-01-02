@@ -42,6 +42,7 @@ async fn notices_and_subscription_offers_queue_and_unknown_principals_are_refuse
     let notice = NoticeRequest {
         space: owner.solo.space,
         notice: rtk_proto::NoticePayload {
+            safety: false,
             text: "maintenance".into(),
             scope: "space".into(),
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock)

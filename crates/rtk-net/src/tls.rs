@@ -118,58 +118,35 @@ impl TlsIdentity {
     /// Read an operator-installed TLS identity. Check the opened file itself and
     /// refuse insecure permissions before reading key bytes.
     pub fn from_files(chain: &std::path::Path, key: &std::path::Path) -> std::io::Result<Self> {
-        use std::io::{self, Read};
-        let read = |path: &std::path::Path, private: bool| {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let no_follow = if private { nix::libc::O_NOFOLLOW } else { 0 };
-                options.custom_flags(no_follow | nix::libc::O_NONBLOCK);
-            }
-            #[cfg(windows)]
-            let file = if private {
-                rtk_crypto::private_fs::open(path)?
-            } else {
-                options.open(path)?
-            };
-            #[cfg(not(windows))]
-            let file = options.open(path)?;
-            let meta = file.metadata()?;
-            if !meta.is_file() {
-                return Err(io::Error::other("TLS input must be a regular file"));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if private
-                    && (meta.permissions().mode() & 0o077 != 0
-                        || meta.uid() != nix::unistd::geteuid().as_raw())
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "TLS key must be owner-only",
-                    ));
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            if private {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "private TLS file permissions unavailable",
-                ));
-            }
-            let limit = if private { 128 * 1024 } else { 2 * 1024 * 1024 };
-            let mut bytes = Zeroizing::new(Vec::new());
-            file.take(limit + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > limit {
-                return Err(io::Error::other("TLS input exceeds size limit"));
-            }
-            Ok(bytes)
+        use std::io;
+        let named = |path: &std::path::Path, private| {
+            open_identity_file(path, private)
+                .and_then(|file| read_identity_file(file, private))
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
         };
-        Self::from_pem(&read(chain, false)?, &read(key, true)?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TLS identity"))
+        Self::from_pem(&named(chain, false)?, &named(key, true)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} and {} are not a PEM certificate and its PKCS#8 key",
+                    chain.display(),
+                    key.display()
+                ),
+            )
+        })
+    }
+    /// [`Self::from_files`] for files that another process opened with [`open_identity_file`].
+    pub fn from_opened(chain: std::fs::File, key: std::fs::File) -> std::io::Result<Self> {
+        Self::from_pem(
+            &read_identity_file(chain, false)?,
+            &read_identity_file(key, true)?,
+        )
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a PEM certificate and its PKCS#8 key",
+            )
+        })
     }
 
     /// Decode a PEM certificate chain and unencrypted PKCS#8 key with the same
@@ -197,13 +174,13 @@ impl TlsIdentity {
             return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
         }
         let identity = Self { chain, key };
-        rustls::sign::CertifiedKey::from_der(
-            identity.chain.clone(),
-            identity.key_der(),
-            &provider(),
-        )
-        .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
+        identity.certified()?;
         Ok(identity)
+    }
+    /// The certificate with its key loaded for signing, for a TLS client of another protocol.
+    pub fn certified(&self) -> Result<rustls::sign::CertifiedKey> {
+        rustls::sign::CertifiedKey::from_der(self.chain.clone(), self.key_der(), &provider())
+            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))
     }
     fn key_der(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
@@ -215,6 +192,60 @@ impl TlsIdentity {
     pub fn certificates(&self) -> &[CertificateDer<'static>] {
         &self.chain
     }
+}
+
+/// Open a certificate, or with `private` its key, without following a link to the key or waiting
+/// for a pipe.
+pub fn open_identity_file(path: &std::path::Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let no_follow = if private { nix::libc::O_NOFOLLOW } else { 0 };
+        options.custom_flags(no_follow | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    if private {
+        return rtk_crypto::private_fs::open(path);
+    }
+    options.open(path)
+}
+
+/// Read such a file, once what was opened is a file and, for a key, its owner's alone.
+fn read_identity_file(file: std::fs::File, private: bool) -> std::io::Result<Zeroizing<Vec<u8>>> {
+    use std::io::{self, Read};
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("TLS input must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if private
+            && (meta.permissions().mode() & 0o077 != 0
+                || meta.uid() != nix::unistd::geteuid().as_raw())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "TLS key must be owner-only",
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    if private {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "private TLS file permissions unavailable",
+        ));
+    }
+    let limit = if private { 128 * 1024 } else { 2 * 1024 * 1024 };
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(io::Error::other("TLS input exceeds size limit"));
+    }
+    Ok(bytes)
 }
 
 struct TlsClock(Arc<dyn Clock>);

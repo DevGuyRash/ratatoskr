@@ -2,6 +2,7 @@
 mod enrollment;
 #[path = "../../../rtk-authority/tests/support/fixture.rs"]
 mod fixture;
+mod renewal;
 #[path = "../../../rtk-store-pg/tests/support/mod.rs"]
 mod tls;
 
@@ -73,6 +74,7 @@ fn run_native(hash: [u8; 32], seed: u64) -> CoverageResult<(CombinationRun, bool
                     }
                 })
             },
+            renewal: renewal::run,
             media: |session| media(session).map_err(|error| Error::Refused(error.outcome())),
         },
     )?;

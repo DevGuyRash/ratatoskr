@@ -24,8 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 on_both! {
+    an_approved_listing_survives_rotation_of_its_root => approved_before;
+    a_presented_renewal_survives_a_broker_restart => durable_renewal;
     altered_copies_of_a_rotation_displace_nothing => altered_copies;
     a_broker_pinned_ahead_hands_on_the_rotations_before => pinned_ahead;
+    a_backup_from_before_a_rotation_follows_it_from_the_journal => restored_before_rotation;
     an_invented_past_of_a_root_stays_small => invented_past;
     a_clock_set_back_brings_no_retired_root_back => clock_set_back;
     a_broker_that_cannot_rebuild_its_trust_does_not_start => broken_succession;
@@ -39,6 +42,67 @@ on_both! {
     the_authority_is_handed_every_change_of_a_journal => handed_over;
     a_failed_expulsion_does_not_block_later_pages_after_restart => later_pages;
     whoever_the_authority_revoked_is_put_out_once => put_out;
+}
+
+async fn approved_before(mut env: Env) {
+    let signers = signers();
+    env.org.anchor.signers = Some(signers.1.clone());
+    let approved = env.org.identity();
+    let (addr, stop, beside) = with_authority(&env).await;
+    let mut operator = Client::connect(addr, &env.ca, &env.org.identity()).await;
+    let (step, _) = rotation(&env, &env.org.root, 1, &signers);
+    submit(&mut operator, said(&step)).await.unwrap();
+    let entry = kt_entry_of(
+        approved.principal,
+        &approved.credential,
+        &[&approved.certificate],
+    );
+    *beside.lists.lock().unwrap() = Some((entry, Vec::new()));
+    Client::connect(addr, &env.ca, &approved)
+        .await
+        .close()
+        .await;
+    operator.close().await;
+    stop.await;
+}
+
+async fn durable_renewal(mut env: Env) {
+    let renewed = env.org.anchor.authorities[0].clone();
+    env.org.anchor.authorities[0] = IdentityAuthorityKeyCertificate::sign(
+        env.org.id,
+        renewed.key,
+        Timestamp::UNIX_EPOCH,
+        Timestamp::from_millis(1),
+        &env.org.root,
+    )
+    .unwrap();
+    let broker = env.start(Start::default()).await;
+    let member = env.org.identity();
+    assert!(
+        Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
+            .await
+            .is_err()
+    );
+    Client::establish_offer(
+        broker.addr,
+        &env.ca,
+        &member,
+        Binding::Exporter,
+        None,
+        offer(),
+        Some(rtk_codec::to_vec(&renewed).unwrap()),
+    )
+    .await
+    .unwrap()
+    .close()
+    .await;
+    broker.stop().await;
+    let broker = env.start(Start::default()).await;
+    Client::connect(broker.addr, &env.ca, &member)
+        .await
+        .close()
+        .await;
+    broker.stop().await;
 }
 
 /// The org's signers, two of whom must agree.
@@ -257,9 +321,41 @@ async fn pinned_ahead(mut env: Env) {
     broker.stop().await;
 }
 
-/// Each invented rotation starts at a root of its inventor's own, which can have a past again. All
-/// of it together stays within what a member reads: four rotations for each generation.
+/// §19: a backup from before the organization changed its root still pins the old one. The journal
+/// holds the signed rotation, so the restored broker stands on the new root before it serves.
+async fn restored_before_rotation(env: Env) {
+    let signers = signers();
+    let (first, _) = rotation(&env, &env.org.root, 1, &signers);
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    Client::connect(broker.addr, &env.ca, &alice)
+        .await
+        .close()
+        .await;
+    broker.stop().await;
+    let backup = snapshot_primary(&env, "before_rotation").await;
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    submit(&mut client, said(&first)).await.unwrap();
+    drop(client);
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&backup, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let read = OrgRootRead { org: env.org.id };
+    let held: OrgRoots = open_or_refusal(&client.call(&read).await).unwrap();
+    assert_eq!(held.root, first.rotation.new_root);
+    assert_eq!(held.statements, vec![said(&first)]);
+    drop(client);
+    broker.stop().await;
+}
+
+/// A retired root and an unrelated quorum cannot displace a genuine transition.
 async fn invented_past(mut env: Env) {
+    let stranger = signers();
     let signers = signers();
     let (second, third_root) = rotation(&env, &env.org.root, 2, &signers);
     let (third, fourth_root) = rotation(&env, &third_root, 3, &signers);
@@ -273,24 +369,20 @@ async fn invented_past(mut env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
     submit(&mut client, said(&third)).await.unwrap();
 
-    // Four ways into the third root, and four into each root that these start from.
-    let mut roots = Vec::new();
-    for _ in 0..4 {
+    // The retired key holder cannot appoint a quorum, even when naming
+    // the genuine successor quorum and signing with both root keys.
+    for _ in 0..8 {
         let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
-        let invented = rotation_to(&env, &own, &third_root, 2, &signers);
-        submit(&mut client, said(&invented)).await.unwrap();
-        roots.push(own);
+        let mut words = rotation_to(&env, &own, &third_root, 2, &stranger).rotation;
+        words.signers = signers.1.clone().after(&stranger.1).unwrap();
+        let mut invented = SignedOrgRootRotation::sign(words, &own, &third_root).unwrap();
+        for key in &stranger.0[..2] {
+            invented.add_signer(key).unwrap();
+        }
+        submit(&mut client, said(&invented)).await.unwrap_err();
     }
-    let mut taken = 0;
-    for root in roots.iter().flat_map(|root| [root; 4]) {
-        let own = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
-        let invented = rotation_to(&env, &own, root, 1, &signers);
-        taken += usize::from(submit(&mut client, said(&invented)).await.is_ok());
-    }
-    assert_eq!(taken, 4);
-    assert_eq!(kept(&mut client, &env).await.len(), 1 + 4 + 4);
-    // The genuine one came too late, as the follow-ups say.
-    submit(&mut client, said(&second)).await.unwrap_err();
+    submit(&mut client, said(&second)).await.unwrap();
+    assert_eq!(kept(&mut client, &env).await, [said(&second), said(&third)]);
     drop(client);
     broker.stop().await;
 }
@@ -441,6 +533,8 @@ fn announcement(
     next: &RecoveryCode,
 ) -> IdentityRecord {
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: certificate.statement.principal,
         new_key: next.verifying_key(),
@@ -553,6 +647,7 @@ impl rtk_broker::DeviceCodeService for Beside {
                     declarations: vec![],
                     expelled: vec![expelled],
                 }),
+                status: None,
             });
         let followed = news.or_else(|| {
             let mut journals = self.journals.lock().unwrap();
@@ -564,6 +659,7 @@ impl rtk_broker::DeviceCodeService for Beside {
             Some(rtk_broker::Followed {
                 through: *read,
                 news: None,
+                status: None,
             })
         });
         Box::pin(async move { Ok(followed) })

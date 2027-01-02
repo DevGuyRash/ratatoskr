@@ -109,18 +109,6 @@ pub(crate) fn include_enrollment(
     Ok(())
 }
 
-/// The signature follows the active credential when it is renewed or reissued.
-/// Use the locally held credential for the owner's comparison, just as the issuer
-/// uses its own signed copy to construct the directory entry.
-pub(crate) fn include_credential_signature(entry: &mut KtEntry, signature: rtk_crypto::Signature) {
-    entry
-        .attributes
-        .retain(|a| !matches!(a, KtAttribute::CredentialSignature(_)));
-    entry
-        .attributes
-        .push(KtAttribute::CredentialSignature(signature));
-}
-
 /// The attributes of `principal`'s KT entry, given the entry the log holds (`current`) and the
 /// log's size: the role bindings installed here for it, keeping every other attribute the log
 /// carries.
@@ -198,12 +186,23 @@ fn attributes(
 /// copy an earlier decision into a head computed from a later journal.
 fn publish_custody(ctx: &crate::endpoint::Ctx<'_>, entry: &mut KtEntry) -> Result<()> {
     let (records, active) = crate::identity_journal::custody(ctx, entry.principal)?;
-    entry.set_deciding_devices(|device, set| records.decides(device, set, &active));
+    entry.set_deciding_devices(
+        |device, set| records.decides(device, set, &active),
+        |device| records.touch_separation(device) != rtk_types::ControllerSeparation::Cc3,
+    );
     for (device, custodian) in &records.custodians {
+        let principal = entry.principal;
         crate::custodian_kt::publish(
             entry,
             *device,
-            Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+            (!crate::secret_audit::revoked(
+                ctx.tx,
+                principal,
+                custodian.certificate.statement.custodian_key,
+                custodian.statement_key,
+            )?)
+            .then(|| crate::custodian_kt::OwnCustodian::stated(custodian))
+            .as_ref(),
         );
     }
     Ok(())
@@ -322,7 +321,10 @@ impl Endpoint {
                 credentials: vec![facts.credential.statement],
                 attributes: attributes(ctx, principal, current.as_ref(), size)?,
             };
-            include_credential_signature(&mut entry, facts.credential.signature);
+            entry.credential_proof(
+                facts.credential.signature,
+                rtk_codec::to_vec(&facts.authority)?,
+            );
             // The custodians its devices certified and journaled (§7.11, §25 F2).
             publish_custody(ctx, &mut entry)?;
             if entry.devices.is_empty() {
@@ -376,6 +378,10 @@ impl Endpoint {
                 controller_set,
                 attributes,
             };
+            entry.credential_proof(
+                identity.credential.signature,
+                rtk_codec::to_vec(&identity.authority)?,
+            );
             // The custodians its other devices certified and journaled (§7.11, §25 F2), then this
             // one's, which its journal may not say yet.
             publish_custody(ctx, &mut entry)?;
@@ -677,11 +683,12 @@ impl crate::Endpoint {
     pub async fn deciding_device_named(&self) -> Result<bool> {
         self.run(|ctx| {
             let trust = &ctx.inner.trust;
-            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
+            let me = ctx.principal()?;
+            let facts = crate::facts::load(ctx.tx, me)?
                 .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotAdmitted))?;
             let devices = facts.device_set_with_trust(ctx.tx, ctx.now, trust)?;
             for device in devices.active_devices() {
-                let named = crate::posture::signed(ctx.tx, trust, device, ctx.now)?
+                let named = crate::posture::signed(ctx.tx, trust, (me, device), ctx.now)?
                     .and_then(|posture| posture.statement.issued?.named);
                 if named.is_some_and(|named| !named.statement.controllers.is_empty()) {
                     return Ok(true);
@@ -704,9 +711,9 @@ impl crate::Endpoint {
     ) -> Result<NamedKey> {
         let issued = self
             .run(move |ctx| {
-                let posture = crate::posture::signed(ctx.tx, &ctx.inner.trust, device, ctx.now)?
-                    .map(|signed| signed.statement)
-                    .filter(|posture| posture.principal == principal);
+                let posture =
+                    crate::posture::signed(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
+                        .map(|signed| signed.statement);
                 Ok(posture.and_then(|posture| posture.issued))
             })
             .await?;

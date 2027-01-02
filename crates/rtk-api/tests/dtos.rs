@@ -70,6 +70,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
     ] {
         let mut request = base.clone();
         request.attachments.push(AttachmentInput {
+            expires_after: None,
             expires_at: Some(Timestamp::from_millis(12000)),
             name: "report.txt".into(),
             media_type: "text/plain".into(),
@@ -82,6 +83,11 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
         }));
     }
     assert_request(Request::RequestSubmit(RequestSubmitRequest {
+        budget_claim: Some(RequestBudget {
+            ledger: "42".repeat(16),
+            amount: 15,
+        }),
+        role: None,
         independently_reproducible_evidence: false,
         space: message.space,
         thread: ThreadId::from_bytes([3; 16]),
@@ -117,6 +123,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
             veiled_uses: vec![],
             relay_to: vec![],
             max_relay_depth: 0,
+            relay_approvers: vec![],
             budget: SecretBudgetInput::Partitioned {
                 uses: 5,
                 slices: vec![SecretBudgetSlice {
@@ -138,6 +145,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
     };
     let record = metadata;
     assert_request(Request::SecretPut(SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: record.clone(),
         generate: None,
@@ -145,6 +153,7 @@ fn secret_ingestion_transports_metadata_only_and_rejects_noncanonical_records() 
         rotates: None,
     }));
     assert_request(Request::SecretPut(SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: record.clone(),
         generate: Some(SecretGenerateInput::Token { bytes: 32 }),
@@ -166,6 +175,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
     let registration = RegistrationId::from_bytes([2; 16]);
     let request = RequestId::from_bytes([3; 16]);
     let targets = vec![
+        ExplainTarget::Budget(Rce::new(&rtk_delivery::BudgetId([11; 16])).unwrap()),
         ExplainTarget::Request(request),
         ExplainTarget::Message(message_ref()),
         ExplainTarget::Wake(message_ref()),
@@ -194,7 +204,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
         ExplainTarget::Disclosure(LedgerId([10; 16])),
         ExplainTarget::Bound(Param::QL),
     ];
-    assert_eq!(targets.len(), 18);
+    assert_eq!(targets.len(), 19);
     for target in targets {
         assert_request(Request::Explain(ExplainRequest {
             target,
@@ -206,6 +216,7 @@ fn all_explain_targets_are_available_through_the_same_dto() {
 #[test]
 fn preflight_reports_unknown_consent_and_full_template_policy() {
     let result = PreflightResult {
+        reservation_maximum: None,
         conditions: Default::default(),
         unknown: vec![],
         snapshot: PolicySnapshotId([1; 32]),

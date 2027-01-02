@@ -43,6 +43,7 @@ use zeroize::Zeroizing;
 use crate::hash::sha256;
 use crate::keystore::{Entry, KeyStore, KeyStoreError, State, lock};
 use crate::passphrase::Passphrase;
+use crate::private_fs::Directory;
 use crate::{AeadKey, AeadNonce, Argon2Params, CryptoError, KeyClass, SigningKey, X25519Secret};
 
 const FORMAT: u32 = 1;
@@ -163,7 +164,7 @@ impl MachineKey {
                             let _ = fs::remove_file(path);
                             return Err(error.into());
                         }
-                        sync_parent(path)?;
+                        placed(path)?.0.sync().map_err(KeyStoreError::Unconfirmed)?;
                         Ok(MachineKey(key))
                     }
                     // Another process created it first: use theirs.
@@ -209,7 +210,8 @@ impl MachineKey {
             Err(KeyStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 OsRng.fill_bytes(key.as_mut());
                 let held = encrypt_data(key.as_ref(), Scope::User, PURPOSE).map_err(refused)?;
-                write_atomically(path, &held)?;
+                let (directory, name) = placed(path)?;
+                write_atomically(&directory, &name, &held)?;
             }
             Err(error) => return Err(error),
         }
@@ -260,7 +262,9 @@ pub trait StateCounter: Send + Sync {
 
 /// The §4.4 key file store. See the module documentation.
 pub struct FileKeyStore {
-    path: PathBuf,
+    /// Open from the start, so a process that gives up every path afterwards keeps its keys.
+    directory: Directory,
+    name: PathBuf,
     params: ParamsFile,
     machine_binding: [u8; 32],
     wrap_key: AeadKey,
@@ -319,8 +323,10 @@ impl FileKeyStore {
             salt,
         };
         let wrap_key = params.argon2id.derive_key(unlock.secret(), &salt)?;
+        let (directory, name) = placed(path)?;
         let store = FileKeyStore {
-            path: path.to_owned(),
+            directory,
+            name,
             params,
             machine_binding: machine.binding(),
             wrap_key,
@@ -329,7 +335,8 @@ impl FileKeyStore {
             _lock: lock,
         };
         write_atomically(
-            &params_path(path),
+            &store.directory,
+            &params_path(&store.name),
             &rtk_codec::to_vec(&store.params).map_err(CryptoError::from)?,
         )?;
         store.persist(&State::default())?;
@@ -397,8 +404,10 @@ impl FileKeyStore {
             .open(&AeadNonce(file.nonce), &aad, &file.ciphertext)
             .map_err(|_| KeyStoreError::UnlockFailed)?;
         let entries = decode_entries(&payload).map_err(|_| KeyStoreError::Malformed)?;
+        let (directory, name) = placed(path)?;
         Ok(FileKeyStore {
-            path: path.to_owned(),
+            directory,
+            name,
             params,
             machine_binding,
             wrap_key,
@@ -435,7 +444,7 @@ impl FileKeyStore {
         if bytes.len() > SMALL_FILE.max_size {
             return Err(KeyStoreError::TooLarge);
         }
-        write_atomically(&self.path, &bytes)
+        write_atomically(&self.directory, &self.name, &bytes)
     }
 
     /// Apply `change` to a copy of the state, persist it, and only then make it current.
@@ -573,7 +582,7 @@ fn encode_entries(state: &State) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
                 rtk_codec::write_bytes(&mut out, b"Signing");
                 let class = rtk_codec::to_vec(&key.class()).map_err(CryptoError::from)?;
                 out.extend_from_slice(&class);
-                out.extend_from_slice(key.seed().as_ref());
+                out.extend_from_slice(key.seed()?.as_ref());
             }
             Entry::Agreement(secret) => {
                 rtk_codec::write_bytes(&mut out, b"Agreement");
@@ -678,44 +687,27 @@ fn read_small(path: &Path) -> Result<Vec<u8>, KeyStoreError> {
     Ok(bytes)
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
-    let temporary = sibling(path, &format!(".{:016x}.tmp", OsRng.next_u64()));
-    let mut file = crate::private_fs::create(&temporary)?;
-    let replaced = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            drop(file);
-            fs::rename(&temporary, path)
-        });
-    if let Err(error) = replaced {
-        let _ = fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-    sync_parent(path)
+/// The directory that holds `path`, open, and the file's name in it.
+fn placed(path: &Path) -> Result<(Directory, PathBuf), KeyStoreError> {
+    let name = path
+        .file_name()
+        .ok_or(std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok((Directory::open(parent)?, name.into()))
 }
 
-/// `fsync` the directory holding `path`, so a creation or rename in it is durable. It runs
-/// after that creation or rename, so a failure is [`KeyStoreError::Unconfirmed`]: the change has
-/// taken effect, only its durability is unknown. The failpoint `keyfile.sync_parent` injects
-/// that failure.
-fn sync_parent(path: &Path) -> Result<(), KeyStoreError> {
-    sync_directory(path).map_err(KeyStoreError::Unconfirmed)
-}
-
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    rtk_env::failpoint!("keyfile.sync_parent").map_err(std::io::Error::other)?;
-    #[cfg(unix)]
-    {
-        let parent = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
-        File::open(parent)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+/// A failure once the file was replaced is [`KeyStoreError::Unconfirmed`]: the change has taken
+/// effect, only its durability is unknown.
+fn write_atomically(directory: &Directory, name: &Path, bytes: &[u8]) -> Result<(), KeyStoreError> {
+    directory
+        .replace(name, bytes)
+        .map_err(|(error, replaced)| match replaced {
+            true => KeyStoreError::Unconfirmed(error),
+            false => error.into(),
+        })
 }
 
 #[cfg(test)]

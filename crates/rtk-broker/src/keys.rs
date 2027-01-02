@@ -1,19 +1,25 @@
 //! The broker's key material.
 //!
-//! One 32-byte seed, kept in `broker.seed` (mode `0600`, refused when group or others can read
+//! Initially one 32-byte seed, kept in `broker.seed` (mode `0600`, refused when group or others can read
 //! it), derives the node's keys by HKDF-SHA-256 under a distinct label: the broker-class
 //! signing key (delivery annotations, `accepted-by-broker` receipts, session challenges, the
 //! operator statement) and the franking MAC key (§9.4). The seed is created from the operating
 //! system's generator the first time the broker starts. A cluster uses a separately provisioned
 //! `cluster.seed` for key transparency, the private member-feed anchors (§8.5) and enrollment.
-//! A standalone node derives these from its own seed. Derived keys live only in zeroizing containers
-//! with no `Debug` or serialization.
+//! A standalone node derives these from its own seed. The nodes of a cluster that took conversations
+//! over share the appointed `broker.seed`, and each has a `node.seed` to tell it apart. Derived keys live only in zeroizing containers
+//! with no `Debug` or serialization. A rotation replaces the original seed with fresh signing
+//! material, independent derived storage keys and the public history (see rotation).
 //!
 //! A signing key is derived by seeding [`SeededRng`] with its HKDF output and generating the key
 //! from it: each derived seed is secret and used exactly once.
 
+pub mod cut;
+mod rotation;
+pub(crate) use rotation::{Former, Words};
+pub use rotation::{KeyChange, KeyLine, KeyNews, ServerKeyRotation};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rtk_crypto::{
@@ -27,6 +33,9 @@ use zeroize::Zeroizing;
 use crate::error::{BrokerError, BrokerResult};
 
 const SEED_FILE: &str = "broker.seed";
+const CLUSTER_FILE: &str = "cluster.seed";
+/// What tells the nodes of an appointed cluster apart. They share the appointed `broker.seed`.
+const NODE_FILE: &str = "node.seed";
 /// The label of the key that object-store journals carry.
 const OBJECT_JOURNAL: &[u8] = b"object-journal";
 const SALT: &[u8] = b"ratatoskr.broker.keys/1";
@@ -34,8 +43,13 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 /// The broker's keys.
 pub struct BrokerKeys {
     pub(crate) cluster: bool,
+    /// This node's own key, where the nodes of a cluster share the one their members appointed.
+    node: Option<Arc<SigningKey>>,
+    history: Vec<rotation::Retirement>,
+    instance_lock: Zeroizing<[u8; 32]>,
     signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
+    pub(crate) file_state: Arc<rtk_crypto::AeadKey>,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
@@ -53,22 +67,14 @@ impl BrokerKeys {
     /// Load the seed in `dir` (creating it on first use) and derive the keys. `log_name` names
     /// the KT checkpoint signer (C2SP key name).
     pub fn load_or_create(dir: &Path, log_name: &str) -> BrokerResult<Self> {
-        let seed = load_or_create_seed(&dir.join(SEED_FILE))?;
-        match read_seed(&dir.join("cluster.seed")) {
-            Ok(cluster) => Self::from_seeds(&seed, Some(&cluster), log_name),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::from_seed(&seed, log_name),
-            Err(_) => Err(BrokerError::Config(
-                "expected a private 32-byte cluster.seed".into(),
-            )),
-        }
-    }
-
-    /// Read an existing identity without initializing a missing one.
-    pub fn load(dir: &Path, log_name: &str) -> BrokerResult<Self> {
         let path = dir.join(SEED_FILE);
-        let seed = read_seed(&path)
-            .map_err(|error| BrokerError::Config(format!("{}: {error}", path.display())))?;
-        Self::from_seed(&seed, log_name)
+        if !path
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?
+        {
+            load_or_create_seed(&path)?;
+        }
+        rotation::open(dir, log_name)
     }
 
     /// Derive the keys from a seed (in-process brokers and tests).
@@ -83,39 +89,57 @@ impl BrokerKeys {
         cluster: Option<&[u8; 32]>,
         log_name: &str,
     ) -> BrokerResult<Self> {
-        let server = cluster.unwrap_or(seed);
+        Self::build(seed, cluster.map(|seed| (seed, None)), log_name, None)
+    }
+
+    fn build(
+        seed: &[u8; 32],
+        cluster: Option<(&[u8; 32], Option<&[u8]>)>,
+        log_name: &str,
+        storage: Option<&[u8]>,
+    ) -> BrokerResult<Self> {
+        let kept = |(source, storage): (&[u8; 32], Option<&[u8]>), label: &[u8]| match storage {
+            Some(bytes) => rotation::retained(bytes, label),
+            None => derive(source, label),
+        };
+        let own = (seed, storage);
+        let server = cluster.unwrap_or(own);
         let signing_seed = derive(seed, b"signing")?;
         let signing =
             SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
-        let franking = BrokerFrankingKey::from_bytes(*derive(seed, b"franking")?);
-        let kt_vrf = derive(server, b"kt-vrf")?;
+        let franking = BrokerFrankingKey::from_bytes(*kept(own, b"franking")?);
+        let kt_vrf = kept(server, b"kt-vrf")?;
         let kt_log = TransparencySigningKey::from_seed(
             log_name,
             NoteRole::Log,
-            &*derive(server, b"kt-log")?,
+            &*derive(server.0, b"kt-log")?,
         )?;
         let kt_host = TransparencySigningKey::from_seed(
             format!("{log_name}.host"),
             NoteRole::Witness,
-            &*derive(server, b"kt-host")?,
+            &*kept(server, b"kt-host")?,
         )?;
         let kt_host_declaration = SigningKey::generate(
-            &mut SeededRng::from_seed(*derive(server, b"kt-host-declaration")?),
+            &mut SeededRng::from_seed(*kept(server, b"kt-host-declaration")?),
             KeyClass::Witness,
         );
         Ok(Self {
             cluster: cluster.is_some(),
+            node: None,
+            history: Vec::new(),
+            instance_lock: kept(own, b"personal-instance-lock")?,
             signing: Arc::new(signing),
             franking,
-            member_journal: derive(server, b"member-journal-anchor")?,
+            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(kept(own, b"file-state/1")?)),
+            member_journal: kept(server, b"member-journal-anchor")?,
             kt_vrf,
-            kt_journal: derive(server, b"kt-journal")?,
-            object_journal: derive(seed, OBJECT_JOURNAL)?,
+            kt_journal: kept(server, b"kt-journal")?,
+            object_journal: kept(own, OBJECT_JOURNAL)?,
             #[cfg(feature = "postgres")]
-            relay: rtk_crypto::AeadKey::from_bytes(derive(server, b"enrollment-relay/1")?),
-            mirror: rtk_crypto::AeadKey::from_bytes(derive(seed, b"sealed-journal-mirror/1")?),
+            relay: rtk_crypto::AeadKey::from_bytes(kept(server, b"enrollment-relay/1")?),
+            mirror: rtk_crypto::AeadKey::from_bytes(kept(own, b"sealed-journal-mirror/1")?),
             kt_log,
-            webhook: derive(seed, b"webhook")?,
+            webhook: kept(own, b"webhook")?,
             kt_host,
             kt_host_declaration,
         })
@@ -124,6 +148,44 @@ impl BrokerKeys {
     /// The broker's identity: the digest of its signing key.
     pub fn broker_id(&self) -> BrokerId {
         BrokerId::from_key(&self.signing.verifying_key())
+    }
+
+    /// Make this server one node of an appointed cluster (§18.4). The members appoint one key, so
+    /// every node holds it, and only one of them serves at a time. The key in `dir` tells the
+    /// nodes apart where they agree on which one that is. Nobody else ever sees it.
+    pub(crate) fn join_cluster(&mut self, dir: &Path) -> BrokerResult<()> {
+        let seed = load_or_create_seed(&dir.join(NODE_FILE))?;
+        self.node = Some(Arc::new(SigningKey::generate(
+            &mut SeededRng::from_seed(*derive(&seed, b"signing")?),
+            KeyClass::Broker,
+        )));
+        self.cluster = true;
+        Ok(())
+    }
+
+    /// Whether other nodes hold this server's key too.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.node.is_some()
+    }
+
+    /// The key that this node signs with towards the other nodes of its cluster.
+    pub(crate) fn node_signing(&self) -> &Arc<SigningKey> {
+        self.node.as_ref().unwrap_or(&self.signing)
+    }
+
+    /// This node's name among the nodes of its cluster, and in the places that only it uses.
+    pub(crate) fn node_id(&self) -> BrokerId {
+        BrokerId::from_key(&self.node_signing().verifying_key())
+    }
+
+    /// This node's name among the members of a majority. The votes it gave and the generations it
+    /// was granted are kept under that name, so a node that replaces its key keeps its first one.
+    #[cfg(feature = "raft")]
+    pub(crate) fn member_id(&self) -> BrokerId {
+        match &self.node {
+            Some(_) => self.node_id(),
+            None => self.original_id(),
+        }
     }
 
     /// The broker's public signing key, which endpoints pin as the sequencer key.
@@ -186,6 +248,52 @@ impl BrokerKeys {
         &self.franking
     }
 
+    /// The member-feed projection must survive a change of signer (§8.5,
+    /// §18.4). Keep just this derived key with the original private state.
+    /// It cannot issue broker statements. Never regenerate it on takeover.
+    pub(crate) fn retain_member_projection(&self, directory: &Path) -> BrokerResult<()> {
+        let path = directory.join("member-feed.key");
+        let failed = |_| BrokerError::Failed("missing or changed member feed projection");
+        if !path.try_exists().map_err(failed)? {
+            let mut file = tempfile::Builder::new()
+                .make_in(directory, |path| rtk_crypto::private_fs::create(path))
+                .map_err(failed)?;
+            rtk_env::failpoint!("succession.before_feed_write")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            file.write_all(self.member_journal.as_slice())
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(failed)?;
+            // Another space may publish the same key concurrently. Never
+            // overwrite a different one. Check the winner below in either case.
+            if let Err(error) = file.persist_noclobber(&path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(failed(error.error));
+            }
+            rtk_env::failpoint!("succession.after_feed_publish")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+        }
+        if read_seed(&path).map_err(failed)? != self.member_journal {
+            return Err(BrokerError::Failed(
+                "missing or changed member feed projection",
+            ));
+        }
+        rtk_crypto::private_fs::sync_directory(directory).map_err(failed)
+    }
+
+    pub(crate) fn recover_member_projection(&mut self, directory: &Path) -> BrokerResult<()> {
+        self.member_journal = read_seed(&directory.join("member-feed.key"))
+            .map_err(|_| BrokerError::Failed("missing or changed member feed projection"))?;
+        Ok(())
+    }
+
+    pub(crate) fn projection_id(&self, space: rtk_types::SpaceId) -> BrokerResult<EntryHash> {
+        Ok(EntryHash(hmac_sha256(
+            self.member_journal.as_slice(),
+            &rtk_codec::to_vec(&("ratatoskr.member.projection", space))?,
+        )))
+    }
+
     /// Hide guesses about private journal bodies from members (PRD §8.5). The real journal
     /// hash stays unchanged for restoration and witnessing; genesis remains the public zero.
     pub(crate) fn member_journal_hash(
@@ -207,33 +315,29 @@ impl BrokerKeys {
         VrfKey::from_secret(&self.kt_vrf)
     }
 
-    /// The key a ping registration's sink pins at `generation` (§17.3). It is derived, so
-    /// rotating is a new generation and no signing key is ever written to the database.
+    /// The key a ping registration's sink pins (§17.3). `key` names one generation of it and is
+    /// drawn anew at each rotation, so neither the seed nor the database alone gives the key away,
+    /// and a rotation shuts out whoever copied the seed before it.
     pub(crate) fn webhook_signer(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<rtk_webhooks::WebhookSigner> {
-        let mut info = b"ratatoskr.broker.webhook.".to_vec();
-        info.extend_from_slice(registration.as_bytes());
-        info.extend_from_slice(&generation.0.to_be_bytes());
-        let mut seed = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(SALT, self.webhook.as_slice(), &info, seed.as_mut())
-            .map_err(|e| BrokerError::from_outcome(&e))?;
+        let seed = self.webhook_key(b"ratatoskr.broker.webhook.", registration, key)?;
         Ok(rtk_webhooks::WebhookSigner::Ed25519(
             rtk_webhooks::Ed25519SigningKey::generate(&mut SeededRng::from_seed(*seed)),
         ))
     }
 
-    /// The Standard Webhooks secret of a registration at `generation` (§17.3), in the text its other
-    /// holder pastes. Like a signing key it is derived when it is used and never stored: the reply
-    /// that makes a generation is the only place it is shown.
+    /// The Standard Webhooks secret of a registration (§17.3), in the text its other holder pastes.
+    /// Like a signing key it is derived when it is used and never stored: the reply that makes it
+    /// is the only place it is shown.
     pub(crate) fn webhook_secret(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<Zeroizing<String>> {
-        let key = self.webhook_mac_key(registration, generation)?;
+        let key = self.webhook_mac_key(registration, key)?;
         // Assembled here so that no secret-shaped text is in the source.
         let mut text = Zeroizing::new(["whs", "ec_"].concat());
         text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
@@ -242,15 +346,23 @@ impl BrokerKeys {
     fn webhook_mac_key(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<Zeroizing<[u8; 32]>> {
-        let mut info = b"ratatoskr.broker.webhook-mac.".to_vec();
+        self.webhook_key(b"ratatoskr.broker.webhook-mac.", registration, key)
+    }
+    fn webhook_key(
+        &self,
+        label: &[u8],
+        registration: rtk_types::RegistrationId,
+        key: rtk_types::SecretHandleId,
+    ) -> BrokerResult<Zeroizing<[u8; 32]>> {
+        let mut info = label.to_vec();
         info.extend_from_slice(registration.as_bytes());
-        info.extend_from_slice(&generation.0.to_be_bytes());
-        let mut key = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(SALT, self.webhook.as_slice(), &info, key.as_mut())
+        info.extend_from_slice(key.as_bytes());
+        let mut derived = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(SALT, self.webhook.as_slice(), &info, derived.as_mut())
             .map_err(|e| BrokerError::from_outcome(&e))?;
-        Ok(key)
+        Ok(derived)
     }
     /// Domain-separated key for commitments to broker-executed ping arguments.
     pub(crate) fn ping_effect_key(&self) -> BrokerResult<rtk_crypto::EffectKey> {
@@ -258,6 +370,15 @@ impl BrokerKeys {
             &self.webhook,
             b"ping-effect",
         )?))
+    }
+
+    /// Where this broker keeps the webhooks of its members in `space`, which a partner sequences. No
+    /// space can be made under this name, because nobody else can tell it.
+    pub(crate) fn hook_scope(&self, space: rtk_types::SpaceId) -> BrokerResult<rtk_types::SpaceId> {
+        let key = derive(&self.member_journal, b"hook-scope")?;
+        let mut id = [0; 16];
+        id.copy_from_slice(&hmac_sha256(key.as_slice(), space.as_bytes())[..16]);
+        Ok(rtk_types::SpaceId::from_bytes(id))
     }
 
     /// The broker's own side of the secrets it shares for `registration`.
@@ -285,24 +406,24 @@ impl BrokerKeys {
     }
 }
 
-/// Signs a registration's pings and judges what a provider sends it, with keys derived per
-/// generation. A generation is named in the place of a custodian handle: the broker is no member
-/// and has no custodian (§7.11), and these keys leave it only when they are shown once.
+/// The name of a new webhook key.
+pub(crate) fn new_webhook_key() -> rtk_types::SecretHandleId {
+    let mut name = [0; 16];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut name);
+    rtk_types::SecretHandleId::from_bytes(name)
+}
+
+/// Signs a registration's pings and judges what a provider sends it, with derived keys.
+///
+/// §17.3 has a `compat-hmac` secret held as a sealed secret and used only through the
+/// webhook-signing bound adapter of §7.11. That binds a member's egress. A sealed secret is a
+/// message in a space, sealed to a key that a member's device certifies, and §7.11 says that the
+/// broker holds no such key and gains no secret use when it is breached. The broker signs its own
+/// pings (§17.3), as the default Ed25519 mode does with a broker key, and verifies what ends at the
+/// host (I-2). So these are broker keys (§17.5): shown once, never stored, named by a handle.
 pub(crate) struct WebhookMacs<'a> {
     keys: &'a BrokerKeys,
     registration: rtk_types::RegistrationId,
-}
-impl WebhookMacs<'_> {
-    pub(crate) fn handle(generation: rtk_types::Generation) -> rtk_types::SecretHandleId {
-        let mut bytes = [0; 16];
-        bytes[8..].copy_from_slice(&generation.0.to_be_bytes());
-        rtk_types::SecretHandleId::from_bytes(bytes)
-    }
-    fn generation(handle: rtk_types::SecretHandleId) -> rtk_types::Generation {
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&handle.as_bytes()[8..]);
-        rtk_types::Generation(u64::from_be_bytes(bytes))
-    }
 }
 fn mac_failed(error: BrokerError) -> rtk_webhooks::Error {
     rtk_webhooks::Error::new(
@@ -320,7 +441,7 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
     ) -> rtk_webhooks::Result<[u8; 32]> {
         let key = self
             .keys
-            .webhook_mac_key(self.registration, Self::generation(handle))
+            .webhook_mac_key(self.registration, handle)
             .map_err(mac_failed)?;
         let content = rtk_webhooks::signing::signed_content(id, timestamp, body)?;
         Ok(hmac_sha256(key.as_ref(), &content))
@@ -332,23 +453,30 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
         tag: &[u8],
     ) -> rtk_webhooks::Result<bool> {
         use rtk_webhooks::signing::MacInput;
-        let generation = Self::generation(handle);
         let content = input.signed_bytes()?;
-        // GitHub keys its MAC with the text it was given; Standard Webhooks with what it encodes.
+        // Standard Webhooks keys its MAC with what the secret encodes, every other with its text.
         Ok(match input {
-            MacInput::Github { .. } => {
+            MacInput::Body { .. } => {
                 let secret = self
                     .keys
-                    .webhook_secret(self.registration, generation)
+                    .webhook_secret(self.registration, handle)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(secret.as_bytes(), &content, tag).is_ok()
             }
             MacInput::Standard { .. } => {
                 let key = self
                     .keys
-                    .webhook_mac_key(self.registration, generation)
+                    .webhook_mac_key(self.registration, handle)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
+            }
+            // No sender whose events a broker takes in signs so: a bridge judges Slack's, and Stripe
+            // takes no secret that a broker made.
+            MacInput::Slack { .. } | MacInput::Stripe { .. } => {
+                return Err(rtk_webhooks::Error::new(
+                    rtk_types::Outcome::CapabilityAbsent,
+                    "this signature at a broker",
+                ));
             }
         })
     }
@@ -369,10 +497,8 @@ pub fn export_journal_key(state: &Path, target: &Path) -> BrokerResult<()> {
     let unusable = |path: &Path, error: std::io::Error| {
         BrokerError::Config(format!("{}: {error}", path.display()))
     };
-    let path = state.join(SEED_FILE);
-    let seed = read_seed(&path).map_err(|error| unusable(&path, error))?;
-    let mut text =
-        Zeroizing::new(data_encoding::HEXLOWER.encode(derive(&seed, OBJECT_JOURNAL)?.as_slice()));
+    let keys = BrokerKeys::load(state, crate::KT_KEY_NAME)?;
+    let mut text = Zeroizing::new(data_encoding::HEXLOWER.encode(keys.object_journal.as_slice()));
     text.push('\n');
     let mut file = rtk_crypto::private_fs::create(target).map_err(|e| unusable(target, e))?;
     file.write_all(text.as_bytes())
@@ -383,24 +509,23 @@ pub fn export_journal_key(state: &Path, target: &Path) -> BrokerResult<()> {
 /// Separate the public counter directory name from the reservation used by
 /// copies of one installation. Neither the broker ID nor the location is a secret.
 pub(crate) fn personal_identity(state: &Path) -> BrokerResult<(BrokerId, Zeroizing<[u8; 32]>)> {
-    let seed = load_or_create_seed(&state.join(SEED_FILE))?;
-    let broker = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?.broker_id();
-    Ok((broker, derive(&seed, b"personal-instance-lock")?))
+    let keys = BrokerKeys::load_or_create(state, crate::KT_KEY_NAME)?;
+    Ok((keys.original_id(), keys.instance_lock))
 }
 
 /// Inspect an existing installation without creating any files at its old path.
 pub(crate) fn existing_broker(state: &Path) -> std::io::Result<BrokerId> {
-    let seed = read_seed(&state.join(SEED_FILE))?;
-    Ok(BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)
+    std::fs::metadata(state.join(SEED_FILE))?;
+    Ok(BrokerKeys::load(state, crate::KT_KEY_NAME)
         .map_err(std::io::Error::other)?
-        .broker_id())
+        .original_id())
 }
 
 pub(crate) fn has_seed(state: &Path) -> bool {
     state.join(SEED_FILE).exists()
 }
 
-fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
+pub(crate) fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let config = |what: &str| BrokerError::Config(format!("{what}: {}", path.display()));
     match read_seed(path) {
         Ok(seed) => Ok(seed),

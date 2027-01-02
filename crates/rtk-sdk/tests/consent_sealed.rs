@@ -540,6 +540,15 @@ async fn a_sealed_loosening_needs_the_controllers_too() {
 /// lost device that turns up with the old words follows them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_lost_every_device_starts_their_rules_anew() {
+    lost_devices(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_the_block_cannot_reopen_contact_after_recovery() {
+    lost_devices(true).await;
+}
+
+async fn lost_devices(restore: bool) {
     let clock = Arc::new(ManualClock::new(SystemClock.now()));
     let pki = Pki::new(clock.clone());
     let broker = pki.sqlite_broker();
@@ -548,7 +557,34 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let principal = old.principal;
     let code = with_code(&mut old).await;
     let o = online(&broker, &old).await;
-    let [bob, carol] = [71, 72].map(person);
+    let sender = Member::enroll(&pki, 8_484, PrincipalKind::Human).await;
+    let (bob, carol) = (sender.principal, person(72));
+    let wrap = || X25519Secret::generate(&mut SeededRng::from_u64(8_485));
+    let backup = if restore {
+        let space = old
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                rtk_sdk::SpaceKind::Solo,
+            )
+            .await
+            .unwrap();
+        let plan = BackupPlan {
+            space,
+            history: Vec::new(),
+            recovery: Some(wrap().public_key()),
+            expires: pki.now().saturating_add(DurationMs::from_days(20)),
+        };
+        Some(
+            old.endpoint
+                .create_backup(plan, None)
+                .await
+                .unwrap()
+                .envelope,
+        )
+    } else {
+        None
+    };
     submits(&old, &o, decided(&old, based(&old, &denies(bob)).await)).await;
     o.close().await;
 
@@ -570,6 +606,8 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let mut rng = SeededRng::from_u64(8_483);
     let next = RecoveryCode::generate(&mut rng);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(code.verifying_key()),
@@ -631,7 +669,40 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     new.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
     let n = online(&broker, &new).await;
     new.endpoint.sync_identity(&n).await.unwrap();
+    if let Some(envelope) = backup {
+        let saved = new.endpoint.open_backup(envelope, wrap()).await.unwrap();
+        assert!(new.endpoint.restore_backup(saved).await.unwrap().consent);
+        new.endpoint.sync_identity(&n).await.unwrap();
+    }
     assert!(!refuses(&new, bob).await);
+    // No opening or local copy of the block survived. Even after the
+    // recovery window a direct introduction must not reach the airlock.
+    sender.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    sender
+        .endpoint
+        .record_principal(old.facts.clone())
+        .await
+        .unwrap();
+    new.endpoint
+        .record_principal(sender.facts.clone())
+        .await
+        .unwrap();
+    let space = sender
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct { peer: principal },
+        )
+        .await
+        .unwrap();
+    let invitation = sender.endpoint.invite(space, principal).await.unwrap();
+    let consider = async || {
+        new.endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .unwrap()
+    };
+    assert!(matches!(consider().await, rtk_sdk::JoinDecision::Declined));
 
     let by_new = |body: ControllerStatementBody| {
         let statement = ControllerStatement {
@@ -650,6 +721,10 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let anew = by_new(reset(&new, follows, &denies(carol)));
     submits(&new, &n, anew.clone()).await;
     assert!(refuses(&new, carol).await && !refuses(&new, bob).await);
+    assert!(matches!(
+        consider().await,
+        rtk_sdk::JoinDecision::Held { .. }
+    ));
     // It is not only once: what they decide from here on follows from it.
     let dave = person(73);
     let further = by_new(based(&new, &denies(dave)).await);
@@ -905,4 +980,62 @@ async fn an_agents_first_local_manifest_cannot_opt_in_to_a_bridge() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A broadcast receipt proves one position, never the absence of a later objection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_veto_cannot_lose_to_the_other_devices_clock() {
+    for veto in [true, false] {
+        let clock = Arc::new(ManualClock::new(SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        let broker = pki.sqlite_broker();
+        broker.serve_journal_pages(JournalPage::Kept);
+        let mut desk = Member::enroll(&pki, 8861, PrincipalKind::Human).await;
+        let phone = desk.link_device(&pki, 8862).await;
+        introduce(&desk, &phone).await;
+        let d = online(&broker, &desk).await;
+        let key = SigningKey::generate(&mut SeededRng::from_u64(8863), KeyClass::Controller);
+        let mut change = decided(
+            &desk,
+            ControllerStatementBody::ControllerChange {
+                base_version: 1,
+                proposed_at: pki.now(),
+                change: rtk_proto::ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                    key.verifying_key(),
+                )),
+            },
+        );
+        change.signatures.truncate(1);
+        let ControllerWrite::Pending(open) = desk
+            .endpoint
+            .submit_controller_statement(&d, change)
+            .await
+            .unwrap()
+        else {
+            panic!("one-key change waits")
+        };
+        let notices = desk.endpoint.identity_notices().await.unwrap();
+        phone.endpoint.take_identity_notices(notices).await.unwrap();
+        if veto {
+            desk.endpoint
+                .veto_as_device(&d, rtk_sdk::proposal_id(&open.digest))
+                .await
+                .unwrap();
+        }
+        clock.advance(DurationMs::from_hours(73));
+        for member in [&desk, &phone] {
+            member.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+        }
+        assert_eq!(phone.endpoint.controller_set().await.unwrap().version(), 1);
+        let p = online(&broker, &phone).await;
+        for (member, client) in [(&phone, &p), (&desk, &d)] {
+            member.endpoint.sync_identity(client).await.unwrap();
+            assert_eq!(
+                member.endpoint.controller_set().await.unwrap().version(),
+                if veto { 1 } else { 2 }
+            );
+        }
+        p.close().await;
+        d.close().await;
+    }
 }

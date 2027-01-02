@@ -65,7 +65,7 @@ fn logged(device: &Daemon) -> Vec<String> {
 }
 
 /// The person reads `proposal` of `device` on their phone and confirms it there.
-async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
+pub async fn confirmed(desk: &secret::Fixture, device: &Daemon, proposal: &Value) {
     let ask = json!({ "proposal": proposal }).to_string();
     let shown = done(device, &["proposal", "get", "--args", &ask]).await;
     let (_, answer) = desk

@@ -42,11 +42,17 @@ async fn a_connected_importer_carries_offline_sends_to_the_sequencer_once() {
 
     // Bob loses the sequencer and writes a send into a bundle addressed to it.
     bob.sequencer().await.unwrap().stop().await.unwrap();
-    let id = bob
-        .endpoint()
-        .send_text(space, thread, "written while offline".into())
-        .await
-        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "written while offline".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = rtk_types::WakeLevel::Normal;
+    compose.wake_targets = [alice.principal()].into();
+    bob.endpoint().send(compose).await.unwrap();
     let bundles = bob
         .endpoint()
         .export_bundle(
@@ -104,7 +110,34 @@ async fn a_connected_importer_carries_offline_sends_to_the_sequencer_once() {
             .len(),
         1
     );
-    let _ = id;
+    // Read the original broker decision, even though the recipient was live.
+    let identity = bob.endpoint().identity().await.unwrap();
+    let message = outbound(&bundles[0], &bob.endpoint().device_key())
+        .pop()
+        .unwrap();
+    assert_eq!(
+        message.statement.header.statement.wake_requested,
+        rtk_types::WakeLevel::Normal
+    );
+    let prior = alice
+        .sequencer()
+        .await
+        .unwrap()
+        .request::<_, SendAccepted>(
+            &RelayedSend {
+                message,
+                certificate: identity.certificate,
+                credential: identity.credential,
+            },
+            governance::WAIT,
+        )
+        .await
+        .unwrap();
+    assert!(prior.deduplicated);
+    assert_eq!(
+        prior.annotation.statement.wake_granted,
+        rtk_types::WakeLevel::None
+    );
     courier.close().await;
     drop((alice, bob));
     fixture.close().await;
@@ -222,7 +255,9 @@ async fn a_courier_can_change_nothing_in_a_relayed_send() {
     // ciphertext is another message's (the MLS framing's AAD is not this header) is refused.
     let spliced = Signed::sign(
         SendMessage {
+            file_instruction: None,
             audit: None,
+            parent_proof: None,
             header: first.statement.header.clone(),
             mls: second.statement.mls.clone(),
             device_generation: first.statement.device_generation,
@@ -616,4 +651,196 @@ async fn only_outbox_sends_in_a_published_page_are_beyond_recall() {
     assert!(!sender.withdraw_text(first).await.unwrap());
     api.close().await;
     fixture.close().await;
+}
+
+async fn reconnect(f: &governance::Fixture, index: usize) -> rtk_sdk::BrokerClient {
+    let connector = rtkd_core::endpoint::remote_connector(
+        &f.address,
+        std::fs::read(f.dirs[0].path().join("broker/tls.der")).unwrap(),
+        vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    )
+    .unwrap();
+    let client =
+        rtk_sdk::BrokerClient::start_bootstrap(f.members[index].endpoint().clone(), connector);
+    client.connected(governance::WAIT).await.unwrap();
+    client
+}
+
+async fn queued_file(f: &governance::Fixture, index: usize) -> Vec<u8> {
+    let sender = f.members[index].endpoint();
+    let after = sender.space_info(f.space).await.unwrap().cursor;
+    let mut files = sender
+        .export_bundle(
+            f.space,
+            after,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    files.remove(0)
+}
+
+/// §5.1 T-BUN-14 and §24 T31. The courier cannot reseal the text or repeat
+/// a losing admission. Only the original device can send the text again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_losing_offline_commit_is_refused_and_the_sender_reseals_the_message_once() {
+    let f = governance::Fixture::with_members(4).await;
+    let (owner, sender) = (&f.members[0], &f.members[1]);
+    let a = owner.sequencer().await.unwrap();
+    let rights = ["space:admin", "invite"].map(|name| rtk_policy::Right::new(name).unwrap());
+    let grant = owner
+        .endpoint()
+        .extend_authority(&a, f.space, sender.principal(), rights.into())
+        .await
+        .unwrap();
+    let base = a.wait_accepted(grant, governance::WAIT).await.unwrap();
+    governance::until(async || sender.endpoint().space_info(f.space).await.unwrap().cursor >= base)
+        .await;
+    let invitation = sender
+        .endpoint()
+        .invite(f.space, f.members[3].principal())
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = f.members[3]
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the fixture allows the admission")
+    };
+    sender.sequencer().await.unwrap().stop().await.unwrap();
+    let before = sender.endpoint().space_info(f.space).await.unwrap();
+    let text = "from the losing epoch";
+    let id = sender
+        .endpoint()
+        .send_text(f.space, before.main_thread, text.into())
+        .await
+        .unwrap();
+    let pending = sender.endpoint().admit(*offer).await.unwrap();
+    let file = queued_file(&f, 1).await;
+    let sends = outbound(&file, &sender.endpoint().device_key());
+    let digest = sends[0].statement.header.digest().unwrap();
+
+    governance::admit(owner, &f.members[2], owner, f.space).await;
+    let courier = api::Api::start(f.dirs[0].path(), owner.clone()).await;
+    let report = import(&courier, 31, &file).await;
+    assert!(report.outcomes.contains(&Outcome::EpochStale), "{report:?}");
+    assert_eq!(report.accepted, 0);
+    let b = reconnect(&f, 1).await;
+    let seq = b.wait_accepted(id, governance::WAIT).await.unwrap();
+    let message = sender.endpoint().sent_ref(id).await.unwrap();
+    assert_eq!(message.header_digest, digest);
+    assert_eq!(
+        b.wait_accepted(pending.commit, governance::WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::EpochStale
+    );
+    governance::until(async || owner.endpoint().space_info(f.space).await.unwrap().cursor >= seq)
+        .await;
+    assert_eq!(
+        owner
+            .endpoint()
+            .search_after(f.space, text.into(), None, 10)
+            .await
+            .unwrap(),
+        vec![message]
+    );
+    for member in [owner, sender] {
+        let info = member.endpoint().space_info(f.space).await.unwrap();
+        assert_eq!(info.epoch, before.epoch + 1);
+        assert!(info.members.contains(&f.members[2].principal()));
+        assert!(!info.members.contains(&f.members[3].principal()));
+    }
+    b.close().await;
+    courier.close().await;
+    drop(a);
+    f.close().await;
+}
+
+/// §5.1 T-BUN-17. The broker orders both encrypted writes. The losing
+/// writer learns the conditional outcome when it reads that order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_offline_writers_learn_the_register_order_chosen_by_bundle_delivery() {
+    let f = governance::Fixture::new().await;
+    let (carrier, first, second) = (&f.members[0], &f.members[1], &f.members[2]);
+    governance::admit(carrier, second, first, f.space).await;
+    let thread = carrier
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let name = || "owner".to_owned();
+    let initial = carrier
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![0], None)
+        .await
+        .unwrap();
+    let base = carrier
+        .sequencer()
+        .await
+        .unwrap()
+        .wait_accepted(initial, governance::WAIT)
+        .await
+        .unwrap();
+    for writer in [first, second] {
+        governance::until(async || {
+            writer
+                .endpoint()
+                .register(f.space, name())
+                .await
+                .unwrap()
+                .is_some_and(|value| value.seq == base)
+        })
+        .await;
+        writer.sequencer().await.unwrap().stop().await.unwrap();
+    }
+    let losing = first
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![1], Some(base))
+        .await
+        .unwrap();
+    let winning = second
+        .endpoint()
+        .write_register(f.space, thread, name(), vec![2], Some(base))
+        .await
+        .unwrap();
+    let earlier = queued_file(&f, 1).await;
+    let later = queued_file(&f, 2).await;
+    let courier = api::Api::start(f.dirs[0].path(), carrier.clone()).await;
+    assert_eq!(import(&courier, 41, &later).await.accepted, 1);
+    assert_eq!(import(&courier, 42, &earlier).await.accepted, 1);
+    let b = reconnect(&f, 1).await;
+    let c = reconnect(&f, 2).await;
+    let won = c.wait_accepted(winning, governance::WAIT).await.unwrap();
+    assert_eq!(
+        b.wait_accepted(losing, governance::WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    for member in &f.members {
+        governance::until(async || {
+            member.endpoint().space_info(f.space).await.unwrap().cursor > won
+        })
+        .await;
+        let current = member
+            .endpoint()
+            .register(f.space, name())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.seq, won);
+        assert_eq!(current.value, vec![2]);
+    }
+    b.close().await;
+    c.close().await;
+    courier.close().await;
+    f.close().await;
 }

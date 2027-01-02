@@ -5,7 +5,7 @@ use rtk_types::*;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-/// Read-only explanation of any of the seventeen PRD target kinds.
+/// Read-only explanation of an authorized target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExplainRequest {
@@ -90,8 +90,8 @@ pub struct WakeTrace {
     pub requested: WakeLevel,
     #[schemars(with = "Via<WakeLevel>")]
     pub granted: WakeLevel,
-    /// For the caller's own message, why less was granted than it asked for (PRD §11.2). With
-    /// several targets this and `granted` are the lowest of them.
+    /// For the caller's own message, the reason for a lower wake. A reduction on any device
+    /// is reported even if another device admitted the wake (§11.2).
     #[serde(default)]
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
@@ -117,6 +117,10 @@ pub struct DenialTrace {
 /// Reserved and settled budget accounting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BudgetTrace {
+    /// Scope of enforcement. A sequencer debit alone says nothing about external spend.
+    pub assurance: String,
+    pub credentials: String,
+    pub disputed: Option<u64>,
     #[schemars(with = "Via<RequestId>")]
     pub request: RequestId,
     pub reserved: u64,
@@ -157,8 +161,16 @@ pub struct SecretTrace {
     pub relays: Vec<PrincipalId>,
     #[schemars(with = "Via<rtk_proto::IngestOrigin>")]
     pub creation_path: rtk_proto::IngestOrigin,
-    #[schemars(with = "Vec<Via<MessageRef>>")]
-    pub echo_records: Vec<MessageRef>,
+    pub echo_records: Vec<SecretEchoTrace>,
+}
+
+/// The value or an encoding of it came back from a use and was withheld; never its bytes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretEchoTrace {
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+    #[schemars(with = "Option<Via<AttemptId>>")]
+    pub attempt: Option<AttemptId>,
 }
 
 /// Accounted handle use without request/response secret bytes.
@@ -227,6 +239,9 @@ pub struct PreflightRequest {
 /// Advisory, side-effect-free assessment of a named snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PreflightResult {
+    /// The maximum covered by a proposed monetary reservation, in ledger units (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_maximum: Option<u64>,
     /// In the proposed action's space, by guarantee and condition. Null means unobserved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub conditions: rtk_labels::guarantees::GuaranteeStates,
@@ -246,7 +261,9 @@ pub struct PreflightResult {
     pub burn_conflicts: Vec<Outcome>,
     pub registration: Option<RegistrationPrediction>,
     pub secrets: Vec<SecretPrediction>,
-    pub aggregate_rate: Option<u64>,
+    /// The most uses all recipients' custodians together allow in the longest window: the sum of
+    /// their rates (§7.11). Null when a use has no rate or it is not a secret's preview.
+    pub aggregate_rate: Option<super::SecretUseRate>,
     #[schemars(with = "Via<EffectClass>")]
     /// Operation class. Check `unavailable` for store.e1 before relying on E1 durability.
     pub effect: EffectClass,
@@ -274,6 +291,9 @@ pub struct LabelHistoryEntry {
     pub seq: Seq,
     #[schemars(with = "Via<ConfidentialityLabel>")]
     pub label: ConfidentialityLabel,
+    /// What this range was encrypted under. A later change does not protect it any better.
+    #[serde(default)]
+    pub profile: super::CryptoProfile,
     pub reasons: Vec<String>,
 }
 
@@ -316,6 +336,9 @@ pub struct SecretPrediction {
     pub reveal_equivalent: bool,
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
+    /// What the creator can do instead where this recipient can't be given a secret to use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternative: Option<String>,
 }
 
 /// The three distinct revocation consequences required by §4.7 and §21.1.
@@ -373,6 +396,8 @@ pub enum TraceStage {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "id", rename_all = "kebab-case")]
 pub enum ExplainTarget {
+    /// Local ledger, encoded as in budget.get.
+    Budget(Rce<rtk_delivery::BudgetId>),
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     Wake(#[schemars(with = "Via<MessageRef>")] MessageRef),
@@ -404,6 +429,9 @@ pub enum ExplainTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
 pub enum PreflightAction {
+    // Only the Reserve command is a spend.
+    #[serde(rename = "budget.apply")]
+    Budget(BudgetRequest),
     #[serde(rename = "message.send")]
     Send(MessageSendRequest),
     #[serde(rename = "link.create")]
@@ -432,6 +460,7 @@ impl<'de> Deserialize<'de> for PreflightAction {
         let envelope = <RequestEnvelope as Deserialize>::deserialize(deserializer)?;
         let arguments = envelope.arguments.get();
         match envelope.operation {
+            OperationId::BudgetApply => serde_json::from_str(arguments).map(Self::Budget),
             OperationId::MessageSend => serde_json::from_str(arguments).map(Self::Send),
             OperationId::LinkCreate => serde_json::from_str(arguments).map(Self::Link),
             OperationId::WebhookRegister => serde_json::from_str(arguments).map(Self::Webhook),

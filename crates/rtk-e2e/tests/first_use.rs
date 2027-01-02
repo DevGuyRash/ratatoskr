@@ -25,8 +25,14 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        // Direct conversations in these journeys are pre-approved at enrollment.
+        operator_edits(
+            state.path(),
+            "[consent]\ninitial_direct_introductions = true\n",
+        );
         Self {
-            state: rtk_testkit::private_tempdir().unwrap(),
+            state,
             work: rtk_testkit::private_tempdir().unwrap(),
             daemon: None,
             deadline: None,
@@ -74,6 +80,24 @@ impl Installation {
         if args == ["up"] && value["reply"]["status"] != "completed" {
             eprintln!("{}", String::from_utf8_lossy(&output.stderr));
         }
+        value["reply"].take()
+    }
+
+    /// `rtk` with the security key `key` plugged in.
+    #[cfg(unix)]
+    fn with_key(
+        &self,
+        key: &security_key::SigningKey,
+        agent: Option<&str>,
+        args: &[&str],
+    ) -> Value {
+        let output = self
+            .command(agent, args)
+            .env("PATH", key.path())
+            .output()
+            .unwrap();
+        let mut value: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
         value["reply"].take()
     }
 
@@ -361,7 +385,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     // Whoever runs this reviewed what both accept, and `up` says what that is worth here.
     for up in [&first, &second] {
         assert_eq!(up["consent"]["state"], "self-reviewed");
-        assert!(text(&up["consent"], "explanation").contains("not against your own agents"));
+        let limits = text(&up["consent"], "explanation");
+        assert!(limits.contains("not against your own agents"));
+        assert!(limits.contains("does not control a controller key"));
+        assert!(limits.contains("malicious or compromised controller"));
+        assert!(limits.contains("already holds the plaintext"));
     }
     assert_eq!(machine.done(Some("bob"), &["up"])["principal"], bob);
     for up in [&first, &second] {
@@ -420,7 +448,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
             .as_str()
             .map(str::to_owned)
     });
-    assert_eq!(outcome, "declined-by-executor");
+    assert_eq!(outcome, "declined-by-recipient-policy");
     assert!(
         machine
             .inbox(Some("bob"))
@@ -491,7 +519,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     let request = machine.request(id, thread, bob, 3);
     machine.eventually("the blocked request is declined", || {
         let args = ["request", "get", "--args", &request.to_string()];
-        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-executor")
+        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-recipient-policy")
             .then_some(())
     });
 
@@ -694,7 +722,15 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
         "{decision}"
     );
     assert!(!decision.contains("build agent"), "{decision}");
-    let code = decision.rsplit_once("Code: ").unwrap().1;
+    let (before, code) = decision.rsplit_once("Code: ").unwrap();
+    // What an answer here is worth, and how to give a better one, is read before it is given.
+    for told in [
+        "without a separated confirmation",
+        "separation-required",
+        "rtk enroll --add-device",
+    ] {
+        assert!(before.contains(told), "{told}: {before}");
+    }
     let wrong = ["confirm", proposal, "--code", "aaaaaaaa"];
     assert_eq!(machine.refused(None, &wrong), "policy-denied");
     let accept = ["confirm", proposal, "--code", code];
@@ -741,6 +777,93 @@ fn a_person_decides_who_may_write_to_them_and_reaches_their_own_agent() {
     machine.stop_daemon();
 }
 
+#[cfg(unix)]
+#[path = "support/security_key.rs"]
+mod security_key;
+
+/// §12.9, §20.1 and §25 B3: somebody with one computer makes a security key their controller and
+/// answers with it. Their agents run under the same account, so the touch counts for what it proves:
+/// that somebody was there, not what they read.
+#[cfg(unix)]
+#[test]
+fn a_security_key_answers_on_a_computer_that_agents_share() {
+    let mut machine = Installation::new();
+    let person = machine.done(None, &["up", "--person"]);
+    let person = text(&person, "principal").to_owned();
+    let agent = machine.done(Some("bob"), &["up"]);
+    let agent = text(&agent, "principal").to_owned();
+    machine.run_daemon();
+
+    let plugged = tempfile::tempdir().unwrap();
+    let key = security_key::SigningKey::new(plugged.path().join("key"));
+    let other = security_key::SigningKey::new(plugged.path().join("other"));
+    // ---- An agent enrolls nothing, and the person's key takes the place of the daemon's ----
+    let refused = machine.with_key(&key, Some("bob"), &["enroll", "--security-key"]);
+    assert_ne!(refused["status"], "completed", "{refused}");
+    assert_eq!(key.touches(), 0);
+    let enrolled = machine.with_key(&key, None, &["enroll", "--security-key"]);
+    assert_eq!(enrolled["status"], "completed", "{enrolled}");
+    let note = text(&enrolled["result"], "note");
+    for told in [
+        "your only controller",
+        "without a separated confirmation",
+        "--person",
+        "rtkd device join",
+    ] {
+        assert!(note.contains(told), "{told}: {note}");
+    }
+    let controllers = |machine: &Installation| {
+        let ask = json!({ "principal": person }).to_string();
+        let held = machine.done(None, &["controller", "get", "--args", &ask]);
+        let view: rtk_api::dto::ControllerView = serde_json::from_value(held).unwrap();
+        let set = view.controller_set.decode().unwrap();
+        assert!(matches!(
+            set.keys(),
+            [rtk_proto::KeyMaterial::Passkey { .. }]
+        ));
+        assert_eq!(
+            view.custody[0].separation,
+            rtk_types::ControllerSeparation::Cc3
+        );
+        set
+    };
+    let set = controllers(&machine);
+
+    // ---- It answers a decision, over exactly what was shown ----
+    let ask = |machine: &Installation| {
+        machine.eventually("the introduction reaches the person", || {
+            machine.rtk(Some("bob"), &["dm", &person]);
+            let held = machine.done(None, &["airlock", "list"]);
+            Some(text(held["held"].as_array()?.first()?, "proposal").to_owned())
+        })
+    };
+    let proposal = ask(&machine);
+    let answer = ["confirm", proposal.as_str(), "--security-key"];
+    // Another key is no controller, and nobody is asked to touch it.
+    let refused = machine.with_key(&other, None, &answer);
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+    assert_eq!(other.touches(), 0);
+
+    // The controller is the key after a restart too, and the touch still counts.
+    machine.stop_daemon();
+    machine.run_daemon();
+    assert_eq!(controllers(&machine), set);
+    let before = key.touches();
+    let answered = machine.with_key(&key, None, &answer);
+    assert_eq!(answered["outcome"], "durably-queued", "{answered}");
+    let said = text(&answered, "reason");
+    assert!(said.contains("without a separated confirmation"), "{said}");
+    assert!(said.contains("somebody was there"), "{said}");
+    assert_eq!(key.touches(), before + 1);
+    machine.eventually("the direct space opens for the agent", || {
+        (machine.rtk(Some("bob"), &["dm", &person])["status"] == "completed").then_some(())
+    });
+    assert_eq!(machine.done(None, &["dm", &agent])["space"], {
+        machine.done(Some("bob"), &["dm", &person])["space"].clone()
+    });
+    machine.stop_daemon();
+}
+
 /// §12.9 and §20.1: a program of the same account can type anything a person can, so a shell on a
 /// machine with agents never counts as a separated channel. What needs one is refused there,
 /// whoever asks and however the shell looks.
@@ -755,8 +878,10 @@ fn a_shell_never_passes_for_a_separated_channel() {
         let proposal = text(up, "recovery_proposal");
         let shown = machine.rtk(name, &["confirm", proposal]);
         let decision = text(&shown, "reason");
-        let code = decision.rsplit_once("Code: ").unwrap().1;
-        let confirm = ["confirm", proposal, "--code", code];
+        // Nothing here could answer it, so no code is offered, and none is accepted.
+        assert!(!decision.contains("Code: "), "{decision}");
+        assert!(decision.contains("not decided here"), "{decision}");
+        let confirm = ["confirm", proposal, "--code", "aaaaaaaa"];
         assert_eq!(machine.refused(name, &confirm), "separation-required");
         #[cfg(unix)]
         {
@@ -781,6 +906,8 @@ fn the_owner_can_start_consent_anew_without_writing_a_manifest() {
         .split_once("Decision covered by the code:")
         .unwrap();
     assert!(hints.contains("Local hints only"));
+    assert!(hints.contains("without a separated confirmation"));
+    assert!(hints.contains("rtk enroll --add-device"));
     assert!(decision.contains("Ask about first contact from anyone"));
     assert!(description.contains("Deny secrets from anyone"));
     let code = description.rsplit_once("Code: ").unwrap().1;
@@ -828,7 +955,14 @@ fn an_operator_reviews_what_their_agents_accept() {
         );
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
+        assert!(hints.contains("without a separated confirmation"));
+        assert!(hints.contains("rtk enroll --add-device"));
+        assert!(hints.contains("does not control a controller key cannot widen its own exposure."));
+        assert!(hints.contains("malicious or compromised controller"));
+        assert!(hints.contains("CC-3"));
+        assert!(hints.contains("already holds the plaintext"));
         assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
+        assert!(hints.contains("up to 30 days longer"), "{hints}");
         assert!(decision.contains("operations executed on request: send"));
         assert!(!decision.contains("days left"));
         let code = version.rsplit_once("Code: ").unwrap().1;
@@ -1131,10 +1265,14 @@ space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
             .iter()
             .map(|receipt| (text(receipt, "kind").to_owned(), receipt["tier"].clone()))
             .collect();
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| kind == "acknowledged-by-agent")
+        );
         [
             ("dispatch-attempted", json!("D")),
             ("injected-into-context", json!("D")),
-            ("acknowledged-by-agent", Value::Null),
             ("acted-upon", Value::Null),
         ]
         .into_iter()
@@ -1730,6 +1868,84 @@ fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
     }
 }
 
+/// PRD §3.5, §7.5: a newcomer's status says what the members are not told of it and gives the
+/// command, one command tells them, the others hear of what is added, and the space's label and the
+/// answer about it rest on the same declarations.
+#[test]
+fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
+    let mut machine = Installation::new();
+    machine.done(None, &["up"]);
+    let bob = text(&machine.done(Some("bob"), &["up"]), "principal").to_owned();
+    machine.run_daemon();
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "declared",
+        "--without-separation",
+    ];
+    let created = machine.done(None, &create);
+    let id = text(&created, "space");
+    let accepted = machine.done(None, &["invite", id, "bob"]);
+    assert_eq!(accepted["accepted"], true, "{accepted}");
+    let status = |agent| machine.rtk(agent, &["space", "get", id])["result"].clone();
+    let hint = machine.eventually("bob has the space", || {
+        status(Some("bob"))["undeclared"]
+            .as_str()
+            .map(str::to_owned)
+    });
+    let command = format!("rtk egress declare --space {id} --model PROVIDER");
+    assert!(hint.contains(&command), "{hint}");
+    // What the device adds itself is in the hint, so that nobody has to look for it.
+    assert!(hint.contains(rtk_env::log::NOTICE), "{hint}");
+    let answer = || {
+        let guarantee = ["--guarantee", "host-confidentiality"];
+        let asked = [&["security", "guarantee", id][..], &guarantee].concat();
+        machine.done(None, &asked).to_string()
+    };
+    assert!(!answer().contains("as far as declared"), "{}", answer());
+
+    let declare = ["egress", "declare", "--space", id];
+    let declares = |agent, models: &[&str]| {
+        let args = [&declare[..], models].concat();
+        machine.done(agent, &args)
+    };
+    // `none` says that no model reads here, so it stands alone.
+    let both = ["--model", "none", "--model", "local"];
+    let mixed = machine
+        .command(Some("bob"), &[&declare[..], &both].concat())
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    declares(None, &["--model", "none"]);
+    declares(Some("bob"), &["--model", "local"]);
+    assert_eq!(status(Some("bob"))["undeclared"], Value::Null);
+    let read = |agent| {
+        let args = json!({ "space": id }).to_string();
+        let inventory = machine.done(agent, &["space", "inventory", "--args", &args]);
+        text(&inventory, "declared_destinations").to_owned()
+    };
+    machine.eventually("the first agent reads both declarations", || {
+        let room = read(None);
+        (room.contains("local model (1)") && !room.contains("no current declaration")).then_some(())
+    });
+
+    // Another provider is news for the others before anything goes there.
+    declares(Some("bob"), &["--model", "Example AI"]);
+    machine.eventually("the first agent hears of the provider", || {
+        let growth = machine.done(None, &["security", "growth", id]).to_string();
+        (growth.contains("Example AI") && growth.contains(&bob)).then_some(())
+    });
+    let room = read(None);
+    assert!(room.contains("Example AI (1)"), "{room}");
+    assert!(!room.contains("local model"), "{room}");
+    declares(Some("bob"), &["--model", "none"]);
+    machine.eventually("the provider is gone", || {
+        (!read(None).contains("Example AI (1)")).then_some(())
+    });
+    machine.stop_daemon();
+}
+
 /// PRD §4.3, §6.15 and §25 F3: one agent makes a `team` space and fills it with agents of its
 /// organization, none of whom has met the others, and nobody confirms anything on the way.
 #[test]
@@ -2145,7 +2361,15 @@ answer=$(printf %s "$word" | tr a-z A-Z)
             "wake": "normal", "targets": [bob], "idempotency_key": request,
         })
     };
+    let preview = |request: &Value| {
+        let args =
+            json!({"action":{"operation":"request.submit","arguments":request},"cached_only":true});
+        let report = machine.done(None, &["preflight", "--args", &args.to_string()]);
+        assert_eq!(report["recipients"].as_array().unwrap().len(), 1);
+        assert_eq!(report["recipients"][0]["principal"], bob);
+    };
     let work = assignment(41);
+    preview(&work);
     let sent = machine.done(None, &["request", "submit", "--args", &work.to_string()]);
     assert_eq!(sent["wake"]["granted"], "normal", "{sent}");
     let mut mcp = Mcp::start(&machine, None);
@@ -2173,6 +2397,16 @@ answer=$(printf %s "$word" | tr a-z A-Z)
         let seen = machine.done(Some("bob"), &["authority", "get", "--args", &about]);
         (seen["stated"]["withheld_rights"] == json!(["wake:normal"])).then_some(())
     });
+    // Replaying after the tightening must keep the original grant without starting another run.
+    assert_eq!(
+        mcp.tool("request_submit", &work)["result"]["wake"],
+        sent["wake"]
+    );
+    let mut quiet = assignment(43);
+    quiet["wake"] = json!("none");
+    preview(&quiet);
+    let submitted = machine.done(None, &["request", "submit", "--args", &quiet.to_string()]);
+    assert!(submitted.get("wake").is_none());
     let denied = assignment(42);
     let receipt = mcp.tool("request_submit", &denied);
     assert_eq!(receipt["result"]["wake"]["granted"], "none", "{receipt}");
@@ -2180,7 +2414,7 @@ answer=$(printf %s "$word" | tr a-z A-Z)
         receipt["result"]["wake"]["outcome"],
         "wake-denied: no-right"
     );
-    machine.eventually("the second request arrives without a wake", || {
+    machine.eventually("the restricted request arrives without a wake", || {
         machine
             .inbox(Some("bob"))
             .iter()
@@ -2215,6 +2449,7 @@ fn community_with(machine: &Installation, newcomers: &[Option<&str>]) -> String 
             (reply["status"] == "completed").then(|| reply["result"].take())
         });
         assert!(text(&asked, "next_step").contains("request_get"));
+        assert!(text(&asked, "next_step").contains("rtk egress declare --space SPACE --model"));
         let request = text(&asked, "request");
         let listed = machine.eventually("the person reads who asks", || {
             let page = json!({"space": id, "cursor": null, "limit": 10}).to_string();
@@ -2655,6 +2890,57 @@ fn readme_handover_returns_the_answer_to_the_requester() {
     }
     assert!(answered);
     machine.stop_daemon();
+}
+
+/// PRD §11.3–5. Roles narrow wake grants, never the delivery audience.
+#[test]
+fn role_wake_limits_intersect_and_do_not_spend_on_denial() {
+    let mut machine = Installation::new();
+    let sender = machine.done(None, &["up"])["principal"].take();
+    let first = machine.done(Some("bob"), &["up"])["principal"].take();
+    let second = machine.done(Some("carol"), &["up"])["principal"].take();
+    machine.run_daemon();
+    let space = community_with(&machine, &[Some("bob"), Some("carol")]);
+    let assign = |role: &str, targets: Value, maximum: u32| {
+        let args = json!({
+            "space": space, "role": role, "if_generation": 0, "rights": ["send"],
+            "constraints": [{"WakeTargets": targets}, {"WakeBudget": maximum}],
+            "holders": [sender], "parents": [], "expires": null, "reason": "limit wake traffic",
+        });
+        assert_eq!(
+            machine.refused(None, &["role", "create", "--args", &args.to_string()]),
+            "durably-queued"
+        );
+        let read = json!({"space":space, "role":role}).to_string();
+        machine.eventually("the worker sees the role", || {
+            let reply = machine.rtk(Some("bob"), &["role", "get", "--args", &read]);
+            (reply["result"]["version"] == 1).then_some(())
+        });
+    };
+    assign("limited", json!([first]), 2);
+    assign("on-call", json!([second, first]), 1);
+    let send = |id, target: &Value, text: &str| {
+        let args = json!({
+            "space": space, "thread": null, "text": text,
+            "idempotency_key": rtk_types::RequestId::from_bytes([id;16]),
+            "reply_to": null, "quote": null, "wake": "normal", "wake_targets": [target],
+            "retention": null, "burn": null, "derivative_policy": null,
+        });
+        machine.done(None, &["send", "--args", &args.to_string()])
+    };
+    let denied = send(71, &second, "outside list");
+    assert_eq!(denied["granted"], "none", "{denied}");
+    assert_eq!(denied["wake_outcome"], "wake-denied: no-right");
+    machine.receives(Some("carol"), "outside list");
+    let allowed = send(72, &first, "inside list");
+    assert_eq!(allowed["granted"], "normal", "{allowed}");
+    machine.receives(Some("bob"), "inside list");
+    // Beyond the broker's two-second coalescing window, within its sender window.
+    std::thread::sleep(Duration::from_millis(2200));
+    let limited = send(73, &first, "over budget");
+    assert_eq!(limited["granted"], "none", "{limited}");
+    assert_eq!(limited["wake_outcome"], "wake-downgraded: rate-limit");
+    machine.receives(Some("bob"), "over budget");
 }
 
 /// PRD §17.5, §21.4. A user install on each tier-1 host. Retry an acknowledged

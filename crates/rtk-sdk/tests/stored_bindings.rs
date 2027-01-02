@@ -642,7 +642,7 @@ async fn the_authority_replays_the_evidence_before_counting_an_external_controll
         bindings: &[],
         kt_head_at: now,
         kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        windows: &rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW.into(),
         suspect: &[],
         recorded: &[],
         verifier: None,

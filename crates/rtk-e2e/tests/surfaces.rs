@@ -4,6 +4,8 @@
 //! one without the member whose own signatures contradicted it, and with whom they decide where
 //! nothing proves who lied; and a person accepts what a restored broker lost.
 #![cfg(unix)]
+#[path = "support/live_log.rs"]
+mod live_log;
 mod support;
 #[path = "../../rtkd-core/tests/support/governance.rs"]
 mod team;
@@ -371,7 +373,9 @@ async fn honest_members_go_on_after_a_false_anchor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     // Alice, an agent, administers a team space with Bob, a human, and has just admitted Mallory.
-    let mut f = Fixture::with_humans(3, &[1]).await;
+    let first = tempfile::tempdir().unwrap();
+    let witnesses = live_log::start(&first.path().join("broker")).await;
+    let mut f = Fixture::with_witnesses(first, witnesses.config.clone()).await;
     let config = f.dirs[1].path().join("daemon.toml");
     let previous = std::fs::read_to_string(&config).unwrap_or_default();
     std::fs::write(
@@ -436,7 +440,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         .saturating_add(rtk_types::DurationMs::from_days(30));
     bob.queued(
         &["report", "offer"],
-        json!({ "space": space, "retention": 7 * day, "expires": expires }),
+        json!({ "space": space, "retention": 7 * day, "expires": expires, "onward_policy": "only to the appeals panel" }),
     )
     .await;
     team::until(async || {
@@ -466,6 +470,25 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
                 .contains(&format!("Members can report messages to {}", bob.principal)),
             "{label}"
         );
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .contains("only to the appeals panel")
+        );
+        assert_eq!(
+            member
+                .done(&["report", "recipients"], json!({ "space": space }))
+                .await["moderator"]["onward_policy"],
+            "only to the appeals panel"
+        );
+        for warning in [
+            "non-deniable to the moderator",
+            "cannot reverse",
+            "accountability only",
+        ] {
+            assert!(label.as_str().unwrap().contains(warning), "{label}");
+        }
     }
     let sent = alice.done(&["report"], report).await;
     let report: MessageRef = id(&sent["message"]);
@@ -746,6 +769,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         Outcome::PolicyDenied,
         "the member the evidence names stays out"
     );
+    f.broker.shutdown().await;
 }
 
 /// The broker behind the daemons, on an address that survives it.
@@ -1058,17 +1082,81 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
     );
     let lost = status["broker_regressions"].as_array().unwrap();
     assert!(lost.iter().all(|of| of["scope"] == "device"), "{status}");
+    // Acknowledgment is neither a vote nor agreement to a fresh group.
+    // The last position before the conflict is a limit, never a checkpoint
+    // that everybody can be assumed to have seen.
+    let evidence = &status["contradiction"];
+    assert_eq!(evidence["fault"]["last_before"], last.0 - 1, "{status}");
+    let guidance = evidence["guidance"].as_str().unwrap();
+    for part in [
+        "does not prove agreement",
+        "quorum",
+        "fresh encrypted group",
+        "each remaining member",
+    ] {
+        assert!(guidance.contains(part), "{guidance}");
+    }
+    let recover = ["space", "recover"];
+    let acknowledge = json!({"step": "acknowledge-contradiction", "space": space});
+    let (outcome, proposal, _) = bob.told(&recover, acknowledge).await;
+    assert_eq!(outcome, Outcome::CeremonyRequired);
+    bob.confirm(&proposal).await;
+    for args in [
+        json!({"step":"propose","space":space}),
+        json!({"step":"propose","space":space,"members":[bob.principal]}),
+    ] {
+        let (outcome, proposal, reason) = bob.told(&recover, args).await;
+        assert_eq!(outcome, Outcome::Fenced, "{reason}");
+        assert!(proposal.is_null());
+        assert_eq!(reason, guidance);
+    }
+    let name = space.to_string();
+    // Stop before decoding the operator's inputs or asking for any vote.
+    let path = home.path().join("unread.json");
+    std::fs::write(&path, r#"{"offer":"unread","vote":"unread"}"#).unwrap();
+    let file = path.to_str().unwrap();
+    for command in [
+        vec!["space", "successors", &name],
+        vec!["space", "approve-successor", &name, "--offer", file],
+        vec![
+            "space",
+            "successors",
+            &name,
+            "--follow",
+            "--offer",
+            file,
+            "--vote",
+            file,
+        ],
+    ] {
+        let (_, reply) = bob.daemon.cli(&command, None).await;
+        assert_eq!(reply["reply"]["outcome"], "capability-absent", "{reply}");
+        assert_eq!(reply["reply"]["reason"], guidance, "{reply}");
+        assert!(reply["reply"]["proposal_id"].is_null());
+    }
+    assert_eq!(
+        bob.send(space, "still stopped").await["outcome"],
+        "policy-denied"
+    );
+    let after = bob
+        .done(&["space", "recovery"], json!({"space": space}))
+        .await;
+    assert!(!after["contradiction"]["acknowledged_at"].is_null());
+    assert_eq!(
+        after["contradiction"]["evidence_digest"],
+        evidence["evidence_digest"]
+    );
     bob.say(id(&solo), "my other space goes on").await;
     bob.hears(id(&solo), "my other space goes on").await;
     broker.stop().await;
 }
 
-/// PRD §8.6. A stopped endpoint keeps the header until the operator supplies its signed proof.
+/// PRD §8.6. A daemon reduces what burned to its place and link, where the space chose that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
+async fn a_daemon_compacts_what_burned_in_a_space_that_chose_it() {
     use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
-    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
-    let mut f = Fixture::with_members(2).await;
+    use rtk_types::HasOutcome;
+    let f = Fixture::with_members(2).await;
     let runtime = &f.members[0];
     let (space, info) = runtime.own_space().await.unwrap();
     let owner = runtime.endpoint();
@@ -1109,48 +1197,36 @@ async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
         .await
         .unwrap();
     client.synchronize_burns().await.unwrap();
-    let checkpoint = owner.chain_checkpoint(space).await.unwrap();
-    drop(client);
-    for member in f.members.drain(..) {
-        stop(std::sync::Arc::into_inner(member).unwrap()).await;
-    }
-    let state = f.dirs[0].path();
-    let path = state.join("checkpoints.rce");
-    let compact = |proofs: Vec<Signed<rtk_proto::Checkpoint>>| {
-        std::fs::write(&path, rtk_codec::to_vec(&proofs).unwrap()).unwrap();
-        std::process::Command::new(&binary)
-            .args(["compact-tombstones", "--state-dir"])
-            .arg(state)
-            .args(["--space", &space.to_string(), "--checkpoints"])
-            .arg(&path)
-            .output()
+    // The daemon's round does the rest: the owner is the only member, so its own checkpoint covers it.
+    tokio::time::timeout(WAIT, async {
+        while owner.history_entry(target).await.unwrap().is_some() {
+            rtkd_core::identity::maintain(runtime).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.body(target).await.unwrap_err().outcome(),
+        rtk_types::Outcome::TargetBurned
+    );
+    // The same round tells the server that this device needs no proof any more.
+    let journal = f.dirs[0].path().join("broker").join("authority.db");
+    let beside = || -> i64 {
+        rusqlite::Connection::open(&journal)
+            .unwrap()
+            .query_row("SELECT count(*) FROM journal_beside", [], |row| row.get(0))
             .unwrap()
     };
-    let refused = compact(vec![]);
-    assert!(!refused.status.success(), "{refused:?}");
-    let before = team::open_runtime(state).await;
-    assert!(
-        before
-            .endpoint()
-            .history_entry(target)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    stop(before).await;
-    let done = compact(vec![checkpoint]);
-    assert!(done.status.success(), "{done:?}");
-    assert_eq!(serde_json::from_slice::<usize>(&done.stdout).unwrap(), 1);
-    let after = team::open_runtime(state).await;
-    assert!(
-        after
-            .endpoint()
-            .history_entry(target)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    stop(after).await;
+    tokio::time::timeout(WAIT, async {
+        while beside() != 0 {
+            rtkd_core::identity::maintain(runtime).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(client);
     f.close().await;
 }
 

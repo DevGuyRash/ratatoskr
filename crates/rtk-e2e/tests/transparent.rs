@@ -39,6 +39,7 @@ fn creation(
     discoverability: Discoverability,
 ) -> SpaceCreateRequest {
     SpaceCreateRequest {
+        external_rejoin: false,
         name: name.into(),
         template: template.parse().unwrap(),
         confidentiality,

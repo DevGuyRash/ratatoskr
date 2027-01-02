@@ -8,6 +8,7 @@ fn recovery_code_refuses_device_and_controller_statement_classes() {
     let principal = PrincipalId::from_bytes([40; 16]);
     let device = DeviceId::from_bytes([41; 16]);
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device,
         removed_at: Timestamp::from_millis(1),
@@ -26,6 +27,7 @@ fn recovery_code_refuses_device_and_controller_statement_classes() {
         IdentityError::PolicyDenied
     );
     let allowed = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device,
         removed_at: Timestamp::from_millis(1),
@@ -45,6 +47,8 @@ fn signed_rotation(
     device: &SigningKey,
 ) -> (Signed<RecoveryKeyRotation>, Signature) {
     let statement = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: Some(Box::new(next.bind_backup_key(principal).unwrap())),
         principal,
         new_key: next.verifying_key(),
@@ -180,13 +184,20 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
         );
         assert_eq!(set, before);
     }
-    let (signed, approval) = signed_rotation(principal, &later, 20, &next, &outsider);
+    // With the predecessor in both signatures a corrected clock is harmless.
+    let (mut signed, _) = signed_rotation(principal, &later, 9, &next, &outsider);
+    signed.statement.old_key = Some(next.verifying_key());
+    signed.signature = next.sign(&signed.statement).unwrap();
+    let approval = outsider
+        .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &signed.statement)
+        .unwrap();
     set.rotate_recovery_key(signed, approval, &outsider.verifying_key())
         .unwrap();
     assert_eq!(set.recovery_key(), Some(later.verifying_key()));
     set.remove(
         Signed::sign(
             DeviceSetRemoval {
+                ground: None,
                 principal,
                 device,
                 removed_at: Timestamp::from_millis(21),
@@ -237,6 +248,7 @@ fn recovery_code_admits_a_device_then_rotates_with_its_cosignature() {
     let mut set =
         DeviceSet::from_initial(initial, &lost.verifying_key(), Some(old.verifying_key())).unwrap();
     let removal = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: lost_device,
         removed_at: Timestamp::from_millis(2),

@@ -32,6 +32,8 @@ pub struct JoinRequestView {
     pub destinations: Vec<DeclaredDestination>,
     /// The requester's own words, at the lowest trust floor.
     pub untrusted_note: String,
+    /// Provenance of the note, independent of the identity checks above.
+    pub trust_floor: super::TrustFloorView,
     #[schemars(with = "Via<Timestamp>")]
     pub expires: Timestamp,
     /// Somebody approved it, and nobody came in by it yet: `join.approve` with `approve` false
@@ -47,6 +49,17 @@ pub struct JoinRequestView {
     /// The ceremony that confirms the comparison and approves the request, while it waits.
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub proposal: Option<ProposalId>,
+}
+
+/// The requests that wait for the caller's decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct JoinRequestPage {
+    pub items: Vec<JoinRequestView>,
+    pub next_cursor: Option<String>,
+    /// Earlier requests may wait that this device cannot read: how many, into which space, and who
+    /// can decide them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

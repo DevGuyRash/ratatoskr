@@ -3,6 +3,7 @@
 //! compares them with the build's own evidence manifest, in both directions. A capability that is
 //! not listed ships as "unproven in this build" (§23.2).
 
+use crate::evidence::{release_configuration, release_envelope};
 use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultTarget, RunOutcome};
 use rtk_types::{CapabilityId, Outcome};
 use serde::Deserialize;
@@ -109,8 +110,21 @@ pub fn check(
             }
         }
         for bound in &claim.bounds {
-            if !rtk_types::defaults::all().any(|spec| spec.param.to_string() == *bound) {
+            if !manifest
+                .bound_parameters
+                .iter()
+                .any(|param| param.to_string() == *bound)
+            {
                 missing(1, format!("{bound} is not a §3.9 bound"));
+            }
+        }
+        if let Ok(definition) = rtk_types::capabilities::check_required(&claim.capability) {
+            for param in definition.bounds() {
+                if manifest.bound_parameters.contains(param)
+                    && !claim.bounds.contains(&param.to_string())
+                {
+                    missing(1, format!("missing security bound {param}"));
+                }
             }
         }
         if !claim
@@ -124,11 +138,7 @@ pub fn check(
         if claim.refusals.is_empty() {
             missing(2, "no failure outcomes".into());
         }
-        if !manifest
-            .capabilities
-            .get(&claim.capability)
-            .is_some_and(|evidence| evidence.meets_requirement())
-        {
+        if !manifest.supports_label(&claim.capability, &claim.label) {
             missing(
                 3,
                 "this build's manifest lacks the required evidence".into(),
@@ -245,11 +255,7 @@ pub fn check_published(
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let hash = rtk_crypto::sha256(&std::fs::read(program).map_err(|e| e.to_string())?);
-        let configuration = format!(
-            "release;{}-{}",
-            std::env::consts::ARCH,
-            std::env::consts::OS
-        );
+        let configuration = release_configuration(&release_envelope(), program)?;
         published
             .manifest
             .verify(&published.verification_key, &hash, &configuration)

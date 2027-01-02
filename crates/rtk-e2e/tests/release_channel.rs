@@ -233,7 +233,74 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
         "{}",
         String::from_utf8_lossy(&accepted.stderr)
     );
-    assert_eq!(std::fs::read(existing).unwrap(), newest.artifact);
+    assert_eq!(std::fs::read(&existing).unwrap(), newest.artifact);
+    // What somebody else put there since stays, also when the updater has a history.
+    std::fs::write(&existing, b"written by hand").unwrap();
+    let fifth = package(&mut log, 5, b"release five", None);
+    channel.serve(&fifth);
+    let refused = first_update().output().await.unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), b"written by hand");
+    std::fs::remove_file(&existing).unwrap();
+    assert!(first_update().output().await.unwrap().status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), fifth.artifact);
+    channel.stop().await;
+}
+
+/// §7.8, §7.11: a user install has two programs with a release line each. Updating the daemon with
+/// the channel files of its package brings both.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_of_the_daemon_brings_the_cell_init_of_the_same_package() {
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let mut log = RecordLog::open("release.example/log".into(), MemoryStore::new()).unwrap();
+    let first = package(&mut log, 1, b"release one", None);
+    let channel = Channel::start(&first).await;
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let channels = directory.path().join("channels");
+    std::fs::create_dir(&channels).unwrap();
+    // One served file stands for both lines.
+    for line in ["rtkd", "rtk-cell-init"] {
+        std::fs::write(
+            channels.join(format!("{line}.rce")),
+            rtk_codec::to_vec(&channel.configuration).unwrap(),
+        )
+        .unwrap();
+    }
+    let state = directory.path().join("state");
+    let bin = state.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let update = || {
+        rtkd(
+            &binary,
+            &[
+                "release-update",
+                "--state-dir",
+                state.to_str().unwrap(),
+                "--channel",
+                channels.join("rtkd.rce").to_str().unwrap(),
+                "--install",
+                bin.join("rtkd").to_str().unwrap(),
+            ],
+        )
+    };
+    update().unwrap();
+    assert_eq!(std::fs::read(bin.join("rtkd")).unwrap(), first.artifact);
+    let second = package(&mut log, 2, b"release two", None);
+    channel.serve(&second);
+    let printed = String::from_utf8(update().unwrap()).unwrap();
+    assert_eq!(printed.lines().count(), 2, "{printed}");
+    for program in ["rtkd", "rtk-cell-init"] {
+        assert_eq!(std::fs::read(bin.join(program)).unwrap(), second.artifact);
+    }
+    // One that cannot be replaced leaves both as they are.
+    std::fs::write(bin.join("rtk-cell-init"), b"written by hand").unwrap();
+    let third = package(&mut log, 3, b"release three", None);
+    channel.serve(&third);
+    assert!(update().is_err());
+    assert_eq!(std::fs::read(bin.join("rtkd")).unwrap(), second.artifact);
     channel.stop().await;
 }
 
@@ -637,6 +704,97 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         "refusals are not logged"
     );
 
+    // A harness that two signers tested, listed on a line that releases nothing (§17.1, §25 E2).
+    let harness = b"a tested harness";
+    std::fs::write(path("harness"), harness).unwrap();
+    let listing = rtk_adapters::pty::TierCListing {
+        harness: "test-harness".into(),
+        version: "1".into(),
+        build_digest: rtk_crypto::sha256(harness),
+        envelope: rtk_adapters::pty::TierCEnvelope::new("C", Vec::new()).unwrap(),
+        idle_screen: rtk_adapters::pty::ScreenPattern::literal("READY").unwrap(),
+        signed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+    };
+    std::fs::write(path("listing.json"), serde_json::to_vec(&listing).unwrap()).unwrap();
+    let list = |party: &str, artifact: &str| {
+        run(&[
+            "release",
+            "sign-listing",
+            "--state-dir",
+            &path(party),
+            "--listing",
+            &path("listing.json"),
+            "--artifact",
+            &path(artifact),
+        ])
+        .map(|printed| {
+            let file = path(&format!("{party}.listing"));
+            std::fs::write(&file, printed).unwrap();
+            file
+        })
+    };
+    assert!(list("s1", "package1").is_err(), "not the harness it names");
+    let tested = ["s1", "s2"].map(|party| list(party, "harness").unwrap());
+    let log_listing = |channel: &str, signatures: &[&str]| {
+        let mut arguments: Vec<String> = [
+            "release",
+            "log-listing",
+            "--state-dir",
+            &path("log"),
+            "--channel",
+            &path(channel),
+            "--witness-ca",
+            &path("ca.der"),
+            "--witness-address",
+            &addresses[0],
+            "--witness-address",
+            &addresses[1],
+            "--output",
+            &path("listing.rce"),
+        ]
+        .map(str::to_owned)
+        .into();
+        for signature in signatures {
+            arguments.extend(["--signature".to_owned(), (*signature).to_owned()]);
+        }
+        run(&arguments.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    assert!(
+        log_listing("gateway.rce", &[&tested[0]]).is_err(),
+        "one of two"
+    );
+    assert!(log_listing("gateway.rce", &[&tested[0], &tested[0]]).is_err());
+    assert!(
+        log_listing("channel.rce", &[&tested[0], &tested[1]]).is_err(),
+        "the package's line keeps its release at the end"
+    );
+    assert!(!std::path::Path::new(&path("listing.rce")).exists());
+    // Once more, and the witnesses only confirm the same entry again.
+    for _ in 0..2 {
+        log_listing("gateway.rce", &[&tested[0], &tested[1]]).unwrap();
+        let record: rtkd_core::release::ListingRecord =
+            rtk_codec::from_slice(&std::fs::read(path("listing.rce")).unwrap()).unwrap();
+        let trust = rtk_codec::from_slice::<ReleaseConfiguration>(
+            &std::fs::read(path("gateway.rce")).unwrap(),
+        )
+        .unwrap()
+        .trust;
+        assert_eq!(record.listing, listing);
+        assert_eq!(record.release.log_index, 0);
+        assert_eq!(record.release.checkpoint.head().size, 1);
+        record
+            .release
+            .verify(
+                &record.signers(&trust.signers).unwrap(),
+                &trust.witnesses,
+                rtk_env::Clock::now(&rtk_env::SystemClock),
+                trust.max_staleness,
+                &trust.origin,
+                &trust.log_key,
+            )
+            .unwrap();
+    }
+
     // An installation that fetches what is served, over HTTPS.
     let served = path("out/package.rce");
     let identity = rtk_net::tls::TlsIdentity::from_pkcs8(
@@ -777,8 +935,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
     // Two signers say that a proof of exactly this program lets it earn SC-2.
     let program = path("package3");
     let digest = |bytes: &[u8]| data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(bytes));
-    let prove = |build: String| {
-        let proof = serde_json::json!({"passed": true, "construction": "fixture", "build": build});
+    let prove = |construction: &str, build: String| {
+        let proof =
+            serde_json::json!({"passed": true, "construction": construction, "build": build});
         std::fs::write(path("proof.json"), proof.to_string()).unwrap();
     };
     let conform = |party: &str, issued_at: Option<&str>| {
@@ -801,9 +960,9 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             serde_json::from_slice::<serde_json::Value>(&printed).unwrap()
         })
     };
-    prove(digest(b"another build"));
+    prove("fixture", digest(b"another build"));
     assert!(conform("s1", None).is_err());
-    prove(digest(b"package bytes 3"));
+    prove("fixture", digest(b"package bytes 3"));
     let issued = conform("s1", None).unwrap()["conformance"]["issued_at"].to_string();
     let join = || {
         run(&[
@@ -830,6 +989,25 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             &trust.signers,
         )
         .unwrap();
+
+    // §17.5 "Linux, user install": one for ordinary installs travels with the release, also when it
+    // is only witnessed again, and an update leaves it for the custodian. No other does.
+    let joined = path("conformance.rce");
+    let with_record = || publish(&["--conformance", &joined]);
+    assert!(with_record().is_err(), "a record of another construction");
+    assert!(packed().conformance.is_none());
+    prove(rtk_custodian::CONFINEMENT, digest(b"package bytes 3"));
+    let issued = conform("s1", None).unwrap()["conformance"]["issued_at"].to_string();
+    conform("s2", Some(&issued)).unwrap();
+    join().unwrap();
+    with_record().unwrap();
+    publish(&[]).unwrap();
+    assert_eq!(update("channel.rce", "home").unwrap(), "package bytes 3");
+    let kept = std::path::Path::new(&path("home")).join("conformance.rce");
+    assert_eq!(
+        std::fs::read(&kept).unwrap(),
+        std::fs::read(&joined).unwrap()
+    );
 
     // One signer is compromised: the two that stay replace it.
     let next = save(

@@ -189,6 +189,17 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     a.monitor_binding(f.command(registration), binding.clone(), dual)
         .await
         .unwrap();
+    let current = a.principal(principal).await.unwrap().enrollment.credential;
+    let signed = current.verify(&f.config.statement.authority.key).unwrap();
+    assert_eq!(
+        signed.external_roles,
+        vec![rtk_proto::CredentialRole {
+            key: id,
+            role: BindingRole::Controller,
+            valid_from: now,
+            expires: expiry
+        }]
+    );
     let status = a.external_status(principal, id).await.unwrap();
     assert_eq!(status.label(), Some("external-status-stale"));
     assert_eq!(
@@ -352,6 +363,16 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         .await
         .unwrap();
     assert!(a.key_bindings(principal).await.unwrap()[0].revoked);
+    assert!(
+        a.principal(principal)
+            .await
+            .unwrap()
+            .enrollment
+            .credential
+            .statement
+            .external_roles
+            .is_empty()
+    );
     let mut request = DeviceBindingRevocation { device, request };
     request.request.revoke.id = RevocationId::from_bytes([61; 16]);
     let recovery = f.recovery[&principal]

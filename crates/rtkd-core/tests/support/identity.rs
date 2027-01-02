@@ -3,6 +3,8 @@
 //! confirmations, `enroll` steps and the outcomes they report.
 #[path = "passkey.rs"]
 mod passkey;
+#[path = "passkey_enrollment.rs"]
+mod passkey_enrollment;
 #[allow(
     unused_imports,
     reason = "not every test that shares these steps uses a passkey"
@@ -47,11 +49,13 @@ pub async fn new_device(f: &Fixture) -> (tempfile::TempDir, Arc<EndpointRuntime>
     std::fs::write(
         dir.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: f.address.clone(),
             ca: std::fs::read(broker.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&broker).unwrap(),
             anchor,
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         })
         .unwrap(),
     )
@@ -293,4 +297,163 @@ impl SshKey {
             .to_pem(ssh_key::LineEnding::LF)
             .unwrap()
     }
+}
+
+pub fn owner_shell(a: &api::Api) -> (rtkd_core::ops::DispatchContext, rtkd_core::api::ApiCaller) {
+    let mut context = (*a.context()).clone();
+    let token = context.tokens.mint(&mut rand_core::OsRng).unwrap();
+    context.agents = rtkd_core::api::AgentDirectory::new(token.id());
+    let caller = rtkd_core::api::ApiCaller {
+        uid: rtk_ipc::current_user_id(),
+        token: token.id(),
+        frontend: None,
+        administrator: false,
+        person: false,
+    };
+    (context, caller)
+}
+
+/// Make `keys`, and nothing else, the controllers of the daemon behind `context`, as
+/// `rtk enroll --security-key` does with them plugged in. `lost` is one whose place the first takes.
+/// Gives back what the person reads.
+pub async fn decide_with(
+    context: &rtkd_core::ops::DispatchContext,
+    owner: rtkd_core::api::ApiCaller,
+    keys: &[&Passkey],
+    lost: Option<rtk_proto::ControllerKeyId>,
+) -> String {
+    use rtkd_core::security_key::{KeyAnswer, KeyStep};
+    let plan = context
+        .key_step(
+            owner,
+            KeyStep::Plan {
+                keys: keys
+                    .iter()
+                    .map(|key| Rce::new(&key.material()).unwrap())
+                    .collect(),
+                replaces: lost,
+            },
+        )
+        .await
+        .unwrap();
+    let KeyAnswer::Plan { plan, touches } = serde_json::from_value(plan).unwrap() else {
+        panic!("a plan");
+    };
+    let signatures = touches
+        .iter()
+        .map(|touch| {
+            let asked = touch.key.decode().unwrap();
+            let key = keys.iter().find(|key| key.material() == asked).unwrap();
+            Rce::new(&key.touched(&touch.bytes)).unwrap()
+        })
+        .collect();
+    let done = context
+        .key_step(owner, KeyStep::Carry { plan, signatures })
+        .await
+        .unwrap();
+    done.pointer("/reply/result/note")
+        .and_then(serde_json::Value::as_str)
+        .unwrap()
+        .to_owned()
+}
+
+/// What `key` signs over `proposal` as the daemon behind `context` shows it, or over the text whose
+/// digest is `rendered`.
+pub async fn touch(
+    context: &Arc<rtkd_core::ops::DispatchContext>,
+    owner: rtkd_core::api::ApiCaller,
+    proposal: ProposalId,
+    key: &Passkey,
+    rendered: Option<rtk_proto::RenderedDigest>,
+) -> (rtk_proto::PresenceStatement, rtk_proto::Presence) {
+    let shown = decided(
+        context,
+        owner,
+        proposal,
+        rtkd_core::ceremony::KeyAnswer::Show,
+    )
+    .await
+    .unwrap();
+    let shown: rtkd_core::security_key::Shown = serde_json::from_value(shown).unwrap();
+    let read = rtk_sdk::render_proposal(&shown.proposal.decode().unwrap()).unwrap();
+    let statement = rtk_proto::PresenceStatement {
+        proposal,
+        class: read.proposal.class,
+        decision: rtk_proto::CeremonyDecision::Confirm,
+        rendered: rendered.unwrap_or(read.digest),
+        device: shown.device,
+        confirmed_at: shown.at,
+    };
+    let bytes =
+        rtk_crypto::signed_bytes(rtk_proto::sign::classes::CEREMONY_PRESENCE, &statement).unwrap();
+    let presence = rtk_proto::Presence {
+        key: key.material().id().unwrap(),
+        signature: key.touched(&bytes),
+    };
+    (statement, presence)
+}
+
+/// Hand what [`touch`] signed to the daemon, as `rtk confirm --security-key` does.
+pub async fn by_key(
+    context: &Arc<rtkd_core::ops::DispatchContext>,
+    owner: rtkd_core::api::ApiCaller,
+    proposal: ProposalId,
+    (statement, presence): &(rtk_proto::PresenceStatement, rtk_proto::Presence),
+) -> rtkd_core::Result<serde_json::Value> {
+    let touched = rtkd_core::security_key::Touched {
+        presence: Rce::new(presence).unwrap(),
+        secret_grants: vec![],
+        confirmed_at: statement.confirmed_at,
+    };
+    let answer = rtkd_core::ceremony::KeyAnswer::Touched(touched);
+    decided(context, owner, proposal, answer).await
+}
+
+async fn decided(
+    context: &Arc<rtkd_core::ops::DispatchContext>,
+    owner: rtkd_core::api::ApiCaller,
+    proposal: ProposalId,
+    key: rtkd_core::ceremony::KeyAnswer,
+) -> rtkd_core::Result<serde_json::Value> {
+    let answer = rtkd_core::ceremony::ShellDecision {
+        code: None,
+        decline: false,
+        key: Some(key),
+        given: None,
+    };
+    context
+        .clone()
+        .decide_in_shell(owner, proposal, answer)
+        .await
+}
+
+/// Have the installed custodian of `runtime` state that no agent reaches its person, or take that
+/// back. The next maintenance round publishes it.
+pub async fn agents_apart(runtime: &EndpointRuntime, apart: bool) {
+    let custodian = SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([83; 32]),
+        rtk_crypto::KeyClass::Device,
+    );
+    let custodian_key = rtk_crypto::X25519Public::from_bytes([84; 32]);
+    let endpoint = runtime.endpoint();
+    endpoint
+        .certify_custodian(
+            custodian_key,
+            custodian.verifying_key(),
+            Vec::new(),
+            rtk_types::CustodianClass::Sc2,
+            [9; 32],
+        )
+        .await
+        .unwrap();
+    let word = apart.then(|| {
+        Signed::sign(
+            rtk_identity::AgentsApart {
+                custodian: custodian_key,
+            },
+            &custodian,
+        )
+        .unwrap()
+    });
+    endpoint.state_agents_apart(word).await.unwrap();
 }

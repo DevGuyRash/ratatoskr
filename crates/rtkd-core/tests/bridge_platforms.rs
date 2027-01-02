@@ -41,7 +41,7 @@ use rtk_testkit::{
     TestCa,
     provider::{Fault, Provider, ProviderFake, known},
 };
-use rtk_types::{MessageRef, Outcome, ProposalId, SpaceId};
+use rtk_types::{CustodianClass, MessageRef, Outcome, ProposalId, SpaceId};
 use rtkd_core::{
     bridge_role::{BridgeConfig, BridgeServiceWorker, Role},
     bridge_worker::BridgeWorker,
@@ -89,6 +89,8 @@ struct Terms {
     role: BridgePlatform,
     workspace: &'static str,
     target: &'static str,
+    /// Slack and Discord: they call the bridge, whose network lets it open no connection to them.
+    http: bool,
 }
 const GITHUB: Terms = Terms {
     provider: Provider::GitHub,
@@ -96,6 +98,7 @@ const GITHUB: Terms = Terms {
     role: BridgePlatform::Github,
     workspace: known::REPOSITORY,
     target: known::ISSUE,
+    http: false,
 };
 const DISCORD: Terms = Terms {
     provider: Provider::Discord,
@@ -103,6 +106,12 @@ const DISCORD: Terms = Terms {
     role: BridgePlatform::Discord,
     workspace: known::GUILD,
     target: known::CHANNEL,
+    http: false,
+};
+/// The channel of the main thread, and a second one.
+const DISCORD_CHANNELS: Terms = Terms {
+    target: "900000000000000002,900000000000000004",
+    ..DISCORD
 };
 const SLACK: Terms = Terms {
     provider: Provider::Slack,
@@ -110,6 +119,7 @@ const SLACK: Terms = Terms {
     role: BridgePlatform::Slack,
     workspace: known::TEAM,
     target: known::SLACK_CHANNEL,
+    http: false,
 };
 const TELNYX: Terms = Terms {
     provider: Provider::Telnyx,
@@ -117,6 +127,7 @@ const TELNYX: Terms = Terms {
     role: BridgePlatform::Sms,
     workspace: known::PROFILE,
     target: PHONE,
+    http: false,
 };
 const TWILIO: Terms = Terms {
     provider: Provider::Twilio,
@@ -124,6 +135,7 @@ const TWILIO: Terms = Terms {
     role: BridgePlatform::Sms,
     workspace: known::ACCOUNT,
     target: PHONE,
+    http: false,
 };
 #[cfg(feature = "voice")]
 const VOICE: Terms = Terms {
@@ -132,6 +144,7 @@ const VOICE: Terms = Terms {
     role: BridgePlatform::Voice,
     workspace: known::APPLICATION,
     target: PHONE,
+    http: false,
 };
 const TEAMS: Terms = Terms {
     provider: Provider::Teams,
@@ -139,6 +152,7 @@ const TEAMS: Terms = Terms {
     role: BridgePlatform::Teams,
     workspace: known::TENANT,
     target: known::CONVERSATION,
+    http: false,
 };
 const TELEGRAM: Terms = Terms {
     provider: Provider::Telegram,
@@ -146,6 +160,7 @@ const TELEGRAM: Terms = Terms {
     role: BridgePlatform::Telegram,
     workspace: "telegram",
     target: known::TELEGRAM_CHAT,
+    http: false,
 };
 const MATRIX: Terms = Terms {
     provider: Provider::Matrix,
@@ -153,6 +168,15 @@ const MATRIX: Terms = Terms {
     role: BridgePlatform::Matrix,
     workspace: known::HOMESERVER,
     target: known::MATRIX_ROOM,
+    http: false,
+};
+const SLACK_HTTP: Terms = Terms {
+    http: true,
+    ..SLACK
+};
+const DISCORD_HTTP: Terms = Terms {
+    http: true,
+    ..DISCORD
 };
 impl Terms {
     /// The account of the platform the credential is for, as its creator fixes it.
@@ -173,10 +197,11 @@ impl Terms {
     }
     /// Whether the platform calls the bridge, which then serves an endpoint of its own.
     fn calls(&self) -> bool {
-        !matches!(
-            self.provider,
-            Provider::Discord | Provider::Slack | Provider::Telegram | Provider::Matrix
-        )
+        self.http
+            || !matches!(
+                self.provider,
+                Provider::Discord | Provider::Slack | Provider::Telegram | Provider::Matrix
+            )
     }
 }
 
@@ -205,6 +230,41 @@ struct Running {
     person: Option<person::Person>,
     _state: tempfile::TempDir,
     _fresh: world::Fresh,
+}
+
+/// The bridge of `principal` as the operator of a custodian on another machine names it there.
+#[cfg(feature = "remote-custodian")]
+fn served(
+    terms: &Terms,
+    principal: rtk_types::PrincipalId,
+    destinations: &[String],
+) -> rtk_custodian::ServedBridge {
+    rtk_custodian::ServedBridge::new(
+        principal,
+        terms.platform.name(),
+        [terms.account()],
+        destinations.to_vec(),
+    )
+    .unwrap()
+}
+
+/// Serve `role` as a daemon whose configuration names `named` as its remote custodian. The uses go
+/// to `holder`, the one that has the credential.
+#[cfg(feature = "remote-custodian")]
+async fn serve_remotely(
+    daemon: &Daemon,
+    named: &Custody,
+    holder: &Custody,
+    role: &Role,
+) -> BridgeServiceWorker {
+    use rtkd_core::custody::CustodianPeer;
+    let mut context = (*daemon.context).clone();
+    let files = context.state_dir.clone();
+    let connect = async |custody: &Custody| {
+        CustodianPeer::Remote(Arc::new(custody.remote(&files, true).await))
+    };
+    context.custodian = Some(connect(named).await);
+    BridgeServiceWorker::start(Arc::new(context), connect(holder).await, role.clone()).unwrap()
 }
 
 fn key_store(state: &std::path::Path) -> Arc<rtk_crypto::FileKeyStore> {
@@ -272,6 +332,7 @@ fn provision_broker(
     std::fs::write(
         state.join("remote-broker.rce"),
         rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
             ca,
             broker: member.endpoint.secret_sequencer_key(),
@@ -285,6 +346,7 @@ fn provision_broker(
                 signers: None,
             },
             addresses: vec!["127.0.0.1".parse().unwrap()],
+            behind_proxy: false,
         })
         .unwrap(),
     )
@@ -301,9 +363,29 @@ impl Running {
         Self::start_on(Arc::new(rtk_env::SystemClock), terms, shipped).await
     }
     async fn start_on(clock: Arc<dyn rtk_env::Clock>, terms: &Terms, shipped: bool) -> Self {
+        Self::start_with_keys(clock, terms, shipped, None, CustodianClass::Sc2).await
+    }
+    /// The same, with the credential in a custodian on another machine that its operator set up for
+    /// this bridge alone (PRD §17.5).
+    #[cfg(feature = "remote-custodian")]
+    async fn start_held_elsewhere(terms: &Terms) -> Self {
+        let clock = Arc::new(rtk_env::SystemClock);
+        Self::start_with_keys(clock, terms, false, None, CustodianClass::Sc1).await
+    }
+    async fn start_with_keys(
+        clock: Arc<dyn rtk_env::Clock>,
+        terms: &Terms,
+        shipped: bool,
+        peer: Option<serde_json::Value>,
+        custodian: CustodianClass,
+    ) -> Self {
+        let relay = peer.is_some();
         let base = Base::build_for(clock, terms.platform).await;
         let ca = TestCa::new();
         let fake = ProviderFake::start(&ca, terms.provider).await;
+        if let Some(keys) = peer {
+            fake.matrix_peer(keys);
+        }
         if terms.provider == Provider::Telegram {
             // The group talked before anybody bridged it, and Telegram keeps that for a day.
             fake.telegram_says(terms.target.parse().unwrap(), 41, "before the bridge");
@@ -318,7 +400,21 @@ impl Running {
             origins.push(fake.gateway().0);
         }
         origins.dedup();
-        let custody = Custody::start(&ca, &origins).await;
+        let custody = Custody::claiming(custodian, &ca, &origins).await;
+        #[cfg(feature = "remote-custodian")]
+        if custodian == CustodianClass::Sc1 {
+            custody
+                .custodian
+                .serve_only(served(terms, base.member.principal, &origins));
+        }
+        if terms.provider == Provider::Slack {
+            // Require the actual delivery receipt for posts, including a rate-limited retry.
+            // Socket reads must still proceed without an external effect of their own.
+            custody
+                .custodian
+                .pin_feed(base.member.endpoint.secret_sequencer_key())
+                .unwrap();
+        }
         let state = rtk_testkit::private_tempdir().unwrap();
         let keys = key_store(state.path());
         // The operator provisions the credential in a space the bridge itself administers.
@@ -384,6 +480,14 @@ impl Running {
             platform: terms.role,
             config,
         };
+        #[cfg(feature = "remote-custodian")]
+        let service = if custodian == CustodianClass::Sc1 {
+            serve_remotely(&bridge_daemon, &custody, &custody, &role).await
+        } else {
+            BridgeServiceWorker::start(bridge_daemon.context.clone(), custody.gate(), role.clone())
+                .unwrap()
+        };
+        #[cfg(not(feature = "remote-custodian"))]
         let service =
             BridgeServiceWorker::start(bridge_daemon.context.clone(), custody.gate(), role.clone())
                 .unwrap();
@@ -407,13 +511,13 @@ impl Running {
         let view = match &person {
             Some(person) => {
                 person
-                    .approves_the_bridge(&base, &alice, &bob, terms.platform)
+                    .approves_the_bridge(&base, &alice, &bob, terms.platform, relay)
                     .await
             }
-            None => attach(&base, &alice, &bob, terms.platform).await,
+            None => attach_mode(&base, &alice, &bob, terms.platform, relay).await,
         };
         #[cfg(not(target_os = "linux"))]
-        let view = attach(&base, &alice, &bob, terms.platform).await;
+        let view = attach_mode(&base, &alice, &bob, terms.platform, relay).await;
         let bridge = base.member.principal;
         awaited("the bridge to join the space", || async {
             base.member
@@ -439,7 +543,16 @@ impl Running {
                     .reply,
             )
             .declared_destinations
-            .contains("via mirror bridge")
+            // The workspace itself, which only the bridge's operator knows (PRD §17.6).
+            .contains(&format!(
+                "\"{}\" via {}",
+                terms.workspace,
+                if relay {
+                    "relay-sealed bridge"
+                } else {
+                    "mirror bridge"
+                }
+            ))
         })
         .await;
         // Publishing a standing opt-in waits for the same audience review as a message.
@@ -544,6 +657,20 @@ impl Running {
             pin: fake.spki(),
         };
         let (gateway, pin) = match terms.provider {
+            Provider::Matrix if fake.matrix_peer_keys().is_some() => {
+                let keys = fake.matrix_peer_keys().unwrap();
+                let mut pins = serde_json::json!({});
+                for key in keys.as_array().unwrap() {
+                    let device = &key["device_keys"];
+                    pins[device["user_id"].as_str().unwrap()] =
+                        serde_json::json!({"PEER":device["keys"]["ed25519:PEER"]});
+                }
+                (
+                    serde_json::json!({"room":terms.target,"device":"RELAY","pins":pins})
+                        .to_string(),
+                    fake.spki(),
+                )
+            }
             Provider::Discord => fake.gateway(),
             // The one place a call's audio may go: the bridge's own listener.
             Provider::Telnyx if terms.platform == Platform::Voice => {
@@ -570,8 +697,8 @@ impl Running {
             .credential(state, &base.member, space, &fake.credential(), &uses)
             .await;
         let mut file = format!(
-            "operator = \"{OPERATOR}\"\nspaces = [\"{}\"]\nworkspace = \"{}\"\ntarget = \"{}\"\ncredential = \"{credential}\"\n",
-            base.space, terms.workspace, terms.target
+            "operator = \"{OPERATOR}\"\nspaces = [{{ id = \"{}\", creator = \"{}\" }}]\nworkspace = \"{}\"\ntarget = \"{}\"\ncredential = \"{credential}\"\n",
+            base.space, base.alice.principal, terms.workspace, terms.target
         );
         if terms.provider == Provider::GitHub {
             file.push_str("private_repository = true\n");
@@ -593,7 +720,7 @@ impl Running {
             }
             file.push_str(&format!("[inbound]\nurl = \"{url}\"\n"));
             match terms.provider {
-                Provider::GitHub => {
+                Provider::GitHub | Provider::Slack => {
                     // A credential of its own: the webhook's secret opens nothing else.
                     let secret = custody
                         .credential(
@@ -608,6 +735,9 @@ impl Running {
                 }
                 Provider::Telnyx => {
                     file.push_str(&format!("public_key = \"{}\"\n", fake.public_key()));
+                }
+                Provider::Discord => {
+                    file.push_str(&format!("public_key = \"{}\"\n", fake.application_key()));
                 }
                 Provider::Teams => {
                     let root = state.join("connector-ca.pem");
@@ -637,10 +767,20 @@ impl Running {
     }
     /// The same, with files: each a name, a media type and bytes.
     async fn bob_sends(&self, text: &str, files: &[(&str, &str, &[u8])]) -> MessageRef {
+        let info = self.base.bob.endpoint.space_info(self.base.space).await;
+        self.bob_sends_in(info.unwrap().main_thread, text, files)
+            .await
+    }
+    async fn bob_sends_in(
+        &self,
+        thread: rtk_types::ThreadId,
+        text: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> MessageRef {
         let bob = &self.base.bob.endpoint;
         let deadline = tokio::time::Instant::now() + PATIENCE;
         let sent = loop {
-            match bob.send(self.bob_composes(text, files).await).await {
+            match bob.send(self.bob_composes(thread, text, files).await).await {
                 Ok(sent) => break sent,
                 Err(rtk_sdk::SdkError::CeremonyRequired(growth)) => {
                     assert!(
@@ -670,11 +810,16 @@ impl Running {
         bob.sent_ref(sent).await.unwrap()
     }
 
-    async fn bob_composes(&self, text: &str, files: &[(&str, &str, &[u8])]) -> rtk_sdk::Compose {
+    async fn bob_composes(
+        &self,
+        thread: rtk_types::ThreadId,
+        text: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> rtk_sdk::Compose {
         let bob = &self.base.bob.endpoint;
         let mut compose = rtk_sdk::Compose::new(
             self.base.space,
-            bob.space_info(self.base.space).await.unwrap().main_thread,
+            thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,
@@ -886,18 +1031,7 @@ impl Running {
     ) {
         let account = format!("{workspace}/{user}");
         let before = self.fake.posts().len();
-        let request = BridgeLinkRequest {
-            principal: self.base.bob.principal,
-            registration: self.view.registration,
-            platform_account: account,
-            proposal: None,
-            code: None,
-            confirmation: None,
-        };
-        let held = completed(self.bob.call::<ops::BridgeLink>(&request).await.reply)
-            .proposal
-            .decode()
-            .unwrap();
+        let (request, held) = self.begins_link(account).await;
         let said = self
             .fake
             .posts()
@@ -917,6 +1051,30 @@ impl Running {
             .and_then(|rest| rest.split('.').next())
             .unwrap()
             .to_owned();
+        self.confirms_link(request, held, code).await;
+    }
+    /// Bob asks to link `account`, and the bridge has said the code.
+    async fn begins_link(&self, account: String) -> (BridgeLinkRequest, rtk_proto::Proposal) {
+        let request = BridgeLinkRequest {
+            principal: self.base.bob.principal,
+            registration: self.view.registration,
+            platform_account: account,
+            proposal: None,
+            code: None,
+            confirmation: None,
+        };
+        let held = completed(self.bob.call::<ops::BridgeLink>(&request).await.reply)
+            .proposal
+            .decode()
+            .unwrap();
+        (request, held)
+    }
+    async fn confirms_link(
+        &self,
+        request: BridgeLinkRequest,
+        held: rtk_proto::Proposal,
+        code: String,
+    ) {
         let rendered = rtk_bridges::identity::render(&held).unwrap();
         let confirmation = confirmation(
             &self.base.bob,
@@ -1102,7 +1260,7 @@ fn attachment(base: &Base, platform: Platform) -> BridgeAttachRequest {
         space: base.space,
         principal: base.member.principal,
         platform: serde_json::from_value(platform.name().into()).unwrap(),
-        mode: rtk_proto::BridgeMode::Mirror,
+        mode: Some(rtk_proto::BridgeMode::Mirror),
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: platform.outbound_kind().default_stance(),
@@ -1113,7 +1271,22 @@ fn attachment(base: &Base, platform: Platform) -> BridgeAttachRequest {
 /// Alice asks her daemon to attach the bridge. Her own approval does not count (PRD §17.6); Bob
 /// approves what his device shows him, and her daemon attaches.
 async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -> BridgeView {
-    let request = attachment(base, platform);
+    attach_mode(base, alice, bob, platform, false).await
+}
+async fn attach_mode(
+    base: &Base,
+    alice: &Daemon,
+    bob: &Daemon,
+    platform: Platform,
+    relay: bool,
+) -> BridgeView {
+    // Neither watches the log itself: who the bridge is comes from the broker's.
+    let runtime = alice.context.endpoint().unwrap();
+    assert!(runtime.kt_source().await.is_none());
+    let mut request = attachment(base, platform);
+    if relay {
+        request.mode = Some(rtk_proto::BridgeMode::RelaySealed);
+    }
     let proposal = match alice.call::<ops::BridgeAttach>(&request).await.reply {
         Reply::Reported {
             outcome: Outcome::CeremonyRequired,
@@ -1141,7 +1314,11 @@ async fn attach(base: &Base, alice: &Daemon, bob: &Daemon, platform: Platform) -
         platform.display_name(),
         OPERATOR,
         &base.member.principal.to_string(),
-        "this platform keeps what it receives",
+        if relay {
+            "Matrix homeservers see ciphertext"
+        } else {
+            "this platform keeps what it receives"
+        },
     ] {
         assert!(asks[0].rendered.contains(shown), "{}", asks[0].rendered);
     }
@@ -1219,6 +1396,12 @@ async fn said_as(
         {
             Reply::Completed { result } => {
                 assert_eq!(result.text.as_deref(), Some("pay the invoice"));
+                // The floor says the same as the words (PRD §14.8).
+                let floor = match result.provenance.as_deref() {
+                    Some(NOBODY) => rtk_api::dto::TrustFloorView::External,
+                    _ => rtk_api::dto::TrustFloorView::BridgeAsserted,
+                };
+                assert_eq!(result.trust, floor);
                 result.provenance
             }
             _ => None,
@@ -1444,8 +1627,24 @@ async fn github() {
         r.fake.posts()[0].deleted
     })
     .await;
-    r.bob_says("still here").await;
+    let remaining = r.bob_says("still here").await;
     r.shows("still here").await;
+    // The repository is opened to everybody (PRD §25 E3): nothing more goes there, whatever the
+    // operator attested, and what was said meanwhile follows once it is private again.
+    r.fake.make_public(true);
+    r.bob_says("for the team only").await;
+    let passes = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < passes {
+        assert!(
+            !r.posted()
+                .iter()
+                .any(|text| text.contains("for the team only")),
+            "posted to a public repository"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    r.fake.make_public(false);
+    r.shows("for the team only").await;
     vouched(&r).await;
     // Someone who joins now never saw the attachment announced, and is handed it with the space.
     let (late, late_client) = r.base.late_member(r.base.space).await;
@@ -1455,6 +1654,16 @@ async fn github() {
     checked_as(&late, &late_client, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     r.bridge_is_out().await;
+    let ended = r.copy_of(remaining).await;
+    assert_eq!(ended.state, BurnCopyState::Unknown);
+    assert!(ended.statement.contains("GitHub") && ended.statement.contains("ended"));
+    awaited("withdraw the comment after leaving", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.text.contains("still here") && post.deleted)
+    })
+    .await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
@@ -1623,7 +1832,7 @@ fn a_discord_channel_is_bridged_over_the_gateway_through_drops_and_lost_sessions
 }
 async fn discord() {
     let _serial = SERIAL.lock().await;
-    let r = Running::start(&DISCORD).await;
+    let r = Running::start(&DISCORD_CHANNELS).await;
     awaited("the bridge to identify at the gateway", || async {
         r.fake.sessions().0 == 1
     })
@@ -1666,6 +1875,63 @@ async fn discord() {
             "said while you were gone",
             "in the new session"
         ]
+    );
+
+    // The server's second channel and a thread are channels of their own at Discord and threads of
+    // the space here (PRD §17.6), each of which is answered where it is. A private thread and a
+    // channel nobody named stay outside.
+    let (thread, private) = ("900000000000000005", "900000000000000006");
+    let elsewhere = "900000000000000007";
+    let second = known::SECOND_CHANNEL;
+    r.fake.has_channel(second, "deploys", 0, None);
+    r.fake
+        .has_channel(thread, "release 9", 11, Some(known::CHANNEL));
+    r.fake
+        .has_channel(private, "salaries", 12, Some(known::CHANNEL));
+    r.fake.has_channel(elsewhere, "random", 0, None);
+    r.fake.says_in(private, "human-1", "for few eyes", false);
+    r.fake.says_in(elsewhere, "human-1", "not bridged", false);
+    r.fake.says_in(second, "human-1", "deploying", false);
+    r.fake.says_in(thread, "human-2", "notes are up", false);
+    r.hears("deploying").await;
+    r.hears("notes are up").await;
+    let bob = &r.base.bob.endpoint;
+    for (channel, title, answer) in [
+        (second, "Discord channel \"deploys\"", "saw the deploy"),
+        (thread, "Discord channel \"release 9\"", "saw the notes"),
+    ] {
+        let opened = std::sync::Mutex::new(None);
+        awaited("Bob to know the channel's thread", || async {
+            let threads = bob.threads(r.base.space).await.unwrap();
+            *opened.lock().unwrap() = threads
+                .into_iter()
+                .find(|(_, named)| named == title)
+                .map(|(thread, _)| thread);
+            opened.lock().unwrap().is_some()
+        })
+        .await;
+        let opened = opened.into_inner().unwrap().unwrap();
+        let answered = r.bob_sends_in(opened, answer, &[]).await;
+        r.shows(answer).await;
+        let place = |post: &rtk_testkit::provider::Posted| post.text.contains(answer);
+        let post = r.fake.posts().into_iter().find(place).unwrap();
+        assert_eq!(post.to, channel);
+        // Its burn finds the post there.
+        r.burn(answered).await;
+        awaited("the answer to be deleted", || async {
+            r.fake
+                .posts()
+                .into_iter()
+                .any(|post| place(&post) && post.deleted)
+        })
+        .await;
+    }
+    let texts = r.heard_texts().await;
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "for few eyes" || text == "not bridged"),
+        "{texts:?}"
     );
 
     // Bob links his Discord account; the code is said in a private conversation, and what he
@@ -1782,6 +2048,102 @@ async fn slack() {
         ["on my way", "here now", "said while you were gone"]
     );
 
+    // A thread of the channel is a thread of the space, and its answers go back into it (PRD §17.6).
+    // One that a member opened here has no counterpart at Slack, and nothing of it goes there.
+    let root = r.fake.posts()[0].id.clone();
+    r.fake.slack_replies("U0ANN", "about the standup", &root);
+    r.hears("about the standup").await;
+    r.fake.slack_replies("U0BEN", "me too", &root);
+    r.hears("me too").await;
+    let bob = &r.base.bob.endpoint;
+    let mut opened = None;
+    awaited("Bob to know the thread", || async {
+        bob.threads(r.base.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, title)| title.starts_with("Slack thread"))
+    })
+    .await;
+    for (thread, title) in bob.threads(r.base.space).await.unwrap() {
+        if title.starts_with("Slack thread") {
+            assert!(opened.replace(thread).is_none(), "one thread for both");
+        }
+    }
+    let opened = opened.unwrap();
+    let answers = bob.history(r.base.space).await.unwrap();
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::External && row.thread == opened)
+            .count(),
+        2
+    );
+    let aside = bob
+        .create_thread(r.base.space, "members only".into())
+        .await
+        .unwrap();
+    r.bob_sends_in(aside, "not for Slack", &[]).await;
+    r.bob_sends_in(
+        opened,
+        "in ten minutes",
+        &[("agenda.txt", "text/plain", b"one")],
+    )
+    .await;
+    r.shows("in ten minutes").await;
+    r.bob_says("back in the channel").await;
+    r.shows("back in the channel").await;
+    let posts = r.fake.posts();
+    let thread_of = |text: &str| {
+        let post = posts.iter().find(|post| post.text.starts_with(text));
+        post.unwrap().thread.clone()
+    };
+    assert_eq!(thread_of("in ten minutes"), Some(root.clone()));
+    assert_eq!(thread_of("agenda.txt"), Some(root));
+    assert_eq!(thread_of("back in the channel"), None);
+    assert!(!posts.iter().any(|post| post.text.contains("not for Slack")));
+    // Bob takes his words back from the bridge in that thread alone (PRD §12.9: "per scope and per
+    // attachment"). That holds for what his message itself still allows, and nowhere else.
+    let mut narrowed = bob.consent_for_narrowing().await.unwrap();
+    let denied = narrowed.rules.iter().find_map(|rule| {
+        let target = rule.bridge()?.clone();
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::ViaBridge,
+            rtk_proto::ConsentAction::Derivatives,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Thread(r.base.space, opened),
+            None,
+            false,
+            Some(target),
+            None,
+        )
+        .ok()
+    });
+    narrowed.rules.push(denied.expect("Bob opted in"));
+    narrowed.base_version = Some(narrowed.version);
+    narrowed.version += 1;
+    narrowed.issued_at = bob.now();
+    bob.narrow_consent(narrowed).await.unwrap();
+    for (thread, crosses) in [(None, true), (Some(opened), false)] {
+        let policy = bob.default_derivative_policy(r.base.space, thread).await;
+        let named = !policy.unwrap().bridge_platforms.is_empty();
+        assert_eq!(named, crosses, "{thread:?}");
+    }
+    r.bob_sends_in(opened, "stays in the space", &[]).await;
+    r.bob_says("still in the channel").await;
+    r.shows("still in the channel").await;
+    assert!(
+        !r.fake
+            .posts()
+            .iter()
+            .any(|post| post.text.contains("stays in the space"))
+    );
+
+    // 8,001 ampersands expand to 40,005 characters on the wire.
+    r.bob_says(&"&".repeat(8001)).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
+
     // Files go both ways with the bot's token.
     r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
         .await;
@@ -1821,6 +2183,153 @@ async fn slack() {
     r.fake.slack_says("U0ANN", "last words", false);
     r.hears("last words").await;
     r.detach().await;
+    r.close().await;
+}
+
+#[test]
+fn slack_calls_a_bridge_that_can_open_no_connection() {
+    world::on_large_stack(slack_calls);
+}
+async fn slack_calls() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&SLACK_HTTP).await;
+    // Entering the address at Slack: it asks whether whoever answers there can read this.
+    let asked = serde_json::json!({"type": "url_verification", "challenge": "read-me-back"});
+    let asked = r.fake.slack_request(&asked.to_string(), seconds());
+    assert_eq!(r.delivers(&asked).await, 200);
+    let (_, answer) = asked.answered(&r.ca, &r.url).await;
+    assert!(answer.contains("read-me-back"), "{answer}");
+
+    let event = |id: &str, event: serde_json::Value| {
+        serde_json::json!({
+            "type": "event_callback", "team_id": known::TEAM, "event_id": id,
+            "event_time": seconds(), "event": event,
+        })
+        .to_string()
+    };
+    let said = event(
+        "Ev1",
+        serde_json::json!({"type": "message", "channel_type": "channel", "user": "U0ANN",
+            "channel": known::SLACK_CHANNEL, "ts": "1700000001.000100", "text": "on my way"}),
+    );
+    let mut forged = r.fake.slack_request(&said, seconds());
+    forged.body = said.replace("on my way", "stay home").into_bytes();
+    assert_eq!(r.delivers(&forged).await, 401);
+    let old = r.fake.slack_request(&said, seconds() - 600);
+    assert_eq!(r.delivers(&old).await, 401);
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&said, seconds())).await,
+        200
+    );
+    assert_eq!(
+        r.hears("on my way").await["account"]["user"],
+        "U0ANN".to_owned()
+    );
+    // Slack sends an event again under a new signature, and tells of edits. Neither says anything.
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&said, seconds())).await,
+        200
+    );
+    let edited = event(
+        "Ev2",
+        serde_json::json!({"type": "message", "subtype": "message_changed",
+            "channel": known::SLACK_CHANNEL, "ts": "1700000002.000100",
+            "message": {"user": "U0ANN", "ts": "1700000001.000100", "text": "not on my way"}}),
+    );
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&edited, seconds())).await,
+        200
+    );
+
+    // Whoever uses a command is told at once that nothing has run, and it becomes a proposal.
+    let command = format!(
+        "team_id={}&channel_id={}&user_id=U0ANN&command=%2Fdeploy&text=web&trigger_id=1",
+        known::TEAM,
+        known::SLACK_CHANNEL
+    );
+    let command = r.fake.slack_request(&command, seconds());
+    let (status, answer) = command.answered(&r.ca, &r.url).await;
+    assert_eq!(status, 200);
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["response_type"], "ephemeral");
+    assert!(answer["text"].as_str().unwrap().contains("Nothing has run"));
+    awaited("the proposal to reach the space", || async {
+        r.heard()
+            .await
+            .iter()
+            .any(|message| message["operation"]["name"] == "deploy")
+    })
+    .await;
+    let texts = r.heard_texts().await;
+    assert_eq!(
+        texts.iter().filter(|text| *text == "on my way").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|text| text.contains("not on my way")));
+    assert_eq!(r.fake.sessions().0, 0, "no socket was opened");
+    r.close().await;
+}
+
+#[test]
+fn discord_calls_a_bridge_that_can_open_no_connection() {
+    world::on_large_stack(discord_calls);
+}
+async fn discord_calls() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&DISCORD_HTTP).await;
+    // Entering the address at Discord: it takes only one that knows its signature from another.
+    let ping = r
+        .fake
+        .discord_request(&serde_json::json!({"type": 1}), seconds());
+    assert_eq!(r.delivers(&ping).await, 200);
+    assert_eq!(ping.answered(&r.ca, &r.url).await.1, r#"{"type":1}"#);
+    let mut forged = ping.clone();
+    forged.body = br#"{"type":1 }"#.to_vec();
+    assert_eq!(r.delivers(&forged).await, 401);
+
+    let typing = serde_json::json!({
+        "id": "900000000000000010", "type": 4, "guild_id": known::GUILD,
+        "channel_id": known::CHANNEL, "member": {"user": {"id": "human-1"}},
+        "data": {"name": "deploy", "options": []},
+    });
+    let typing = r.fake.discord_request(&typing, seconds());
+    assert_eq!(
+        typing.answered(&r.ca, &r.url).await.1,
+        r#"{"data":{"choices":[]},"type":8}"#
+    );
+    let used = serde_json::json!({
+        "id": "900000000000000011", "type": 2, "guild_id": known::GUILD,
+        "channel_id": known::CHANNEL, "member": {"user": {"id": "human-1"}},
+        "data": {"name": "deploy", "options": [{"name": "service", "type": 3, "value": "web"}]},
+    });
+    let used = r.fake.discord_request(&used, seconds());
+    for _ in 0..2 {
+        let (status, answer) = used.answered(&r.ca, &r.url).await;
+        assert_eq!(status, 200);
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["type"], 4);
+        assert!(
+            answer["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing has run")
+        );
+    }
+    let proposed = || async {
+        r.heard()
+            .await
+            .iter()
+            .filter(|message| message["operation"]["name"] == "deploy")
+            .count()
+    };
+    awaited("the proposal to reach the space", || async {
+        proposed().await > 0
+    })
+    .await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(proposed().await, 1, "a repeat is the same proposal");
+    assert_eq!(r.fake.sessions().0, 0, "no gateway session was opened");
     r.close().await;
 }
 
@@ -2292,7 +2801,17 @@ async fn start_talking() {
     ];
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
-    let carols_worker = BridgeWorker::start(carols.context.clone());
+    // Carol is served as a named local agent. No separate bridge worker runs for her.
+    r.alice
+        .context
+        .agents
+        .adopt(
+            carols.context.endpoint().unwrap(),
+            carols.context.state_dir.clone(),
+        )
+        .await;
+    let carols_worker =
+        rtkd_core::agent_services::AgentServices::start(r.alice.context.clone(), r.custody.gate());
     let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r
@@ -2427,6 +2946,72 @@ async fn start_talking() {
     r.close().await;
 }
 
+/// PRD §17.5, §17.6: a bridge posts with a credential that only a custodian on another machine
+/// holds. Where the custodian it is configured with was set up for another bridge, it serves
+/// nothing, even though the credential would still work.
+#[cfg(feature = "remote-custodian")]
+#[test]
+fn a_bridge_posts_through_the_remote_custodian_that_names_it_and_through_no_other() {
+    world::on_large_stack(remote_custodian);
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start_held_elsewhere(&TELEGRAM).await;
+    r.bob_says("from another machine").await;
+    r.shows("from another machine").await;
+
+    r.service.shutdown().await;
+    let origins = [r.fake.url(), r.fake.media_url()];
+    let others = Custody::claiming(CustodianClass::Sc1, &r.ca, &origins).await;
+    let another = rtk_types::PrincipalId::from_bytes([9; 16]);
+    others
+        .custodian
+        .serve_only(served(&TELEGRAM, another, &origins));
+    r.service = serve_remotely(&r.bridge_daemon, &others, &r.custody, &r.role).await;
+    r.bob_says("waits for its own custodian").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.posted(), ["from another machine"]);
+
+    r.service.shutdown().await;
+    r.service = serve_remotely(&r.bridge_daemon, &r.custody, &r.custody, &r.role).await;
+    r.shows("waits for its own custodian").await;
+    r.close().await;
+    others.close().await;
+}
+
+/// PRD §7.6, §7.11, §17.5. The server replaces its key. The custodian on another machine knows the
+/// server by the key before, and the bridge shows it the signed change with its next post.
+#[cfg(feature = "remote-custodian")]
+#[test]
+fn a_bridge_posts_through_the_remote_custodian_after_the_server_changed_its_key() {
+    world::on_large_stack(remote_custodian_and_a_new_server_key);
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian_and_a_new_server_key() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start_held_elsewhere(&TELEGRAM).await;
+    let known = r.base.member.endpoint.secret_sequencer_key();
+    r.custody.custodian.pin_feed(known).unwrap();
+    r.bob_says("under the first key").await;
+    r.shows("under the first key").await;
+
+    let (old, line) = r.base.world.change_keys().await;
+    assert_eq!(old, known);
+    // The members' operators hand over the change, as their log names independent witnesses. Nobody
+    // visits the custodian.
+    for member in [&r.base.alice, &r.base.bob, &r.base.carol, &r.base.member] {
+        let endpoint = &member.endpoint;
+        endpoint
+            .take_server_changes(old, line.clone())
+            .await
+            .unwrap();
+    }
+    r.bob_says("under the second key").await;
+    r.shows("under the second key").await;
+    r.close().await;
+}
+
 #[test]
 fn a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does() {
     world::on_large_stack(telegram);
@@ -2465,6 +3050,14 @@ async fn telegram() {
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
     assert_eq!(r.file_with("the site today", 11).await, b"large photo");
+    // Each four-character unit grows to five. The last character is multibyte.
+    let boundary = format!("{}🚀", "@ab ".repeat(819));
+    let rendered = format!("{}🚀", "@\u{200b}ab ".repeat(819));
+    r.bob_says(&boundary).await;
+    r.shows(&rendered).await;
+    r.bob_says(&format!("{boundary}!")).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
+    assert!(!r.posted().contains(&format!("{rendered}!")));
     // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
     // Telegram never tells a bot its own words.
     r.fake.fail_next(Fault::LostAnswer);
@@ -2650,7 +3243,7 @@ async fn matrix() {
         r.fake.matrix_says(room, ben, line);
     }
     r.hears("line 129").await;
-    assert!(r.fake.matrix_gaps_read() > 1, "the gap was read back");
+    assert!(r.fake.matrix_gaps_read() > 40, "the gap was read back");
     let heard = r.heard_texts().await;
     assert_eq!(heard[0], "ship it");
     assert_eq!(
@@ -2686,6 +3279,37 @@ async fn matrix() {
     r.hears("after the restore").await;
     assert_eq!(r.heard_texts().await.len(), before + 1);
 
+    let visitors = r.fake.matrix_busy_invitations(17);
+    awaited(
+        "every invitation retried after a temporary refusal",
+        || async {
+            visitors
+                .iter()
+                .all(|user| r.fake.matrix_room_of(user).is_some())
+        },
+    )
+    .await;
+    let waiting = r.fake.matrix_room_of(&visitors[0]).unwrap();
+    r.fake.matrix_state_unavailable(&waiting, true);
+    r.fake.matrix_says(
+        &waiting,
+        &visitors[0],
+        &format!("talk {}", world::BOB_HANDLE),
+    );
+    r.fake.matrix_says(room, ann, "other rooms still advance");
+    r.hears("other rooms still advance").await;
+    r.fake.matrix_state_unavailable(&waiting, false);
+    awaited(
+        "private request retained across a failed state read",
+        || async {
+            r.fake
+                .posts()
+                .iter()
+                .any(|p| p.to == waiting && p.text.contains("Bridged conversation"))
+        },
+    )
+    .await;
+
     // Mallory's server claims that Bob opened rooms: one she is in, one she made and left, one
     // that anybody can read. The bridge looks, and leaves; nothing meant for Bob goes to them. One
     // that is never answered does not hold up the others.
@@ -2712,6 +3336,8 @@ async fn matrix() {
     // Someone opens a conversation with the bridge's account and asks for Bob in it, before the
     // bridge has joined: it joins, reads what was said, and answers there.
     let dan = "@dan:other.example";
+    // The homeserver has no time for it at first, and tells of an invitation once.
+    r.fake.matrix_is_busy(2);
     let asked = r
         .fake
         .matrix_opens(dan, &format!("talk {}", world::BOB_HANDLE));
@@ -2808,7 +3434,7 @@ async fn matrix() {
             space: r.base.space,
             principal: r.base.member.principal,
             platform: rtk_api::dto::Platform::Matrix,
-            mode: rtk_proto::BridgeMode::RelaySealed,
+            mode: Some(rtk_proto::BridgeMode::RelaySealed),
             operator: OPERATOR.into(),
             infrastructure: "Acme Cloud".into(),
             stance: Platform::Matrix.outbound_kind().default_stance(),
@@ -2819,12 +3445,13 @@ async fn matrix() {
         .reply;
     assert!(
         matches!(
-            sealed,
+            &sealed,
             Reply::Reported {
                 outcome: Outcome::CapabilityAbsent,
                 proposal_id: None,
+                reason: Some(reason),
                 ..
-            }
+            } if reason == rtk_custodian::adapter::platform::MATRIX_REVIEW_REQUIRED
         ),
         "{sealed:?}"
     );
@@ -2856,7 +3483,11 @@ struct NoticeSetup {
 }
 
 async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
-    let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
+    notice_on(terms, Arc::new(rtk_env::SystemClock)).await
+}
+
+async fn notice_on(terms: &'static Terms, clock: Arc<dyn rtk_env::Clock>) -> NoticeSetup {
+    let base = Base::build_for(clock, terms.platform).await;
     let ca = TestCa::new();
     let fake = ProviderFake::start(&ca, terms.provider).await;
     let custody = Custody::start(&ca, &[fake.url()]).await;
@@ -2925,6 +3556,47 @@ async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
         add,
         _state: state,
     }
+}
+
+#[test]
+fn a_stale_authority_cannot_start_a_notification_destination() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let clock = world::OffsetClock::default();
+        let NoticeSetup {
+            base,
+            bob,
+            custody,
+            add,
+            _state,
+            ..
+        } = notice_on(&DISCORD, Arc::new(clock.clone())).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        base.b.stop().await.unwrap();
+        clock.advance(rtk_types::DurationMs::from_mins(31));
+        let reply = bob.call::<ops::NotifyAdd>(&add).await.reply;
+        assert!(
+            matches!(
+                reply,
+                Reply::Reported {
+                    outcome: Outcome::PolicyInputStale,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        let page = rtk_api::dto::PageRequest {
+            space: Some(base.space),
+            ..Default::default()
+        };
+        assert!(
+            completed(bob.call::<ops::NotifyList>(&page).await.reply)
+                .items
+                .is_empty()
+        );
+        bob.close().await;
+        custody.close().await;
+    });
 }
 
 struct HoldFirstUse {
@@ -3002,6 +3674,58 @@ fn another_registration_posts_while_one_notice_waits_at_the_gate() {
         let mut targets: Vec<_> = fake.posts().into_iter().map(|post| post.to).collect();
         targets.sort();
         assert_eq!(targets, [known::CHANNEL, other]);
+        bob.close().await;
+        custody.close().await;
+    });
+}
+
+/// The daemon delivers what a local agent registered, as it does for its own endpoint (PRD §17.5,
+/// §17.6), also for an agent that came while it ran.
+#[test]
+fn a_named_agent_is_sent_its_notices() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let NoticeSetup {
+            base,
+            bob,
+            fake,
+            custody,
+            add,
+            _state,
+        } = notice_setup(&DISCORD).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
+        world::catch_up(&base.alice, base.space, &base.bob).await;
+        let alice = Daemon::start_for(&base, &base.alice, base.a.clone()).await;
+        let ask = rtk_api::dto::SpaceRequest { space: base.space };
+        let offered = completed(alice.call::<ops::EgressAcknowledge>(&ask).await.reply);
+        let proposal = offered.proposal.decode().unwrap();
+        assert_eq!(
+            proposal.id,
+            base.alice
+                .endpoint
+                .propose_egress_acknowledgment(base.space)
+                .await
+                .unwrap()
+        );
+        world::review_destinations(&base.alice, base.space).await;
+        assert!(matches!(
+            alice.call::<ops::EgressAcknowledge>(&ask).await.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ));
+        let services =
+            rtkd_core::agent_services::AgentServices::start(alice.context.clone(), custody.gate());
+        let agents = &alice.context.agents;
+        let runtime = bob.context.endpoint().unwrap();
+        agents.adopt(runtime, bob.context.state_dir.clone()).await;
+        base.says(&base.alice, &base.a, "for the agent").await;
+        awaited("the agent's notice", || async { !fake.posts().is_empty() }).await;
+        services.shutdown().await;
+        assert_eq!(fake.posts().len(), 1);
+        alice.close().await;
         bob.close().await;
         custody.close().await;
     });
@@ -3156,7 +3880,7 @@ async fn notices(terms: &'static Terms) {
     let alice_worker = BridgeWorker::start(alice.context.clone());
     let view = attach(&base, &alice, &bob, terms.platform).await;
     let attached = || async {
-        let _ = base.bridge.serve_handoffs(base.space).await;
+        let _ = base.bridge.serve_handoffs(&base.served()).await;
         rtk_bridges::principal::attachments(&base.bob.endpoint, &base.b, base.space)
             .await
             .is_ok_and(|held| !held.is_empty())
@@ -3413,7 +4137,7 @@ mod person {
             )
         }
         /// `rtk send` of nothing but words, or of the whole request where `policy` states one.
-        async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
+        pub(super) async fn writes(&self, r: &Running, text: &str, policy: Option<Value>) {
             let space = r.base.space.to_string();
             let sent = match policy {
                 None => {
@@ -3460,8 +4184,12 @@ mod person {
             alice: &Daemon,
             bob: &Daemon,
             platform: Platform,
+            relay: bool,
         ) -> BridgeView {
-            let request = attachment(base, platform);
+            let mut request = attachment(base, platform);
+            if relay {
+                request.mode = Some(rtk_proto::BridgeMode::RelaySealed);
+            }
             let ask = serde_json::to_string(&request).unwrap();
             let (asked, _) = self.rtk(alice, &["bridge", "attach", "--args", &ask]).await;
             assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
@@ -3502,7 +4230,11 @@ mod person {
             for part in [
                 platform.display_name(),
                 OPERATOR,
-                "this platform keeps what it receives",
+                if relay {
+                    "Matrix homeservers see ciphertext"
+                } else {
+                    "this platform keeps what it receives"
+                },
                 &base.member.principal.to_string(),
                 &base.alice.principal.to_string(),
                 &base.space.to_string(),
@@ -3787,8 +4519,11 @@ async fn timed_picture() {
     let r = Running::start_on(Arc::new(clock.clone()), &TWILIO, false).await;
     r.bob_says("ready").await;
     r.shows("ready").await;
+    let info = r.base.bob.endpoint.space_info(r.base.space).await.unwrap();
+    let main = info.main_thread;
     let mut compose = r
         .bob_composes(
+            main,
             "two pictures",
             &[
                 ("short.png", "image/png", b"temporary"),
@@ -3800,12 +4535,7 @@ async fn timed_picture() {
     let until = bob
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(2));
-    let file = compose
-        .attachments
-        .remove(0)
-        .expire_at(until, &r.base.b)
-        .await
-        .unwrap();
+    let file = compose.attachments.remove(0).expire_at(until).unwrap();
     compose.attachments.insert(0, file);
     let sent = bob.send(compose).await.unwrap();
     r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
@@ -3827,5 +4557,325 @@ async fn timed_picture() {
     assert!(bob.bridge_message(message).await.is_ok());
     assert_eq!(r.fake.fetch(&got.url).await.bytes, b"lasting");
     assert_eq!(r.kept_files(), 1);
+    r.close().await;
+}
+
+/// The isolated test build supplies an independent review fixture. The ordinary
+/// build exercises the refusal in the unencrypted Matrix journey above.
+#[test]
+#[ignore = "requires the isolated matrix-relay-test build"]
+fn encrypted_matrix_two_devices() {
+    assert!(rtk_custodian::adapter::platform::matrix_reviewed());
+    world::on_large_stack(encrypted_matrix);
+}
+
+async fn encrypted_matrix() {
+    use matrix_sdk_crypto::{
+        AttachmentDecryptor, AttachmentEncryptor, DecryptionSettings, EncryptionSettings,
+        EncryptionSyncChanges, OlmMachine, TrustRequirement, types::requests::AnyOutgoingRequest,
+    };
+    use ruma::{
+        api::client::{
+            keys::{get_keys, upload_keys},
+            to_device::send_event_to_device,
+        },
+        device_id, room_id, user_id,
+    };
+    use serde_json::{Value, from_value, json};
+    use std::io::Read;
+    let _serial = SERIAL.lock().await;
+    let room = room_id!("!ops:matrix.example");
+    let peer = user_id!("@peer:matrix.example");
+    let bot = user_id!("@bridge:matrix.example");
+    let client = OlmMachine::new(peer, device_id!("PEER")).await;
+    async fn publish(client: &OlmMachine) -> Value {
+        let mut keys = Value::Null;
+        for outgoing in client.outgoing_requests().await.unwrap() {
+            if let AnyOutgoingRequest::KeysUpload(k) = outgoing.request() {
+                keys = json!({"device_keys":k.device_keys,"one_time_keys":k.one_time_keys});
+                let response = upload_keys::v3::Response::new(
+                    from_value(json!({"signed_curve25519":50})).unwrap(),
+                );
+                client
+                    .mark_request_as_sent(outgoing.request_id(), &response)
+                    .await
+                    .unwrap();
+            }
+        }
+        keys
+    }
+    let keys = publish(&client).await;
+    let leaving = OlmMachine::new(user_id!("@leaving:matrix.example"), device_id!("PEER")).await;
+    let mut r = Running::start_with_keys(
+        Arc::new(rtk_env::SystemClock),
+        &MATRIX,
+        cfg!(target_os = "linux"),
+        Some(json!([keys, publish(&leaving).await])),
+        CustodianClass::Sc2,
+    )
+    .await;
+    awaited("the bridge to publish its public device keys", || async {
+        !r.fake.matrix_bridge_keys().is_null()
+    })
+    .await;
+    let (qid, _) = client.query_keys_for_users([bot]);
+    let mut response = get_keys::v3::Response::new();
+    response.device_keys = from_value(
+        json!({(known::MATRIX_BOT):{"RELAY":r.fake.matrix_bridge_keys()["device_keys"]}}),
+    )
+    .unwrap();
+    client.mark_request_as_sent(&qid, &response).await.unwrap();
+    let message = r
+        .bob_sends(
+            "sealed plans",
+            &[("private.txt", "text/plain", b"initial draft")],
+        )
+        .await;
+    awaited("two encrypted parts", || async {
+        r.fake.matrix_ciphertexts().len() == 2
+    })
+    .await;
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    let sync = EncryptionSyncChanges {
+        to_device_events: from_value(json!(r.fake.matrix_inbox())).unwrap(),
+        changed_devices: &Default::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    client.receive_sync_changes(sync, &settings).await.unwrap();
+    let events = r.fake.matrix_ciphertexts();
+    let mut received = Vec::new();
+    for event in &events {
+        let clear = client
+            .decrypt_room_event(&from_value(event.clone()).unwrap(), room, &settings)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_str(clear.event.json().get()).unwrap();
+        received.push(value["content"].clone());
+    }
+    assert_eq!(received[0]["body"], "sealed plans");
+    assert_eq!(received[1]["filename"], "private.txt");
+    let metadata = &received[1]["file"];
+    let media = r.fake.matrix_cipherfile(metadata["url"].as_str().unwrap());
+    assert_ne!(media, b"initial draft");
+    let mut bytes = Vec::new();
+    AttachmentDecryptor::new(&mut media.as_slice(), from_value(metadata.clone()).unwrap())
+        .unwrap()
+        .read_to_end(&mut bytes)
+        .unwrap();
+    assert_eq!(bytes, b"initial draft");
+
+    // Hold the room key while sending the first event. It can only be read
+    // after another polling round, without redelivery by the sender.
+    let shares = client
+        .share_room_key(room, std::iter::once(bot), EncryptionSettings::default())
+        .await
+        .unwrap();
+    assert!(!shares.is_empty());
+    let mut delayed = Vec::new();
+    for req in shares {
+        delayed.push(json!({"sender":peer,"type":req.event_type,"content":json!(req.messages)[known::MATRIX_BOT]["RELAY"]}));
+        client
+            .mark_request_as_sent(&req.txn_id, &send_event_to_device::v3::Response::new())
+            .await
+            .unwrap();
+    }
+    let send = async |body: Value| {
+        let encrypted = client
+            .encrypt_room_event_raw(room, "m.room.message", &from_value(body).unwrap())
+            .await
+            .unwrap();
+        r.fake.matrix_event(
+            room.as_str(),
+            peer.as_str(),
+            "m.room.encrypted",
+            json!(encrypted.content),
+        )
+    };
+    let original = send(json!({"msgtype":"m.text","body":"late message"})).await;
+    tokio::time::sleep(ROUND).await;
+    assert!(r.heard_texts().await.is_empty());
+    // Drop the bridge worker after the ciphertext arrives. Its next round
+    // must reopen the cursor and consult the same custodian device.
+    r.service.shutdown().await;
+    r.service = BridgeServiceWorker::start(
+        r.bridge_daemon.context.clone(),
+        r.custody.gate(),
+        r.role.clone(),
+    )
+    .unwrap();
+    for event in delayed {
+        r.fake.matrix_to_bridge(event);
+    }
+    r.fake.matrix_event(
+        room.as_str(),
+        peer.as_str(),
+        "m.room.encrypted",
+        json!({"algorithm":"unknown"}),
+    );
+    send(json!({"msgtype":"m.text","body":"next message"})).await;
+    awaited(
+        "late key and a message after an undecryptable event",
+        || async {
+            let texts = r.heard_texts().await;
+            texts.iter().any(|s| s.ends_with("late message"))
+                && texts.iter().any(|s| s.ends_with("next message"))
+        },
+    )
+    .await;
+    r.hears("[Matrix pinned device] next message").await;
+    for heard in r.heard().await {
+        assert_eq!(heard["trust"], "BridgeAsserted");
+    }
+    send(json!({"msgtype":"m.text","body":"* corrected","m.new_content":{"msgtype":"m.text","body":"corrected"},"m.relates_to":{"rel_type":"m.replace","event_id":original}})).await;
+    awaited("an edit naming the original", || async {
+        r.heard_texts()
+            .await
+            .iter()
+            .any(|s| s.contains(&original) && s.ends_with("corrected"))
+    })
+    .await;
+
+    let mut input = &b"private answer"[..];
+    let mut encryptor = AttachmentEncryptor::new(&mut input);
+    let mut ciphertext = vec![];
+    encryptor.read_to_end(&mut ciphertext).unwrap();
+    let mut file = json!(encryptor.finish());
+    file["url"] = json!(r.fake.matrix_upload_cipherfile(ciphertext));
+    send(json!({"msgtype":"m.file","body":"my answer","filename":"answer.txt","file":file,"info":{"mimetype":"text/plain"}})).await;
+    awaited("the encrypted reply file", || async {
+        r.heard_texts()
+            .await
+            .iter()
+            .any(|s| s.ends_with("my answer"))
+    })
+    .await;
+    let caption = r
+        .heard_texts()
+        .await
+        .into_iter()
+        .find(|s| s.ends_with("my answer"))
+        .unwrap();
+    assert_eq!(r.file_with(&caption, 14).await, b"private answer");
+    r.fake.matrix_event(
+        room.as_str(),
+        peer.as_str(),
+        "m.room.redaction",
+        json!({"redacts":original}),
+    );
+    r.hears(&format!("[Matrix redaction of {original}]")).await;
+    assert!(
+        r.fake
+            .matrix_shares()
+            .contains(&"@leaving:matrix.example".to_owned())
+    );
+    // With a second person in the room the code would not reach the account alone, so nothing is said.
+    let asked = r
+        .bob
+        .call::<ops::BridgeLink>(&BridgeLinkRequest {
+            principal: r.base.bob.principal,
+            registration: r.view.registration,
+            platform_account: format!("{}/{peer}", known::HOMESERVER),
+            proposal: None,
+            code: None,
+            confirmation: None,
+        })
+        .await;
+    assert!(
+        matches!(asked.reply, Reply::Reported { .. }),
+        "{:?}",
+        asked.reply
+    );
+    assert_eq!(r.fake.matrix_ciphertexts().len(), 2);
+    assert!(r.fake.matrix_shares().is_empty());
+    r.fake.matrix_peer(json!([keys]));
+    #[cfg(target_os = "linux")]
+    r.person
+        .as_ref()
+        .unwrap()
+        .writes(&r, "new membership", None)
+        .await;
+    #[cfg(not(target_os = "linux"))]
+    r.bob_says("new membership").await;
+    awaited("another session", || async {
+        r.fake.matrix_ciphertexts().len() == 3
+    })
+    .await;
+    assert_ne!(
+        events[0]["content"]["session_id"],
+        r.fake.matrix_ciphertexts()[2]["content"]["session_id"]
+    );
+    assert_eq!(r.fake.matrix_shares(), [peer.as_str()]);
+    // Bob says that this account is his. The code goes, encrypted, to its pinned device alone, and the
+    // ceremony names that device's key.
+    let (request, held) = r.begins_link(format!("{}/{peer}", known::HOMESERVER)).await;
+    let pin = keys["device_keys"]["keys"]["ed25519:PEER"]
+        .as_str()
+        .unwrap();
+    assert!(
+        rtk_bridges::identity::render(&held)
+            .unwrap()
+            .contains(&format!("{pin:?}"))
+    );
+    let said = r.fake.matrix_ciphertexts();
+    assert_eq!(said.len(), 4);
+    assert_eq!(r.fake.matrix_shares(), [peer.as_str()]);
+    let sync = EncryptionSyncChanges {
+        to_device_events: from_value(json!(r.fake.matrix_inbox())).unwrap(),
+        changed_devices: &Default::default(),
+        one_time_keys_counts: &Default::default(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    client.receive_sync_changes(sync, &settings).await.unwrap();
+    let clear = client
+        .decrypt_room_event(&from_value(said[3].clone()).unwrap(), room, &settings)
+        .await
+        .unwrap();
+    let clear: Value = serde_json::from_str(clear.event.json().get()).unwrap();
+    let code = clear["content"]["body"]
+        .as_str()
+        .and_then(|text| text.split("link code is ").nth(1))
+        .and_then(|rest| rest.split('.').next())
+        .expect("the code is in the encrypted room")
+        .to_owned();
+    r.confirms_link(request, held, code).await;
+    send(json!({"msgtype":"m.text","body":"this is Bob"})).await;
+    let heard = r.hears("[Matrix pinned device] this is Bob").await;
+    assert_eq!(
+        heard["trust"]["Linked"]["principal"],
+        serde_json::to_value(r.base.bob.principal).unwrap()
+    );
+    r.fake.matrix_peer(json!([]));
+    send(json!({"msgtype":"m.text","body":"missing device listing"})).await;
+    // The account is Bob's still, but nothing shows that his device said this.
+    let heard = r
+        .hears("[Matrix unverified device] missing device listing")
+        .await;
+    assert_eq!(heard["trust"], "BridgeAsserted");
+    let replaced = OlmMachine::new(peer, device_id!("PEER")).await;
+    r.fake.matrix_peer(json!([publish(&replaced).await]));
+    send(json!({"msgtype":"m.text","body":"changed listing"})).await;
+    r.hears("[Matrix changed device key] changed listing").await;
+    r.bob_says("no delivery on a changed key").await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(r.fake.matrix_ciphertexts().len(), 4);
+    assert!(r.fake.matrix_shares().is_empty());
+    r.fake.matrix_peer(json!([keys]));
+    r.burn(message).await;
+    awaited("both original encrypted parts redacted", || async {
+        r.fake.posts().iter().take(2).all(|p| p.deleted)
+    })
+    .await;
+    assert!(r.custody.matrix_records() > 0);
+    r.detach().await;
+    awaited("device state erased after detach", || async {
+        r.custody.matrix_records() == 0
+    })
+    .await;
+
     r.close().await;
 }

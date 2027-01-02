@@ -162,8 +162,23 @@ pub async fn with_primary<P: PrimaryStore + JournalApplier + Clone + 'static>(
     primary: P,
     clock: Arc<dyn rtk_env::Clock>,
 ) -> World<P> {
+    with_limits(pki, alice, dir, primary, clock, Default::default()).await
+}
+
+pub async fn with_limits<P: PrimaryStore + JournalApplier + Clone + 'static>(
+    pki: crate::common::Pki,
+    alice: Member,
+    dir: tempfile::TempDir,
+    primary: P,
+    clock: Arc<dyn rtk_env::Clock>,
+    limits: rtk_broker::config::Limits,
+) -> World<P> {
     let ca = TestCa::new();
-    let broker = start(&pki, &dir, primary.clone(), &ca, clock).await;
+    let broker = builder(&pki, &dir, primary.clone(), &ca, clock)
+        .limits(limits)
+        .start()
+        .await
+        .unwrap();
     attach(pki, alice, dir, primary, ca, broker).await
 }
 
@@ -219,9 +234,16 @@ pub async fn bare_space<P>(world: &World<P>) -> SpaceId {
 }
 
 pub async fn bare_space_of<P>(world: &World<P>, template: SpaceTemplate) -> SpaceId {
+    bare_space_from(world, world.pki.template(template)).await
+}
+
+pub async fn bare_space_from<P>(
+    world: &World<P>,
+    template: rtk_policy::TemplateDocument,
+) -> SpaceId {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
-        .create_space(world.pki.template(template), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     endpoint.publish_space(&world.client, space).await.unwrap();
@@ -307,11 +329,17 @@ pub async fn second_member<P: PrimaryStore + JournalApplier + Clone + 'static>(
 /// Give `member` the role that creates links at L1: no member may by default (§13.8).
 pub async fn let_create_links(world: &World, space: SpaceId, member: &Member) {
     let rights = ["link:create:L1", "declassify", "request:root"];
-    give_role(world, space, member, &rights).await;
+    let given = give_role(world, space, member, &rights).await;
+    align(world, space, given).await;
 }
 
-/// Alice gives `member` a role with `rights` in `space`.
-pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &[&str]) {
+/// Alice gives `member` a role with `rights` in `space`. The position it took effect at.
+pub async fn give_role(
+    world: &World,
+    space: SpaceId,
+    member: &Member,
+    rights: &[&str],
+) -> rtk_types::Seq {
     let role = rtk_sdk::RoleWrite {
         role: "helpers".into(),
         expected: rtk_types::Generation(0),
@@ -332,7 +360,19 @@ pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &
         .write_role(space, role, rtk_sdk::RoleMutation::Create)
         .await
         .unwrap();
-    world.client.wait_accepted(id, WAIT).await.unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap()
+}
+
+/// Tell the broker what the role changed at `changed` confers, as the daemon does: until then it lets
+/// nobody do what it knows no right of.
+pub async fn align(world: &World, space: SpaceId, changed: rtk_types::Seq) {
+    let alice = &world.alice.endpoint;
+    crate::common::eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= changed
+    })
+    .await;
+    let aligned = alice.align_broker_rights(&world.client, space).await;
+    aligned.unwrap();
 }
 
 /// A session of `other`, which is another device of `member`'s.

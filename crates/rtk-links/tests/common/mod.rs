@@ -94,7 +94,6 @@ pub fn authority() -> CreationAuthority {
         ceiling_at: None,
         locked: false,
         gateway_accepted: true,
-        approval_required: false,
         approved_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap()),
         confirmed_scope: Some(rtk_proto::ApprovalScope::Resolved(vec![]).digest().unwrap()),
     }
@@ -145,6 +144,7 @@ pub fn history() -> LabelHistory {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
+        profile: Default::default(),
     };
     let mut h = LabelHistory::new();
     h.advance(
@@ -254,9 +254,18 @@ pub fn authority_for(spec: &CreateSpec) -> CreationAuthority {
         .collect();
     scope.sort();
     let digest = rtk_proto::ApprovalScope::Resolved(scope).digest().unwrap();
+    let confirmed_scope = resolve(
+        spec.clone(),
+        &authority(),
+        NOW,
+        &registry(),
+        &Default::default(),
+    )
+    .ok()
+    .and_then(|plan| plan.declaration().confirmation_scope().ok());
     CreationAuthority {
         approved_scope: Some(digest),
-        confirmed_scope: Some(digest),
+        confirmed_scope,
         ..authority()
     }
 }

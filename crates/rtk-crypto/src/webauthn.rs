@@ -26,6 +26,12 @@
 
 use crate::CryptoError;
 
+/// Whom the credentials that Ratatoskr's own programs make on a security key are for. It is no
+/// domain name anybody can hold, so no web site can ask a key for a signature under it.
+pub const SECURITY_KEY_PARTY: &str = "ratatoskr.controller";
+/// The origin those programs name in the client data.
+pub const SECURITY_KEY_ORIGIN: &str = "https://ratatoskr.controller";
+
 /// The canonical CTAP2 encoding of an ES256 COSE key (RFC 9053 EC2, P-256, alg -7): a map of
 /// `kty: 2, alg: -7, crv: 1, x: <32 bytes>, y: <32 bytes>` in this key order.
 const ES256_PREFIX: [u8; 10] = [0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];

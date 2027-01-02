@@ -174,6 +174,7 @@ impl Fixture {
         self.origin.install(
             reg.challenge(
                 &key,
+                None,
                 &mut rtk_crypto::SeededRng::from_u64(4),
                 self.clock.now(),
             )

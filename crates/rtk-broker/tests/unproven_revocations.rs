@@ -26,6 +26,8 @@ use rtk_store::{JournalApplier, JournalKind};
 use rtk_types::{DeviceId, PrincipalId, Timestamp};
 
 on_both! {
+    a_retired_issuer_requires_a_proven_root => carried_issuer;
+    a_revocation_survives_a_verified_root_rotation => earlier_root;
     an_unproven_revocation_waits_through_restarts_for_the_key => waits_for_the_key;
     revocations_past_the_bound_are_asked_for_again => past_the_bound;
     a_new_key_fetches_what_was_turned_away => fetched_by_its_key;
@@ -181,6 +183,23 @@ impl Partner {
         self.site.start(env, vec![self.pin.clone()], options).await
     }
 
+    async fn start_counting(
+        &self,
+        env: &Env,
+    ) -> (
+        TestBroker,
+        counting::Counting<rtk_store::SqlitePrimaryStore>,
+        counting::Counting<rtk_store::SqliteJournalStore>,
+    ) {
+        let settings = FederationSettings {
+            listen: self.site.address(),
+            identity: self.site.cert.identity(),
+            peers: vec![self.pin.clone()],
+        };
+        let options = self.options(env, self.org.anchor.clone());
+        counting::start_with(env, options, Some(settings)).await
+    }
+
     /// What the partner's journal has of a new person: one of their devices revoked, with a credential
     /// the known key signed, and then the person, with one the unknown key signed.
     fn unproven(&self) -> [Entry; 2] {
@@ -233,6 +252,7 @@ impl Partner {
             principal: credential.statement.principal_id,
             position,
             message: PeerMessage::Authority {
+                issuer: None,
                 route: Route {
                     message: event.dedup_key().unwrap().0,
                     path: vec![BrokerId::from_key(&self.key.verifying_key())],
@@ -326,6 +346,47 @@ async fn wait_in_force(broker: &TestBroker, principal: PrincipalId) {
     })
     .await
     .expect("the revocation takes effect");
+}
+
+async fn earlier_root(env: Env) {
+    let partner = Partner::new(&env);
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let mut entry = partner.proven();
+    let PeerMessage::Authority { issuer, .. } = &mut entry.message else {
+        unreachable!()
+    };
+    *issuer = Some(Box::new(partner.org.anchor.authorities[0].clone()));
+    let mut client = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    partner.rotate(&mut client).await;
+    client.close().await;
+    broker.stop().await;
+    // Recover the rotation from the journal before the first replay.
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let principal = entry.principal;
+    let peer = partner.replay(&broker, &[entry]).await;
+    wait_in_force(&broker, principal).await;
+    drop(peer);
+    broker.stop().await;
+}
+
+async fn carried_issuer(env: Env) {
+    let partner = Partner::new(&env);
+    let broker = partner.start(&env, partner.org.anchor.clone()).await;
+    let [_, mut valid] = partner.unproven();
+    let [_, mut wrong] = partner.unproven();
+    let other = SigningKey::generate(&mut OsRng, KeyClass::OrgRoot);
+    for (entry, root) in [(&mut valid, &partner.org.root), (&mut wrong, &other)] {
+        let PeerMessage::Authority { issuer, .. } = &mut entry.message else {
+            unreachable!()
+        };
+        *issuer = Some(Box::new(partner.certified(root)));
+    }
+    let (accepted, refused) = (valid.principal, wrong.principal);
+    let peer = partner.replay(&broker, &[wrong, valid]).await;
+    wait_in_force(&broker, accepted).await;
+    assert!(!in_force(&broker, refused).await);
+    drop(peer);
+    broker.stop().await;
 }
 
 /// The broker stops after its checkpoint passed the entry, so the partner never sends it again.
@@ -2231,4 +2292,359 @@ async fn the_incoming_authority_queue_charges_bytes_before_reading_more() {
     wait_revoked(&broker, &two).await;
     drop(peer);
     broker.stop().await;
+}
+
+/// A local confirmation behind a stopped index. All subsequent pages stay full
+/// because another node commits before we let this node read each next page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_excluded_rows_keep_filling_pages() {
+    full_pages(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_announced_rows_keep_filling_pages() {
+    full_pages(false).await;
+}
+
+async fn withdraw(env: &Env, broker: &TestBroker) -> (Scope, DeviceId) {
+    let person = env.org.identity();
+    let device = env.org.device_of(person.principal).device;
+    let mut client = Client::connect(broker.addr, &env.ca, &person).await;
+    let revoke = rtk_broker::wire::RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: person.principal,
+            device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let ack: AuthorityAck = open_or_refusal(&client.call(&revoke).await).unwrap();
+    assert!(!ack.deduplicated);
+    client.close().await;
+    (Scope::Principal(person.principal), device)
+}
+
+async fn full_pages(excluded: bool) {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let mut options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    options.limits.catch_up_page = 1;
+    let peers = vec![partner.pin.clone()];
+    let first = partner
+        .site
+        .start(&env, peers.clone(), options.clone())
+        .await;
+    let (other, primary, _) = counting::start_site(&env, &second, peers, options).await;
+    let mut source = partner.replay(&first, &[]).await;
+    let mut peer = partner.replay_to(&second, &other, &[]).await;
+    let held = primary.hold_revocations().await;
+    let (_, device) = withdraw(&env, &other).await;
+    let mut pages = primary.pace_revocations();
+    let mut append = async || {
+        if excluded {
+            let entry = partner.proven();
+            source.send(&entry.message).await;
+            wait_revoked(&first, &entry).await;
+        } else {
+            withdraw(&env, &first).await;
+        }
+    };
+    append().await;
+    append().await;
+    peer.send(&PeerMessage::Lookup {
+        id: 412,
+        identifier: rtk_kt::LookupIdentifier::Principal(partner.org.identity().principal),
+    })
+    .await;
+    assert!(peer.recv(QUIET).await.is_none(), "passed the confirmation");
+    drop(held);
+    let mut advanced = 0;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let fill = async {
+            while let Some(page) = pages.recv().await {
+                append().await;
+                advanced += 1;
+                let _ = page.send(());
+            }
+        };
+        let read = async {
+            let Some(PeerMessage::Authority { event, .. }) = peer.recv(WAIT).await else {
+                panic!("local revocation must go first");
+            };
+            assert!(matches!(*event, AuthorityEvent::Revocation {
+                target: RevocationTarget::Device { device: d, .. }, ..
+            } if d == device));
+            loop {
+                match peer.recv(WAIT).await {
+                    Some(PeerMessage::Found { id: 412, .. }) => break,
+                    Some(PeerMessage::Authority { .. }) if !excluded => {}
+                    _ => panic!("unexpected traffic or reset"),
+                }
+            }
+        };
+        tokio::select! {
+            () = fill => panic!("page reader stopped"),
+            () = read => {}
+        }
+    })
+    .await
+    .expect("full pages silenced the queued answer");
+    assert!(advanced >= 2);
+    assert!(other.running.peered(peer.id));
+    drop((source, peer, pages));
+    other.stop().await;
+    first.stop().await;
+}
+
+fn checkpoint_key(partner: &Partner, scope: Scope) -> DedupKey {
+    let mut input = Vec::new();
+    let peer = BrokerId::from_key(&partner.pin.key);
+    for part in [
+        b"ratatoskr.federation.replay-checkpoint-v2".as_slice(),
+        partner.site.id().as_bytes(),
+        peer.as_bytes(),
+        &rtk_codec::to_vec(&partner.pin.orgs).unwrap(),
+    ] {
+        rtk_codec::write_bytes(&mut input, part);
+    }
+    let id = rtk_codec::to_vec(&(rtk_crypto::sha256(&input), scope)).unwrap();
+    place("replay-position", &id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_resume_with_many_principals() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let (broker, primary, _) = partner.start_counting(&env).await;
+    for _ in 0..12 {
+        let (scope, _) = withdraw(&env, &broker).await;
+        primary.delay_single_read(checkpoint_key(&partner, scope));
+    }
+    let mut peer = FakePeer::greet(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    peer.expect_resume(Duration::from_secs(10)).await;
+    drop(peer);
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_repeated_withdrawal_leaves_ordinary_traffic_open() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let (broker, primary, _) = partner.start_counting(&env).await;
+    let entry = partner.proven();
+    let mut peer = partner.replay(&broker, &[]).await;
+    peer.send(&entry.message).await;
+    wait_revoked(&broker, &entry).await;
+    // Lose the checkpoint. The next link covers the first withdrawal in its snapshot.
+    drop(peer);
+    let mut peer = partner.replay(&broker, &[]).await;
+    let held = primary.hold_revocations().await;
+    peer.send(&entry.message).await;
+    let scope = Scope::Principal(entry.principal);
+    peer.send(&PeerMessage::AuthorityPosition {
+        positions: BTreeMap::from([(scope, (entry.position, EntryHash([1; 32])))]),
+    })
+    .await;
+    wait_kept(&primary, checkpoint_key(&partner, scope), true).await;
+    peer.send(&PeerMessage::Lookup {
+        id: 413,
+        identifier: rtk_kt::LookupIdentifier::Principal(partner.org.identity().principal),
+    })
+    .await;
+    assert!(matches!(
+        peer.recv(Duration::from_secs(3)).await,
+        Some(PeerMessage::Found { id: 413, .. })
+    ));
+    drop((held, peer));
+    broker.stop().await;
+}
+
+#[derive(Clone, Copy)]
+enum Stall {
+    Checkpoint,
+    Cursor,
+    Snapshot,
+    Resume,
+    EarlyReady,
+    ReadyDuringReplay,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_checkpoint_deadline() {
+    replay_after(Stall::Checkpoint).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_cursor_deadline() {
+    replay_after(Stall::Cursor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_snapshot_deadline() {
+    replay_after(Stall::Snapshot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_resume_deadline() {
+    replay_after(Stall::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_ready_before_resume() {
+    replay_after(Stall::EarlyReady).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_ready_during_replay() {
+    replay_after(Stall::ReadyDuringReplay).await;
+}
+
+async fn replay_after(stall: Stall) {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let (broker, primary, journal) = partner.start_counting(&env).await;
+    let (scope, device) = withdraw(&env, &broker).await;
+    let mut gate = None;
+    let blocked = match stall {
+        Stall::Checkpoint => {
+            Some(primary.hold_next_state(Scope::Deployment, checkpoint_key(&partner, scope)))
+        }
+        Stall::Cursor => {
+            gate = Some(primary.hold_revocations().await);
+            None
+        }
+        Stall::Snapshot | Stall::ReadyDuringReplay => Some(journal.hold_journal_read(scope)),
+        Stall::Resume | Stall::EarlyReady => None,
+    };
+    let mut peer = FakePeer::greet(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    match stall {
+        Stall::Resume => peer.send(&PeerMessage::Ping).await,
+        Stall::EarlyReady => {
+            peer.send(&PeerMessage::AuthoritySynced).await;
+            peer.send(&PeerMessage::AuthorityReady).await;
+        }
+        _ => {
+            peer.send(&PeerMessage::AuthorityResume {
+                positions: BTreeMap::new(),
+            })
+            .await
+        }
+    }
+    let release = if let Some((paused, release)) = blocked {
+        reached(paused, "the startup read began").await;
+        Some(release)
+    } else {
+        None
+    };
+    if matches!(stall, Stall::ReadyDuringReplay) {
+        peer.send(&PeerMessage::AuthorityReady).await;
+    }
+    let wait = if matches!(stall, Stall::EarlyReady | Stall::ReadyDuringReplay) {
+        3
+    } else {
+        15
+    };
+    peer.expect_reset(Duration::from_secs(wait)).await;
+    assert!(!broker.running.peered(peer.id));
+    drop((gate, release, peer));
+    let mut resumed = partner.replay(&broker, &[]).await;
+    let Some(PeerMessage::Authority { event, .. }) = resumed.recv(WAIT).await else {
+        panic!("reconnect did not replay");
+    };
+    assert!(matches!(*event, AuthorityEvent::Revocation {
+        target: RevocationTarget::Device { device: d, .. }, ..
+    } if d == device));
+    drop(resumed);
+    broker.stop().await;
+}
+
+/// No read takes ten seconds and the peer stays responsive. A queue of
+/// slow reads still has to release a confirmed withdrawal or end the link.
+#[tokio::test]
+async fn peer_order_a_confirmation_cannot_wait_for_unlimited_slow_reads() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let (broker, primary, journal) = partner.start_counting(&env).await;
+    let mut peer = partner.replay(&broker, &[]).await;
+    let held = primary.hold_revocations().await;
+    let mut rows = Vec::new();
+    for _ in 0..12 {
+        rows.push(withdraw(&env, &broker).await);
+    }
+    let last = rows.last().unwrap().1;
+    let mut read = journal.hold_journal_read(rows[0].0);
+    drop(held);
+    rtk_testkit::with_paused_time(async {
+        for (index, row) in rows.iter().enumerate() {
+            let (started, release) = read;
+            tokio::select! {
+                result = started => result.unwrap(),
+                frame = peer.recv(WAIT) => {
+                    assert!(frame.is_none() && index >= 6);
+                    return;
+                }
+            }
+            peer.send(&PeerMessage::Ping).await;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            read = journal.hold_journal_read(rows[(index + 1) % rows.len()].0);
+            let _ = release.send(());
+            let Some(PeerMessage::Authority { event, .. }) = peer.recv(WAIT).await else {
+                assert!(index >= 6 && !broker.running.peered(peer.id));
+                return;
+            };
+            assert!(matches!(*event, AuthorityEvent::Revocation {
+                target: RevocationTarget::Device { device, .. }, ..
+            } if device == row.1));
+        }
+        panic!("a confirmed withdrawal waited over a minute on a live link");
+    })
+    .await;
+    drop(peer);
+    let mut next = partner.replay(&broker, &[]).await;
+    for _ in 0..rows.len() {
+        let Some(PeerMessage::Authority { event, .. }) = next.recv(WAIT).await else {
+            panic!("missing replay after reset")
+        };
+        if matches!(*event, AuthorityEvent::Revocation {
+            target: RevocationTarget::Device { device, .. }, ..
+        } if device == last)
+        {
+            drop(next);
+            broker.stop().await;
+            return;
+        }
+    }
+    panic!("lost the last withdrawal");
 }

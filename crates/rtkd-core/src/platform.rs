@@ -226,14 +226,10 @@ pub struct ServiceSeparation {
 }
 impl ServiceSeparation {
     /// The service's authenticated peer UID and private key-store directory must belong to a
-    /// dedicated rtk-custodian account, distinct from the endpoint and root (§17.5, the system
+    /// dedicated custodian `account`, distinct from the endpoint and root (§17.5, the system
     /// rows of Linux and macOS). No key values are opened, read, or serialized.
     #[cfg(unix)]
-    pub fn observe(peer: &rtk_ipc::AuthenticatedStream, key_store: &Path) -> Result<Self> {
-        Self::observe_account(peer, key_store, "rtk-custodian")
-    }
-    #[cfg(unix)]
-    pub(crate) fn observe_account(
+    pub fn observe(
         peer: &rtk_ipc::AuthenticatedStream,
         key_store: &Path,
         account: &str,
@@ -256,6 +252,26 @@ impl ServiceSeparation {
         {
             return Err(Error::absent(
                 "separate service identity and private key store",
+            ));
+        }
+        Ok(Self { _private: () })
+    }
+    /// The service's authenticated peer must be `custodian`, an account that is neither this one's nor
+    /// root's, in a process namespace this one cannot see into (§17.5, the container row). That no
+    /// volume is shared is part of what its statement has to be accepted for.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe_container(
+        peer: &rtk_ipc::AuthenticatedStream,
+        custodian: u32,
+    ) -> Result<Self> {
+        let own = nix::unistd::geteuid().as_raw();
+        let uid = peer.peer_credentials().uid;
+        if own == 0 || uid == 0 || uid == own || uid != custodian {
+            return Err(Error::absent("the custodian does not run as its own user"));
+        }
+        if !crate::service::container::hidden(&peer.peer_credentials()) {
+            return Err(Error::absent(
+                "the custodian's container shares its processes with this one",
             ));
         }
         Ok(Self { _private: () })
@@ -335,8 +351,9 @@ pub fn delegate_isolation(class: DelegateClass) -> &'static str {
     }
 }
 /// What a daemon publishes of itself (§12.6): its agents reach Ratatoskr through its gate and
-/// everything else around it. A tool `rtk run` confines earns X2 for its own use only, so the
-/// device never claims it.
+/// everything else around it. A tool `rtk run` confines earns X2 for its own use only. The device
+/// earns it while every agent of the account is confined
+/// ([`crate::endpoint::EndpointRuntime::device_classes`]).
 pub fn device_classes(device: rtk_types::DeviceId) -> rtk_identity::DeviceClasses {
     let report = classify(
         &HostProbe::unsupported(Platform::current()),
@@ -462,7 +479,7 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
     };
     let sc2_reason: String = match (host.platform, install) {
         (_, InstallType::Container) => {
-            "separate-container custodian construction is not built".into()
+            "no separate-container custodian was found: its container, its account and the volume of its keys must be its own".into()
         }
         (Platform::Linux, InstallType::User) => x2_reason.clone(),
         (Platform::Linux | Platform::MacOs | Platform::FreeBsd, InstallType::System) => {
@@ -483,9 +500,11 @@ pub fn classify(host: &HostProbe, context: ClassContext<'_>) -> PlatformReport {
         _ => "local custodian separation is not built for this platform".into(),
     };
     let s2_guidance = (install == InstallType::User
-        && matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
+        && (matches!(host.platform, Platform::MacOs | Platform::Windows | Platform::FreeBsd)
+            || host.platform == Platform::Linux && host.sandbox.failed_layer.is_none())
         && sc.class == CustodianClass::Sc3)
         .then_some(match host.platform {
+            Platform::Linux => "Agents that Ratatoskr confines use S2 secrets here at SC-2. Every other program of your account can reach your keys, so S2 is refused to it, and to what the daemon does by itself. Start the agent confined, or use a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             Platform::MacOs => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             Platform::Windows => "The programs of your account can reach your keys. S2 needs a system install for an account that does not administer this computer, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",
             _ => "The programs of your account can reach your keys. S2 needs a system install, which an administrator makes with rtk install --system, or a remote custodian (SC-1), set up on another machine with `rtkd remote-custodian`.",

@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::RwLock;
 
 use rtk_crypto::ComputePool;
+use rtk_env::log::{Step, note};
 use rtk_proto::{AuthorityEvent, EvidenceEvent, JournalEntry, RevocationTarget, Scope};
 use rtk_store::{
     AppendOutcome, ApplyFuture, ApplyTxn, EvidenceGap, JournalApplier, JournalHealth, JournalKind,
@@ -50,6 +51,8 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) issuer: Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>,
+    pub(crate) appointment: Option<Box<crate::succession::Appointment>>,
     pub(crate) sequenced_at: Option<Timestamp>,
     /// The position and time of the notice of this decision in its space's log. Nothing but earlier
     /// notices is sequenced there in between, so a restore can issue the same notice again (§19).
@@ -61,17 +64,22 @@ pub(crate) struct AuthorityData {
     /// transparency log and the journal named them, each with its key then. Each may object to it,
     /// also once it is removed (§4.6).
     pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
+    /// Notices that took their place in the log before this decision, and whose place no entry has
+    /// named yet. Without them a restore could not tell their positions from lost messages (§19).
+    pub(crate) earlier: Vec<Placed>,
     pub(crate) legacy_encoding: bool,
+    /// With the first policy of a space: who created it.
+    pub(crate) creator: Option<Box<crate::membership::Creator>>,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
     pub(crate) credential: Option<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
     pub(crate) delivery: Option<crate::delivery_outcome::DeliveryHistory>,
-    pub(crate) burn_proof: Option<
-        Box<(
-            rtk_proto::Signed<rtk_proto::Tombstone>,
-            rtk_proto::SignedAnnotation,
-        )>,
-    >,
+    /// The proof of a burn. New entries hold only what [`Burned`] keeps of it; the rest lies beside
+    /// them until the space needs it no more (§8.6), and [`Journals::prove`] puts it here.
+    pub(crate) burn_proof: Option<BurnProof>,
+    pub(crate) burned: Option<crate::compact::Burned>,
+    /// With a compaction: the journal positions of the burns it reduced.
+    pub(crate) reduced: Option<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,16 +89,37 @@ pub(crate) struct NoticeSlot {
     pub(crate) at: Timestamp,
 }
 
+/// A notice whose place a later entry names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Placed {
+    /// The journal position of the decision it is about: one that was made while the space was
+    /// closed. None: the receipts that this very burn follows from.
+    pub(crate) decision: Option<u64>,
+    pub(crate) slot: NoticeSlot,
+}
+
+/// Notices of decisions that no entry has placed yet, until the next decision does.
+pub(crate) fn unplaced_key() -> rtk_proto::DedupKey {
+    state_key("unplaced-notices", &[])
+}
+
 // Proof-free records keep their original schema; proofs use the extended schema.
 // This also preserves RCE's decode/re-encode equality for old persisted bytes (§4.2).
 impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding
+            && self.issuer.is_none()
+            && self.appointment.is_none()
             && self.burn_proof.is_none()
+            && self.burned.is_none()
+            && self.reduced.is_none()
             && self.retention.is_none()
             && self.acknowledgments.is_none()
             && self.notice.is_none()
+            && self.earlier.is_empty()
+            && self.creator.is_none()
             && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
@@ -99,21 +128,45 @@ impl Serialize for AuthorityData {
             )?,
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
-                4 + usize::from(self.retention.is_some())
+                4 + usize::from(self.issuer.is_some())
+                    + usize::from(self.appointment.is_some())
+                    + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
+                    + usize::from(self.burned.is_some())
+                    + usize::from(self.reduced.is_some())
                     + usize::from(self.notice.is_some())
+                    + usize::from(!self.earlier.is_empty())
                     + usize::from(self.present.is_some())
+                    + usize::from(self.creator.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
         if self.acknowledgments.is_some() {
             fields.serialize_field("acknowledgments", &self.acknowledgments)?;
         }
+        if let Some(appointment) = &self.appointment {
+            fields.serialize_field("appointment", appointment)?;
+        }
+        if let Some(issuer) = &self.issuer {
+            fields.serialize_field("issuer", issuer)?;
+        }
         fields.serialize_field("card", &self.card)?;
+        if self.creator.is_some() {
+            fields.serialize_field("creator", &self.creator)?;
+        }
         fields.serialize_field("credential", &self.credential)?;
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if self.burned.is_some() {
+            fields.serialize_field("burned", &self.burned)?;
+        }
+        if self.reduced.is_some() {
+            fields.serialize_field("reduced", &self.reduced)?;
+        }
+        if !self.earlier.is_empty() {
+            fields.serialize_field("earlier", &self.earlier)?;
         }
         if self.notice.is_some() {
             fields.serialize_field("notice", &self.notice)?;
@@ -145,18 +198,30 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
+                let mut issuer = None;
+                let mut appointment = None;
                 let mut card = None;
                 let mut credential = None;
                 let mut delivery = None;
                 let mut burn_proof = None;
+                let mut burned = None;
+                let mut reduced = None;
                 let mut retention = None;
                 let mut sequenced_at = None;
                 let mut present = None;
+                let mut creator = None;
                 let mut notice = None;
+                let mut earlier = Vec::new();
                 let mut acknowledgments = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
+                        "earlier" => {
+                            earlier = map.next_value::<Vec<Placed>>()?;
+                            if earlier.is_empty() {
+                                return Err(serde::de::Error::custom("empty places extension"));
+                            }
+                        }
                         "notice" => {
                             let value = map.next_value::<Option<NoticeSlot>>()?;
                             if value.is_none() {
@@ -181,10 +246,22 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "issuer" => issuer = Some(map.next_value()?),
+                        "appointment" => appointment = Some(map.next_value()?),
+                        "creator" => {
+                            creator = Some(Box::new(
+                                map.next_value::<Option<crate::membership::Creator>>()?
+                                    .ok_or_else(|| {
+                                        serde::de::Error::custom("empty creator extension")
+                                    })?,
+                            ));
+                        }
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
                         "burn_proof" => burn_proof = Some(map.next_value()?),
+                        "burned" => burned = Some(map.next_value::<Option<_>>()?),
+                        "reduced" => reduced = Some(map.next_value::<Option<_>>()?),
                         "retention" => {
                             let value = map.next_value::<Option<rtk_types::RetentionClass>>()?;
                             if value.is_none() {
@@ -196,13 +273,19 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "issuer",
+                                    "appointment",
                                     "acknowledgments",
                                     "card",
+                                    "creator",
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "burned",
+                                    "earlier",
                                     "notice",
                                     "present",
+                                    "reduced",
                                     "retention",
                                     "sequenced_at",
                                 ],
@@ -210,9 +293,18 @@ impl<'de> Deserialize<'de> for AuthorityData {
                         }
                     }
                 }
+                if matches!(burned, Some(None)) || matches!(reduced, Some(None)) {
+                    return Err(serde::de::Error::custom("empty burn extension"));
+                }
                 Ok(AuthorityData {
+                    burned: burned.flatten(),
+                    reduced: reduced.flatten(),
+                    issuer,
+                    appointment,
+                    creator,
                     sequenced_at,
                     notice,
+                    earlier,
                     acknowledgments,
                     present,
                     legacy_encoding: burn_proof.is_none(),
@@ -236,16 +328,24 @@ struct AuthorityRecord {
     data: AuthorityData,
 }
 
+pub(crate) fn authority_body(event: &AuthorityEvent, data: AuthorityData) -> BrokerResult<Vec<u8>> {
+    encode(&AuthorityRecord {
+        event: event.clone(),
+        data,
+    })
+}
+
 pub(crate) fn authority_record(body: &[u8]) -> BrokerResult<(AuthorityEvent, AuthorityData)> {
     let record: AuthorityRecord = decode(body)?;
     Ok((record.event, record.data))
 }
 
-/// The authority event in an entry, or `None` for the two records that are no events of their own:
-/// a principal's certified enrollment status, and a KT publication.
+/// The authority event in an entry, or `None` for broker records without a core event:
+/// a principal's certified enrollment status, a certificate renewal or a KT publication.
 pub(crate) fn recorded_event(body: &[u8]) -> BrokerResult<Option<(AuthorityEvent, AuthorityData)>> {
     if decode::<crate::wire::PrincipalStatusSubmit>(body).is_ok()
         || decode::<crate::kt::KtRecord>(body).is_ok()
+        || decode::<crate::org_root::Renewal>(body).is_ok()
     {
         return Ok(None);
     }
@@ -307,15 +407,9 @@ impl WitnessedHeads {
         self.check_positions(old, now)
     }
 
-    /// The caller verified the owner's signed succession. Each set of inclusion proofs
-    /// must still verify under its own origin, with the same signing key and witnesses.
-    pub(crate) fn check_after_succession(&self, old: &Self, now: Timestamp) -> BrokerResult<()> {
-        if old.log_key != self.log_key || old.policy != self.policy {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        self.check_positions(Some(old), now)
-    }
-    fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
+    /// Every set of positions verifies under its own origin, log key and witnesses. The caller
+    /// checked what leads from the ones of `old` to these.
+    pub(crate) fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (kind, current, previous) in [
             (
                 rtk_kt::JournalKind::Authority,
@@ -353,7 +447,7 @@ impl WitnessedHeads {
                     &next.journal_head,
                     &self.policy,
                     old.map_or(&self.origin, |prior| &prior.origin),
-                    &self.log_key,
+                    old.map_or(&self.log_key, |prior| &prior.log_key),
                     now,
                 )?;
             }
@@ -413,11 +507,25 @@ impl WitnessedHeads {
 /// What whoever runs the broker can do about one of [`RestoreReport::closed_spaces`].
 pub const SPACE_CLOSED: &str = "the restored history of this space is incomplete or conflicts with the journal. It can be read and takes nothing new. Before accepting writes anywhere, check for a newer backup. Switching backups later may lose new messages or give one number to different messages. Members can continue in a new space";
 
+/// What the operator says to a loss that journals beside the database cannot rule out (§19 step 3).
+#[derive(Clone, Debug)]
+pub enum Acceptance {
+    /// Nothing yet: serve reads alone and say what there is to accept.
+    Ask,
+    /// The [`RestoreReport::acceptance`] of the decision that was shown.
+    Code(String),
+}
+
 /// What a startup found and decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RestoreReport {
+    /// What the operator repeats to accept this very loss ([`crate::accept_loss`]). Absent where
+    /// nothing is missing, and where the journals show that something is: accepting that would
+    /// revive what was revoked with the proof of it at hand.
+    pub acceptance: Option<String>,
     /// The mode the broker serves in.
     pub mode: ServingMode,
+    pub files: crate::blob::FileRecovery,
     /// Every journal problem found, by journal and scope.
     pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
     /// Every request marked `outcome-unknown: evidence-gap`, by space.
@@ -432,6 +540,37 @@ pub struct RestoreReport {
     /// Whether the hosted KT log holds every publication the journal does. While it does not,
     /// the broker serves no part of it.
     pub kt_complete: bool,
+}
+
+impl RestoreReport {
+    /// The decision that [`Self::acceptance`] stands for, in fixed words (§20.1).
+    pub fn loss(&self) -> String {
+        let mut text = String::from(
+            "The journals of this copy lay beside its database, so they end where the copy does, and nothing can show what happened after it was made. If you accept that loss, the server goes on from the copy:\n\
+             - Whoever and whatever was removed or revoked after the copy was made is back, and what was deleted since may be there again. Repeat each removal, revocation and deletion at once.\n\
+             - Messages from after the copy are lost here. A device that holds some of them stops in that space until a person there decides.\n\
+             - The original never runs again. Two of them would show members two histories.\n",
+        );
+        match self.evidence_gaps.len() {
+            0 => text.push_str("- No request with an effect outside is open in this copy.\n"),
+            count => {
+                text.push_str(&format!("- Nobody can tell whether these {count} requests took effect. None is ever tried again. Look each one up where it would have had its effect:\n"));
+                for (space, gap) in &self.evidence_gaps {
+                    text.push_str(&format!(
+                        "    request {} in space {space}\n",
+                        gap.request_id
+                    ));
+                }
+            }
+        }
+        for (space, missing) in &self.closed_spaces {
+            text.push_str(&format!(
+                "- Space {space} stays closed from message {} on, because its history conflicts with the journals.\n",
+                missing.0
+            ));
+        }
+        text
+    }
 }
 
 /// An outstanding read can straddle both marking and clearing a scope.
@@ -474,6 +613,7 @@ pub(crate) struct Journals<P, J> {
     /// Set before an E1 append can be attempted, cleared only after apply/repair. Cancellation
     /// retains the mark. Each space actor owns these transitions; startup replays all scopes.
     pending_e1: std::sync::Mutex<BTreeSet<SpaceId>>,
+    pub(crate) former: crate::keys::Former,
 }
 
 impl<P, J> Journals<P, J> {
@@ -517,7 +657,14 @@ where
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
             unrepaired: Default::default(),
             pending_e1: std::sync::Mutex::new(BTreeSet::new()),
+            former: Default::default(),
         }
+    }
+
+    /// The key changes of the servers that wrote these stores (§18.4).
+    pub(crate) fn with_former(mut self, former: crate::keys::Former) -> Self {
+        self.former = former;
+        self
     }
 
     /// The current serving mode.
@@ -552,7 +699,7 @@ where
     }
 
     /// Refuse an authority event unless both journals are complete.
-    fn require_serving(&self) -> BrokerResult<()> {
+    pub(crate) fn require_serving(&self) -> BrokerResult<()> {
         if self.mode() != ServingMode::Serving {
             return Err(BrokerError::refused(self.restore_refusal()));
         }
@@ -599,7 +746,7 @@ where
         Ok(())
     }
 
-    async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
+    pub(crate) async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
         match self
             .primary
             .state(
@@ -654,6 +801,63 @@ where
             .await
     }
 
+    /// Commit a burn. Its proof goes beside the entry, so that it can go when every device of the
+    /// space agreed (§8.6). Without `link`, for a message sequenced before links were kept, it stays
+    /// in the entry.
+    pub(crate) async fn commit_burn<V>(
+        &self,
+        lease: SequencerLease,
+        event: &AuthorityEvent,
+        mut data: AuthorityData,
+        link: Option<rtk_proto::ChainLink>,
+        validate: V,
+    ) -> BrokerResult<AppendOutcome>
+    where
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
+    {
+        let entry = event.dedup_key()?;
+        let AuthorityEvent::Burn(notice) = event else {
+            return Err(BrokerError::refused(Outcome::Malformed));
+        };
+        // Whatever it burned by, the log told of its receipts if it had got them all.
+        let mut receipts = None;
+        if let Some((published, at, said)) =
+            self.published_receipts(notice.space, notice.seq).await?
+        {
+            data.earlier.push(Placed {
+                decision: None,
+                slot: NoticeSlot {
+                    seq: published.seq,
+                    at,
+                },
+            });
+            data.acknowledgments = Some(said);
+            receipts = Some(published);
+        }
+        if let Some(link) = link
+            && let Some(proof) = data.burn_proof.take()
+        {
+            let proof = crate::compact::Proof {
+                tombstone: proof.0,
+                annotation: proof.1,
+                acknowledgments: data.acknowledgments.take(),
+            };
+            let (bytes, burned) = proof.split(link, receipts)?;
+            let name = rtk_store::Beside {
+                entry,
+                digest: burned.proof,
+            };
+            self.require_serving()?;
+            self.authority
+                .put_beside(event.scope(), name, bytes)
+                .await
+                .map_err(journal_error)?;
+            data.burned = Some(burned);
+        }
+        self.commit_authority_data(lease, event, entry, data, validate)
+            .await
+    }
+
     pub(crate) async fn commit_authority_data<V>(
         &self,
         lease: SequencerLease,
@@ -665,10 +869,7 @@ where
     where
         V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
-        let body = encode(&AuthorityRecord {
-            event: event.clone(),
-            data,
-        })?;
+        let body = authority_body(event, data)?;
         self.commit_authority_body(lease, event.scope(), key, body, validate)
             .await
     }
@@ -843,16 +1044,24 @@ where
     }
 
     /// Called only by the gate owner. Apply every authority entry past the
-    /// primary's applied position (§19). Failure or cancellation leaves it blocked.
+    /// primary's applied position (§19). Failure or cancellation leaves it blocked, and the next
+    /// owner goes on behind the last page that this one applied.
     async fn replay_authority(&self, scope: Scope) -> BrokerResult<()> {
-        let replayed = replay_journal(
-            &self.primary,
-            &self.authority,
-            JournalKind::Authority,
-            scope,
-            &apply_authority::<P::ApplyTxn>,
-        )
-        .await;
+        let replayed = loop {
+            let page = rtk_store::replay_page(
+                &self.primary,
+                &self.authority,
+                JournalKind::Authority,
+                scope,
+                &apply_authority::<P::ApplyTxn>,
+            )
+            .await;
+            match page {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
         if replayed.is_ok() {
             self.repairs().complete(scope);
             Ok(())
@@ -1095,9 +1304,9 @@ where
         .map_err(journal_error)
     }
 
-    /// Record a reconciler's admitted device key in the space's evidence state, so its signed
-    /// resolutions verify (§10.2). The caller checked the `reconcile` right.
-    pub(crate) async fn admit_reconciler(
+    /// Record an admitted device key for standalone disclosures or authorized
+    /// resolutions (§7.10, §10.2). The caller checks the corresponding authority.
+    pub(crate) async fn admit_evidence_signer(
         &self,
         space: SpaceId,
         lease: SequencerLease,
@@ -1231,6 +1440,7 @@ where
         &self,
         restored: bool,
         embedded: bool,
+        acceptance: Option<&Acceptance>,
         recovery: &crate::partner_return::Start,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
@@ -1414,7 +1624,13 @@ where
                 ));
             }
         }
-        let mode = if !partner_return
+        // Whole as far as they go, and only without an independent store that could show the end:
+        // that is a person's to accept.
+        let acceptance = acceptance.filter(|_| decision.local_only());
+        let mode = if acceptance.is_some() {
+            // Until the decision itself is known below, and while it was only asked for.
+            ServingMode::FailClosed
+        } else if !partner_return
             && (decision.evidence_gap_only() || embedded && decision.local_only())
         {
             ServingMode::EvidenceGap
@@ -1423,7 +1639,6 @@ where
         } else {
             ServingMode::FailClosed
         };
-        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) = decision.refusal();
         // Evidence gaps are marked exactly when the execution-evidence journal cannot be shown
         // complete (§19 step 4), not because the authority journal could not.
         let evidence_incomplete = match &decision {
@@ -1441,6 +1656,10 @@ where
             }
         }
         recovery.boundary("scan")?;
+        let heads = healths
+            .iter()
+            .filter_map(|(kind, health)| Some((kind_tag(*kind), health.head()?)))
+            .collect::<Vec<_>>();
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1458,8 +1677,9 @@ where
         // server and those made on an earlier, less complete inspection.
         let mut evidence_gaps = Vec::new();
         let mut pending = Unjournaled::new();
+        let journaled = acceptance.is_some() || partner_return && mode == ServingMode::Serving;
         for space in spaces {
-            let position = if partner_return && mode == ServingMode::Serving {
+            let position = if journaled {
                 self.primary
                     .applied_head(JournalKind::Evidence, Scope::Space(space))
                     .await?
@@ -1469,10 +1689,7 @@ where
             };
             for (request, source) in rtk_store::evidence_marks(&self.primary, space).await? {
                 evidence_gaps.push((space, EvidenceGap::new(request)));
-                if partner_return
-                    && mode == ServingMode::Serving
-                    && source == rtk_store::GapSource::Primary
-                {
+                if journaled && source == rtk_store::GapSource::Primary {
                     pending
                         .entry(space)
                         .or_insert_with(|| (position, Vec::new()))
@@ -1492,10 +1709,42 @@ where
                 closed_spaces.push((space, gap));
             }
         }
+        let code = acceptance.map(|_| {
+            let requests: Vec<_> = evidence_gaps
+                .iter()
+                .map(|(space, gap)| (space, gap.request_id))
+                .collect();
+            let decision = encode(&(&heads, &requests, &closed_spaces))?;
+            let digest = rtk_crypto::sha256(&decision);
+            Ok::<_, BrokerError>(data_encoding::HEXLOWER.encode(&digest[..8]))
+        });
+        let code = code.transpose()?;
+        let mode = match (acceptance, &code) {
+            (Some(Acceptance::Code(given)), Some(code)) if given == code => {
+                note!(
+                    Warn,
+                    Step::Broker,
+                    "the operator accepted that the journals end with this copy",
+                    requests = evidence_gaps.len(),
+                    closed_spaces = closed_spaces.len()
+                );
+                ServingMode::Serving
+            }
+            (Some(Acceptance::Code(_)), _) => {
+                return Err(BrokerError::Config(
+                    "this copy is not as it was when that code was shown. Repeat --accept-loss without a code and read it again".into(),
+                ));
+            }
+            _ => mode,
+        };
+        *self.refusal.write().unwrap_or_else(|e| e.into_inner()) =
+            decision.refusal().filter(|_| mode != ServingMode::Serving);
         self.set_mode(mode);
         Ok((
             RestoreReport {
+                acceptance: code.filter(|_| mode != ServingMode::Serving),
                 mode,
+                files: Default::default(),
                 closed_spaces,
                 failures: failures.into_iter().collect(),
                 evidence_gaps,
@@ -1503,7 +1752,7 @@ where
                 // `crate::kt::recover` decides, once the journals are repaired.
                 kt_complete: false,
             },
-            partner_return.then_some(pending),
+            (partner_return || acceptance.is_some()).then_some(pending),
         ))
     }
 
@@ -1519,7 +1768,7 @@ where
         space: SpaceId,
     ) -> rtk_store::StoreResult<()> {
         let scope = Scope::Space(space);
-        let mut slots = ReplaySlots::new();
+        let mut slots = ReplaySlots::default();
         let state = self
             .primary
             .read_register(space, space_state_key())
@@ -1549,36 +1798,86 @@ where
                     applied
                 };
             let end = journal.head(scope).await?;
+            // Decisions without a place of their own, until a later entry names it.
+            let mut unplaced = BTreeMap::new();
             while cursor.position < end.position {
                 let entries = journal.read_from(scope, cursor.position + 1, 128).await?;
                 let before = cursor.position;
+                if kind == JournalKind::Authority {
+                    crate::compact::collect(journal, scope, &entries, &mut slots.proofs).await?;
+                }
                 for entry in entries
                     .iter()
                     .take_while(|entry| entry.position() <= end.position)
                 {
                     cursor = rtk_proto::verify_chain(&cursor, std::slice::from_ref(entry))
                         .map_err(store_invalid)?;
+                    if cursor.position == applied.position && cursor.hash != applied.hash {
+                        return Err(StoreError::EvidenceGap);
+                    }
+                    if kind == JournalKind::Authority
+                        && let Some((event, data)) =
+                            recorded_event(entry.body()).map_err(store_invalid)?
+                    {
+                        for placed in &data.earlier {
+                            let slot = match placed.decision {
+                                None => ReplaySlot::Receipts(Box::new(entry.clone()), placed.slot),
+                                Some(position) => match unplaced.remove(&position) {
+                                    Some(decision) => ReplaySlot::Notice(decision, placed.slot),
+                                    // Its notice was published before the backup.
+                                    None => continue,
+                                },
+                            };
+                            if placed.slot.seq >= state.next_seq {
+                                claim(&mut slots, placed.slot.seq, slot);
+                            }
+                        }
+                        match data.notice {
+                            Some(slot) if slot.seq < state.next_seq => {}
+                            Some(slot) if cursor.position <= applied.position => {
+                                let notice = ReplaySlot::Notice(Box::new(entry.clone()), slot);
+                                claim(&mut slots, slot.seq, notice);
+                            }
+                            // Two servers wrote beside each other: a decision that the backup
+                            // still had to announce was given this place too.
+                            Some(slot) => {
+                                if let Some(held) = slots.at.get_mut(&slot.seq) {
+                                    *held = ReplaySlot::Contested;
+                                }
+                            }
+                            None => {
+                                if notice_of(scope, event, &data)
+                                    .map_err(store_invalid)?
+                                    .is_some()
+                                {
+                                    unplaced.insert(cursor.position, Box::new(entry.clone()));
+                                }
+                            }
+                        }
+                    }
                     if cursor.position <= applied.position {
-                        if cursor.position == applied.position && cursor.hash != applied.hash {
-                            return Err(StoreError::EvidenceGap);
-                        }
-                        let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
-                        if let Some(slot) = data.notice
-                            && slot.seq >= state.next_seq
-                        {
-                            let notice = ReplaySlot::Notice(Box::new(entry.clone()));
-                            claim(&mut slots, slot.seq, notice);
-                        }
                         continue;
                     }
                     let (seq, slot) = match kind {
                         JournalKind::Authority => {
-                            let (AuthorityEvent::Burn(notice), data) =
-                                authority_record(entry.body()).map_err(store_invalid)?
-                            else {
-                                continue;
-                            };
-                            let Some(proof) = data.burn_proof else {
+                            let (notice, data) =
+                                match authority_record(entry.body()).map_err(store_invalid)? {
+                                    (AuthorityEvent::Burn(notice), data) => (notice, data),
+                                    (AuthorityEvent::TombstonesCompacted { compaction, .. }, _) => {
+                                        slots.covered = Some(compaction);
+                                        continue;
+                                    }
+                                    _ => continue,
+                                };
+                            let proof = data.burn_proof.or_else(|| {
+                                slots.proofs.get(&notice.seq).map(|proof| {
+                                    Box::new((proof.tombstone.clone(), proof.annotation.clone()))
+                                })
+                            });
+                            let Some(proof) = proof else {
+                                if data.burned.is_some() {
+                                    claim(&mut slots, notice.seq, ReplaySlot::Reduced);
+                                }
                                 continue;
                             };
                             check_burn(scope, &notice, &proof)?;
@@ -1836,7 +2135,8 @@ where
     }
     use futures::StreamExt;
     use std::time::Duration;
-    // Keep a slow scope from occupying the only worker. Bound concurrency too:
+    // A slow scope gives its worker up after its time and keeps what it applied until then, so it
+    // gets there in the end and the others get their turn meanwhile. Bound concurrency too:
     // replay must leave primary connections available for ordinary traffic.
     let next = if page.len() == PAGE {
         page.last().map(|row| row.0)
@@ -1923,6 +2223,7 @@ fn journal_error(error: StoreError) -> BrokerError {
         StoreError::Invalid(_)
         | StoreError::Newer(_)
         | StoreError::Forged(_)
+        | StoreError::Medium { sent: false, .. }
         | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }
@@ -2102,6 +2403,12 @@ pub(crate) struct SpaceState {
     /// without any keeps the shape stored before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) changes: Option<AuthorityChanges>,
+    /// The latest message whose header says `op_class: control` ([`ControlEntry`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) controls: Option<rtk_types::Seq>,
+    /// An executor spending approvals must have checked through this withdrawal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_revocation: Option<rtk_types::Seq>,
     /// The time of the latest item. Members judge an item by its time, so times never go back
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2113,6 +2420,9 @@ pub(crate) struct SpaceState {
     /// Latest signed raise position and the highest unpublished floor (§8.3).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending_floor: Option<(rtk_types::Seq, rtk_types::DurationMs)>,
+    /// Last sealed authority edit that could restrict an existing budget (§14.3).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) spend_after: Option<rtk_types::Seq>,
     /// The first position a restore could not account for. The space takes nothing new from then
     /// on: some member may hold what the primary lacks (§19). Only another primary ends this.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2120,6 +2430,22 @@ pub(crate) struct SpaceState {
 }
 
 impl SpaceState {
+    pub(crate) fn check_approvals_through(
+        &self,
+        through: Option<rtk_types::Seq>,
+    ) -> rtk_store::StoreResult<()> {
+        if through < self.approval_revocation || through.is_some_and(|seq| seq >= self.next_seq) {
+            note!(
+                Refused,
+                Step::Policy,
+                "approval check must cover sequenced withdrawals",
+                outcome = Outcome::PolicyInputStale
+            );
+            return Err(StoreError::Refused(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    }
+
     /// Nothing known accounts for `next_seq`. Without `slots` the journals were not asked yet.
     fn missing(&mut self, slots: Option<&ReplaySlots>) -> rtk_store::StoreResult<()> {
         if slots.is_none() {
@@ -2169,6 +2495,10 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             changes: crate::wire::compat::Newer<Option<AuthorityChanges>>,
             #[serde(default)]
+            controls: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
+            approval_revocation: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
@@ -2177,6 +2507,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             pending_floor:
                 crate::wire::compat::Newer<Option<(rtk_types::Seq, rtk_types::DurationMs)>>,
+            #[serde(default)]
+            spend_after: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
             gap: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
         }
@@ -2188,13 +2520,34 @@ impl<'de> Deserialize<'de> for SpaceState {
             policy_generation: fields.policy_generation,
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
+            controls: fields.controls.0,
+            approval_revocation: fields.approval_revocation.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
             retention_revision: fields.retention_revision.0,
             pending_floor: fields.pending_floor.0,
+            spend_after: fields.spend_after.0,
             gap: fields.gap.0,
         })
     }
+}
+
+/// One message whose header says `op_class: control`, with the position of the one before it: the
+/// chain a custodian's feed page is read from, so that no stop can be left out of it (§7.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ControlEntry {
+    pub(crate) mark: rtk_proto::custody::ControlMark,
+    pub(crate) previous: Option<rtk_types::Seq>,
+}
+
+/// Where the chain's entry for `seq` is kept.
+pub(crate) fn control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("control-mark", &seq.0.to_be_bytes())
+}
+
+/// Where the position of the control after the one at `seq` is kept, and that of the first at 0.
+pub(crate) fn next_control_key(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    crate::wire::state_key("control-next", &seq.0.to_be_bytes())
 }
 
 /// Where the latest control that may have changed authority was sequenced, and the latest one of any
@@ -2239,10 +2592,13 @@ impl Default for SpaceState {
             policy_generation: rtk_types::Generation(0),
             noticed_through: 0,
             changes: None,
+            controls: None,
+            approval_revocation: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,
             pending_floor: None,
+            spend_after: None,
             gap: None,
         }
     }
@@ -2288,16 +2644,38 @@ pub(crate) async fn notice_state(
 /// What the unapplied journal entries say of positions the primary lacks.
 pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),
-    Notice(Box<JournalEntry>),
+    /// A burn whose tombstone was reduced, so that only the range it lies in accounts for it.
+    Reduced,
+    /// The notice of the decision in this entry.
+    Notice(Box<JournalEntry>, NoticeSlot),
+    /// The receipts that the burn in this entry follows from.
+    Receipts(Box<JournalEntry>, NoticeSlot),
     Settlement,
     /// Two entries name the position for different items, so neither accounts for it.
     Contested,
 }
 
-pub(crate) type ReplaySlots = BTreeMap<rtk_types::Seq, ReplaySlot>;
+#[derive(Default)]
+pub(crate) struct ReplaySlots {
+    at: BTreeMap<rtk_types::Seq, ReplaySlot>,
+    /// The proofs that still lie beside the burns, by the message they burned.
+    proofs: BTreeMap<rtk_types::Seq, crate::compact::Proof>,
+    /// The last range whose tombstones were reduced. Its sender chains rest on these heads.
+    covered: Option<Box<rtk_proto::Compaction>>,
+}
+
+impl ReplaySlots {
+    pub(crate) fn covered(&self) -> Option<&rtk_proto::Compaction> {
+        self.covered.as_deref()
+    }
+    fn get(&self, seq: &rtk_types::Seq) -> Option<&ReplaySlot> {
+        self.at.get(seq)
+    }
+}
 
 fn claim(slots: &mut ReplaySlots, seq: rtk_types::Seq, slot: ReplaySlot) {
     slots
+        .at
         .entry(seq)
         .and_modify(|held| *held = ReplaySlot::Contested)
         .or_insert(slot);
@@ -2344,19 +2722,24 @@ pub(crate) async fn replay_state(
         return Err(StoreError::EvidenceGap);
     }
     while state.gap.is_none() && state.next_seq < seq {
+        let covered = crate::compact::rest_on_heads(tx, state.next_seq, slots).await?;
         match slots.map(|slots| slots.get(&state.next_seq)) {
+            Some(Some(ReplaySlot::Burn(..) | ReplaySlot::Reduced)) if covered => {}
             Some(Some(ReplaySlot::Burn(epoch, header))) if *epoch == state.epoch => {
                 replay_sender(tx, header, &mut state, slots).await?;
                 if state.gap.is_some() {
                     break;
                 }
             }
-            Some(Some(ReplaySlot::Notice(entry))) => {
+            Some(Some(ReplaySlot::Notice(entry, slot))) => {
                 let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
                 let said = notice_of(entry.scope(), event, &data)
                     .map_err(store_invalid)?
                     .ok_or(StoreError::EvidenceGap)?;
-                publish_replayed(tx, entry, &mut state, said, data).await?;
+                publish_replayed(tx, entry, &mut state, said, &data, *slot, slots).await?;
+            }
+            Some(Some(ReplaySlot::Receipts(entry, slot))) => {
+                publish_receipts(tx, entry, &mut state, *slot, slots).await?;
             }
             Some(Some(ReplaySlot::Settlement)) => {}
             _ => {
@@ -2390,7 +2773,27 @@ pub(crate) async fn replay_sender(
         .await?
         .is_some()
     {
-        let head = state_key("sender-head", header.statement.sender_device.as_bytes());
+        let device = header.statement.sender_device;
+        // A replayed header still bears the original signature. Resolve
+        // its queue against the roster before this journal position.
+        let roster: crate::wire::Roster = tx
+            .get_sequenced(Registers, crate::space::roster_key())
+            .await?
+            .map(|bytes| rtk_codec::from_slice(&bytes))
+            .transpose()
+            .map_err(store_invalid)?
+            .unwrap_or_default();
+        let slot = roster
+            .members
+            .iter()
+            .find_map(|(slot, member)| {
+                (*slot != device
+                    && member.certificate.statement.device == device
+                    && header.verify(&member.key()).is_ok())
+                .then_some(*slot)
+            })
+            .unwrap_or(device);
+        let head = state_key("sender-head", slot.as_bytes());
         let prior = tx.get_sequenced(Registers, head).await?;
         let next = match crate::space::next_sender(prior, header) {
             Ok(next) => next,
@@ -2477,22 +2880,96 @@ pub(crate) async fn close_at_conflict(
     Ok(())
 }
 
+type Receipts = Vec<rtk_proto::Signed<rtk_proto::Receipt>>;
+type BurnProof = Box<(
+    rtk_proto::Signed<rtk_proto::Tombstone>,
+    rtk_proto::SignedAnnotation,
+)>;
+
+/// What the entry of the burn of `seq` says with its proof, wherever that lies, and the receipts it
+/// follows from. Neither is there any more once the members agreed to do without (§8.6). What lies
+/// beside the journal is read only with the slots.
+fn replayed_proof(
+    seq: rtk_types::Seq,
+    data: &AuthorityData,
+    slots: Option<&ReplaySlots>,
+) -> rtk_store::StoreResult<(Option<BurnProof>, Option<Receipts>)> {
+    if data.burned.is_none() {
+        return Ok((data.burn_proof.clone(), data.acknowledgments.clone()));
+    }
+    let proofs = &slots.ok_or(StoreError::EvidenceGap)?.proofs;
+    Ok(proofs.get(&seq).map_or((None, None), |proof| {
+        (
+            Some(Box::new((
+                proof.tombstone.clone(),
+                proof.annotation.clone(),
+            ))),
+            proof.acknowledgments.clone(),
+        )
+    }))
+}
+
 async fn publish_replayed(
     tx: &mut impl ApplyTxn,
     entry: &JournalEntry,
     state: &mut SpaceState,
     notice: crate::wire::Notice,
-    data: AuthorityData,
+    data: &AuthorityData,
+    slot: NoticeSlot,
+    slots: Option<&ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
-    let slot = data.notice.ok_or(StoreError::EvidenceGap)?;
+    let burn_proof = match &notice {
+        crate::wire::Notice::Burn(burn) => replayed_proof(burn.seq, data, slots)?.0,
+        _ => None,
+    };
     let record = crate::wire::NoticeRecord {
         legacy_encoding: false,
         accepted_at: slot.at,
         epoch: state.epoch,
         notice,
-        burn_proof: data.burn_proof,
+        burn_proof,
     };
-    crate::space::replay_notice(tx, entry, state.next_seq, record).await?;
+    let key = crate::wire::notice_dedup_key(entry.position()).map_err(store_invalid)?;
+    crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
+    state.stamp(slot.at);
+    Ok(())
+}
+
+/// Say again, where it was said, which receipts the burn in `entry` follows from.
+async fn publish_receipts(
+    tx: &mut impl ApplyTxn,
+    entry: &JournalEntry,
+    state: &mut SpaceState,
+    slot: NoticeSlot,
+    slots: Option<&ReplaySlots>,
+) -> rtk_store::StoreResult<()> {
+    let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+    let AuthorityEvent::Burn(burn) = event else {
+        return Err(StoreError::EvidenceGap);
+    };
+    let (Some(proof), Some(acknowledgments)) = replayed_proof(burn.seq, &data, slots)? else {
+        // Everybody has read them and agreed to do without, so their place stays empty. The entry
+        // accounts for it at a change of server.
+        return match data.burned {
+            Some(_) => Ok(()),
+            None => Err(StoreError::EvidenceGap),
+        };
+    };
+    let target = proof.0.statement.message_ref().map_err(store_invalid)?;
+    let published = data.burned.and_then(|burned| burned.receipts);
+    let generation = published.map_or(entry.generation(), |published| published.generation);
+    let record = crate::wire::NoticeRecord {
+        legacy_encoding: false,
+        accepted_at: slot.at,
+        epoch: state.epoch,
+        notice: crate::wire::Notice::Acknowledged {
+            target,
+            acknowledgments,
+        },
+        burn_proof: None,
+    };
+    let key = crate::acknowledgment::notice_key(target).map_err(store_invalid)?;
+    crate::space::replay_notice(tx, generation, key, state.next_seq, record).await?;
     state.stamp(slot.at);
     Ok(())
 }
@@ -2530,7 +3007,7 @@ fn apply_replayed<'a, T: ApplyTxn>(
         let digest = said.digest().map_err(store_invalid)?;
         close_at_conflict(tx, &mut state, notice.seq, digest).await?;
         if state.gap.is_none() && state.next_seq == notice.seq {
-            publish_replayed(tx, entry, &mut state, said, data).await?;
+            publish_replayed(tx, entry, &mut state, said, &data, notice, slots.as_deref()).await?;
             state.next_seq.0 = notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
         }
         tx.put_sequenced(
@@ -2552,15 +3029,110 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             let key = crate::authority::principal_status_key(record.status.statement.org);
             return tx.put(key, store_encode(&record.status)?).await;
         }
-        // The log itself is the projection of its publications (`crate::kt`).
+        if let Ok(record) = decode::<crate::org_root::Renewal>(entry.body()) {
+            let later = record.renewal;
+            if entry.scope() != Scope::Org(later.org) {
+                return Err(StoreError::Fenced);
+            }
+            let key = crate::org_root::renewal_key(later.org);
+            let mut held = tx
+                .get(key)
+                .await?
+                .map(|bytes| decode::<Vec<rtk_identity::IdentityAuthorityKeyCertificate>>(&bytes))
+                .transpose()
+                .map_err(store_invalid)?
+                .unwrap_or_default();
+            held.retain(|cert| cert.key != later.key);
+            held.push(later);
+            return tx.put(key, store_encode(&held)?).await;
+        }
+        // Keep only the last publication. Its hash binds it to the head the
+        // broker fences, and its MAC covers the log root before that update.
         if decode::<crate::kt::KtRecord>(entry.body()).is_ok() {
-            return Ok(());
+            return tx.put(crate::kt::last_key(), store_encode(entry)?).await;
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(appointment) = &data.appointment {
+            // A journal suffix alone cannot install an appointment over a
+            // primary that lost the transfer or its agreed sequence history.
+            let expected = store_encode(appointment)?;
+            if appointment.event().map_err(store_invalid)? != event
+                || entry.scope() != event.scope()
+                || entry.generation() != appointment.statement.generation
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                    .await?
+                    .as_deref()
+                    != Some(expected.as_slice())
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
+                    .await?
+                    .as_deref()
+                    != Some(appointment.statement.new_broker.as_bytes().as_slice())
+            {
+                return Err(StoreError::Fenced);
+            }
+            let prior = match tx.get(crate::succession::current_key()).await? {
+                Some(bytes) => {
+                    decode::<crate::succession::Appointment>(&bytes)
+                        .map_err(store_invalid)?
+                        .statement
+                        .new_broker
+                }
+                None => rtk_proto::BrokerId::from_key(
+                    &decode::<crate::SpacePolicy>(
+                        &tx.get(policy_key()).await?.ok_or(StoreError::Fenced)?,
+                    )
+                    .map_err(store_invalid)?
+                    .succession
+                    .ok_or(StoreError::Fenced)?
+                    .origin,
+                ),
+            };
+            let retired_key = crate::succession::retired_key();
+            let mut retired = tx
+                .get(retired_key)
+                .await?
+                .map(|bytes| decode::<BTreeSet<rtk_proto::BrokerId>>(&bytes).map_err(store_invalid))
+                .transpose()?
+                .unwrap_or_default();
+            if !retired.insert(prior) || retired.contains(&appointment.statement.new_broker) {
+                return Err(StoreError::Fenced);
+            }
+            tx.put(retired_key, store_encode(&retired)?).await?;
+            tx.put(crate::succession::current_key(), expected).await?;
+            tx.delete_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                .await?;
+        }
+        if !data.earlier.is_empty()
+            && let Some(bytes) = tx
+                .get_sequenced(StateTable::Registers, unplaced_key())
+                .await?
+        {
+            // This entry names their places from now on.
+            let mut held: Vec<Placed> = decode(&bytes).map_err(store_invalid)?;
+            held.retain(|placed| !data.earlier.contains(placed));
+            tx.put_sequenced(StateTable::Registers, unplaced_key(), store_encode(&held)?)
+                .await?;
+        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
             };
+            if let Some(at) = data.sequenced_at {
+                let key = crate::blob::floors_key();
+                let mut changes: rtk_retention::policy::AttachmentFloors = tx
+                    .get_sequenced(StateTable::Registers, key)
+                    .await?
+                    .as_deref()
+                    .map(rtk_codec::from_slice)
+                    .transpose()
+                    .map_err(store_invalid)?
+                    .unwrap_or_default();
+                changes.publish(at, retention);
+                tx.put_sequenced(StateTable::Registers, key, store_encode(&changes)?)
+                    .await?;
+            }
             tx.put(
                 crate::retention_policy::key(),
                 store_encode(&(*generation, retention))?,
@@ -2680,37 +3252,65 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 sender,
                 receipt,
                 space,
+                queue,
             } => {
                 if entry.scope() != Scope::Space(*space)
-                    || receipt.statement.kind() != rtk_proto::ReceiptKind::Burned
+                    || !receipt.statement.claims_deletion()
                     || !matches!(receipt.statement.issuer(), rtk_proto::Issuer::Device(_))
                     || !matches!(receipt.statement.subject(), rtk_proto::ReceiptSubject::Message(r) if r.space == *space)
                 {
                     return Err(StoreError::Refused(Outcome::Malformed));
                 }
-                let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", receipt.as_ref())
-                    .map_err(store_invalid)?;
-                tx.put_sequenced(
-                    StateTable::Receipts,
-                    rtk_proto::DedupKey(digest),
-                    store_encode(receipt.as_ref())?,
-                )
-                .await?;
+                if let Some(queue) = queue {
+                    let rtk_proto::ReceiptSubject::Message(target) = queue.statement.subject()
+                    else {
+                        return Err(StoreError::Refused(Outcome::Malformed));
+                    };
+                    let slot = queue
+                        .statement
+                        .queue_device()
+                        .ok_or(StoreError::Refused(Outcome::Malformed))?;
+                    if queue.statement.subject() != receipt.statement.subject() {
+                        return Err(StoreError::Refused(Outcome::Malformed));
+                    }
+                    tx.clear_pointer(slot, target.seq).await?;
+                    crate::reports::keep_burn(tx, *sender, queue).await?;
+                    note!(
+                        Debug,
+                        Step::Delivery,
+                        "applied a recipient queue deletion",
+                        seq = target.seq
+                    );
+                }
                 crate::reports::keep_burn(tx, *sender, receipt).await
             }
             AuthorityEvent::ViewConsumed { space, counter } => {
                 crate::read_claim::apply(tx, *space, counter).await
             }
-            AuthorityEvent::SpaceClosed { space, record } => {
+            AuthorityEvent::SpaceClosed { space, record }
+            | AuthorityEvent::SealedAuthority { space, record } => {
                 crate::closure::apply(tx, *space, record, slots.as_deref()).await
+            }
+            AuthorityEvent::Membership { space, record } => {
+                crate::membership::apply(tx, *space, record, slots.as_deref()).await
             }
             AuthorityEvent::Burn(notice) => {
                 let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
                 // A backup can predate the message itself. Only the next missing
                 // slot can be restored, and only from its matching signed header.
                 // Older targets already contributed to the sender's chain.
-                if state.gap.is_none() && notice.seq == state.next_seq {
-                    match &data.burn_proof {
+                let proof = data.burn_proof.as_deref().cloned().or_else(|| {
+                    let proof = slots.as_ref()?.proofs.get(&notice.seq)?;
+                    Some((proof.tombstone.clone(), proof.annotation.clone()))
+                });
+                if state.gap.is_none()
+                    && notice.seq == state.next_seq
+                    && crate::compact::rest_on_heads(tx, notice.seq, slots.as_deref()).await?
+                {
+                    state.next_seq.0 =
+                        notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
+                } else if state.gap.is_none() && notice.seq == state.next_seq {
+                    match &proof {
                         Some(proof) if proof.1.statement.epoch == state.epoch => {
                             check_burn(tx.head().scope, notice, proof)?;
                             replay_sender(
@@ -2728,8 +3328,13 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                         _ => state.missing(slots.as_deref())?,
                     }
                 }
-                if let Some(proof) = &data.burn_proof {
-                    state.stamp(proof.0.statement.time);
+                let ended = data
+                    .burned
+                    .as_ref()
+                    .map(|burned| burned.time)
+                    .or(data.burn_proof.as_ref().map(|proof| proof.0.statement.time));
+                if let Some(ended) = ended {
+                    state.stamp(ended);
                 }
                 tx.put_sequenced(
                     StateTable::Registers,
@@ -2737,9 +3342,28 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     store_encode(&state)?,
                 )
                 .await?;
+                if let Some(burned) = &data.burned {
+                    crate::compact::burned(tx, notice.seq, entry.dedup_key(), burned).await?;
+                }
+                let ended = ended.or(data.sequenced_at).unwrap_or_default();
+                tx.put_sequenced(
+                    StateTable::Registers,
+                    crate::blob::burned_at(notice.seq),
+                    store_encode(&ended)?,
+                )
+                .await?;
+                for key in [
+                    crate::acknowledgment::key(notice.seq),
+                    crate::compact::receipts_key(notice.seq),
+                ] {
+                    tx.delete_sequenced(StateTable::Registers, key).await?;
+                }
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await
+            }
+            AuthorityEvent::TombstonesCompacted { compaction, .. } => {
+                crate::compact::apply(tx, compaction).await
             }
             AuthorityEvent::PolicyGeneration {
                 generation, policy, ..
@@ -2764,6 +3388,9 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     Some(bytes) => rtk_codec::from_slice(&bytes).map_err(store_invalid)?,
                     None => SpaceState::default(),
                 };
+                if let Some(creator) = data.creator {
+                    creator.apply(tx, &mut state).await?;
+                }
                 state.policy_generation = *generation;
                 if data.retention.is_some() {
                     state.pending_floor = None;
@@ -2799,12 +3426,13 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             AuthorityEvent::RegistrationDeclared {
                 registration,
                 registrant,
+                device,
                 kind,
                 ..
             } => {
                 tx.put(
                     registration_owner_key(*registration),
-                    store_encode(&(*registrant, *kind))?,
+                    store_encode(&(*registrant, *kind, *device))?,
                 )
                 .await
             }
@@ -2937,14 +3565,27 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     // Whoever decided had not seen a later attempt. That one may have used the same outside key,
     // which this decision would change for everybody who looks for it (§10.2).
     let latest = tx
-        .get(state_key("latest-attempt", record.request_id.as_bytes()))
+        .get(state_key("latest-attempt", record.effect_id.as_bytes()))
         .await?;
     // A decision naming no attempt is stale as soon as the first one lands.
     // A named attempt may itself be missing after a restore (§19).
-    if latest.is_some_and(|latest| {
-        record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
-            || (original.is_some() && latest != attempt)
-    }) {
+    // A retired journal never authorizes another attempt. Its independently
+    // confirmed decisions name one specific attempt, even for a repeated effect.
+    let archived = record
+        .ceremony
+        .as_ref()
+        .is_some_and(|c| c.destination.is_some())
+        && original.is_some()
+        && tx
+            .get_sequenced(StateTable::Registers, crate::succession::switch::cut_key())
+            .await?
+            .is_some();
+    if !archived
+        && latest.is_some_and(|latest| {
+            record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+                || (original.is_some() && latest != attempt)
+        })
+    {
         return Err(StoreError::Refused(Outcome::PolicyInputStale));
     }
     if let Some(proof) = &record.ceremony {
@@ -2970,7 +3611,7 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         || tx
             .get(state_key(
                 "reconciliation-ended",
-                record.request_id.as_bytes(),
+                record.effect_id.as_bytes(),
             ))
             .await?
             .is_some()
@@ -3060,7 +3701,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 )
                 .await?;
                 tx.put(
-                    state_key("latest-attempt", record.request_id.as_bytes()),
+                    state_key("latest-attempt", record.effect_id.as_bytes()),
                     record.attempt_id.as_bytes().to_vec(),
                 )
                 .await
@@ -3075,6 +3716,17 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
             }
             EvidenceEvent::Reconciliation(resolution) => {
                 let record = &resolution.statement;
+                if record.resolution == rtk_proto::Resolution::ConfirmedDone
+                    && let Some(bytes) = tx
+                        .get_sequenced(
+                            rtk_store::StateTable::Registers,
+                            crate::succession::switch::cut_key(),
+                        )
+                        .await?
+                    && crate::succession::switch::is_settlement(&bytes, entry.generation())?
+                {
+                    crate::space::close_retired_claim(tx, record).await?;
+                }
                 if let Some(proof) = &record.ceremony {
                     tx.put(
                         state_key(
@@ -3089,7 +3741,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
                     tx.put(
-                        state_key("reconciliation-ended", record.request_id.as_bytes()),
+                        state_key("reconciliation-ended", record.effect_id.as_bytes()),
                         Vec::new(),
                     )
                     .await?;

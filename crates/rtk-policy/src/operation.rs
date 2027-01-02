@@ -11,6 +11,10 @@ pub struct OperationDescriptor {
     pub op_name: String,
     /// Identifier of the argument schema.
     pub args_schema_id: String,
+    /// The JSON schema an extension's module declares for its arguments (§6.4). Requests whose
+    /// arguments don't match it are refused before the operation is authorized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_schema: Option<String>,
     /// Rights that must all be present.
     pub required_rights: BTreeSet<Right>,
     /// Coarse operation class shown in the public header.
@@ -60,6 +64,7 @@ impl OperationDescriptor {
         Ok(Self {
             op_name,
             args_schema_id,
+            arguments_schema: None,
             required_rights: required_rights.into_iter().collect(),
             op_class,
             effect_class,
@@ -92,6 +97,9 @@ pub const MAX_OPERATION_ARGS: usize = 64 * 1024;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationRegistry {
     descriptors: BTreeMap<String, OperationDescriptor>,
+    /// The message kinds declared by the extensions of this endpoint (§6.1).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    kinds: BTreeSet<rtk_types::ExtensionKind>,
 }
 
 impl OperationRegistry {
@@ -120,6 +128,16 @@ impl OperationRegistry {
         Ok(())
     }
 
+    /// Declare a message kind an extension of this endpoint may send (§6.1).
+    pub fn declare_kind(&mut self, kind: rtk_types::ExtensionKind) {
+        self.kinds.insert(kind);
+    }
+
+    /// Whether `kind` is declared here.
+    pub fn declares_kind(&self, kind: &rtk_types::ExtensionKind) -> bool {
+        self.kinds.contains(kind)
+    }
+
     /// Read the link creation `op` as [`OperationDescriptor::admitting`] does, for a check of an
     /// operation that admits. No other operation changes.
     pub fn admit_by_link(&mut self, op: &str) {
@@ -139,6 +157,7 @@ impl OperationRegistry {
             .unwrap_or_else(|| OperationDescriptor {
                 op_name: op.to_owned(),
                 args_schema_id: "external.any".to_owned(),
+                arguments_schema: None,
                 required_rights: [
                     Right::new(op).unwrap_or_else(|_| Right::literal("invalid-operation"))
                 ]
@@ -206,6 +225,7 @@ fn descriptor(
     OperationDescriptor {
         op_name: op.to_owned(),
         args_schema_id: format!("core.{op}"),
+        arguments_schema: None,
         required_rights: rights(rights_),
         op_class: class,
         effect_class: effect,
@@ -359,6 +379,33 @@ const CORE_SPECS: &[CoreSpec] = &[
         effect: EffectClass::E2,
         approval: false,
         ceremony: false,
+    },
+    // §6.9: only where the secret's policy names who approves.
+    CoreSpec {
+        op: "secret:relay-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E2,
+        approval: true,
+        ceremony: true,
+    },
+    // §7.11: the second signature under a large top-up of uses.
+    CoreSpec {
+        op: "secret:top-up-approval",
+        rights: &["secret:share"],
+        class: OpClass::Act,
+        effect: EffectClass::E1,
+        approval: true,
+        ceremony: true,
+    },
+    // §7.11 ORP (b): one request, made with a secret, that changes who may do what.
+    CoreSpec {
+        op: "secret:change-approval",
+        rights: &["secret:use"],
+        class: OpClass::Act,
+        effect: EffectClass::E3,
+        approval: true,
+        ceremony: true,
     },
     CoreSpec {
         op: "declassify",

@@ -9,18 +9,21 @@
 use crate::{
     BrokerError, BrokerResult,
     context::{Caller, Shared, authority},
-    keys::WebhookMacs,
+    keys::new_webhook_key,
     member_hook::{Operation, denied, mapped},
-    wire::{self, HostVerified, IngestHook, IngestHookAction, IngestHookStatus},
+    partner_hook::{self, Ask, Place},
+    wire::{self, HostVerified, IngestHookAction, IngestHookStatus},
 };
-use rtk_proto::{DedupKey, RegistrationKind};
+use rtk_proto::DedupKey;
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{Generation, HasOutcome, Outcome, RegistrationId, SpaceId, Timestamp, defaults};
+use rtk_types::{
+    Generation, HasOutcome, Outcome, RegistrationId, SecretHandleId, SpaceId, Timestamp, defaults,
+};
 use rtk_webhooks::{
     Ed25519VerifyingKey,
     ingest::{
-        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
-        VerifiedIngest,
+        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Published, Sender,
+        VerifiedIngest, VerifiedProfile,
     },
     registration::Kind,
     signing::TrustedKey,
@@ -31,6 +34,8 @@ use zeroize::Zeroizing;
 
 /// Events of one registration waiting for its device. Past it the sender is told to come back.
 const PENDING: usize = 64;
+/// What one answer carries of an event's body.
+const PART: usize = 512 * 1024;
 /// Keys accepted at once while a rotation retires earlier ones.
 const KEYS: usize = 8;
 /// Concurrent deliveries of one registration may each lose a race to store theirs.
@@ -53,6 +58,8 @@ fn event_key(id: RegistrationId, event: DedupKey) -> DedupKey {
 struct Hook {
     config: IngestConfig,
     sender: Sender,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<Published>,
     expires: Timestamp,
     /// Who registered it: their current rights are read again for every event.
     owner: Caller,
@@ -65,11 +72,27 @@ struct Hook {
 enum Key {
     Public([u8; 32]),
     /// A secret this broker derives for the sender.
-    Shared(Generation),
+    Shared(SecretHandleId),
 }
 
 impl Hook {
-    fn registration(&self, now: Timestamp) -> BrokerResult<IngestRegistration> {
+    fn profile(&self) -> BrokerResult<VerifiedProfile> {
+        let source = self.sender.source(self.config.id);
+        self.sender
+            .declared(source, self.published.as_ref())
+            .map_err(mapped)
+    }
+    fn place(&self, kept: SpaceId) -> Place {
+        Place {
+            space: self.config.space,
+            kept,
+        }
+    }
+    fn registration(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> BrokerResult<IngestRegistration> {
         let keys = self
             .keys
             .iter()
@@ -78,21 +101,17 @@ impl Hook {
             })
             .map(|(key, _)| match key {
                 Key::Public(key) => Ed25519VerifyingKey::from_bytes(key).map(TrustedKey::Ed25519),
-                Key::Shared(generation) => {
-                    Ok(TrustedKey::CompatHmac(WebhookMacs::handle(*generation)))
-                }
+                Key::Shared(key) => Ok(TrustedKey::CompatHmac(*key)),
             })
             .collect::<rtk_webhooks::Result<Vec<_>>>()
             .map_err(mapped)?;
         IngestRegistration::new(
             self.config.clone(),
-            self.sender
-                .profile(self.sender.source(self.config.id))
-                .map_err(mapped)?,
+            self.profile()?,
             Placement::Host,
             false,
             Ok(()),
-            defaults::DEDUP_RETENTION,
+            bounds.dedup_retention(),
             keys,
         )
         .map_err(mapped)
@@ -114,23 +133,18 @@ impl Hook {
             event: None,
         }
     }
-    /// The key of the next generation, and the secret to show for it once.
+    /// A new key, and the secret to show for it once.
     fn next_key<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
-        generation: Generation,
         given: Option<[u8; 32]>,
     ) -> BrokerResult<(Key, Option<String>)> {
         match (self.sender.shares_secret(), given) {
-            (true, None) => Ok((
-                Key::Shared(generation),
-                Some(
-                    shared
-                        .keys
-                        .webhook_secret(self.config.id, generation)?
-                        .to_string(),
-                ),
-            )),
+            (true, None) if !self.sender.makes_secret() => {
+                let key = new_webhook_key();
+                let secret = shared.keys.webhook_secret(self.config.id, key)?;
+                Ok((Key::Shared(key), Some(secret.to_string())))
+            }
             (false, Some(key)) => {
                 Ed25519VerifyingKey::from_bytes(&key).map_err(mapped)?;
                 Ok((Key::Public(key), None))
@@ -141,6 +155,7 @@ impl Hook {
     async fn save<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
+        kept: SpaceId,
         prior: Option<Vec<u8>>,
         declare: bool,
         event: Option<(DedupKey, Option<Vec<u8>>)>,
@@ -158,55 +173,29 @@ impl Hook {
             declare,
             event: event.map(|(event, body)| (event_key(self.config.id, event), body)),
         }
-        .submit(shared, self.config.space, self.config.device)
+        .submit(shared, self.place(kept), self.config.device)
         .await?;
         Ok(())
     }
 }
 
-/// The registration is still its owner's, in the journal and by their current rights.
-async fn live<P, J>(shared: &Arc<Shared<P, J>>, hook: &Hook) -> BrokerResult<()>
+async fn live<P, J>(shared: &Arc<Shared<P, J>>, place: Place, hook: &Hook) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let config = &hook.config;
-    let authority = authority(shared);
-    if shared.now() >= hook.expires
-        || authority
-            .registration_owner(config.space, config.id)
-            .await?
-            != Some((config.registrant, RegistrationKind::Webhook))
-        || authority
-            .registration_removed(config.space, config.id)
-            .await?
-            .is_some()
-        || shared.is_revoked(config.registrant, config.device).await?
-    {
+    if shared.now() >= hook.expires {
         return Err(denied());
     }
-    allowed(shared, &hook.owner, config.space).await
-}
-async fn allowed<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    caller: &Caller,
-    space: SpaceId,
-) -> BrokerResult<()>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    let rights = crate::session::member_of(shared, caller, space).await?;
-    if crate::policy::holds(&rights, Kind::Ingest.right()) {
-        Ok(())
-    } else {
-        Err(denied())
-    }
+    let (id, owner) = (hook.config.id, &hook.owner);
+    partner_hook::live(shared, place, id, Kind::Ingest, owner, Ask::Standing)
+        .await
+        .map(drop)
 }
 async fn load<P, J>(
     shared: &Arc<Shared<P, J>>,
-    space: SpaceId,
+    kept: SpaceId,
     id: RegistrationId,
 ) -> BrokerResult<(Vec<u8>, Hook)>
 where
@@ -216,7 +205,7 @@ where
     let bytes = shared
         .journals
         .primary
-        .read_register(space, key(id))
+        .read_register(kept, key(id))
         .await?
         .filter(|bytes| !bytes.is_empty())
         .ok_or_else(BrokerError::not_found)?;
@@ -227,14 +216,15 @@ where
 pub(crate) async fn request<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
-    input: IngestHook,
+    place: Place,
+    action: IngestHookAction,
 ) -> BrokerResult<IngestHookStatus>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    let IngestHook { space, action } = input;
+    let Place { space, kept } = place;
     let now = shared.now();
     let id = match &action {
         IngestHookAction::Declare {
@@ -243,11 +233,12 @@ where
             origin,
             key,
             expires,
+            published,
         } => {
-            allowed(shared, caller, space).await?;
             if *expires <= now {
                 return Err(denied());
             }
+            partner_hook::allowed(shared, place, Kind::Ingest, caller).await?;
             let mut hook = Hook {
                 config: IngestConfig {
                     id: *registration,
@@ -260,22 +251,27 @@ where
                     origin: origin.clone(),
                 },
                 sender: *sender,
+                published: published.clone(),
                 expires: *expires,
                 owner: caller.clone(),
                 generation: Generation(1),
                 keys: Vec::new(),
                 pending: Vec::new(),
             };
-            let (key, secret) = hook.next_key(shared, Generation(1), *key)?;
+            let (key, secret) = hook.next_key(shared, *key)?;
             hook.keys.push((key, None));
             // Refused here if anything of it could not be verified under later.
-            hook.registration(now)?;
-            hook.save(shared, None, true, None).await?;
-            shared.member_hooks.open_ingest(*registration, space);
+            hook.registration(&shared.bounds, now)?;
+            partner_hook::declare(shared, place, *registration, Kind::Ingest, caller).await?;
+            hook.save(shared, kept, None, true, None).await?;
+            shared.member_hooks.open_ingest(*registration, kept);
             return Ok(hook.status(secret));
         }
         IngestHookAction::Inspect(id)
         | IngestHookAction::Take(id)
+        | IngestHookAction::TakeMore {
+            registration: id, ..
+        }
         | IngestHookAction::Rotate {
             registration: id, ..
         }
@@ -284,7 +280,7 @@ where
         } => *id,
     };
     for _ in 0..RACES {
-        let (bytes, mut hook) = load(shared, space, id).await?;
+        let (bytes, mut hook) = load(shared, kept, id).await?;
         // What is waiting is for the device that registered, and nobody else.
         if hook.config.registrant != caller.principal
             || hook.config.device != caller.device
@@ -295,28 +291,39 @@ where
         if matches!(action, IngestHookAction::Inspect(_)) {
             let mut status = hook.status(None);
             status.removed = authority(shared)
-                .registration_removed(space, id)
+                .registration_removed(kept, id)
                 .await?
                 .is_some();
             return Ok(status);
         }
         if now >= hook.expires {
-            forget(shared, space, id).await?;
+            forget(shared, place, id).await?;
             return Err(denied());
         }
-        live(shared, &hook).await?;
+        live(shared, place, &hook).await?;
         let mut secret = None;
         let event = match &action {
-            IngestHookAction::Take(_) => {
+            IngestHookAction::Take(_) | IngestHookAction::TakeMore { .. } => {
                 let mut status = hook.status(None);
-                if let Some(event) = hook.pending.first() {
+                let (wanted, offset) = match &action {
+                    IngestHookAction::TakeMore { event, offset, .. } => (Some(event), *offset),
+                    _ => (hook.pending.first(), 0),
+                };
+                if let Some(event) = wanted.filter(|event| hook.pending.contains(event)) {
                     let stored = shared
                         .journals
                         .primary
-                        .read_register(space, event_key(id, *event))
+                        .read_register(kept, event_key(id, *event))
                         .await?
                         .ok_or(BrokerError::Failed("ingest event"))?;
-                    status.event = Some(wire::decode(&stored)?);
+                    let mut held: HostVerified = wire::decode(&stored)?;
+                    let whole = held.body.len();
+                    if whole > PART {
+                        let from = usize::try_from(offset).map_or(whole, |at| at.min(whole));
+                        held.body = held.body[from..whole.min(from + PART)].to_vec();
+                        held.size = u32::try_from(whole).ok();
+                    }
+                    status.event = Some(held);
                 }
                 return Ok(status);
             }
@@ -336,8 +343,7 @@ where
                 if hook.keys.len() >= KEYS {
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
-                let generation = Generation(hook.generation.0 + 1);
-                let (key, shown) = hook.next_key(shared, generation, *key)?;
+                let (key, shown) = hook.next_key(shared, *key)?;
                 if hook.keys.iter().any(|(held, _)| *held == key) {
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
@@ -345,7 +351,7 @@ where
                     retired.get_or_insert(now);
                 }
                 hook.keys.insert(0, (key, None));
-                hook.generation = generation;
+                hook.generation = Generation(hook.generation.0 + 1);
                 secret = shown;
                 None
             }
@@ -353,7 +359,7 @@ where
                 return Err(denied());
             }
         };
-        match hook.save(shared, Some(bytes), false, event).await {
+        match hook.save(shared, kept, Some(bytes), false, event).await {
             // An event arrived meanwhile.
             Err(error) if error.outcome() == Outcome::CasConflict => {}
             result => return result.map(|()| hook.status(secret)),
@@ -365,7 +371,7 @@ where
 /// A removed registration keeps nothing a provider sent it.
 pub(crate) async fn forget<P, J>(
     shared: &Arc<Shared<P, J>>,
-    space: SpaceId,
+    place: Place,
     id: RegistrationId,
 ) -> BrokerResult<()>
 where
@@ -374,7 +380,7 @@ where
 {
     shared.member_hooks.close_ingest(id);
     loop {
-        let (bytes, mut hook) = match load(shared, space, id).await {
+        let (bytes, mut hook) = match load(shared, place.kept, id).await {
             Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
             loaded => loaded?,
         };
@@ -394,7 +400,7 @@ where
             declare: false,
             event: event.map(|event| (event_key(id, event), None)),
         };
-        match operation.submit(shared, space, hook.config.device).await {
+        match operation.submit(shared, place, hook.config.device).await {
             Ok(_) if done => return Ok(()),
             Ok(_) => {}
             Err(error) if error.outcome() == Outcome::CasConflict => {}
@@ -403,29 +409,42 @@ where
     }
 }
 
-pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<()>
+pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>, kept: SpaceId) -> BrokerResult<()>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    if let Some(bytes) = shared
-        .journals
-        .primary
-        .read_register(space, index())
-        .await?
-    {
+    if let Some(bytes) = shared.journals.primary.read_register(kept, index()).await? {
         for (id, (_, until)) in wire::decode::<crate::ping_hook::Index>(&bytes)? {
             if shared.now() < until {
-                shared.member_hooks.open_ingest(id, space);
-            } else {
-                forget(shared, space, id).await?;
+                shared.member_hooks.open_ingest(id, kept);
+            } else if let Ok((_, hook)) = load(shared, kept, id).await {
+                forget(shared, hook.place(kept), id).await?;
             }
         }
     }
     Ok(())
 }
 
-/// Take in what a provider posted for `id`: `Ok` once an authentic event is stored.
+/// The largest event whose sender a live registration here has declared (PRD §25 C1).
+pub(crate) async fn largest<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    id: RegistrationId,
+) -> BrokerResult<u64>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let space = shared
+        .member_hooks
+        .ingest_space(id)
+        .ok_or_else(BrokerError::not_found)?;
+    let (_, hook) = load(shared, space, id).await?;
+    Ok(hook.profile()?.declaration().max_body)
+}
+
+/// Take in what a provider posted for `id`: `Ok` once an authentic event is stored, within the time
+/// a provider waits for an answer (PRD §25 C1).
 pub(crate) async fn receive<P, J>(
     shared: &Arc<Shared<P, J>>,
     id: RegistrationId,
@@ -436,13 +455,28 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let space = shared
+    let deadline = std::time::Duration::from_millis(defaults::INGEST_ACK_DEADLINE.as_millis());
+    tokio::time::timeout(deadline, taken_in(shared, id, headers, body))
+        .await
+        .unwrap_or_else(|_| Err(BrokerError::refused(Outcome::TimedOut)))
+}
+async fn taken_in<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    id: RegistrationId,
+    headers: &http::HeaderMap,
+    body: Zeroizing<Vec<u8>>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let kept = shared
         .member_hooks
         .ingest_space(id)
         .ok_or_else(BrokerError::not_found)?;
-    let (_, hook) = load(shared, space, id).await?;
+    let (_, hook) = load(shared, kept, id).await?;
     // A provider learns nothing of why a registration ended.
-    match live(shared, &hook).await {
+    match live(shared, hook.place(kept), &hook).await {
         Err(error)
             if matches!(
                 error.outcome(),
@@ -455,12 +489,12 @@ where
     }
     let now = shared.now();
     rtk_webhooks::ingest::receive(
-        &hook.registration(now)?,
+        &hook.registration(&shared.bounds, now)?,
         headers,
         body,
         now,
         &shared.keys.webhook_macs(id),
-        &Held { shared, space, id },
+        &Held { shared, kept, id },
         shared.journals.compute(),
     )
     .await
@@ -469,7 +503,7 @@ where
 }
 struct Held<'a, P, J> {
     shared: &'a Arc<Shared<P, J>>,
-    space: SpaceId,
+    kept: SpaceId,
     id: RegistrationId,
 }
 impl<P, J> DurableAccept for Held<'_, P, J>
@@ -485,11 +519,12 @@ where
             event_id: payload.event_id.clone(),
             received_at: payload.received_at,
             body: payload.content.clone(),
+            size: None,
         };
         let store = async {
             let stored = wire::encode(&held)?;
             for _ in 0..RACES {
-                let (bytes, mut hook) = load(self.shared, self.space, self.id).await?;
+                let (bytes, mut hook) = load(self.shared, self.kept, self.id).await?;
                 if hook.pending.contains(&key) {
                     return Ok(true);
                 }
@@ -500,6 +535,7 @@ where
                 match hook
                     .save(
                         self.shared,
+                        self.kept,
                         Some(bytes),
                         false,
                         Some((key, Some(stored.clone()))),

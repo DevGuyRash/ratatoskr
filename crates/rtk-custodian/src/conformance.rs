@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 /// The conformance statement template version this build fills in.
 pub const TEMPLATE_VERSION: u32 = 1;
 
+/// §17.5 "Linux, user install": the custodian runs as its agents' own user, outside the namespaces
+/// in which the launcher holds each of them.
+pub const CONFINEMENT: &str = "linux-userns-landlock-seccomp";
+
 /// What the build and platform classifier supply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConformanceInput {
@@ -29,6 +33,14 @@ pub struct ConformanceInput {
     pub build_digest: [u8; 32],
     /// The declared constructions, each named as its §17.5 row.
     pub constructions: Vec<String>,
+}
+
+impl ConformanceInput {
+    /// Whether the class is stated toward confined agents only (§17.5 "Linux, user install"). It then
+    /// holds in their isolated cells, and nowhere else in this custodian.
+    pub(crate) fn toward_confined_only(&self) -> bool {
+        self.constructions == [CONFINEMENT]
+    }
 }
 
 /// The signed conformance statement.
@@ -54,6 +66,9 @@ pub struct ConformanceStatement {
     pub attested_until: Option<Timestamp>,
     /// When the statement was made.
     pub at: Timestamp,
+    /// The hardware counter this custodian is bound to (§25 A3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counter: Option<crate::counter::CounterRecord>,
 }
 
 impl rtk_proto::Statement for ConformanceStatement {
@@ -73,6 +88,17 @@ impl ConformanceStatement {
 }
 
 impl Custodian {
+    /// This custodian's word that no agent reaches the session of the person who decides on its
+    /// installation (§12.9, §25 B3). The caller read that in the receipt of the installation.
+    pub fn agents_apart(&self) -> Result<Signed<rtk_identity::AgentsApart>> {
+        Ok(Signed::sign(
+            rtk_identity::AgentsApart {
+                custodian: self.inner.keys.custodian_key(),
+            },
+            self.inner.keys.device(),
+        )?)
+    }
+
     /// Reproduce the published document, including its fixed issuance time. Current
     /// custody is evaluated separately by `custody()` using the clock and expiry.
     pub fn conformance_statement(
@@ -94,6 +120,11 @@ impl Custodian {
                     .then_some(input.facts.attested_until)
                     .flatten(),
                 at: now,
+                counter: self
+                    .inner
+                    .counter
+                    .as_ref()
+                    .map(|counter| counter.record().clone()),
             },
             self.inner.keys.device(),
         )?)

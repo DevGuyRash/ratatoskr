@@ -44,6 +44,7 @@ where
         .await
         .unwrap();
     let event = IngestEvent {
+        thread: None,
         registration,
         event_id: "event-1".into(),
         received_at: pki.now(),
@@ -101,6 +102,7 @@ where
         .unwrap();
     let event = rtk_sdk::IngestAttachments {
         event: IngestEvent {
+            thread: None,
             registration,
             event_id: "event-with-file".into(),
             received_at: pki.now(),
@@ -157,6 +159,7 @@ where
     info.name = "substituted.txt".into();
     let forged = rtk_sdk::IngestAttachments {
         event: IngestEvent {
+            thread: None,
             registration,
             event_id: "substituted".into(),
             received_at: pki.now(),

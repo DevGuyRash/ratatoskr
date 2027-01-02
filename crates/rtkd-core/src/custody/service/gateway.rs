@@ -3,6 +3,7 @@
 //! private socket. The supervisor opens the authenticated service link.
 use super::{Answer, Command, Error, Result, Service, ServicePeer, decode, encode};
 use rtk_custodian::protocol::{GateAnswer, GateCall, InstalledReply, InstalledUse};
+use rtk_env::log::{Step, note};
 use rtk_types::{HasOutcome, Outcome};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
@@ -131,7 +132,7 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
                     let peer = peer.clone();
                     calls.spawn(async move {
                         if let Err(error) = exchange(&peer, stream).await {
-                            tracing::warn!(outcome = %error.outcome(), "installed gateway custody request failed");
+                            note!(Warn, Step::Custodian, "installed gateway custody request failed", outcome = error.outcome());
                         }
                     });
                 }

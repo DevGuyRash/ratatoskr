@@ -1,6 +1,6 @@
 //! An applied system install as its running services and its operator's CLI read it back
 //! (PRD §17.5, §20.1): the root-owned receipt, and whether what it records is still in place.
-use super::{CONSTRUCTION, CUSTODIAN_USER, PREFIX, Service};
+use super::{CONSTRUCTION, PREFIX, Service};
 use crate::{Error, Result, process::file_digest};
 use rtk_kt::ReleaseSignerSet;
 use rtk_sdk::installation::ConformanceRecord;
@@ -18,10 +18,9 @@ use zeroize::Zeroizing;
 
 pub(super) const RECEIPT: &str = "/etc/ratatoskr/install.json";
 pub(super) const RELEASE: &str = "/etc/ratatoskr/release.rce";
-pub(super) const CONFORMANCE: &str = "/etc/ratatoskr/conformance.rce";
 pub(super) const OPERATOR: &str = "/etc/ratatoskr/operator";
 pub(super) const CREDENTIALS: &str = "/etc/ratatoskr/credentials";
-const RECEIPT_VERSION: u32 = 2;
+const RECEIPT_VERSION: u32 = 3;
 
 pub(super) fn executable() -> PathBuf {
     Path::new(PREFIX).join("rtkd")
@@ -30,19 +29,18 @@ pub(super) fn executable() -> PathBuf {
 pub(super) fn previous() -> PathBuf {
     Path::new(PREFIX).join("rtkd.previous")
 }
+/// The program that is being installed, while it installs itself.
+pub(super) fn installer() -> PathBuf {
+    Path::new(PREFIX).join("rtkd.installer")
+}
 /// Root's own installer, once something is installed. While an upgrade is not finished that is the
-/// previous executable: the new one may be the one that does not run.
+/// one that began it, or else the previous executable: the new one may not run as a service.
 pub fn own_installer() -> Option<PathBuf> {
-    [previous(), executable()]
+    [installer(), previous(), executable()]
         .into_iter()
         .find(|path| path.exists())
 }
 
-/// T-CELL's init, beside the executable that starts it (§7.11).
-#[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
-pub(crate) fn cell_init() -> PathBuf {
-    Path::new(PREFIX).join(crate::ops::daemon::CELL_INIT)
-}
 /// The veiled programs an administrator put there, one directory per SHA-256 (§7.11).
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) fn veiled_programs() -> PathBuf {
@@ -60,6 +58,14 @@ pub(super) enum Progress {
     Removing,
 }
 
+/// What one service alone has: files the installer put in place for it, and accounts it made.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Owned {
+    pub files: BTreeSet<PathBuf>,
+    pub accounts: BTreeSet<String>,
+}
+
 /// What the installer recorded: root-owned, readable by everyone, and holding no secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +75,10 @@ pub(super) struct Receipt {
     pub services: BTreeSet<String>,
     /// The account whose processes may use the services' local APIs (§4.9).
     pub operator: String,
+    /// The account of the person who decides, where it is another than the operator's, under which
+    /// their agents run (§12.9 CC-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// The release signers in force (§7.8): those the first installation pinned, or the ones they
     /// rotated to since.
     pub release_signers: ReleaseSignerSet,
@@ -77,24 +87,44 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Which of the files, and which accounts, belong to one of the services alone.
+    pub owned: BTreeMap<String, Owned>,
+    /// Services that are being removed while the others go on.
+    pub removing: BTreeSet<String>,
     /// The run that made this installation. A service writes it into its own state before it acts
     /// for anyone ([`Installation::mark_serving`]), which is how a later run knows that it did.
     pub attempt: String,
+    /// Whether this is an image whose services each run in a container of their own
+    /// ([`super::container`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container: bool,
 }
 impl Receipt {
+    /// The §17.5 row its custodians construct.
+    pub fn construction(container: bool) -> &'static str {
+        if container {
+            rtk_labels::platform::LINUX_CONTAINER
+        } else {
+            CONSTRUCTION
+        }
+    }
     pub fn new(operator: String, release_signers: ReleaseSignerSet) -> Self {
         Self {
             version: RECEIPT_VERSION,
             progress: Progress::Installing,
             services: BTreeSet::new(),
             operator,
+            person: None,
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
+            owned: BTreeMap::new(),
+            removing: BTreeSet::new(),
             attempt: format!(
                 "{:016x}",
                 rand_core::RngCore::next_u64(&mut rand_core::OsRng)
             ),
+            container: false,
         }
     }
     /// Whether this installation, or one it replaces, put `digest` at `path`.
@@ -110,6 +140,35 @@ impl Receipt {
             .iter()
             .map(|name| Service::parse(name))
             .collect()
+    }
+    /// The files that are `service`'s alone.
+    pub fn files_of(&self, service: Service) -> BTreeSet<PathBuf> {
+        self.owned
+            .get(&service.name())
+            .map(|owned| owned.files.clone())
+            .unwrap_or_default()
+    }
+    /// Take `service` out of the record, with what is its alone.
+    pub fn forget(&mut self, service: Service) {
+        let name = service.name();
+        for path in self.files_of(service) {
+            self.files.remove(&path);
+            self.previous.remove(&path);
+        }
+        self.owned.remove(&name);
+        self.services.remove(&name);
+        self.removing.remove(&name);
+    }
+    /// What concerns `service`: all but what other services have alone. While that stays the same
+    /// another one may come, go or change.
+    pub fn concerning(&self, service: Option<Service>) -> Result<Self> {
+        let mut record = self.clone();
+        for other in self.services()? {
+            if Some(other) != service {
+                record.forget(other);
+            }
+        }
+        Ok(record)
     }
 }
 
@@ -206,9 +265,30 @@ pub(super) fn read_receipt(root: &Path) -> Result<Option<Receipt>> {
     Ok(Some(receipt))
 }
 
-fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
-    rtk_codec::from_slice(&read_root_owned(Path::new(path), MAX_FILE)?)
+fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
+    rtk_codec::from_slice(&read_root_owned(path, MAX_FILE)?)
         .map_err(|_| Error::refused(Outcome::SignatureInvalid, "installed signed record"))
+}
+
+/// The groups whose members become root without anybody's leave, or as good as.
+const ADMINISTRATIVE: [&str; 6] = ["root", "wheel", "sudo", "admin", "docker", "lxd"];
+
+/// The administrative group that the account `name` of this computer belongs to, if any. Agents who
+/// run under such an account reach every other one.
+pub(super) fn administrates(name: &str) -> Result<Option<&'static str>> {
+    let user = nix::unistd::User::from_name(name)
+        .map_err(|_| Error::absent("installed account lookup"))?
+        .ok_or_else(|| Error::absent("an installed account is missing"))?;
+    for group in ADMINISTRATIVE {
+        let found = nix::unistd::Group::from_name(group)
+            .map_err(|_| Error::absent("installed group lookup"))?;
+        if found.is_some_and(|found| {
+            found.gid == user.gid || found.mem.iter().any(|member| member == name)
+        }) {
+            return Ok(Some(group));
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn uid(name: &str) -> Result<u32> {
@@ -228,10 +308,14 @@ pub(super) fn stamp(m: &Metadata) -> Stamp {
 /// In a service's state: the attempt under which it last began to act for someone.
 const SERVED: &str = "served";
 
-/// Whether one of `services` began to act for someone under `attempt`.
-pub(super) fn served(root: &Path, services: &BTreeSet<Service>, attempt: &str) -> bool {
+/// Those of `services` that began to act for someone under `attempt`.
+pub(super) fn served(
+    root: &Path,
+    services: &BTreeSet<Service>,
+    attempt: &str,
+) -> BTreeSet<Service> {
     use std::os::unix::fs::OpenOptionsExt;
-    services.iter().any(|service| {
+    let serves = |service: &Service| {
         let mut mark = String::new();
         std::fs::OpenOptions::new()
             .read(true)
@@ -239,48 +323,69 @@ pub(super) fn served(root: &Path, services: &BTreeSet<Service>, attempt: &str) -
             .open(within(root, &service.state()).join(SERVED))
             .and_then(|file| file.take(64).read_to_string(&mut mark))
             .is_ok_and(|_| mark == attempt)
-    })
+    };
+    services.iter().copied().filter(serves).collect()
 }
 
 /// The installation this process belongs to.
 pub struct Installation {
     receipt: Receipt,
+    /// The service this process is, or whose custodian it is.
+    service: Option<Service>,
     operator: u32,
-    custodian: u32,
+    person: Option<u32>,
     build: [u8; 32],
-    /// The files whose recorded digest was checked, and what they looked like then.
-    checked: Mutex<BTreeMap<PathBuf, Stamp>>,
+    /// The digest of each file that was read, by what it looked like then. The programs of the
+    /// services are links to one file.
+    checked: Mutex<BTreeMap<Stamp, String>>,
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     grants: super::plain::Grants,
 }
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
     pub fn load() -> Result<Self> {
+        Self::read(None)
+    }
+    fn read(service: Option<Service>) -> Result<Self> {
         let receipt = read_receipt(Path::new("/"))?
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "no system installation"))?;
         let build = receipt
             .files
-            .get(&executable())
+            .get(&service.map_or_else(executable, Service::program))
             .and_then(|digest| data_encoding::HEXLOWER.decode(digest.as_bytes()).ok())
             .and_then(|digest| digest.try_into().ok())
             .ok_or_else(|| Error::malformed("installation receipt executable"))?;
         Ok(Self {
             operator: uid(&receipt.operator)?,
-            custodian: uid(CUSTODIAN_USER)?,
+            person: receipt.person.as_deref().map(uid).transpose()?,
             build,
             receipt,
+            service,
             checked: Mutex::default(),
             #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             grants: Default::default(),
         })
     }
-    /// [`Self::load`] for a service that is about to start. While a run of the installer is not
+    /// [`Self::load`] for a process that uses the installation without being one of its services.
+    pub fn whole() -> Result<Self> {
+        Self::read(None)?.finished()
+    }
+    /// [`Self::load`] for `service` or its custodian, which is about to start. While a run of the installer is not
     /// finished, the files and stores it finds may belong to different versions, or a store may be
     /// missing that the next run puts back: beside an empty custodian an endpoint would certify a
     /// new one. So nothing starts until the receipt says that the installation is whole.
-    pub fn for_service() -> Result<Self> {
-        let installation = Self::load()?;
-        if installation.receipt.progress != Progress::Complete {
+    pub fn for_service(service: Service) -> Result<Self> {
+        let installation = Self::read(Some(service))?.finished()?;
+        if installation.receipt.removing.contains(&service.name()) {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "this service is being removed; run the installer again as root to finish that",
+            ));
+        }
+        Ok(installation)
+    }
+    fn finished(self) -> Result<Self> {
+        if self.receipt.progress != Progress::Complete {
             if let Some(installer) = own_installer() {
                 eprintln!(
                     "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `sudo {} install --system`",
@@ -292,7 +397,7 @@ impl Installation {
                 "a run of the installer was cut off; run it again as root",
             ));
         }
-        Ok(installation)
+        Ok(self)
     }
     /// Record in `service`'s own state that this installation begins to act for someone. From here
     /// on an upgrade cannot be taken back.
@@ -306,21 +411,47 @@ impl Installation {
         rtk_crypto::private_fs::sync_directory(&state)?;
         Ok(())
     }
+    /// The §17.5 row this installation's custodians construct.
+    pub fn construction(&self) -> &'static str {
+        Receipt::construction(self.receipt.container)
+    }
+    /// Whether each of its services runs in a container of its own.
+    pub fn in_container(&self) -> bool {
+        self.receipt.container
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn services(&self) -> Result<BTreeSet<Service>> {
+        self.receipt.services()
+    }
     /// The account whose processes may use the services' local APIs.
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
+    /// The account the person decides from with a security key, if the installation keeps one apart
+    /// from the operator's.
+    pub fn person_uid(&self) -> Option<u32> {
+        self.person.filter(|person| *person != self.operator)
+    }
+    /// Whether no agent of this installation reaches the session of the person who decides (§25 B3):
+    /// the service takes agents from the operator's account alone, the person has another, and the
+    /// operator's gives nobody power over it.
+    pub(crate) fn agents_apart(&self) -> bool {
+        !self.in_container()
+            && self.person_uid().is_some_and(|person| person != 0)
+            && self.operator != 0
+            && administrates(&self.receipt.operator).is_ok_and(|group| group.is_none())
+    }
     pub fn custodian_uid(&self, service: Service) -> Result<u32> {
-        if service == Service::Gateway {
-            return uid(service.custody_account());
-        }
-        Ok(self.custodian)
+        self.account(service, &service.custody_account())
     }
     pub fn service_uid(&self, service: Service) -> Result<u32> {
+        self.account(service, &service.user())
+    }
+    fn account(&self, service: Service, name: &str) -> Result<u32> {
         if !self.receipt.services.contains(&service.name()) {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
-        uid(&service.user())
+        uid(name)
     }
     /// Check both live identities as well as the directory which holds the
     /// gateway's device keys and supervisor socket. No other service shares either UID.
@@ -333,7 +464,6 @@ impl Installation {
         if own == custody
             || overlaps(0)
             || overlaps(self.operator)
-            || overlaps(self.custodian)
             || own != rtk_ipc::current_user_id()
             || !md.is_dir()
             || md.uid() != own
@@ -344,7 +474,9 @@ impl Installation {
             ));
         }
         for service in self.receipt.services()? {
-            if service != gateway && overlaps(self.service_uid(service)?) {
+            if service != gateway
+                && (overlaps(self.service_uid(service)?) || overlaps(self.custodian_uid(service)?))
+            {
                 return Err(Error::absent("another service shares a gateway account"));
             }
         }
@@ -398,21 +530,23 @@ impl Installation {
         }
         Ok(accounts)
     }
-    /// SHA-256 of the installed executable.
+    /// SHA-256 of the program this service runs, or of the installed executable.
     pub fn build(&self) -> [u8; 32] {
         self.build
     }
 
-    /// Whether the installation is whole: the receipt is the one this process started under and
-    /// records a finished installation, and every file it lists is present, unchanged and
-    /// writable by root alone. Any defect is `capability-absent`: the construction is not there.
-    /// Digests are taken once and again whenever a file changed.
+    /// Whether the installation is whole: what the receipt says of this service is what it started
+    /// under and records a finished installation, and every file it lists for this service or for
+    /// all is present, unchanged and writable by root alone. Any defect is `capability-absent`: the construction is not there.
+    /// Digests are taken once and again whenever a file changed. What another service has alone is
+    /// that one's to answer for.
     pub fn verify(&self) -> Result<()> {
         let damaged = |reason| Error::absent(reason);
         let current = read_receipt(Path::new("/"))
             .map_err(|_| damaged("the installation receipt cannot be read or is not root's"))?
             .ok_or_else(|| damaged("the installation receipt is missing"))?;
-        if current != self.receipt {
+        let own = self.receipt.concerning(self.service)?;
+        if current.concerning(self.service)? != own {
             return Err(damaged(
                 "the installation changed since this service started; restart it",
             ));
@@ -424,38 +558,32 @@ impl Installation {
             .checked
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (path, digest) in &self.receipt.files {
+        for (path, digest) in &own.files {
             let (file, metadata) = open_root_owned(path).map_err(|_| {
                 damaged("an installed file is missing or another account can change it")
             })?;
             let now = stamp(&metadata);
-            if checked.get(path) == Some(&now) {
+            if checked.get(&now) == Some(digest) {
                 continue;
             }
             if hex(file_digest(file)?) != *digest {
                 return Err(damaged("an installed file is not the one installed"));
             }
-            checked.insert(path.clone(), now);
+            checked.insert(now, digest.clone());
         }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         self.grants.refuse(
-            self.receipt
-                .files
+            own.files
                 .keys()
                 .cloned()
                 .chain([RECEIPT.into()])
-                .chain(
-                    self.receipt
-                        .services()?
-                        .into_iter()
-                        .map(Service::custody_root),
-                )
-                .chain(self.receipt.services()?.into_iter().map(Service::state)),
+                .chain(own.services()?.into_iter().map(Service::custody_root))
+                .chain(own.services()?.into_iter().map(Service::state)),
         )?;
         Ok(())
     }
 
-    /// Whether this process runs exactly the installed executable.
+    /// Whether this process runs exactly the program installed for it.
     pub fn verify_self(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         let own = "/proc/self/exe";
@@ -466,17 +594,37 @@ impl Installation {
                 "this process is not running the installed executable",
             ));
         }
+        // Where the installation has a starter for this account, the sandbox it gave must be there.
+        #[cfg(target_os = "macos")]
+        if let Some(service) = self.service
+            && !rtk_ipc::observe_service_sandbox()
+            && self
+                .receipt
+                .files
+                .contains_key(&service.directory().join(service.user()))
+        {
+            return Err(Error::absent(
+                "the App Sandbox this service was installed with is not in force",
+            ));
+        }
         Ok(())
     }
 
     /// The release signers' record that the harness proved this construction with exactly the
     /// installed build (§25 F2).
     pub fn conformance(&self) -> Result<ConformanceRecord> {
-        let record: ConformanceRecord = record(CONFORMANCE).map_err(|_| {
+        let service = self
+            .service
+            .ok_or_else(|| Error::absent("only an installed service has a class"))?;
+        let record: ConformanceRecord = record(&service.conformance()).map_err(|_| {
             Error::absent("no release-signed conformance record for this build is installed")
         })?;
         record
-            .check(CONSTRUCTION, self.build, &self.receipt.release_signers)
+            .check(
+                self.construction(),
+                self.build,
+                &self.receipt.release_signers,
+            )
             .map_err(|_| {
                 Error::absent("the installed conformance record does not cover this build")
             })?;
@@ -493,15 +641,19 @@ pub struct Access {
     pub authorization: Zeroizing<String>,
 }
 impl Access {
-    /// Read the operator's credential for `service`. Only the installed operator account, or
-    /// root, can.
+    /// Read the credential for `service` of the installed operator account or of the person's. Only
+    /// that account, or root, can.
     pub fn load(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::whole()?;
         let server_uid = installation.service_uid(service)?;
         let mut authorization = Zeroizing::new(String::new());
-        File::open(operator_file(service))?
-            .take(4096)
-            .read_to_string(&mut authorization)?;
+        let file = match File::open(operator_file(service)) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                File::open(person_file(service)).map_err(|_| error)?
+            }
+            opened => opened?,
+        };
+        file.take(4096).read_to_string(&mut authorization)?;
         Ok(Self {
             socket: service.api_socket(),
             server_uid,
@@ -513,6 +665,9 @@ impl Access {
 
 pub(super) fn operator_file(service: Service) -> PathBuf {
     Path::new(OPERATOR).join(format!("{}.authorization", service.name()))
+}
+pub(super) fn person_file(service: Service) -> PathBuf {
+    Path::new(OPERATOR).join(format!("{}.person", service.name()))
 }
 pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     Path::new(CREDENTIALS).join(format!("{}.{name}", service.name()))
@@ -545,7 +700,11 @@ pub(crate) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u
     if let Some(outside) = crate::outside::held() {
         return outside.configured(kind);
     }
-    match read_root_owned(&service.configured(kind, "rce"), MAX_FILE) {
+    record_file(&service.configured(kind, "rce"))
+}
+/// What root wrote at `path`, if anything.
+pub(super) fn record_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    match read_root_owned(path, MAX_FILE) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
@@ -572,15 +731,19 @@ pub fn administered(state: &Path) -> Result<Option<Service>> {
 }
 
 /// One of the seeds this service is handed from root's own directory, so that no service identity
-/// can read another's: by systemd (`LoadCredential=`), or on macOS by the installer.
+/// can read another's: by systemd (`LoadCredential=`), on macOS by the installer, or in a container
+/// by the one that prepared its volumes.
 pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let directory = std::env::var_os("CREDENTIALS_DIRECTORY").ok_or_else(|| {
+    let given = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    #[cfg(target_os = "linux")]
+    let given = given.or_else(|| super::container::seeds(name));
+    let directory = given.ok_or_else(|| {
         Error::refused(
             Outcome::TargetUnavailable,
             "--service runs only as the installed service",
         )
     })?;
     let mut seed = Zeroizing::new([0; 32]);
-    File::open(Path::new(&directory).join(name))?.read_exact(&mut *seed)?;
+    File::open(directory.join(name))?.read_exact(&mut *seed)?;
     Ok(seed)
 }

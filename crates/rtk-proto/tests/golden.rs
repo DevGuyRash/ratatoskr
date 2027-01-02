@@ -182,6 +182,7 @@ fn all_vectors() -> Vectors {
             space: space(),
             sender: other_device(),
             receipt: Box::new(Signed::sign(deletion, &keys.device).unwrap()),
+            queue: None,
         },
     );
     v.add(
@@ -285,6 +286,7 @@ fn all_vectors() -> Vectors {
         &SessionReady {
             session: SessionId([50; 16]),
             expires: at(3_600_000),
+            probationary: false,
         },
     );
     v.add(
@@ -354,7 +356,9 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
+                    file_instruction: None,
                     audit: None,
+                    parent_proof: None,
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,
@@ -379,6 +383,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 4,
                 &Denial {
+                    sealed_rule: None,
                     message: message_ref(),
                     outcome: Outcome::HeaderMismatch,
                 },
@@ -402,6 +407,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAppend {
+                    approvals_through: None,
                     space: space(),
                     event: evidence_events(&keys).remove(1).1,
                 },
@@ -413,6 +419,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAck {
+                    commit: None,
                     reconciliation: None,
                     attempt_id: attempt(),
                     position: 7,
@@ -677,7 +684,7 @@ fn every_wire_and_journal_type_matches_its_golden_vector() {
         let golden = committed
             .iter()
             .find(|l| l.split(' ').next() == Some(name))
-            .unwrap_or_else(|| panic!("no golden vector for {name}"));
+            .unwrap_or_else(|| panic!("no golden vector for {name}: {line}"));
         assert_eq!(line, golden, "vector {name} changed");
     }
     assert_eq!(

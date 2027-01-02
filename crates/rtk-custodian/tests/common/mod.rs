@@ -2,6 +2,8 @@
 //! policies, cells, passports and HTTPS fakes on loopback behind rtk-testkit's test CA.
 #![allow(dead_code)]
 
+pub mod dpop;
+
 use rtk_crypto::rand_core::{OsRng, RngCore};
 use rtk_crypto::{
     ComputePool, KeyClass, KeyStore, MemoryKeyStore, SigningKey, VerifyingKey, X25519Public,
@@ -38,6 +40,9 @@ use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
+
+mod evidence;
+pub use evidence::*;
 
 pub fn reviewed(adapter: &str) -> String {
     rtk_custodian::adapter::review_identity(adapter)
@@ -234,7 +239,7 @@ impl Creator {
         &self,
         device: &SigningKey,
         policy: &UsePolicy,
-        grants: &[Signed<rtk_secrets::policy::ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
         now: Timestamp,
     ) -> Signed<CeremonyConfirmation> {
         let mut confirmation = self.confirm(device, policy.handle, policy.generation, now);
@@ -254,7 +259,7 @@ pub fn grant(
 ) -> rtk_custodian::protocol::GrantFacts {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Controller);
     rtk_custodian::protocol::GrantFacts {
-        grant: Signed::sign(
+        grant: rtk_secrets::policy::SignedGrant::sign(
             rtk_secrets::policy::ControllerGrant {
                 kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
                 creator: creator.principal,
@@ -269,7 +274,8 @@ pub fn grant(
             &key,
         )
         .unwrap(),
-        key: key.verifying_key(),
+        key: Some(key.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,
@@ -351,8 +357,9 @@ impl Env {
             conformance: conformance(),
             cells: CellBackend::Unavailable,
             rng: Box::new(OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-            reviewed_adapters: BTreeSet::new(),
+            bounds: Default::default(),
+            designations: rtk_custodian::Designations::load(self.dir.path()).unwrap(),
+            reviewed_adapters: Default::default(),
         }
     }
 
@@ -466,6 +473,7 @@ pub fn policy(
         budget: match count {
             Some(n) => BudgetPolicy {
                 carry: None,
+                grown: None,
                 mode: BudgetMode::Partitioned,
                 count: Some(n),
                 slices: vec![SliceGrant {
@@ -476,6 +484,7 @@ pub fn policy(
             },
             None => BudgetPolicy {
                 carry: None,
+                grown: None,
                 mode: BudgetMode::None,
                 count: None,
                 slices: vec![],
@@ -492,6 +501,7 @@ pub fn policy(
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }
@@ -566,9 +576,22 @@ pub struct Cell {
     pub key: SigningKey,
     pub id: CellId,
     pub attestation: Vec<u8>,
+    /// The cells of the later calls, where each use has one of its own.
+    pub rest: Vec<Cell>,
+    pub calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Cell {
+    /// A short-lived cell for each of up to eight calls. What an uncertified answer brings into
+    /// one cell then prices nothing the next call supplies (CI-2).
+    pub async fn each_use(custodian: &Custodian, now: Timestamp) -> Self {
+        let mut first = Self::register(custodian, now).await;
+        for _ in 0..7 {
+            first.rest.push(Self::register(custodian, now).await);
+        }
+        first
+    }
+
     pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
         Self::register_for(custodian, principal(AGENT), now).await
     }
@@ -593,6 +616,8 @@ impl Cell {
             key,
             id,
             attestation,
+            rest: Vec::new(),
+            calls: Default::default(),
         }
     }
 
@@ -635,12 +660,19 @@ impl Cell {
         content: Option<&[u8]>,
         now: Timestamp,
     ) -> UseCall {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let cell = match call.checked_sub(1) {
+            Some(later) if !self.rest.is_empty() => &self.rest[later],
+            _ => self,
+        };
         UseCall {
-            passport: self.passport(policy.handle, use_name, params, effect),
-            token: creator.token(policy, &self.key.verifying_key(), now),
+            passport: cell.passport(policy.handle, use_name, params, effect),
+            token: creator.token(policy, &cell.key.verifying_key(), now),
             facts: gate_facts(now),
             content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             register: None,
+            attempt: None,
+            taken_in: None,
         }
     }
 }
@@ -656,6 +688,7 @@ pub fn gate_facts(now: Timestamp) -> GateFacts {
         revoked: vec![],
         revocation_as_of: now,
         grant: None,
+        confirmed: None,
     }
 }
 
@@ -1070,8 +1103,12 @@ pub fn child_config(dir: &std::path::Path, clock: Arc<ManualClock>) -> Custodian
         conformance: conformance(),
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: BTreeSet::from([reviewed("acme-http"), reviewed("assertion-exchange")]),
+        bounds: Default::default(),
+        designations: rtk_custodian::Designations::load(dir).unwrap(),
+        #[cfg(feature = "test-support")]
+        reviewed_adapters: [reviewed("acme-http"), reviewed("assertion-exchange")].into(),
+        #[cfg(not(feature = "test-support"))]
+        reviewed_adapters: Default::default(),
     }
 }
 
@@ -1150,6 +1187,7 @@ pub fn reserve_message(
         retention_class: rtk_types::RetentionClass::default(),
         effect_class: None,
         idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        file_commitment: None,
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
         policy_generation: Generation(1),
         capability_ref: None,
@@ -1163,7 +1201,10 @@ pub fn reserve_message(
     let header = Signed::sign(header, &device).unwrap();
     let annotation = Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space: space(),
             seq: rtk_types::Seq(seq),
@@ -1223,59 +1264,37 @@ pub async fn fixture_feed(
     let GateAnswer::Feed(q) = answer_gate(c, GateCall::Feed { handle }).await else {
         panic!("expected feed challenge")
     };
-    let snapshot = fixture_snapshot(q, broker, now);
-    assert_eq!(
-        answer_gate(
-            c,
-            GateCall::ApplyFeed {
-                handle,
-                snapshot,
-                admission: None
-            }
-        )
-        .await,
-        GateAnswer::Done
-    );
+    let page = SignedSpace::default().page(handle, q, broker, now);
+    assert_eq!(answer_gate(c, page).await, GateAnswer::Done);
 }
 
-pub fn fixture_snapshot(
-    q: rtk_proto::endpoint_feeds::FeedQuery,
-    broker: &SigningKey,
-    now: Timestamp,
-) -> Vec<u8> {
-    use rtk_proto::{EntryHash, FeedHead, Scope, Signed, endpoint_feeds::*};
-    let head = FeedHead {
-        position: 1,
-        hash: [4; 32],
-    };
-    let space = q.spaces[0];
-    let snapshot = FeedSnapshot {
-        nonce: q.nonce,
-        device: q.device,
-        spaces: q.spaces,
-        after: q.cursors,
-        cursors: vec![FeedCursor {
-            scope: Scope::Space(space),
-            position: 1,
-            hash: EntryHash([3; 32]),
-        }],
-        feeds: Some(
-            Signed::sign(
-                AuthorityFeeds {
-                    revocation_head: Some((head, now)),
-                    burn_head: Some((head, now)),
-                    revoked_tokens: vec![],
-                    tombstones: vec![],
-                    kt_head: None,
-                    kt_at: None,
-                },
-                broker,
-            )
-            .unwrap(),
-        ),
-        revoked_secrets: vec![],
-        burns: vec![],
-        logs: vec![(space, rtk_types::Seq(5))],
-    };
-    rtk_codec::to_vec(&Signed::sign(snapshot, broker).unwrap()).unwrap()
+/// Decide everything `trace` holds about uses, relays and reveals again (PRD §15.4), and return how
+/// many of them were allowed and how many refused.
+#[cfg(feature = "test-support")]
+pub fn decided_again(trace: &rtk_env::MemorySink) -> (usize, usize) {
+    let (mut allowed, mut refused) = (0, 0);
+    for record in trace.take() {
+        if record.machine != rtk_secrets::trace::MACHINE {
+            continue;
+        }
+        let again =
+            rtk_secrets::trace::replay(&record.input, rtk_codec::Limits::DEFAULT, record.at);
+        assert!(again.unwrap() == record.decision, "{record:?}");
+        // A policy is verified for one moment, and counts at no other.
+        let late = record.at.saturating_add(DurationMs::from_mins(1));
+        let late = rtk_secrets::trace::replay(&record.input, rtk_codec::Limits::DEFAULT, late);
+        assert!(!permits(&late.unwrap()));
+        match permits(&record.decision) {
+            true => allowed += 1,
+            false => refused += 1,
+        }
+    }
+    (allowed, refused)
+}
+
+/// Whether an encoded decision is not a refusal. Its first part is a `Result`, which is encoded as the
+/// name of its variant and what that holds.
+#[cfg(feature = "test-support")]
+fn permits(decision: &[u8]) -> bool {
+    decision.starts_with(&rtk_codec::to_vec(&"Ok").unwrap())
 }

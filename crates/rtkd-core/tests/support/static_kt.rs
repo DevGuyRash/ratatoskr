@@ -25,11 +25,13 @@ pub async fn open(dir: &Path) -> EndpointRuntime {
     let bootstrap: PublicBootstrap =
         rtk_codec::from_slice(&std::fs::read(dir.join("endpoint-bootstrap.rce")).unwrap()).unwrap();
     let provision = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
         ca: vec![1],
         broker: rtk_sdk::local_broker::key(&dir.join("broker")).unwrap(),
         anchor: bootstrap.anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         dir.join("remote-broker.rce"),
@@ -98,4 +100,58 @@ pub fn trust() -> KtTrust {
         vrf: vrf.public_key(),
         witnesses: WitnessPolicy::new(2, witnesses, host).expect("static witness policy"),
     }
+}
+
+/// Give the running monitor the same independently pinned witnesses and private
+/// routes as the broker. A lookup signed only by the broker cannot satisfy them.
+pub fn pin_live(
+    dir: &Path,
+    broker: &RemoteBrokerProvision,
+    mut kt: KtTrust,
+    witnesses: &rtk_broker::witnessing::JournalWitnessing,
+) {
+    kt.witnesses = witnesses.policy.clone();
+    let witness_routes = witnesses
+        .network
+        .internal_destinations
+        .iter()
+        .map(|(origin, addresses)| {
+            (
+                origin.clone(),
+                rtk_sdk::provision::WitnessRoute {
+                    addresses: addresses.clone(),
+                    ca: witnesses.network.ca[0].clone(),
+                },
+            )
+        })
+        .collect();
+    let connection = rtk_sdk::provision::Connection {
+        broker: broker.clone(),
+        kt,
+        witness_routes,
+    };
+    std::fs::write(dir.join("connection.toml"), connection.to_toml().unwrap()).unwrap();
+    std::fs::write(
+        dir.join("kt-trust.rce"),
+        rtk_codec::to_vec(&connection.kt).unwrap(),
+    )
+    .unwrap();
+}
+
+pub async fn observe(runtime: &EndpointRuntime, source: &rtk_sdk::KtSource) {
+    let endpoint = runtime.endpoint();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if endpoint
+                .refresh_transparency(&source.network, &source.broker, None)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("both independent witnesses must have signed the current log");
 }

@@ -7,6 +7,23 @@ use rtk_links::{
 use rtk_proto::{KeyPackageRef, Signed};
 use rtk_types::*;
 
+// Historical rows predate fresh guest proofs. Keep the compatibility vectors intact.
+fn legacy_redemption(n: u8) -> Signed<Redemption> {
+    Signed::sign(
+        Redemption {
+            link: id(n),
+            principal: creator(),
+            device: device(),
+            public_key: signer().verifying_key(),
+            key_package: Some(KeyPackageRef([17; 32])),
+            made_at: NOW,
+            fresh: None,
+        },
+        &signer(),
+    )
+    .unwrap()
+}
+
 // Public wire values plus canonical-byte digests are compatibility vectors. Cryptography
 // itself is tested through interop; these fix the service's RCE schemas and statement tags.
 fn wire_digest<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> String {
@@ -73,15 +90,7 @@ fn public_wire_records_match_compatibility_vectors() {
         &signer(),
     )
     .unwrap();
-    let redemption = Redemption::sign(
-        id(70),
-        creator(),
-        device(),
-        Some(KeyPackageRef([17; 32])),
-        NOW,
-        &signer(),
-    )
-    .unwrap();
+    let redemption = legacy_redemption(70);
     // Synthetic ciphertext fixes the wire shape without pinning adopted HPKE randomness.
     let envelope = rtk_crypto::HpkeEnvelope {
         enc: [19; 32],
@@ -136,16 +145,7 @@ fn a_record_stored_with_a_reservation_is_still_read() {
         .windows(none.len())
         .position(|window| window == none)
         .expect("a new record says that nothing is reserved");
-    let reservation = Redemption::sign(
-        id(72),
-        creator(),
-        device(),
-        Some(KeyPackageRef([17; 32])),
-        NOW,
-        &signer(),
-    )
-    .unwrap()
-    .statement;
+    let reservation = legacy_redemption(72).statement;
     let mut stored = bytes[..at + none.len() - 1].to_vec();
     stored.push(1);
     stored.extend(rtk_codec::to_vec(&reservation).unwrap());
@@ -244,16 +244,7 @@ fn cross_process_requests_and_attestations_have_fixed_wire_vectors() {
     .unwrap()
     .into_request(vec![1], event, &signer())
     .unwrap();
-    let redemption = Redemption::sign(
-        id(81),
-        creator(),
-        device(),
-        Some(KeyPackageRef([17; 32])),
-        NOW,
-        &signer(),
-    )
-    .unwrap()
-    .statement;
+    let redemption = legacy_redemption(81).statement;
     let consume = Signed::sign(
         ConsumeTicket {
             device: device(),

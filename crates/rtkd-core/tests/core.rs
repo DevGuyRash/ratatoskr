@@ -21,6 +21,46 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
     );
 }
 
+/// The ceilings an operator writes into `daemon.toml` are the ones that count for its agents. What it
+/// leaves out caps nothing (PRD §12.9).
+#[test]
+fn the_consent_ceilings_of_the_file_reach_the_agents() {
+    use rtk_proto::{ConsentAction, DerivativeValue};
+    let org = rtk_types::OrgId::from_bytes([7; 16]);
+    let read = |text: &str| {
+        DaemonConfig::from_toml(text).map(|config| {
+            let again = DaemonConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+            assert_eq!(again.consent(), config.consent());
+            config.consent().policy(org)
+        })
+    };
+    let none = read("").unwrap();
+    assert_eq!(none.wake_ceiling, None);
+    assert_eq!(none.derivative_ceiling(), DerivativeValue::Allow);
+    assert!(none.refused.is_empty() && none.allows_bridge(Some("slack")));
+
+    let capped = read(
+        "[consent]\nwake_ceiling = \"normal\"\nderivatives = \"within-space\"\n\
+         bridge_platforms = [\"slack\"]\nrefuse = [\"observation\", \"reply-notification\"]\n",
+    )
+    .unwrap();
+    assert_eq!(capped.wake_ceiling, Some(rtk_types::WakeLevel::Normal));
+    assert_eq!(capped.derivative_ceiling(), DerivativeValue::WithinSpace);
+    assert!(capped.allows_bridge(Some("slack")) && !capped.allows_bridge(Some("discord")));
+    let refused = [ConsentAction::ReplyNotification, ConsentAction::Observation];
+    assert_eq!(capped.refused, refused.into());
+
+    for refused in [
+        "wake_ceiling = \"loud\"",
+        "derivatives = \"some\"",
+        "refuse = [\"space-posture\"]",
+        "refuse = [\"everything\"]",
+    ] {
+        let text = format!("[consent]\n{refused}\n");
+        assert!(read(&text).is_err(), "{refused}");
+    }
+}
+
 #[test]
 fn call_provisioning_has_no_defaults_and_refuses_unusable_values() {
     // B4 sets the participant cap from a measurement, and only the operator knows which address
@@ -136,6 +176,52 @@ fn real_toml_files_use_canonical_handles_bounds_and_closed_fields() {
             Outcome::Malformed
         );
     }
+    // PRD §3.9: what the file states is what the endpoints are held to.
+    let strict = DaemonConfig::from_toml(
+        "[bounds]\nkt-max-staleness=\"10m\"\nburn-sync-max-staleness=\"1m\"\nkt-witness-k=\"3\"\ncontroller-objection-window=\"24h\"\ndedup-retention=\"60d\"\n",
+    )
+    .unwrap()
+    .security_bounds()
+    .unwrap();
+    assert_eq!(
+        strict.kt_max_staleness(),
+        rtk_types::DurationMs::from_mins(10)
+    );
+    assert_eq!(
+        strict.burn_sync_max_staleness(),
+        rtk_types::DurationMs::from_mins(1)
+    );
+    assert_eq!(strict.kt_witness_k(), 3);
+    assert_eq!(
+        strict.dedup_retention(),
+        rtk_types::DurationMs::from_days(60)
+    );
+    assert_eq!(
+        strict.controller_objection_window(),
+        rtk_types::DurationMs::from_hours(24)
+    );
+    assert_eq!(
+        strict.consent_freshness(),
+        rtk_types::DurationMs::from_hours(1)
+    );
+    // A bound that nothing here follows is refused, not kept without effect.
+    assert_eq!(
+        DaemonConfig::from_toml("[bounds]\nsecret-use-rate=\"5/1h\"\n")
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::SecretUseRate
+        }
+    );
+    // One that the custodian follows is stated to the custodian.
+    assert_eq!(
+        DaemonConfig::from_toml("[bounds]\nN_import=\"10\"\n")
+            .unwrap_err()
+            .outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::NImport
+        }
+    );
     // A literal credential cannot bypass a typed handle slot, even if it has no recognizable prefix.
     assert!(
         DaemonConfig::from_toml("[credentials]\nprovider=\"unstructured-private-value\"").is_err()
@@ -292,6 +378,17 @@ fn loopback_is_opt_in_and_requires_token_numeric_host_and_allowlisted_origin() {
 fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
     assert_eq!(PLATFORM_TABLE.len(), 15);
     for row in PLATFORM_TABLE {
+        match (row.platform, row.install) {
+            (Platform::MacOs, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("App Sandbox"));
+                assert_eq!(row.sandbox, Some("macos-virtualization-linux-vm"));
+            }
+            (Platform::Windows, InstallType::System) => {
+                assert!(row.service_confinement.unwrap().contains("AppContainer"));
+                assert_eq!(row.sandbox, Some("windows-wsl-linux-vm"));
+            }
+            _ => assert_eq!(row.service_confinement, None),
+        }
         let mut host = HostProbe::unsupported(row.platform);
         // Advertised/probed facilities never establish that this agent was actually confined.
         host.sandbox.complete_construction = true;
@@ -304,6 +401,10 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         );
         assert_eq!(report.sc.class, CustodianClass::Sc3);
         assert_eq!(report.x.class, EnforcementClass::X1);
+        // §25 B3: a security key's touch can separate only where an installation holds the accounts
+        // of the person and of their agents apart.
+        assert!(!row.person_apart || row.install == InstallType::System);
+        assert!(!row.person_apart || row.platform != Platform::Windows);
         assert!(
             report
                 .unmediated_paths
@@ -495,6 +596,18 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
             .reason
             .contains("separate-container")
     );
+    let apart = rtk_labels::platform::classify(
+        Platform::Linux,
+        InstallType::Container,
+        CustodianClass::Sc2,
+        EnforcementClass::X1,
+        ControllerSeparation::Cc3,
+    );
+    assert_eq!(apart.sc.class, CustodianClass::Sc2);
+    assert_eq!(
+        apart.sc.construction_id,
+        rtk_labels::platform::LINUX_CONTAINER
+    );
 }
 
 /// What launchd is told, read back: every service and every custodian under its own user, with its
@@ -510,12 +623,12 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         operator: "operator-account".into(),
     };
     assert_eq!(
-        SystemInstall::launchd(&request(true))
+        SystemInstall::launchd(&request(true), false)
             .unwrap_err()
             .outcome(),
         Outcome::CapabilityAbsent
     );
-    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false))
+    let files: std::collections::BTreeMap<_, _> = SystemInstall::launchd(&request(false), false)
         .unwrap()
         .files
         .into_iter()
@@ -533,7 +646,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ("rtkd-run", "rtk-endpoint", &["run", "--service"][..]),
         (
             "rtkd-custodian",
-            "rtk-custodian",
+            "rtk-custodian-endpoint",
             &["custodian", "--service", "endpoint"],
         ),
         (
@@ -543,10 +656,15 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ),
         (
             "rtkd-custodian-bridge-slack",
-            "rtk-custodian",
+            "rtk-custodian-bridge-slack",
             &["custodian", "--service", "bridge-slack"],
         ),
     ] {
+        let service = if label.ends_with("bridge-slack") {
+            "bridge-slack"
+        } else {
+            "endpoint"
+        };
         let label = format!("org.ratatoskr.{label}");
         let text = &files[&format!("LaunchDaemons/{label}.plist")];
         let arguments: String = arguments
@@ -557,15 +675,81 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
             format!("<key>Label</key><string>{label}</string>"),
             format!("<key>UserName</key><string>{user}</string>"),
             format!("<key>GroupName</key><string>{user}</string>"),
-            format!("<array><string>/opt/ratatoskr/rtkd</string>{arguments}</array>"),
+            format!("<array><string>/opt/ratatoskr/{service}/rtkd</string>{arguments}</array>"),
             format!(
                 "<key>CREDENTIALS_DIRECTORY</key><string>/etc/ratatoskr/handed/{label}</string>"
             ),
+            // The service itself keeps its log small: launchd never opens it again (§16.2 (d)).
+            format!(
+                "<key>RTKD_LOG_FILE</key><string>/var/log/ratatoskr/{label}.log</string></dict>"
+            ),
+            format!("<key>StandardErrorPath</key><string>/var/log/ratatoskr/{label}.log</string>"),
             "<key>RunAtLoad</key><true/>".into(),
             "<key>KeepAlive</key><true/>".into(),
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
         }
+    }
+}
+
+/// A build with signed starters has launchd start each account's own one, with the same arguments.
+/// What the starters are signed with opens a service nothing of another, nor of its custodian's.
+#[cfg(unix)]
+#[test]
+fn sandboxed_launchd_services_start_by_their_own_signed_program_and_reach_only_their_own_files() {
+    let request = SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: Service::all()
+            .filter(|service| {
+                cfg!(feature = "voice") || *service != Service::Bridge(BridgePlatform::Voice)
+            })
+            .collect(),
+        cells: false,
+        launcher: true,
+        operator: "operator-account".into(),
+    };
+    let unconfined = SystemInstall::launchd(&request, false).unwrap().files;
+    let sandboxed = SystemInstall::launchd(&request, true).unwrap().files;
+    for (before, after) in unconfined.iter().zip(&sandboxed) {
+        assert_eq!(before.relative_path, after.relative_path);
+        let Some(service) = before.service else {
+            assert_eq!(
+                before, after,
+                "the launcher and the operator's starter stay outside"
+            );
+            continue;
+        };
+        let started = service.sandbox_starters().iter().any(|starter| {
+            let of = |program: &str| {
+                format!(
+                    "<array><string>/opt/ratatoskr/{}/{program}</string>",
+                    service.name()
+                )
+            };
+            after.text.contains(&format!(
+                "<key>UserName</key><string>{}</string>",
+                starter.account
+            )) && after.text.replace(&of(&starter.account), &of("rtkd")) == before.text
+                && before.text != after.text
+        });
+        assert!(started, "{}", after.text);
+    }
+    for service in Service::all() {
+        let [own, custodian] = service.sandbox_starters();
+        for (starter, other) in [(&own, &custodian), (&custodian, &own)] {
+            let text = &starter.entitlements;
+            assert!(text.contains("<key>com.apple.security.app-sandbox</key><true/>"));
+            let (_, writes) = text.split_once("absolute-path.read-write</key>").unwrap();
+            let state = |account: &str| format!("<string>/private/var/lib/{account}/</string>");
+            assert!(writes.contains(&state(&starter.account)));
+            assert!(!writes.contains(&state(&other.account)));
+            assert!(starter.information.contains(&format!(
+                "<string>org.ratatoskr.{}</string>",
+                starter.account
+            )));
+        }
+        let keys = format!("/private/var/lib/{}/", own.account);
+        assert!(!custodian.entitlements.contains(&keys));
     }
 }
 
@@ -603,7 +787,30 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         .into_iter()
         .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
         .collect();
-    assert_eq!(files.len(), 6);
+    // Each log starts anew past a megabyte, and `daemon` opens the new one (§16.2 (d)).
+    let mut limited = 0;
+    for name in ["", "-endpoint", "-bridge-slack"] {
+        let text = &files[&format!("newsyslog.conf.d/ratatoskr{name}.conf")];
+        for line in text.lines() {
+            let fields: Vec<_> = line.split(' ').collect();
+            let [log, owner, "600", "1", "1024", "*", "-", pid] = fields[..] else {
+                panic!("{line}");
+            };
+            let script = pid
+                .strip_prefix("/var/run/")
+                .and_then(|name| name.strip_suffix(".pid"))
+                .unwrap();
+            assert_eq!(log, format!("/var/log/ratatoskr/{script}.log"));
+            let user = owner.split(':').next().unwrap();
+            assert!(files.contains_key(&format!("rc.d/{script}")), "{script}");
+            // The starter's file is made by the `daemon` that root starts.
+            if script != "rtkd_starter" {
+                assert!(files[&format!("rc.d/{script}")].contains(&format!("-u {user} ")));
+            }
+            limited += 1;
+        }
+    }
+    assert_eq!((files.len(), limited), (9, 6));
     for (name, user, command, after, seeded) in [
         ("rtkd_launcher", "root", "sandbox-launcher", "", false),
         (
@@ -622,7 +829,7 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         ),
         (
             "rtkd_custodian",
-            "rtk-custodian",
+            "rtk-custodian-endpoint",
             "custodian --service endpoint",
             "",
             true,
@@ -636,13 +843,19 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         ),
         (
             "rtkd_custodian_bridge_slack",
-            "rtk-custodian",
+            "rtk-custodian-bridge-slack",
             "custodian --service bridge-slack",
             "",
             true,
         ),
     ] {
-        let text = &files[name];
+        // A service runs the program in its own directory; what they share runs the installed one.
+        let directory = match name {
+            "rtkd_run" | "rtkd_custodian" => "/opt/ratatoskr/endpoint",
+            "rtkd_bridge_slack" | "rtkd_custodian_bridge_slack" => "/opt/ratatoskr/bridge-slack",
+            _ => "/opt/ratatoskr",
+        };
+        let text = &files[&format!("rc.d/{name}")];
         assert!(text.starts_with("#!/bin/sh\n"));
         assert!(text.ends_with("\nrun_rc_command \"$1\"\n"));
         for expected in [
@@ -651,7 +864,7 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
             format!("\nrcvar=\"{name}_enable\"\n"),
             format!("\n: ${{{name}_enable:=\"YES\"}}\n"),
             format!(
-                "\ncommand_args=\"-c -f -R 5 -P $pidfile -o /var/log/ratatoskr/{name}.log -u {user} /opt/ratatoskr/rtkd {command}\"\n"
+                "\ncommand_args=\"-c -f -H -R 5 -P $pidfile -o /var/log/ratatoskr/{name}.log -u {user} {directory}/rtkd {command}\"\n"
             ),
         ] {
             assert!(text.contains(&expected), "{expected} in {text}");
@@ -691,16 +904,16 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
     assert!(gateway.contains("User=rtk-gateway\n"));
     assert!(!gateway.contains("gateway.api"));
     assert!(gateway.contains("Requires=rtkd-custodian-gateway.service"));
-    assert!(custodian.contains("User=rtk-gateway-custodian\n"));
-    assert!(custodian.contains("StateDirectory=rtk-gateway-custodian/gateway\n"));
+    assert!(custodian.contains("User=rtk-custodian-gateway\n"));
+    assert!(custodian.contains("StateDirectory=rtk-custodian-gateway\n"));
     for unit in [gateway, custodian] {
         assert!(unit.contains("credentials/gateway.link"));
         assert!(!unit.contains("credentials/endpoint."));
     }
-    let launch = SystemInstall::launchd(&request).unwrap();
+    let launch = SystemInstall::launchd(&request, false).unwrap();
     for (name, user) in [
         ("rtkd-gateway", "rtk-gateway"),
-        ("rtkd-custodian-gateway", "rtk-gateway-custodian"),
+        ("rtkd-custodian-gateway", "rtk-custodian-gateway"),
     ] {
         let file = launch
             .files
@@ -718,7 +931,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
 }
 
 #[test]
-fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
+fn systemd_generation_stages_a_custodian_two_users_and_a_program_per_service() {
     let directory = tempfile::tempdir().unwrap();
     let target = directory.path().join("etc");
     let install = SystemInstall::systemd(&SystemInstallRequest {
@@ -738,9 +951,19 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         "{starter}"
     );
     assert!(!starter.contains("User="), "{starter}");
-    let users = std::fs::read_to_string(target.join("sysusers.d/ratatoskr.conf")).unwrap();
-    for user in ["rtk-custodian", "rtk-endpoint", "rtk-bridge-email"] {
-        assert!(users.contains(&format!("u {user} ")), "{users}");
+    // Each file makes the accounts of its own service, so that one can come or go alone.
+    for service in ["endpoint", "bridge-email"] {
+        let file = target.join(format!("sysusers.d/ratatoskr-{service}.conf"));
+        let users = std::fs::read_to_string(file).unwrap();
+        let named: Vec<_> = users
+            .lines()
+            .filter_map(|line| line.strip_prefix("u ")?.split(' ').next())
+            .collect();
+        assert_eq!(
+            named,
+            [format!("rtk-custodian-{service}"), format!("rtk-{service}")],
+            "{users}"
+        );
     }
     let unit =
         |name: &str| std::fs::read_to_string(target.join("systemd/system").join(name)).unwrap();
@@ -763,7 +986,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         let text = unit(service);
         for line in [
             format!("User={user}"),
-            format!("ExecStart=/usr/bin/true {command}"),
+            format!("ExecStart=/usr/bin/{client}/true {command}"),
             format!("Requires={custodian}"),
             format!("After={custodian}"),
         ] {
@@ -771,9 +994,9 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         }
         let text = unit(custodian);
         for line in [
-            "User=rtk-custodian".to_owned(),
-            format!("ExecStart=/usr/bin/true custodian --service {client}"),
-            format!("StateDirectory=rtk-custodian/{client}"),
+            format!("User=rtk-custodian-{client}"),
+            format!("ExecStart=/usr/bin/{client}/true custodian --service {client}"),
+            format!("StateDirectory=rtk-custodian-{client}"),
         ] {
             assert!(text.lines().any(|l| l == line), "{custodian} lacks {line}");
         }
@@ -851,8 +1074,10 @@ fn a_system_installation_requires_root_before_mutation() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("unrelated"), "preserved").unwrap();
     let installer = rtkd_core::service::SystemInstaller {
+        container: false,
         root: root.path().to_owned(),
         operator: Some("nobody".into()),
+        person: None,
         executable: Some("/usr/bin/true".into()),
         release: Some("/dev/null".into()),
         conformance: None,
@@ -863,6 +1088,7 @@ fn a_system_installation_requires_root_before_mutation() {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        remote_custodians: Default::default(),
         kt_trust: Default::default(),
         partner_orgs: Default::default(),
         backup_keys: Default::default(),

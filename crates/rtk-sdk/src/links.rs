@@ -18,6 +18,7 @@
 use crate::admission_key::Step;
 use crate::endpoint::Ctx;
 use crate::{BrokerClient, Compose, Endpoint, Result, SdkError};
+use rtk_env::log::{self, note};
 use rtk_links::{
     LinkVerb, RetrievalMode,
     endpoint::{self as wire, activate_runner},
@@ -32,13 +33,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
+mod observations;
+pub(crate) use observations::{observe, redemption_count};
 mod dropbox;
 mod open;
 mod shortener;
 pub(crate) use open::certificate_of;
 
 pub(crate) use dropbox::abandon as abandon_deposits;
-pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::declared as receiving_declaration;
+pub use dropbox::{DepositRef, DropOffer, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -68,6 +72,8 @@ const WRAP_INFO: &[u8] = b"ratatoskr.sdk.link-credential/1";
 /// The most unexpired links one endpoint keeps state for.
 const MAX_LINKS: usize = 4096;
 const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a new holder's link waits for the broker to be told of the right.
+const RIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a creator asks for.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +125,9 @@ pub struct DropSpec {
     /// principal, and the custodian's `age` recipient. A plain box gets a fresh receiver key,
     /// which this endpoint keeps to open what is posted to it.
     pub secret_receiver: Option<DropReceiver>,
+    /// Another member's explicit offer to receive exactly this box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Signed<DropOffer>>,
 }
 
 /// What a creation fixes besides its input, so that the plan can be remade identically at
@@ -144,10 +153,13 @@ fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     // A gateway reads what is posted through it before it seals it to the receiver, and a secret
     // is for its custodian alone (§7.11).
     if input.level == LinkLevel::L3
-        && input
-            .drop
-            .as_ref()
-            .is_some_and(|drop| drop.secret_receiver.is_some())
+        && input.drop.as_ref().is_some_and(|drop| {
+            drop.secret_receiver.is_some()
+                || drop
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.statement.receiver.secret)
+        })
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -716,9 +728,8 @@ pub(crate) fn amend_registry(
     }
 }
 
-/// The registry's descriptor for `op`, with the requirements §13.8 makes conditional on the
-/// link rather than on the level: the creation approval applies to L3 when space policy asks
-/// for it (not to every L1 and L2 disclosure), and only a `view` snapshot is a declassification.
+/// L3 always needs a separate approval (§6.9). Space policy can require a higher
+/// threshold. Only a view snapshot is a declassification (§13.8).
 pub(crate) fn request_descriptor(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
@@ -733,9 +744,8 @@ pub(crate) fn request_descriptor(
         && declaration.space == record.space
         && op == format!("link:create:{:?}", declaration.level)
     {
-        descriptor.approval_required =
-            declaration.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3;
-        descriptor.ceremony_required &= descriptor.approval_required;
+        descriptor.approval_required = declaration.level == LinkLevel::L3;
+        descriptor.ceremony_required = descriptor.approval_required;
         if admits(&declaration) {
             descriptor = descriptor.admitting();
         }
@@ -859,20 +869,27 @@ type Included = (
     rtk_proto::SealedBody,
 );
 
-struct Sources {
-    sources: Vec<rtk_links::machine::SnapshotSource>,
+pub(crate) struct Sources {
+    pub(crate) withheld: BTreeSet<PrincipalId>,
+    pub(crate) sources: Vec<rtk_links::machine::SnapshotSource>,
     messages: Vec<Included>,
 }
 
 /// Resolve the included messages to the facts `prepare` decides on, and the content to seal.
-fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
+pub(crate) fn resolve_sources(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    references: &[MessageRef],
+) -> Result<Sources> {
+    let mut withheld = BTreeSet::new();
     let mut sources = Vec::new();
     let mut messages = Vec::new();
-    for reference in &input.messages {
-        if reference.space != input.space {
+    let record = crate::space::load(ctx.tx, space)?;
+    for reference in references {
+        if reference.space != space {
             return Err(Outcome::TargetMismatch.into());
         }
-        let held = crate::receive::message(ctx.tx, input.space, reference.seq)?
+        let held = crate::receive::message(ctx.tx, space, reference.seq)?
             .filter(|held| held.reference() == *reference && held.has_content())
             .ok_or(Outcome::NotVisible)?;
         let per_principal = held.header.statement.burn_class.is_per_principal();
@@ -881,11 +898,12 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             return Err(Outcome::PolicyDenied.into());
         }
         crate::dispatch::retention_gate(ctx, *reference)?.map_err(SdkError::from)?;
-        let bytes = crate::receive::message_body(ctx.tx, input.space, reference.seq)?
+        let bytes = crate::receive::message_body(ctx.tx, space, reference.seq)?
             .ok_or(Outcome::TargetBurned)?;
         let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-        if body.has_timed_attachments() {
-            return Err(Outcome::PolicyDenied.into());
+        let file_end = body.first_file_end(held.annotation.statement.delivered_at);
+        if file_end.is_some_and(|end| end <= ctx.clock) {
+            return Err(Outcome::TargetBurned.into());
         }
         let allowed = match source_consent(ctx, *reference, held.sender, &body) {
             Ok(()) => true,
@@ -897,12 +915,14 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
                         | Outcome::QuoteDeniedByAuthor
                 ) =>
             {
+                withheld.insert(held.sender);
                 false
             }
             Err(error) => return Err(error),
         };
-        let mut burn_at = None;
-        for trigger in held.header.statement.burn_class.triggers.triggers() {
+        let mut burn_at = file_end;
+        let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
+        for trigger in class.burn.triggers.triggers() {
             let at = match trigger {
                 BurnTrigger::AtTime { at } => Some(*at),
                 BurnTrigger::AfterDuration { after } => Some(
@@ -923,11 +943,12 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             derivative_allowed: allowed,
             per_principal_burn: per_principal,
             burn_at,
-            ceiling_at: held
-                .header
-                .statement
-                .retention_class
+            ceiling_at: class
+                .retention
                 .ceiling()
+                .into_iter()
+                .chain(held.header.statement.retention_class.ceiling())
+                .min()
                 .map(|duration| {
                     held.annotation
                         .statement
@@ -946,7 +967,28 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             ));
         }
     }
-    Ok(Sources { sources, messages })
+    Ok(Sources {
+        sources,
+        messages,
+        withheld,
+    })
+}
+
+/// Re-open the exact copy this creator committed to when making a projection ticket.
+pub(crate) fn projection_seed(
+    ctx: &Ctx<'_>,
+    link: LinkId,
+) -> Result<Option<crate::ExportSelection>> {
+    let held = saved(ctx, link)?;
+    let Some(digest) = crate::join_link::projection(&held.draft) else {
+        return Ok(None);
+    };
+    let join = held.input.join.as_ref().ok_or(Outcome::TargetMismatch)?;
+    let manifest = projected(ctx, held.input.space, join)?.ok_or(Outcome::TargetMismatch)?;
+    if crate::join_link::manifest_digest(&manifest)? != digest {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    Ok(Some(manifest.statement.selection))
 }
 
 /// The manifest of the projection a join link opens, as this endpoint made it.
@@ -1002,7 +1044,7 @@ fn plan(
     capability: &rtk_proto::CapabilityRef,
     ledger: rtk_proto::LedgerId,
     extras: &Extras,
-) -> Result<(rtk_links::machine::CreationPlan, Vec<Included>)> {
+) -> Result<(rtk_links::machine::CreationDraft, Vec<Included>)> {
     let record = crate::space::load(ctx.tx, input.space)?;
     crate::space::require_sendable(&record)?;
     crate::recovery_evidence::require_ready(ctx)?;
@@ -1013,7 +1055,11 @@ fn plan(
     let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
     let creator_revocation_ids =
         token.revocation_ids(crate::capability::issuer(ctx, &record, &token)?.root)?;
-    let resolved = resolve_sources(ctx, input)?;
+    let resolved = resolve_sources(ctx, input.space, &input.messages)?;
+    if input.level == LinkLevel::L3 && input.verb == LinkVerb::View && resolved.messages.is_empty()
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let info = crate::space::info(ctx, input.space)?;
     let gateway: Option<rtk_links::machine::NamedGateway> = ctx.tx.get(GATEWAY, link.as_bytes())?;
     let gateway_accepted = gateway.is_some();
@@ -1063,7 +1109,11 @@ fn plan(
     };
     let mut authority = rtk_links::machine::CreationAuthority {
         rights: record.policy.rights_at(ctx.principal()?, ctx.now),
-        level_enabled: true,
+        level_enabled: !record
+            .policy
+            .policy
+            .disabled_link_levels
+            .contains(&input.level),
         creator_active: true,
         creator_revocation_ids,
         source_label: info.label,
@@ -1074,17 +1124,23 @@ fn plan(
         locked: info.kind != crate::SpaceKind::Group,
         // Naming a gateway is the creator accepting its operator as a plaintext recipient.
         gateway_accepted,
-        approval_required: input.level == LinkLevel::L3 && record.policy.policy.approvals_on_e3,
         approved_scope: None,
         confirmed_scope: None,
     };
     // The preview fixes the immutable typed arguments. Nothing is activated or exported by it.
-    let preview =
-        rtk_links::machine::prepare(spec.clone(), &authority, created_at, &ctx.inner.registry)
-            .map_err(mapped)?;
+    let settings = ctx.operational()?;
+    let preview = rtk_links::machine::resolve(
+        spec.clone(),
+        &authority,
+        created_at,
+        &ctx.inner.registry,
+        &settings,
+    )
+    .map_err(mapped)?;
     authority.rights = authorize_creation(ctx, preview.declaration(), capability)?;
-    let plan = rtk_links::machine::prepare(spec, &authority, created_at, &ctx.inner.registry)
-        .map_err(mapped)?;
+    let plan =
+        rtk_links::machine::resolve(spec, &authority, created_at, &ctx.inner.registry, &settings)
+            .map_err(mapped)?;
     if plan.declaration().expiry <= ctx.now {
         return Err(Outcome::NotFound.into());
     }
@@ -1113,8 +1169,20 @@ enum Cause {
 }
 
 fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
-    crate::facts::require_fresh_in(ctx, d.space)?;
-    crate::recovery_evidence::require_ready(ctx)?;
+    crate::succession::require_ready(ctx, d.space)?;
+    // A post to an existing private box only queues an incoming message
+    // (§5.1, §13.8). It exports no content. Its appointed journal checks
+    // the link and its creator again at redemption. New links, disclosures
+    // and secret intake still require current home authority.
+    if d.verb == LinkVerb::Post
+        && d.level == LinkLevel::L1
+        && d.receiver.as_ref().is_some_and(|r| !r.secret)
+        && !crate::succession::moves(ctx.tx, d.space)?.is_empty()
+    {
+        crate::facts::require_appointed_feeds(ctx, d.space)?;
+    } else {
+        crate::facts::require_fresh_in(ctx, d.space)?;
+    }
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, digest) in sources {
             let Some(held) = crate::receive::message(ctx.tx, d.space, *seq)?
@@ -1161,6 +1229,7 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     let rights = record.policy.rights_at(d.creator, ctx.now);
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked
+        || record.policy.policy.disabled_link_levels.contains(&d.level)
         || !rights.iter().any(|right| right.covers(&required))
         || (matches!(d.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
             && !record.policy.holds_at(d.creator, "invite", ctx.now))
@@ -1192,6 +1261,12 @@ pub(crate) struct LedgerLinks {
 #[cfg(feature = "gateway")]
 pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     remember_sources(tx, d)?;
+    bind_ledger(tx, d)
+}
+
+// A broker diagnostic can confirm the ledger binding. Only an authenticated
+// creator declaration supplies the message selection.
+fn bind_ledger(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
         return if *previous == d.link {
             Ok(())
@@ -1234,6 +1309,15 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
             return Err(Outcome::Fenced.into());
         }
     }
+    for link in links.bindings.values() {
+        if let Some(row) = tx.get::<Declared>(DECLARED, link.as_bytes())?
+            && row.space == space
+            && let Some(at) = row.ended_at
+            && !links.ended.iter().any(|(id, _)| id == link)
+        {
+            links.ended.push((*link, at));
+        }
+    }
     Ok(links)
 }
 
@@ -1243,6 +1327,24 @@ impl Endpoint {
         self.run(move |ctx| {
             let saved = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?;
             Ok(saved.is_some_and(|saved| saved.ended == Some(EndedBy::Leaked)))
+        })
+        .await
+    }
+
+    /// The creator's committed declaration (§20). A draft or another member's
+    /// announcement cannot establish creation. Even a commit says nothing about serving now.
+    pub async fn committed_link_declaration(&self, link: LinkId) -> Result<Option<Declaration>> {
+        self.run(move |ctx| {
+            let Some(state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? else {
+                return Ok(None);
+            };
+            if !state.committed || state.draft.creator != ctx.principal()? {
+                return Ok(None);
+            }
+            if state.draft.link != link || state.draft.space != state.input.space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            Ok(Some(state.draft))
         })
         .await
     }
@@ -1265,10 +1367,11 @@ impl Endpoint {
     /// Whether a link this endpoint created serves no more. False for one it does not know (yet).
     pub async fn link_over(&self, link: LinkId) -> Result<bool> {
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<Saved>(RECORD, link.as_bytes())?
-                .is_some_and(|saved| saved.over(ctx.now)))
+            Ok(dropbox::offer_ended(ctx, link)?
+                || ctx
+                    .tx
+                    .get::<Saved>(RECORD, link.as_bytes())?
+                    .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }
@@ -1292,16 +1395,16 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Plan one creation and queue its typed request, exactly once per distinct input: a retry
-    /// with the same input (and passphrase) resumes the same link, and any change selects a
-    /// different one.
+    /// Retry a live creation with the same input and passphrase. An ended link
+    /// or an unsigned draft overtaken by the space label needs a new decision.
     pub async fn prepare_link(
         &self,
         input: LinkCreate,
         origin: String,
         pass: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<LinkPrepared> {
-        self.prepare_link_through(input, origin, pass, None).await
+        self.prepare_link_through(input, origin, pass, None, false)
+            .await
     }
 
     /// Plan an L3 link served through `gateway` (§13.5), as [`Endpoint::prepare_link`] plans
@@ -1312,7 +1415,19 @@ impl Endpoint {
         origin: String,
         gateway: rtk_links::machine::NamedGateway,
     ) -> Result<LinkPrepared> {
-        self.prepare_link_through(input, origin, None, Some(gateway))
+        self.prepare_link_through(input, origin, None, Some(gateway), false)
+            .await
+    }
+
+    /// With an omitted expiry, keep the first absolute deadline across retries
+    /// while someone decides. A fresh calculation cannot change the signed scope.
+    pub async fn prepare_default_gateway_link(
+        &self,
+        input: LinkCreate,
+        origin: String,
+        gateway: NamedGateway,
+    ) -> Result<LinkPrepared> {
+        self.prepare_link_through(input, origin, None, Some(gateway), true)
             .await
     }
 
@@ -1345,6 +1460,7 @@ impl Endpoint {
         origin: String,
         pass: Option<Zeroizing<Vec<u8>>>,
         gateway: Option<rtk_links::machine::NamedGateway>,
+        default_expiry: bool,
     ) -> Result<LinkPrepared> {
         // A space handle advertises the space's current admission key (§13.9).
         let admission_key = if input.level == LinkLevel::L0 {
@@ -1355,6 +1471,21 @@ impl Endpoint {
         };
         self.run_changed(move |ctx| {
             require_level(ctx.tx, input.level)?;
+            if crate::space::load(ctx.tx, input.space)?
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Disclosure,
+                    "space disabled this link level",
+                    space = input.space,
+                    level = input.level
+                );
+                return Err(Outcome::PolicyDenied.into());
+            }
             if input.messages.len() > 256
                 || input.rights.len() > 64
                 || input
@@ -1376,6 +1507,14 @@ impl Endpoint {
                     "ratatoskr.sdk.link-create-intent/1",
                     &(ctx.inner.device, &input, &origin),
                 )?,
+                Some(gateway) if default_expiry => {
+                    let mut intent = input.clone();
+                    intent.expiry = Timestamp::from_millis(0);
+                    rtk_proto::tagged_digest(
+                        "ratatoskr.sdk.gateway-link-default-intent/1",
+                        &(ctx.inner.device, &intent, &origin, gateway),
+                    )?
+                }
                 Some(gateway) => rtk_proto::tagged_digest(
                     "ratatoskr.sdk.gateway-link-create-intent/1",
                     &(ctx.inner.device, &input, &origin, gateway),
@@ -1384,6 +1523,18 @@ impl Endpoint {
             if let Some(link) = ctx.tx.get::<LinkId>(CREATE_INTENT, &digest)?
                 && let Some(old) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())?
             {
+                // A signed creation may be at the broker already. Resolve that
+                // attempt even if the space changed while its reply was in flight.
+                if old.over(ctx.now) || (old.creation.is_none() && old.handle.is_none()
+                    && old.draft.source_label != crate::space::info(ctx, input.space)?.label)
+                {
+                    if !old.over(ctx.now) {
+                        record_ended(ctx, input.space, link, EndedBy::Invalidated)?;
+                    }
+                    rtk_env::log::note!(Info, rtk_env::log::Step::Disclosure,
+                        "planning a fresh link because its predecessor ended or the unsigned label changed",
+                        space = input.space, ended = old.over(ctx.now));
+                } else {
                 if let Some(pass) = pass
                     && private_get(ctx, PASSPHRASE, link)?
                         .as_deref()
@@ -1397,6 +1548,7 @@ impl Endpoint {
                     request: old.request,
                     declaration: old.draft,
                 });
+                }
             }
             if ctx.tx.scan::<Saved>(RECORD, &[])?.len() >= MAX_LINKS {
                 return Err(Outcome::Overloaded.into());
@@ -1410,11 +1562,21 @@ impl Endpoint {
             if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
                 crate::IdentityCard::own_proven(ctx)?;
             }
-            let link = LinkId::from_bytes(ctx.random());
+            let named = dropbox::named_receiver(ctx, &input)?;
+            let link = named
+                .as_ref()
+                .map_or_else(|| LinkId::from_bytes(ctx.random()), |(link, _)| *link);
+            // A named receiver's signed offer fixes the ID. It cannot
+            // be reused for a second declaration.
+            if ctx.tx.exists(RECORD, link.as_bytes())? {
+                return Err(Outcome::CasConflict.into());
+            }
             let request = RequestId::from_bytes(ctx.random());
             let capability = mint_own_capability(ctx, input.space, required_rights(&input)?)?;
             let created_at = ctx.now;
-            let receiver = if input.verb == LinkVerb::Post {
+            let receiver = if let Some((_, receiver)) = named {
+                Some(receiver)
+            } else if input.verb == LinkVerb::Post {
                 let secret = input.drop.as_ref().and_then(|d| d.secret_receiver.clone());
                 Some(match secret {
                     Some(receiver) => {
@@ -1604,7 +1766,9 @@ impl CreationSystem<'_> {
                         permit.disclosure.ok_or(Outcome::PolicyDenied)?,
                         &state.extras,
                     )?;
-                    if semantic_declaration(plan.declaration()) != state.draft {
+                    if state.ended.is_some()
+                        || semantic_declaration(plan.declaration()) != state.draft
+                    {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     Ok((messages, state.creation.is_some()))
@@ -1663,7 +1827,8 @@ impl CreationSystem<'_> {
                     permit.disclosure.ok_or(Outcome::PolicyDenied)?,
                     &state.extras,
                 )?;
-                if semantic_declaration(plan.declaration()) != state.draft {
+                if state.ended.is_some() || semantic_declaration(plan.declaration()) != state.draft
+                {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if let Some(creation) = state.creation {
@@ -1679,13 +1844,26 @@ impl CreationSystem<'_> {
                     )
                     .map_err(mapped)?;
                 let key = crate::request::effect_key(ctx.tx, state.input.space, state.request)?;
+                // The runner checked each named approval and its human ceremony and consumed
+                // the threshold with this very attempt. Its typed arguments are state.draft,
+                // matched above except for the newly allocated ledger slot.
+                let plan = if state.input.level == LinkLevel::L3 {
+                    if event.approvals().is_empty() {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let confirmed = plan.declaration().confirmation_scope().map_err(mapped)?;
+                    let scope = plan.declaration().scope.digest()?;
+                    plan.authorize(Some(confirmed), Some(scope))
+                        .map_err(mapped)?
+                } else {
+                    plan.authorize(None, None).map_err(mapped)?
+                };
                 let active = activate_runner(plan, &ledger, &key, &op, &args, &target, ctx.now)
                     .map_err(mapped)?;
                 let declaration = active.declaration().clone();
                 let pass = passphrase(private_get(ctx, PASSPHRASE, link)?)?;
-                let options = pass
-                    .as_ref()
-                    .map(|pass| (pass, rtk_crypto::Argon2Params::DEFAULT));
+                let cost = rtk_crypto::Argon2Params::chosen(&ctx.bounds()?);
+                let options = pass.as_ref().map(|pass| (pass, cost));
                 let fragment =
                     rtk_links::urls::Fragment::generate(rtk_net::Origin::parse(&state.origin)?);
                 // An L3 link's factor is a generated credential the gateway checks; no box is
@@ -1719,13 +1897,14 @@ impl CreationSystem<'_> {
                         .map_err(mapped)?;
                         rtk_links::machine::NewLink::dropbox(active, boxed).map_err(mapped)?
                     }
-                    // A ticket's box serves its bearer credential and who made it.
+                    // The creator seals the appendable ticket and its provenance together.
                     (_, LinkVerb::JoinGuest | LinkVerb::Enroll) => {
                         let content = match state.input.enroll {
                             Some(enroll) => crate::link_enroll::content(ctx, &declaration, enroll)?,
                             None => crate::link_join::ticket_content(ctx, &declaration)?,
                         };
                         let ticket = rtk_links::ticket::seal_box(
+                            &declaration,
                             &fragment,
                             options,
                             provenance(&declaration, None),
@@ -1973,6 +2152,85 @@ impl BrokerClient {
         self.endpoint.admission_public_key(space).await.map(drop)
     }
 
+    /// Queue one question for the space and offer an eligible human creator
+    /// the same ceremony directly. The runner checks the answers again at commit.
+    async fn gateway_approval(&self, space: SpaceId, request: RequestId) -> Result<()> {
+        let (question, own, expiry) = self
+            .endpoint
+            .run_changed(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.op != "link:create:L3"
+                    || held.requester != ctx.principal()?
+                    || ctx.now >= held.deadline
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let record = crate::space::load(ctx.tx, space)?;
+                let ask = crate::ops::held_question(ctx, &held)?;
+                match crate::approval::plan(ctx, &record, &held, &held.op, &ask.args) {
+                    Ok(_) => return Ok((None, None, held.deadline)),
+                    Err(error) if error.outcome() == Outcome::PolicyDenied => {}
+                    Err(error) => return Err(error),
+                }
+                let excluded = crate::approval::excluded_requester(&record, &held);
+                let people = crate::approval::named_people(ctx, &record, excluded.as_slice())?;
+                let threshold = record.policy.approval_threshold.max(1);
+                if people.len() < threshold {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Disclosure,
+                        "too few human gateway approvers",
+                        space,
+                        request,
+                        threshold,
+                        eligible = people.len()
+                    );
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let audience = crate::approval::asked_of(ctx, space, &ask.payload())?;
+                let own = people.contains(&held.requester)
+                    && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human
+                    && !crate::approval::decided(ctx, &record, &ask, &audience, held.requester)?;
+                let key = crate::request::key(space, request);
+                let sent = ctx
+                    .tx
+                    .get::<crate::OutboxId>("gateway-link-question", &key)?;
+                let question = if let Some(id) = sent {
+                    id
+                } else {
+                    let id = crate::ops::queue_question(
+                        ctx,
+                        space,
+                        ask.thread,
+                        ask.payload(),
+                        audience,
+                    )?;
+                    ctx.tx.put("gateway-link-question", &key, &id)?;
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Disclosure,
+                        "queued gateway approval for resolved scope",
+                        space,
+                        request,
+                        threshold
+                    );
+                    id
+                };
+                Ok((Some(question), own.then_some(ask), held.deadline))
+            })
+            .await?;
+        let Some(question) = question else {
+            return Ok(());
+        };
+        self.wait_accepted(question, WAIT).await?;
+        if let Some(ask) = own {
+            self.endpoint
+                .approve(ask, rtk_proto::ApprovalDecision::Approve, expiry)
+                .await?;
+        }
+        Err(Outcome::DurablyQueued.into())
+    }
+
     /// Create a prepared link: wait for its typed request to be accepted, claim and run it
     /// under the EffectRunner, and return the live link with its private factor.
     pub async fn create_link(&self, link: LinkId) -> Result<LinkCreated> {
@@ -1985,6 +2243,10 @@ impl BrokerClient {
             })
             .await?;
         let space = state.input.space;
+        // What may already stand at the broker is looked up, whatever it knows of the right by now.
+        if !state.committed && state.creation.is_none() && state.handle.is_none() {
+            self.await_link_right(space, state.input.level).await?;
+        }
         if state.input.level == LinkLevel::L0 {
             return self.create_handle(link, state).await;
         }
@@ -2002,6 +2264,11 @@ impl BrokerClient {
                 WAIT,
             )
             .await?;
+            if state.input.level == LinkLevel::L3
+                && runner.standing(space, state.request).await? == crate::EffectStanding::NotDone
+            {
+                self.gateway_approval(space, state.request).await?;
+            }
             self.ensure_claim(&runner, space, state.request).await?;
         }
         let outcome = match runner.run(self, space, state.request, &system).await {
@@ -2056,6 +2323,59 @@ impl BrokerClient {
             summary,
             credential,
         })
+    }
+
+    /// Wait until the broker knows that this member may make links of `level`. A role gives the right
+    /// in the space's sealed policy, and the broker, which asks for it too, hears of that from a
+    /// device that may tell it. Until then it would refuse the link.
+    async fn await_link_right(&self, space: SpaceId, level: LinkLevel) -> Result<()> {
+        let until = tokio::time::Instant::now() + RIGHT_WAIT;
+        let mut changes = self.endpoint.changes();
+        loop {
+            changes.borrow_and_update();
+            let known = self
+                .endpoint
+                .run(move |ctx| {
+                    let right = format!("link:create:{level:?}");
+                    let record = crate::space::load(ctx.tx, space)?;
+                    let me = ctx.principal()?;
+                    if !crate::authority::may(ctx, &record, me, &rtk_policy::Right::new(&right)?)? {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Ok(ctx
+                        .tx
+                        .get::<rtk_broker::SpacePolicy>(
+                            crate::join::BROKER_POLICY,
+                            space.as_bytes(),
+                        )?
+                        .is_none_or(|held| {
+                            rtk_broker::policy::holds(&held.rights_at(me, ctx.now), &right)
+                        }))
+                })
+                .await?;
+            // Where this device may tell the broker itself, nobody else has to.
+            if known
+                || matches!(
+                    self.endpoint.align_broker_rights(self, space).await,
+                    Ok(true)
+                )
+            {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(until, changes.changed())
+                .await
+                .is_err()
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Policy,
+                    "the broker was not told of the right to make this link",
+                    space,
+                    outcome = Outcome::PolicyInputStale
+                );
+                return Err(SdkError::LinkRightUntold);
+            }
+        }
     }
 
     /// Hold the claim on a creation request: this device's own unexpired claim stands, another
@@ -2126,7 +2446,9 @@ impl BrokerClient {
                     rtk_links::machine::handle_ledger(link),
                     &state.extras,
                 )?;
+                let plan = plan.authorize(None, None).map_err(mapped)?;
                 if plan.operation().effect_class != EffectClass::E1
+                    || state.ended.is_some()
                     || semantic_declaration(plan.declaration()) != state.draft
                 {
                     return Err(Outcome::PolicyDenied.into());
@@ -2198,7 +2520,11 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
-        summary(self.link_info(space, link).await?, &origin)
+        let info = self.link_info(space, link).await?;
+        if info.redemptions > 0 {
+            self.link_observations(space, link).await?;
+        }
+        summary(info, &origin)
     }
 
     async fn link_info(
@@ -2448,9 +2774,17 @@ impl BrokerClient {
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
+        let scope = self.successor_space;
+        let route = self
+            .endpoint
+            .run(move |ctx| Ok(crate::succession::Route::load(ctx, scope)?.0))
+            .await?;
         let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
+            if !route.serves(d.space) {
+                continue;
+            }
             let checked = {
                 let d = d.clone();
                 self.endpoint
@@ -2466,7 +2800,13 @@ impl BrokerClient {
                 Ok(Some(Some(cause))) => cause,
                 Ok(_) => continue,
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "link check deferred");
+                    note!(
+                        Warn,
+                        log::Step::Policy,
+                        "whether a link may still be served was not checked; asked again next pass",
+                        space = d.space,
+                        outcome = error.outcome()
+                    );
                     continue;
                 }
             };
@@ -2510,7 +2850,13 @@ impl BrokerClient {
                         .await?;
                 }
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "link invalidation deferred");
+                    note!(
+                        Warn,
+                        log::Step::Policy,
+                        "a link that has to end is still served; tried again next pass",
+                        space = d.space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

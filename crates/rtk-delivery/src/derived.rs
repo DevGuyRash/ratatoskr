@@ -47,7 +47,7 @@ impl AttachmentInfo {
     pub fn of(value: &Attachment) -> Self {
         Self {
             expires_at: value.expires_at,
-            erased: value.erased(),
+            erased: false,
             name: value.name.clone(),
             media_type: value.media_type.clone(),
             size: value.size,
@@ -57,6 +57,9 @@ impl AttachmentInfo {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportSelection {
+    /// Explicit §8.8 retention exception bound into the cross-post approval. Never a projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_export: bool,
     /// All sources belong to one source space; each is authenticated and currently readable.
     pub sources: Vec<MessageRef>,
     pub destination: SpaceId,

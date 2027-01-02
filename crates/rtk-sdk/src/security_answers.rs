@@ -8,7 +8,10 @@ use crate::store::kind;
 use crate::{Endpoint, Result, SdkError};
 use rtk_labels::ux::*;
 use rtk_proto::Admitter;
-use rtk_types::{DeviceId, Discoverability, HasOutcome, MessageRef, Outcome, Seq, SpaceId};
+use rtk_types::{
+    DeviceId, Discoverability, HasOutcome, MessageRef, Outcome, PrincipalId, Seq, SpaceId,
+    Timestamp,
+};
 
 /// A space's visibility as this endpoint holds it. The live L0 handles of an Unlisted space are
 /// the broker's to list.
@@ -46,6 +49,47 @@ pub(crate) fn note_readers(
     )
 }
 
+/// How `device` came to act for `principal`, and when its certificate was signed. `None` where the
+/// principal's device history doesn't name it here.
+pub(crate) fn origin(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Option<(MembershipEvent, Timestamp)>> {
+    let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(None);
+    };
+    let Some(entry) = facts.entry(device) else {
+        return Ok(None);
+    };
+    let certificate = &entry.certificate.statement;
+    let first = facts
+        .chain
+        .first()
+        .is_some_and(|first| first.certificate.statement.device == device);
+    let reissued =
+        crate::identity_journal::held_recoveries(ctx.tx, &ctx.inner.trust, ctx.now, principal)?
+            .iter()
+            .any(|record| {
+                let announced = &record.announcement.statement;
+                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
+                    && announced.device == Some(device)
+            });
+    let event = match certificate.admitted_by {
+        _ if reissued || (first && facts.credential.statement.reissued) => {
+            MembershipEvent::IdentityReissued {
+                org: facts.credential.statement.org,
+            }
+        }
+        Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
+        Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
+            approved_by: approver,
+        },
+        Admitter::Device(_) | Admitter::OrgEnrollment(_) => MembershipEvent::NewPrincipal,
+    };
+    Ok(Some((event, certificate.issued_at)))
+}
+
 impl Endpoint {
     /// MLS epochs this endpoint saw a device of its principal hold (§4.7).
     /// With no device selected, include every device, including those since removed.
@@ -78,45 +122,13 @@ impl Endpoint {
     pub async fn device_origin(&self, device: DeviceId) -> Result<MembershipAnswer> {
         self.run(move |ctx| {
             let principal = crate::diagnostics::visible_device(ctx, device)?;
-            let facts = crate::facts::load(ctx.tx, principal)?
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let entry = facts
-                .entry(device)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let certificate = &entry.certificate.statement;
-            let first = facts
-                .chain
-                .first()
-                .is_some_and(|first| first.certificate.statement.device == device);
-            let reissued = crate::identity_journal::held_recoveries(
-                ctx.tx,
-                &ctx.inner.trust,
-                ctx.now,
-                principal,
-            )?
-            .iter()
-            .any(|record| {
-                let announced = &record.announcement.statement;
-                announced.kind == rtk_identity::RecoveryEventKind::IdentityReissued
-                    && announced.device == Some(device)
-            });
-            let event = match certificate.admitted_by {
-                _ if reissued || (first && facts.credential.statement.reissued) => {
-                    MembershipEvent::IdentityReissued {
-                        org: facts.credential.statement.org,
-                    }
-                }
-                Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
-                Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
-                    approved_by: approver,
-                },
-                Admitter::Device(_) | Admitter::OrgEnrollment(_) => MembershipEvent::NewPrincipal,
-            };
+            let (event, at) =
+                origin(ctx, principal, device)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             Ok(MembershipAnswer {
                 principal,
                 device,
                 event,
-                at: certificate.issued_at,
+                at,
             })
         })
         .await
@@ -140,16 +152,11 @@ impl Endpoint {
             }
             let human =
                 ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-            if human {
-                if let Some(proposal) = membership.proposal {
-                    crate::ceremony::keep(ctx.tx, &proposal)?;
-                    answer.proposals.push(proposal.id);
-                }
-            } else if record.membership_generation > record.acknowledged_generation {
-                // An agent's own policy decides a growth; a refused one holds its sends.
-                answer.paused = !space::agent_policy_validates(ctx, &record)?;
+            if human && let Some(proposal) = membership.proposal {
+                crate::ceremony::keep(ctx.tx, &proposal)?;
+                answer.proposals.push(proposal.id);
             }
-            answer.paused |= !crate::egress::agent_allows(ctx, &record)?;
+            answer.paused |= !crate::egress::posture_allows(ctx, &record, None)?;
             for growth in unseen_growth(ctx, space)? {
                 for path in &growth.paths {
                     answer.changes.push(format!(
@@ -243,80 +250,34 @@ impl Endpoint {
         .await
     }
 
-    /// Every ledger entry of `message`'s space that took the message out of the group: the
+    /// Every readable ledger entry that took the message out of the group: the
     /// message itself, a range of its thread that includes it, or the whole space (§7.10).
     pub async fn message_disclosures(&self, message: MessageRef) -> Result<DisclosureAnswer> {
+        use crate::receive::Erasure;
         self.run(move |ctx| {
-            let held = crate::diagnostics::readable_message(ctx, message)?;
-            let thread = held.header.statement.thread;
-            let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
-            let mut paths = Vec::new();
-            let mut entries = Vec::new();
-            let mut unknown_link_scope = false;
-            for entry in ledger.entries() {
-                let intent = entry.intent();
-                let applies = match &intent.object {
-                    rtk_proto::DisclosedObject::Message(target) => *target == message,
-                    rtk_proto::DisclosedObject::ThreadRange {
-                        thread: range,
-                        from,
-                        to,
-                    } => *range == thread && (*from..=*to).contains(&message.seq),
-                    rtk_proto::DisclosedObject::Space => match &intent.path {
-                        rtk_proto::DisclosurePath::Link(level) => {
-                            let included = crate::links::includes_message(
-                                ctx.tx, intent, *level, entry.exported_object(), message,
-                            )?;
-                            unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
-                            included == Some(true)
-                        }
-                        _ => true,
-                    },
-                };
-                if !applies {
-                    continue;
-                }
-                let access = rtk_labels::ledger::DisclosureAccess {
-                    member: true,
-                    object_visible: true,
-                    inspect_disclosure: false,
-                };
-                let mut view = ledger
-                    .visible_entry(intent.ledger_id, access)
-                    .map_err(|error| SdkError::Outcome(error.outcome()))?;
-                // Narrow the display copy only. The signed intent stays unchanged.
-                if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
-                    view.intent.object = rtk_proto::DisclosedObject::Message(message);
-                }
-                entries.push(view);
-                if entry.counts_as_exposure() {
-                    paths.push(&intent.path);
-                }
-            }
-            let mut answer = DisclosureAnswer::new(&entries, ledger.broker_observation_views());
-            if crate::derivation::pending_deletion(ctx,message)? {
-                answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
-            } else if crate::derivation::check_failed(ctx,message)? {
-                answer.limits.push("The projection source could not be checked. The last verified answer expires on its original schedule.".into());
-            }
-            if unknown_link_scope {
-                answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
-            }
+            let mut answer = Self::message_disclosures_in(ctx, message)?;
+            let held = crate::receive::held(ctx.tx, message)?;
+            let erased = match crate::receive::erasure_of(ctx, &held)? {
+                Erasure::Held => None,
+                Erasure::Burned => Some(rtk_retention::limits::EPOCH_CURRENT),
+                Erasure::Erased => Some(rtk_retention::limits::EPOCH_OVER),
+            };
+            let provisions = rtk_retention::limits::BurnProvision::ALL;
             answer
                 .limits
-                .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
-            answer.limits.push(
-                "A burn cannot recall these copies if made. Other exposures may be unknown.".into(),
-            );
-            let limits = rtk_retention::limits::applicable(
-                &held.header.statement.kind,
-                crate::burn::quoted(ctx.tx, message)?,
-                paths,
-            );
-            answer.limits.extend(limits.into_iter().map(str::to_owned));
+                .extend(provisions.map(|provision| provision.line()));
+            answer.limits.extend(erased.map(str::to_owned));
             Ok(answer)
         })
         .await
+    }
+
+    pub(crate) fn message_disclosures_in(
+        ctx: &crate::endpoint::Ctx<'_>,
+        message: MessageRef,
+    ) -> Result<DisclosureAnswer> {
+        let held = crate::diagnostics::readable_message(ctx, message)?;
+        disclosures(ctx, &held)
     }
 
     /// Where this principal's controller keys are held, as its org attested; `None` for a key
@@ -332,8 +293,12 @@ impl Endpoint {
     > {
         self.run(|ctx| {
             let set = crate::identity_journal::settle(ctx)?.controller_set;
-            let posture =
-                crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?;
+            let posture = crate::posture::current(
+                ctx.tx,
+                &ctx.inner.trust,
+                (ctx.principal()?, ctx.inner.device),
+                ctx.now,
+            )?;
             Ok(set
                 .iter()
                 .flat_map(|set| set.keys())
@@ -493,103 +458,276 @@ fn unseen_growth(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<crate::EgressGrowt
 pub(crate) fn checked_conditions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<CheckedConditions> {
     let record = space::load(ctx.tx, space)?;
     let (epoch, roster) = space::shown_membership(ctx, space)?;
-    let (labels, _) = space::label_inputs(ctx, space, &record.policy, &roster, epoch)?;
-    observe(ctx, &record, &labels)
+    let assessed =
+        crate::label_state::assess(ctx, space, &record.policy, &record.group, &roster, epoch)?;
+    observe(ctx, &record, &assessed, epoch)
 }
 
+/// The label's own decision, and beside it what only this endpoint can read.
 pub(crate) fn observe(
-    ctx: &Ctx<'_>,
+    ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
-    labels: &rtk_labels::LabelInputs,
+    assessed: &crate::label_state::Assessment,
+    epoch: u64,
 ) -> Result<CheckedConditions> {
-    use rtk_labels::labels::DisclosurePath::*;
-    use rtk_types::{Param, defaults};
+    use rtk_labels::basis::{self, Basis};
+    use rtk_types::Param;
+    let labels = &assessed.input;
     let marks = crate::facts::marks_in(ctx, record.space)?;
     let mut facts = CheckedConditions::default();
-    if let Some(holds) = ctx.v_quorum {
-        facts.record_v_quorum(holds);
-    }
-    let parameters = &mut facts.parameters;
-    let conditions = &mut facts.conditions;
-    if labels.kt.head_at.is_some() {
-        parameters.insert(Param::KtMaxStaleness, labels.kt.fresh(ctx.now));
-        parameters.insert(
-            Param::KtWitnessK,
-            labels.kt.independent_witnesses >= labels.kt.required_witnesses,
-        );
-    }
-    let decision = rtk_labels::labels::evaluate(labels, ctx.now);
-    for &parameter in &decision.unavailable_bounds {
-        parameters.insert(parameter, false);
-    }
-    for (parameter, name) in [
-        (Param::KtMaxStaleness, "fresh KT head"),
-        (Param::KtWitnessK, "k independent witnesses"),
-    ] {
-        if let Some(&holds) = parameters.get(&parameter) {
-            conditions.insert(name.into(), holds);
-        }
-    }
-    if let Some((_, at)) = marks.burn {
-        let fresh = at.is_fresh(ctx.now, defaults::BURN_SYNC_MAX_STALENESS);
-        parameters.insert(Param::BurnSyncMaxStaleness, fresh);
-        if !fresh {
-            conditions.insert(
-                "endpoints sync within the configured freshness bound".into(),
-                false,
-            );
-        }
-    }
-    if let Some((_, at)) = marks.revocation {
-        parameters.insert(
-            Param::RevocationFeedFreshness,
-            at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS),
-        );
-    }
-    conditions.insert(
-        "the space remains a direct space".into(),
-        matches!(record.policy.kind, SpaceKind::Direct { .. }),
+    crate::conditions::add(ctx, record, labels, &marks, &mut facts)?;
+    let bounds = ctx.bounds()?;
+    let decision = crate::label_state::current_decision(
+        ctx,
+        labels,
+        &assessed.facts,
+        &crate::label_state::history(ctx.tx, record.space)?,
+        epoch,
     );
-    let open = |path| decision.open_paths.iter().any(|p| p.path == Some(path));
-    // An incomplete roster or a missing declaration cannot certify a closed path.
-    let admission_known = !labels.roster.is_empty()
-        && labels
-            .roster
-            .iter()
-            .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION);
-    let sequencer = crate::sequencer::key(ctx, record.space)?;
-    if open(FraudulentDevice)
-        || (admission_known
-            && (open(HostSatisfiableAdmission)
-                || crate::operator_labels::observations(ctx, record.space)?
-                    .iter()
-                    .any(|statement| statement.verify(&sequencer).is_ok())))
+    let bridged = space::bridged_label(&record.group.membership).map(|(_, reads)| reads);
+    let seen = rtk_labels::host_confidentiality::Assessed {
+        input: labels,
+        decision: &decision,
+        bridged: bridged.as_deref(),
+        inventory: &assessed.inventory,
+        admission_known: !labels.roster.is_empty()
+            && labels
+                .roster
+                .iter()
+                .all(|m| m.admission.path != crate::label_state::MISSING_ADMISSION),
+    };
+    facts.host_confidentiality(&seen, ctx.now);
+    if let Some((_, at)) = marks.burn {
+        let limit = bounds.burn_sync_max_staleness();
+        let fresh = at.is_fresh(ctx.now, limit);
+        let seen = Basis::since("the burns this endpoint read", at, ctx.now).within(limit);
+        facts.observe_bound(Param::BurnSyncMaxStaleness, fresh, seen.clone());
+        if fresh {
+            // This endpoint is current. What the others read is theirs to know.
+            let mut seen = seen;
+            seen.seen = "this endpoint is current; no endpoint reports when another one last read the burns".into();
+            facts.unknown(basis::BURN_SYNCED, seen);
+        } else {
+            facts.observe(basis::BURN_SYNCED, false, seen);
+        }
+    } else {
+        let seen = Basis::now("no burns were read from the server yet");
+        facts.unknown(basis::BURN_SYNCED, seen.clone());
+        facts.unknown_bound(Param::BurnSyncMaxStaleness, seen);
+    }
+    // A custodian reads the revocations of its own secrets, and says so itself.
+    if !facts
+        .parameters
+        .contains_key(&Param::RevocationFeedFreshness)
     {
-        conditions.insert(
-            "host-independent admission".into(),
-            !open(HostSatisfiableAdmission) && !open(FraudulentDevice),
-        );
-    }
-    if labels.broker_readable || open(HostOperatedPlaintextService) {
-        conditions.insert("no host-operated plaintext path".into(), false);
-    }
-    if labels.operator.declares_release_signer || labels.release_trust_independent {
-        conditions.insert("independent release trust".into(), !open(HostServedClient));
-    }
-    if let Some(posture) =
-        crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-    {
-        let member = posture.declaration;
-        conditions.insert(
-            "controller separation exists for loosening".into(),
-            member.controller_separation != rtk_types::ControllerSeparation::Cc3,
-        );
-        if member.enforcement == rtk_types::EnforcementClass::X0 {
-            conditions.insert(
-                "the endpoint enforcement class supports the operation".into(),
-                false,
+        if let Some((_, at)) = marks.revocation {
+            let limit = bounds.revocation_feed_freshness();
+            facts.observe_bound(
+                Param::RevocationFeedFreshness,
+                at.is_fresh(ctx.now, limit),
+                Basis::since("the revocations this endpoint read", at, ctx.now).within(limit),
+            );
+        } else {
+            facts.unknown_bound(
+                Param::RevocationFeedFreshness,
+                Basis::now("no revocations were read from the server yet"),
             );
         }
     }
+    crate::conditions::direct(&mut facts, record);
     Ok(facts)
+}
+
+pub(crate) fn disclosures(
+    ctx: &Ctx<'_>,
+    held: &crate::receive::MessageRecord,
+) -> Result<DisclosureAnswer> {
+    let message = held.reference();
+    let thread = held.header.statement.thread;
+    // The effect and the exposed object can live in different spaces.
+    // Never apply a private carrier's thread or whole-space entries to the source.
+    let me = ctx.principal()?;
+    let mut carriers = std::collections::BTreeSet::from([message.space]);
+    let mut declared = Vec::new();
+    for (_, intent) in ctx
+        .tx
+        .scan::<rtk_proto::Signed<rtk_proto::DisclosureIntent>>("disclosure-intent", &[])?
+    {
+        if intent.statement.object == rtk_proto::DisclosedObject::Message(message) {
+            carriers.insert(intent.statement.space);
+            if intent.statement.space == message.space
+                && intent.statement.path == rtk_proto::DisclosurePath::Webhook
+            {
+                declared.push(intent);
+            }
+        }
+    }
+    let mut observations = Vec::new();
+    let mut sinks = Vec::new();
+    let period = ctx.operational()?.ledger_detail_retention;
+    let mut paths = Vec::new();
+    let mut entries = Vec::new();
+    let mut unknown_link_scope = false;
+    for space in carriers {
+        let Some(record) = space::find(ctx.tx, space)? else {
+            continue;
+        };
+        let member = record.policy.holds_at(me, "read", ctx.now);
+        let inspect_disclosure = record.policy.holds_at(me, "inspect:disclosure", ctx.now);
+        if !inspect_disclosure
+            && (!member || matches!(held.status, crate::receive::MessageStatus::NotAddressed))
+        {
+            continue;
+        }
+        let (mut ledger, _) = crate::label_state::ledger(ctx.tx, space)?;
+        crate::links::observe(ctx, space, &mut ledger)?;
+        observations.extend(ledger.broker_observation_views());
+        for entry in ledger.entries() {
+            let intent = entry.intent();
+            if space != message.space
+                && intent.object != rtk_proto::DisclosedObject::Message(message)
+            {
+                continue;
+            }
+            let applies = match &intent.object {
+                rtk_proto::DisclosedObject::Message(target) => *target == message,
+                rtk_proto::DisclosedObject::ThreadRange {
+                    thread: range,
+                    from,
+                    to,
+                } => *range == thread && (*from..=*to).contains(&message.seq),
+                rtk_proto::DisclosedObject::Space => match &intent.path {
+                    rtk_proto::DisclosurePath::HostEnlistment(_)
+                    | rtk_proto::DisclosurePath::HostIngest => false,
+                    rtk_proto::DisclosurePath::Link(level) => {
+                        let included = crate::links::includes_message(
+                            ctx.tx,
+                            intent,
+                            *level,
+                            entry.exported_object(),
+                            message,
+                        )?;
+                        unknown_link_scope |= included.is_none() && entry.counts_as_exposure();
+                        included == Some(true)
+                    }
+                    _ => true,
+                },
+            };
+            if !applies {
+                continue;
+            }
+            let access = crate::ledger_retention::access(ctx, intent)?;
+            if !access.permits() {
+                continue;
+            }
+            let mut view = ledger
+                .visible_entry(intent.ledger_id, access)
+                .map_err(|error| SdkError::Outcome(error.outcome()))?;
+            // Narrow the display copy only. The signed intent stays unchanged.
+            if matches!(intent.path, rtk_proto::DisclosurePath::Link(_)) {
+                view.intent.object = rtk_proto::DisclosedObject::Message(message);
+            }
+            let retention = entry.retention(ctx.now, None);
+            let expired = retention
+                .final_at
+                .zip(retention.exposure_end)
+                .is_some_and(|(a, b)| a.max(b).saturating_add(period) <= ctx.now);
+            if !expired && let Some(object) = view.exported_object {
+                use rtk_labels::ledger::ExportedObjectId;
+                let name = match object {
+                    ExportedObjectId::Link(link) => {
+                        let count = crate::links::redemption_count(ctx, space, link)?;
+                        format!("holders of link {link} ({count} recorded redemption requests)")
+                    }
+                    ExportedObjectId::Registration(id) => {
+                        crate::registrations::recipient(ctx, space, id)?
+                    }
+                };
+                sinks.push((entries.len(), name));
+            } else if matches!(intent.recipient_class, rtk_proto::RecipientClass::NamedSink)
+                && let Ok(rtk_labels::DetailView::Full(sink)) =
+                    crate::ledger_retention::detail(ctx, space, intent.ledger_id)
+            {
+                let name = sink
+                    .url
+                    .split(['?', '#'])
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&sink.identity);
+                sinks.push((entries.len(), format!("named sink {name}")));
+            }
+            entries.push(view);
+            if entry.counts_as_exposure() {
+                paths.push(intent.path.clone());
+            }
+        }
+    }
+    // A member may have only the executor's sealed declaration.
+    // A matching attempt in a readable carrier supersedes that copy.
+    for signed in declared {
+        let intent = &signed.statement;
+        if entries
+            .iter()
+            .any(|e| e.intent.ledger_id == intent.ledger_id && e.intent.actor == intent.actor)
+            || matches!(held.status, crate::receive::MessageStatus::NotAddressed)
+        {
+            continue;
+        }
+        signed.verify(&crate::evidence::historical_signer(
+            ctx,
+            intent.actor,
+            &signed,
+        )?)?;
+        paths.push(intent.path.clone());
+        entries.push(rtk_labels::ledger::DisclosureEntryView {
+            intent: signed.statement,
+            exported_object: None,
+            state: rtk_proto::DisclosureState::Possible,
+            revoked_at: None,
+            resolution: None,
+        });
+    }
+    let mut answer = DisclosureAnswer::new(&entries, observations);
+    for (index, name) in sinks {
+        if let Some(line) = answer.declared.get_mut(index) {
+            line.recipient_class = name;
+        }
+    }
+    if crate::derivation::pending_deletion(ctx, message)? {
+        answer.limits.push("Projection deletion is pending. No destination burn has been verified here. After a change of source sequencer the projector can confirm the burn using its checked source history.".into());
+    } else if crate::derivation::check_failed(ctx, message)? {
+        answer.limits.push("The projection source could not be checked. The last verified answer expires on its original schedule.".into());
+    }
+    if unknown_link_scope {
+        answer.limits.push("It is unknown whether this message was included in a link whose source selection is unavailable here.".into());
+    }
+    answer
+        .limits
+        .extend(crate::operator_labels::storage_facts(ctx, message.space)?);
+    answer
+        .limits
+        .push("A burn cannot recall these copies if made. Other exposures may be unknown.".into());
+    if held.header.statement.file_commitment.is_some() {
+        answer
+            .limits
+            .push(rtk_retention::limits::FILES_REMAIN.into());
+    }
+    let limits = rtk_retention::limits::applicable(
+        &held.header.statement.kind,
+        crate::burn::quoted(ctx.tx, message)?,
+        &paths,
+    );
+    answer.limits.extend(limits.into_iter().map(str::to_owned));
+    answer
+        .limits
+        .push(rtk_retention::limits::CHAIN_LIMIT.into());
+    answer
+        .limits
+        .push(rtk_retention::limits::WITHHOLDING_LIMIT.into());
+    if crate::contradiction::lost_from(ctx.tx, message.space)?
+        .is_some_and(|end| message.seq.0 > end)
+    {
+        answer.limits.push("This device kept this message. The restored server no longer holds it at this position.".into());
+    }
+    Ok(answer)
 }

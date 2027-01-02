@@ -56,6 +56,7 @@ struct SpaceLog {
     /// The connected devices of those a request names that have not declined it (§6.6).
     willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
+    wake_starts: BTreeMap<DeviceId, rtk_types::Timestamp>,
 }
 
 #[derive(Default)]
@@ -135,6 +136,7 @@ fn delivery_frame(
     if joined && header.wake_targets.contains(&recipient) {
         let join = Signed::sign(
             rtk_proto::WakeJoin {
+                wake_window: None,
                 message: delivery.annotation.statement.message_ref(),
                 recipient,
                 level: header.wake_requested,
@@ -221,6 +223,7 @@ struct Inner<P, J> {
     ungranted_wakes: AtomicU64,
     joined_wakes: AtomicU64,
     offers_joins: AtomicBool,
+    async_only: AtomicBool,
     /// By operation.
     answers: StdMutex<BTreeMap<&'static str, Answer>>,
     /// What the next questions about a quorum wake are answered; met, once this is used up.
@@ -361,6 +364,7 @@ where
                 ungranted_wakes: AtomicU64::new(0),
                 joined_wakes: AtomicU64::new(0),
                 offers_joins: AtomicBool::new(false),
+                async_only: AtomicBool::new(false),
                 answers: StdMutex::default(),
                 quorum_answers: StdMutex::default(),
                 fence_next: AtomicU64::new(0),
@@ -400,7 +404,16 @@ where
 
     /// Journal `event` as the broker does for a client that dies before it sends anything else.
     pub async fn journal_evidence(&self, space: SpaceId, event: EvidenceEvent) {
-        let reply = self.evidence(0, AttemptAppend { space, event }).await;
+        let reply = self
+            .evidence(
+                0,
+                AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None,
+                },
+            )
+            .await;
         assert!(!reply.is::<Refused>(), "the journal takes the event");
     }
 
@@ -744,6 +757,7 @@ where
                 at: self.inner.clock.now(),
             });
             let query = rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space: *space,
                 after: 0,
                 nonce: [0; 32],
@@ -794,6 +808,8 @@ where
             kt_at: None,
         });
         self.signs(rtk_broker::endpoint_feeds::FeedSnapshot {
+            custody: None,
+            home: None,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),
@@ -859,6 +875,10 @@ where
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
     ) {
         *self.inner.quorum_answers.lock().unwrap() = answers.into_iter().collect();
+    }
+
+    pub fn async_only(&self) {
+        self.inner.async_only.store(true, Ordering::SeqCst);
     }
 
     pub fn offer_joins(&self) {
@@ -1285,7 +1305,10 @@ where
     ) -> rtk_proto::SignedAnnotation {
         Signed::sign(
             DeliveryAnnotation {
+                wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq,
@@ -1626,6 +1649,7 @@ where
                 claims: BTreeMap::new(),
                 willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
+                wake_starts: BTreeMap::new(),
             },
         );
         Ok(())
@@ -1644,15 +1668,22 @@ where
         ));
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
-                ["space.direct", "locator", "register", "store.e1"]
-                    .into_iter()
-                    .chain(
-                        self.inner
-                            .offers_joins
-                            .load(Ordering::SeqCst)
-                            .then_some(rtk_types::capabilities::WAKE_JOIN),
-                    )
-                    .filter_map(|id| id.parse().ok()),
+                [
+                    "space.direct",
+                    "locator",
+                    "register",
+                    "store.e1",
+                    rtk_types::capabilities::FILE_USE,
+                ]
+                .into_iter()
+                .filter(|id| *id != "store.e1" || !self.inner.async_only.load(Ordering::SeqCst))
+                .chain(
+                    self.inner
+                        .offers_joins
+                        .load(Ordering::SeqCst)
+                        .then_some(rtk_types::capabilities::WAKE_JOIN),
+                )
+                .filter_map(|id| id.parse().ok()),
             ),
         )
         .map_err(TransportError::Frame)?;
@@ -1667,6 +1698,7 @@ where
                 offer,
                 selection,
                 issued_at: self.inner.clock.now(),
+                key_changes: Vec::new(),
             },
             &self.inner.key,
         )
@@ -1697,6 +1729,7 @@ where
                 &SessionReady {
                     session: session_id,
                     expires: proof.expires,
+                    probationary: false,
                 },
             )?)
             .await?;
@@ -1820,6 +1853,21 @@ where
             });
             return Some(vec![Frame {
                 body: rtk_codec::to_vec(&page).ok()?,
+                ..frame
+            }]);
+        }
+        if frame.op == rtk_broker::report_tag::CHECK {
+            let signed: Signed<rtk_broker::report_tag::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let checked = signed
+                .verify(&key)
+                .ok()?
+                .check(&self.inner.key.verifying_key(), &self.inner.franking)
+                .ok()?;
+            let reply = Signed::sign(checked, &self.inner.key).ok()?;
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&reply).ok()?,
                 ..frame
             }]);
         }
@@ -2117,7 +2165,9 @@ where
             }
             readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
+                file_instruction: None,
                 audit: None,
+                parent_proof: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,
@@ -2489,6 +2539,31 @@ where
             let append: AttemptAppend = frame.open().ok()?;
             return Some(vec![self.evidence(frame.corr, append).await]);
         }
+        if frame.is::<rtk_broker::sequencer_key::KeyRequest>() {
+            let request: rtk_broker::sequencer_key::KeyRequest = frame.open().ok()?;
+            let key = rtk_proto::files::SequencerKey {
+                space: request.space,
+                generation: rtk_types::Generation(1),
+                broker: self.inner.id,
+                public: rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(
+                    88,
+                ))
+                .public_key(),
+                starts: rtk_types::Timestamp::UNIX_EPOCH,
+                expires: rtk_types::Timestamp::from_millis(u64::MAX),
+            };
+            let signed = Signed::sign(key, &self.inner.key).ok()?;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: Some(rtk_codec::to_vec(&signed).ok()?),
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<rtk_broker::blob::BlobPut>() {
             let put: rtk_broker::blob::BlobPut = frame.open().ok()?;
             self.inner
@@ -2536,8 +2611,18 @@ where
                 .ok()?,
             ]);
         }
-        if frame.is::<rtk_broker::blob::BlobGet>() {
-            let input: rtk_broker::blob::BlobGet = frame.open().ok()?;
+        if frame.is::<rtk_broker::blob::BlobGet>()
+            || frame.is::<rtk_broker::sequencer_key::FileRead>()
+        {
+            let input: rtk_broker::blob::BlobGet =
+                if frame.is::<rtk_broker::sequencer_key::FileRead>() {
+                    frame
+                        .open::<rtk_broker::sequencer_key::FileRead>()
+                        .ok()?
+                        .get
+                } else {
+                    frame.open().ok()?
+                };
             let chunks = self.inner.blobs.lock().unwrap();
             let chunk = chunks.get(&(input.space, input.blob, input.index))?.clone();
             let count = chunks
@@ -2682,10 +2767,15 @@ where
                 .unwrap();
             }
         }
-        // A reconciler's resolution verifies under its device key in the space's evidence
-        // state; the real broker records it once it authorizes the named reconciler.
-        if let EvidenceEvent::Reconciliation(record) = &append.event
-            && let Some(key) = self.device_key(record.statement.reconciler)
+        let signer = match &append.event {
+            EvidenceEvent::Reconciliation(record) => Some(record.statement.reconciler),
+            EvidenceEvent::Attempt(a) if a.standalone_disclosure() => {
+                Some(a.record().statement.executor)
+            }
+            _ => None,
+        };
+        if let Some(device) = signer
+            && let Some(key) = self.device_key(device)
         {
             let registered = async {
                 let mut tx = self
@@ -2697,11 +2787,8 @@ where
                         Some(self.lease()),
                     )
                     .await?;
-                tx.put(
-                    rtk_store::device_key_id(record.statement.reconciler),
-                    key.to_bytes().to_vec(),
-                )
-                .await?;
+                tx.put(rtk_store::device_key_id(device), key.to_bytes().to_vec())
+                    .await?;
                 tx.commit().await
             }
             .await;
@@ -2773,6 +2860,7 @@ where
             Ok(AppendOutcome::Committed(head)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: head.position,
@@ -2783,6 +2871,7 @@ where
             Ok(AppendOutcome::Deduplicated(entry)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: entry.position(),
@@ -2825,7 +2914,9 @@ where
         let epoch = if let Ok(clear) = rtk_proto::ClearMessage::decode(&send.mls) {
             clear.epoch()
         } else {
-            let Ok(envelope) = rtk_mls::Envelope::decode(&send.mls) else {
+            let Ok(envelope) =
+                rtk_mls::Envelope::decode(send.header.frame_content(&send.mls).unwrap_or_default())
+            else {
                 return refuse(Outcome::Malformed);
             };
             if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
@@ -2974,8 +3065,20 @@ where
                 .is_ok();
         let annotation = Signed::sign(
             DeliveryAnnotation {
+                wake_window: (!withheld && !joined && header.wake_requested != WakeLevel::None)
+                    .then(|| {
+                        // Like the real broker, start the interval on its first charge.
+                        let duration = DurationMs::from_secs(60);
+                        let start = log.wake_starts.entry(device).or_insert(now);
+                        if now.saturating_since(*start) >= duration {
+                            *start = now;
+                        }
+                        (*start, duration)
+                    }),
                 readmitted,
                 claim_exhausted,
+                proven_parent: None,
+                request_hop_limit: None,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,
@@ -3067,9 +3170,21 @@ where
                 .insert(acceptance.seq);
         }
         self.inner.accepted.fetch_add(1, Ordering::SeqCst);
+        let replacement = self
+            .inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&header.space)
+            .and_then(|told| told.instead.get(&acceptance.seq))
+            .cloned();
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
-                let frame = delivery_frame(&deliver, handle.principal, joined, &self.inner.key);
+                let frame = match &replacement {
+                    Some(None) => continue,
+                    Some(Some(notice)) => Frame::wrap(0, notice).unwrap(),
+                    None => delivery_frame(&deliver, handle.principal, joined, &self.inner.key),
+                };
                 let _ = handle.outbound.try_send(frame);
             }
         }

@@ -1221,6 +1221,137 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
     assert_eq!(primary.applied_head(kind, scope).await.unwrap().position, 0);
 }
 
+/// Two installations read the starting ETag before either tests a stale write.
+#[tokio::test]
+async fn concurrent_store_probes_both_qualify() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _, task, client) = fake_s3().await;
+    ObjectJournalStore::new(&endpoint, client.clone(), server::key())
+        .await
+        .unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let open = || {
+        let client = client.clone();
+        let first = AtomicBool::new(true);
+        let barrier = barrier.clone();
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let wait = request.method() == http::Method::GET && first.swap(false, Ordering::SeqCst);
+            let response = client(request);
+            let barrier = barrier.clone();
+            async move {
+                let result = response.await?;
+                if wait {
+                    barrier.wait().await;
+                }
+                Ok(result)
+            }
+        };
+        ObjectJournalStore::new_independent(
+            &endpoint,
+            transport,
+            server::key(),
+            server::deployment(),
+            Arc::new(rtk_env::SystemClock),
+        )
+    };
+    let (a, b) = tokio::join!(open(), open());
+    a.unwrap();
+    b.unwrap();
+    task.abort();
+    let _ = task.await;
+}
+
+/// The second broker advances the registry after the first conditional PUT
+/// landed but before its writer can read back the retention headers.
+#[tokio::test]
+async fn concurrent_store_registrations_preserve_both_scopes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let _serial = SERIAL.lock().await;
+    let (endpoint, _, task, client) = fake_s3().await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let transport = {
+        let (client, entered, release) = (client.clone(), entered.clone(), release.clone());
+        let first = AtomicBool::new(true);
+        move |request: http::Request<Vec<u8>>| {
+            let hold = request.method() == http::Method::PUT
+                && request.uri().path().ends_with("/scopes")
+                && first.swap(false, Ordering::SeqCst);
+            let response = client(request);
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                let result = response.await?;
+                if hold {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(result)
+            }
+        }
+    };
+    let a = ObjectJournalStore::new_independent(
+        &endpoint,
+        transport,
+        server::key(),
+        server::deployment(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    let b = ObjectJournalStore::new_independent(
+        &endpoint,
+        client.clone(),
+        server::key(),
+        server::deployment(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    let space = |n| Scope::Space(SpaceId::from_bytes([n; 16]));
+    let holder = BrokerId::from_bytes([9; 32]);
+    let second = async {
+        entered.notified().await;
+        b.advance_generation(space(2), Generation(1), holder)
+            .await
+            .unwrap();
+        release.notify_one();
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(
+            a.advance_generation(space(1), Generation(1), holder),
+            second
+        )
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let reopened = ObjectJournalStore::new_independent(
+        &endpoint,
+        client,
+        server::key(),
+        server::deployment(),
+        Arc::new(rtk_env::SystemClock),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.scopes().await.unwrap(), vec![space(1), space(2)]);
+    for scope in [space(1), space(2)] {
+        assert_eq!(
+            reopened.head(scope).await.unwrap().generation,
+            Generation(1)
+        );
+    }
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn only_changed_objects_need_replay_and_an_old_ack_cannot_hide_a_new_append() {
     use std::sync::atomic::Ordering::SeqCst;

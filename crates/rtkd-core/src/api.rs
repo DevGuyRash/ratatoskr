@@ -33,7 +33,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinSet};
+use tokio::{sync::watch, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 
 pub mod mcp;
@@ -69,6 +69,15 @@ pub struct ApiCaller {
     /// The kernel names root as the peer. Only an installed service admits it beside its
     /// operator (§17.5): whoever elevated is not one of the operator's agents.
     pub administrator: bool,
+    /// The kernel names the account that the installation keeps for the person alone, which none of
+    /// their agents runs under (§12.9).
+    pub person: bool,
+}
+
+/// Whether the person's own account makes the call this task serves, on an installed service's
+/// socket.
+pub(crate) fn by_the_person() -> bool {
+    CALLER.try_with(|caller| caller.person).unwrap_or(false)
 }
 
 /// Whether root itself makes the call this task serves, on an installed service's socket.
@@ -202,7 +211,8 @@ impl AgentState {
 pub(crate) struct RunBinding {
     pub endpoint: Arc<crate::endpoint::EndpointRuntime>,
     pub state_dir: PathBuf,
-    pub class: rtk_adapters::activation::RunClass,
+    /// An early API call waits for the keeper's observation, without holding the directory lock.
+    pub class: watch::Receiver<Option<rtk_adapters::activation::RunClass>>,
 }
 
 /// The most agents one installation holds.
@@ -277,6 +287,23 @@ fn write_once(path: &FsPath, contents: &[u8]) -> Result<()> {
     file.write_all(contents)?;
     file.sync_all()?;
     Ok(())
+}
+/// The ticket `owner` got as the parent of the agent that stopped halfway in `unfinished`, whose
+/// device may have used it already, or a new one.
+async fn parents_ticket(
+    owner: &crate::endpoint::EndpointRuntime,
+    unfinished: Option<&FsPath>,
+) -> Result<rtk_sdk::TicketHandoff> {
+    let held = match unfinished {
+        Some(directory) => {
+            zeroize::Zeroizing::new(std::fs::read_to_string(directory.join(UNFINISHED))?)
+        }
+        None => Default::default(),
+    };
+    if held.is_empty() {
+        return crate::parent_ticket::for_agent(owner).await;
+    }
+    rtk_sdk::TicketHandoff::parse(&held).map_err(crate::ops::domain)
 }
 /// Tell the installation what its person calls `agent`: when it asks them something, they read that
 /// name. Without it they read that it is an agent of theirs, and its ID.
@@ -508,15 +535,6 @@ impl AgentDirectory {
         self.0.lock().await.runs.insert(token.id(), binding);
         Ok(token)
     }
-    pub(crate) async fn classify_run(
-        &self,
-        token: TokenId,
-        class: rtk_adapters::activation::RunClass,
-    ) {
-        if let Some(binding) = self.0.lock().await.runs.get_mut(&token) {
-            binding.class = class;
-        }
-    }
     pub(crate) async fn withdraw_run(&self, tokens: &TokenRegistry, token: TokenId) {
         // A request already dispatched must never see a live token without its run binding.
         revoke_agent_token(tokens, token);
@@ -524,6 +542,13 @@ impl AgentDirectory {
     }
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()
+    }
+    /// Serve an endpoint that is open already as one of the local agents, without a credential.
+    #[doc(hidden)]
+    pub async fn adopt(&self, endpoint: Arc<crate::endpoint::EndpointRuntime>, state_dir: PathBuf) {
+        let mut state = self.0.lock().await;
+        let principal = endpoint.principal();
+        state.agents.insert(principal, (None, endpoint, state_dir));
     }
     /// The endpoint and state directory of every local agent.
     pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
@@ -709,6 +734,37 @@ impl AgentDirectory {
         }
         Ok(())
     }
+    /// Hold every endpoint identity to the deployment's security bounds (PRD §3.9). One that cannot
+    /// take them would go on under looser ones, so the start fails.
+    pub async fn configure_security_bounds(&self, bounds: rtk_types::SecurityBounds) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_security_bounds(bounds)
+                .await
+                .map_err(crate::ops::domain)?;
+            // The founder's own credential states the objection window; without the root it does so
+            // when it is renewed next.
+            if let Err(error) = crate::renewal::renew_own(&endpoint).await {
+                rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+            }
+        }
+        Ok(())
+    }
+    /// Tell every endpoint identity whose withdrawals of a broken mechanism count (PRD §23.4).
+    pub async fn configure_release_signers(
+        &self,
+        signers: &[rtk_crypto::VerifyingKey],
+    ) -> Result<()> {
+        for endpoint in self.endpoints().await {
+            endpoint
+                .endpoint()
+                .configure_release_signers(signers.to_vec())
+                .await
+                .map_err(crate::ops::domain)?;
+        }
+        Ok(())
+    }
     /// Put the operator's consent lists and any due manifest version in force at every agent.
     pub async fn apply_consent(&self, config: &crate::config::ConsentConfig) -> Result<()> {
         let Some(founder) = self.0.lock().await.installation.clone() else {
@@ -867,17 +923,26 @@ impl AgentDirectory {
             .installation
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "agent installation"))?;
-        // An invitation is the word of the org's own authority, wherever that is.
-        if ticket.is_none() {
-            crate::identity::require_founder(&owner).await?;
-        }
         let root = context.state_dir.join("agents");
         let earlier = name.and_then(|name| state.unfinished.get(name).cloned());
+        if earlier.is_none() {
+            state.may_add()?;
+        }
+        // An invitation is the word of the org's own authority, wherever that is. Without one, the
+        // installation that doesn't hold the authority asks it, before anything is made.
+        let (ticket, asked) = match ticket {
+            Some(ticket) => (Some(ticket), None),
+            None if crate::identity::org_authority(&owner).await.is_ok() => (None, None),
+            None => {
+                let ticket = parents_ticket(&owner, earlier.as_deref()).await?;
+                let text = ticket.to_text().map_err(crate::ops::domain)?;
+                (Some(ticket), Some(text))
+            }
+        };
         let begun = earlier.is_some();
         let directory = match earlier {
             Some(directory) => directory,
             None => {
-                state.may_add()?;
                 // The directory name is independent of registry IDs, which restart from one.
                 let mut random = [0; 16];
                 rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
@@ -890,7 +955,17 @@ impl AgentDirectory {
         };
         // On disk before anything that makes it an agent, so that whatever stops the rest, the
         // name leads back here.
-        write_once(&directory.join(UNFINISHED), b"")?;
+        let marker = directory.join(UNFINISHED);
+        write_once(&marker, b"")?;
+        if let Some(asked) = &asked {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&marker)?;
+            file.write_all(asked.as_bytes())?;
+            file.sync_all()?;
+        }
         write_once(
             &directory.join(AGENT_NAME),
             name.unwrap_or_default().as_bytes(),
@@ -901,6 +976,13 @@ impl AgentDirectory {
             state.unfinished.insert(name.to_owned(), directory.clone());
         }
         let made = Self::make(&directory, &owner, context, ticket).await;
+        // A ticket that lapsed unused makes way for a new one the next time.
+        if asked.is_some()
+            && let Err(error) = &made
+            && error.outcome() == Outcome::NotAdmitted
+        {
+            std::fs::write(&marker, b"")?;
+        }
         let (endpoint, token) = made.map_err(|error| match (name, error.outcome()) {
             // A power cut left a file of it half written. It has no identity to lose.
             (Some(name), Outcome::Malformed) if begun => Error::Agents(format!(
@@ -945,6 +1027,16 @@ impl AgentDirectory {
         endpoint
             .endpoint()
             .configure_operational_defaults(context.config.active_operational().clone())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(context.config.active_bounds())
+            .await
+            .map_err(crate::ops::domain)?;
+        endpoint
+            .endpoint()
+            .configure_release_signers(context.config.active_release_signers().keys.clone())
             .await
             .map_err(crate::ops::domain)?;
         crate::consent::apply(&endpoint, owner, context.config.active_consent()).await?;
@@ -1069,10 +1161,17 @@ pub async fn named_local_agent(
             #[derive(serde::Deserialize)]
             struct Off {
                 reason: String,
+                outcome: Option<Outcome>,
             }
-            let Off { reason } = serde_json::from_slice(&body)
+            let Off { reason, outcome } = serde_json::from_slice(&body)
                 .map_err(|_| Error::malformed("agent token response"))?;
-            Err(Error::Agents(reason))
+            Err(match outcome {
+                Some(outcome @ (Outcome::PolicyDenied | Outcome::Overloaded)) => {
+                    Error::Explained { outcome, reason }
+                }
+                None => Error::Agents(reason),
+                _ => Error::malformed("agent ticket refusal"),
+            })
         }
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
@@ -1229,8 +1328,7 @@ async fn local_post_within(
                 Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
             let status = response.status();
-            // A refusal by the transport carries nothing worth reading, except which directory
-            // keeps an agent off.
+            // LOCKED carries the reason a local agent cannot start or be added.
             if !status.is_success() && status != StatusCode::LOCKED {
                 return Ok((status, false, zeroize::Zeroizing::new(Vec::new())));
             }
@@ -1391,10 +1489,19 @@ impl crate::ops::DispatchContext {
                         Outcome::DurablyQueued,
                         None,
                         Some(
-                            "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
+                            "approved. Allowances may renew for 30 days at a time for 90 days and last up to 120 days. Bridge opt-ins do not renew. Check `rtk airlock list` for introductions still waiting",
                         ),
                     ),
                 }
+            }
+            Step::LiftThread {
+                space,
+                thread,
+                code,
+            } => {
+                let (shown, effect) =
+                    crate::consent::lift_thread(&runtime, space, thread, code.as_deref()).await?;
+                shell_consent(shown, effect)
             }
             Step::Widen { space, value, code } => {
                 let (shown, effect) =
@@ -1434,24 +1541,77 @@ impl crate::ops::DispatchContext {
     ) -> Result<Value> {
         let runtime = self.shell_principal(caller).await?;
         let operation = rtk_api::OperationId::Confirm;
+        let given = decision.given.is_some();
+        let asked = match (&decision.key, &decision.given) {
+            (None, _) => None,
+            (Some(_), Some(given)) => Some(
+                given
+                    .decode()
+                    .ok()
+                    .filter(|given: &rtk_proto::Proposal| given.id == proposal)
+                    .ok_or_else(|| Error::malformed("proposal"))?,
+            ),
+            // A secret's waits beside the secret and a bridge's in its space: `proposal.get` finds it.
+            (Some(_), None) => Some(self.clone().held_proposal(caller, proposal).await?),
+        };
+        if asked
+            .as_ref()
+            .is_some_and(|asked| asked.principal != runtime.principal())
+        {
+            return Err(Error::denied("this decision is another principal's"));
+        }
+        if let (Some(crate::ceremony::KeyAnswer::Touched(touched)), Some(asked)) =
+            (&decision.key, &asked)
+        {
+            let (confirmation, recovery) = CALLER
+                .scope(
+                    caller,
+                    crate::ceremony::confirm_by_key(&runtime, asked, touched, decision.decline),
+                )
+                .await?;
+            // Whoever asked to save the recovery code takes the confirmation along: the code goes,
+            // sealed, to the client that shows both.
+            if recovery || given {
+                let confirmation = rtk_api::dto::Rce::new(&confirmation)
+                    .map_err(|_| Error::malformed("ceremony confirmation"))?;
+                if !touched.secret_grants.is_empty() {
+                    return Ok(
+                        serde_json::json!({ "proposal": proposal, "confirmation": confirmation, "secret_grants": touched.secret_grants }),
+                    );
+                }
+                return Ok(serde_json::json!({ "confirmation": confirmation }));
+            }
+            return self
+                .confirm_as(
+                    caller,
+                    proposal,
+                    &confirmation,
+                    touched.secret_grants.clone(),
+                )
+                .await;
+        }
+        if let Some(asked) = &asked {
+            let who = match rtk_sdk::proposal_decision(asked) {
+                Ok(decision) => who_they_are(&runtime, &decision).await?,
+                Err(_) => {
+                    // Refused before anybody is asked to touch a key.
+                    crate::security_key::rendered(asked, &[])?;
+                    String::new()
+                }
+            };
+            let shown = crate::ceremony::show_for_key(&runtime, asked, who).await?;
+            return serde_json::to_value(shown).map_err(|_| Error::malformed("decision"));
+        }
         let Some(code) = decision.code else {
             let (rendered, code) = crate::ceremony::shown(&runtime, proposal).await?;
-            // What is signed names these people by their IDs. The person reads beside it who they are.
             let decision =
                 rtk_sdk::proposal_decision(&rendered.proposal).map_err(crate::ops::domain)?;
-            let mut who = String::new();
-            for principal in crate::ceremony::people(&decision) {
-                let is = runtime.endpoint().who(principal).await;
-                let is = is.map_err(crate::ops::domain)?;
-                if who.is_empty() {
-                    who.push_str("Local hints only (not covered by the code). Verify the IDs independently.\n");
-                }
-                who.push_str(&format!("  {is}.\n"));
-            }
+            let mut who = who_they_are(&runtime, &decision).await?;
             if !who.is_empty() {
                 who.push_str("\nDecision covered by the code:\n");
             }
-            let text = format!("{who}{}Code: {code}", rendered.text);
+            let answer = crate::ceremony::how_to_answer(&runtime, &decision, &code).await?;
+            let text = format!("{who}{}\n{answer}", rendered.text);
             return reported(
                 operation,
                 Outcome::CeremonyRequired,
@@ -1461,15 +1621,62 @@ impl crate::ops::DispatchContext {
         };
         let confirmation =
             crate::ceremony::confirm_in_shell(&runtime, proposal, &code, decision.decline).await?;
+        self.confirm_as(caller, proposal, &confirmation, Vec::new())
+            .await
+    }
+    /// The pending proposal of the caller, wherever it waits.
+    async fn held_proposal(
+        self: Arc<Self>,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+    ) -> Result<rtk_proto::Proposal> {
+        let operation = rtk_api::OperationId::ProposalGet;
+        let request = rtk_api::Request::ProposalGet(rtk_api::dto::ProposalRequest { proposal });
+        let value =
+            crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await?;
+        let view = value
+            .pointer("/reply/result")
+            .ok_or_else(|| Error::refused(Outcome::NotFound, "no such decision waits here"))?;
+        serde_json::from_value::<rtk_api::dto::ProposalView>(view.clone())
+            .map_err(|_| Error::malformed("proposal"))?
+            .proposal
+            .decode()
+            .map_err(|_| Error::malformed("proposal"))
+    }
+    /// Carry out what a person confirmed on this computer.
+    async fn confirm_as(
+        self: Arc<Self>,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+        confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+        secret_grants: Vec<rtk_api::dto::Rce<rtk_secrets::policy::SignedGrant>>,
+    ) -> Result<Value> {
+        let operation = rtk_api::OperationId::Confirm;
         let request = rtk_api::Request::Confirm(rtk_api::dto::ConfirmRequest {
             proposal,
             confirmation: Some(
-                rtk_api::dto::Rce::new(&confirmation)
+                rtk_api::dto::Rce::new(confirmation)
                     .map_err(|_| Error::malformed("ceremony confirmation"))?,
             ),
-            secret_grants: Vec::new(),
+            secret_grants,
         });
         crate::ops::dispatch_with_caller(Some(caller), operation, request, self).await
+    }
+    /// Take a step of making security keys the controllers of the installation's own principal.
+    pub async fn key_step(
+        &self,
+        caller: ApiCaller,
+        step: crate::security_key::KeyStep,
+    ) -> Result<Value> {
+        if !self.agents.is_owner(caller.token).await {
+            return Err(Error::denied(
+                "the owner of this installation enrolls a security key, not an agent",
+            ));
+        }
+        let runtime = self.endpoint()?;
+        CALLER
+            .scope(caller, crate::security_key::enroll::step(&runtime, step))
+            .await
     }
     pub async fn named_agent(
         &self,
@@ -1556,6 +1763,14 @@ pub trait ApiExecutor: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Value>> + Send {
         async { Err(Error::denied("shell decisions")) }
     }
+    /// A step of making security keys the controllers (`rtk enroll --security-key`).
+    fn key_step(
+        &self,
+        _caller: ApiCaller,
+        _step: crate::security_key::KeyStep,
+    ) -> impl Future<Output = Result<Value>> + Send {
+        async { Err(Error::denied("security key enrollment")) }
+    }
     fn decide_in_shell(
         &self,
         _caller: ApiCaller,
@@ -1604,6 +1819,8 @@ struct Shared<E> {
     tokens: TokenRegistry,
     shutdown: CancellationToken,
     uid: u32,
+    /// The account an installed service keeps for the person alone.
+    person: Option<u32>,
 }
 struct Connection<E> {
     mcp: Arc<tokio::sync::Mutex<Option<mcp::Grant>>>,
@@ -1611,6 +1828,8 @@ struct Connection<E> {
     guard: Option<Arc<LoopbackHttpGuard>>,
     /// Root, asking an installed service of somebody else's account.
     administrator: bool,
+    /// The account an installed service keeps for the person alone.
+    person: bool,
     /// The confined delegate whose own listener this connection came through.
     door: Option<Arc<Live>>,
     /// Closes the connection when the delegate that uses it ends.
@@ -1623,6 +1842,7 @@ impl<E> Connection<E> {
             shared,
             guard,
             administrator: false,
+            person: false,
             door: None,
             delegate: Arc::new(watch::channel(None).0),
         }
@@ -1635,6 +1855,7 @@ impl<E> Clone for Connection<E> {
             mcp: self.mcp.clone(),
             guard: self.guard.clone(),
             administrator: self.administrator,
+            person: self.person,
             door: self.door.clone(),
             delegate: self.delegate.clone(),
         }
@@ -1660,11 +1881,18 @@ impl Asking {
 /// optional TCP listener is created only when the validated configuration explicitly enables it.
 pub struct LocalApi<E> {
     local: PeerListener,
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    keeper: Option<PeerListener>,
     #[cfg(unix)]
     socket: PathBuf,
     #[cfg(unix)]
     socket_inode: (u64, u64),
-    loopback: Option<(TcpListener, Arc<LoopbackHttpGuard>)>,
+    loopback: Option<(rtk_ipc::Listening, Arc<LoopbackHttpGuard>)>,
     loopback_label: &'static str,
     doors: Option<tokio::sync::mpsc::Receiver<Door>>,
     shared: Arc<Shared<E>>,
@@ -1679,10 +1907,20 @@ impl<E: ApiExecutor> LocalApi<E> {
     ) -> Result<Self> {
         let socket = socket.as_ref();
         let local = PeerListener::bind(socket, expected_uid).await?;
-        Self::serving(local, socket, expected_uid, tokens, executor, loopback).await
+        Self::serving(
+            local,
+            socket,
+            expected_uid,
+            None,
+            tokens,
+            executor,
+            loopback,
+        )
+        .await
     }
-    /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
-    /// caller is only by an elevation the operator's agents cannot make.
+    /// The API of an installed service (§17.5): for `operator`'s account, for root, whom a caller is
+    /// only by an elevation the operator's agents cannot make, and for the account the person keeps
+    /// to themselves, if the installation names one.
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
@@ -1692,18 +1930,43 @@ impl<E: ApiExecutor> LocalApi<E> {
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
+        person: Option<u32>,
         tokens: TokenRegistry,
         executor: Arc<E>,
         loopback: &LoopbackConfig,
     ) -> Result<Self> {
         let socket = socket.as_ref();
-        let local = PeerListener::bind_for(socket, &[operator, rtk_ipc::ADMINISTRATORS]).await?;
-        Self::serving(local, socket, operator, tokens, executor, loopback).await
+        let admitted: Vec<_> = [operator, rtk_ipc::ADMINISTRATORS]
+            .into_iter()
+            .chain(person)
+            .collect();
+        let local = PeerListener::bind_for(socket, &admitted).await?;
+        let api =
+            Self::serving(local, socket, operator, person, tokens, executor, loopback).await?;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        {
+            let endpoint = crate::service::Service::Endpoint;
+            if socket == endpoint.api_socket() && matches!(endpoint.agent_programs(), Ok(Some(_))) {
+                let mut api = api;
+                api.keeper = Some(
+                    PeerListener::bind(endpoint.keeper_socket(), rtk_ipc::current_user_id())
+                        .await?,
+                );
+                return Ok(api);
+            }
+        }
+        Ok(api)
     }
     async fn serving(
         local: PeerListener,
         socket: &FsPath,
         expected_uid: u32,
+        person: Option<u32>,
         tokens: TokenRegistry,
         executor: Arc<E>,
         loopback: &LoopbackConfig,
@@ -1714,7 +1977,7 @@ impl<E: ApiExecutor> LocalApi<E> {
         let loopback_label = decision.label();
         let tcp = match decision {
             LoopbackDecision::Enabled(guard) => {
-                Some((TcpListener::bind(loopback.address).await?, Arc::new(guard)))
+                Some((rtk_ipc::listen(loopback.address).await?, Arc::new(guard)))
             }
             LoopbackDecision::Disabled => None,
         };
@@ -1726,6 +1989,13 @@ impl<E: ApiExecutor> LocalApi<E> {
                 .delegates()
                 .and_then(|delegates| delegates.serve(&socket)),
             local,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            keeper: None,
             #[cfg(unix)]
             socket,
             #[cfg(unix)]
@@ -1740,14 +2010,12 @@ impl<E: ApiExecutor> LocalApi<E> {
                 tokens,
                 shutdown: CancellationToken::new(),
                 uid: expected_uid,
+                person,
             }),
         })
     }
     pub fn loopback_addr(&self) -> Result<Option<SocketAddr>> {
-        self.loopback
-            .as_ref()
-            .map(|(listener, _)| listener.local_addr().map_err(Error::from))
-            .transpose()
+        Ok(self.loopback.as_ref().map(|(listener, _)| listener.address))
     }
     pub fn loopback_label(&self) -> &'static str {
         self.loopback_label
@@ -1773,19 +2041,29 @@ impl<E: ApiExecutor> LocalApi<E> {
                 Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
                     doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
-                accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async {
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows))]
+                    if let Some(keeper) = &self.keeper {
+                        return tokio::select! {
+                            client = self.local.accept() => client,
+                            agent = keeper.accept() => agent,
+                        };
+                    }
+                    self.local.accept().await
+                }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, peer)) => {
                             let mut state = Connection::new(self.shared.clone(), None);
                             state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
                                 && self.shared.uid != rtk_ipc::ADMINISTRATORS;
+                            state.person = self.shared.person == Some(peer.uid);
                             tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 },
-                accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
+                accepted = async { match &self.loopback { Some((listener, guard)) => listener.socket.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
                         Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1810,6 +2088,15 @@ impl<E> Drop for LocalApi<E> {
             .is_ok_and(|m| (m.dev(), m.ino()) == self.socket_inode)
         {
             let _ = std::fs::remove_file(&self.socket);
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            if self.keeper.is_some() {
+                let _ = std::fs::remove_file(crate::service::Service::Endpoint.keeper_socket());
+            }
         }
     }
 }
@@ -1839,9 +2126,10 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 listener,
                 namespace_init,
             } => {
-                let (Ok(address), Ok(listener)) =
-                    (listener.local_addr(), TcpListener::from_std(listener))
-                else {
+                let (Ok(address), Ok(listener)) = (
+                    listener.local_addr(),
+                    tokio::net::TcpListener::from_std(listener),
+                ) else {
                     return;
                 };
                 loop {
@@ -1910,7 +2198,12 @@ async fn connection<
     } else {
         client_routes(router)
     };
+    let guard = state.guard.clone();
     let router = router.with_state(state);
+    let router = match guard {
+        Some(guard) => router.layer(axum::middleware::from_fn_with_state(guard, allow_origin)),
+        None => router,
+    };
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
@@ -1930,6 +2223,46 @@ async fn connection<
     }
 }
 
+/// A browser shows a page of another origin an answer, and sends it a token at all, only where the
+/// server says that it may (PRD §17.5: the Origin allowlist is for frontends). Every other origin
+/// and Host goes on to the refusal of [`authorize`], without such a word.
+async fn allow_origin(
+    State(guard): State<Arc<LoopbackHttpGuard>>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = request.headers();
+    let origin = match (one_header(headers, "host"), one_header(headers, "origin")) {
+        (Ok(host), Ok(Some(origin))) if guard.check_source(host, Some(origin)).is_ok() => {
+            headers.get(header::ORIGIN).cloned()
+        }
+        _ => None,
+    };
+    let Some(origin) = origin else {
+        return next.run(request).await;
+    };
+    let asks = request.method() == http::Method::OPTIONS
+        && request
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut response = if asks {
+        let allowed = [
+            (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST"),
+            (
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                "authorization, content-type, accept",
+            ),
+        ];
+        (StatusCode::NO_CONTENT, allowed).into_response()
+    } else {
+        next.run(request).await
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    headers.append(header::VARY, http::HeaderValue::from_static("origin"));
+    response
+}
+
 /// What only the daemon's clients reach.
 fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connection<E>> {
     let router = router
@@ -1940,6 +2273,7 @@ fn client_routes<E: ApiExecutor>(router: Router<Connection<E>>) -> Router<Connec
         .route("/openapi.json", get(document::<E>))
         .route("/v1/agents", post(mint_agent::<E>))
         .route("/v1/consent-steps", post(consent_step::<E>))
+        .route("/v1/security-key", post(key_step::<E>))
         .route("/v1/decisions/{proposal}", post(decide_in_shell::<E>))
         .route("/v1/agents/named/{name}", post(named_agent::<E>))
         .route("/v1/agents/{principal}/token", post(issue_agent::<E>))
@@ -2025,6 +2359,8 @@ async fn named_agent<E: ApiExecutor>(
             .await,
     )
 }
+/// The signatures of two security keys over a change of the controllers fit in it.
+const SHELL_BODY: usize = 64 * 1024;
 /// Authenticate a request that only a shell of this account makes, and read its small body. No
 /// browser and no loopback client reaches these routes, and the catalogue does not list them.
 async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
@@ -2035,7 +2371,8 @@ async fn from_shell<E: ApiExecutor, T: serde::de::DeserializeOwned>(
     if state.guard.is_some() || caller.frontend.is_some() {
         return Err(StatusCode::FORBIDDEN);
     }
-    let body = tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), 4096)).await;
+    let body =
+        tokio::time::timeout(REQUEST_DEADLINE, to_bytes(request.into_body(), SHELL_BODY)).await;
     let Ok(Ok(bytes)) = body else {
         return Err(StatusCode::BAD_REQUEST);
     };
@@ -2102,11 +2439,99 @@ async fn consent_step<E: ApiExecutor>(
             rtk_api::OperationId::ConsentReplace
         }
         crate::consent::Step::Block { .. } => rtk_api::OperationId::ConsentNarrow,
-        crate::consent::Step::Widen { .. } => rtk_api::OperationId::DerivativeConsentPublish,
+        crate::consent::Step::LiftThread { .. } | crate::consent::Step::Widen { .. } => {
+            rtk_api::OperationId::DerivativeConsentPublish
+        }
         crate::consent::Step::AllowPull { .. } => rtk_api::OperationId::ConsentLoosen,
     };
     let taken = state.shared.executor.consent_step(caller, request).await;
     shell_response(operation, None, taken)
+}
+async fn key_step<E: ApiExecutor>(
+    State(state): State<Connection<E>>,
+    request: Request,
+) -> Response {
+    let (caller, step) = match from_shell(&state, request).await {
+        Ok(input) => input,
+        Err(status) => return status.into_response(),
+    };
+    let taken = state.shared.executor.key_step(caller, step).await;
+    shell_response(rtk_api::OperationId::Enroll, None, taken)
+}
+/// Take a step of enrolling a security key over the private local socket.
+pub async fn key_step_locally(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    step: &crate::security_key::KeyStep,
+) -> Result<Value> {
+    shell_post(socket, uid, token, "/v1/security-key", step).await
+}
+/// Confirm a pending §4.2 device code from the person's session. The
+/// daemon sees only the code digest. The PIN stays with the authenticator.
+pub async fn approve_by_key(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    ticket: &str,
+    selection: Value,
+) -> Result<Value> {
+    use crate::security_key::{Answered, KeyStep, answer};
+    let code = crate::roles::enrollment::approval::read_code(
+        &mut crate::secret_confirmation::DeviceInput::stdin(),
+    )
+    .await?;
+    let digest = rtk_crypto::sha256(code.as_bytes());
+    let ask = async |touch| {
+        let step = KeyStep::DeviceCode {
+            ticket: ticket.to_owned(),
+            selection: selection.clone(),
+            digest,
+            touch,
+        };
+        key_step_locally(socket, uid, token, &step).await
+    };
+    let said = ask(None).await?;
+    let Ok(shown) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let Answered::Decided(touch) = answer(&shown, devices, false)? else {
+        return Err(Error::malformed("device admission"));
+    };
+    ask(Some(touch)).await
+}
+
+/// Make the security keys at `devices`, or those that are plugged in, the controllers of the
+/// installation's principal: the person's side of [`crate::security_key::enroll`].
+pub async fn enroll_security_keys(
+    socket: &FsPath,
+    uid: u32,
+    token: &rtk_ipc::BearerToken,
+    devices: &[String],
+    lost: Option<rtk_proto::ControllerKeyId>,
+) -> Result<Value> {
+    use crate::security_key::{KeyAnswer, KeyStep, credentials, touched};
+    let said = key_step_locally(socket, uid, token, &KeyStep::Held).await?;
+    let Ok(KeyAnswer::Held(held)) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let plan = KeyStep::Plan {
+        keys: credentials(devices, &held)?,
+        replaces: lost,
+    };
+    let said = key_step_locally(socket, uid, token, &plan).await?;
+    let Ok(KeyAnswer::Plan { plan, touches }) = serde_json::from_value(said.clone()) else {
+        return Ok(said);
+    };
+    let signatures = touched(devices, &touches)?;
+    key_step_locally(socket, uid, token, &KeyStep::Carry { plan, signatures }).await
+}
+/// A statement that a security key signed, to be given to the command that asked for it.
+pub fn signed_statement(signed: &rtk_proto::SignedControllerStatement) -> Result<Value> {
+    let statement =
+        rtk_api::dto::Rce::new(signed).map_err(|_| Error::malformed("controller statement"))?;
+    Ok(serde_json::json!({ "statement": statement }))
 }
 /// Take a step about the consent of the caller's principal over the private local socket.
 pub async fn consent_locally(
@@ -2132,7 +2557,7 @@ async fn shell_post(
         path,
         "application/json",
         zeroize::Zeroizing::new(payload),
-        64 * 1024,
+        1024 * 1024,
     )
     .await?;
     if !status.is_success() {
@@ -2140,6 +2565,25 @@ async fn shell_post(
     }
     serde_json::from_slice(&body).map_err(|_| Error::malformed("decision response"))
 }
+/// Who the people are that `decision` names by nothing but their IDs, for its person to read beside it.
+async fn who_they_are(
+    runtime: &crate::endpoint::EndpointRuntime,
+    decision: &rtk_sdk::TypedDecision,
+) -> Result<String> {
+    let mut who = String::new();
+    for principal in crate::ceremony::people(decision) {
+        let is = runtime.endpoint().who(principal).await;
+        let is = is.map_err(crate::ops::domain)?;
+        if who.is_empty() {
+            who.push_str(
+                "Local hints only (not covered by the code). Verify the IDs independently.\n",
+            );
+        }
+        who.push_str(&format!("  {is}.\n"));
+    }
+    Ok(who)
+}
+
 /// Show or carry out a person's decision over the private local socket.
 pub async fn decide_locally(
     socket: &FsPath,
@@ -2164,6 +2608,16 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
         }
         Err(Error::Agents(reason)) => {
             let mut response = json_response(serde_json::json!({ "reason": reason }));
+            *response.status_mut() = StatusCode::LOCKED;
+            response
+        }
+        Err(Error::Explained {
+            outcome: outcome @ (Outcome::PolicyDenied | Outcome::Overloaded),
+            reason,
+        }) => {
+            // A family limit or the parent's standing is not a local authentication failure.
+            let mut response =
+                json_response(serde_json::json!({ "outcome": outcome, "reason": reason }));
             *response.status_mut() = StatusCode::LOCKED;
             response
         }
@@ -2258,6 +2712,7 @@ fn authorize<E>(
         token,
         frontend,
         administrator: state.administrator,
+        person: state.person,
     };
     // The token's registry ID may be reused after a restart. Bind staging to the actual
     // authenticated credential without retaining it; scheme capitalization is immaterial.
@@ -2309,7 +2764,17 @@ pub(crate) fn done_but<T: serde::Serialize>(
     result: T,
     reason: &str,
 ) -> Result<Value> {
-    let mut value = reported(operation, Outcome::DurablyQueued, None, Some(reason))?;
+    reported_result(operation, Outcome::DurablyQueued, result, reason)
+}
+
+/// Keep an issued reference with the exact outcome, even when acceptance is uncertain.
+pub(crate) fn reported_result<T: serde::Serialize>(
+    operation: OperationId,
+    outcome: Outcome,
+    result: T,
+    reason: &str,
+) -> Result<Value> {
+    let mut value = reported(operation, outcome, None, Some(reason))?;
     value["reply"]["result"] =
         serde_json::to_value(result).map_err(|_| Error::malformed("API result serialization"))?;
     validate(operation, &value)?;
@@ -2394,6 +2859,9 @@ async fn execute<E: ApiExecutor>(
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
         OperationId::Enroll => ENROLL_DEADLINE,
+        OperationId::CallStart if rtk_env::failpoint!("calls.short_request").is_err() => {
+            Duration::from_secs(3)
+        }
         _ => secret_deadline(id).unwrap_or(REQUEST_DEADLINE),
     };
     let span = rtk_env::log::Span::begin(rtk_env::log::Step::Api, Some(deadline));
@@ -2411,6 +2879,10 @@ async fn execute<E: ApiExecutor>(
             None,
             Some(crate::ops::link::PASTE_TIMEOUT),
         )?,
+        // Dropping the worker's caller does not prove the start never left.
+        Err(_) if id == OperationId::CallStart => {
+            reported(id, Outcome::OutcomeUnknown { reason: None }, None, None)?
+        }
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
@@ -2502,6 +2974,32 @@ async fn serve_operation<E: ApiExecutor>(
             Err(status) => return status.into_response(),
         },
     };
+    if let Asking::Client((caller, _)) = &asking
+        && let Some(frontend) = caller.frontend
+    {
+        let (ack, notice) = match frontend {
+            crate::frontend::FrontendClass::HostTrusting => (
+                "host-trusting",
+                "Host-trusting browser. Whoever serves this page can change its code and read or change sealed content. Do not use it for host-confidential spaces.",
+            ),
+            crate::frontend::FrontendClass::LocallyInstalledBundle => (
+                "local-bundle",
+                "This local bundle trusts the installed daemon and its release signers to handle sealed content.",
+            ),
+        };
+        if !matches!(one_header(request.headers(),"rtk-browser-notice"),Ok(Some(value)) if value==ack)
+        {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Policy,
+                "waiting for browser trust disclosure before first operation"
+            );
+            return (StatusCode::PRECONDITION_REQUIRED,json_response(serde_json::json!({
+                "notice":notice,"served_by":request.headers().get(header::ORIGIN).and_then(|v|v.to_str().ok()),
+                "acknowledge_after_display":ack
+            }))).into_response();
+        }
+    }
     let spec = match rtk_api::operation(&name) {
         Ok(spec) => spec,
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
@@ -2553,7 +3051,14 @@ async fn serve_operation<E: ApiExecutor>(
                 Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
             };
         }
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        // Refused before anything was submitted, as the status says. The body says what to send.
+        Err(error) => {
+            let help = spec.argument_help(&bytes);
+            return match reported(spec.id, error.outcome(), None, Some(&help)) {
+                Ok(value) => (StatusCode::BAD_REQUEST, json_response(value)).into_response(),
+                Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
     };
     // An outside MCP client holds a scope for this tool, which does not say that it starts
     // programs here. Like a page in a browser, it may not.

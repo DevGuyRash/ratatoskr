@@ -61,6 +61,7 @@ fn item(p: &Signed<SpendProposal>, broker: &SigningKey, seq: u64) -> Item {
         retention_class: RetentionClass::default(),
         effect_class: None,
         idempotency_key: IdempotencyKey([4; 16]),
+        file_commitment: None,
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
         policy_generation: Generation(1),
         capability_ref: None,
@@ -74,7 +75,10 @@ fn item(p: &Signed<SpendProposal>, broker: &SigningKey, seq: u64) -> Item {
     let header = Signed::sign(header, &SigningKey::generate(&mut OsRng, KeyClass::Device)).unwrap();
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(seq),
@@ -106,6 +110,7 @@ fn setup() -> (
         count: Some(1),
         slices: Vec::new(),
         carry: None,
+        grown: None,
     };
     let signer = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
@@ -218,6 +223,7 @@ fn effect_command_stays_stable_across_fresh_retry_passports() {
         class: rtk_proto::ExternalClass::E2,
         attempt_id: rtk_types::AttemptId::from_bytes([1; 16]),
         ext_key: rtk_proto::ExtKey([7; 32]),
+        claim_generation: None,
     };
     let mut retry = first.clone();
     retry.nonce = [2; 32];
@@ -226,6 +232,7 @@ fn effect_command_stays_stable_across_fresh_retry_passports() {
         class: rtk_proto::ExternalClass::E2,
         attempt_id: rtk_types::AttemptId::from_bytes([2; 16]),
         ext_key: rtk_proto::ExtKey([7; 32]),
+        claim_generation: None,
     };
     assert_eq!(
         rtk_secrets::budget::use_count_command(&first).unwrap(),
@@ -253,7 +260,10 @@ fn a_broker_notice_holds_its_position_and_cannot_hide_a_state_write() {
     input.extend_from_slice(&encoded);
     let notice = Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(1),

@@ -56,6 +56,8 @@ pub mod blob;
 mod broker;
 pub mod budget;
 mod closure;
+mod cluster_node;
+pub mod compact;
 pub mod config;
 mod context;
 mod delivery_outcome;
@@ -75,24 +77,34 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+/// Deciding a traced reading of a principal's journal again (§15.4).
+pub mod identity_trace {
+    pub use crate::identity::trace::{MACHINE, replay};
+}
 mod ingest_hook;
 mod introduction;
 mod journal;
+mod journal_move;
+mod journal_report;
 mod keys;
 mod kt;
 mod lanes;
 mod launch;
+mod launch_store;
 mod lease;
 mod limits;
 #[cfg(feature = "gateway-links")]
 mod links;
 mod member_hook;
+mod membership;
 pub mod metadata;
 pub mod mirror;
 pub mod mls;
 mod object_store;
 mod operator;
 mod org_root;
+mod partner_hook;
+mod partner_keys;
 mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -102,6 +114,7 @@ pub mod place;
 pub mod policy;
 mod pool;
 mod posts;
+mod projection;
 mod push;
 pub mod quorum;
 #[cfg(feature = "raft")]
@@ -110,8 +123,10 @@ mod raft;
 mod raft_store;
 pub mod read_claim;
 pub mod registration;
+pub mod report_tag;
 mod reports;
 mod router;
+pub mod sequencer_key;
 mod server;
 mod session;
 mod sink;
@@ -120,25 +135,32 @@ mod tenure;
 mod unproven;
 pub mod wire;
 
-pub use broker::{Broker, BrokerBuilder, OperatorInclusion};
+pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
+pub use cluster_node::{STOOD_DOWN, add_node};
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
 pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
-pub use directory::Directory;
+pub use directory::{Directory, MAX_RESULTS as DIRECTORY_BATCH};
 pub use error::{BrokerError, BrokerResult};
-pub use journal::{RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
-pub use keys::{BrokerKeys, export_journal_key};
+pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
+pub use journal_move::move_journals;
+pub use journal_report::{JournalReport, JournalSeen};
+pub use keys::{
+    BrokerKeys, KeyChange, KeyLine, KeyNews, ServerKeyRotation, cut, export_journal_key,
+};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
-    KT_KEY_NAME, KT_ORIGIN, launch, launch_with_enrollment, launch_with_metadata,
-    operator_statement,
+    KT_KEY_NAME, KT_ORIGIN, Rebuild, accept_fresh_agreements, accept_loss, change_keys,
+    check_fresh_appointment, launch, launch_with_enrollment, launch_with_metadata, open_successor,
+    operator_statement, rebuild_succession, retire_vote, selected_succession, succession_offer,
+    succession_status, take_over,
 };
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
-pub use operator::OperatorRelease;
-pub use peer_trust::{LogSource, PeerKt};
+pub use operator::{OperatorRelease, earlier_entries};
+pub use peer_trust::{KEY_CHANGES, LogSource, MAX_KEY_CHANGES, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;
 pub use push::{
@@ -151,11 +173,12 @@ pub use router::{
     ServiceRequest, TransparencyQuery,
 };
 pub use server::{EXPORTER_LABEL, PROOF_HEADER};
-pub use session::{hold_refusal, refusal, refusal_floor};
+pub use session::{archive_request, hold_refusal, refusal, refusal_floor, spaces_of};
 pub use sink::SinkSession;
 pub use wire::TrustAnchor;
 
 pub mod request_control;
+pub mod succession;
 
 /// Maximum public enrollment request including the first-device ceremony
 /// and WebAuthn assertion (§4.2). The broker, relay and native client agree.

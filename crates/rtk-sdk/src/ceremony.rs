@@ -20,8 +20,8 @@ use rtk_proto::{
     CeremonyDecision, Proposal, Signed,
 };
 use rtk_types::{
-    ClientClass, DeviceId, Generation, KeyCustody, Outcome, PrincipalId, ProposalId, RequestId,
-    SpaceId, Timestamp,
+    ClientClass, ControllerSeparation, DeviceId, Generation, KeyCustody, Outcome, PrincipalId,
+    ProposalId, RequestId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -56,6 +56,9 @@ pub enum TypedDecision {
     },
     /// Exact identity mutation awaiting a separated confirmation (§20.1).
     Identity(crate::identity_ops::IdentityDecision),
+    /// CER-2: a statement nobody signed yet, for this principal's controllers to sign (§12.9). Their
+    /// signatures complete it, and no confirmation of a device does.
+    ControllerStatement(Box<rtk_proto::ControllerStatementBody>),
     /// CER-2a: a bounded target-side mention-pull allowance.
     MentionPull {
         space: SpaceId,
@@ -67,6 +70,8 @@ pub enum TypedDecision {
     HumanApproval(HumanApprovalDecision),
     /// CER-6b: sending into a membership that grew under `expansion: hold`.
     DestinationGrowth(GrowthDecision),
+    /// CER-3a: an individual request or offer for this principal.
+    Incoming(Box<crate::Inquiry>),
     /// CER-3a: answering an `ask` from the airlock with a join.
     AirlockAsk(Box<AirlockDecision>),
     /// CER-3b: accepting an introduction.
@@ -74,6 +79,23 @@ pub enum TypedDecision {
     /// CER-7c: acknowledging a contradiction.
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
+    /// Appoint a fresh destination. Each member still has to join separately.
+    FreshAppointment(
+        rtk_broker::succession::fresh::Plan,
+        Option<rtk_broker::blob::FileRecovery>,
+    ),
+    FreshMembership(rtk_broker::succession::fresh::Plan, u64),
+    /// CER-7c. Appoint a replacement at the verified tip (§18.4).
+    Succession {
+        previous: rtk_proto::BrokerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspected_at: Option<Timestamp>,
+        /// What the inspection said about the files of earlier messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<rtk_broker::blob::FileRecovery>,
+        rule: String,
+        statement: rtk_delivery::SuccessionStatement,
+    },
     /// CER-7d: acknowledging an evidence-gap decision.
     AcknowledgeEvidenceGap(EvidenceGapDecision),
     /// CER-7d: what is recorded about a request whose evidence has a gap.
@@ -103,19 +125,53 @@ impl AdmissionApproval {
     /// of theirs that is not known here yet is an input to wait for: they may have linked it since.
     pub(crate) fn verify(
         &self,
+        ctx: &Ctx<'_>,
         devices: &DeviceSet,
         context: &rtk_links::admission::AdmissionContext,
         now: Timestamp,
     ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        let confirmed = &self.confirmation.statement;
+        let separate = !matches!(confirmed.channel, CeremonyChannel::HardwareAuthenticator(_))
+            || touched(ctx, devices.principal(), confirmed, now)? != ControllerSeparation::Cc3;
+        self.verified(devices, context, now, separate)
+    }
+
+    /// [`Self::verify`] for an Add that the space sequenced at `at`, by every member, whenever it
+    /// reads it. A touch that this one cannot verify is an input to wait for too: the human's
+    /// device admitted nobody before it could, and their journal may not have come this far here.
+    pub(crate) fn verify_sequenced(
+        &self,
+        ctx: &Ctx<'_>,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        at: Timestamp,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
+        let confirmed = &self.confirmation.statement;
+        if matches!(confirmed.channel, CeremonyChannel::HardwareAuthenticator(_))
+            && !touched_by(ctx, devices.principal(), confirmed, at)?
+        {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        self.verified(devices, context, at, true)
+    }
+
+    fn verified(
+        &self,
+        devices: &DeviceSet,
+        context: &rtk_links::admission::AdmissionContext,
+        now: Timestamp,
+        separate: bool,
+    ) -> Result<rtk_links::admission::VerifiedCeremony> {
         if devices.device(self.confirmation.statement.device).is_none() {
             return Err(Outcome::PolicyInputStale.into());
         }
-        rtk_links::admission::verify_ceremony(
+        rtk_links::admission::verify_separated(
             &self.proposal,
             Some(&self.confirmation),
             devices,
             context,
             now,
+            separate,
         )
         .map_err(|_| Outcome::NotAdmitted.into())
     }
@@ -166,14 +222,17 @@ impl TypedDecision {
                 CeremonyClass::FirstDeviceEnrollment
             }
             TypedDecision::MentionPull { .. } => CeremonyClass::ConsentLoosening,
+            TypedDecision::ControllerStatement(body) => controller_class(body),
             TypedDecision::HumanApproval(_) => CeremonyClass::HumanApproval,
             TypedDecision::EgressExpansion { .. } => CeremonyClass::DestinationGrowth,
             TypedDecision::DestinationGrowth(_) => CeremonyClass::DestinationGrowth,
-            TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
+            TypedDecision::Incoming(_) | TypedDecision::AirlockAsk(_) => CeremonyClass::AirlockAsk,
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
-            TypedDecision::AcknowledgeContradiction(_) | TypedDecision::Reinitialize(_) => {
-                CeremonyClass::AcknowledgeContradiction
-            }
+            TypedDecision::AcknowledgeContradiction(_)
+            | TypedDecision::Reinitialize(_)
+            | TypedDecision::FreshMembership(..)
+            | TypedDecision::FreshAppointment(..)
+            | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
             }
@@ -228,6 +287,10 @@ pub struct AddedDevice {
     pub client_class: ClientClass,
     /// Who holds its key.
     pub key_custody: KeyCustody,
+    /// How it came to act for its principal: which device approved it, or what stood in for one
+    /// (§4.5). Absent where its principal's device history is not held here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<rtk_labels::ux::MembershipEvent>,
 }
 
 /// What grew in a space's membership since the human last sent.
@@ -333,6 +396,9 @@ pub enum CeremonyLabel {
     Separated,
     /// Confirmed from a shell on a CC-3 host: "without a separated confirmation".
     WithoutSeparatedConfirmation,
+    /// Likewise, and a security key shows that somebody was there. An agent may have changed what
+    /// they were shown (§25 B3).
+    WithoutSeparatedConfirmationButPresent,
 }
 
 /// Whether a decision accepts a confirmation without a separated channel.
@@ -344,7 +410,7 @@ pub enum Separation {
     Labeled,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -360,6 +426,24 @@ fn render_disputed(members: &BTreeSet<PrincipalId>) -> String {
     for member in members {
         text.push_str(&format!("This device disagreed with a statement or a change of principal {member}. That proves nothing against them: the broker, another member or this device can be what is wrong.\n"));
     }
+    text
+}
+
+fn binding_vote(statement: &rtk_delivery::SuccessionStatement) -> String {
+    let mut text = String::new();
+    if let Some(choice) = &statement.selection {
+        let voters = choice
+            .voters
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "Attempt {} needs the votes of {voters}. ",
+            choice.attempt
+        ));
+    }
+    text.push_str("Your vote binds you until the named server issues a signed receipt that this decision has never begun and never will. There is no timeout. If that server is lost, recover it or start a separate conversation without claiming to continue this one. Appoint it?\n");
     text
 }
 
@@ -443,9 +527,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::Identity(
             decision @ crate::identity_ops::IdentityDecision::RemoveDevice { .. },
         ) => {
-            return decision.render(proposal.principal);
+            return decision.render(proposal.principal, proposal.expiry);
         }
-        TypedDecision::Identity(decision) => text.push_str(&decision.render(proposal.principal)?),
+        TypedDecision::Identity(decision) => {
+            text.push_str(&decision.render(proposal.principal, proposal.expiry)?)
+        }
         TypedDecision::RecoverySetup(RecoverySetupDecision { key, recipient }) => {
             text.push_str(&format!("Save the recovery code for principal {} on your separated device. Recovery verifier: {}. {} The code is a bearer secret: anyone holding it can recover the identity, and a malicious client or social engineering can phish it, so enter it only into a native client. ", proposal.principal, hex(&key.to_bytes()), rtk_labels::ux::recovery_loss("this code")));
             text.push_str(&match recipient {
@@ -473,6 +559,15 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             expires,
         } => {
             text.push_str(&format!("Allow principal {sender} to pull you into threads in space {space} until {} (milliseconds since the epoch), from consent generation {generation}? Ordinary mention and wake restrictions still apply.\n", expires.as_millis()));
+        }
+        TypedDecision::ControllerStatement(body) => {
+            text.push_str(
+                &rtk_policy::render_statement_body(body)
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
+            );
+            text.push_str(
+                "The controllers of the principal sign this, on a device that holds their keys.\n",
+            );
         }
         TypedDecision::HumanApproval(value) => {
             let approval = &value.approval;
@@ -517,14 +612,22 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             }
             for added in &growth.added {
+                use rtk_labels::ux::MembershipEvent;
+                let origin = match added.origin {
+                    Some(MembershipEvent::NewDevice { approved_by }) => {
+                        format!("approved by device {approved_by}, ")
+                    }
+                    None | Some(MembershipEvent::NewPrincipal) => String::new(),
+                    Some(event) => format!("{}, ", event.render()),
+                };
                 if added.new_principal {
                     text.push_str(&format!(
-                        "+ new principal {} with device {} (client {}, key custody {})\n",
+                        "+ new principal {} with device {} ({origin}client {}, key custody {})\n",
                         added.principal, added.device, added.client_class, added.key_custody
                     ));
                 } else {
                     text.push_str(&format!(
-                        "+ new device {} of {} (client {}, key custody {})\n",
+                        "+ new device {} of {} ({origin}client {}, key custody {})\n",
                         added.device, added.principal, added.client_class, added.key_custody
                     ));
                 }
@@ -543,6 +646,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("Send to this membership?\n");
             }
         }
+        TypedDecision::Incoming(inquiry) => text.push_str(&inquiry.render()),
         TypedDecision::AirlockAsk(airlock) => {
             invitation_route(
                 &mut text,
@@ -615,6 +719,100 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 intro.sender, intro.space
             ));
         }
+        TypedDecision::FreshAppointment(plan, _) | TypedDecision::FreshMembership(plan, _) => {
+            let at = plan.statement.anchor.seq.0;
+            let members = plan
+                .members
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!(
+                "Replace broker {} with broker {} at generation {}. Continue space {} as fresh space {}.\nI checked the common history through {} (checkpoint {}). The proposed members are {}. Each must agree separately before joining.\n",
+                hex(plan.previous.as_bytes()), hex(plan.statement.new_broker.as_bytes()),
+                plan.statement.generation.0, plan.statement.space, plan.destination, at, hex(&plan.statement.anchor.hash), members
+            ));
+            if let Some(fork) = plan.fork {
+                text.push_str(&format!("The old server signed conflicting records at position {}. Keep both records.\n", fork.0));
+            }
+            if at < plan.end.0 {
+                text.push_str(&format!("Leave out positions {} through {}. Those messages will not appear in the new history.\n", at + 1, plan.end.0));
+            }
+            if !plan.left_out.is_empty() {
+                let omitted = plan
+                    .left_out
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                text.push_str(&format!(
+                    "The members left out ({omitted}) cannot join the recovered group later.\n"
+                ));
+            }
+            text.push_str(&format!(
+                "{} will put this group together. ",
+                plan.organizer
+            ));
+            match crate::succession::Losses::of(plan) {
+                Some(losses) => {
+                    text.push_str(&format!(
+                        "{losses}{}{}\nIf the old server was also {}'s home server, the operator of broker {} vouches for that person's device in its place, and only for a device that was already in this conversation at the agreed point.\n",
+                        crate::succession::changes(&plan.later),
+                        crate::succession::unheard(&plan.unheard),
+                        plan.organizer,
+                        hex(plan.statement.new_broker.as_bytes()),
+                    ));
+                }
+                None => text.push_str("Existing budget balances remain with the original journal. No money is reissued.\n"),
+            }
+            text.push_str("Only the agreed devices can join. You cannot add a new device or replace a lost one in this group. To include anyone else or use another device, start another group on a working home service and invite people there.\n");
+            text.push_str("The new space starts private, by invitation only. The creator stays the same. The organizer may bring each named device into this group exactly once. This gives no continuing right to invite. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Old links and drop boxes stay with the old space.\n");
+            text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
+            text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep whatever is left of the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
+            if let TypedDecision::FreshMembership(_, pending) = decision {
+                let noun = if *pending == 1 { "send" } else { "sends" };
+                text.push_str(&format!("This device has {pending} pending {noun} in the old space. On entry, messages that never left it will be reported as not sent. Delivery of unanswered sends will be reported as unknown. Nothing queued here will move to the new space. "));
+                let eligible = plan
+                    .eligible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let needed = plan
+                    .statement
+                    .selection
+                    .as_ref()
+                    .ok_or(Outcome::PolicyDenied)?
+                    .voters
+                    .len();
+                text.push_str(&format!("The eligible voters are {eligible}. Appointment requires {needed} votes. Your agreement is separate from a vote. "));
+                text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
+            } else {
+                if let TypedDecision::FreshAppointment(_, files) = decision {
+                    text.push_str(&crate::succession::files_ahead(files.as_ref()));
+                    text.push(' ');
+                }
+                text.push_str(&binding_vote(&plan.statement));
+            }
+        }
+        TypedDecision::Succession {
+            previous,
+            inspected_at,
+            files,
+            rule,
+            statement,
+        } => {
+            let files = crate::succession::files_ahead(files.as_ref());
+            let inspected = match inspected_at {
+                Some(at) => format!("At {} the replacement reported checking the full sequence, both journals and the signed audit record. That inspection expires after five minutes. Installation checks the stores again.", at.rfc3339()),
+                None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals or audit records was supplied.".into(),
+            };
+            text.push_str(&format!(
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. The replacement takes over the files of these messages. {files} {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
+                hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
+                statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash), binding_vote(statement),
+            ));
+        }
         TypedDecision::Reinitialize(recovery) => {
             let plan = &recovery.plan;
             let agreed = &plan.checkpoint.statement;
@@ -656,7 +854,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str("  none\n");
             }
             let policy = &plan.template.policy;
-            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nSettings do not carry over: the old space's retention limits, approval threshold, declared moderator and how recently members must have compared their views return to what the template says, and its owner sets them again.\n", plan.template.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            text.push_str(&format!("The new space starts from {}. Confidentiality: {:?}; discoverability: {:?}; joining: {:?}; label it aims at: {:?}. Everybody but its owner joins as an ordinary member.\nThe template sets the retention limits, approval threshold, moderator and comparison interval again.\n", plan.template.id(), policy.confidentiality, policy.discoverability, policy.join_mode, policy.min_label));
+            if plan.without_separation {
+                text.push_str("Keep the old group's exception. ");
+                text.push_str(crate::space::WITHOUT_SEPARATION);
+                text.push_str(
+                    " An agent on the same computer could act with its controller's rights.\n",
+                );
+            }
             text.push_str("The old space stays as it is. No role, grant, emergency stop, approval, claim, effect key or message key carries over: raise a stop again in the new space if it still has to hold.\n");
         }
         TypedDecision::AcknowledgeContradiction(contradiction) => {
@@ -667,9 +872,11 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 hex(&contradiction.digest)
             ));
             text.push_str(&render_disputed(&contradiction.disputed));
-            text.push_str(
-                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n",
-            );
+            text.push_str(if contradiction.evidence == crate::contradiction::EVIDENCE_CONFLICT {
+                "The server's record of the work with outside effects in this space is not the one this device read before. It was restored from an older state, or replaced the record. Ask whoever runs it, outside this server.\nTake the present record and go on in this space? Work that only the former record showed becomes outcome-unknown: evidence-gap and is not run again. Otherwise leave this open: the space stays stopped.\n"
+            } else {
+                "Sending and agent automation there stay stopped. Acknowledge the contradiction?\n"
+            });
         }
         TypedDecision::AcknowledgeRegression(lost) => {
             let since = "The broker was restored from an older state, or withholds part of its record. Since this was found, this device started no work with outside effects through it";
@@ -696,6 +903,42 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         proposal.expiry.rfc3339()
     ));
     Ok(text)
+}
+
+/// The class of a statement that a controller has still to sign.
+fn controller_class(body: &rtk_proto::ControllerStatementBody) -> CeremonyClass {
+    use rtk_proto::ControllerStatementBody as Body;
+    match body.opened() {
+        Body::ConsentNarrow(_)
+        | Body::ConsentSealed(_)
+        | Body::ConsentLoosen(_)
+        | Body::ConsentReplace(_)
+        | Body::ConsentReset { .. }
+        | Body::DerivativeRelax { .. }
+        | Body::DerivativeLoosen { .. }
+        | Body::MentionPull { .. }
+        | Body::LiftThread { .. } => CeremonyClass::ConsentLoosening,
+        Body::ControllerChange { .. } => CeremonyClass::ControllerSetChange,
+        Body::Veto { .. } => CeremonyClass::ControllerVeto,
+        Body::BridgeOptIn { .. } => CeremonyClass::BridgeOptIn,
+        Body::RoleBinding(_) => CeremonyClass::ExternalKeyBinding,
+        Body::Reveal { .. } | Body::RevealAllow { .. } => CeremonyClass::ControllerReveal,
+        Body::AskAnswer { .. } | Body::DispatchAllow { .. } => CeremonyClass::AirlockAsk,
+        Body::Approval { .. } => CeremonyClass::HumanApproval,
+    }
+}
+
+/// How long the controllers can take over a statement that names no end of its own.
+const CONTROLLER_DECISION: rtk_types::DurationMs = rtk_types::DurationMs::from_days(7);
+
+/// Until when a statement can be signed: as long as what it says would hold.
+fn sign_until(body: &rtk_proto::ControllerStatementBody, now: Timestamp) -> Timestamp {
+    use rtk_proto::ControllerStatementBody as Body;
+    match body {
+        Body::BridgeOptIn { expiry, .. } | Body::MentionPull { expiry, .. } => *expiry,
+        Body::RoleBinding(binding) => binding.expiry,
+        _ => now.saturating_add(CONTROLLER_DECISION),
+    }
 }
 
 /// Decode a proposal's typed decision; the class must agree.
@@ -815,7 +1058,8 @@ pub(crate) fn require_once(
 
 /// Check the four completion conditions (INV-CER-8) for a confirmation of `proposal` signed by a
 /// device of the proposal's principal, another member. It reads the channel as the confirmation
-/// names it. This endpoint's own decisions are judged by [`complete_own`], which does not.
+/// names it, and accepts no security key: this caller has neither the person's controllers nor where
+/// their agents run. This endpoint's own decisions are judged by [`complete_own`], which reads both.
 pub fn complete(
     proposal: &Proposal,
     confirmation: &Signed<CeremonyConfirmation>,
@@ -823,38 +1067,209 @@ pub fn complete(
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
+    let worth = match confirmation.statement.channel {
+        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
+        CeremonyChannel::HardwareAuthenticator(_) | CeremonyChannel::SharedShell => {
+            ControllerSeparation::Cc3
+        }
+    };
+    complete_with(
+        proposal,
+        confirmation,
+        devices,
+        worth,
+        separation,
+        now,
+        None,
+    )
+}
+
+fn complete_with(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    worth: ControllerSeparation,
+    separation: Separation,
+    now: Timestamp,
+    local: Option<&Ctx<'_>>,
+) -> Result<CeremonyLabel> {
     let confirmed = &confirmation.statement;
     let device = devices
         .device(confirmed.device)
         .filter(|device| device.is_active())
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-    confirmation.verify(&device.current_key())?;
+    let key = match local {
+        Some(ctx) if confirmed.device == ctx.inner.device => {
+            crate::device_rotation::confirming_key(ctx, device.current_key())?
+        }
+        _ => device.current_key(),
+    };
+    confirmation.verify(&key)?;
     if devices.principal() != proposal.principal {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    decided(proposal, confirmed, separation, now)
+    decided(proposal, confirmed, worth, separation, now)
+}
+
+/// What the channel of `confirmed`, a confirmation of `principal`, is worth at `at`. A separate device
+/// is taken at its word here ([`separated_by`] is not).
+pub(crate) fn worth(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    match confirmed.channel {
+        CeremonyChannel::SeparateDevice => Ok(ControllerSeparation::Cc1),
+        CeremonyChannel::HardwareAuthenticator(_) => touched(ctx, principal, confirmed, at),
+        CeremonyChannel::SharedShell => Ok(ControllerSeparation::Cc3),
+    }
+}
+
+/// [`complete`] for a confirmation whose channel is known to be `worth` that.
+pub(crate) fn complete_as(
+    proposal: &Proposal,
+    confirmation: &Signed<CeremonyConfirmation>,
+    devices: &DeviceSet,
+    worth: ControllerSeparation,
+    now: Timestamp,
+) -> Result<CeremonyLabel> {
+    complete_with(
+        proposal,
+        confirmation,
+        devices,
+        worth,
+        Separation::Required,
+        now,
+        None,
+    )
+}
+
+/// What a confirmation is worth that a person of `principal` gave by touching a security key, as it
+/// stood at `at` (§20.1, §25 B3). Refused if no key that is their controller signed exactly it.
+fn touched(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    let set = match crate::identity_journal::set_in_force(ctx.tx, principal)? {
+        Some(set) => set,
+        None => crate::facts::load(ctx.tx, principal)?
+            .and_then(|facts| facts.credential.statement.controller_set)
+            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+    };
+    // A key that was lost and taken back confirms nothing any more, whatever date it was given.
+    let mut bindings = crate::identity_bindings::live(ctx, principal)?;
+    bindings.retain(|binding| binding.revocation().is_none());
+    rtk_identity::verify_presence(
+        &set,
+        principal,
+        confirmed,
+        &bindings,
+        at,
+        at,
+        crate::facts::marks(ctx.tx)?
+            .kt_at
+            .unwrap_or(Timestamp::from_millis(0)),
+        ctx.bounds()?.kt_max_staleness(),
+        Some(ctx.inner.webauthn()),
+    )?;
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    let worth = records.touch_separation(confirmed.device);
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "a security key signed this confirmation: it is separate only where no agent reaches the person's session",
+        principal,
+        device = confirmed.device,
+        separate = worth != ControllerSeparation::Cc3
+    );
+    Ok(worth)
+}
+
+/// Whether a security key that was a controller of `principal` at `at` signed exactly this
+/// confirmation, on a device whose custodian had stated that no agent reaches the person there.
+/// Later changes, such as the loss of that key, do not alter what was sequenced before them.
+fn touched_by(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<bool> {
+    let CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+        return Ok(false);
+    };
+    let mut bindings = crate::identity_bindings::live(ctx, principal)?;
+    bindings.retain(|binding| {
+        binding.key().id().is_ok_and(|id| id == presence.key)
+            && binding.revocation().is_none_or(|revoked| revoked.at > at)
+    });
+    let Some(key) = bindings.first().map(|binding| binding.key().clone()) else {
+        return Ok(false);
+    };
+    let verified = rtk_identity::verify_presence(
+        &rtk_proto::ControllerSet::new(1, vec![key], 1, 1)?,
+        principal,
+        confirmed,
+        &bindings,
+        at,
+        at,
+        // The controllers were read with the journal, up to here.
+        at,
+        ctx.bounds()?.kt_max_staleness(),
+        Some(ctx.inner.webauthn()),
+    );
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    Ok(verified.is_ok() && records.were_agents_apart(confirmed.device))
+}
+
+/// On which channel `confirmed` separates the decision of `principal` from their agents, or
+/// `separation-required` where it does not.
+pub(crate) fn separated_by(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    confirmed: &CeremonyConfirmation,
+    at: Timestamp,
+) -> Result<ControllerSeparation> {
+    let refused = SdkError::Outcome(Outcome::SeparationRequired);
+    match &confirmed.channel {
+        CeremonyChannel::SeparateDevice => {
+            separated_device(ctx, principal, confirmed.device)?;
+            Ok(ControllerSeparation::Cc1)
+        }
+        CeremonyChannel::HardwareAuthenticator(_) => {
+            match touched(ctx, principal, confirmed, at)? {
+                ControllerSeparation::Cc3 => Err(refused),
+                separated => Ok(separated),
+            }
+        }
+        CeremonyChannel::SharedShell => Err(refused),
+    }
 }
 
 /// The conditions of [`complete`] beside whose device signed it.
 fn decided(
     proposal: &Proposal,
     confirmed: &CeremonyConfirmation,
+    worth: ControllerSeparation,
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
     if confirmed.rendered != render(proposal)?.digest {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    confirmed_in_form(proposal, confirmed, separation, now)
+    confirmed_in_form(proposal, confirmed, worth, separation, now)
 }
 
 /// The conditions of [`complete`] that the proposal and what was confirmed decide by themselves, alike
-/// in every build: it confirms exactly this proposal, in time, over a channel that `separation`
-/// accepts. Not whose device signed it, and not the words the person was shown. Those are this
+/// in every build: it confirms exactly this proposal, in time, over a channel that is `worth` what
+/// `separation` accepts. Not whose device signed it, and not the words the person was shown. Those are this
 /// build's, so members that compared them would part from each other with the next wording.
 pub(crate) fn confirmed_in_form(
     proposal: &Proposal,
     confirmed: &CeremonyConfirmation,
+    worth: ControllerSeparation,
     separation: Separation,
     now: Timestamp,
 ) -> Result<CeremonyLabel> {
@@ -870,14 +1285,15 @@ pub(crate) fn confirmed_in_form(
     if confirmed.decision != CeremonyDecision::Confirm {
         return Err(SdkError::Outcome(Outcome::DeclinedByRecipientPolicy));
     }
-    match (confirmed.channel, separation) {
-        (CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator, _) => {
-            Ok(CeremonyLabel::Separated)
-        }
-        (CeremonyChannel::SharedShell, Separation::Labeled) => {
-            Ok(CeremonyLabel::WithoutSeparatedConfirmation)
-        }
-        (CeremonyChannel::SharedShell, Separation::Required) => {
+    match (worth, separation) {
+        (ControllerSeparation::Cc1 | ControllerSeparation::Cc2, _) => Ok(CeremonyLabel::Separated),
+        (ControllerSeparation::Cc3, Separation::Labeled) => Ok(match confirmed.channel {
+            CeremonyChannel::HardwareAuthenticator(_) => {
+                CeremonyLabel::WithoutSeparatedConfirmationButPresent
+            }
+            _ => CeremonyLabel::WithoutSeparatedConfirmation,
+        }),
+        (ControllerSeparation::Cc3, Separation::Required) => {
             Err(SdkError::Outcome(Outcome::SeparationRequired))
         }
     }
@@ -898,8 +1314,16 @@ pub(crate) fn complete_own(
     let devices = crate::facts::load(ctx.tx, principal)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    let label = complete(proposal, confirmation, &devices, separation, ctx.now)?;
-    if label == CeremonyLabel::Separated {
+    let label = complete_with(
+        proposal,
+        confirmation,
+        &devices,
+        worth(ctx, principal, &confirmation.statement, ctx.now)?,
+        separation,
+        ctx.now,
+        Some(ctx),
+    )?;
+    if confirmation.statement.channel == CeremonyChannel::SeparateDevice {
         separated_device(ctx, principal, confirmation.statement.device)?;
     }
     Ok(label)
@@ -916,9 +1340,52 @@ pub(crate) fn request_scope(message: rtk_types::MessageRef) -> ApprovalScope {
 pub(crate) const REQUEST_GENERATION: Generation = Generation(1);
 
 impl Endpoint {
+    /// Keep a statement that no controller signed yet as a decision for them (§20.1), and name it.
+    /// Asking the same again names the same one.
+    pub async fn ask_controllers(
+        &self,
+        body: rtk_proto::ControllerStatementBody,
+    ) -> Result<ProposalId> {
+        self.run(move |ctx| {
+            if let rtk_proto::ControllerStatementBody::ControllerChange { base_version, .. } = &body
+                && *base_version != crate::governance::current_controller_set(ctx)?.version()
+            {
+                return Err(SdkError::Outcome(Outcome::PolicyInputStale));
+            }
+            let expiry = sign_until(&body, ctx.now);
+            if expiry <= ctx.now {
+                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            }
+            let decision = TypedDecision::ControllerStatement(Box::new(body));
+            require_once(ctx, decision, expiry.saturating_since(ctx.now)).map(|(id, _)| id)
+        })
+        .await
+    }
+
+    /// Forget what [`Self::ask_controllers`] kept, now that they signed it.
+    pub async fn controllers_answered(
+        &self,
+        body: &rtk_proto::ControllerStatementBody,
+    ) -> Result<()> {
+        let decision = TypedDecision::ControllerStatement(Box::new(body.opened().clone()));
+        self.run(move |ctx| {
+            let id = proposal(ctx.principal()?, &decision, ctx.now, ctx.now)?.id;
+            ctx.tx.delete(kind::PROPOSAL, id.as_bytes())
+        })
+        .await
+    }
+
     /// A pending proposal this endpoint's human must decide, with its rendering and digest.
     pub async fn proposal(&self, id: ProposalId) -> Result<RenderedProposal> {
         self.run(move |ctx| {
+            // A saved ballot remains readable while the home server is gone.
+            // Looking up unrelated growth would require a live roster.
+            let saved = pending(ctx.tx, id)?;
+            if let Some(p) = &saved
+                && p.class != CeremonyClass::DestinationGrowth
+            {
+                return render(p);
+            }
             // A send that a growth pauses leaves nothing behind, so its proposal is made again from
             // the growth itself; that also asks anew once the last time to confirm it lapsed.
             let proposal = match crate::space::pending_growth(ctx, id)? {
@@ -926,7 +1393,7 @@ impl Endpoint {
                     keep(ctx.tx, &proposal)?;
                     proposal
                 }
-                None => pending(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?,
+                None => saved.ok_or(SdkError::Outcome(Outcome::NotFound))?,
             };
             render(&proposal)
         })
@@ -1015,10 +1482,56 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
         return Ok(format!("Unsigned argument: {amount}\n"));
     }
     match value.approval.op_id.as_str() {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(&value.args)?;
+            if link.level != rtk_types::LinkLevel::L3
+                || link.space != value.approval.space_id
+                || link.scope != value.scope
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            let gateway = link.gateway.as_ref().ok_or(Outcome::Malformed)?;
+            let ApprovalScope::Resolved(items) = &link.scope else {
+                return Err(Outcome::Malformed.into());
+            };
+            let sources = items
+                .iter()
+                .map(|(seq, header_digest)| rtk_types::MessageRef {
+                    space: link.space,
+                    seq: *seq,
+                    header_digest: *header_digest,
+                })
+                .collect::<Vec<_>>();
+            Ok(format!(
+                "L3 {:?} link {} by {}. Gateway {} at {:?}, operator {:?}, infrastructure {:?}. Retrieval {:?}, uses {:?}, expires {}. Receiver {:?}. {} messages omitted. {}\nSources:\n{}",
+                link.verb,
+                link.link,
+                link.creator,
+                gateway.principal,
+                gateway.origin,
+                gateway.declaration.operator,
+                gateway.declaration.infrastructure,
+                link.mode,
+                link.uses,
+                link.expiry.rfc3339(),
+                link.receiver.as_ref().map(|receiver| receiver.principal),
+                link.skipped.len(),
+                link.sharing_notice(),
+                render_sources(&sources)
+            ))
+        }
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
+            if plan.separate_export && (plan.projection || value.approval.op_id != "cross-post") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let warning = if plan.separate_export {
+                "Approve a separate export under destination retention. It may outlive the source indefinitely. Burning the source will not erase this copy.\n"
+            } else {
+                ""
+            };
             Ok(format!(
-                "Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                "{warning}Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
                 render_sources(&plan.sources),
                 plan.destination,
                 plan.thread,
@@ -1030,14 +1543,16 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
                 plan.projection
             ))
         }
-        op @ (crate::bridge_approval::OP | crate::bridge_approval::EGRESS_OP) => {
-            crate::bridge_approval::render_standing(
-                op,
-                &value.args,
-                value.approval.space_id,
-                &value.scope,
-            )
-        }
+        op @ (crate::bridge_approval::OP
+        | crate::bridge_approval::EGRESS_OP
+        | crate::bridge_approval::RELAY_OP
+        | crate::bridge_approval::TOP_UP_OP
+        | crate::bridge_approval::CHANGE_OP) => crate::bridge_approval::render_standing(
+            op,
+            &value.args,
+            value.approval.space_id,
+            &value.scope,
+        ),
         "declassify" => {
             let plan: crate::ArchivePlan = rtk_codec::from_slice(&value.args)
                 .map_err(|_| SdkError::Outcome(Outcome::CapabilityAbsent))?;
@@ -1068,6 +1583,16 @@ pub(crate) fn operation_scope(
     request: rtk_types::MessageRef,
 ) -> Result<ApprovalScope> {
     let sources = match op {
+        "link:create:L3" => {
+            let link: rtk_links::machine::Declaration = rtk_codec::from_slice(args)?;
+            if link.space != request.space
+                || link.level != rtk_types::LinkLevel::L3
+                || !matches!(&link.scope, ApprovalScope::Resolved(items) if items.len() <= rtk_links::machine::MAX_GATEWAY_SOURCES)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            return Ok(link.scope);
+        }
         "fork" | "cross-post" => {
             Some(rtk_codec::from_slice::<crate::ExportSelection>(args)?.sources)
         }
@@ -1143,8 +1668,7 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
-        .filter(|p| p.principal == principal)
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
         .ok_or(Outcome::SeparationRequired)?;
     check_separation(ctx, &posture)
 }
@@ -1163,6 +1687,13 @@ pub(crate) fn check_separation(ctx: &Ctx<'_>, posture: &crate::MemberPosture) ->
         let set = crate::declaration::set_of(ctx.tx, &facts, posture)?.ok_or_else(refused)?;
         let (records, active) = crate::identity_journal::custody(ctx, principal)?;
         if !records.decides(device, &set, &active) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Enrollment,
+                "confirming device lacks an active separate controller key",
+                principal,
+                device
+            );
             return Err(refused());
         }
     }

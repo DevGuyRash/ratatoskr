@@ -1,6 +1,7 @@
 //! This endpoint's custodian key (PRD §4.5, §7.4): reading it, and rotating it to end every
 //! envelope sealed to it so far.
 use super::*;
+use rtk_env::log::{Step, note};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -68,7 +69,12 @@ pub(super) async fn dispatch(
             if runtime.separated_custodian().is_some()
                 && let Err(error) = crate::identity::maintain(&runtime).await
             {
-                tracing::warn!(target: "rtk_service", %error, "the new custodian key waits for the next publication");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "the new custodian key waits for the next publication",
+                    outcome = error.outcome()
+                );
             }
         }
         _ => return Err(Error::malformed("custodian operation mismatch")),

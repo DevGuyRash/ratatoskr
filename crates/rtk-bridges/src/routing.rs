@@ -33,6 +33,29 @@ pub(crate) fn selector(text: &str) -> Option<(&str, &str)> {
     name.contains('@').then_some((name, body.trim_start()))
 }
 
+/// Stop gathering matches at the first ambiguity. A prompt contains no post.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Choice {
+    fallback: RegistrationId,
+    shared: bool,
+    matches: Vec<(RegistrationId, bool, bool)>,
+}
+impl Choice {
+    pub(crate) fn decide(&self) -> Route {
+        if self.shared {
+            return Route::Deliver(self.fallback);
+        }
+        let mut eligible = self
+            .matches
+            .iter()
+            .filter(|(_, named, parent)| *named && *parent);
+        match (eligible.next(), eligible.next()) {
+            (Some((id, _, _)), None) => Route::Deliver(*id),
+            _ => Route::Prompt(self.fallback),
+        }
+    }
+}
+
 impl<T> Bridge<T> {
     pub(crate) async fn serving_registrations(&self) -> Result<Vec<Registration>> {
         let mut serving = Vec::new();
@@ -94,6 +117,21 @@ impl<T> Bridge<T> {
             .await
     }
 
+    /// Whether the user of `pair` asked for its other person as `name`.
+    pub(crate) async fn is_named(&self, pair: &Registration, name: &str) -> Result<bool> {
+        let config = pair.config();
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        let rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } = info.kind else {
+            return Ok(false);
+        };
+        let asked = crate::dialogue::pair_awaited(config, &config.target, counterpart)?;
+        Ok(self.store.get::<String>(asked).await?.as_deref() == Some(name))
+    }
+
     async fn choose(
         &self,
         event: &VerifiedEvent,
@@ -104,44 +142,53 @@ impl<T> Bridge<T> {
         let fallback = first.config().id;
         // A shared channel belongs to its attachment, including threads begun
         // on the platform before this bridge joined.
-        if candidates.len() == 1 && !first.is_pair().await? {
-            return Ok(Route::Deliver(fallback));
-        }
-        let name = selector(&message.text).map(|(name, _)| name);
-        let parents = event.reply_posts()?;
-        let mut selected = None;
-        for held in candidates {
-            let config = held.config();
-            if let Some(name) = name {
-                let info = self
-                    .endpoint
-                    .space_info(config.space)
-                    .await
-                    .map_err(mapped)?;
-                let rtk_sdk::SpaceKind::BridgedPair { counterpart, .. } = info.kind else {
-                    continue;
+        let shared = candidates.len() == 1 && !first.is_pair().await?;
+        let mut choice = Choice {
+            fallback,
+            shared,
+            matches: Vec::new(),
+        };
+        if !shared {
+            let name = selector(&message.text).map(|(name, _)| name);
+            let parents = event.reply_posts()?;
+            let mut count = 0;
+            for held in candidates {
+                let id = held.config().id;
+                let named = match name {
+                    Some(name) => self.is_named(held, name).await?,
+                    None => true,
                 };
-                let asked = crate::dialogue::pair_awaited(config, &config.target, counterpart)?;
-                if self.store.get::<String>(asked).await?.as_deref() != Some(name) {
-                    continue;
+                let mut matches = named;
+                if named {
+                    for post in &parents {
+                        if !self
+                            .store
+                            .get::<bool>(post_key(id, post)?)
+                            .await?
+                            .unwrap_or(false)
+                        {
+                            matches = false;
+                            break;
+                        }
+                    }
                 }
-            }
-            let mut matches = true;
-            for post in &parents {
-                if !self
-                    .store
-                    .get::<bool>(post_key(config.id, post)?)
-                    .await?
-                    .unwrap_or(false)
-                {
-                    matches = false;
-                    break;
+                choice.matches.push((id, named, matches));
+                if matches {
+                    count += 1;
+                    if count == 2 {
+                        break;
+                    }
                 }
-            }
-            if matches && selected.replace(config.id).is_some() {
-                return Ok(Route::Prompt(fallback));
             }
         }
-        Ok(selected.map_or(Route::Prompt(fallback), Route::Deliver))
+        let route = choice.decide();
+        crate::trace::record(
+            &self.store,
+            crate::trace::CHOICE,
+            &choice,
+            &route,
+            self.clock.now(),
+        );
+        Ok(route)
     }
 }

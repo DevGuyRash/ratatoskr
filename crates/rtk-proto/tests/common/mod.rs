@@ -123,6 +123,7 @@ pub fn header(kind: Kind, op_class: OpClass) -> PublicHeader {
         retention_class: RetentionClass::default(),
         effect_class,
         idempotency_key: IdempotencyKey([13; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: Generation(3),
         capability_ref: Some(CapabilityRef(vec![0xca, 0xfe])),
@@ -147,6 +148,7 @@ pub fn text_body(text: &str) -> SealedBody {
 pub fn request_body() -> SealedBody {
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "webhook.deliver".to_owned(),
             args: vec![1, 2, 3],
@@ -219,6 +221,7 @@ pub fn full_body() -> SealedBody {
         sealed: vec![21; 40],
     }];
     body.attachments = vec![Attachment {
+        expires_after: None,
         expires_at: None,
         sealed: SealedAttachment {
             key: AttachmentKey::from_bytes([22; 32]),
@@ -249,6 +252,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "request",
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 independently_reproducible_evidence: false,
                 op: "webhook.deliver".to_owned(),
                 args: vec![1, 2, 3],
@@ -275,6 +279,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
         (
             "notice",
             Payload::Notice(NoticePayload {
+                safety: false,
                 text: "maintenance".to_owned(),
                 scope: "space".to_owned(),
                 expiry: at(3_600_000),
@@ -405,6 +410,9 @@ pub struct Sent {
 pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &[u32]) -> Sent {
     let (bucket, plaintext) = body.to_plaintext(buckets).unwrap();
     header.size_bucket = bucket;
+    if body.file_opening.is_some() {
+        header.file_commitment = body.file_commitment().unwrap();
+    }
     let commitment = commit(
         &body.franking_key,
         &header.commitment_input().unwrap(),
@@ -414,7 +422,10 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let signed = Signed::sign(header, &keys.device).unwrap();
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: space(),
         seq: Seq(42),
@@ -469,6 +480,7 @@ pub fn disclosing_attempt_record() -> AttemptRecord {
 
 pub fn disclosure_intent() -> DisclosureIntent {
     DisclosureIntent {
+        webhook: None,
         ledger_id: LedgerId([26; 16]),
         attempt_id: attempt(),
         space: space(),
@@ -555,6 +567,8 @@ pub fn broker_receipt(keys: &Keys) -> Receipt {
 pub fn checkpoint() -> Checkpoint {
     Checkpoint {
         readmission: None,
+        burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(42),
         chain_heads: vec![ChainHead {
@@ -936,6 +950,7 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
         (
             "registration-declared",
             AuthorityEvent::RegistrationDeclared {
+                device: None,
                 space: space(),
                 registration: RegistrationId::from_bytes([45; 16]),
                 kind: RegistrationKind::Notify,
@@ -971,7 +986,32 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
                 }),
             },
         ),
+        ("tombstones-compacted", tombstones_compacted(keys)),
     ]
+}
+
+/// A device that joined at position 40 agreed to reduce one deletion before that and one after.
+pub fn tombstones_compacted(keys: &Keys) -> AuthorityEvent {
+    let certificate = device_certificate(keys, Admitter::RecoverySigner(principal()));
+    let compaction = Compaction {
+        space: space(),
+        through: Seq(43),
+        chain_heads: checkpoint().chain_heads,
+        records: [(39, 45), (42, 46)]
+            .map(|(seq, link)| CompactTombstone {
+                seq: Seq(seq),
+                link: ChainLink([link; 32]),
+            })
+            .into(),
+    };
+    let agreed = compaction.statement(Seq(40), device()).unwrap();
+    AuthorityEvent::TombstonesCompacted {
+        compaction: Box::new(compaction),
+        signers: vec![CompactSigner {
+            certificate: Signed::sign(certificate, &keys.recovery).unwrap(),
+            statement: Signed::sign(agreed, &keys.device).unwrap(),
+        }],
+    }
 }
 
 pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertificate {
@@ -988,6 +1028,10 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
+        recovery_receipts: Vec::new(),
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,
@@ -1007,6 +1051,7 @@ pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
             )
             .unwrap(),
         ),
+        objection_windows: Default::default(),
         issued_at: T0,
         expiry: at(86_400_000),
     }
@@ -1064,6 +1109,7 @@ pub fn handshake(keys: &Keys, exporter: Option<[u8; 32]>) -> Handshake {
             offer: broker_offer,
             selection,
             issued_at: T0,
+            key_changes: Vec::new(),
         },
         &keys.broker,
     )
@@ -1129,7 +1175,9 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            file_instruction: None,
             audit: None,
+            parent_proof: None,
             header: sent.deliver.header,
             mls: vec![56; 16],
             device_generation: 12,
@@ -1204,6 +1252,7 @@ pub fn use_request(keys: &Keys) -> UseRequest {
             class: ExternalClass::E3,
             attempt_id: attempt(),
             ext_key: ExtKey([60; 32]),
+            claim_generation: None,
         },
         clause: "bound:github:get_repo".to_owned(),
         nonce: [61; 32],

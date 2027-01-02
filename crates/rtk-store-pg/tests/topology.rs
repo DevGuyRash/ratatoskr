@@ -1,7 +1,8 @@
 mod support;
 use rtk_proto::{BrokerId, DedupKey};
 use rtk_store::{
-    JournalStore, PrimaryStore, Qualification, SequencedTxn, SequencerLease, StoreError,
+    JournalApplier, JournalStore, PrimaryStore, Qualification, SequencedTxn, SequencerLease,
+    StoreError,
 };
 use rtk_store_pg::{Durability, PostgresJournalStore, PostgresPrimaryStore, Topology};
 use rtk_testkit::PgCluster;
@@ -33,6 +34,7 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .unwrap();
     assert_eq!(primary.durability(), Durability::Standalone);
     primary.ensure_e1_available().await.unwrap();
+    assert!(primary.inspect_topology().await.unwrap().flushes);
     // An offline physical standby still counts. Removing the slot afterwards
     // must not make a restart silently advertise a standalone deployment.
     let admin = cluster.connect(&db).await;
@@ -60,6 +62,40 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         .await
         .unwrap();
     assert_mode(&reopened, true).await;
+    // §25 C3: every transaction has a limit, the broker's where the database states none. The
+    // server itself notes the one that each succession ran under.
+    admin
+        .batch_execute(
+            "CREATE TABLE seen(at BIGSERIAL, value TEXT);
+             CREATE FUNCTION see() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+                 INSERT INTO seen(value) VALUES (current_setting('transaction_timeout'));
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER see AFTER INSERT OR UPDATE ON sequencer
+                 FOR EACH ROW EXECUTE FUNCTION see();",
+        )
+        .await
+        .unwrap();
+    for (generation, stated) in [(2, "0"), (3, "'3min'")] {
+        admin
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{db}\" SET transaction_timeout = {stated}"
+            ))
+            .await
+            .unwrap();
+        PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+            .await
+            .unwrap()
+            .advance_generation(space, Generation(generation), lease.holder)
+            .await
+            .unwrap();
+    }
+    let seen = admin
+        .query("SELECT value FROM seen ORDER BY at", &[])
+        .await
+        .unwrap();
+    let seen: Vec<String> = seen.iter().map(|row| row.get(0)).collect();
+    assert_eq!(seen, ["10min", "3min"]);
     let another_db = cluster.create_database().await;
     let journal =
         PostgresJournalStore::from_pool(tls.pool(cluster.config(&another_db), 2), &primary)
@@ -85,11 +121,68 @@ async fn startup_observes_durability_and_refuses_cleartext_or_same_cluster_indep
         Topology {
             server_major: 16,
             synchronous_commit: "on".into(),
-            synchronous_standby_names: "ANY 1 (s1,s2)".into()
+            synchronous_standby_names: "ANY 1 (s1,s2)".into(),
+            flushes: true,
         }
         .durability(),
         Durability::AsyncOnly
     );
+}
+
+#[tokio::test]
+async fn a_crash_can_lose_acknowledged_writes_even_without_failover() {
+    let mut cluster = match PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let primary = PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    let admin = cluster.connect(&db).await;
+    let space = SpaceId::from_bytes([15; 16]);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([15; 32]));
+    primary
+        .advance_generation(space, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    for setting in ["fsync", "full_page_writes"] {
+        for enabled in [false, true] {
+            let value = if enabled { "on" } else { "off" };
+            admin
+                .batch_execute(&format!("ALTER SYSTEM SET {setting} = {value}"))
+                .await
+                .unwrap();
+            admin
+                .batch_execute("SELECT pg_reload_conf()")
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while primary.inspect_topology().await.unwrap().flushes != enabled {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut tx = primary.sequenced(space, lease).await.unwrap();
+            if enabled {
+                tx.require_e1().await.unwrap();
+                tx.commit().await.unwrap();
+            } else {
+                let mode = primary.primary_durability().await.unwrap();
+                assert_eq!(mode.label(), "acknowledged writes may be lost on a crash");
+                assert_eq!(
+                    tx.require_e1().await.unwrap_err().outcome(),
+                    Outcome::CapabilityAbsent
+                );
+                assert!(tx.commit().await.is_err());
+                let mut observed = primary.inspect_topology().await.unwrap();
+                observed.synchronous_standby_names = "ANY 1 (s1,s2)".into();
+                assert_eq!(observed.durability(), Durability::Unflushed);
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -152,6 +245,54 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         )
         .await
         .unwrap();
+    // A running journal must stop serving as independent if the operator
+    // disables durable writes, even with the same synchronous standbys.
+    let scope = rtk_store::Scope::Space(space);
+    let before = journal.head(scope).await.unwrap();
+    let operator = other.connect(&other_db).await;
+    operator
+        .batch_execute("ALTER SYSTEM SET fsync = off")
+        .await
+        .unwrap();
+    operator
+        .batch_execute("SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Err(error) = journal.head(scope).await {
+                break error.outcome();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(refused, Outcome::JournalUnavailable);
+    let reopened =
+        PostgresJournalStore::from_pool(other_tls.pool(other.config(&other_db), 2), &primary)
+            .await
+            .unwrap();
+    assert_eq!(reopened.qualification(), Qualification::LocalOnly);
+    assert_eq!(reopened.head(scope).await.unwrap(), before);
+    drop(reopened);
+    operator
+        .batch_execute("ALTER SYSTEM RESET fsync")
+        .await
+        .unwrap();
+    operator
+        .batch_execute("SELECT pg_reload_conf()")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while journal.head(scope).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(journal.head(scope).await.unwrap(), before);
+    drop(operator);
     other.stop("primary").await;
     let error = rtk_store::commit_journal_first(
         &primary,
@@ -171,6 +312,34 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
         .await
         .unwrap();
     txn.commit().await.unwrap();
+
+    // The holder changed but the process died before the journal append.
+    let moved = SpaceId::from_bytes([40; 16]);
+    let replacement = BrokerId::from_bytes([41; 32]);
+    let new = SequencerLease::new(Generation(2), replacement);
+    primary
+        .advance_generation(moved, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    primary
+        .sequenced(moved, lease)
+        .await
+        .unwrap()
+        .transfer_space(replacement, rtk_types::Seq(1), vec![42])
+        .await
+        .unwrap();
+    assert_eq!(
+        primary
+            .confirm_transfer(moved, new, vec![43])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    primary
+        .confirm_transfer(moved, new, vec![42])
+        .await
+        .unwrap();
 
     // Topology can change after an E1 transaction has already passed admission.
     let mut pending = primary.sequenced(space, lease).await.unwrap();
@@ -206,6 +375,38 @@ async fn synchronous_ack_waits_for_a_standby_and_independent_journal_is_observed
             .unwrap()
             .is_empty()
     );
+    // The same live E1 gate applies even when the move appends no ciphertext.
+    assert_eq!(
+        primary
+            .confirm_transfer(moved, new, vec![42])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    assert_eq!(
+        primary
+            .read_register(moved, rtk_store::pending_transfer())
+            .await
+            .unwrap(),
+        Some(vec![42])
+    );
+    let transfer = primary.sequenced(space, lease).await.unwrap();
+    assert_eq!(
+        transfer
+            .transfer_space(replacement, rtk_types::Seq(3), vec![42])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    for key in [
+        rtk_store::pending_transfer(),
+        rtk_store::designated_broker(),
+    ] {
+        assert_eq!(primary.read_register(space, key).await.unwrap(), None);
+    }
+    drop(primary.sequenced(space, lease).await.unwrap());
 }
 
 // PRD §19, H-REST-6. Only s1 can acknowledge this workload. Leave one more

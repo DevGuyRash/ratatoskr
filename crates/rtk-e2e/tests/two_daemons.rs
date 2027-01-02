@@ -10,8 +10,12 @@ mod common;
 mod forwarder;
 #[path = "support/join.rs"]
 mod join;
+#[path = "support/live_log.rs"]
+mod live_log;
 #[path = "support/provisioned.rs"]
 mod provisioned;
+#[path = "support/secret_box.rs"]
+mod secret_box;
 mod support;
 
 use common::{Backend, Env};
@@ -77,15 +81,10 @@ async fn transport_pair(
     faults: Option<&str>,
     confidentiality: Confidentiality,
 ) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    let media = support::binary("rtk-calls", "rtk-calls-media").await;
-    support::binary("rtk-calls", "rtk-forwarder").await;
+    let config = call_config(calls).await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let config = format!(
-        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
-        media.parent().unwrap()
-    );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = if let Some(faults) = faults {
+    let (daemons, broker, remote) = if let Some(faults) = faults {
         provisioned::restricted_team(&env, &configs, faults).await
     } else if confidentiality == Confidentiality::Transparent {
         provisioned::moderated_team(&env, &configs, 0).await
@@ -94,6 +93,35 @@ async fn transport_pair(
     } else {
         provisioned::strangers(&env, &configs).await
     };
+    finish_pair(env, daemons, broker, remote, confidentiality).await
+}
+
+async fn call_config(calls: &str) -> String {
+    let media = support::binary("rtk-calls", "rtk-calls-media").await;
+    support::binary("rtk-calls", "rtk-forwarder").await;
+    format!(
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
+        media.parent().unwrap()
+    )
+}
+
+async fn watched_pair() -> (Pair, live_log::Witnesses) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let witnesses = live_log::start(&env.path("provisioned-broker")).await;
+    let config = call_config("").await;
+    let (daemons, broker, remote) =
+        provisioned::watched_team(&env, &config, &witnesses.config).await;
+    let (pair, _) = finish_pair(env, daemons, broker, remote, Confidentiality::Sealed).await;
+    (pair, witnesses)
+}
+
+async fn finish_pair(
+    env: Env,
+    mut daemons: Vec<Daemon>,
+    broker: Process,
+    remote: String,
+    confidentiality: Confidentiality,
+) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let mut others = Vec::new();
     for other in daemons.split_off(2) {
         let principal = up(&other, &remote).await.principal;
@@ -188,6 +216,7 @@ impl Pair {
         let gone = RemoveRequest {
             space: self.space,
             principal: *principal,
+            since: None,
             device: None,
         };
         completed(self.alice.call::<ops::SpaceRemove>(&gone).await);
@@ -236,33 +265,9 @@ impl Pair {
     }
 }
 
-/// One 20 ms capture frame of a clearly audible 400 Hz tone.
-fn tone() -> Vec<i16> {
-    (0..960)
-        .map(|i| (12000.0 * (std::f64::consts::TAU * 400.0 * f64::from(i) / 48000.0).sin()) as i16)
-        .collect()
-}
-fn audible(frames: &[CallAudioFrame], from: DeviceId) -> bool {
-    let energy = |frame: &CallAudioFrame| -> i64 {
-        let squares = frame.samples.iter().map(|s| i64::from(*s).pow(2));
-        squares.sum()
-    };
-    frames
-        .iter()
-        .any(|frame| frame.sender == from && energy(frame) > 960 * 1_000_000)
-}
-async fn heard(speaker: &Daemon, from: DeviceId, listener: &Daemon, call: &CallRequest) {
-    until("the voice is heard", || async {
-        let capture = CallAudioInput {
-            announcement: call.announcement,
-            samples: tone().repeat(2),
-        };
-        speaker.call::<ops::CallAudioWrite>(&capture).await;
-        let played = listener.call::<ops::CallAudioRead>(call).await.reply;
-        matches!(played, Reply::Completed { result } if audible(&result.frames, from))
-    })
-    .await;
-}
+#[path = "support/live_voice.rs"]
+mod live_voice;
+use live_voice::heard;
 
 /// A daemon that nobody used for longer than its authority lasts is as ready as one that was just
 /// started (§5.1), also while its transparency log cannot be checked, as here: these daemons pin the
@@ -343,7 +348,7 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: Some(true),
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -473,10 +478,19 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         ..Default::default()
     };
     let threads = completed(pair.alice.call::<ops::ThreadList>(&page).await);
+    completed(
+        pair.alice
+            .call::<ops::CallSetSpeakingMode>(&SpeakingModeRequest {
+                space: pair.space,
+                if_generation: rtk_types::Generation(0),
+                hidden_speaking: false,
+            })
+            .await,
+    );
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: Some(false),
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -504,12 +518,38 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     until("Bob is told who forwards it", || async {
         let (_, inbox) = pair.bob.cli(&["inbox"], None).await;
         inbox.to_string().contains(&told)
+            && inbox.to_string().contains("video stream sizes and times")
     })
     .await;
     completed(pair.alice.call::<ops::CallJoin>(&call).await);
     completed(pair.bob.call::<ops::CallJoin>(&call).await);
     heard(&pair.alice, alice_device, &pair.bob, &call).await;
     heard(&pair.bob, bob_device, &pair.alice, &call).await;
+    // No GUI or physical camera is needed to supply and render raw planes.
+    for (camera, viewer, device, luma) in [
+        (&pair.alice, &pair.bob, alice_device, 48u8),
+        (&pair.bob, &pair.alice, bob_device, 196u8),
+    ] {
+        let mut input = CallVideoInput {
+            announcement: call.announcement,
+            pixels: vec![128; 345_600],
+        };
+        input.pixels[..640 * 360].fill(luma);
+        until("the other camera is visible", || async {
+            completed(camera.call::<ops::CallVideoWrite>(&input).await);
+            let pictures = completed(viewer.call::<ops::CallVideoRead>(&call).await);
+            pictures.frames.iter().any(|frame| {
+                frame.sender == device
+                    && frame.pixels.len() == 345_600
+                    && frame.pixels[640 * 180].abs_diff(luma) < 10
+                    && frame.pixels[300_000].abs_diff(128) < 10
+            })
+        })
+        .await;
+        input.pixels.clear();
+        completed(camera.call::<ops::CallVideoWrite>(&input).await);
+    }
+    heard(&pair.alice, alice_device, &pair.bob, &call).await;
     // Nobody else forwards it: it ends with that program.
     service.end();
     for daemon in [&pair.alice, &pair.bob] {
@@ -523,7 +563,7 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
-    let mut pair = pair().await;
+    let (mut pair, _witnesses) = watched_pair().await;
     pair.bob_joins().await;
     let minute = DurationMs::from_mins(1);
     let update = SpaceUpdateRequest {
@@ -543,6 +583,7 @@ async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
         verified_within: Some(VerifiedWithinPolicy::Within(minute)),
         goes_public: false,
         register_writers: None,
+        linked_ceiling: None,
     };
     let other = pair.view(&pair.bob).await;
     assert!(
@@ -602,15 +643,17 @@ async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
     let created = completed(
         pair.alice
             .call::<ops::LinkCreate>(&LinkCreateRequest {
+                receive_for: None,
+                drop_offer: None,
                 passphrase_transfer: None,
                 uses: Some(3),
                 shortener: None,
                 space,
                 level: rtk_types::LinkLevel::L1,
                 verb: rtk_policy::LinkVerb::Post,
-                mode: rtk_policy::RetrievalMode::Repeatable,
+                mode: Some(rtk_policy::RetrievalMode::Repeatable),
                 messages: vec![],
-                expiry,
+                expiry: Some(expiry),
                 rights: vec![],
                 gateway: None,
                 approval: None,
@@ -689,59 +732,6 @@ async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
     assert!(!after.contains("unverified"));
 }
 
-/// A secret drop box in the pair's space for `creator`, by its URL.
-async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> String {
-    let golden: serde_json::Value =
-        serde_json::from_slice(include_bytes!("../../rtk-api/tests/golden/requests.json")).unwrap();
-    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let mut metadata = golden["secret.put"]["metadata"].clone();
-    metadata["space"] = serde_json::json!(pair.space);
-    metadata["recipients"] = serde_json::json!([creator]);
-    metadata["display_name"] = "deposited credential".into();
-    metadata["origin"] = "import".into();
-    metadata["value_len"] = 0.into();
-    metadata["declared_entropy_bits"] = 256.into();
-    metadata["policy"]["budget"] = serde_json::json!({
-        "mode": "partitioned", "uses": 2, "slices": [{"recipient": creator, "size": 2}],
-    });
-    metadata["policy"]["expiry"] = serde_json::json!(now.saturating_add(DurationMs::from_hours(1)));
-    metadata["policy"]["q_l"] = 16.into();
-    metadata["policy"]["require_charged"] = false.into();
-    metadata["policy"]["acknowledgments"] = serde_json::json!(["acknowledged: reveal-equivalent"]);
-    metadata["policy"]["contained_uses"] = serde_json::json!([{
-        "form": {"kind": "http-header", "name": "authorization"},
-        "destination": {
-            "kind": "origin", "origin": "https://api.example", "method": "GET", "path_prefix": "/",
-        },
-        "rate": {"uses": 10, "per": 60_000},
-    }]);
-    let request = LinkCreateRequest {
-        passphrase_transfer: None,
-        uses: Some(2),
-        shortener: None,
-        space: pair.space,
-        level: rtk_types::LinkLevel::L1,
-        verb: rtk_policy::LinkVerb::Post,
-        mode: rtk_policy::RetrievalMode::Repeatable,
-        messages: vec![],
-        expiry: now.saturating_add(DurationMs::from_hours(2)),
-        rights: vec![],
-        gateway: None,
-        approval: None,
-        gateway_endpoint: None,
-        secret_intake: Some(Box::new(serde_json::from_value(metadata).unwrap())),
-        join: None,
-        enroll: None,
-    };
-    let arguments = serde_json::to_string(&request).unwrap();
-    let (status, created) = daemon
-        .cli(&["link", "create", "--args", &arguments], None)
-        .await;
-    assert!(status.success(), "{created}");
-    let url = created["reply"]["result"]["share_url"].as_str().unwrap();
-    url.to_owned()
-}
-
 /// The deposited secrets that `daemon` keeps its creator's authority over.
 fn deposited(daemon: &Daemon) -> Vec<rtk_types::SecretHandleId> {
     let Ok(records) = std::fs::read_dir(daemon.state.path().join("secret-policies")) else {
@@ -801,7 +791,8 @@ async fn custodian_ledger(
         },
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rand_core::OsRng),
-        gate_minted_lifetime: rtk_custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await
@@ -847,7 +838,7 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         .restart_with_failpoints("secret.deposit.imported=sleep(20000)")
         .await;
     up(&pair.bob, &pair.remote).await;
-    let url = secret_box(&pair, &pair.bob, bob).await;
+    let url = crate::secret_box::create(pair.space, &pair.bob, bob, 2).await;
 
     // PRD §7.11: as strong as the box declares, or his custodian refuses it for its `Q_L`.
     let secret = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(b"a credential for Bob"));
@@ -865,6 +856,7 @@ async fn a_removed_members_custodian_loses_what_was_deposited_for_it() {
         let target = RemoveRequest {
             space: pair.space,
             principal: bob,
+            since: None,
             device: None,
         };
         completed(pair.alice.call::<ops::SpaceRemove>(&target).await);
@@ -978,6 +970,7 @@ async fn a_daemon_that_was_off_tells_what_arrived_and_who_removed_it() {
     let gone = RemoveRequest {
         space: pair.space,
         principal: pair.people[1].0,
+        since: None,
         device: None,
     };
     completed(pair.alice.call::<ops::SpaceRemove>(&gone).await);
@@ -1370,6 +1363,8 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
         let mut requests = Vec::new();
         for tag in [193 + 4 * number, 195 + 4 * number] {
             let input = RequestSubmitRequest {
+                budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space: pair.space,
                 thread: threads.items[0].thread,
@@ -1521,6 +1516,219 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     }
 }
 
+impl Pair {
+    async fn wake_role(
+        &self,
+        principal: PrincipalId,
+        rights: &[&str],
+        constraints: Vec<rtk_policy::Constraint>,
+    ) {
+        let role = RoleWriteRequest {
+            space: self.space,
+            role: "caller".into(),
+            if_generation: rtk_types::Generation(0),
+            rights: rights
+                .iter()
+                .map(|r| rtk_policy::Right::new(*r).unwrap())
+                .collect(),
+            constraints,
+            holders: vec![principal],
+            parents: vec![],
+            expires: None,
+            reason: "call the team".into(),
+            stop: vec![],
+        };
+        let response = self.alice.call::<ops::RoleCreate>(&role).await;
+        assert_eq!(
+            response.reply.outcome(),
+            Some(&Outcome::DurablyQueued),
+            "{response:?}"
+        );
+    }
+
+    async fn send_wake(&self, key: u8, limited: bool, wake: rtk_types::WakeLevel) -> SendResult {
+        let request = MessageSendRequest {
+            space: self.space,
+            thread: None,
+            text: format!("wake {key}"),
+            idempotency_key: RequestId::from_bytes([key; 16]),
+            automatic: None,
+            reply_to: None,
+            quote: None,
+            mentions: vec![],
+            role_mentions: vec![],
+            refs: vec![],
+            attachments: vec![],
+            retention: None,
+            derivative_policy: None,
+            wake,
+            wake_targets: vec![self.people[1].0],
+            burn: limited.then(|| MessageBurnChoice {
+                request: None,
+                triggers: vec![rtk_types::BurnTrigger::ViewOnce],
+                hide_until_floor: true,
+            }),
+        };
+        let MessageSendResult::Accepted(sent) =
+            completed(self.alice.call::<ops::MessageSend>(&request).await)
+        else {
+            panic!("wake send was queued")
+        };
+        sent
+    }
+
+    async fn wake_bob(&self, key: u8, limited: bool) -> rtk_types::MessageRef {
+        let sent = self
+            .send_wake(key, limited, rtk_types::WakeLevel::Normal)
+            .await;
+        assert_eq!(sent.granted, rtk_types::WakeLevel::Normal);
+        let ask = ExplainRequest {
+            target: ExplainTarget::Message(sent.message),
+            diagram: false,
+        };
+        until("the recipient validated the wake", || async {
+            completed(self.alice.call::<ops::Explain>(&ask).await)
+                .receipts
+                .iter()
+                .any(|r| r.kind == "validated" && r.device == self.people[1].1)
+        })
+        .await;
+        sent.message
+    }
+}
+
+/// A hook takes a wake without opening its one view. Reading it after restarting the real
+/// daemon still leaves the other paid-for slot available to a second hook (§8.4, §11.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_payment_survives_a_daemon_restart_before_the_view() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    pair.wake_role(
+        pair.people[0].0,
+        &["send"],
+        vec![rtk_policy::Constraint::WakeBudget(2)],
+    )
+    .await;
+    let first = pair.wake_bob(101, true).await;
+    let hook = InboxHookRequest {
+        event: HookEvent::UserPromptSubmit,
+        stop_hook_active: false,
+    };
+    let told = completed(pair.bob.call::<ops::InboxHook>(&hook).await);
+    assert!(told.named.contains(&first), "{told:?}");
+    pair.bob.restart().await;
+    up(&pair.bob, &pair.remote).await;
+    let view = completed(
+        pair.bob
+            .call::<ops::MessageRead>(&MessageRequest { message: first })
+            .await,
+    );
+    assert_eq!(view.text.as_deref(), Some("wake 101"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let second = pair.wake_bob(102, false).await;
+    completed(pair.bob.call::<ops::InboxHook>(&hook).await);
+    let ask = ExplainRequest {
+        target: ExplainTarget::Message(second),
+        diagram: false,
+    };
+    let trace = completed(pair.bob.call::<ops::Explain>(&ask).await);
+    assert!(
+        trace
+            .receipts
+            .iter()
+            .any(|r| r.tier == Some(rtk_types::WakeTier::B)),
+        "{trace:?}"
+    );
+}
+
+/// A lender can issue and withdraw but cannot publish the header rights. The administrator
+/// is away during both changes and returns between them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_lender_gets_the_reference_and_knows_who_publishes() {
+    let mut pair = pair().await;
+    pair.bob_joins().await;
+    let [(alice, _), (bob, _)] = pair.people;
+    pair.wake_role(bob, &["grant:issue", "wake:urgent"], vec![])
+        .await;
+    until("the lender may issue", || async {
+        pair.may(bob, "grant:issue", &pair.bob).await
+    })
+    .await;
+    drop(pair.alice.process.take());
+    let issue = GrantRequest {
+        space: pair.space,
+        principal: alice,
+        rights: vec![rtk_policy::Right::new("wake:urgent").unwrap()],
+        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(20)),
+        delegable: false,
+        thread: None,
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let reply = loop {
+        assert!(std::time::Instant::now() < deadline);
+        let reply = pair.bob.call::<ops::GrantIssue>(&issue).await.reply;
+        if reply.outcome() != Some(&Outcome::Fenced) {
+            break reply;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (grant, waiting) = match reply {
+        Reply::Completed { result } => (result, false),
+        Reply::Reported {
+            result: Some(result),
+            outcome: Outcome::DurablyQueued,
+            reason: Some(reason),
+            ..
+        } => (
+            result,
+            reason.contains("editor") && reason.contains("administrator"),
+        ),
+        other => panic!("{other:?}"),
+    };
+    pair.alice.restart().await;
+    up(&pair.alice, &pair.remote).await;
+    until("the grant reached the holder", || async {
+        pair.may(alice, "wake:urgent", &pair.alice).await
+    })
+    .await;
+    // Observe publication at the server before disconnecting the only publisher.
+    let mut granted = false;
+    for key in 110..126 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let sent = pair
+            .send_wake(key, false, rtk_types::WakeLevel::Urgent)
+            .await;
+        if sent.granted == rtk_types::WakeLevel::Urgent {
+            granted = true;
+            break;
+        }
+    }
+    assert!(granted, "the administrator published the borrowed right");
+    drop(pair.alice.process.take());
+    let reply = pair
+        .bob
+        .call::<ops::GrantRevoke>(&GrantRevokeRequest {
+            space: pair.space,
+            capability_ref: grant.capability_ref,
+        })
+        .await
+        .reply;
+    let Reply::Reported {
+        reason: Some(reason),
+        ..
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+    assert!(
+        reason.contains("editor") && reason.contains("administrator") && reason.contains("device"),
+        "{reason}"
+    );
+    assert!(waiting);
+    assert!(!pair.may(alice, "wake:urgent", &pair.bob).await);
+}
+
 /// What an independent reader finds in the image beside the exported part at `path`, as a file.
 fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -1549,7 +1757,7 @@ fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
 /// §7.7. No age policy or queued content is needed to request an exchange.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
-    let pair = pair().await;
+    let (pair, _witnesses) = watched_pair().await;
     pair.bob_joins().await;
     let request = serde_json::to_string(&CheckpointRequest { space: pair.space }).unwrap();
     let (status, output) = pair
@@ -1570,5 +1778,153 @@ async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
                 .any(|row| row.device == peer && row.comparison == Some(VerificationView::Verified))
         })
         .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_budgeted_request_reaches_the_other_daemon_and_binds_the_retry_key() {
+    use rtk_delivery::{BudgetCommand, BudgetId, BudgetMode, CredentialControl};
+    let pair = pair().await;
+    pair.bob_joins().await;
+    let space = pair.space;
+    let [(payer, _), (recipient, _)] = pair.people;
+    let ledger = "42".repeat(16);
+    let right = rtk_policy::Right::new(format!("spend:{ledger}")).unwrap();
+    let role = RoleWriteRequest {
+        space,
+        role: "payers".into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![right.clone()],
+        constraints: vec![],
+        holders: vec![payer],
+        parents: vec![],
+        expires: None,
+        reason: "fund shared work".into(),
+        stop: vec![],
+    };
+    let change = pair.alice.call::<ops::RoleCreate>(&role).await;
+    assert!(
+        matches!(
+            change.reply,
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            } | Reply::Completed { .. }
+        ),
+        "{change:?}"
+    );
+    until("the recipient knows the spending right", || async {
+        completed(
+            pair.bob
+                .call::<ops::AuthorityGet>(&AuthorityRequest {
+                    space,
+                    principal: payer,
+                    operation: None,
+                    thread: None,
+                })
+                .await,
+        )
+        .rights
+        .contains(&right)
+    })
+    .await;
+    let parent = BudgetId([65; 16]);
+    for command in [
+        BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 30,
+            concurrency: 1,
+        },
+        BudgetCommand::AllocateSpace {
+            parent,
+            child: BudgetId([66; 16]),
+            space,
+            amount: 20,
+            concurrency: 1,
+        },
+    ] {
+        completed(
+            pair.alice
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    let thread = completed(
+        pair.alice
+            .call::<ops::ThreadList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+    )
+    .items[0]
+        .thread;
+    let request = RequestId::from_bytes([81; 16]);
+    let mut input = RequestSubmitRequest {
+        role: None,
+        budget_claim: Some(RequestBudget { ledger, amount: 15 }),
+        independently_reproducible_evidence: false,
+        space,
+        thread,
+        request,
+        operation: "send".into(),
+        args: serde_json::json!({"text":"work"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(DurationMs::from_mins(10)),
+        wake: rtk_types::WakeLevel::None,
+        targets: vec![recipient],
+        idempotency_key: RequestId::from_bytes([82; 16]),
+    };
+    let arguments = serde_json::to_string(&input).unwrap();
+    let (status, reply) = pair
+        .alice
+        .cli(&["request", "submit", "--args", &arguments], None)
+        .await;
+    assert!(status.success(), "{reply}");
+    until("the paid request is available to the recipient", || async {
+        matches!(pair.bob.call::<ops::RequestGet>(&RequestRef {space, request}).await.reply,
+            Reply::Completed {result} if result.status.request == request)
+    })
+    .await;
+    let explained = completed(
+        pair.bob
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: false,
+            })
+            .await,
+    );
+    assert_eq!(explained.budgets[0].reserved, 15);
+    assert!(
+        explained.budgets[0]
+            .assurance
+            .contains("advisory, no bound")
+    );
+    completed(pair.alice.call::<ops::RequestSubmit>(&input).await);
+    for changed in [
+        Some(RequestBudget {
+            ledger: "42".repeat(16),
+            amount: 14,
+        }),
+        Some(RequestBudget {
+            ledger: "43".repeat(16),
+            amount: 15,
+        }),
+        None,
+    ] {
+        input.budget_claim = changed;
+        assert!(matches!(
+            pair.alice.call::<ops::RequestSubmit>(&input).await.reply,
+            Reply::Reported {
+                outcome: Outcome::CasConflict,
+                ..
+            }
+        ));
     }
 }

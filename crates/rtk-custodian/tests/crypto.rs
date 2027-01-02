@@ -145,6 +145,138 @@ fn jwt_call(
     )
 }
 
+/// PRD §15.4. What a custodian allows and refuses follows from the policy, the caller, the counts and
+/// the leakage budget alone, whichever store keeps them: each decision is made again from its record.
+async fn decisions_follow_from_their_records(store: Option<rtk_custodian::StoreConfig>) {
+    let env = Env::new();
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    if let Some(store) = store {
+        config.store = store;
+    }
+    let custodian = Custodian::open(config).await.unwrap();
+    custodian.vouch_for_recipients();
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(custodian.trace_decisions(trace.clone()));
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        Some(2),
+        env.now(),
+    );
+    policy.relay = Some(RelayPolicy {
+        targets: vec![RelayTarget::Principal(principal(3))],
+        maximum_depth: 1,
+        approvers: Default::default(),
+    });
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let facts = creator.facts(IngestOrigin::Generate);
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    for _ in 0..2 {
+        done(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await,
+        );
+    }
+    let third = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(matches!(
+        custodian.use_secret(third).await.result,
+        UseResult::Refused(_)
+    ));
+    // Nothing is left to hand on either.
+    let other = Env::new();
+    let other = open(&other).await.identity().custodian_key;
+    let mut child = policy.clone();
+    child.depth = 1;
+    child.relay = None;
+    child.recipients = vec![Recipient {
+        device: None,
+        principal: principal(3),
+        agent: true,
+        custodian: other.into(),
+    }];
+    child.budget = BudgetPolicy {
+        carry: None,
+        grown: None,
+        mode: BudgetMode::Partitioned,
+        count: Some(1),
+        slices: vec![SliceGrant {
+            id: SliceId(random16()),
+            custodian: other.into(),
+            size: 1,
+        }],
+    };
+    let holder = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
+    let relay = RelayCall {
+        approved_by: None,
+        intent: [0; 32],
+        after: rtk_types::Seq(1),
+        evidence: None,
+        request: RelayRequest {
+            handle: policy.handle,
+            to: RelayTarget::Principal(principal(3)),
+            recipient: CustodianRecipient {
+                principal: principal(3),
+                device: DeviceId::from_bytes([3; 16]),
+                custodian_key: other,
+            },
+            uses: Some(1),
+            narrowing: rtk_codec::to_vec(&RelayNarrowing { child }).unwrap(),
+            request_id: RequestId::from_bytes(random16()),
+        },
+        caller: principal(AGENT),
+        token: creator.token(&policy, &holder.verifying_key(), env.now()),
+        holder: holder.verifying_key().to_bytes(),
+        facts: gate_facts(env.now()),
+        consent: true,
+        role_membership_verified: false,
+        recipient_custody: CustodianClass::Sc1,
+        recipient_attested: false,
+        recipient_enforcement: EnforcementClass::X1,
+        recipient_is_agent: true,
+    };
+    assert!(custodian.relay(relay).await.is_err());
+    let (allowed, refused) = decided_again(&trace);
+    assert_eq!(allowed, 2);
+    assert!(refused >= 2, "a third use and a relay, {refused}");
+}
+
+#[tokio::test]
+async fn decisions_follow_from_their_records_sqlite() {
+    decisions_follow_from_their_records(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn decisions_follow_from_their_records_postgres() {
+    let cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(cluster) => cluster,
+        Err(skip) => return skip.report(),
+    };
+    let database = cluster.create_database().await;
+    let config = cluster.config(&database);
+    let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
+    let pool = deadpool_postgres::Pool::builder(manager)
+        .max_size(4)
+        .runtime(deadpool_postgres::Runtime::Tokio1)
+        .build()
+        .unwrap();
+    let store = rtk_custodian::StoreConfig::Postgres(pool);
+    decisions_follow_from_their_records(Some(store)).await;
+}
+
 /// §4.9, §7.11. Restore both agents on a fresh custodian. Each key must still
 /// perform its own signed use, only from its own recipient's cell.
 #[tokio::test]
@@ -247,6 +379,9 @@ async fn a_jwt_use_returns_only_a_token_built_from_typed_claims() {
     let creator = Creator::new(1);
     let (policy, public) =
         generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let panel = custodian.explain(policy.handle).await.unwrap();
+    assert!(panel.handle.labels().iter().any(|line| line
+        == "your agent can cause the gate to sign JWTs with typed claims as https://issuer.test within budget"));
     let cell = Cell::register(&custodian, env.now()).await;
     let answer = custodian
         .use_secret(jwt_call(&cell, &creator, &policy, 600, &env))
@@ -535,27 +670,7 @@ async fn git_commit_and_sshsig_signatures_verify_against_the_public_key() {
     ));
 }
 
-/// SEC-7.11-ADAPTER-CRYPTO-SIGN (Standard Webhooks), the ingest `verify-mac` operation: the
-/// custodian signs the delivery it sends to the one pinned sink (the signature is never
-/// returned), and verifies a provider's signature, returning only the verdict.
-#[tokio::test]
-async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_returns_a_verdict() {
-    let env = Env::new();
-    let ca = rtk_testkit::TestCa::new();
-    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
-    let mut config = env.config();
-    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
-    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
-    let custodian = Custodian::open(config).await.unwrap();
-    let creator = Creator::new(1);
-    let key = custodian.identity().custodian_key;
-    let raw = random32();
-    // The Standard Webhooks secret format, assembled at run time.
-    let value = [
-        ["whs", "ec_"].concat().into_bytes(),
-        data_encoding::BASE64.encode(&raw).into_bytes(),
-    ]
-    .concat();
+fn webhook_delivery(sink: &Fake) -> UseClause {
     let mut deliver = clause(
         "webhook-v1",
         "deliver",
@@ -577,6 +692,31 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
     );
     deliver.destination = sink.destination();
     deliver.effect = EffectClass::E3;
+    deliver
+}
+
+/// SEC-7.11-ADAPTER-CRYPTO-SIGN (Standard Webhooks), the ingest `verify-mac` operation: the
+/// custodian signs the delivery it sends to the one pinned sink (the signature is never
+/// returned), and verifies a provider's signature, returning only the verdict.
+#[tokio::test]
+async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_returns_a_verdict() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let raw = random32();
+    // The Standard Webhooks secret format, assembled at run time.
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let deliver = webhook_delivery(&sink);
     let verify = clause(
         "webhook-verify",
         "verify",
@@ -595,16 +735,50 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
             ("content_sha256", ParameterRule::Text { max_bytes: 64 }),
         ],
     );
+    let hex = || ParameterRule::Text { max_bytes: 64 };
+    let verify_body = clause(
+        "webhook-verify",
+        "verify_body",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[("signature", hex()), ("content_sha256", hex())],
+    );
+    let verify_stripe = clause(
+        "webhook-verify",
+        "verify_stripe",
+        "standard-webhooks-hmac",
+        MraClass::Mra3,
+        &[
+            (
+                "timestamp",
+                ParameterRule::Integer {
+                    min: 0,
+                    max: 17179869184,
+                },
+            ),
+            ("signature", hex()),
+            ("content_sha256", hex()),
+        ],
+    );
     let policy = policy(
         &creator,
         key,
         SecretKind::MacKey,
-        vec![deliver, verify],
+        vec![deliver, verify, verify_body, verify_stripe],
         None,
         env.now(),
     );
     import(&custodian, &creator, &policy, &value, env.now()).await;
-    let cell = Cell::register(&custodian, env.now()).await;
+    let panel = custodian.explain(policy.handle).await.unwrap();
+    let labels = panel.handle.labels();
+    assert!(labels.iter().any(|line| line.contains("only the verdict")));
+    assert!(
+        labels
+            .iter()
+            .any(|line| line.contains("sign webhook payloads"))
+    );
+    assert!(!labels.iter().any(|line| line.contains("sign verdicts")));
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let payload = br#"{"subject":"order-1","type":"order.created"}"#;
     let mut call = cell.call(
         &creator,
@@ -621,6 +795,7 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
             class: ExternalClass::E3,
             attempt_id: AttemptId::from_bytes(random16()),
             ext_key: ExtKey(random32()),
+            claim_generation: None,
         },
         None,
         env.now(),
@@ -698,6 +873,38 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
         let output: serde_json::Value =
             serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
         assert_eq!(output, json!({"valid": valid}));
+    }
+
+    // Senders with a convention of their own (§25 E4) use the secret's text as the key, though it
+    // looks like one that encodes its key.
+    let at = Parameter::Integer(1_791_000_000);
+    let timed = [b"1791000000.".as_slice(), payload].concat();
+    for (operation, key, signed, valid) in [
+        ("verify_body", value.as_slice(), payload.as_slice(), true),
+        ("verify_body", raw.as_slice(), payload.as_slice(), false),
+        ("verify_stripe", value.as_slice(), timed.as_slice(), true),
+        ("verify_stripe", value.as_slice(), payload.as_slice(), false),
+    ] {
+        let tag = data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(key, signed));
+        let mut given = vec![
+            ("signature", text(&tag)),
+            ("content_sha256", text(&sha256_hex(payload))),
+        ];
+        if operation == "verify_stripe" {
+            given.push(("timestamp", at.clone()));
+        }
+        let call = cell.call(
+            &creator,
+            &policy,
+            &format!("bound:webhook-verify:{operation}"),
+            &params(&given),
+            UseEffect::Internal,
+            Some(payload),
+            env.now(),
+        );
+        let output: serde_json::Value =
+            serde_json::from_slice(&done(&custodian.use_secret(call).await)).unwrap();
+        assert_eq!(output, json!({"valid": valid}), "{operation}");
     }
 }
 
@@ -795,6 +1002,7 @@ async fn a_whole_egress_event_is_signed_and_sent_from_custody() {
                     class: ExternalClass::E3,
                     attempt_id: AttemptId::from_bytes(random16()),
                     ext_key,
+                    claim_generation: None,
                 },
                 Some(payload),
                 env.now(),
@@ -1149,6 +1357,17 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     // The handle says what a decryption key's use is: a read right over everything to it.
     let explanation = custodian.explain(pgp_policy.handle).await.unwrap();
     assert_eq!(explanation.custody, CustodianClass::Sc1);
+    let labels = explanation.handle.labels();
+    assert!(
+        labels
+            .iter()
+            .any(|line| line == "read right over everything encrypted to that key")
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|line| line.contains("cause the gate to sign"))
+    );
 }
 
 /// SEC-7.11-ADAPTER-DECRYPT: refuse any secret key block containing a non-Curve25519 key.
@@ -1337,6 +1556,46 @@ async fn a_restored_custodian_discards_its_slices_before_any_use() {
     );
 }
 
+/// §4.6 step 2 where the snapshot brought the custodian's counter back too: it sees nothing itself
+/// and discards its slices on the endpoint's word, once for each restoration.
+#[tokio::test]
+async fn an_endpoint_restored_from_a_snapshot_ends_its_custodians_slices() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let (policy, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(5)).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+            .await,
+    );
+
+    let found = env.now();
+    custodian.endpoint_restored(found).await.unwrap();
+    assert_eq!(
+        refusal(
+            &custodian
+                .use_secret(jwt_call(&cell, &creator, &policy, 60, &env))
+                .await
+        ),
+        Outcome::SecretBudgetExhausted
+    );
+
+    // What it is given afterwards counts, also when it hears of the same restoration again after
+    // a restart.
+    let (given, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(5)).await;
+    drop(custodian);
+    let custodian = open(&env).await;
+    custodian.endpoint_restored(found).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    done(
+        &custodian
+            .use_secret(jwt_call(&cell, &creator, &given, 60, &env))
+            .await,
+    );
+}
+
 /// SEC-7.11-BUDGET-RESTORE with a sequenced budget: the register, not the custodian's state, is
 /// the authority. A winner proven before a snapshot and used after it looks unused in the
 /// restored state; once the custodian detects the restoration, neither that passport nor its
@@ -1357,6 +1616,7 @@ async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -1423,6 +1683,8 @@ async fn a_restored_custodian_never_reuses_a_sequenced_winner() {
 async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let (env_a, env_b) = (Env::new(), Env::new());
     let a = open(&env_a).await;
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    assert!(a.trace_decisions(trace.clone()));
     let b = open(&env_b).await;
     let creator = Creator::new(1);
     let key = a.identity().custodian_key;
@@ -1437,6 +1699,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     parent.relay = Some(RelayPolicy {
         targets: vec![RelayTarget::Principal(principal(3))],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let request = creator.request(&parent, IngestOrigin::Generate, key, 0, env_a.now());
     let IngestAnswer::Sealed { payload, .. } = a
@@ -1461,6 +1724,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     }];
     child.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Partitioned,
         count: Some(4),
         slices: vec![SliceGrant {
@@ -1472,6 +1736,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        approved_by: None,
         intent: [0; 32],
         after: rtk_types::Seq(1),
         evidence: None,
@@ -1524,6 +1789,11 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
 
     let (payload, transferred, ledger) = a.relay(relay(&child)).await.unwrap();
     assert_eq!(transferred, 4);
+    assert_eq!(
+        decided_again(&trace),
+        (1, 2),
+        "one relay, after a wider one and one that was declined"
+    );
     let entry = ledger.verify(&a.identity().statement_key).unwrap();
     assert!(matches!(
         entry.event,
@@ -1575,6 +1845,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         key: b_cell_key,
         id,
         attestation,
+        rest: Vec::new(),
+        calls: Default::default(),
     };
     let token = creator.token(&parent, &cell.key.verifying_key(), env_b.now());
     let call = || UseCall {
@@ -1588,6 +1860,8 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         facts: gate_facts(env_b.now()),
         content: None,
         register: None,
+        attempt: None,
+        taken_in: None,
     };
     for _ in 0..4 {
         done(&b.use_secret(call()).await);
@@ -1596,6 +1870,103 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
         refusal(&b.use_secret(call()).await),
         Outcome::SecretBudgetExhausted
     );
+}
+
+/// PRD §18.4. The earlier call stays charged. Identify only the
+/// excluded call and make no second delivery during review.
+#[tokio::test]
+async fn an_excluded_spend_names_its_own_outside_attempt() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let sink = Fake::start(&ca, |_| Reply::Json(200, json!({}))).await;
+    let mut config = env.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    config.network = Some(network(&ca, &[sink.origin.as_str()], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let raw = random32();
+    // The Standard Webhooks secret format, assembled at run time.
+    let value = [
+        ["whs", "ec_"].concat().into_bytes(),
+        data_encoding::BASE64.encode(&raw).into_bytes(),
+    ]
+    .concat();
+    let deliver = webhook_delivery(&sink);
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::MacKey,
+        vec![deliver],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        grown: None,
+        carry: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let sequencer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+    let payload = import_payload(&custodian, &creator, &policy, &value, env.now()).await;
+    let mut facts = creator.facts(IngestOrigin::Import);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let mut pages = Vec::new();
+    let attempts = [
+        AttemptId::from_bytes(random16()),
+        AttemptId::from_bytes(random16()),
+    ];
+    for (index, attempt_id) in attempts.into_iter().enumerate() {
+        let n = index as u64 + 1;
+        let call = cell.call(
+            &creator,
+            &policy,
+            "bound:webhook-v1:deliver",
+            &params(&[
+                ("path", text("/hooks")),
+                ("msg_id", text(&format!("msg_{n}"))),
+                ("timestamp", Parameter::Integer(1_791_000_000)),
+                ("event", text("order.created")),
+                ("subject", text("order-1")),
+            ]),
+            UseEffect::Journaled {
+                class: ExternalClass::E3,
+                attempt_id,
+                ext_key: ExtKey(random32()),
+                claim_generation: None,
+            },
+            None,
+            env.now(),
+        );
+        assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+        let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+        let page = reserve_message(&proposal, &sequencer, n, env.now());
+        custodian
+            .replay_reserve(
+                &call.passport,
+                rtk_types::Seq(n),
+                std::slice::from_ref(&page),
+            )
+            .await
+            .unwrap();
+        pages.push(page);
+        done(&custodian.use_secret(call).await);
+    }
+    let cut = rtk_custodian::protocol::SpendCut {
+        principal: policy.recipients[0].principal,
+        handle: policy.handle,
+        source: space(),
+        destination: rtk_types::SpaceId::from_bytes([75; 16]),
+        anchor: rtk_types::Seq(1),
+        commitment: [63; 32],
+    };
+    let review = custodian.recover_spend(&cut, &pages[..1]).await.unwrap();
+    assert_eq!(review.unknown, [rtk_types::Seq(2)]);
+    assert_eq!(review.attempts, [(rtk_types::Seq(2), attempts[1])]);
+    assert_eq!(sink.seen().len(), 2);
 }
 
 /// Spend registers (§7.11 `sequenced`, §6.13): a sequenced budget's use is performed only after
@@ -1618,6 +1989,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(2),
         slices: vec![],
@@ -1642,6 +2014,7 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     let mut facts = creator.facts(IngestOrigin::Generate);
     facts.sequencer = Some(sequencer.verifying_key());
     custodian.accept(payload, facts).await.unwrap();
+    let mut pages = Vec::new();
     let cell = Cell::register(&custodian, env.now()).await;
     for seq in 1..=2 {
         let call = jwt_call(&cell, &creator, &policy, 60, &env);
@@ -1660,6 +2033,9 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .verify(&custodian.identity().statement_key)
             .unwrap();
         let item = reserve_message(&proposal, &sequencer, seq, env.now());
+        pages.push(item.clone());
+        let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+        assert!(custodian.trace_decisions(trace.clone()));
         // A withheld state opening proves nothing and leaves the verified prefix unchanged.
         let mut withheld = item.clone();
         if let rtk_custodian::protocol::ReserveProofBody::Message { opening, .. } =
@@ -1710,6 +2086,15 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             .await
             .unwrap();
         assert_eq!(progress.through, rtk_types::Seq(seq));
+        // Three refusals and the page that counted, each decided again from its record alone.
+        let steps = trace.take();
+        assert_eq!(steps.len(), 4);
+        for step in steps {
+            use rtk_custodian::spend_register::{MACHINE, replay};
+            assert_eq!(step.machine, MACHINE);
+            let again = replay(&step.input, rtk_codec::Limits::DEFAULT).unwrap();
+            assert_eq!(again, step.decision);
+        }
         assert!(matches!(
             progress.winner,
             Some(rtk_secrets::budget::SpendStamp::Sequenced { seq: won, uses: 1, .. })
@@ -1756,6 +2141,25 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
             UseResult::Refused(_)
         ));
     }
+    let cut = rtk_custodian::protocol::SpendCut {
+        principal: policy.recipients[0].principal,
+        handle: policy.handle,
+        source: pages[0].annotation.statement.space,
+        destination: rtk_types::SpaceId::from_bytes([75; 16]),
+        anchor: rtk_types::Seq(1),
+        commitment: [63; 32],
+    };
+    assert!(custodian.recover_spend(&cut, &pages).await.is_err());
+    let review = custodian.recover_spend(&cut, &pages[..1]).await.unwrap();
+    assert_eq!(review.remaining, Some(1));
+    assert_eq!(review.unknown, [rtk_types::Seq(2)]);
+    assert!(
+        review.attempts.is_empty(),
+        "an internal use has no outside attempt"
+    );
+    drop(custodian);
+    custodian = open(&env).await;
+    assert_eq!(custodian.recover_spend(&cut, &[]).await.unwrap(), review);
     // The register is the authority: with no slot left nothing more is signed.
     let call = jwt_call(&cell, &creator, &policy, 60, &env);
     assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
@@ -1787,6 +2191,7 @@ async fn the_last_sequenced_slot_goes_to_the_first_sequenced_reservation() {
     );
     policy.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(1),
         slices: vec![],
@@ -1982,7 +2387,7 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
         .accept(payload.clone(), facts.clone())
         .await
         .unwrap();
-    let cell = Cell::register(&custodian, env.now()).await;
+    let cell = Cell::each_use(&custodian, env.now()).await;
     let used = jwt_call(&cell, &creator, &counted, 60, &env);
     done(&custodian.use_secret(used.clone()).await);
     let before = remaining(&custodian.explain(counted.handle).await.unwrap());

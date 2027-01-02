@@ -55,6 +55,24 @@ fn workflow(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<Workflow> {
         .get(WORKFLOW, &key(space, id))?
         .ok_or(SdkError::Outcome(Outcome::NotFound))
 }
+/// Follow the same graph for a request cancellation, a workflow control and
+/// a stop learned from a surviving signed header (§6.6, §14.4).
+pub(crate) fn cancel_dependents(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Vec<RequestId>> {
+    let Some(id) = ctx
+        .tx
+        .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut graph = workflow(ctx, space, id)?;
+    let affected = graph.cancel(request)?;
+    ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+    Ok(affected)
+}
 fn owner(ctx: &Ctx<'_>, space: SpaceId, id: RequestId, principal: PrincipalId) -> Result<()> {
     let owner: PrincipalId = ctx
         .tx
@@ -102,6 +120,7 @@ pub(crate) fn apply(
     device: DeviceId,
     command: Command,
     at: Timestamp,
+    late: bool,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     if !record.policy.holds_at(sender, "send", ctx.now) {
@@ -184,14 +203,21 @@ pub(crate) fn apply(
             }
             for step in &steps {
                 let request = crate::request::require(ctx.tx, space, step.request)?;
+                crate::safety::boundary(ctx, space, step.request)?;
                 if request.requester != sender
-                    || request.history_only
                     || request.header.statement.effect_class != Some(step.effect_class)
-                    || request.claim.is_some()
-                    || request.result.is_some()
-                    || crate::request_lifecycle::load(ctx, &request)?.state()
-                        != rtk_delivery::RequestState::Submitted
-                    || !crate::effect::unresolved_attempts(ctx, space, step.request)?.is_empty()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                // What became of the request since says nothing about whether it was open then. A
+                // device that cannot tell holds it back.
+                if !late
+                    && (request.claim.is_some()
+                        || request.result.is_some()
+                        || crate::request_lifecycle::load(ctx, &request)?.state()
+                            != rtk_delivery::RequestState::Submitted
+                        || !crate::effect::unresolved_attempts(ctx, space, step.request)?
+                            .is_empty())
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -258,7 +284,7 @@ pub(crate) fn apply(
                 Some((ResultStatus::Failed(outcome), _)) => Some(outcome),
                 None => return Err(Outcome::DependencyMissing.into()),
             };
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &held, outcome));
+            let outcome = outcome.map(|outcome| crate::request::became(&held, outcome));
             if actual != outcome {
                 return Err(Outcome::HeaderMismatch.into());
             }
@@ -272,23 +298,25 @@ pub(crate) fn apply(
             request,
         } => {
             owner(ctx, space, id, sender)?;
-            let mut graph = workflow(ctx, space, id)?;
-            let affected = graph.cancel(request)?;
-            for request in affected {
-                crate::safety::apply(
-                    ctx,
-                    space,
-                    sender,
-                    device,
-                    rtk_delivery::SafetyCommand::Cancel {
-                        request,
-                        cleanup: Vec::new(),
-                        reason: "workflow cancellation".into(),
-                    },
-                    at,
-                )?;
+            if ctx
+                .tx
+                .get::<RequestId>(STEP_WORKFLOW, &key(space, request))?
+                != Some(id)
+            {
+                return Err(Outcome::NotFound.into());
             }
-            ctx.tx.put(WORKFLOW, &key(space, id), &graph)?;
+            crate::safety::apply(
+                ctx,
+                space,
+                sender,
+                device,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request,
+                    cleanup: Vec::new(),
+                    reason: "workflow cancellation".into(),
+                },
+                at,
+            )?;
         }
         Command::Compensated {
             workflow: id,
@@ -305,25 +333,83 @@ pub(crate) fn apply(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            rtk_delivery::Register::with_history(&register, history)?;
-            ctx.tx.put(
-                "register-history-mode",
-                &rtk_codec::to_vec(&(space, register))?,
-                &history,
-            )?;
+            set_history(ctx.tx, space, &register, history)?;
         }
     }
     Ok(())
 }
 
+pub(crate) const HISTORY: &str = "register-history-mode";
+pub(crate) type HistoryRules = std::collections::BTreeMap<String, rtk_delivery::RegisterHistory>;
+
+fn set_history(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    register: &str,
+    history: rtk_delivery::RegisterHistory,
+) -> Result<()> {
+    if !crate::ops::is_register_name(register) {
+        return Err(Outcome::Malformed.into());
+    }
+    rtk_delivery::Register::with_history(register, history)?;
+    let key = rtk_codec::to_vec(&(space, register))?;
+    if history == rtk_delivery::RegisterHistory::All {
+        tx.delete(HISTORY, &key)
+    } else {
+        tx.put(HISTORY, &key, &history)
+    }
+}
+
+/// Rules are policy even for a register with no writes yet. RCE tuples start with
+/// their first field, so this also finds rules written before handoffs carried them.
+pub(crate) fn histories(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<HistoryRules> {
+    let mut rules = HistoryRules::new();
+    for (key, history) in tx.scan(HISTORY, &rtk_codec::to_vec(&space)?)? {
+        let (_, register): (SpaceId, String) = rtk_codec::from_slice(&key)?;
+        if history != rtk_delivery::RegisterHistory::All {
+            rules.insert(register, history);
+        }
+    }
+    Ok(rules)
+}
+
+pub(crate) fn replace_histories(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &HistoryRules,
+) -> Result<()> {
+    tx.delete_prefix(HISTORY, &rtk_codec::to_vec(&space)?)?;
+    for (register, history) in rules {
+        set_history(tx, space, register, *history)?;
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "replaced local register retention rules with the space snapshot",
+        space
+    );
+    Ok(())
+}
+
+/// Whether the command in `body` takes work from somebody that was theirs to do: one that cancels steps,
+/// and one that binds requests to a workflow, after which nobody carries one out before its turn.
+pub(crate) fn takes_away(body: &[u8]) -> bool {
+    rtk_codec::from_slice(body).is_ok_and(|command: Command| {
+        matches!(
+            command,
+            Command::CreateWorkflow { .. } | Command::CancelWorkflow { .. }
+        )
+    })
+}
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    message: MessageRef,
     sender: PrincipalId,
     header: &rtk_proto::PublicHeader,
     bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
+    let space = message.space;
     let device = header.sender_device;
     if let Some(rtk_proto::StateChange::Appoint(commitment)) = header.claimed_state_change {
         let (request, authority, opening): (RequestId, PrincipalId, [u8; 16]) =
@@ -341,6 +427,7 @@ pub(crate) fn receive(
             device,
             Command::AcceptanceAuthority { request, authority },
             at,
+            false,
         )?;
         return ctx.tx.put(OPENING, &key(space, request), &opening);
     }
@@ -348,7 +435,17 @@ pub(crate) fn receive(
     if matches!(command, Command::AcceptanceAuthority { .. }) {
         return Err(Outcome::HeaderMismatch.into());
     }
-    apply(ctx, space, sender, device, command, at)
+    // It may cancel a workflow whose beginning this device went on without. Then it cannot say yet what
+    // that takes away.
+    if let Command::CancelWorkflow { workflow, .. } = &command
+        && !ctx.tx.exists(WORKFLOW, &key(space, *workflow))?
+        && crate::missed::lacks_a_withdrawal_before(ctx.tx, message, sender)?
+    {
+        ctx.unjudged.set(true);
+    }
+    // A copy of what this device went on without.
+    let late = message.seq <= crate::space::load(ctx.tx, space)?.cursor;
+    apply(ctx, space, sender, device, command, at, late)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -407,6 +504,9 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let held = crate::request::require(ctx.tx, space, request)?;
+                if !resume {
+                    crate::safety::require_current(ctx, &held)?;
+                }
                 let work = if resume {
                     crate::dispatch::revalidate_execution(ctx, &record, held.message())?
                 } else if crate::safety::asked_before(ctx, held.message())? {
@@ -430,6 +530,7 @@ impl Endpoint {
                 ctx.inner.device,
                 command.clone(),
                 ctx.now,
+                false,
             );
             ctx.tx
                 .raw()
@@ -513,7 +614,7 @@ impl Endpoint {
                 return Err(Outcome::DependencyMissing.into());
             }
             for reference in &dependencies {
-                crate::space::load(ctx.tx, reference.space)?;
+                crate::space::find(ctx.tx, reference.space)?.ok_or(Outcome::DependencyMissing)?;
                 if reference.seq.0 == 0
                     || *reference == message
                     || (reference.space == message.space && reference.seq >= message.seq)

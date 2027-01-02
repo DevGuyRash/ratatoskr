@@ -153,6 +153,25 @@ pub(crate) fn start(ctx: &mut Ctx<'_>, device: DeviceId) -> Result<()> {
     Ok(())
 }
 
+/// Only this endpoint knows which side of a staged key switch signs
+/// local confirmations. Never accept an arbitrary historical key.
+pub(crate) fn confirming_key(ctx: &Ctx<'_>, current: VerifyingKey) -> Result<VerifyingKey> {
+    let installed = ctx.inner.keys().verifying_key();
+    if installed != current
+        && load(ctx.tx)?.is_some_and(|pending| {
+            pending.rotation.old_key == installed && pending.rotation.new_key == current
+        })
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Enrollment,
+            "checking local confirmation with the installed key while rotation awaits activation"
+        );
+        return Ok(installed);
+    }
+    Ok(current)
+}
+
 /// Whether nothing may be sealed or sent in `space` now: its leaf holds the new key of a
 /// rotation this endpoint has not taken into use yet.
 pub(crate) fn holds(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
@@ -167,9 +186,9 @@ pub(crate) fn resumable(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Resul
     if record.is_operational() || load(ctx.tx)?.is_some() {
         return Ok(true);
     }
-    let device = ctx.inner.device;
+    let own = (ctx.principal()?, ctx.inner.device);
     let current = ctx.inner.keys().verifying_key();
-    Ok(leaf_key(ctx, record.space, device)?.is_none_or(|key| key == current))
+    Ok(leaf_key(ctx, record.space, own)?.is_none_or(|key| key == current))
 }
 
 /// Advance the rotation in `space` (run before anything else is prepared there): announce it,
@@ -327,7 +346,7 @@ pub(crate) fn receive(ctx: &Ctx<'_>, sender: PrincipalId, bytes: &[u8]) -> Resul
 pub(crate) fn leaf_key(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    (principal, device): (PrincipalId, DeviceId),
 ) -> Result<Option<VerifyingKey>> {
     let Some(info) = crate::receive::verdict(with_mls_read(ctx, |p, v| {
         Ok(Group::from_space(space).info(p, v)?)
@@ -338,8 +357,21 @@ pub(crate) fn leaf_key(
     Ok(info
         .members
         .into_iter()
-        .find(|member| member.device == device)
+        .find(|member| member.principal == principal && member.device == device)
         .map(|member| member.device_key))
+}
+
+/// Whether this device signed `statement`, which names `device` as its signer. Another person's device
+/// can have the same number.
+pub(crate) fn signed_here<T: rtk_proto::Statement>(
+    ctx: &Ctx<'_>,
+    device: DeviceId,
+    statement: &rtk_proto::Signed<T>,
+) -> Result<bool> {
+    Ok(device == ctx.inner.device
+        && own_keys(ctx)?
+            .iter()
+            .any(|key| statement.verify(key).is_ok()))
 }
 
 /// Every key this device signed with: the one in use and the ones its rotations replaced.

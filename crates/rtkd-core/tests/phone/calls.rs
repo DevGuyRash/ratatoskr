@@ -99,7 +99,10 @@ impl Line {
     async fn start() -> Self {
         let r = Running::start(&VOICE).await;
         for (member, rights) in [
-            (&r.base.alice, &["call:start", "call:join"][..]),
+            (
+                &r.base.alice,
+                &["call:start", "call:join", "space:admin"][..],
+            ),
             (&r.base.bob, &["call:join"]),
             (&r.base.carol, &["call:join"]),
             (&r.base.member, &["call:join"]),
@@ -135,7 +138,7 @@ impl Line {
                 .call::<ops::CallStart>(&CallStartRequest {
                     space,
                     thread,
-                    hidden_speaking: true,
+                    hidden_speaking: Some(true),
                     wake: Default::default(),
                     wake_targets: vec![],
                 })
@@ -501,6 +504,19 @@ async fn person() {
     let carol = Daemon::configured(&r.base, &r.base.carol, r.base.c.clone(), &calls).await;
     completed(carol.call::<ops::CallJoin>(&line.call).await.reply);
     line.told(&leg, "One person here").await;
+    assert!(
+        line.seen_by(&carol).await.phones[0]
+            .heard_by
+            .contains("cannot hear you")
+    );
+    let mute = |muted| rtk_api::dto::CallControlRequest {
+        announcement: line.call.announcement,
+        device: line.bridge(),
+        muted,
+    };
+    completed(r.alice.call::<ops::CallMute>(&mute(true)).await.reply);
+    line.told(&leg, "You are muted").await;
+    completed(r.alice.call::<ops::CallMute>(&mute(false)).await.reply);
     awaited("Carol to be heard by Alice", || async {
         let time = Duration::from_secs(2);
         let (alice, _) = tokio::join!(

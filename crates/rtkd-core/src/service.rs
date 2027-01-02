@@ -18,6 +18,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+mod elsewhere;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use elsewhere::remote_custodian;
+#[cfg(target_os = "macos")]
+mod app_sandbox;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 mod launchd;
@@ -35,16 +51,21 @@ use systemd as manager;
 #[cfg(target_os = "linux")]
 mod systemd;
 
+#[cfg(target_os = "linux")]
+pub mod container;
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod install;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod installation;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-pub use install::{SystemInstaller, uninstall};
+pub use install::{SystemInstaller, remove_services, uninstall};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+use installation::record_file;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
@@ -53,14 +74,16 @@ mod windows;
 pub(crate) mod windows_acl;
 #[cfg(windows)]
 mod windows_install;
+#[cfg(target_os = "linux")]
+pub use container::await_custodian;
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
-pub(crate) use installation::{cell_init, veiled_programs};
+pub(crate) use installation::veiled_programs;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::STILL_REACHES_THE_KEYS;
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 pub use plain::{await_custodian, notify_ready};
 #[cfg(target_os = "linux")]
 pub use systemd::notify_ready;
-#[cfg(windows)]
-use windows::configuration;
 #[cfg(windows)]
 pub(crate) use windows::leave_token;
 #[cfg(windows)]
@@ -71,7 +94,9 @@ pub use windows::{
 #[cfg(windows)]
 pub(crate) use windows::{agent_image, credential_file};
 #[cfg(windows)]
-pub use windows_install::{SystemInstaller, uninstall};
+use windows::{configuration, record_file};
+#[cfg(windows)]
+pub use windows_install::{SystemInstaller, remove_services, uninstall};
 
 /// What to tell a person that whoever administers the computer has to do with the installed `rtkd`:
 /// who, what they do, the arguments, and what follows.
@@ -120,8 +145,8 @@ pub const CONFIGURATION: &str = "/etc/ratatoskr";
 /// The user unit of the starter (§17.5). It runs in the session of an account that enables it, as
 /// that account, and never by the installation's own doing.
 pub const STARTER_UNIT: &str = "rtkd-starter.service";
-/// The dedicated system user of endpoint and bridge custodians (§17.5). On Windows each has an account of its own
-/// whose name begins with this.
+/// What the name of every custodian's account begins with (§17.5). Each has one of its own, so that
+/// one that was taken over reaches nothing of another.
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
 pub const CONSTRUCTION: &str = if cfg!(windows) {
@@ -233,12 +258,30 @@ impl Service {
             _ => &["link", "api"],
         }
     }
-    /// The gateway's key store is private even from the other custodians.
-    pub fn custody_account(self) -> &'static str {
-        match self {
-            Self::Gateway => "rtk-gateway-custodian",
-            _ => CUSTODIAN_USER,
-        }
+    /// The dedicated system user of the custodian that serves it.
+    pub fn custody_account(self) -> String {
+        format!("{CUSTODIAN_USER}-{}", self.name())
+    }
+    /// What only this service runs: the program its units name, the init of its veiled cells and
+    /// the record of what the build earns. So one service can stay at the version before, or be
+    /// removed, while nothing of another changes.
+    #[cfg(not(windows))]
+    pub fn directory(self) -> PathBuf {
+        Path::new(PREFIX).join(self.name())
+    }
+    #[cfg(not(windows))]
+    pub fn program(self) -> PathBuf {
+        self.directory().join("rtkd")
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    fn conformance(self) -> PathBuf {
+        self.directory().join("conformance.rce")
+    }
+    /// T-CELL's init, beside the program that starts it (§7.11).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
+    pub(crate) fn cell_init(self) -> PathBuf {
+        self.directory().join(crate::ops::daemon::CELL_INIT)
     }
     /// The service's private state.
     #[cfg(not(windows))]
@@ -255,34 +298,94 @@ impl Service {
     pub fn starter_socket(self) -> PathBuf {
         Path::new(RUNTIME).join(self.user()).join("starter.sock")
     }
-    /// The directory the keys of the custodian that serves it are under ([`custody_root`]).
+    /// The directory the keys of the custodian that serves it are under: private to that
+    /// custodian's account, and what a client observes to verify that they are.
     #[cfg(not(windows))]
     pub fn custody_root(self) -> PathBuf {
         Path::new("/var/lib").join(self.custody_account())
     }
-    /// The state of the custodian that serves it, inside [`custody_root`].
+    /// The state of the custodian that serves it.
     #[cfg(not(windows))]
     pub fn custodian_state(self) -> PathBuf {
-        self.custody_root().join(self.name())
+        self.custody_root()
     }
     /// The one socket that custodian takes its client's calls on.
     #[cfg(not(windows))]
     pub fn custodian_socket(self) -> PathBuf {
         Path::new(RUNTIME)
             .join(self.custody_account())
-            .join(self.name())
             .join("control.sock")
+    }
+    /// Every service an installation can have.
+    pub fn all() -> impl Iterator<Item = Self> {
+        [Self::Endpoint, Self::Gateway]
+            .into_iter()
+            .chain(BridgePlatform::ALL.map(Self::Bridge))
     }
     /// The service whose private state `directory` is.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
-        use BridgePlatform::*;
-        [Email, Slack, Github, Discord, Sms, Teams, Voice]
-            .map(Self::Bridge)
-            .into_iter()
-            .chain([Self::Endpoint, Self::Gateway])
+        Self::all()
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
+    /// For a keeper under the service account. Separate from the operator socket.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub(crate) fn keeper_socket(self) -> PathBuf {
+        // A pipe has an access list of its own and needs no directory.
+        #[cfg(windows)]
+        return self.api_socket().with_file_name("keeper.sock");
+        #[cfg(not(windows))]
+        self.api_socket()
+            .with_file_name("private")
+            .join("keeper.sock")
+    }
+
+    /// The administrator's activation list, independent of the operator's session.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    pub(crate) fn agent_programs(self) -> Result<Option<Vec<u8>>> {
+        record_file(&self.configured("agents", "toml"))
+    }
+
+    /// Only a dedicated workspace below directories the administrator controls.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn check_agent_workspace(self, directory: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        crate::config::check_agent_directory(directory)?;
+        installation::check_path(
+            directory
+                .parent()
+                .ok_or_else(|| Error::denied("agent workspace"))?,
+        )?;
+        let metadata = std::fs::symlink_metadata(directory)?;
+        if !metadata.is_dir()
+            || metadata.uid() != rtk_ipc::current_user_id()
+            || metadata.mode() & 0o077 != 0
+            || [
+                self.state(),
+                self.api_socket().with_file_name(""),
+                PathBuf::from(CONFIGURATION),
+                PathBuf::from(PREFIX),
+            ]
+            .iter()
+            .any(|private| crate::agent::overlaps(directory, private))
+        {
+            return Err(Error::denied(
+                "a separate private workspace owned by the endpoint service is required",
+            ));
+        }
+        Ok(())
+    }
+
     /// Its operator-provisioned files in [`CONFIGURATION`].
     #[cfg(not(windows))]
     pub fn configured(self, kind: &str, extension: &str) -> PathBuf {
@@ -290,11 +393,57 @@ impl Service {
     }
 }
 
-/// The directory every custodian's keys are under: private to [`CUSTODIAN_USER`], and what a
-/// client observes to verify that they are (§17.5).
-#[cfg(not(windows))]
-pub fn custody_root() -> PathBuf {
-    Path::new("/var/lib").join(CUSTODIAN_USER)
+/// How a run ended that the program to be installed made. Its last line, `last`, says why it failed;
+/// one that ended well has to be what is `installed` now.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn handed_back(
+    status: std::process::ExitStatus,
+    last: &str,
+    installed: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    use rtk_types::Outcome;
+    let said = last
+        .split_once(": ")
+        .and_then(|(outcome, reason)| Some((outcome.parse::<Outcome>().ok()?, reason)));
+    if let (false, Some((outcome, reason))) = (status.success(), said) {
+        return Err(Error::Explained {
+            outcome,
+            reason: reason.to_owned(),
+        });
+    }
+    if !last.is_empty() {
+        eprintln!("{last}");
+    }
+    if !status.success() {
+        return Err(Error::refused(
+            Outcome::Failed,
+            "the program that was to be installed ended before it was done; run the installer again",
+        ));
+    }
+    if !installed()? {
+        return Err(Error::refused(
+            Outcome::Failed,
+            "the program that was to be installed did not install itself; the previous version is unchanged",
+        ));
+    }
+    Ok(())
+}
+
+/// Do `act` for each of `services`, whatever becomes of the others, and end with the first error.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn each(services: &BTreeSet<Service>, act: impl Fn(Service) -> Result<()>) -> Result<()> {
+    let ends: Vec<_> = services.iter().map(|service| act(*service)).collect();
+    ends.into_iter().collect()
 }
 
 /// Only public trust history leaves the installer's private directory. The same installation
@@ -320,7 +469,13 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
         target_os = "freebsd",
         windows
     ))]
-    if Service::of_state(state).is_some() || Service::of_state(&state.canonicalize()?).is_some() {
+    if Service::of_state(state).is_some() || {
+        #[cfg(windows)]
+        let path = rtk_crypto::private_fs::canonical(state)?;
+        #[cfg(not(windows))]
+        let path = state.canonicalize()?;
+        Service::of_state(&path).is_some()
+    } {
         return configuration(Service::Endpoint, "release-history")?
             .map(|bytes| {
                 let history = rtk_codec::from_slice(&bytes)
@@ -385,6 +540,53 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
     crate::connection::recipient_pins(&broker, log).map(Some)
 }
 
+/// Where root keeps the admission of `service`'s confirming device. In containers `/etc` is the
+/// image's, so it is on the volume that every service's container has ([`container::ADMINISTERED`]).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn import_device_file(service: Service) -> PathBuf {
+    let place = service.configured("import-device", "rce");
+    #[cfg(target_os = "linux")]
+    if let (volume, Some(name)) = (Path::new(container::ADMINISTERED), place.file_name())
+        && volume.is_dir()
+    {
+        return volume.join(name);
+    }
+    place
+}
+
+/// Public admission for this service alone. The device is ordinarily admitted
+/// after both processes start, so read the administrator's file on every decision.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn import_device(
+    service: Service,
+) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
+    record_file(&import_device_file(service))?
+        .map(|bytes| {
+            rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("installed import device"))
+        })
+        .transpose()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn set_import_device(
+    service: Service,
+    device: Option<&rtk_custodian::ingest::ImportDevice>,
+) -> Result<()> {
+    let path = import_device_file(service);
+    #[cfg(unix)]
+    use install::remove;
+    #[cfg(windows)]
+    use windows_install::remove;
+    let Some(device) = device else {
+        return remove(&path);
+    };
+    let bytes = rtk_codec::to_vec(device).map_err(crate::ops::domain)?;
+    #[cfg(unix)]
+    return install::replace(&path, &bytes, 0o644, 0);
+    #[cfg(windows)]
+    windows_install::replace(&path, &bytes, windows_install::PUBLIC)
+}
+
 /// What the person's recovery code says their backups are sealed to, as the administrator gave it
 /// for `service` (§7.9). Nothing here knows the signer in force: the administrator vouches for it,
 /// and the daemon checks it.
@@ -400,6 +602,57 @@ pub(crate) fn backup_key(
     configuration(service, "backup-key")?
         .map(|bytes| rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("backup key")))
         .transpose()
+}
+
+/// What an installer keeps of a broker file: the broker's pins, and the trust in its log where the
+/// file is the connection file that the broker's operator hands out. Such a file names both.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn given_broker(
+    bytes: Vec<u8>,
+    service: Service,
+    supplying_log: bool,
+    held: impl FnOnce(&Path) -> Result<Option<Vec<u8>>>,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let Some(connection) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| rtk_sdk::provision::Connection::from_toml(text).ok())
+    else {
+        crate::endpoint::decode_remote_provision(&bytes)?;
+        if !supplying_log && held(&service.configured("kt-trust", "rce"))?.is_none() {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Process,
+                "installing a separate broker pin without supplied or retained trust in its key log"
+            );
+            let name = service.name();
+            eprintln!(
+                "rtkd: warning: {name} has no key log pin for this broker. Introductions and independent device checks need --kt-trust {name}=FILE or --broker {name}=connection.toml."
+            );
+        }
+        return Ok((bytes, None));
+    };
+    Ok((
+        rtk_codec::to_vec(&connection.broker).map_err(crate::ops::domain)?,
+        Some(rtk_codec::to_vec(&connection.kt).map_err(crate::ops::domain)?),
+    ))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+fn not_installed_yet() -> Error {
+    Error::refused(
+        rtk_types::Outcome::NotFound,
+        "install this service first, then pair it with a custodian on another machine",
+    )
 }
 
 /// What an installer keeps of the text `rtkd recovery backup-key` printed, after it told the
@@ -424,7 +677,8 @@ fn given_backup_key(printed: &[u8]) -> Result<Vec<u8>> {
 /// What generated units need to know.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SystemInstallRequest {
-    /// The absolute path the units run.
+    /// The absolute path of the installed program. Each service's units run the link to it in the
+    /// directory of that service beside it ([`Service::program`]).
     pub executable: PathBuf,
     /// The installed services; the endpoint is always one.
     pub services: BTreeSet<Service>,
@@ -439,6 +693,8 @@ pub struct SystemInstallRequest {
 pub struct InstallFile {
     pub relative_path: PathBuf,
     pub text: String,
+    /// The one service it is for.
+    pub service: Option<Service>,
 }
 /// The generated text: units, accounts and directories relative to `/etc`, launchd's definitions
 /// relative to `/Library`, or rc.d's scripts relative to `/usr/local/etc/rc.d`.
@@ -497,6 +753,12 @@ fn credential_line(name: &str, service: Service) -> String {
     )
 }
 
+/// The program that the units of `service` run, beside the installed `executable`.
+fn program(executable: &str, service: Service) -> String {
+    let (directory, name) = executable.rsplit_once('/').unwrap_or(("", executable));
+    format!("{directory}/{}/{name}", service.name())
+}
+
 /// The executable's path, once `request` is one that can be installed.
 fn checked(request: &SystemInstallRequest) -> Result<&str> {
     let executable = request
@@ -534,20 +796,22 @@ impl SystemInstall {
     /// What this platform's service manager reads.
     pub fn native(request: &SystemInstallRequest) -> Result<Self> {
         if cfg!(target_os = "macos") {
-            Self::launchd(request)
+            Self::launchd(request, cfg!(signed_services))
         } else if cfg!(target_os = "freebsd") {
             Self::rcd(request)
         } else {
             Self::systemd(request)
         }
     }
-    pub fn launchd(request: &SystemInstallRequest) -> Result<Self> {
+    /// `sandboxed`: whether this build carries the signed programs that start each service in the
+    /// App Sandbox.
+    pub fn launchd(request: &SystemInstallRequest, sandboxed: bool) -> Result<Self> {
         let executable = checked(request)?;
         if request.cells {
             return Err(Error::absent("a veiled cell needs Linux"));
         }
         Ok(Self {
-            files: launchd::definitions(executable, &request.services, request.launcher),
+            files: launchd::definitions(executable, &request.services, request.launcher, sandboxed),
         })
     }
     pub fn rcd(request: &SystemInstallRequest) -> Result<Self> {
@@ -567,41 +831,36 @@ impl SystemInstall {
             if request.cells { CELLS } else { NO_CELLS },
         ]
         .concat();
-        let mut users =
-            format!("u {CUSTODIAN_USER} - \"Ratatoskr custodian\" /var/lib/{CUSTODIAN_USER}\n");
-        let mut directories =
-            format!("d /var/lib/{CUSTODIAN_USER} 0700 {CUSTODIAN_USER} {CUSTODIAN_USER} -\n");
-        if request.cells {
-            // Most distributions make it; whoever is in it may open `/dev/kvm`.
-            users.push_str("g kvm -\n");
-        }
         for service in &request.services {
             let (name, user) = (service.name(), service.user());
             let account = service.custody_account();
-            if account != CUSTODIAN_USER {
-                users.push_str(&format!(
-                    "u {account} - \"Ratatoskr gateway custodian\" /var/lib/{account}\n"
-                ));
-                directories.push_str(&format!(
-                    "d /var/lib/{account} 0700 {account} {account} -\n"
-                ));
+            let program = program(executable, *service);
+            let mut users = format!(
+                "u {account} - \"Ratatoskr custodian of {name}\" /var/lib/{account}\nu {user} - \"Ratatoskr {name}\" /var/lib/{user}\n"
+            );
+            if request.cells {
+                // Most distributions make it; whoever is in it may open `/dev/kvm`.
+                users.push_str("g kvm -\n");
             }
-            users.push_str(&format!(
-                "u {user} - \"Ratatoskr {name}\" /var/lib/{user}\n"
-            ));
+            files.push(InstallFile {
+                relative_path: format!("sysusers.d/ratatoskr-{name}.conf").into(),
+                text: users,
+                service: Some(*service),
+            });
             files.push(InstallFile {
                 relative_path: Path::new("systemd/system").join(service.custodian_unit()),
                 text: Unit {
                     description: format!("custodian of the {name} service"),
                     dependencies: String::new(),
-                    user: account,
-                    command: format!("{executable} custodian --service {name}"),
-                    state: format!("{account}/{name}"),
-                    runtime: format!("{account}/{name}"),
+                    user: &account,
+                    command: format!("{program} custodian --service {name}"),
+                    state: account.clone(),
+                    runtime: account.clone(),
                     credentials: credential_line("link", *service),
                     hardening: &custodian_hardening,
                 }
                 .text(),
+                service: Some(*service),
             });
             let custodian = service.custodian_unit();
             files.push(InstallFile {
@@ -611,10 +870,10 @@ impl SystemInstall {
                     dependencies: format!("Requires={custodian}\nAfter={custodian}\n"),
                     user: &user,
                     command: match service {
-                        Service::Endpoint => format!("{executable} run --service"),
-                        Service::Gateway => format!("{executable} gateway-service"),
+                        Service::Endpoint => format!("{program} run --service"),
+                        Service::Gateway => format!("{program} gateway-service"),
                         Service::Bridge(platform) => {
-                            format!("{executable} bridge {} --service", platform.as_str())
+                            format!("{program} bridge {} --service", platform.as_str())
                         }
                     },
                     state: user.clone(),
@@ -627,6 +886,7 @@ impl SystemInstall {
                     hardening: "",
                 }
                 .text(),
+                service: Some(*service),
             });
         }
         files.push(InstallFile {
@@ -634,14 +894,7 @@ impl SystemInstall {
             text: format!(
                 "[Unit]\nDescription=Ratatoskr starter of the agents that messages wake\nConditionPathExists={executable}\nStartLimitIntervalSec=0\n\n[Service]\nExecStart={executable} agent-starter\nRestart=always\nRestartSec=2s\nTimeoutStopSec=20s\n\n[Install]\nWantedBy=default.target\n"
             ),
-        });
-        files.push(InstallFile {
-            relative_path: "sysusers.d/ratatoskr.conf".into(),
-            text: users,
-        });
-        files.push(InstallFile {
-            relative_path: "tmpfiles.d/ratatoskr.conf".into(),
-            text: directories,
+            service: None,
         });
         Ok(Self { files })
     }

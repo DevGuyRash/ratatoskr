@@ -374,6 +374,18 @@ async fn directory(env: Env) {
 }
 
 async fn card_limits(env: Env) {
+    // One answer is bounded, and a searcher reads on from its end.
+    let listed = rtk_broker::Directory::default();
+    for _ in 0..rtk_broker::DIRECTORY_BATCH + 3 {
+        let id = env.org.identity();
+        let card = principal_card(&id, 1, WakeTier::B, "reviewer");
+        listed.set(CardSubject::Principal(id.principal), Some(card));
+    }
+    let first = listed.search("review", 0);
+    let rest = listed.search("review", first.len());
+    assert_eq!((first.len(), rest.len()), (rtk_broker::DIRECTORY_BATCH, 3));
+    assert!(rest.iter().all(|card| !first.contains(card)));
+
     let other = Org::new(false);
     let broker = env
         .start(Start {
@@ -735,6 +747,24 @@ async fn principal_probation(env: Env) {
                 .await
         ),
         Outcome::PolicyInputStale
+    );
+    // The audit log says when it began and when it ended.
+    let scope = rtk_proto::Scope::Principal(linked_id.principal);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let mut said = Vec::new();
+    for record in broker.running.audit_records(scope).await.unwrap() {
+        said.push(chain.apply(&record, &broker.key).unwrap().kind);
+    }
+    use rtk_retention::audit::AuditKind;
+    said.retain(|kind| {
+        matches!(
+            kind,
+            AuditKind::ProbationStarted | AuditKind::ProbationEnded
+        )
+    });
+    assert_eq!(
+        said,
+        [AuditKind::ProbationStarted, AuditKind::ProbationEnded]
     );
     linked.close().await;
     issuer.close().await;
@@ -1484,6 +1514,15 @@ async fn operator_statement(env: Env) {
     let expected = operator();
     assert_eq!(statement.at_rest_encryption, expected.at_rest_encryption);
     assert_eq!(statement.backup_retention_ms, Some(30 * 86_400_000));
+    for fact in [
+        "14 days",
+        "28 days",
+        "7 days",
+        "24 hours",
+        "file associations for up to 30 days after removal",
+    ] {
+        assert!(statement.delivery_record_retention.contains(fact));
+    }
     assert_eq!(statement.client_ip_retention, expected.client_ip_retention);
     assert_eq!(
         statement.join_request_retention,
@@ -1627,6 +1666,29 @@ async fn statement_inclusion(env: Env) {
             rtk_kt::verify_consistency(&old, head, &reply.body).unwrap();
         }
         previous = Some(head.clone());
+        // A monitor that saw only the first terms reads what was said since, with proofs (§3.8).
+        let reply = https
+            .request(
+                "GET",
+                "/v1/operator-statement/earlier?after=0",
+                Vec::new(),
+                &[],
+            )
+            .await;
+        assert_eq!(reply.status, 200);
+        let earlier: Vec<rtk_broker::OperatorEntry> = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(earlier.len() as u64, index.saturating_sub(1));
+        for entry in earlier {
+            let said = entry.statement.unwrap();
+            assert_eq!(said.statement.client_ip_retention, "9 days");
+            rtk_kt::verify_inclusion(
+                head,
+                entry.log_index,
+                &said.statement.digest().unwrap(),
+                &entry.inclusion_proof,
+            )
+            .unwrap();
+        }
         process.stop().await;
     }
     let operator = rtk_broker::config::BrokerConfig::load(&config)
@@ -1676,6 +1738,7 @@ async fn join_cap(env: Env) {
             clock: Some(clock.clone()),
             limits: rtk_broker::config::Limits {
                 space_mailbox: 2,
+                airlock_window_ms: DurationMs::from_days(21).as_millis(),
                 ..Default::default()
             },
             rates: RateLimits {
@@ -1757,6 +1820,13 @@ async fn join_cap(env: Env) {
     owner.close().await;
     requester.close().await;
     clock.advance(DurationMs::from_days(14));
+    let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
+    assert_eq!(
+        refused(&requester.call(&submit(4)).await),
+        Outcome::Overloaded
+    );
+    requester.close().await;
+    clock.advance(DurationMs::from_days(7));
     let mut requester = Client::connect(broker.addr, &env.ca, &requester_id).await;
     open_or_refusal::<Accepted>(&requester.call(&submit(4)).await)
         .expect("expired entries release live slots");

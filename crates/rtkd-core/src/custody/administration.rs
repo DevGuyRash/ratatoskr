@@ -1,13 +1,14 @@
 //! System custody backups (§7.9, §7.11, §17.5). Only the administrator's OS
-//! identity can pin the signer compared at admission or supply a restore key.
-//! Neither operation is a command on the endpoint's connection.
+//! identity can pin the signer compared at admission, supply a restore key or end the
+//! custodian for one with new keys (§7.7).
+//! No operation here is a command on the endpoint's connection.
 use super::{Calls, decode, encode, token_from_entropy};
 use crate::{
     Error, Result,
     service::{Installation, Service},
 };
 use rtk_crypto::{VerifyingKey, X25519Public};
-use rtk_custodian::protocol::IngestAnswer;
+use rtk_custodian::{backup::HeldSecret, protocol::IngestAnswer};
 use rtk_identity::{BackupKeyBinding, RecoveryKeyRotation};
 use rtk_ipc::AuthenticatedStream;
 use rtk_proto::{CustodyBackup, Signed};
@@ -20,12 +21,15 @@ use zeroize::Zeroizing;
 enum Request {
     Compare(Box<(VerifyingKey, Signed<BackupKeyBinding>)>),
     Restore(Box<CustodyBackup>),
+    /// Name what is held, and with `true` stop for a custodian with keys of its own (§7.7).
+    Succeed(bool),
 }
 
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Compared,
     Staged(X25519Public),
+    Held(Vec<HeldSecret>),
     Refused(Outcome),
 }
 
@@ -50,6 +54,12 @@ pub(super) struct Administered {
 }
 
 impl Administered {
+    /// What the installation says now: an administrator may have given the operator's account more
+    /// power since this custodian started.
+    pub fn agents_apart(&self) -> bool {
+        crate::service::Installation::load().is_ok_and(|installation| installation.agents_apart())
+    }
+
     fn read(&self) -> Result<Option<Pin>> {
         self.kept
             .read(SIGNER)?
@@ -132,7 +142,7 @@ pub(super) async fn serve(mut stream: AuthenticatedStream, calls: &Calls) -> Res
         let request: Request = decode(&stream.recv().await?)?;
         let seed = match request {
             Request::Restore(_) => Some(stream.recv_secret(32).await?),
-            Request::Compare(..) => None,
+            Request::Compare(..) | Request::Succeed(_) => None,
         };
         Ok::<_, Error>((request, seed))
     })
@@ -150,6 +160,11 @@ pub(super) async fn serve(mut stream: AuthenticatedStream, calls: &Calls) -> Res
                 Err(e) => Reply::Refused(e.outcome()),
             }
         }
+        (Request::Succeed(false), None) => Reply::Held(calls.custodian.held().await),
+        (Request::Succeed(true), None) => match calls.restores.succeed(&calls.custodian).await {
+            Ok(held) => Reply::Held(held),
+            Err(error) => Reply::Refused(error.outcome()),
+        },
         (Request::Restore(backup), Some(seed)) => {
             match calls.restores.adopt(&calls.custodian, *backup, seed).await {
                 IngestAnswer::Restored { custodian } => Reply::Staged(custodian),
@@ -171,7 +186,7 @@ pub(super) fn socket(service: Service) -> std::path::PathBuf {
 
 async fn ask(service: Service, request: Request, key: Option<&[u8]>) -> Result<Reply> {
     crate::second_device::require_root()?;
-    let installation = Installation::for_service()?;
+    let installation = Installation::for_service(service)?;
     installation.verify()?;
     let mut seed = Zeroizing::new([0; 32]);
     std::fs::File::open(crate::service::credential_file(service, "link"))?
@@ -212,6 +227,19 @@ pub(crate) async fn pin_recovery(
             "the custodian did not accept this device's backup signer",
         )),
         _ => Err(Error::malformed("backup signer response")),
+    }
+}
+
+/// What the installed custodian of `service` holds, and with `now` its end. See
+/// [`super::successor`].
+pub(super) async fn succeed_installed(service: Service, now: bool) -> Result<Vec<HeldSecret>> {
+    match ask(service, Request::Succeed(now), None).await? {
+        Reply::Held(held) => Ok(held),
+        Reply::Refused(outcome) => Err(Error::refused(
+            outcome,
+            "the installed custodian did not make room for a new one, and goes on as it was",
+        )),
+        _ => Err(Error::malformed("custody successor response")),
     }
 }
 

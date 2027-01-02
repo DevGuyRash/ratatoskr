@@ -92,6 +92,14 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     })
     .await;
     assert_eq!(joined, [pair]);
+    confirm_join(&s, &s.bob, pair).await;
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.bob.principal].into()
+    );
     // What the pair is, as its parties see it.
     let info = s.bob.endpoint.space_info(pair).await.unwrap();
     assert!(matches!(
@@ -102,11 +110,18 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(info.label, ConfidentialityLabel::Sealed);
     assert!(
         info.label_text
-            .contains("The bridge operator and slack read everything here."),
+            .contains("The bridge operator and Slack read everything here."),
         "{}",
         info.label_text
     );
     assert!(!info.label_text.to_lowercase().contains("direct"));
+    // The special words come beside what every sealed label says (PRD §3.5), not in its place.
+    for line in [
+        "Members declare that content in this space reaches:",
+        "Objects shared outside this space:",
+    ] {
+        assert!(info.label_text.contains(line), "{}", info.label_text);
+    }
     // Locked: no one else is admitted, and an unlinked user has no direct space to move to.
     assert_eq!(
         s.member
@@ -164,6 +179,17 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     })
     .await;
     writes_to_dan(&s, &pair_registration, "hello Dan").await;
+    // Everything said there names both readers, the counterpart's own words too, and nothing said
+    // in the mirrored space does.
+    for row in s.bob.endpoint.history(pair).await.unwrap() {
+        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
+        let told = view.conversation.expect("the pair's readers");
+        assert!(told.contains("bridge operator and Slack read"), "{told}");
+    }
+    for row in s.bob.endpoint.history(s.space).await.unwrap() {
+        let view = s.bob.endpoint.message_view(row.message).await.unwrap();
+        assert_eq!(view.conversation, None);
+    }
     let report = until(&s.member.endpoint, || async {
         let report = s.bridge.mirror_pass(&pair_registration).await.unwrap();
         (report.posted > 0).then_some(report)
@@ -244,7 +270,10 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let mut s = Scenario::new().await;
+    let decisions = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(decisions.clone()));
+    s.base.restart_bridge();
     let mirror = s.adopted().await;
     let mut readers = vec![mirror];
     for counterpart in [s.bob.principal, s.carol.principal] {
@@ -301,6 +330,19 @@ async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
             );
         }
     }
+    let mut choices = 0;
+    for record in decisions.take() {
+        use rtk_bridges::trace::{CHOICE, GATE, replay};
+        if matches!(record.machine.as_str(), CHOICE | GATE) {
+            assert!(record.digest_matches());
+            assert_eq!(
+                record.decision,
+                replay(&record, Default::default()).unwrap()
+            );
+            choices += usize::from(record.machine == CHOICE);
+        }
+    }
+    assert_eq!(choices, readers.len());
 }
 
 /// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.
@@ -1043,4 +1085,307 @@ async fn a_linked_user_with_an_enrolled_device_is_offered_a_direct_space_first()
         info.kind,
         rtk_sdk::SpaceKind::BridgedPair { linked_principal: Some(p), .. } if p == s.bob.principal
     ));
+}
+
+fn reopened(s: &Scenario) -> rtk_bridges::store::BridgeStore {
+    rtk_bridges::store::BridgeStore::new(
+        rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    )
+}
+
+#[test]
+fn a_linked_person_votes_even_outside_the_group_and_a_new_link_stops_the_decision() {
+    world::on_large_stack(linked_electorate);
+}
+
+async fn linked_electorate() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let registration = s.adopted().await;
+    world::link_bob(&s).await;
+    let started = s
+        .bridge
+        .start_talking(
+            &registration,
+            account_of("U-bob"),
+            s.alice.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            true,
+        )
+        .await
+        .unwrap();
+    let pair = started.space.unwrap();
+    let bridge = s.member.principal;
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (id, _, invitation) = until(&s.alice.endpoint, || async {
+        principal::pair_invitations(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, space, _)| *space == pair)
+    })
+    .await;
+    let answer = principal::answer_pair(&s.alice.endpoint, &s.a, s.space, id, invitation)
+        .await
+        .unwrap();
+    assert!(matches!(answer, PairAnswer::Offered(_)));
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.handled > 0 && report.waiting.is_empty()).then_some(())
+    })
+    .await;
+    until(&s.alice.endpoint, || async {
+        let joined = principal::accept_pair_welcomes(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap();
+        joined.contains(&pair).then_some(())
+    })
+    .await;
+    confirm_join(&s, &s.alice, pair).await;
+    let members = s.member.endpoint.space_info(pair).await.unwrap().members;
+    assert_eq!(members, [bridge, s.alice.principal].into());
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.alice.principal, s.bob.principal].into()
+    );
+    assert!(!s.bob.endpoint.spaces().await.unwrap().contains(&pair));
+    // Discard the first code at the platform so the second ceremony uses its own.
+    s.fake.seen.lock().unwrap().clear();
+    world::link_bob(&s).await;
+    assert_eq!(
+        reopened(&s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+}
+
+#[test]
+fn a_dedicated_pair_uses_the_attachment_only_to_exchange_the_invitation_and_welcome() {
+    world::on_large_stack(dedicated);
+}
+
+async fn dedicated() {
+    use rtk_sdk::{BrokerClient, pair_service::PairService};
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new().await;
+    s.adopted().await;
+    for home in [&s.m, &s.b, &s.c] {
+        home.register_endpoint_state().await.unwrap();
+    }
+    let service = deployment::Deployment::with_key(s.world.pki.clock.clone(), [62; 32]).await;
+    service.register(&s.member).await;
+    service.register(&s.bob).await;
+    let home = s
+        .world
+        .pki
+        .connection(s.world.broker.local_addr(), s.world.ca.cert_der().to_vec())
+        .broker;
+    let mut destination = s
+        .world
+        .pki
+        .connection(service.broker.local_addr(), service.ca.cert_der().to_vec())
+        .broker;
+    destination.broker = service.pki.broker.verifying_key();
+    let certificate = s
+        .member
+        .endpoint
+        .identity()
+        .await
+        .unwrap()
+        .certificate
+        .statement;
+    let pin = PairService {
+        enrollment: None,
+        successors: [rtk_proto::BrokerId::from_bytes([68; 32])].into(),
+        home: home.broker,
+        service: destination,
+        pair: dan()
+            .pair_kind(&certificate, None, s.bob.principal)
+            .unwrap(),
+    };
+    let mut confused = pin.clone();
+    confused.service = home.clone();
+    assert_eq!(
+        s.member
+            .endpoint
+            .provision_pair(home.clone(), confused)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    s.member
+        .endpoint
+        .provision_pair(home.clone(), pin.clone())
+        .await
+        .unwrap();
+    let mut reserved = None;
+    for boundary in [
+        "bridge.pair.before_creation",
+        "bridge.pair.before_registration",
+        "bridge.pair.after_registration",
+    ] {
+        let attachment = s.adopted().await;
+        rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);
+        let interrupted = s
+            .bridge
+            .start_talking(
+                &attachment,
+                dan(),
+                s.bob.principal,
+                s.world.pki.template(SpaceTemplate::Team),
+                false,
+            )
+            .await;
+        rtk_env::failpoints::remove(boundary);
+        assert_eq!(interrupted.unwrap_err().outcome(), Outcome::Failed);
+        s.base.reopen_parties().await;
+        let routes = s.member.endpoint.succession_routes().await.unwrap();
+        if boundary == "bridge.pair.before_creation" {
+            assert!(routes.is_empty());
+        } else {
+            assert_eq!(routes.len(), 1);
+            assert_eq!(*reserved.get_or_insert(routes[0]), routes[0]);
+        }
+    }
+    let connect = async {
+        let pair = until(&s.member.endpoint, || async {
+            s.member
+                .endpoint
+                .succession_routes()
+                .await
+                .unwrap()
+                .first()
+                .copied()
+        })
+        .await;
+        let client = std::sync::Arc::new(BrokerClient::start_successor(
+            s.member.endpoint.clone(),
+            service.connector(),
+            pair,
+        ));
+        s.pair_sessions.lock().await.insert(pair, client.clone());
+        client
+    };
+    let ((id, pair, invitation), server) = tokio::join!(started(&s, dan()), connect);
+    assert_eq!(Some(pair), reserved);
+    assert_eq!(
+        invitation.statement.sequencer,
+        Some(rtk_proto::BrokerId::from_key(&pin.service.broker))
+    );
+    assert!(
+        s.bob
+            .endpoint
+            .consider_invitation(invitation.clone())
+            .await
+            .is_err()
+    );
+    s.bob
+        .endpoint
+        .provision_pair(home.clone(), pin.clone())
+        .await
+        .unwrap();
+    let offer = consent(&s.bob, invitation).await;
+    principal::send_pair_offer(&s.bob.endpoint, &s.b, s.space, id, pair, offer)
+        .await
+        .unwrap();
+    assert_eq!(settles(&s).await, []);
+    is_in(&s, &s.bob, pair).await;
+    let counterpart =
+        BrokerClient::start_successor(s.bob.endpoint.clone(), service.connector(), pair);
+    counterpart.connected(sdk::WAIT).await.unwrap();
+    counterpart.refresh_authority().await.unwrap();
+    for endpoint in [&s.member.endpoint, &s.bob.endpoint] {
+        assert_eq!(
+            endpoint.sequencer_key(pair).await.unwrap(),
+            pin.service.broker
+        );
+        assert_eq!(endpoint.sequencer_key(s.space).await.unwrap(), home.broker);
+        assert!(
+            !endpoint
+                .device_state()
+                .await
+                .unwrap()
+                .statement
+                .epochs
+                .iter()
+                .any(|(id, _)| *id == pair)
+        );
+    }
+    assert_eq!(
+        s.member.endpoint.sequencer_key(s.carrier).await.unwrap(),
+        home.broker
+    );
+    let registration = s.bridge.registration(id).await.unwrap();
+    writes_to_dan(&s, &registration, "only the pair").await;
+    until(&s.member.endpoint, || async {
+        (s.bridge.mirror_pass(&registration).await.unwrap().posted == 1).then_some(())
+    })
+    .await;
+    let reply = s
+        .slack_event("ev-reply", "U-dan", "U-dan", "ts-reply", "back to Bob")
+        .await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(reply), &NoFiles, &*s.m)
+        .await
+        .unwrap();
+    until(&s.bob.endpoint, || async {
+        s.bob
+            .endpoint
+            .history(pair)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.kind == rtk_types::Kind::External)
+            .then_some(())
+    })
+    .await;
+    assert!(s.fake.seen.lock().unwrap().iter().any(|seen| {
+        serde_json::from_slice::<serde_json::Value>(&seen.body)
+            .is_ok_and(|post| post["text"] == "only the pair" && post["channel"] == "U-dan")
+    }));
+    counterpart.close().await;
+    s.pair_sessions.lock().await.remove(&pair);
+    let _ = server.stop().await;
+}
+
+async fn confirm_join(s: &Scenario, member: &sdk::Member, pair: rtk_types::SpaceId) {
+    // A sequenced Welcome alone gives the bridge no evidence of its consumption.
+    assert_eq!(
+        reopened(s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    principal::serve_pairs(
+        &member.endpoint,
+        s.client_of(member),
+        &s.attacher_store,
+        s.space,
+        s.member.principal,
+    )
+    .await
+    .unwrap();
+    let registration = s.bridge.registration(s.id).await.unwrap();
+    until(&s.member.endpoint, || async {
+        s.bridge.serve_dialogue(&registration).await.unwrap();
+        s.store.pair_voters(&s.member.endpoint, pair).await.ok()
+    })
+    .await;
 }

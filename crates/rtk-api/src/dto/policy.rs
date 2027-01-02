@@ -12,6 +12,22 @@ pub enum CryptoProfile {
     Standard,
     LongTermConfidential,
 }
+impl From<CryptoProfile> for rtk_types::CryptoProfile {
+    fn from(profile: CryptoProfile) -> Self {
+        match profile {
+            CryptoProfile::Standard => Self::Standard,
+            CryptoProfile::LongTermConfidential => Self::LongTermConfidential,
+        }
+    }
+}
+impl From<rtk_types::CryptoProfile> for CryptoProfile {
+    fn from(profile: rtk_types::CryptoProfile) -> Self {
+        match profile {
+            rtk_types::CryptoProfile::Standard => Self::Standard,
+            rtk_types::CryptoProfile::LongTermConfidential => Self::LongTermConfidential,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum HistoryPolicy {
@@ -56,6 +72,10 @@ pub enum BurnTriggerKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EnvelopeRequest {
+    /// Preview or irreversibly apply the time default to existing chat messages.
+    /// Omit for future messages only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_messages: Option<ExistingMessages>,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<Generation>")]
@@ -65,11 +85,21 @@ pub struct EnvelopeRequest {
     pub allowed_triggers: Vec<BurnTriggerKind>,
     #[schemars(with = "Option<Via<BurnTrigger>>")]
     pub default_burn: Option<BurnTrigger>,
+    /// Reduce covered tombstones after all members sign. The authority journal
+    /// still retains the deleted headers without their text for recovery.
     pub compact_tombstones: bool,
     pub force_mls_update: bool,
     pub reporting: bool,
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub auditor: Option<PrincipalId>,
+}
+
+/// Applying a shorter timer to existing messages cannot be undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExistingMessages {
+    Preview,
+    ConfirmIrreversible,
 }
 
 /// Choose what everything sealed for a space is padded to (PRD §5).
@@ -220,6 +250,7 @@ pub struct ExtensionRuntimeEvidence {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum SuccessorAction {
+    Prepare,
     Sign,
     Verify,
     Publish,

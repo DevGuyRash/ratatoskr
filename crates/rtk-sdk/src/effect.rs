@@ -34,6 +34,7 @@ use rtk_delivery::{
     LookupResult, ReconcilerDecision, RecoveryAction, SignerBinding, classify_operation,
 };
 use rtk_net::{Destination, HttpRequest, Limits, Network, SendProgress};
+use rtk_proto::custody::bound_target;
 use rtk_proto::{
     ApprovalDigest, AttemptEvent, AttemptRecord, ControlPayload, DisclosedObject, DisclosureIntent,
     DisclosurePath, EvidenceEvent, ExtKey, LedgerId, OutcomeRecord, OutcomeStatus, Payload,
@@ -56,7 +57,9 @@ use crate::store::kind;
 
 pub(crate) mod replay;
 mod settlement;
+pub(crate) mod steps;
 pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
+pub(crate) mod source;
 pub use settlement::Shown;
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
@@ -179,6 +182,7 @@ impl EffectPermit {
             class: self.class,
             attempt_id: self.attempt,
             ext_key: self.ext_key,
+            claim_generation: Some(self.claim_generation),
         }
     }
 }
@@ -210,6 +214,26 @@ pub trait ExternalSystem: Send + Sync {
     /// The disclosure the call makes, when it is one.
     fn disclosure(&self) -> Option<Disclosure> {
         None
+    }
+    /// Freeze a webhook body using the first ledger reference, before signing the intent.
+    fn webhook_evidence(
+        &self,
+        _ledger: LedgerId,
+        _args: &[u8],
+    ) -> Result<Option<rtk_proto::WebhookEvidence>> {
+        Ok(None)
+    }
+    /// The exact use of a secret the call will make, by the digest its custodian computes
+    /// ([`crate::secret_driver::bound::uses`]). The attempt commits to it before the call, and the
+    /// custodian admits no other use under that attempt (§7.11 step 4). `ledger` is the disclosure
+    /// this attempt is to make.
+    fn uses(
+        &self,
+        _ledger: Option<LedgerId>,
+        _op: &str,
+        _args: &[u8],
+    ) -> impl Future<Output = Option<[u8; 32]>> + Send {
+        async { None }
     }
     /// Signed lookup prefix for a public extension result that the daemon must finish
     /// even after the invocation ends (§16.4). Other adapters own their own completion.
@@ -439,6 +463,14 @@ struct AttemptLog {
     approvals: BTreeSet<ApprovalDigest>,
     record_acked: bool,
     record_position: Option<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<rtk_crypto::Signature>,
+    /// The target the attempt's commitment names: the custodian opens it (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    /// The exact use of a secret the current attempt committed to with that target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uses: Option<[u8; 32]>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -461,6 +493,9 @@ struct AttemptLog {
     /// past attempt's key to a new lookup service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<settlement::ExtensionLookup>,
+    /// The extension whose call this is (§16.2c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    made_by: Option<rtk_proto::ExtensionOrigin>,
     /// The result message.
     result: Option<OutboxId>,
     /// First attempt under this key, including an earlier holder's (§10.2).
@@ -503,6 +538,7 @@ impl AttemptLog {
 /// Runs E2/E3 effects journal-first (§10.3).
 pub struct EffectRunner {
     endpoint: Endpoint,
+    pub(crate) made_by: Option<rtk_proto::ExtensionOrigin>,
 }
 
 /// How long a claim's lease lasts once taken.
@@ -586,6 +622,7 @@ fn attempt_round(
     machine: &mut EffectMachine,
     for_attempt: Option<AttemptId>,
 ) -> Result<u64> {
+    let effect = machine.effect();
     // A decision can arrive both with its receipt and on a later replay,
     // after the signer lost authority. It advanced the key exactly once.
     let prefix = log_key(space, request);
@@ -598,7 +635,10 @@ fn attempt_round(
     );
     let mut epochs = Vec::new();
     for (_, record) in records {
-        if record.statement.resolution != Resolution::ConfirmedNotDone {
+        // A decision about one step says nothing of another.
+        if record.statement.resolution != Resolution::ConfirmedNotDone
+            || record.statement.effect_id != effect
+        {
             continue;
         }
         let device = record.statement.reconciler;
@@ -661,7 +701,7 @@ pub(crate) fn verify_local_permit(
         .ok_or_else(|| crate::store::missing("request record"))?;
     let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
     if request.op != op
-        || claim.device != permit.executor
+        || !claim.is_own(ctx)
         || claim.generation != permit.claim_generation
         || claim.expires() <= ctx.now
         || request.deadline <= ctx.now
@@ -672,8 +712,13 @@ pub(crate) fn verify_local_permit(
     let mut machine = EffectMachine::new(permit.effect, permit.request, classify_operation(None)?)?;
     attempt_round(ctx, permit.space, permit.request, &mut machine, None)?;
     if machine.external_key(&secret) != permit.ext_key
-        || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
-            != record.statement.args_commitment.0
+        || rtk_crypto::args_commitment(
+            &secret,
+            op,
+            args,
+            &bound_target(target, log.uses.as_ref()),
+            &permit.effect,
+        )? != record.statement.args_commitment.0
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -742,6 +787,45 @@ pub(crate) fn local_attempt_event(
         AttemptEvent::new(record, log.disclosure, log.approvals)?,
         position,
     ))
+}
+
+/// The journal's receipt for one attempt of this device, and what its commitment was made with.
+#[derive(Clone)]
+pub(crate) struct JournaledAttempt {
+    pub event: AttemptEvent,
+    pub position: u64,
+    pub commit: rtk_crypto::Signature,
+    pub epoch: u64,
+    pub target: String,
+    pub uses: Option<[u8; 32]>,
+}
+pub(crate) fn receipt_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<Option<JournaledAttempt>> {
+    let Some(log) = read_log(ctx, &log_key(space, request))? else {
+        return Ok(None);
+    };
+    let (Some(record), Some(position), Some(commit), Some(target)) =
+        (log.record, log.record_position, log.commit, log.target)
+    else {
+        return Ok(None);
+    };
+    if !log.record_acked || record.statement.attempt_id != attempt {
+        return Ok(None);
+    }
+    let mut machine = EffectMachine::new(log.effect, request, classify_operation(None)?)?;
+    let epoch = attempt_round(ctx, space, request, &mut machine, Some(attempt))?;
+    Ok(Some(JournaledAttempt {
+        event: AttemptEvent::new(record, log.disclosure, log.approvals)?,
+        position: position.0,
+        commit,
+        epoch,
+        target,
+        uses: log.uses,
+    }))
 }
 
 const EFFECT_RECEIPT: &str = "effect-receipt";
@@ -861,7 +945,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     {
         crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Outcome(outcome.clone()))?;
         let observed = &outcome.statement;
-        if observed.executor == ctx.inner.device
+        if crate::device_rotation::signed_here(ctx, observed.executor, outcome)?
             && observed.status == OutcomeStatus::Done
             && let Some(intent) = &log.disclosure
             && intent.statement.attempt_id == observed.attempt_id
@@ -958,7 +1042,10 @@ impl EffectRunner {
     }
     /// A runner for `endpoint`.
     pub fn new(endpoint: Endpoint) -> Self {
-        EffectRunner { endpoint }
+        EffectRunner {
+            endpoint,
+            made_by: None,
+        }
     }
 
     async fn lock(&self, space: SpaceId, request: RequestId) -> tokio::sync::OwnedMutexGuard<()> {
@@ -1016,19 +1103,23 @@ impl EffectRunner {
         thread: ThreadId,
         generation: Generation,
     ) -> Result<()> {
+        let made_by = self.made_by.clone();
         self.endpoint
             .run(move |ctx| {
                 let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
                 let claim = crate::request::require(ctx.tx, space, request)?
                     .claim
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-                if claim.device != ctx.inner.device || claim.generation != generation {
+                if !claim.is_own(ctx) || claim.generation != generation {
                     return Err(Outcome::Fenced.into());
                 }
                 let lease_expires = claim.expires();
                 let key = log_key(space, request);
                 let mut log = match read_log(ctx, &key)? {
                     Some(mut log) => {
+                        if made_by.is_some() {
+                            log.made_by = made_by;
+                        }
                         log.claim_generation = generation;
                         log.lease_expires = lease_expires;
                         log
@@ -1046,6 +1137,9 @@ impl EffectRunner {
                         approvals: BTreeSet::new(),
                         record_acked: false,
                         record_position: None,
+                        commit: None,
+                        target: None,
+                        uses: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
@@ -1055,6 +1149,7 @@ impl EffectRunner {
                         response: None,
                         answer_shown: false,
                         extension: None,
+                        made_by,
                         result: None,
                         key_started: None,
                         duplicates: 0,
@@ -1067,6 +1162,21 @@ impl EffectRunner {
                     .checked_add(1)
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
                 ctx.tx.put(kind::ATTEMPT, &key, &log)
+            })
+            .await
+    }
+
+    pub(crate) async fn never_left(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| {
+                let log = read_log(ctx, &log_key(space, request))?;
+                Ok(log.is_some_and(|log| {
+                    let last = log
+                        .record
+                        .as_ref()
+                        .map(|record| record.statement.attempt_id);
+                    last.is_some_and(|attempt| log.outcome.is_none() && log.never_left(attempt))
+                }))
             })
             .await
     }
@@ -1097,6 +1207,9 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 persist_log(ctx, &mut saved)?;
+                if saved.outcome_acked {
+                    source::queue(ctx, &saved)?;
+                }
                 Ok(saved.revision)
             })
             .await?;
@@ -1150,6 +1263,10 @@ impl EffectRunner {
     /// history-only import), its burn state under the retention gate, the automation pause, the
     /// claim fence and lease, the deadline, the restore and regression state.
     async fn checks(&self, held: &RequestRecord, log: &AttemptLog) -> Result<EffectChecks> {
+        self.checks_of(held, log.evidence_gap).await
+    }
+
+    async fn checks_of(&self, held: &RequestRecord, gap: bool) -> Result<EffectChecks> {
         let message = held.message();
         let request_id = held.request_id();
         let decided = self
@@ -1164,8 +1281,10 @@ impl EffectRunner {
                         .require(kind::SPACE, message.space.as_bytes(), "space record")?;
                 crate::receive::held(ctx.tx, message)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
+                let claims = crate::dispatch::still_claims(ctx, &record)?;
                 let authority = crate::dispatch::revalidate_execution(ctx, &record, message)?
                     .map(|_| ())
+                    .and(claims)
                     .and_then(|()| {
                         crate::coordination::execution_gate(ctx, message.space, request_id)
                             .map_err(|error| rtk_types::HasOutcome::outcome(&error))
@@ -1204,7 +1323,7 @@ impl EffectRunner {
             claim_generation: claim.generation,
             lease_expires: claim.expires(),
             deadline: held.deadline,
-            evidence_complete: !resync && !log.evidence_gap,
+            evidence_complete: !resync && !gap,
             broker_regressed: self.endpoint.broker_regressed(),
         })
     }
@@ -1214,8 +1333,9 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         event: EvidenceEvent,
+        approvals_through: Option<Seq>,
     ) -> Result<(JournalResult, Option<rtk_proto::AttemptAck>)> {
-        match client.append_evidence(space, event).await {
+        match client.append_checked(space, event, approvals_through).await {
             Ok(ack) => Ok((JournalResult::DurableApplied, Some(ack))),
             Err(SdkError::Outcome(Outcome::Fenced)) => Ok((JournalResult::Fenced, None)),
             Err(SdkError::Outcome(Outcome::JournalUnavailable)) => {
@@ -1356,6 +1476,9 @@ impl EffectRunner {
         resume: Option<&EffectPermit>,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
+        if self.endpoint.retired_destination(space).await?.is_some() {
+            return Err(Outcome::Fenced.into());
+        }
         if let Some(asked) = resume {
             let Some((current, settlement::Question::Open)) =
                 self.question(client, space, request).await?
@@ -1423,7 +1546,7 @@ impl EffectRunner {
         drop(replay);
         if complete {
             log.evidence_gap = false;
-            let mut records = self.attempt_copies(log.effect, true).await?;
+            let mut records = self.attempt_copies(log.effect, request, true).await?;
             if records.len() > 1 {
                 // A third holder may have no local log at all. Count earlier
                 // attempts before deciding whether to look up, finish or retry.
@@ -1541,41 +1664,55 @@ impl EffectRunner {
         let target = extension
             .as_ref()
             .map_or_else(|| system.target().to_owned(), |contract| contract.target());
+        // A copy outside the journal counts only for this exact operation (§10.3).
+        // Recompute its use with its own disclosure, even when another executor made it.
+        let mut copies = self.attempt_copies(log.effect, request, complete).await?;
+        if !complete && !copies.is_empty() {
+            let args = self.args(space, request).await?;
+            let mut matching = Vec::new();
+            for record in copies {
+                let uses = system
+                    .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                    .await;
+                let expected = rtk_crypto::args_commitment(
+                    &effect_key,
+                    &held.op,
+                    args.as_slice(),
+                    &*bound_target(&target, uses.as_ref()),
+                    &log.effect,
+                )?;
+                if record.statement.args_commitment.0 == expected {
+                    matching.push(record);
+                }
+            }
+            copies = matching;
+        }
         // Neither an older record of this device nor a resolution for an earlier attempt says
         // anything about what another device attempted since. A log with neither is recovered from
         // the known attempts below.
         if log.record.is_some() || !log.resolutions.is_empty() {
-            let args = self.args(space, request).await?;
-            let expected = rtk_crypto::args_commitment(
-                &effect_key,
-                &held.op,
-                args.as_slice(),
-                target.as_str(),
-                &log.effect,
-            )?;
-            let mut known = self.attempt_copies(log.effect, complete).await?;
-            // As below: a copy that is not in the journal counts only for this very operation.
-            known.retain(|record| complete || record.statement.args_commitment.0 == expected);
-            let mut held_log = log.clone();
-            log = self
+            (log, copies) = self
                 .endpoint
                 .run(move |ctx| {
-                    if take_over_latest(ctx, &mut held_log, &known)? {
-                        held_log.evidence_gap = !complete;
-                        persist_log(ctx, &mut held_log)?;
+                    if take_over_latest(ctx, &mut log, &copies)? {
+                        log.evidence_gap = !complete;
+                        persist_log(ctx, &mut log)?;
                     }
-                    Ok(held_log)
+                    Ok((log, copies))
                 })
                 .await?;
         }
         if let Some(record) = &log.record {
             let args = self.args(space, request).await?;
+            log.uses = system
+                .uses(record.statement.disclosure_ref, &held.op, args.as_slice())
+                .await;
             if record.statement.args_commitment.0
                 != rtk_crypto::args_commitment(
                     &effect_key,
                     &held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     &log.effect,
                 )?
             {
@@ -1629,6 +1766,7 @@ impl EffectRunner {
             extension,
             target: &target,
             retries: 0,
+            posted_webhook: false,
             artifact: None,
         };
 
@@ -1661,6 +1799,7 @@ impl EffectRunner {
                         log.response = None;
                         log.disclosure = None;
                         log.approvals.clear();
+                        log.commit = None;
                         log.record_acked = false;
                         log.outcome = None;
                         log.outcome_acked = false;
@@ -1705,7 +1844,7 @@ impl EffectRunner {
                     &signer,
                     &run.held.op,
                     args.as_slice(),
-                    target.as_str(),
+                    &*bound_target(&target, log.uses.as_ref()),
                     evidence_complete,
                     &run.effect_key,
                 )?;
@@ -1714,21 +1853,6 @@ impl EffectRunner {
 
             // Nothing journaled by this executor: another executor's sealed attempt copies, or no
             // evidence at all.
-            let mut copies = self.attempt_copies(log.effect, complete).await?;
-            if !complete {
-                // Copies are a fallback, not evidence of journal equivocation (§10.3).
-                // A member can sign arbitrary bytes, even while holding a claim. Only a
-                // commitment to this actual operation can inform recovery of its effect.
-                let args = self.args(space, request).await?;
-                let expected = rtk_crypto::args_commitment(
-                    &run.effect_key,
-                    &run.held.op,
-                    args.as_slice(),
-                    target.as_str(),
-                    &log.effect,
-                )?;
-                copies.retain(|record| record.statement.args_commitment.0 == expected);
-            }
             if !copies.is_empty() {
                 let copies = self
                     .endpoint
@@ -1752,6 +1876,13 @@ impl EffectRunner {
                 }
                 for record in &copies {
                     let signer = self.binding(record.statement.executor, record).await?;
+                    log.uses = system
+                        .uses(
+                            record.statement.disclosure_ref,
+                            &run.held.op,
+                            args.as_slice(),
+                        )
+                        .await;
                     // Only the authenticated complete replay can establish completeness.
                     action = machine.recover(
                         record.clone(),
@@ -1759,7 +1890,7 @@ impl EffectRunner {
                         &signer,
                         &run.held.op,
                         args.as_slice(),
-                        target.as_str(),
+                        &*bound_target(&target, log.uses.as_ref()),
                         complete,
                         &run.effect_key,
                     )?;
@@ -1865,7 +1996,7 @@ impl EffectRunner {
         log.answer_shown = false;
         self.save(log).await?;
         let dedup = event.dedup_key()?;
-        let (journaled, _) = self.append(client, log.space, event).await?;
+        let (journaled, _) = self.append(client, log.space, event, None).await?;
         let state = machine.journal_result(dedup, journaled)?;
         log.outcome_acked = true;
         self.save(log).await?;
@@ -1899,7 +2030,12 @@ impl EffectRunner {
             return Ok(());
         }
         match self
-            .append(client, log.space, EvidenceEvent::Outcome(outcome.clone()))
+            .append(
+                client,
+                log.space,
+                EvidenceEvent::Outcome(outcome.clone()),
+                None,
+            )
             .await?
             .0
         {
@@ -1955,6 +2091,7 @@ impl EffectRunner {
     async fn attempt_copies(
         &self,
         effect: EffectId,
+        request: RequestId,
         journal_only: bool,
     ) -> Result<Vec<Signed<AttemptRecord>>> {
         self.endpoint
@@ -1973,6 +2110,10 @@ impl EffectRunner {
                 );
                 let mut all = std::collections::BTreeMap::new();
                 for (key, copy) in copies {
+                    // Several carrier requests can share one §10.6 effect. Each has its own claim and outcome.
+                    if copy.statement.request_id != request {
+                        continue;
+                    }
                     copy.verify(
                         &crate::receive::verdict(crate::evidence::historical_signer(
                             ctx,
@@ -2002,7 +2143,7 @@ impl EffectRunner {
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
         let mut known: Vec<AttemptId> = self
-            .attempt_copies(effect, false)
+            .attempt_copies(effect, request, false)
             .await?
             .into_iter()
             .map(|record| record.statement.attempt_id)
@@ -2092,7 +2233,7 @@ impl EffectRunner {
     ) -> Result<bool> {
         let space = event.message.space;
         let effect = event.effect_id(request)?;
-        let known = self.attempt_copies(effect, false).await?;
+        let known = self.attempt_copies(effect, request, false).await?;
         self.endpoint
             .run(move |ctx| {
                 if crate::contradiction::lost(ctx.tx, space)? {
@@ -2113,9 +2254,7 @@ impl EffectRunner {
                         || held.result.is_some()
                         || held.header.statement.sender_device != ctx.inner.device
                         || crate::outbound::effect_id(ctx.tx, space, request)? != effect
-                        || held
-                            .claim
-                            .is_some_and(|claim| claim.device != ctx.inner.device)
+                        || held.claim.is_some_and(|claim| !claim.is_own(ctx))
                         || held.last_generation(ctx.tx)?.0 > 1
                         || (held.deadline > ctx.now
                             && held.claim.is_none_or(|claim| claim.expires() > ctx.now))
@@ -2228,53 +2367,58 @@ impl EffectRunner {
         }
         self.endpoint.message_trace(reference).await?;
         self.endpoint
-            .run(move |ctx| {
-                let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
-                let mut records = Vec::new();
-                let mut stored = ctx
-                    .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
-                // This device's own attempts stand under their space from the moment the journal
-                // took them, and under their effect once the journal was read again.
-                let own = ctx
-                    .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?;
-                for (key, record) in own {
-                    if record.statement.request_id == request
-                        && stored.iter().all(|(_, known)| *known != record)
-                    {
-                        stored.push((key, record));
-                    }
-                }
-                for (_, record) in stored {
-                    record
-                        .verify(
-                            &crate::receive::verdict(crate::evidence::historical_signer(
-                                ctx,
-                                record.statement.executor,
-                                &record,
-                            ))?
-                            .map_err(|_| crate::store::corrupt("attempt signer"))?,
-                        )
-                        .map_err(|_| crate::store::corrupt("attempt record"))?;
-                    if record.statement.request_id == request
-                        && record.statement.effect_id == effect
-                    {
-                        records.push(record);
-                    }
-                }
-                let mut positions = Vec::with_capacity(records.len());
-                for record in records {
-                    let position = ctx.tx.get::<Seq>(
-                        "attempt-position",
-                        &crate::evidence::outcome_key(space, record.statement.attempt_id),
-                    )?;
-                    positions.push((position, record));
-                }
-                positions.sort_by_key(|(position, _)| *position);
-                Ok(positions.into_iter().map(|(_, record)| record).collect())
-            })
+            .run(move |ctx| Self::attempt_records_in(ctx, space, request))
             .await
+    }
+
+    pub(crate) fn attempt_records_in(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<Vec<Signed<AttemptRecord>>> {
+        let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+        let mut records = Vec::new();
+        let mut stored = ctx
+            .tx
+            .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+        // This device's own attempts stand under their space from the moment the journal
+        // took them, and under their effect once the journal was read again.
+        let own = ctx
+            .tx
+            .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, space.as_bytes())?;
+        for (key, record) in own {
+            if record.statement.request_id == request
+                && stored.iter().all(|(_, known)| *known != record)
+            {
+                stored.push((key, record));
+            }
+        }
+        for (_, record) in stored {
+            record
+                .verify(
+                    &crate::receive::verdict(crate::evidence::historical_signer(
+                        ctx,
+                        record.statement.executor,
+                        &record,
+                    ))?
+                    .map_err(|_| crate::store::corrupt("attempt signer"))?,
+                )
+                .map_err(|_| crate::store::corrupt("attempt record"))?;
+            if record.statement.request_id == request && record.statement.effect_id == effect {
+                records.push(record);
+            }
+        }
+        records.extend(steps::attempts(ctx, space, request)?);
+        let mut positions = Vec::with_capacity(records.len());
+        for record in records {
+            let position = ctx.tx.get::<Seq>(
+                "attempt-position",
+                &crate::evidence::outcome_key(space, record.statement.attempt_id),
+            )?;
+            positions.push((position, record));
+        }
+        positions.sort_by_key(|(position, _)| *position);
+        Ok(positions.into_iter().map(|(_, record)| record).collect())
     }
 
     /// Authenticated outcome records paired with the request's attempt IDs.
@@ -2285,31 +2429,38 @@ impl EffectRunner {
     ) -> Result<Vec<Signed<OutcomeRecord>>> {
         let attempts = self.attempt_records(space, request).await?;
         self.endpoint
-            .run(move |ctx| {
-                let mut records = std::collections::BTreeMap::new();
-                for attempt in attempts {
-                    if let Some(record) = ctx.tx.get::<Signed<OutcomeRecord>>(
-                        crate::evidence::OUTCOME,
-                        &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
-                    )? {
-                        if record.statement.request_id != request
-                            || !record.statement.matches_attempt(&attempt.statement)
-                        {
-                            return Err(crate::store::corrupt("outcome record"));
-                        }
-                        record
-                            .verify(&crate::evidence::historical_signer(
-                                ctx,
-                                record.statement.executor,
-                                &record,
-                            )?)
-                            .map_err(|_| crate::store::corrupt("outcome record"))?;
-                        records.insert(record.statement.attempt_id, record);
-                    }
-                }
-                Ok(records.into_values().collect())
-            })
+            .run(move |ctx| Self::outcome_records_in(ctx, space, request, &attempts))
             .await
+    }
+
+    pub(crate) fn outcome_records_in(
+        ctx: &Ctx<'_>,
+        space: SpaceId,
+        request: RequestId,
+        attempts: &[Signed<AttemptRecord>],
+    ) -> Result<Vec<Signed<OutcomeRecord>>> {
+        let mut records = std::collections::BTreeMap::new();
+        for attempt in attempts {
+            if let Some(record) = ctx.tx.get::<Signed<OutcomeRecord>>(
+                crate::evidence::OUTCOME,
+                &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
+            )? {
+                if record.statement.request_id != request
+                    || !record.statement.matches_attempt(&attempt.statement)
+                {
+                    return Err(crate::store::corrupt("outcome record"));
+                }
+                record
+                    .verify(&crate::evidence::historical_signer(
+                        ctx,
+                        record.statement.executor,
+                        &record,
+                    )?)
+                    .map_err(|_| crate::store::corrupt("outcome record"))?;
+                records.insert(record.statement.attempt_id, record);
+            }
+        }
+        Ok(records.into_values().collect())
     }
 
     /// Possible and reported duplicates of this effect (§10.2 duplicate accounting).
@@ -2383,6 +2534,7 @@ impl EffectRunner {
                         ctx,
                         crate::ceremony::TypedDecision::ReconcileEvidenceGap(
                             crate::ceremony::GapResolution {
+                                destination: None,
                                 previous,
                                 space,
                                 request,
@@ -2428,9 +2580,20 @@ impl EffectRunner {
                 .await?
         };
         // What the journal can still tell comes first: a later attempt is another decision.
-        let _ = client.synchronize_evidence(decided.space).await;
+        if decided.destination.is_none() {
+            let _ = client.synchronize_evidence(decided.space).await;
+        }
         let _guard = self.lock(decided.space, decided.request).await;
-        let latest = self.latest_attempt(decided.space, decided.request).await?;
+        let latest = if let Some(destination) = decided.destination {
+            if self.endpoint.retired_destination(decided.space).await? != Some(destination)
+                || client.successor_space != self.endpoint.session_of(destination).await?
+            {
+                return Err(Outcome::Fenced.into());
+            }
+            decided.attempt
+        } else {
+            self.latest_attempt(decided.space, decided.request).await?
+        };
         let (note, ceremony) = self
             .endpoint
             .run_changed(move |ctx| {
@@ -2449,7 +2612,7 @@ impl EffectRunner {
                 let posture = crate::posture::signed(
                     ctx.tx,
                     &ctx.inner.trust,
-                    confirmation.statement.device,
+                    (pending.principal, confirmation.statement.device),
                     ctx.now,
                 )?
                 .ok_or(Outcome::SeparationRequired)?;
@@ -2466,6 +2629,7 @@ impl EffectRunner {
                 Ok(Ok((
                     note,
                     Box::new(rtk_proto::ReconciliationCeremony {
+                        destination: decided.destination,
                         posture: Some(rtk_codec::to_vec(&posture)?.into()),
                         previous: decided.previous,
                         created_at: pending.created_at,
@@ -2475,6 +2639,9 @@ impl EffectRunner {
                 )))
             })
             .await??;
+        if decided.destination.is_some() {
+            return self.confirm_original(client, decided, ceremony).await;
+        }
         self.settle(
             client,
             decided.space,
@@ -2498,16 +2665,18 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
-        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
+        let mut prior: Vec<Signed<AttemptRecord>> =
+            self.attempt_copies(effect, request, false).await?;
         prior.extend(
             self.held_log(space, request)
                 .await?
                 .and_then(|log| log.record),
         );
         self.endpoint
-            .run(move |ctx| {
-                Ok(latest_of(ctx, space, request, &prior)?
-                    .map(|record| record.statement.attempt_id))
+            .run(move |ctx| match latest_of(ctx, space, request, &prior)? {
+                Some(record) => Ok(Some(record.statement.attempt_id)),
+                // A request carried out in steps has none of its own.
+                None => steps::open(ctx, space, request),
             })
             .await
     }
@@ -2527,11 +2696,19 @@ impl EffectRunner {
     ) -> Result<()> {
         let held = self.request_record(space, request).await?;
         let me = self.endpoint.device();
+        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         let effect = self
             .endpoint
-            .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
+            .run(move |ctx| {
+                let step = steps::attempts(ctx, space, request)?
+                    .into_iter()
+                    .find(|record| record.statement.attempt_id == attempt_id);
+                match step {
+                    Some(record) => Ok(record.statement.effect_id),
+                    None => crate::outbound::effect_id(ctx.tx, space, request),
+                }
+            })
             .await?;
-        let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
         // The machine checks the record against the effect it resolves.
         let descriptor = self.endpoint.inner.registry.resolve(&held.op);
         let settings = self.endpoint.operational_defaults().await?;
@@ -2582,14 +2759,33 @@ impl EffectRunner {
             Err(error) => return Err(error),
         };
         machine.mark_evidence_gap(&key);
-        let event = machine.reconcile(
+        let binding = self.binding_of_self();
+        let sink = self.endpoint.inner.trace.get();
+        let observation = sink.map(|sink| {
+            let input = rtk_delivery::trace::Input::Reconcile {
+                machine: Box::new(machine.clone()),
+                record: Box::new(record.clone()),
+                binding: binding.clone(),
+            };
+            (sink, input)
+        });
+        let resolved = machine.reconcile(
             record.clone(),
-            &self.binding_of_self(),
+            &binding,
             ReconcilerDecision::Authorized,
             now,
-        )?;
+        );
+        if let Some((sink, input)) = observation {
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&resolved).unwrap_or_default(),
+                now,
+            ));
+        }
+        let event = resolved?;
         let dedup = event.dedup_key()?;
-        let (journaled, ack) = self.append(client, space, event).await?;
+        let (journaled, ack) = self.append(client, space, event, None).await?;
         machine.journal_result(dedup, journaled)?;
         let signature = ack
             .and_then(|ack| ack.reconciliation)
@@ -2658,6 +2854,9 @@ fn ordered_attempts<'a>(
     let mut ordered = Vec::new();
     for record in records {
         let attempt = &record.statement;
+        if attempt.request_id != request {
+            continue;
+        }
         let position: Option<Seq> = ctx.tx.get(
             "attempt-position",
             &crate::evidence::outcome_key(space, attempt.attempt_id),
@@ -2747,6 +2946,15 @@ fn needs_person(
     if crate::rejoin::resync_held(ctx.tx, space)? {
         return Ok(true);
     }
+    inconclusive_replay(ctx, space, request, attempt)
+}
+
+fn inconclusive_replay(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
     // A sealed copy is not the journal, nor is what an earlier replay showed: an attempt that the
     // journal just replayed does not hold shows that it lost some or was replaced.
     let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
@@ -2803,6 +3011,7 @@ fn contradicts(
         earlier.attempt_id == attempt
             || earlier.attempt_id == NO_ATTEMPT
             || earlier.resolution != Resolution::ConfirmedNotDone
+                && !steps::is_step(space, request, earlier.attempt_id, earlier.effect_id)
     }))
 }
 
@@ -2869,6 +3078,10 @@ fn check_confirmation_posture(
     confirmation: &rtk_proto::CeremonyConfirmation,
     signed: &Signed<crate::MemberPosture>,
 ) -> Result<()> {
+    if confirmation.channel != rtk_proto::CeremonyChannel::SeparateDevice {
+        let at = confirmation.confirmed_at;
+        return crate::ceremony::separated_by(ctx, principal, confirmation, at).map(drop);
+    }
     let posture = crate::posture::presented(
         ctx,
         signed,
@@ -2885,7 +3098,7 @@ pub(crate) fn apply_reconciliation(
     record: &Signed<ReconciliationRecord>,
 ) -> Result<()> {
     let reconciler = record.statement.reconciler;
-    let principal = crate::facts::principal_of(ctx.tx, reconciler)?
+    let principal = crate::facts::signed_by(ctx.tx, reconciler, record)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, reconciler, record)?;
     let held = space::load(ctx.tx, space)?;
@@ -2894,7 +3107,13 @@ pub(crate) fn apply_reconciliation(
     }
     let decision = &record.statement;
     if crate::request::load(ctx.tx, space, decision.request_id)?.is_some()
-        && decision.effect_id != crate::outbound::effect_id(ctx.tx, space, decision.request_id)?
+        && !steps::belongs(
+            ctx,
+            space,
+            decision.request_id,
+            decision.attempt_id,
+            decision.effect_id,
+        )?
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2938,12 +3157,19 @@ pub(crate) fn apply_reconciliation(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::coordination::reconciled(
-        ctx,
+    if !steps::is_step(
         space,
-        record.statement.request_id,
-        record.statement.resolution,
-    )?;
+        decision.request_id,
+        decision.attempt_id,
+        decision.effect_id,
+    ) {
+        crate::coordination::reconciled(
+            ctx,
+            space,
+            record.statement.request_id,
+            record.statement.resolution,
+        )?;
+    }
     replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
     crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
@@ -2963,26 +3189,29 @@ pub(crate) fn record_attempt(
 pub(crate) fn receive_attempt_copy(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    sender: DeviceId,
+    (principal, sender): (rtk_types::PrincipalId, DeviceId),
     attempt: &Signed<AttemptRecord>,
 ) -> Result<()> {
     let record = &attempt.statement;
     if record.executor != sender
-        || record.effect_id != crate::outbound::effect_id(ctx.tx, space, record.request_id)?
+        || !steps::belongs(
+            ctx,
+            space,
+            record.request_id,
+            record.attempt_id,
+            record.effect_id,
+        )?
     {
         return Ok(());
     }
     let Some(request) = crate::request::load(ctx.tx, space, record.request_id)? else {
         return Ok(());
     };
-    if !request
-        .claim
-        .is_some_and(|claim| claim.device == sender && claim.generation == record.claim_generation)
-    {
+    if !request.claim.is_some_and(|claim| {
+        claim.held_by(principal, sender) && claim.generation == record.claim_generation
+    }) {
         return Ok(());
     }
-    let principal = crate::facts::principal_of(ctx.tx, sender)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, sender, attempt)?;
     replay::changed(ctx.tx, space, record.request_id);
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
@@ -3132,7 +3361,7 @@ impl EffectRunner {
         retention: DurationMs,
         required: Option<AttemptId>,
     ) -> Result<bool> {
-        let records = self.attempt_copies(effect, true).await?;
+        let records = self.attempt_copies(effect, request, true).await?;
         self.endpoint
             .run(move |ctx| {
                 let closed = last_closed_position(ctx, space, request)?;
@@ -3173,7 +3402,6 @@ fn inherit_attempt_history(
     let own = log.record.as_ref();
     let newest = latest_of(ctx, log.space, log.request, records.iter().chain(own))?;
     let own_is_newest = own.is_some() && newest == own;
-    let me = ctx.inner.device;
     let mut sends = 0_u64;
     let mut others = 0_u64;
     let mut first = None;
@@ -3188,7 +3416,8 @@ fn inherit_attempt_history(
             let start = (seq, attempt.time);
             first = Some(first.map_or(start, |old| start.min(old)));
             sends += 1;
-            others += u64::from(attempt.executor != me);
+            let own = crate::device_rotation::signed_here(ctx, attempt.executor, record)?;
+            others += u64::from(!own);
         }
     }
     if class == EffectClass::E2
@@ -3221,6 +3450,7 @@ fn journaled_elsewhere(
     record: Signed<AttemptRecord>,
 ) -> Result<()> {
     let attempt = record.statement.attempt_id;
+    log.commit = None;
     log.record_position = ctx.tx.get(
         "attempt-position",
         &crate::evidence::outcome_key(log.space, attempt),
@@ -3339,6 +3569,7 @@ struct Run<'a, S> {
     target: &'a str,
     effect_key: EffectKey,
     retries: u32,
+    posted_webhook: bool,
     artifact: Option<ExternalResponse>,
 }
 
@@ -3426,14 +3657,15 @@ impl<S: ExternalSystem> Run<'_, S> {
         &self.runner.endpoint
     }
 
-    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<()> {
+    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<Option<Seq>> {
         let held = self.held.clone();
         let selected = log.approvals.clone();
         self.endpoint()
             .run(move |ctx| {
                 let record = space::load(ctx.tx, held.space)?;
                 let args = crate::request::args(ctx.tx, held.space, held.request_id())?;
-                crate::approval::recheck(ctx, &record, &held, &args, &selected)
+                crate::approval::recheck(ctx, &record, &held, &args, &selected)?;
+                Ok((!selected.is_empty()).then_some(record.cursor))
             })
             .await
     }
@@ -3500,7 +3732,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         let attempt_id =
             AttemptId::from_bytes(self.endpoint().run(|ctx| Ok(ctx.random::<16>())).await?);
         rtk_env::log::link(Some(request), Some(attempt_id), Some(message));
-        let disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
+        let mut disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes(
                 rtk_crypto::sha256(attempt_id.as_bytes())[..16]
                     .try_into()
@@ -3516,11 +3749,25 @@ impl<S: ExternalSystem> Run<'_, S> {
             time: now,
             expiry: disclosure.expiry,
         });
+        if let Some(intent) = &mut disclosure {
+            intent.webhook = self
+                .system
+                .webhook_evidence(intent.ledger_id, args.as_slice())?;
+        }
+        let uses = self
+            .system
+            .uses(
+                disclosure.as_ref().map(|d| d.ledger_id),
+                &self.held.op,
+                args.as_slice(),
+            )
+            .await;
+        let target = bound_target(self.target, uses.as_ref());
         let args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &target,
             &log.effect,
         )?);
         let record = AttemptRecord {
@@ -3546,10 +3793,20 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*target,
             &checks,
             now,
         )?;
+        let previous = log.record.clone();
+        let own = self
+            .endpoint()
+            .run(move |ctx| {
+                previous.map_or(Ok(false), |previous| {
+                    let executor = previous.statement.executor;
+                    crate::device_rotation::signed_here(ctx, executor, &previous)
+                })
+            })
+            .await?;
         if log.record_acked
             && log.record.as_ref().is_some_and(|previous| {
                 let previous = &previous.statement;
@@ -3557,10 +3814,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     && match machine.classification().class() {
                         // Another holder cannot exclude a POST, even on a miss.
                         // Only our own durable PB2 state proves we never started.
-                        EffectClass::E2 => {
-                            previous.executor != self.endpoint().device()
-                                || log.call_started == Some(previous.attempt_id)
-                        }
+                        EffectClass::E2 => !own || log.call_started == Some(previous.attempt_id),
                         EffectClass::E3 => {
                             machine.classification().stance() == E3Stance::AtLeastOnce
                         }
@@ -3581,6 +3835,9 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.record = Some(signed);
         log.disclosure = disclosure;
         log.approvals = approvals;
+        log.commit = None;
+        log.target = Some(self.target.to_owned());
+        log.uses = uses;
         log.record_acked = false;
         log.call_started = None;
         log.goes_on();
@@ -3615,7 +3872,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &self.effect_key,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             &checks,
             self.endpoint().now(),
         )?;
@@ -3631,7 +3888,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         event: EvidenceEvent,
     ) -> Result<RunStep> {
-        self.recheck_approvals(&log).await?;
         if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
             let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
@@ -3664,8 +3920,15 @@ impl<S: ExternalSystem> Run<'_, S> {
             .clone()
             .ok_or(SdkError::Invalid("journal without an attempt"))?;
         let dedup = event.dedup_key()?;
-        let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
+        // Capture the cursor in the very transaction that rechecks the approvals.
+        // A later cursor could include a withdrawal that this decision never saw.
+        let through = self.recheck_approvals(&log).await?;
+        let (journaled, position) = self
+            .runner
+            .append(self.client, log.space, event, through)
+            .await?;
         log.record_position = position.map(|ack| Seq(ack.position));
+        log.commit = position.and_then(|ack| ack.commit);
         machine.journal_result(dedup, journaled)?;
         // The commit point: the approvals the append carried are consumed with it.
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
@@ -3678,6 +3941,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
                     record_disclosure(ctx, intent)?;
+                    source::queue(ctx, &saved)?;
                 }
                 Ok(saved.revision)
             })
@@ -3757,6 +4021,35 @@ impl<S: ExternalSystem> Run<'_, S> {
                 ))
                 .await?;
         }
+        // A webhook executes in a private carrier. Give the original
+        // audience a signed declaration before calling out, without exposing
+        // the private space, request, target URL or execution evidence.
+        if let Some(signed) = &log.disclosure
+            && signed.statement.path == DisclosurePath::Webhook
+            && let DisclosedObject::Message(source) = signed.statement.object
+            && source.space != log.space
+        {
+            let mut declaration = signed.statement.clone();
+            declaration.space = source.space;
+            let declared = Signed::sign(declaration, self.endpoint().keys().signing())?;
+            let (thread, audience) = self
+                .endpoint()
+                .run(move |ctx| {
+                    let held = crate::receive::held(ctx.tx, source)?;
+                    Ok((held.header.statement.thread, held.header.statement.audience))
+                })
+                .await?;
+            let mut copy = Compose::new(
+                source.space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: DISCLOSURE_CONTROL.into(),
+                    body: rtk_codec::to_vec(&declared)?,
+                }),
+            );
+            copy.audience = audience;
+            self.endpoint().send(copy).await?;
+        }
         if let (Some(contract), Some(window)) = (&log.extension, window) {
             let mut copy = Compose::new(
                 log.space,
@@ -3806,6 +4099,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 let mut stored =
                     read_log(ctx, &key)?.ok_or_else(|| crate::store::missing("attempt log"))?;
                 let current = stored.record.as_ref().map(|r| r.statement.attempt_id);
+                if crate::succession::retired(ctx.tx, space)? {
+                    return Err(Outcome::Fenced.into());
+                }
                 if stored.revision != log.revision
                     || current != Some(attempt)
                     || stored.call_started == Some(attempt)
@@ -3825,6 +4121,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             // Leave the earlier send open to lookup, never infer absence.
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
         }
+        self.posted_webhook = log
+            .disclosure
+            .as_ref()
+            .is_some_and(|intent| intent.statement.webhook.is_some());
         let result = self
             .system
             .call(&permit, &self.held.op, args.as_slice())
@@ -3985,7 +4285,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             &signer,
             &self.held.op,
             args.as_slice(),
-            self.target,
+            &*bound_target(self.target, log.uses.as_ref()),
             evidence_complete,
             &self.effect_key,
         )?;
@@ -4055,7 +4355,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             .as_ref()
             .and_then(|response| response.status)
             .is_some_and(|status| (200..300).contains(&status));
-        if accepted || self.retries > AT_LEAST_ONCE_RETRIES {
+        if accepted || self.posted_webhook || self.retries > AT_LEAST_ONCE_RETRIES {
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                 log.evidence_gap,
             )));
@@ -4105,8 +4405,9 @@ impl<S: ExternalSystem> Run<'_, S> {
             LookupAnswer::NotFound => {
                 let evidence_complete =
                     !log.evidence_gap && !self.endpoint().resync_held(log.space).await?;
-                if machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
-                    == AttemptState::RetryReady
+                if !self.posted_webhook
+                    && machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
+                        == AttemptState::RetryReady
                 {
                     // The miss applies to the key we asked about. Only the
                     // new attempt takes a later round, if one was recorded.
@@ -4424,6 +4725,48 @@ fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux:
     Ok((!settled).then_some(answer))
 }
 
+/// Where the message with what `sender` says `attempt` was answered is held.
+/// By the sender's place in the space of the attempt.
+pub(crate) fn details_key(attempt: AttemptId, sender: DeviceId) -> Vec<u8> {
+    [&attempt.as_bytes()[..], &sender.as_bytes()[..]].concat()
+}
+
+/// How much of a late answer is shown with the effect.
+const LATE_ANSWER: usize = 4096;
+
+/// What another executor was answered to `attempt` and sent into the space, where the journal has
+/// no outcome of it (§10.4). A former holder's answer decides nothing here.
+fn late_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: Option<&Signed<AttemptRecord>>,
+) -> Result<Option<rtk_labels::ux::LateAnswer>> {
+    let Some(attempt) = attempt else {
+        return Ok(None);
+    };
+    if crate::device_rotation::signed_here(ctx, attempt.statement.executor, attempt)? {
+        return Ok(None);
+    }
+    let Some((told_at, response)) = settlement::sent_answer(ctx, space, attempt)? else {
+        return Ok(None);
+    };
+    let shown = &response.body[..response.body.len().min(LATE_ANSWER)];
+    // A cut through the last character leaves the rest readable.
+    let text = match std::str::from_utf8(shown) {
+        Ok(text) => Some(text),
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&shown[..error.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    Ok(Some(rtk_labels::ux::LateAnswer {
+        device: attempt.statement.executor,
+        told_at,
+        status: response.status,
+        text: text.filter(|text| !text.is_empty()).map(str::to_owned),
+    }))
+}
+
 /// Where this device's own attempt stands. A process killed between the call and its record
 /// leaves a journaled attempt without an outcome, and nothing else says so: such an attempt is
 /// unknown as soon as no run of this process holds the effect.
@@ -4563,230 +4906,256 @@ impl Endpoint {
         space: Option<SpaceId>,
         include_missing_results: bool,
     ) -> Result<rtk_labels::ux::UnknownAnswer> {
-        self.run(move |ctx| {
-            let me = ctx.principal()?;
-            let mut inbox = rtk_labels::ux::UnknownAnswer {
-                effects: Vec::new(),
-                in_progress: 0,
-                unplaced: 0,
-            };
-            let mut known: BTreeMap<RequestId, Vec<Signed<AttemptRecord>>> = BTreeMap::new();
-            for kind in [kind::ATTEMPT_COPY, crate::evidence::ATTEMPT] {
-                for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, &[])? {
-                    let held = known.entry(record.statement.request_id).or_default();
-                    if !held.contains(&record) {
-                        held.push(record);
-                    }
+        self.run(move |ctx| Self::effect_inbox_in(ctx, space, include_missing_results))
+            .await
+    }
+
+    pub(crate) fn effect_inbox_in(
+        ctx: &Ctx<'_>,
+        space: Option<SpaceId>,
+        include_missing_results: bool,
+    ) -> Result<rtk_labels::ux::UnknownAnswer> {
+        let me = ctx.principal()?;
+        let mut inbox = rtk_labels::ux::UnknownAnswer {
+            effects: Vec::new(),
+            in_progress: 0,
+            unplaced: 0,
+        };
+        let mut known: BTreeMap<RequestId, Vec<Signed<AttemptRecord>>> = BTreeMap::new();
+        for kind in [kind::ATTEMPT_COPY, crate::evidence::ATTEMPT] {
+            for (_, record) in ctx.tx.scan::<Signed<AttemptRecord>>(kind, &[])? {
+                let held = known.entry(record.statement.request_id).or_default();
+                if !held.contains(&record) {
+                    held.push(record);
                 }
             }
-            for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
-                let id = record.space;
-                if space.is_some_and(|only| only != id) {
+        }
+        for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
+            let id = record.space;
+            if space.is_some_and(|only| only != id) {
+                continue;
+            }
+            let may_reconcile = record.policy.holds_at(me, "reconcile", ctx.now);
+            // The attempt each local log speaks for. A log says nothing about a later attempt
+            // of another executor, which took the request over (§10.4).
+            let replayed = crate::evidence::complete(ctx, id)?;
+            let marked = crate::evidence::marked(ctx, id)?;
+            // A restore mark names the request even if the journal was
+            // later repaired or the attempt itself remains missing.
+            for request in &marked {
+                let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
+                    continue;
+                };
+                let records = known.get(request).map_or(&[][..], Vec::as_slice);
+                // The mark hides nothing this device was told, also about an attempt that
+                // the restored journal has lost.
+                let log = read_log(ctx, &log_key(id, *request))?;
+                let own = log.as_ref().and_then(|log| log.record.as_ref());
+                let latest = latest_of(ctx, id, *request, records.iter().chain(own))?;
+                let held_answer = match &log {
+                    Some(log) if latest.is_some() && latest == own => held_answer(ctx, log)?,
+                    _ => None,
+                };
+                let late_answer = late_answer(ctx, id, latest)?;
+                let attempt = latest.map(|r| &r.statement);
+                inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                    space: id,
+                    request: *request,
+                    operation: held.op,
+                    attempt: attempt.map(|r| r.attempt_id),
+                    effect_class: attempt.map(|r| r.effect_class),
+                    executor: attempt.map(|r| r.executor),
+                    attempted_at: attempt.map(|r| r.time),
+                    evidence_gap: true,
+                    call_started: None,
+                    held_answer,
+                    late_answer,
+                    may_reconcile,
+                });
+            }
+            let mut own = BTreeSet::new();
+            for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
+                if marked.contains(&log.request) {
                     continue;
                 }
-                let may_reconcile = record.policy.holds_at(me, "reconcile", ctx.now);
-                // The attempt each local log speaks for. A log says nothing about a later attempt
-                // of another executor, which took the request over (§10.4).
-                let replayed = crate::evidence::complete(ctx, id)?;
-                let marked = crate::evidence::marked(ctx, id)?;
-                // A restore mark names the request even if the journal was
-                // later repaired or the attempt itself remains missing.
-                for request in &marked {
-                    let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
-                        continue;
-                    };
-                    let records = known.get(request).map_or(&[][..], Vec::as_slice);
-                    // The mark hides nothing this device was told, also about an attempt that
-                    // the restored journal has lost.
-                    let log = read_log(ctx, &log_key(id, *request))?;
-                    let own = log.as_ref().and_then(|log| log.record.as_ref());
-                    let latest = latest_of(ctx, id, *request, records.iter().chain(own))?;
-                    let held_answer = match &log {
-                        Some(log) if latest.is_some() && latest == own => held_answer(ctx, log)?,
-                        _ => None,
-                    };
-                    let attempt = latest.map(|r| &r.statement);
-                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
-                        space: id,
-                        request: *request,
-                        operation: held.op,
-                        attempt: attempt.map(|r| r.attempt_id),
-                        effect_class: attempt.map(|r| r.effect_class),
-                        executor: attempt.map(|r| r.executor),
-                        attempted_at: attempt.map(|r| r.time),
-                        evidence_gap: true,
-                        call_started: None,
-                        held_answer,
-                        may_reconcile,
-                    });
-                }
-                let mut own = BTreeSet::new();
-                for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
-                    if marked.contains(&log.request) {
+                own.extend(
+                    log.record
+                        .as_ref()
+                        .map(|record| record.statement.attempt_id),
+                );
+                let running = ctx
+                    .inner
+                    .effect_locks
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&(id, log.request))
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|lock| lock.try_lock().is_err());
+                let gap = match local_standing(ctx, &log, running)? {
+                    Standing::Settled | Standing::Answered
+                        if include_missing_results
+                            && !running
+                            && log.extension.is_some()
+                            && settlement::can_queue_result(ctx, &log)?
+                            && log.record_acked
+                            && !log.evidence_gap
+                            && settlement::extension_status(ctx, &log)?.is_none()
+                            && crate::request::load(ctx.tx, id, log.request)?
+                                .is_some_and(|h| h.result.is_none() && !h.history_only) =>
+                    {
+                        false
+                    }
+                    Standing::Settled => continue,
+                    Standing::Running => {
+                        inbox.in_progress += 1;
                         continue;
                     }
-                    own.extend(
-                        log.record
-                            .as_ref()
-                            .map(|record| record.statement.attempt_id),
-                    );
-                    let running = ctx
-                        .inner
-                        .effect_locks
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .get(&(id, log.request))
-                        .and_then(Weak::upgrade)
-                        .is_some_and(|lock| lock.try_lock().is_err());
-                    let gap = match local_standing(ctx, &log, running)? {
-                        Standing::Settled | Standing::Answered
-                            if include_missing_results
-                                && !running
-                                && log.extension.is_some()
-                                && settlement::can_queue_result(ctx, &log)?
-                                && log.record_acked
-                                && !log.evidence_gap
-                                && settlement::extension_status(ctx, &log)?.is_none()
-                                && crate::request::load(ctx.tx, id, log.request)?
-                                    .is_some_and(|h| h.result.is_none() && !h.history_only) =>
+                    Standing::Unknown { gap } => gap,
+                    Standing::Answered if include_missing_results => continue,
+                    Standing::Answered => false,
+                };
+                let signed = log.record.as_ref();
+                let own_attempt = signed.map_or(Ok(false), |signed| {
+                    crate::device_rotation::signed_here(ctx, signed.statement.executor, signed)
+                })?;
+                let attempt = signed.map(|record| &record.statement);
+                inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                    space: id,
+                    request: log.request,
+                    operation: crate::request::load(ctx.tx, id, log.request)?
+                        .map_or_else(|| "a request no longer held here".into(), |held| held.op),
+                    attempt: attempt.map(|attempt| attempt.attempt_id),
+                    effect_class: attempt.map(|attempt| attempt.effect_class),
+                    executor: attempt.map(|attempt| attempt.executor),
+                    attempted_at: attempt.map(|attempt| attempt.time),
+                    evidence_gap: gap
+                        || (replayed && missing_attempt(ctx, id, log.request, log.effect)?)
+                        || match attempt {
+                            Some(attempt) => crate::evidence::omits(ctx, id, attempt.attempt_id)?,
+                            None => false,
+                        },
+                    call_started: attempt
+                        .filter(|_| own_attempt)
+                        .map(|attempt| log.call_started == Some(attempt.attempt_id)),
+                    held_answer: held_answer(ctx, &log)?,
+                    late_answer: late_answer(ctx, id, signed)?,
+                    may_reconcile,
+                });
+            }
+            if !record.policy.holds_at(me, "read", ctx.now) {
+                continue;
+            }
+            for (request, records) in &known {
+                if marked.contains(request) {
+                    continue;
+                }
+                let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
+                    continue;
+                };
+                let effect = crate::outbound::effect_id(ctx.tx, id, *request)?;
+                let of_effect = records
+                    .iter()
+                    .filter(|record| record.statement.effect_id == effect);
+                // No step takes the place of another, so each is a question of its own.
+                let steps = records.iter().filter(|record| {
+                    let attempt = &record.statement;
+                    held.op == steps::STEPPED
+                        && steps::is_step(id, *request, attempt.attempt_id, attempt.effect_id)
+                });
+                let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
+                let mut ordered = Vec::new();
+                let mut candidates = Vec::new();
+                for record in of_effect {
+                    let key = crate::evidence::outcome_key(id, record.statement.attempt_id);
+                    // The retry this endpoint just appended can be past the replay
+                    // head. Its acknowledged position still orders it after the
+                    // earlier attempt. A replay that reached and omitted it cannot.
+                    let attempt = record.statement.attempt_id;
+                    if ctx.tx.exists("attempt-position", &key)?
+                        && (!replayed
+                            || crate::evidence::holds(ctx, id, attempt)?
+                            || (own.contains(&attempt)
+                                && !crate::evidence::omits(ctx, id, attempt)?))
+                    {
+                        ordered.push(record);
+                    } else {
+                        candidates.push(record);
+                    }
+                }
+                candidates.extend(latest_of(ctx, id, *request, ordered)?);
+                candidates.extend(steps);
+                let settled = resolutions(ctx, id, *request)?;
+                for candidate in candidates {
+                    let attempt = &candidate.statement;
+                    if own.contains(&attempt.attempt_id) {
+                        continue;
+                    }
+                    verify_stored_attempt(ctx, candidate)?;
+                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(id, attempt.attempt_id),
+                    )?;
+                    // An executor's result and the time on a sealed copy cannot
+                    // resolve an attempt. Only its outcome or resolution can.
+                    if include_missing_results {
+                        if held.result.is_some()
+                            || held.history_only
+                            || attempt.effect_class != EffectClass::E2
                         {
-                            false
-                        }
-                        Standing::Settled => continue,
-                        Standing::Running => {
-                            inbox.in_progress += 1;
                             continue;
                         }
-                        Standing::Unknown { gap } => gap,
-                        Standing::Answered if include_missing_results => continue,
-                        Standing::Answered => false,
-                    };
-                    let attempt = log.record.as_ref().map(|record| &record.statement);
-                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
-                        space: id,
-                        request: log.request,
-                        operation: crate::request::load(ctx.tx, id, log.request)?
-                            .map_or_else(|| "a request no longer held here".into(), |held| held.op),
-                        attempt: attempt.map(|attempt| attempt.attempt_id),
-                        effect_class: attempt.map(|attempt| attempt.effect_class),
-                        executor: attempt.map(|attempt| attempt.executor),
-                        attempted_at: attempt.map(|attempt| attempt.time),
-                        evidence_gap: gap
-                            || (replayed && missing_attempt(ctx, id, log.request, log.effect)?)
-                            || match attempt {
-                                Some(attempt) => {
-                                    crate::evidence::omits(ctx, id, attempt.attempt_id)?
-                                }
-                                None => false,
-                            },
-                        call_started: attempt
-                            .filter(|attempt| attempt.executor == ctx.inner.device)
-                            .map(|attempt| log.call_started == Some(attempt.attempt_id)),
-                        held_answer: held_answer(ctx, &log)?,
-                        may_reconcile,
-                    });
-                }
-                if !record.policy.holds_at(me, "read", ctx.now) {
-                    continue;
-                }
-                for (request, records) in &known {
-                    if marked.contains(request) {
+                    } else if outcome
+                        .as_ref()
+                        .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+                        || settled
+                            .iter()
+                            .any(|resolution| resolution.attempt_id == attempt.attempt_id)
+                    {
                         continue;
                     }
-                    let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
-                        continue;
-                    };
-                    let effect = crate::outbound::effect_id(ctx.tx, id, *request)?;
-                    let of_effect = records
-                        .iter()
-                        .filter(|record| record.statement.effect_id == effect);
-                    let gap = replayed && missing_attempt(ctx, id, *request, effect)?;
-                    let mut ordered = Vec::new();
-                    let mut candidates = Vec::new();
-                    for record in of_effect {
-                        let key = crate::evidence::outcome_key(id, record.statement.attempt_id);
-                        // The retry this endpoint just appended can be past the replay
-                        // head. Its acknowledged position still orders it after the
-                        // earlier attempt. A replay that reached and omitted it cannot.
-                        let attempt = record.statement.attempt_id;
-                        if ctx.tx.exists("attempt-position", &key)?
-                            && (!replayed
-                                || crate::evidence::holds(ctx, id, attempt)?
-                                || (own.contains(&attempt)
-                                    && !crate::evidence::omits(ctx, id, attempt)?))
+                    if !gap
+                        && outcome.is_none()
+                        // Of its own steps this device knows whether they still go on.
+                        && if attempt.effect_id != effect
+                            && crate::device_rotation::signed_here(ctx, attempt.executor, candidate)?
                         {
-                            ordered.push(record);
+                            steps::under_way(ctx, attempt.attempt_id)
                         } else {
-                            candidates.push(record);
-                        }
-                    }
-                    candidates.extend(latest_of(ctx, id, *request, ordered)?);
-                    let settled = resolutions(ctx, id, *request)?;
-                    for candidate in candidates {
-                        let attempt = &candidate.statement;
-                        if own.contains(&attempt.attempt_id) {
-                            continue;
-                        }
-                        verify_stored_attempt(ctx, candidate)?;
-                        let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
-                            crate::evidence::OUTCOME,
-                            &crate::evidence::outcome_key(id, attempt.attempt_id),
-                        )?;
-                        // An executor's result and the time on a sealed copy cannot
-                        // resolve an attempt. Only its outcome or resolution can.
-                        if include_missing_results {
-                            if held.result.is_some()
-                                || held.history_only
-                                || attempt.effect_class != EffectClass::E2
-                            {
-                                continue;
-                            }
-                        } else if outcome
-                            .as_ref()
-                            .is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
-                            || settled
-                                .iter()
-                                .any(|resolution| resolution.attempt_id == attempt.attempt_id)
-                        {
-                            continue;
-                        }
-                        if !gap
-                            && outcome.is_none()
-                            && held.claim.as_ref().is_some_and(|claim| {
+                            held.claim.as_ref().is_some_and(|claim| {
                                 claim.generation == attempt.claim_generation
                                     && claim.expires() > ctx.now
                             })
-                        {
-                            inbox.in_progress += 1;
-                            continue;
                         }
-                        inbox.effects.push(rtk_labels::ux::UnknownEffect {
-                            space: id,
-                            request: *request,
-                            operation: held.op.clone(),
-                            attempt: Some(attempt.attempt_id),
-                            effect_class: Some(attempt.effect_class),
-                            executor: Some(attempt.executor),
-                            attempted_at: Some(attempt.time),
-                            evidence_gap: gap,
-                            call_started: None,
-                            held_answer: None,
-                            may_reconcile,
-                        });
+                    {
+                        inbox.in_progress += 1;
+                        continue;
                     }
+                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                        space: id,
+                        request: *request,
+                        operation: held.op.clone(),
+                        attempt: Some(attempt.attempt_id),
+                        effect_class: Some(attempt.effect_class),
+                        executor: Some(attempt.executor),
+                        attempted_at: Some(attempt.time),
+                        evidence_gap: gap,
+                        call_started: None,
+                        held_answer: None,
+                        late_answer: late_answer(ctx, id, Some(candidate))?,
+                        may_reconcile,
+                    });
                 }
             }
-            // Nothing says which space an unplaced one belongs to, so only an answer about all
-            // of them counts it.
-            if space.is_none() {
-                inbox.unplaced = unplaced_attempts(ctx, &known)?;
-            }
-            inbox
-                .effects
-                .sort_by_key(|effect| (effect.attempted_at, effect.space, effect.request));
-            Ok(inbox)
-        })
-        .await
+        }
+        // Nothing says which space an unplaced one belongs to, so only an answer about all
+        // of them counts it.
+        if space.is_none() {
+            inbox.unplaced = unplaced_attempts(ctx, &known)?;
+        }
+        inbox
+            .effects
+            .sort_by_key(|effect| (effect.attempted_at, effect.space, effect.request));
+        Ok(inbox)
     }
 }
 
@@ -4889,6 +5258,10 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
                 verify_stored_attempt(ctx, &attempt)?;
                 if attempt.statement.attempt_id == d.attempt_id
                     && attempt.statement.executor == d.actor
+                    // A declaration can also be in the original audience's space.
+                    // Only its actual carrier holds this attempt.
+                    && attempt.statement.effect_id
+                        == crate::outbound::effect_id(tx, d.space, attempt.statement.request_id)?
                 {
                     found = Some(attempt);
                     break;
@@ -4930,46 +5303,57 @@ impl Endpoint {
         }
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
-            let after =
+            let mut after =
                 after.map(|id| [space.as_bytes().to_vec(), id.as_bytes().to_vec()].concat());
             let mut result = Vec::new();
-            for (_, intent) in ctx.tx.scan_after::<Signed<DisclosureIntent>>(
-                "disclosure-intent",
-                space.as_bytes(),
-                after.as_deref(),
-                limit,
-            )? {
-                intent
-                    .verify(
-                        &crate::receive::verdict(crate::evidence::historical_signer(
-                            ctx,
-                            intent.statement.actor,
-                            &intent,
-                        ))?
-                        .map_err(|_| crate::store::corrupt("disclosure signer"))?,
-                    )
-                    .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                let key = crate::evidence::outcome_key(space, intent.statement.attempt_id);
-                let outcome: Option<Signed<OutcomeRecord>> =
-                    ctx.tx.get(crate::evidence::OUTCOME, &key)?;
-                if let Some(outcome) = &outcome {
-                    outcome
+            while result.len() < limit {
+                let page = ctx.tx.scan_after::<Signed<DisclosureIntent>>(
+                    "disclosure-intent",
+                    space.as_bytes(),
+                    after.as_deref(),
+                    limit - result.len(),
+                )?;
+                if page.is_empty() {
+                    break;
+                }
+                for (key, intent) in page {
+                    after = Some(key);
+                    intent
                         .verify(
                             &crate::receive::verdict(crate::evidence::historical_signer(
                                 ctx,
-                                outcome.statement.executor,
-                                outcome,
+                                intent.statement.actor,
+                                &intent,
                             ))?
-                            .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
+                            .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                         )
-                        .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+                        .map_err(|_| crate::store::corrupt("disclosure intent"))?;
+                    if intent.statement.space != space
+                        || !crate::ledger_retention::access(ctx, &intent.statement)?.permits()
+                    {
+                        continue;
+                    }
+                    let outcome = disclosure_outcome(ctx, &intent.statement)?;
+                    result.push(DisclosureEvidence { outcome, intent });
                 }
-                result.push(DisclosureEvidence { outcome, intent });
             }
             Ok(result)
         })
         .await
     }
+}
+
+pub(crate) fn disclosure_outcome(
+    ctx: &Ctx<'_>,
+    intent: &DisclosureIntent,
+) -> Result<Option<Signed<OutcomeRecord>>> {
+    let outcome = verified_outcome(ctx, intent.space, intent.attempt_id)?;
+    if outcome.as_ref().is_some_and(|o| {
+        o.statement.attempt_id != intent.attempt_id || o.statement.executor != intent.actor
+    }) {
+        return Err(crate::store::corrupt("disclosure outcome binding"));
+    }
+    Ok(outcome)
 }
 
 pub(crate) fn receive_disclosure(
@@ -4978,6 +5362,28 @@ pub(crate) fn receive_disclosure(
     sender: rtk_types::PrincipalId,
     bytes: &[u8],
 ) -> Result<()> {
+    if let Ok(copy) = rtk_codec::from_slice::<source::Copy>(bytes) {
+        return source::receive(ctx, space, sender, copy);
+    }
+    // A standalone disclosure has no request whose claim can authenticate
+    // a separate attempt control. Verify the pair before recording either half.
+    if let Ok(event) = rtk_codec::from_slice::<rtk_proto::AttemptEvent>(bytes) {
+        let intent = event.disclosure().ok_or(Outcome::Malformed)?;
+        if !event.standalone_disclosure()
+            || intent.statement.space != space
+            || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        crate::facts::sent(ctx, sender, intent.statement.actor, intent)?;
+        crate::facts::sent(ctx, sender, intent.statement.actor, event.record())?;
+        record_disclosure(ctx, intent)?;
+        return crate::label_state::record_event(
+            ctx,
+            space,
+            &EvidenceEvent::Attempt(Box::new(event)),
+        );
+    }
     let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
     if intent.statement.space != space
         || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
@@ -5010,6 +5416,11 @@ fn attempts_of(
             }
         }
     }
+    attempts.extend(
+        steps::attempts(ctx, space, request)?
+            .iter()
+            .map(|record| record.statement.attempt_id),
+    );
     attempts.extend(
         local
             .filter(|log| log.record_acked)
@@ -5086,7 +5497,7 @@ pub(crate) fn give_back(
     let held = crate::request::require(ctx.tx, space, request)?;
     if held
         .claim
-        .is_none_or(|claim| claim.device != ctx.inner.device || claim.generation != generation)
+        .is_none_or(|claim| !claim.is_own(ctx) || claim.generation != generation)
     {
         return Err(Outcome::Fenced.into());
     }
@@ -5115,7 +5526,7 @@ pub(crate) fn give_back(
 /// See [`Begun`].
 pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     let (space, request) = (held.space, held.request_id());
-    let other = held.claim.filter(|claim| claim.device != ctx.inner.device);
+    let other = held.claim.filter(|claim| !claim.is_own(ctx));
     if other.is_some_and(|claim| claim.expires() > ctx.now) {
         return Ok(Begun::Perhaps);
     }
@@ -5129,6 +5540,7 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     let read = match held.claim {
         Some(own) if other.is_none() => {
             crate::evidence::covers(ctx, space, request, own.generation)?
+                || crate::evidence::closed_since(ctx, space, request, own.expires())?
         }
         claim => {
             let since = claim.map_or(Timestamp::from_millis(0), |claim| claim.expires());

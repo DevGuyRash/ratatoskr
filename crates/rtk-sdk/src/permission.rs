@@ -148,9 +148,13 @@ pub(crate) fn stands(
 ) -> Result<()> {
     let me = ctx.principal()?;
     let asked = exchange.filter(|of| of.link.is_none());
-    record
-        .policy
-        .invitation_right(me, asked.is_some(), ctx.now)?;
+    if exchange.is_some()
+        || !crate::succession::agreed_add(ctx.tx, record.space, ctx.inner.device, person, None)?
+    {
+        record
+            .policy
+            .invitation_right(me, asked.is_some(), ctx.now)?;
+    }
     // Whoever the evidence named stays out of the space its members went on in (§7.7).
     let excluded = record
         .policy
@@ -202,7 +206,7 @@ pub(crate) fn take(
     });
     let inside = space::roster(ctx, space)?
         .iter()
-        .any(|member| member.device == candidate.device);
+        .any(|member| (member.principal, member.device) == (candidate.principal, candidate.device));
     if !answers || inside {
         return Err(Outcome::NotAdmitted.into());
     }
@@ -402,7 +406,7 @@ pub(crate) fn ended_for(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// The sequenced control that ends what other devices permitted a person. The broker orders every Add
 /// after it, so one that was made without it is refused.
-pub(crate) const ENDED_CONTROL: &str = "rtk-sdk.admissions-ended/1";
+pub(crate) use rtk_proto::custody::ADMISSIONS_ENDED_CONTROL as ENDED_CONTROL;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AdmissionsEnded {
@@ -506,7 +510,11 @@ pub(crate) fn follow_roster(
 ) -> Result<()> {
     let gone: BTreeSet<_> = removes
         .iter()
-        .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .filter(|removed| {
+            roster.iter().all(|member| {
+                (member.principal, member.device) != (removed.principal, removed.device)
+            })
+        })
         .map(|removed| removed.principal)
         .collect();
     for person in gone {
@@ -516,7 +524,10 @@ pub(crate) fn follow_roster(
             .iter()
             .filter(|removed| removed.principal == person)
             .all(|removed| leaving.remove(&removed.device));
-        let remaining = left && roster.iter().any(|member| leaving.contains(&member.device));
+        let remaining = left
+            && roster
+                .iter()
+                .any(|member| member.principal == person && leaving.contains(&member.device));
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;

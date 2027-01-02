@@ -65,8 +65,14 @@ impl Member {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        // Each successful named up binds its working directory to that device (§4.4).
+        let workspace = match args {
+            ["--agent", name, ..] => self.workspace.path().join(name),
+            _ => self.workspace.path().to_owned(),
+        };
+        std::fs::create_dir_all(&workspace).unwrap();
         command
-            .current_dir(self.workspace.path())
+            .current_dir(workspace)
             .env_clear()
             .env("RTKD_BIN", support::binary())
             .args(["--json", "--start-daemon", "--state-dir"])
@@ -322,11 +328,13 @@ async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, P
     )
     .unwrap();
     let provision = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://127.0.0.1:{port}/v1/ws"),
         ca: std::fs::read(broker.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),
         anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     let origin = format!("rtk.{}/kt/1", pins.namespace);
     let binary = rtk_testkit::bin_path("rtkd", "rtkd");
@@ -505,7 +513,15 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     learns(&publisher, "the compromise", compromised).await;
     // Even with its signers' agreement, no root follows a stolen one by itself.
     let stolen = offline.rotate("next", "thief", &["first", "second"]);
-    assert_eq!(publisher.apply(&stolen[1])["outcome"], "policy-denied");
+    let blocked = publisher.apply(&stolen[1]);
+    assert_eq!(blocked["outcome"], "policy-denied");
+    for detail in [
+        "compromise declaration",
+        "signed rotation",
+        "org-root repin",
+    ] {
+        assert!(blocked.to_string().contains(detail), "{blocked}");
+    }
     // Nobody new is admitted in the org's name.
     let late = Member::new(&provision, &kt);
     late.enroll(&mut org, &running, 5).await;
@@ -1470,6 +1486,7 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
                         rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
                         "endpoint.feeds".into(),
                         FeedQuery {
+                            control_after: None,
                             nonce: [42; 32],
                             device: runtime.device(),
                             spaces: Vec::new(),
@@ -1748,4 +1765,38 @@ async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
         note.contains("cannot confirm") && !note.contains("check-code"),
         "{note}"
     );
+}
+
+/// §4.2. Only the operator uses the authority socket. The parent reaches its broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invited_parent_adds_an_agent_under_the_separate_authoritys_live_limit() {
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let path = org.state.path().join("daemon.toml");
+    let mut config = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(config, "\n[agent-tickets]\nlive = 1").unwrap();
+    drop(config);
+    let running = host(&org).await;
+    let parent = Member::new(&provision, &kt);
+    let (id, _) = offline.invite(&org, &parent);
+    assert_eq!(parent.up(&provision)["result"]["principal"], id);
+    let agent = parent.done(&["--agent", "first", "up"]);
+    let refused = parent.run(&["--agent", "second", "up"]);
+    assert_eq!(refused["outcome"], "overloaded", "{refused}");
+    assert!(refused["retry_after"].is_number(), "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("`live`"),
+        "{refused}"
+    );
+    let roster = org_commands::operator(&org, &offline.path("operator"), "members", &[]);
+    let members = roster["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1]["principal"], agent["principal"]);
+    assert_eq!(members[1]["agent_of"], id);
+    parent.stop();
+    running.stop().await;
 }

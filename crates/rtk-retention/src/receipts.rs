@@ -38,10 +38,11 @@ impl IssuerRole {
 }
 
 /// The message report channel authenticates a member endpoint and its credential.
-/// Effect, wrapper and custody observations require their own evidence elsewhere.
+/// An agent's own endpoint runs the tier C wrapper that reports what it wrote (§17.1). Effect and
+/// custody observations require their own evidence elsewhere.
 pub fn member_report(kind: ReceiptKind, principal: Option<rtk_proto::PrincipalKind>) -> bool {
     match kind {
-        ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => {
+        ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon | ReceiptKind::WrittenToPty => {
             principal == Some(rtk_proto::PrincipalKind::Agent)
         }
         ReceiptKind::AcknowledgedByEndpoint => {
@@ -98,8 +99,7 @@ fn check_device_key(
     devices: &crate::integrity::DeviceRoster,
 ) -> Result<(), Error> {
     if let Issuer::Device(device) = issuer {
-        let authority = devices
-            .get(&device)
+        let authority = crate::integrity::holder(devices, device, |known| known == key)
             .ok_or(Error::Unverifiable("receipt signer unavailable"))?;
         if authority.key != *key {
             return Err(Error::Refused(Outcome::SignatureInvalid));
@@ -131,7 +131,7 @@ pub fn meaning(kind: ReceiptKind) -> &'static str {
         ReceiptKind::ActedUpon => "The agent claims it acted on it.",
         ReceiptKind::OutcomeUnknown => "The effect's outcome cannot be determined.",
         ReceiptKind::Burned => {
-            "The issuer claims it deleted its copy; this is not proof of deletion."
+            "The issuer reports a burn action. A hidden copy remains under its floor. A deletion claim covers only the indicated copy or queue entry."
         }
         ReceiptKind::WebhookDelivered => {
             "The sink returned 2xx; nothing follows about what it did with the request."

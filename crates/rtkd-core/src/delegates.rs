@@ -4,6 +4,7 @@
 //! the sandbox is D1 and reaches the daemon only through a listener inside that sandbox. Every
 //! other one is D2.
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::DispatchContext};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{DelegateEnd, LocalDelegate};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 use rtk_webhooks::http_signatures::{HolderKey, Policy, Proof, ReplayCache, Request, sign, verify};
@@ -130,6 +131,28 @@ fn absolute(headers: &http::HeaderMap, path: &str) -> Result<http::Uri> {
     format!("http://{host}{path}")
         .parse()
         .map_err(|_| Error::malformed("request address"))
+}
+
+impl Live {
+    /// Whether the launcher holds this delegate's program (§12.5, D1).
+    pub(crate) fn is_confined(&self) -> bool {
+        self.confined
+    }
+
+    /// `context`, as what this delegate asks for is judged there: by the construction it runs in
+    /// (§12.5, §17.5), whatever its parent's is.
+    pub(crate) fn asking(&self, context: Arc<DispatchContext>) -> Arc<DispatchContext> {
+        let mut asked = (*context).clone();
+        if self.confined {
+            asked.classes.enforcement = rtk_types::EnforcementClass::X2;
+            asked.classes.custodian = rtk_types::CustodianClass::Sc2;
+        } else if crate::custody::Confined::of(&asked.classes).is_some() || context.in_containers()
+        {
+            asked.classes.enforcement = rtk_types::EnforcementClass::X0;
+            asked.classes.custodian = rtk_types::CustodianClass::Sc3;
+        }
+        Arc::new(asked)
+    }
 }
 
 /// A delegate that can act now.
@@ -262,11 +285,26 @@ impl Delegates {
         self.0.tokens.revoke(live.token);
         locked(&self.0.live).remove(&live.token);
         live.ended.cancel();
+        note!(
+            Info,
+            Step::Operator,
+            "a delegate ended and can do nothing more",
+            delegate = live.delegate.principal,
+            expired = matches!(reason, DelegateEnd::Expired),
+            revoked = matches!(reason, DelegateEnd::Revoked),
+            halted = matches!(reason, DelegateEnd::Halted)
+        );
         if let Some(file) = &live.credential_file
             && let Err(error) = std::fs::remove_file(file)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            tracing::warn!(delegate = %live.delegate.principal, %error, "credential file of an ended delegate remains");
+            note!(
+                Warn,
+                Step::Storage,
+                "credential file of an ended delegate remains",
+                delegate = live.delegate.principal,
+                os_error = error.raw_os_error().unwrap_or_default()
+            );
         }
         live.endpoint
             .endpoint()
@@ -608,7 +646,13 @@ impl Delegates {
 
     async fn record(&self, live: &Live, reason: DelegateEnd) {
         if let Err(error) = self.end(live, reason).await {
-            tracing::warn!(delegate = %live.delegate.principal, outcome = %error.outcome(), "end of a delegate not recorded");
+            note!(
+                Warn,
+                Step::Operator,
+                "end of a delegate not recorded",
+                delegate = live.delegate.principal,
+                outcome = error.outcome()
+            );
         }
     }
 }
@@ -694,6 +738,7 @@ fn bootstrap(
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .into(),
         files: [(CREDENTIAL_FILE.to_owned(), encode(credential)?.to_string())].into(),
+        input: None,
     })
 }
 
@@ -743,11 +788,17 @@ impl Delegates {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             let expiry = expiry(&live);
             tokio::pin!(expiry);
+            let halt = live
+                .endpoint
+                .endpoint()
+                .execution_stopped([live.delegate.scope.space].into());
+            tokio::pin!(halt);
             let reason = loop {
                 tokio::select! {
                     biased;
                     () = live.ended.cancelled() => break None,
                     () = &mut expiry => break Some(DelegateEnd::Expired),
+                    () = &mut halt => break Some(DelegateEnd::Halted),
                     read = gate.read(&mut buffer), if open => match read {
                         Ok(0) | Err(_) => open = false,
                         Ok(length) => keep_end(&mut output, &buffer[..length]),
@@ -787,11 +838,11 @@ impl Delegates {
                 delegates.record(&live, reason).await;
             }
             if program.stop().await.is_err() {
-                rtk_crypto::log::note!(
+                note!(
                     Warn,
-                    rtk_crypto::log::Step::Agent,
+                    Step::Process,
                     "delegate process did not stop cleanly",
-                    outcome = Outcome::Failed
+                    delegate = live.delegate.principal
                 );
             }
             live.gone.cancel();

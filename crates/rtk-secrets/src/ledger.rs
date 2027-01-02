@@ -84,6 +84,18 @@ struct LeakSlice {
     owner: CustodianId,
     cap: u32,
     spent: u64,
+    /// Relayed away: its custodian spends it from a ledger of its own, so it cannot shrink here.
+    #[serde(default)]
+    given: bool,
+}
+impl LeakSlice {
+    fn at_level(&self, level: u32) -> u32 {
+        if self.given {
+            self.cap
+        } else {
+            self.cap.min(level.max(floor(self.spent)))
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Reservation {
@@ -108,6 +120,7 @@ pub struct LeakageLedger {
     consumed: BTreeMap<ReleaseId, Reservation>,
     candidate_attempts: u64,
     n_try: u64,
+    comparisons_ended: bool,
 }
 impl LeakageLedger {
     pub fn new(id: LineageId, h: u32, margin: u32, cap: Option<u32>) -> Result<Self> {
@@ -127,6 +140,7 @@ impl LeakageLedger {
             consumed: BTreeMap::new(),
             candidate_attempts: 0,
             n_try: defaults::N_TRY,
+            comparisons_ended: false,
         })
     }
     pub fn id(&self) -> LineageId {
@@ -162,6 +176,21 @@ impl LeakageLedger {
     pub fn available_bits(&self) -> f64 {
         (self.cap as f64 - self.spent_bits() - (self.reserved_factor() as f64).log2()).max(0.0)
     }
+    /// What can still be spent of `slice`, which may be less than its lineage has left.
+    pub fn slice_bits(&self, slice: SliceId) -> f64 {
+        let Some(s) = self.slices.get(&slice) else {
+            return 0.0;
+        };
+        let reserved: f64 = self
+            .reservations
+            .values()
+            .filter(|r| r.slice == slice)
+            .map(|r| (r.charge.factor() as f64).log2())
+            .sum();
+        (f64::from(s.cap) - (s.spent as f64).log2() - reserved)
+            .min(self.available_bits())
+            .max(0.0)
+    }
     pub fn recovery_probability(&self) -> f64 {
         2f64.powf(self.spent_bits() - self.h as f64).min(1.0)
     }
@@ -194,9 +223,14 @@ impl LeakageLedger {
                 owner,
                 cap: bits,
                 spent: 1,
+                given: false,
             },
         );
         Ok(())
+    }
+    /// The lowest cap this lineage can still take: what it has spent, in whole bits.
+    pub fn floor(&self) -> u32 {
+        floor(self.spent)
     }
     pub fn slice_cap(&self, id: SliceId) -> Option<u32> {
         self.slices.get(&id).map(|s| s.cap)
@@ -275,9 +309,11 @@ impl LeakageLedger {
         if self.consumed.contains_key(&release) {
             return Ok(());
         }
-        // An H lowering may strand old reservations. They must be resolved explicitly;
-        // never allow a late commit to cross the smaller cap.
-        self.ensure_active()?;
+        // Reservations made before a lowering resolve while the lineage is paused, and never
+        // cross the smaller cap.
+        if self.status != LedgerStatus::Paused {
+            self.ensure_active()?;
+        }
         let r = self
             .reservations
             .get(&release)
@@ -293,7 +329,34 @@ impl LeakageLedger {
         s.spent *= r.charge.factor();
         self.reservations.remove(&release);
         self.consumed.insert(release, r);
+        self.resume();
         Ok(())
+    }
+    /// Resolve a reservation whose observation is kept back. Its charge stays. Where a lowered
+    /// cap no longer covers it, everything the cap still holds is spent instead.
+    pub fn settle(&mut self, release: ReleaseId) -> Result<()> {
+        if self.consumed.contains_key(&release) {
+            return Ok(());
+        }
+        if self.status == LedgerStatus::Unavailable {
+            return self.cancel_unobserved(release);
+        }
+        if let Some(r) = self.reservations.get(&release)
+            && self.status == LedgerStatus::Paused
+            && let Some(s) = self.slices.get(&r.slice)
+        {
+            let left = |cap: u32, spent: u64| (1u64 << cap) / spent;
+            let charge = r
+                .charge
+                .factor()
+                .min(left(self.cap, self.spent))
+                .min(left(s.cap, s.spent))
+                .max(1);
+            if let Some(r) = self.reservations.get_mut(&release) {
+                r.charge = Charge(charge);
+            }
+        }
+        self.consume(release)
     }
     /// Resolve an abandoned reservation only after proving no observation was delivered.
     /// Restart alone never calls this. The release ID remains a tombstone and cannot be reused.
@@ -304,6 +367,7 @@ impl LeakageLedger {
             .ok_or_else(|| Error::denied("no open reservation"))?;
         r.charge = Charge(1);
         self.consumed.insert(release, r);
+        self.resume();
         Ok(())
     }
     pub fn transfer(
@@ -346,12 +410,13 @@ impl LeakageLedger {
                 owner: recipient,
                 cap: bits,
                 spent: 1,
+                given: true,
             },
         );
         Ok(())
     }
-    /// Pauses the lineage. Resolve all outstanding reservations (cancel only with proof
-    /// of no disclosure), then call `reconcile_slices` before further charged releases.
+    /// Pauses the lineage's charged releases until its open reservations have resolved and its
+    /// slices fit the smaller cap. Both happen with the last of them, or here if none is open.
     pub fn lower_cap(&mut self, cap: u32) -> Result<()> {
         defaults::check_q_l(cap, Some(self.cap), self.h, self.margin)?;
         fits(self.spent, 1, 1, cap)?;
@@ -360,6 +425,7 @@ impl LeakageLedger {
             if self.status == LedgerStatus::Active {
                 self.status = LedgerStatus::Paused;
             }
+            self.resume();
         }
         Ok(())
     }
@@ -372,6 +438,7 @@ impl LeakageLedger {
             return Err(Error::bound(Param::QL));
         }
         self.lower_entropy(h);
+        self.resume();
         Ok(())
     }
     /// A corrected estimate can invalidate already published claims; it never erases spend.
@@ -386,6 +453,7 @@ impl LeakageLedger {
             }
             self.withdrawn = true;
         }
+        self.resume();
         Ok(())
     }
     fn lower_entropy(&mut self, h: u32) {
@@ -397,34 +465,37 @@ impl LeakageLedger {
             }
         }
     }
-    /// After all old reservations resolve, durably shrink every slice as one transition.
-    /// Unavailable guarantees can only be restored by R-IND', never by this operation.
-    pub fn reconcile_slices(&mut self, caps: &BTreeMap<SliceId, u32>) -> Result<()> {
-        if self.status != LedgerStatus::Paused
-            || !self.reservations.is_empty()
-            || caps.len() != self.slices.len()
-        {
-            return Err(Error::bound(Param::QL));
+    /// This custodian's `slice` takes at most `share` of a lowered cap that other custodians
+    /// spend from ledgers of their own, and never less than it has spent.
+    pub fn limit_slice(&mut self, slice: SliceId, share: u32) {
+        if let Some(s) = self.slices.get_mut(&slice) {
+            s.given = false;
+            s.cap = s.cap.min(share.max(floor(s.spent)));
         }
-        let mut sum = 0u64;
-        for (id, s) in &self.slices {
-            let cap = *caps.get(id).ok_or_else(|| Error::bound(Param::QL))?;
-            if cap > s.cap {
-                return Err(Error::bound(Param::QL));
-            }
-            fits(s.spent, 1, 1, cap)?;
-            sum += cap as u64;
+        self.resume();
+    }
+    /// End a pause once nothing is reserved: the largest unspent slices shrink in the same
+    /// transition until all of them fit the cap. What was relayed away stays counted in full. If
+    /// that and what is spent already fill the cap, nothing is left and the pause stands.
+    fn resume(&mut self) {
+        if self.status != LedgerStatus::Paused || !self.reservations.is_empty() {
+            return;
         }
-        if sum > self.cap as u64 {
-            return Err(Error::bound(Param::QL));
-        }
-        for (id, s) in &mut self.slices {
-            if let Some(cap) = caps.get(id) {
-                s.cap = *cap;
-            }
+        let fits = |level: &u32| {
+            let total: u64 = self
+                .slices
+                .values()
+                .map(|s| u64::from(s.at_level(*level)))
+                .sum();
+            total <= u64::from(self.cap)
+        };
+        let Some(level) = (0..=defaults::Q_L_CAP_BITS).rev().find(fits) else {
+            return;
+        };
+        for s in self.slices.values_mut() {
+            s.cap = s.at_level(level);
         }
         self.status = LedgerStatus::Active;
-        Ok(())
     }
     pub fn freeze(&mut self) -> Result<()> {
         if !self.reservations.is_empty() {
@@ -443,6 +514,16 @@ impl LeakageLedger {
         }
         Ok(())
     }
+    /// How many candidate comparisons N_try allows this lineage.
+    pub fn candidate_limit(&self) -> u64 {
+        self.n_try
+    }
+    /// A new ledger under the deployment's own N_try.
+    pub(crate) fn with_candidate_limit(mut self, n: u64) -> Result<Self> {
+        Param::NTry.check(defaults::Value::Count(n))?;
+        self.n_try = n;
+        Ok(self)
+    }
     pub fn set_candidate_limit(&mut self, n: u64) -> Result<()> {
         Param::NTry.check(defaults::Value::Count(n))?;
         if n > self.n_try {
@@ -452,17 +533,15 @@ impl LeakageLedger {
         Ok(())
     }
     /// Counts whole-value comparisons for a Tier-L lineage across rotations and relays. At most
-    /// N_try − 1 are admitted in the lineage's lifetime: with the comparisons ending at the first
-    /// match ([`Self::end_candidate_comparisons`]), their results can only show which one matched
-    /// first, or that none did, and one unit stays for the final unassisted guess, so recovery
-    /// stays within the stated N_try · 2^−H (§7.11 Tier L; bounds table). The use path must
+    /// N_try are admitted in the lineage's lifetime. Each tests one candidate, so they recover the
+    /// value with a chance of at most N_try · 2^−H (§7.11 Tier L; bounds table). The use path must
     /// independently debit the per-custodian rate.
     pub fn candidate_comparison(&mut self) -> Result<()> {
         self.ensure_active()?;
         if self.tier() != Tier::L {
             return Ok(());
         }
-        if self.candidate_attempts.saturating_add(1) >= self.n_try {
+        if self.comparisons_ended || self.candidate_attempts >= self.n_try {
             return Err(Error::bound(Param::NTry));
         }
         self.candidate_attempts += 1;
@@ -470,20 +549,21 @@ impl LeakageLedger {
     }
     /// No further comparison of this Tier-L lineage shows a result: a comparison found the
     /// value, or a detected restore left the lineage's count unknown. Comparisons already
-    /// admitted are released without being made, and none is admitted again. Recorded as
-    /// N_try attempts, which admitted comparisons alone never reach.
+    /// admitted are released without being made, and none is admitted again.
     pub fn end_candidate_comparisons(&mut self) {
-        if self.tier() == Tier::L {
-            self.candidate_attempts = self.candidate_attempts.max(self.n_try);
-        }
+        self.comparisons_ended |= self.tier() == Tier::L;
     }
     /// Whether this Tier-L lineage's comparisons ended ([`Self::end_candidate_comparisons`]).
     pub fn candidate_comparisons_ended(&self) -> bool {
-        self.tier() == Tier::L && self.candidate_attempts >= self.n_try
+        self.tier() == Tier::L && self.comparisons_ended
     }
     pub fn candidate_recovery_probability(&self) -> f64 {
         (self.n_try as f64 * 2f64.powf(-(self.h as f64))).min(1.0)
     }
+}
+/// The fewest whole bits that cover what was spent.
+fn floor(spent: u64) -> u32 {
+    spent.next_power_of_two().trailing_zeros()
 }
 fn entropy_covers(factor: u64, bits: u32) -> bool {
     bits >= 64 || factor <= (1u64 << bits)
@@ -523,6 +603,9 @@ struct RawLeakageLedger {
     consumed: BTreeMap<ReleaseId, Reservation>,
     candidate_attempts: u64,
     n_try: u64,
+    /// Absent in a ledger of before, which recorded the end as `n_try` attempts.
+    #[serde(default)]
+    comparisons_ended: bool,
 }
 
 impl TryFrom<RawLeakageLedger> for LeakageLedger {
@@ -541,6 +624,7 @@ impl TryFrom<RawLeakageLedger> for LeakageLedger {
             consumed: r.consumed,
             candidate_attempts: r.candidate_attempts,
             n_try: r.n_try,
+            comparisons_ended: r.comparisons_ended,
         };
         Param::ResidualSecurityMargin.check(defaults::Value::Bits(l.margin))?;
         defaults::check_q_l(l.cap, None, l.h, l.margin)?;

@@ -172,8 +172,17 @@ pub(crate) fn sign(
 }
 
 /// Verify full HMAC-SHA256 tags in constant time.
-pub(crate) fn verify_mac(value: &SecretValue, message: &[u8], tags: &[Vec<u8>]) -> bool {
-    let key = mac_key(value);
+pub(crate) fn verify_mac(
+    value: &SecretValue,
+    message: &[u8],
+    tags: &[Vec<u8>],
+    text: bool,
+) -> bool {
+    let key = if text {
+        Zeroizing::new(value.expose().to_vec())
+    } else {
+        mac_key(value)
+    };
     tags.iter()
         .any(|tag| rtk_crypto::verify_hmac_sha256(&key, message, tag).is_ok())
 }
@@ -434,8 +443,28 @@ impl BoundAdapter for WebhookVerify {
         &webhook_verify::MANIFEST
     }
     fn plan(&self, input: &PlanInput<'_>) -> Result<Plan> {
-        let webhook_verify::Operation::Verify(p) =
-            webhook_verify::Operation::parse(input.operation.name, input.params)?;
+        let body = input.content.ok_or_else(outside)?;
+        let tag = |hex: &str| match data_encoding::HEXLOWER.decode(hex.as_bytes()) {
+            Ok(tag) if tag.len() == 32 => Ok(vec![tag]),
+            _ => Err(outside()),
+        };
+        let p = match webhook_verify::Operation::parse(input.operation.name, input.params)? {
+            webhook_verify::Operation::Verify(p) => p,
+            webhook_verify::Operation::VerifyBody(p) => {
+                return Ok(Plan::VerifyMac {
+                    message: body.to_vec(),
+                    tags: tag(&p.signature)?,
+                    text: true,
+                });
+            }
+            webhook_verify::Operation::VerifyStripe(p) => {
+                return Ok(Plan::VerifyMac {
+                    message: [format!("{}.", p.timestamp).as_bytes(), body].concat(),
+                    tags: tag(&p.signature)?,
+                    text: true,
+                });
+            }
+        };
         let tags = p
             .signature
             .split(' ')
@@ -443,14 +472,19 @@ impl BoundAdapter for WebhookVerify {
             .filter_map(|b64| data_encoding::BASE64.decode(b64.as_bytes()).ok())
             .collect();
         Ok(Plan::VerifyMac {
-            message: signed_content(&p.msg_id, p.timestamp, input.content.ok_or_else(outside)?),
+            message: signed_content(&p.msg_id, p.timestamp, body),
             tags,
+            text: false,
         })
     }
-    fn finish(&self, _input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {
+    fn finish(&self, input: &PlanInput<'_>, result: StepResult<'_>) -> Result<Finish> {
         let StepResult::MacVerdict(valid) = result else {
             return Err(super::schema::fixed_error());
         };
-        Ok(output("verify", "valid", ProjectedValue::Boolean(valid)))
+        Ok(output(
+            input.operation.name,
+            "valid",
+            ProjectedValue::Boolean(valid),
+        ))
     }
 }

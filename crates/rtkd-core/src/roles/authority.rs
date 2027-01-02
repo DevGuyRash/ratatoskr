@@ -9,6 +9,7 @@ use crate::{Error, Result, supervisor::RoleContext};
 use protocol::{AuthorityFailure, MAX_FRAME, Reply, Secret, reply_frame, unframe};
 use rtk_authority::{Authority, EnrollmentBearer, RequesterKey, STORAGE_KEY};
 use rtk_crypto::{FileKeyStore, KeyClass, KeyStore, OsRng, SigningKey, VerifyingKey, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, Signed};
 use rtk_store::{
     JournalApplier, JournalHead, JournalStore, SequencerLease, SqliteJournalStore,
@@ -62,10 +63,14 @@ pub struct AuthorityRoleConfiguration {
     pub restored: bool,
     /// The last head an independent witness or mirror authenticated, never one a request names.
     pub last_verified_journal_head: Option<JournalHead>,
+    /// The deployment's own security bounds (§3.9), durations in milliseconds. Of these the
+    /// authority follows `controller-objection-window`, which it writes into credentials.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
 }
 
-/// Public routing data. The password is the PostgreSQL client's own private credential, never
-/// part of this file.
+/// Public routing data. The key the authority shows PostgreSQL stays in its own file, never in
+/// this one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorityPostgres {
@@ -78,6 +83,9 @@ pub struct AuthorityDatabase {
     pub connection: String,
     /// PEM certificate authority the server's certificate must chain to.
     pub ca: PathBuf,
+    /// The certificate this service shows that server in place of a password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<rtk_broker::config::ClientCertificate>,
 }
 
 /// The public keys an operator certifies offline in the org's root-signed configuration.
@@ -247,7 +255,7 @@ async fn acquire_lease<J: JournalStore>(journal: &J, org: OrgId) -> Result<Seque
 }
 
 #[cfg(feature = "postgres")]
-fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
+async fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
     let config: tokio_postgres::Config = database
         .connection
         .parse()
@@ -257,7 +265,18 @@ fn pg_pool(database: &AuthorityDatabase) -> Result<deadpool_postgres::Pool> {
             "authority PostgreSQL password in configuration",
         ));
     }
-    rtk_broker::pg::pool(&database.connection, &database.ca, 4).map_err(domain)
+    rtk_broker::pg::open(
+        std::path::Path::new(""),
+        &database.connection,
+        &database.ca,
+        database.client.as_ref(),
+        4,
+    )
+    .await
+    .map_err(|error| Error::Explained {
+        outcome: error.outcome(),
+        reason: format!("authority PostgreSQL: {error}"),
+    })
 }
 
 /// Run the configured service behind the supervisor's credential-authenticated channel.
@@ -298,11 +317,11 @@ pub async fn authority(context: RoleContext) -> Result<()> {
         #[cfg(feature = "postgres")]
         Some(postgres) => {
             let primary =
-                rtk_store_pg::PostgresPrimaryStore::from_pool(pg_pool(&postgres.primary)?)
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg_pool(&postgres.primary).await?)
                     .await
                     .map_err(domain)?;
             let journal = rtk_store_pg::PostgresJournalStore::from_pool(
-                pg_pool(&postgres.journal)?,
+                pg_pool(&postgres.journal).await?,
                 &primary,
             )
             .await
@@ -399,11 +418,25 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     pool: Arc<rtk_crypto::ComputePool>,
 ) -> Result<()> {
     let org = configuration.organization.statement.org;
+    let bounds = configuration
+        .bounds
+        .for_these(&[rtk_types::Param::ControllerObjectionWindow])
+        .map_err(domain)?;
     let mut root = rtk_identity::OrgRoot::new(org, configuration.root);
     for certificate in configuration.recertified {
         root.recertify(certificate).map_err(domain)?;
     }
     let lease = acquire_lease(journal.as_ref(), org).await?;
+    let path = context
+        .state_directory
+        .as_ref()
+        .ok_or_else(|| Error::malformed("authority state directory"))?
+        .join("daemon.toml");
+    let rules = if path.try_exists()? {
+        crate::config::DaemonConfig::load(path)?.agent_tickets()
+    } else {
+        Default::default()
+    };
     let service = Authority::open(
         primary,
         journal,
@@ -419,9 +452,15 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         configuration.last_verified_journal_head,
     )
     .await
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(bounds)
+    .with_agent_tickets(rules);
     let service = if separate_approval {
-        tracing::warn!("separate approval service uses software keys without HSM protection");
+        note!(
+            Warn,
+            Step::Supervisor,
+            "separate approval service uses software keys without HSM protection"
+        );
         service.with_separate_approval_service()
     } else {
         service.with_approval_signer(hsm::Hsm(org))
@@ -443,7 +482,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         loop {
             let left = lapses.saturating_since(rtk_env::Clock::now(&rtk_env::SystemClock));
             if left <= RENEWAL_NOTICE {
-                tracing::warn!(target: "rtk_service", lapses = %lapses.rfc3339(), "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root (`rtkd org-root renew`) and install what that prints");
+                note!(Warn, Step::Supervisor, "the authority's certificate lapses soon, and nobody of the org can connect after that: certify it again with the org's root and install the result", lapses, left);
             }
             tokio::time::sleep(std::time::Duration::from_secs(24 * 60 * 60)).await;
         }
@@ -554,6 +593,31 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
     }
     let new_bearer = || EnrollmentBearer::generate(&mut OsRng);
     let response = match request {
+        Request::Contradiction(notice) => {
+            let said = &notice.statement;
+            let (principal, device, space) = (said.principal, said.device, said.space);
+            let record = service.principal(principal).await?;
+            if record.revoked
+                || !record
+                    .devices
+                    .iter()
+                    .any(|cert| cert.statement.device == device)
+            {
+                return Err(rtk_authority::Error::Refused(Outcome::NotAdmitted));
+            }
+            notice.verify(&service.active_device(device).await?)?;
+            // The report is an alert, never authority to stop somebody else's space.
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Operator,
+                "member stopped sending because authenticated evidence conflicts",
+                principal,
+                device,
+                space,
+                found_at = said.found_at
+            );
+            Response::Done
+        }
         Request::Status => Response::Status {
             configuration: Box::new(service.signed_configuration()),
             head: service.journal_head().await?,
@@ -654,6 +718,9 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         }
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
+        }
+        Request::EndProbation(command) => {
+            Response::ProbationEnded(Box::new(service.end_probation(command).await?))
         }
         Request::Revoke(command) => Response::Revoked(Box::new(service.revoke(command).await?)),
         Request::Feed(request) => Response::Feed(Box::new(service.authority_feed(request).await?)),

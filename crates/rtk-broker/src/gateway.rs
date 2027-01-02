@@ -53,16 +53,7 @@ where
         shared: OnceLock::new(),
         posters,
     });
-    for op in [
-        READ,
-        POST,
-        STANDING,
-        CREATE,
-        INSPECT,
-        "gateway.register",
-        "gateway.startup",
-        "gateway.evidence",
-    ] {
+    for op in [READ, POST, STANDING, CREATE, INSPECT] {
         router.register(
             CAPABILITY
                 .parse()
@@ -93,15 +84,6 @@ where
         if shared.caller_revoked(&request.caller).await? {
             return Err(BrokerError::not_found());
         }
-        if matches!(
-            request.frame.op.as_str(),
-            "gateway.register" | "gateway.startup"
-        ) {
-            return crate::endpoint_state::handle(&shared, &request.caller, &request.frame).await;
-        }
-        if request.frame.op == "gateway.evidence" {
-            return sync_evidence(&shared, request).await;
-        }
         let (space, link) = match request.frame.op.as_str() {
             READ => {
                 let r: Signed<ReadRequest> = crate::wire::decode(&request.frame.body)?;
@@ -131,6 +113,11 @@ where
             }
             _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         };
+        if matches!(request.frame.op.as_str(), READ | POST)
+            && !crate::links::permit_fetch(&shared, link)
+        {
+            return Err(BrokerError::not_found());
+        }
         crate::links::check_read(&shared, &request.caller, space).await?;
         let restore = rtk_store::RestoreDecision::Serve;
         let store = crate::links::store(&shared, space, &restore)?;
@@ -165,6 +152,8 @@ where
                 {
                     return Err(BrokerError::not_found());
                 }
+                crate::links::check_creation(&shared, &request.caller, space, declaration.level)
+                    .await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     &request.caller,
@@ -343,18 +332,6 @@ pub use crate::endpoint_state::{DeviceState, EpochObservation, StartupEvidence, 
 
 pub use crate::endpoint_evidence::{EvidenceHead, EvidencePage, SyncRequest, evidence_event};
 
-async fn sync_evidence<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    request: &ServiceRequest,
-) -> BrokerResult<Frame>
-where
-    P: PrimaryStore + JournalApplier + Clone + 'static,
-    J: JournalStore + Clone + 'static,
-{
-    crate::endpoint_evidence::handle(shared, &request.caller, &request.frame, &Default::default())
-        .await
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkLookup {
     pub space: SpaceId,
@@ -371,6 +348,7 @@ pub(crate) async fn diagnostic<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     link: rtk_types::LinkId,
+    after: u32,
 ) -> BrokerResult<crate::wire::LinkDiagnostic>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -382,7 +360,12 @@ where
         .inspect(link)
         .await
         .map_err(|error| BrokerError::from_outcome(&error))?;
+    let receipts = store
+        .redemption_page(link, after, row.redemptions())
+        .await
+        .map_err(|error| BrokerError::from_outcome(&error))?;
     Ok(crate::wire::LinkDiagnostic {
+        receipts,
         declaration: rtk_codec::to_vec(row.declaration())?,
         revoked: row.state(shared.clock.now()) == rtk_links::machine::State::Revoked,
         fetches: row.fetches(),

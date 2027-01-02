@@ -141,7 +141,10 @@ fn apply(request: &dto::AdapterHooksRequest) -> Result<dto::AdapterHooksResult, 
         format!(
             "{start} with RTK_AGENT set to the agent's name or RTK_API_TOKEN set to its credential. \
              Even without either variable, the hooks brief the agent bound to the current workspace. \
-             With no name, token or workspace binding, the hooks do nothing."
+             With no name, token or workspace binding, the hooks do nothing. \
+             Unless you set it up otherwise, it sends what it reads to {provider}. Tell the members of \
+             each space once: `rtk egress declare --space SPACE --model {provider}`.",
+            provider = harness.provider()
         )
     });
     Ok(dto::AdapterHooksResult {

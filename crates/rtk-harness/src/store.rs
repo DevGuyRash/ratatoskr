@@ -1,4 +1,4 @@
-//! Real SQLite transactions and the shared rtk-store commit/replay protocol.
+//! PRD §21.3. Real primary transactions and the shared rtk-store commit/replay protocol.
 //! The independent journal is an in-memory fault-injection boundary, outside primary backups.
 use crate::Error;
 use rtk_delivery::{
@@ -251,12 +251,29 @@ pub struct Backup {
     file: tempfile::NamedTempFile,
 }
 
-/// Driver over the production SQLite backend; no commit or replay algorithm lives here.
-pub struct SqliteHarnessStore {
-    primary: SqlitePrimaryStore,
+/// Only database creation and snapshots differ between the §21.3 backends.
+/// The independent journals stay outside the primary snapshot.
+pub trait PrimaryFixture {
+    type Primary: JournalApplier;
+    type Snapshot;
+
+    fn open(&self, runtime: &tokio::runtime::Runtime) -> Result<Self::Primary, Error>;
+    fn backup(&self, runtime: &tokio::runtime::Runtime) -> Result<Self::Snapshot, Error>;
+    fn restore(
+        &self,
+        runtime: &tokio::runtime::Runtime,
+        snapshot: &Self::Snapshot,
+    ) -> Result<(), Error>;
+}
+
+pub type SqliteHarnessStore = HarnessStore<tempfile::TempDir>;
+
+/// The shared driver uses production store transactions for every backend.
+pub struct HarnessStore<B: PrimaryFixture> {
+    primary: B::Primary,
     runtime: tokio::runtime::Runtime,
     compute: Arc<rtk_crypto::ComputePool>,
-    directory: tempfile::TempDir,
+    database: B,
     authority: JournalImage,
     evidence: JournalImage,
     lease: SequencerLease,
@@ -318,6 +335,34 @@ pub(crate) fn apply_entry<'a, T: ApplyTxn>(
         tx.put(entry.dedup_key(), encode(entry)?).await
     })
 }
+impl PrimaryFixture for tempfile::TempDir {
+    type Primary = SqlitePrimaryStore;
+    type Snapshot = Backup;
+
+    fn open(&self, _: &tokio::runtime::Runtime) -> Result<Self::Primary, Error> {
+        Ok(SqlitePrimaryStore::open(self.path().join("primary.db"))?)
+    }
+    fn backup(&self, _: &tokio::runtime::Runtime) -> Result<Backup, Error> {
+        let file = tempfile::NamedTempFile::new().map_err(storage_io)?;
+        rusqlite::Connection::open(self.path().join("primary.db"))
+            .map_err(storage_io)?
+            .backup("main", file.path(), None::<fn(rusqlite::backup::Progress)>)
+            .map_err(storage_io)?;
+        Ok(Backup { file })
+    }
+    fn restore(&self, _: &tokio::runtime::Runtime, backup: &Backup) -> Result<(), Error> {
+        rusqlite::Connection::open(self.path().join("primary.db"))
+            .map_err(storage_io)?
+            .restore(
+                "main",
+                backup.file.path(),
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .map_err(storage_io)?;
+        Ok(())
+    }
+}
+
 impl SqliteHarnessStore {
     pub fn new(
         authority_scope: Scope,
@@ -325,8 +370,24 @@ impl SqliteHarnessStore {
         lease: SequencerLease,
         holder: DeviceId,
     ) -> Result<Self, Error> {
-        let directory = tempfile::tempdir().map_err(storage_io)?;
-        let primary = SqlitePrimaryStore::open(directory.path().join("primary.db"))?;
+        Self::with_database(
+            tempfile::tempdir().map_err(storage_io)?,
+            authority_scope,
+            evidence_scope,
+            lease,
+            holder,
+        )
+    }
+}
+
+impl<B: PrimaryFixture> HarnessStore<B> {
+    pub(crate) fn with_database(
+        database: B,
+        authority_scope: Scope,
+        evidence_scope: Scope,
+        lease: SequencerLease,
+        holder: DeviceId,
+    ) -> Result<Self, Error> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -334,6 +395,7 @@ impl SqliteHarnessStore {
         let Scope::Space(space) = evidence_scope else {
             return Err(Error::Malformed);
         };
+        let primary = database.open(&runtime)?;
         runtime.block_on(primary.advance_generation(space, lease.generation, lease.holder))?;
         let compute = Arc::new(
             rtk_crypto::ComputePool::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)
@@ -343,7 +405,7 @@ impl SqliteHarnessStore {
             primary,
             runtime,
             compute,
-            directory,
+            database,
             authority: JournalImage::empty(authority_scope, lease),
             evidence: JournalImage::empty(evidence_scope, lease),
             lease,
@@ -370,25 +432,12 @@ impl SqliteHarnessStore {
     pub fn serving(&self) -> bool {
         self.serving
     }
-    pub fn backup(&self) -> Result<Backup, Error> {
-        let file = tempfile::NamedTempFile::new().map_err(storage_io)?;
-        rusqlite::Connection::open(self.directory.path().join("primary.db"))
-            .map_err(storage_io)?
-            .backup("main", file.path(), None::<fn(rusqlite::backup::Progress)>)
-            .map_err(storage_io)?;
-        Ok(Backup { file })
+    pub fn backup(&self) -> Result<B::Snapshot, Error> {
+        self.database.backup(&self.runtime)
     }
-    pub fn load_backup(&mut self, backup: &Backup) -> Result<(), Error> {
+    pub fn load_backup(&mut self, backup: &B::Snapshot) -> Result<(), Error> {
         self.crash();
-        rusqlite::Connection::open(self.directory.path().join("primary.db"))
-            .map_err(storage_io)?
-            .restore(
-                "main",
-                backup.file.path(),
-                None::<fn(rusqlite::backup::Progress)>,
-            )
-            .map_err(storage_io)?;
-        Ok(())
+        self.database.restore(&self.runtime, backup)
     }
     pub fn crash(&mut self) {
         self.serving = false;

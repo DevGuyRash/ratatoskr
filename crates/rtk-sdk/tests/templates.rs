@@ -13,15 +13,55 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
     let mut external = pki.template(SpaceTemplate::Team);
     external.publisher = rtk_policy::TemplatePublisher::Org(pki.org);
     external.custom_id = Some("template.org.team".into());
-    let refused = alice
-        .endpoint
-        .create_space(external, SpaceKind::Group)
-        .await
-        .unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // Changing the publisher on a release document conveys no authority.
     assert_eq!(
-        refused.explanation().as_deref(),
-        Some("This build cannot check an organization's template yet.")
+        alice
+            .endpoint
+            .create_space(external.clone(), SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
+    );
+    assert!(external.clone().sign(&pki.authority).is_err());
+    assert!(
+        external
+            .clone()
+            .sign(&common::controller_keys(alice.principal)[0])
+            .is_err()
+    );
+    let mut shadow = external.clone();
+    shadow.custom_id = Some("template.solo".into());
+    let signed = shadow.sign(&pki.root).unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space(signed, SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    external.policy.webhooks_allowed = false;
+    let signed = external.sign(&pki.root).unwrap();
+    let own = alice
+        .endpoint
+        .create_space(signed.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    let applied = alice.endpoint.managed_policy(own).await.unwrap();
+    assert_eq!(applied.name, "template.org.team");
+    assert!(!applied.policy.webhooks_allowed);
+    let mut edited = signed;
+    edited.policy.webhooks_allowed = true;
+    assert_eq!(
+        alice
+            .endpoint
+            .create_space(edited, SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::SignatureInvalid
     );
     let bob = Member::enroll(pki, 3002, PrincipalKind::Human).await;
     introduce(&alice, &bob).await;
@@ -29,6 +69,15 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
     let b = BrokerClient::start(bob.endpoint.clone(), connect());
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
+    join(pki, &alice, &a, &bob, own).await;
+    assert!(
+        !bob.endpoint
+            .managed_policy(own)
+            .await
+            .unwrap()
+            .policy
+            .webhooks_allowed
+    );
     let space = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
@@ -168,6 +217,15 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
             Outcome::SeparationRequired
         );
     }
+    assert_eq!(
+        alice
+            .endpoint
+            .create_audited_space(pki.template(SpaceTemplate::Team), bob.principal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
     let incident = alice
         .endpoint
         .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)
@@ -425,4 +483,160 @@ async fn a_community_newcomer_slot_opens_on_sequenced_role_assignment() {
     a.close().await;
     b.close().await;
     c.close().await;
+}
+
+/// PRD §6.15, §7.8: a built-in template is part of the program its release signers signed. It needs
+/// no key made on this machine, and nothing else may go under the release's name.
+#[tokio::test]
+async fn a_built_in_template_stands_for_itself_and_an_edited_one_does_not() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 735, PrincipalKind::Human).await;
+    let built_in = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team);
+    alice
+        .endpoint
+        .create_space(built_in.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    let mut edited = built_in;
+    edited.policy.webhooks_allowed = !edited.policy.webhooks_allowed;
+    let refused = alice
+        .endpoint
+        .create_space(edited, SpaceKind::Group)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+}
+
+/// PRD §6.15, §13.10: a paste is a note to oneself. Its template makes no group others could join.
+#[tokio::test]
+async fn the_paste_template_makes_a_space_for_its_creator_alone() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 736, PrincipalKind::Human).await;
+    let paste = pki.template(SpaceTemplate::Paste);
+    let refused = alice
+        .endpoint
+        .create_space(paste.clone(), SpaceKind::Group)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let space = alice
+        .endpoint
+        .create_space(paste, SpaceKind::Solo)
+        .await
+        .unwrap();
+    let info = alice.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.kind, SpaceKind::Solo);
+    assert_eq!(info.discoverability, rtk_types::Discoverability::Private);
+}
+
+#[tokio::test]
+async fn a_partner_template_requires_the_home_orgs_grant_for_this_person_and_publisher() {
+    use rtk_policy::{GrantTarget, Right, ScopedGrant, TemplateDocument, TemplatePublisher};
+    use rtk_types::{DurationMs, Generation};
+    let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+    let mut pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let peer = pki.peer_org(91);
+    let partner = peer.org;
+    let key = peer.root;
+    let alice = Member::enroll(&pki, 733, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 734, PrincipalKind::Human).await;
+    let mut document = TemplateDocument::builtin(SpaceTemplate::Team);
+    document.publisher = TemplatePublisher::Org(partner);
+    document.custom_id = Some("template.partner".into());
+    let mut document = document.sign(&key).unwrap();
+    alice
+        .endpoint
+        .check_template_publisher(document.clone())
+        .await
+        .unwrap();
+    let endpoint = &alice.endpoint;
+    // A valid publisher signature is not enough to offer a prohibited
+    // combination in the catalog, even before any grant is required.
+    let mut sealed_feed = document.clone();
+    sealed_feed.policy.forum_feeds = true;
+    let sealed_feed = sealed_feed.sign(&key).unwrap();
+    assert_eq!(
+        endpoint
+            .check_template_publisher(sealed_feed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::ProhibitedCombination {
+            rule: "PC-81".parse().unwrap()
+        }
+    );
+    let denied = |document: TemplateDocument| async move {
+        endpoint
+            .create_space(document, SpaceKind::Group)
+            .await
+            .unwrap_err()
+            .outcome()
+    };
+    assert_eq!(denied(document.clone()).await, Outcome::PolicyDenied);
+    let grant = ScopedGrant::new(
+        &common::operations(),
+        alice.principal,
+        Right::new("template:apply").unwrap(),
+        GrantTarget::TemplatePublisher {
+            issuer: pki.org,
+            publisher: partner,
+        },
+        pki.now(),
+        pki.now().saturating_add(DurationMs::from_mins(5)),
+        Generation(0),
+    )
+    .unwrap();
+    document.apply_grant = Some(Signed::sign(grant.clone(), &key).unwrap());
+    assert_eq!(denied(document.clone()).await, Outcome::PolicyDenied);
+    for case in 0..4 {
+        let mut wrong = grant.clone();
+        match case {
+            0 => wrong.grantee = bob.principal,
+            1 => {
+                wrong.target = GrantTarget::TemplatePublisher {
+                    issuer: pki.org,
+                    publisher: pki.org,
+                }
+            }
+            2 => wrong.right = Right::new("template:*").unwrap(),
+            _ => wrong.authority_generation = Generation(1),
+        }
+        document.apply_grant = Some(Signed::sign(wrong, &pki.root).unwrap());
+        assert_eq!(denied(document.clone()).await, Outcome::PolicyDenied);
+    }
+    document.apply_grant = Some(Signed::sign(grant, &pki.root).unwrap());
+    let space = alice
+        .endpoint
+        .create_space(document.clone(), SpaceKind::Group)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(space).await.unwrap().name,
+        "template.partner"
+    );
+    clock.advance(DurationMs::from_mins(6));
+    assert_eq!(denied(document.clone()).await, Outcome::PolicyDenied);
+    let compromised = Signed::sign(
+        rtk_identity::RootCompromiseStatement {
+            org: partner,
+            root: key.verifying_key(),
+            compromised_since: pki.now(),
+        },
+        &key,
+    )
+    .unwrap();
+    alice
+        .endpoint
+        .relay_org_root(rtk_identity::OrgRootStatement::Compromise(compromised))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .check_template_publisher(document)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
 }

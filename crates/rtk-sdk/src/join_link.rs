@@ -198,6 +198,8 @@ pub(crate) fn guest_says(payload: &Payload) -> Result<()> {
         crate::derivation::CONSENT_CONTROL,
         crate::derivation::WIDENING_CONTROL,
         crate::derivation::RELAX_CONTROL,
+        crate::consent::BOUNDARY_CONTROL,
+        crate::governance::LIFT_CONTROL,
         crate::governance::NARROWING_CONTROL,
         crate::gateway_inventory::CONTROL,
         crate::egress::ACKNOWLEDGED_CONTROL,
@@ -567,7 +569,9 @@ pub(crate) fn may_remove(policy: &SpacePolicy, principal: PrincipalId, guest: Pr
 /// The admission rule for a device that came by a link, for its creator before it commits and for
 /// every member at `at`, the time the Add was sequenced (§13.8). `request` and `policy` are the
 /// ones of checks (a)–(f), which run here too.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check(
+    ctx: &Ctx<'_>,
     committer: &rtk_identity::DeviceSet,
     policy: &SpacePolicy,
     signed: &Signed<Redemption>,
@@ -590,7 +594,7 @@ pub(crate) fn check(
     }
     let context = redemption.context(link);
     let ceremony = approval
-        .map(|approval| approval.verify(committer, &context, at))
+        .map(|approval| approval.verify_sequenced(ctx, committer, &context, at))
         .transpose()?;
     rtk_links::ticket::approve_join(
         link,

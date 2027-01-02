@@ -2,6 +2,7 @@
 //! copies of it (PRD §7.6, §19).
 use super::{Layout, Standing, issue};
 use crate::{Error, Result, ops::domain};
+use rtk_env::log::{Step, note};
 use rtk_kt::WitnessRecord;
 use rtk_sdk::provision::{Connection, WitnessRoute};
 use rtk_types::{Outcome, Timestamp};
@@ -51,6 +52,11 @@ fn day(at: Timestamp) -> String {
         .map(|at| at.date().to_string())
         .unwrap_or_default()
 }
+
+/// Below this a server's disk counts as full: SQLite needs room beside its files for what it has
+/// not yet folded into them.
+#[cfg(unix)]
+const LEAST_FREE_MIB: u64 = 512;
 
 /// What is right and wrong with the server, ending with whether its broker answers as members
 /// reach it.
@@ -107,6 +113,12 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
                 .into(),
         ),
     }
+    if connection.broker.behind_proxy != config.server.proxy_ca.is_some() {
+        found(
+            State::Broken,
+            "The connection file and proxy_ca in broker.toml disagree about a proxy in front of the broker: nobody can connect. Run `rtkd server proxy` and hand the new connection file out.".into(),
+        );
+    }
     let now = rtk_env::SystemClock.now();
     // ACME can supersede the bootstrap file or run without one.
     if config.acme.is_none() {
@@ -135,7 +147,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     let (state, text) = match (&config.journal.object_store, witnesses.is_member_operated()) {
         (None, _) => (
             State::Notable,
-            "The journals are on this server's own disk: if that is lost, the server is. Only a new server can keep them in an object store, with `rtkd server init --journals`.".into(),
+            "The journals are on this server's own disk: if that is lost, the server is. `rtkd server journals` moves them into an object store.".into(),
         ),
         (Some(store), true) => (
             State::Notable,
@@ -209,6 +221,24 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             ),
         );
     }
+    #[cfg(unix)]
+    if let Ok(volume) = nix::sys::statvfs::statvfs(&layout.broker()) {
+        // What an ordinary account may still use: a file system keeps a rest for root. macOS
+        // counts in 32 bits.
+        #[allow(clippy::unnecessary_cast)]
+        let free =
+            (volume.blocks_available() as u64).saturating_mul(volume.fragment_size() as u64) >> 20;
+        found(
+            State::broken_unless(free >= LEAST_FREE_MIB),
+            if free >= LEAST_FREE_MIB {
+                format!("The server's disk has {free} MiB free.")
+            } else {
+                format!(
+                    "The server's disk has {free} MiB free. On a full disk the server refuses every message, removal and external effect until there is room, and loses nothing it accepted. Free some space, or move the server to a larger disk."
+                )
+            },
+        );
+    }
     let answer = reach(&connection).await;
     found(
         State::broken_unless(answer.is_ok()),
@@ -245,7 +275,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             &[],
             witnesses,
             now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            config.security_bounds().map_err(domain)?.kt_max_staleness(),
             &connection.kt.origin,
             &connection.kt.log_key,
         )
@@ -426,6 +456,26 @@ pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
     Ok(Some(connection))
 }
 
+/// After `proxy_ca` was set or taken out of the broker's configuration: have the connection file say
+/// whether a proxy ends TLS, and which `authority` its certificate chains to. A machine that has the
+/// earlier file can open no session any more (§4.9).
+pub fn follow_proxy(layout: &Layout, authority: Option<&Path>) -> Result<Connection> {
+    let mut connection = layout.read_connection()?;
+    let config = rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+    connection.broker.behind_proxy = config.server.proxy_ca.is_some();
+    connection.broker.ca = super::read_authority(authority)?;
+    let text = connection.to_toml().map_err(domain)?;
+    crate::connection::write(&layout.operator(), &connection)?;
+    crate::connection::replace(&layout.root, super::CONNECTION, text.as_bytes())?;
+    note!(
+        Info,
+        Step::Session,
+        "the connection file follows the proxy setting",
+        behind_proxy = connection.broker.behind_proxy
+    );
+    Ok(connection)
+}
+
 /// An independent party's witness, as its operator describes it.
 pub struct Witness {
     pub record: WitnessRecord,
@@ -487,7 +537,9 @@ pub(super) fn configure_witnesses(
     let connection_text = connection.to_toml().map_err(domain)?;
     // What the witnesses signed stays apart from the state it vouches for (§19).
     rtk_ipc::ensure_secure_socket_dir(layout.root.join(WITNESSED))?;
-    let (origin, retained_heads) = match layout.witnessing()? {
+    let held = layout.witnessing()?;
+    let from = held.as_ref().map(|held| held.origin.clone());
+    let (origin, retained_heads) = match held {
         Some(held) if held.policy == policy => (held.origin, held.retained_heads),
         // The heads that others signed say nothing about these witnesses.
         Some(held) => super::journals::next_log(&held)?,
@@ -503,24 +555,7 @@ pub(super) fn configure_witnesses(
     let text = if config.journal.witnessing.is_some() {
         text
     } else {
-        let lines: Vec<_> = super::journals::SECTIONS
-            .into_iter()
-            .filter(|line| text.contains(line))
-            .collect();
-        let line = lines.first().copied().unwrap_or_default();
-        if lines.len() != 1
-            || text.matches(line).count() != 1
-            || text.lines().any(|line| line.trim() == "[journal]")
-        {
-            return Err(Error::refused(
-                Outcome::PolicyDenied,
-                "broker.toml was rearranged: add `witnessing = \"witnessing.rce\"` under [journal] yourself and repeat this",
-            ));
-        }
-        text.replace(
-            line,
-            &format!("[journal]\nwitnessing = \"witnessing.rce\"\n\n{line}"),
-        )
+        super::journals::name_witnessing(&text)?
     };
     let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     let file = config.state_path(
@@ -536,6 +571,17 @@ pub(super) fn configure_witnesses(
             "broker.toml names a witnessing file of your own: change that one",
         ));
     }
+    // Before it takes effect, so that a backup from before it leads to the heads signed after it.
+    rtk_broker::mirror::record_change(
+        &layout.broker(),
+        &layout.root.join(WITNESSED),
+        rtk_broker::mirror::WitnessChange {
+            from,
+            to: witnessing.clone(),
+            connection: connection_text.clone(),
+        },
+    )
+    .map_err(domain)?;
     crate::connection::replace(
         &layout.broker(),
         super::journals::WITNESSING,
@@ -563,4 +609,236 @@ pub fn read_witness(path: &Path, addresses: Vec<IpAddr>, ca: Option<&PathBuf>) -
         record,
         route: WitnessRoute { addresses, ca },
     })
+}
+
+/// The stopped operator and members use the same four signatures. The log
+/// file is written first, so an interrupted write can finish in that order.
+fn follow(connection: &mut Connection, rotation: &rtk_broker::ServerKeyRotation) -> Result<()> {
+    let change = rotation.verify().map_err(domain)?;
+    let before = connection.broker.broker == change.previous;
+    let after = connection.broker.broker == change.broker;
+    if connection.kt.vrf != change.vrf
+        || !(before && connection.kt.log_key == change.previous_log
+            || (before || after) && connection.kt.log_key == change.log)
+    {
+        note!(
+            Warn,
+            Step::Session,
+            "server key change refused because it does not continue the pinned broker and log"
+        );
+        return Err(Error::denied(
+            "the change does not follow this broker and transparency log",
+        ));
+    }
+    if before {
+        connection.broker.server_rotations.push(rotation.clone());
+    }
+    connection.broker.broker = change.broker;
+    connection.kt.log_key = change.log.clone();
+    connection.validate().map_err(domain)
+}
+
+// Endpoint startup compares a separately provisioned monitor with the connection pins.
+// A retry can find either version on disk. Never replace an unrelated monitor or change
+// the witness policy, release channel, routes or certificates.
+fn write_followed(
+    state: &Path,
+    connection: &Connection,
+    change: &rtk_broker::KeyChange,
+) -> Result<()> {
+    if let Some(mut monitor) = crate::monitoring::load(state)? {
+        if monitor.kt.log_key == change.previous_log {
+            monitor.kt.log_key = change.log.clone();
+        }
+        if monitor.kt != connection.kt {
+            note!(
+                Warn,
+                Step::Session,
+                "server key change conflicts with the monitor's log or witnesses"
+            );
+            return Err(Error::denied("conflicting monitoring pins"));
+        }
+        crate::connection::replace(
+            state,
+            crate::monitoring::FILE,
+            &rtk_codec::to_vec(&monitor).map_err(domain)?,
+        )?;
+    }
+    crate::connection::write(state, connection)
+}
+
+/// Replace both signers with the whole server stopped. The private file
+/// commits first. Its last public transition is also the recovery record.
+pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
+    layout.require()?;
+    let lock = layout.lock_whole()?;
+    layout.require_own_broker()?;
+    if !matches!(layout.standing()?, Standing::Whole) {
+        return Err(Error::denied(
+            "only the original stopped server can replace its keys",
+        ));
+    }
+    let mut connection = layout.read_connection()?;
+    let mut operator = crate::connection::pinned(&layout.operator())?
+        .ok_or_else(|| Error::denied("missing operator pins"))?;
+    let keys =
+        rtk_broker::BrokerKeys::load(&layout.broker(), rtk_broker::KT_KEY_NAME).map_err(domain)?;
+    let rotation = if resume {
+        keys.latest_rotation().map_err(domain)?
+    } else {
+        if crate::monitoring::load(&layout.operator())?
+            .is_some_and(|monitor| monitor.kt != operator.kt)
+        {
+            note!(
+                Warn,
+                Step::Session,
+                "server rotation refused before retiring the signers because the operator has conflicting monitoring pins"
+            );
+            return Err(Error::denied("conflicting monitoring pins"));
+        }
+        for pins in [&connection, &operator] {
+            if pins.broker.broker != keys.verifying_key()
+                || pins.kt.log_key != keys.transparency_key()
+                || pins.kt.vrf != keys.transparency_vrf()
+            {
+                return Err(Error::denied(
+                    "the server pins differ from its key file. If rotation was interrupted repeat with --resume",
+                ));
+            }
+        }
+        let config = std::fs::read_to_string(layout.broker().join("broker.toml"))?;
+        let config = rtk_broker::BrokerConfig::parse(&config).map_err(domain)?;
+        if config.state.successor.is_some() {
+            return Err(Error::denied(
+                "members appointed this server. Replace its keys with rtkd server rotate-node-keys and its broker.toml",
+            ));
+        }
+        let pins = [connection.clone(), operator.clone()];
+        let change = rtk_broker::change_keys(&config, None, lock.broker()?, move |rotation| {
+            for mut proposed in pins {
+                if let Err(error) = follow(&mut proposed, rotation)
+                    .and_then(|()| proposed.to_toml().map_err(domain))
+                {
+                    let outcome = rtk_types::HasOutcome::outcome(&error);
+                    note!(Refused, Step::Session,
+                        "kept both server signers because their signed change would leave an invalid or oversized connection file",
+                        outcome = outcome);
+                    return Err(rtk_broker::BrokerError::refused(outcome));
+                }
+            }
+            Ok(())
+        })
+            .await
+            .map_err(domain)?;
+        note!(
+            Info,
+            Step::Session,
+            "retired both server signers with the server stopped. Use --resume if writing the public pins is interrupted"
+        );
+        change
+    };
+    let change = rotation.verify().map_err(domain)?;
+    follow(&mut connection, &rotation)?;
+    follow(&mut operator, &rotation)?;
+    let name = "server-keys.rce";
+    crate::connection::replace(
+        &layout.root,
+        name,
+        &rtk_codec::to_vec(&rotation).map_err(domain)?,
+    )?;
+    write_followed(&layout.operator(), &operator, change)?;
+    crate::connection::replace(
+        &layout.root,
+        super::CONNECTION,
+        connection.to_toml().map_err(domain)?.as_bytes(),
+    )?;
+    note!(
+        Info,
+        Step::Session,
+        "installed the server key change after verifying both broker signatures and both log checkpoints",
+        resumed = resume
+    );
+    Ok(layout.root.join(name))
+}
+
+/// Replace the keys of one node of a stopped cluster. The first node makes the shared log key; its
+/// new `cluster.seed` goes privately to each other node, which names it in `cluster`. The nodes
+/// answer with their changes themselves, so members and their services follow without a file.
+pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) -> Result<PathBuf> {
+    let text = std::fs::read_to_string(config)?;
+    let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
+    let state = &config.state.dir;
+    // An appointed server keeps its keys apart from those of the server it goes on from.
+    let directory = config.signing_directory();
+    let held = rtk_broker::place::hold(state)?
+        .ok_or_else(|| Error::denied("stop every node of the cluster before replacing its keys"))?;
+    let step = if resume {
+        rtk_broker::BrokerKeys::load_or_create(&directory, rtk_broker::KT_KEY_NAME)
+            .and_then(|keys| keys.latest_rotation())
+    } else {
+        rtk_broker::change_keys(&config, cluster, &held, |_| Ok(())).await
+    }
+    .map_err(domain)?;
+    let name = "server-keys.rce";
+    crate::connection::replace(&directory, name, &rtk_codec::to_vec(&step).map_err(domain)?)?;
+    Ok(directory.join(name))
+}
+
+/// Bring the installed pins and the endpoint to the same key. A command moved the pins while the
+/// daemon was stopped, or the endpoint followed its server in a session. The connection file keeps
+/// the signed changes for both, and for a custodian that starts from it.
+pub(crate) async fn settle_keys(state: &Path, endpoint: &rtk_sdk::Endpoint) -> Result<()> {
+    let Some(mut connection) = crate::connection::pinned(state)? else {
+        return Ok(());
+    };
+    endpoint
+        .take_installed_changes(&connection.broker)
+        .await
+        .map_err(domain)?;
+    let line = endpoint.server_key_line().await.map_err(domain)?;
+    if line.is_empty() {
+        return Ok(());
+    }
+    let steps = line.since(&connection.broker.broker).map_err(domain)?;
+    for step in steps {
+        follow(&mut connection, step)?;
+        write_followed(state, &connection, step.verify().map_err(domain)?)?;
+    }
+    Ok(())
+}
+
+/// Follow exactly one authenticated step on an existing deployment (§7.6).
+pub fn follow_keys(state: &Path, file: &Path, witness: bool) -> Result<()> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)?
+        .take(65537)
+        .read_to_end(&mut bytes)?;
+    let rotation: rtk_broker::ServerKeyRotation = rtk_codec::from_slice_with_limits(
+        &bytes,
+        rtk_codec::Limits {
+            max_size: 65536,
+            max_depth: 16,
+            max_seq_len: 4096,
+        },
+    )
+    .map_err(domain)?;
+    let change = rotation.verify().map_err(domain)?;
+    if witness {
+        crate::roles::follow_server_keys(state, change)?;
+    } else {
+        let _held = rtk_broker::place::hold(state)?
+            .ok_or_else(|| Error::denied("stop the daemon before replacing server pins"))?;
+        let mut connection = crate::connection::pinned(state)?
+            .ok_or_else(|| Error::denied("missing broker and log pins"))?;
+        follow(&mut connection, &rotation)?;
+        write_followed(state, &connection, change)?;
+    }
+    note!(
+        Info,
+        Step::Session,
+        "followed a signed server key change continuing the pinned log. Retained the existing heads",
+        witness = witness
+    );
+    Ok(())
 }

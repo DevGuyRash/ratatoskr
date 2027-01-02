@@ -86,6 +86,8 @@ async fn late_approval() {
     let provision = NetworkProvision {
         ca: world.ca.cert_der().to_vec(),
         postgres: None,
+        bounds: Default::default(),
+        ports: Vec::new(),
         destinations: vec![PinnedDestination {
             origin: api.origin(),
             addresses: vec!["127.0.0.1".parse().unwrap()],
@@ -110,7 +112,13 @@ async fn late_approval() {
     .unwrap();
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
-    let mut owner = Party::resume(&world, maker, state, Some(CustodianPeer::Local(role))).await;
+    let mut owner = Party::resume(
+        &world,
+        maker,
+        state,
+        Some(CustodianPeer::Local(role.clone())),
+    )
+    .await;
     let mut signer = Party::start(&world, approver, None).await;
     sdk::introduce(&owner.member, &signer.member).await;
     eventually("the local custodian to be certified", || async {
@@ -160,7 +168,7 @@ async fn late_approval() {
 "/usr/bin/sh".into(),
 "-c".into(),
 r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/resource""#.into(),"tool".into(),api.origin()],
-        secrets:vec![SecretMount{environment_name:"CREDENTIAL".into(),handle,destination:api.origin()}],
+        secrets:vec![SecretMount{environment_name:"CREDENTIAL".into(),handle,destination:api.origin(),placement:Default::default()}],
         enforcement:EnforcementClass::X2,budget:None,
     };
     let first = owner.daemon.call::<ops::Run>(&input).await.reply;
@@ -175,6 +183,9 @@ r#"curl --fail --silent --show-error -H "Authorization: Bearer $CREDENTIAL" "$1/
         "{first:?}"
     );
     assert_eq!(api.authorized(), 0);
+    // The person answers while the daemon that asked is gone. The next one finds the answer.
+    let (member, state) = owner.stop().await;
+    let owner = Party::resume(&world, member, state, Some(CustodianPeer::Local(role))).await;
     let reviewer = signer.endpoint();
     let (message, request) = tokio::time::timeout(PATIENCE, async {
         loop {

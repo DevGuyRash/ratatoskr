@@ -90,7 +90,9 @@ impl<T: ApplyTxn> InventoryRows<T> {
             if d.link != id || d.space != self.space || d.expiry != expiry {
                 return Err(Error::new(Outcome::Fenced, "link index mismatch"));
             }
-            if row.state(self.now) == State::Live {
+            if row.state(self.now) == State::Live
+                && !crate::tickets::creator_left(&mut self.tx, &row).await?
+            {
                 return Ok(Some(row));
             }
         }
@@ -227,6 +229,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         if let Some(ciphertext) = ciphertext {
             tx.put(box_key(id), ciphertext).await?;
         }
+        crate::tickets::bind_stay(&mut tx, &row.declaration).await?;
         index_link(
             &mut tx,
             row.declaration.space,
@@ -301,6 +304,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                     *row.ips.entry(ip).or_default() += count;
                 }
             }
+            project_departure(&mut tx, &mut row).await?;
             rows.push(row);
         }
         Ok(rows)
@@ -311,6 +315,25 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .get_sequenced(StateTable::Registers, declaration_key(id))
             .await?)
     }
+    /// A bounded page under one store transaction, up to the inspected row's count.
+    pub async fn redemption_page(
+        &self,
+        id: LinkId,
+        after: u32,
+        count: u32,
+    ) -> Result<Vec<Signed<Receipt>>> {
+        let mut tx = self.current().await?;
+        let mut receipts = Vec::new();
+        for index in after..count.min(after.saturating_add(128)) {
+            let bytes = tx
+                .get_sequenced(StateTable::Receipts, receipt_key(id, index + 1)?)
+                .await?
+                .ok_or_else(Error::malformed)?;
+            receipts.push(decode(&bytes)?);
+        }
+        Ok(receipts)
+    }
+
     pub async fn redemption_receipt(
         &self,
         id: LinkId,
@@ -343,6 +366,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
                 *row.ips.entry(ip).or_default() += count;
             }
         }
+        project_departure(&mut tx, &mut row).await?;
         Ok(Some(row))
     }
     /// Returns a uniform response after the same fixed response-time floor for all hidden
@@ -402,6 +426,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             .await?
             .ok_or_else(Error::hidden)?;
         let mut row: LinkRecord = decode(&bytes)?;
+        project_departure(&mut tx, &mut row).await?;
         row.check(facts, now)?;
         if required.is_some() && required != row.view_kind {
             return Ok(pages::response(406, "text/plain", Vec::new()));
@@ -808,6 +833,7 @@ impl GatewayRead {
             &attempt.effect_id,
         )?);
         let intent = rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: id,
             attempt_id: attempt.attempt_id,
             space: declaration.space,
@@ -848,6 +874,18 @@ pub(crate) async fn record_receipt<T: ApplyTxn>(
     now: Timestamp,
     broker: &BrokerSigner<'_>,
 ) -> Result<Signed<Receipt>> {
+    let signed = redemption_receipt(row, ip, now, broker).await?;
+    let key = receipt_key(row.declaration.link, row.redemptions)?;
+    tx.put_sequenced(StateTable::Receipts, key, encode(&signed)?)
+        .await?;
+    Ok(signed)
+}
+pub(crate) async fn redemption_receipt(
+    row: &LinkRecord,
+    ip: IpClass,
+    now: Timestamp,
+    broker: &BrokerSigner<'_>,
+) -> Result<Signed<Receipt>> {
     let receipt = Receipt::new(
         ReceiptKind::LinkRedeemed,
         ReceiptSubject::Link {
@@ -862,21 +900,27 @@ pub(crate) async fn record_receipt<T: ApplyTxn>(
         .compute
         .submit(move || Signed::sign(receipt, &signer))?
         .await??;
-    let key = receipt_key(row.declaration.link, row.redemptions)?;
-    tx.put_sequenced(StateTable::Receipts, key, encode(&signed)?)
-        .await?;
     Ok(signed)
 }
-fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
+pub(crate) fn receipt_key(id: LinkId, redemption: u32) -> Result<DedupKey> {
     Ok(DedupKey(rtk_proto::tagged_digest(
         "ratatoskr.link-redeemed",
         &(id, redemption),
     )?))
 }
+/// A departure is already sequenced. Project it even for a creator whose
+/// restored database predates the link, without overwriting a consumption.
+async fn project_departure(tx: &mut impl ApplyTxn, row: &mut LinkRecord) -> Result<()> {
+    if row.state == State::Live && crate::tickets::creator_left(tx, row).await? {
+        row.state = State::ServingRevoked;
+    }
+    Ok(())
+}
+
 pub fn row_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.row/1", id)
 }
-fn ended_key(id: LinkId) -> DedupKey {
+pub(crate) fn ended_key(id: LinkId) -> DedupKey {
     key(b"ratatoskr.link.end/1", id)
 }
 fn declaration_key(id: LinkId) -> DedupKey {

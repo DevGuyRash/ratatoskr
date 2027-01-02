@@ -7,7 +7,7 @@ use crate::{
 use rtk_crypto::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, VerifyingKey,
 };
-use rtk_proto::{SealedBody, SignedAnnotation, SignedHeader};
+use rtk_proto::{FRANKING_VERSION, SealedBody, SignedAnnotation, SignedHeader};
 use rtk_types::{DeviceId, EvidenceStatus, MessageRef, Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -95,8 +95,8 @@ impl FrankedReport {
             annotation,
         })
     }
-    /// Explicit disclosure encoding, in a zeroizing buffer. Four canonical RCE byte strings:
-    /// plaintext, opening, signed header, signed annotation. No secret type implements serde.
+    /// Explicit disclosure encoding, in a zeroizing buffer. Five canonical RCE byte strings:
+    /// version, plaintext, opening, signed header, signed annotation. No secret type implements serde.
     pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, Error> {
         let header = rtk_codec::to_vec(&self.header)?;
         let annotation = rtk_codec::to_vec(&self.annotation)?;
@@ -105,11 +105,12 @@ impl FrankedReport {
         let capacity = self
             .plaintext
             .len()
-            .checked_add(32 + 40)
+            .checked_add(FRANKING_VERSION.len() + 32 + 50)
             .and_then(|n| n.checked_add(header.len()))
             .and_then(|n| n.checked_add(annotation.len()))
             .ok_or(Error::Invalid("report too large"))?;
         let mut out = Zeroizing::new(Vec::with_capacity(capacity));
+        rtk_codec::write_bytes(&mut out, FRANKING_VERSION.as_bytes());
         rtk_codec::write_bytes(&mut out, &self.plaintext);
         rtk_codec::write_bytes(&mut out, self.opening.expose_secret());
         rtk_codec::write_bytes(&mut out, &header);
@@ -124,6 +125,9 @@ impl FrankedReport {
             return Err(Error::Invalid("report too large"));
         }
         let mut rest = bytes;
+        if rtk_codec::read_bytes(&mut rest)? != FRANKING_VERSION.as_bytes() {
+            return Err(Error::Invalid("report version"));
+        }
         let plaintext = rtk_codec::read_bytes(&mut rest)?;
         let opening = rtk_codec::read_bytes(&mut rest)?;
         let header = rtk_codec::read_bytes(&mut rest)?;
@@ -141,6 +145,7 @@ impl FrankedReport {
         );
         Self::from_parts(Zeroizing::new(plaintext.to_vec()), key, header, annotation)
     }
+    /// The exact opening includes all file keys, even for expired uses (§9.4).
     pub fn plaintext(&self) -> &[u8] {
         &self.plaintext
     }
@@ -171,8 +176,18 @@ pub fn verify_report(
     broker_franking_key: &BrokerFrankingKey,
 ) -> Result<VerifiedReport, Error> {
     let verified = verify_signed_report(report, devices, broker_signing_key)?;
-    let h = &report.header.statement;
-    let a = &report.annotation.statement;
+    check_tag(&report.header, &report.annotation, broker_franking_key)?;
+    Ok(verified)
+}
+
+/// Recompute the MAC after authenticating the signed header and annotation.
+pub fn check_tag(
+    header: &SignedHeader,
+    annotation: &SignedAnnotation,
+    broker_franking_key: &BrokerFrankingKey,
+) -> Result<(), Error> {
+    let h = &header.statement;
+    let a = &annotation.statement;
     rtk_crypto::verify_broker_tag(
         broker_franking_key,
         &h.content_commitment,
@@ -184,7 +199,7 @@ pub fn verify_report(
         },
         &a.franking_tag,
     )?;
-    Ok(verified)
+    Ok(())
 }
 
 /// The checks of a moderator without the franking key (§9.4). The tag is a MAC only the broker can
@@ -282,7 +297,12 @@ impl Reportability {
         report_right.map_err(Error::Refused)?;
         let mut preserved = self.clone();
         preserved.preserved = true;
-        let disclosure = preserved.authorize(policy, disclosure, devices)?;
+        let disclosure = preserved.check(
+            policy,
+            disclosure,
+            devices,
+            rtk_proto::DisclosurePath::ReportPreserve,
+        )?;
         *self = preserved;
         Ok(disclosure)
     }
@@ -293,6 +313,20 @@ impl Reportability {
         policy: &ReportPolicy,
         disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
         devices: &DeviceRoster,
+    ) -> Result<ReportDisclosure, Error> {
+        self.check(
+            policy,
+            disclosure,
+            devices,
+            rtk_proto::DisclosurePath::Report,
+        )
+    }
+    fn check(
+        &self,
+        policy: &ReportPolicy,
+        disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
+        devices: &DeviceRoster,
+        path: rtk_proto::DisclosurePath,
     ) -> Result<ReportDisclosure, Error> {
         if !policy.enabled {
             return Err(Error::ReportingDisabled);
@@ -309,9 +343,10 @@ impl Reportability {
             return Err(crate::error::prohibited(&crate::error::PC_05));
         }
         let signed = disclosure.ok_or(Error::Refused(Outcome::JournalUnavailable))?;
-        let actor = devices
-            .get(&signed.statement.actor)
-            .ok_or(Error::Unverifiable("disclosure actor missing"))?;
+        let actor = crate::integrity::holder(devices, signed.statement.actor, |key| {
+            signed.verify(key).is_ok()
+        })
+        .ok_or(Error::Unverifiable("disclosure actor missing"))?;
         let intent = signed.verify(&actor.key)?;
         if actor.principal != self.principal {
             return Err(Error::Refused(Outcome::PolicyDenied));
@@ -319,7 +354,7 @@ impl Reportability {
         let host = moderator == ModeratorOperator::Host;
         if intent.space != self.target.space
             || intent.object != rtk_proto::DisclosedObject::Message(self.target)
-            || intent.path != rtk_proto::DisclosurePath::Report
+            || intent.path != path
             || intent.host_operated != host
         {
             return Err(Error::Refused(Outcome::TargetMismatch));

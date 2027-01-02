@@ -204,11 +204,18 @@ async fn what_a_removed_device_said_still_counts() {
     };
     eventually(&alice.endpoint, heard).await;
     join(&pki, &alice, &a, &phone, space).await;
+    let through = alice.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= through
+    })
+    .await;
+    b.close().await;
     let removed = alice.endpoint.remove_device(space, bob.device).await;
     a.wait_accepted(removed.unwrap(), WAIT).await.unwrap();
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert!(!info.devices.contains(&bob.device));
     assert!(info.devices.contains(&phone.device));
+
     let checkpoint = alice.endpoint.chain_checkpoint(space).await.unwrap();
     assert!(
         !checkpoint
@@ -230,7 +237,20 @@ async fn what_a_removed_device_said_still_counts() {
             .await
             .unwrap()
     );
-    for client in [a, b, c] {
+    // The broker never tells the subject. A remaining member hands over the signed commit.
+    let files = phone
+        .endpoint
+        .export_bundle_with_options(space, through, rtk_proto::MAX_BUNDLE_LEN, 100, false)
+        .await
+        .unwrap();
+    for file in files {
+        bob.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Removed
+    );
+    for client in [a, c] {
         client.close().await;
     }
 }
@@ -577,6 +597,62 @@ async fn growth_is_shown_before_the_next_send_and_held_until_a_human_confirms_it
         client.close().await;
     }
     let _ = (&team.pki, &team.alice);
+}
+
+/// §4.5: whoever is in a space sees which device approved a member's new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_members_new_device_is_shown_with_the_device_that_approved_it() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 2651, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 2652, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 2653, PrincipalKind::Agent).await;
+    let phone = bob.link_device(&pki, 2654).await;
+    for (x, y) in [
+        (&alice, &bob),
+        (&alice, &carol),
+        (&alice, &phone),
+        (&carol, &bob),
+        (&carol, &phone),
+    ] {
+        introduce(x, y).await;
+    }
+    let clients = [&alice, &bob, &carol, &phone]
+        .map(|m| BrokerClient::start(m.endpoint.clone(), broker.connector()));
+    for client in &clients {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &bob, space).await;
+    join(&pki, &alice, &clients[0], &carol, space).await;
+    carol
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    join(&pki, &alice, &clients[0], &phone, space).await;
+    eventually(&carol.endpoint, || async {
+        let changes = carol.endpoint.membership_changes(space).await.unwrap();
+        changes.added.iter().any(|cert| cert.device == phone.device)
+    })
+    .await;
+    let shown = carol.endpoint.growth_since_last_send(space).await.unwrap();
+    let line = format!(
+        "+ new device {} of {} (approved by device {}, ",
+        phone.device, bob.principal, bob.device
+    );
+    assert!(
+        shown.changes.iter().any(|change| change.contains(&line)),
+        "{:?}",
+        shown.changes
+    );
+    for client in clients {
+        client.close().await;
+    }
 }
 
 /// A human who was away for the whole confirmation window is asked again, not locked out.

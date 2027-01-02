@@ -346,6 +346,49 @@ async fn a_gift_pauses_without_its_carrier_until_another_one_carries_it() {
     );
 }
 
+/// Every carrier left the giver's space. The end still reaches the recipient, from the giver itself
+/// in their direct conversation, and only there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_reaches_the_recipient_without_a_carrier() {
+    let p = Parties::meet(1, 1, false).await;
+    let direct = p
+        .creator
+        .endpoint
+        .create_space(
+            p.world.pki.template(rtk_policy::SpaceTemplate::Direct),
+            rtk_sdk::SpaceKind::Direct {
+                peer: p.user.principal,
+            },
+        )
+        .await
+        .unwrap();
+    p.world.join(&p.creator, &p.creators, &p.user, direct).await;
+    let root = p.give(96).await;
+    let (_, gift) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+    p.confirmed(0, gift).await;
+    p.world
+        .remove(p.maker(), p.source, p.carrier(0).0.device)
+        .await;
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, handle(&p, root).await, None)
+        .await
+        .unwrap();
+    // The carrier does nothing from here on.
+    eventually(&p.user.endpoint, || async {
+        gifts::standing(&p.user, gift).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    let mut there = Vec::new();
+    for entry in p.creator.endpoint.history(direct).await.unwrap() {
+        if entry.kind == rtk_types::Kind::Control {
+            there.extend(said(&p.creator, entry.message).await);
+        }
+    }
+    assert_eq!(there, [(gift.handle, true)]);
+}
+
 /// The handle of the giver's own message `root`.
 async fn handle(p: &Parties, root: MessageRef) -> rtk_types::SecretHandleId {
     let payload = p.creator.endpoint.sealed_secret(root).await.unwrap();
@@ -869,7 +912,7 @@ async fn only_an_end_passes_a_pending_membership_confirmation() {
     gifts::vouched(p.maker()).await;
     gifts::read((carrier, client), &p.creator, p.source).await;
     let renewals = carrier.endpoint.vouch_for_secrets().await.unwrap();
-    assert_eq!(renewals.len(), 2);
+    assert_eq!(renewals.len(), 1, "both go to the same recipient");
     p.creator
         .endpoint
         .withdraw_secret(p.source, first.handle, None)
@@ -885,8 +928,8 @@ async fn only_an_end_passes_a_pending_membership_confirmation() {
     sdk::confirm_growth(carrier, p.delivery).await;
     for id in renewals {
         let said = proofs((carrier, client), id).await;
-        assert_eq!(said.len(), 1);
-        assert!(!said[0].1);
+        assert_eq!(said.len(), 2);
+        assert!(said.iter().all(|(_, over)| !over));
     }
     eventually(&p.user.endpoint, || async {
         p.as_of(second).await > before
@@ -980,6 +1023,17 @@ async fn renewals_grow_with_what_is_carried_and_not_with_who_could() {
     let idle = p.carrier(8);
     gifts::read(idle, &p.creator, p.source).await;
     assert!(idle.0.endpoint.visible_message(word).await.is_err());
+    // The carrier passes them on in one message as well.
+    let carrier = p.carrier(0);
+    gifts::read(carrier, &p.creator, p.source).await;
+    let mut passed = Vec::new();
+    for word in carrier.0.endpoint.vouch_for_secrets().await.unwrap() {
+        let said = proofs(carrier, word).await;
+        if !said.is_empty() {
+            passed.push(said.len());
+        }
+    }
+    assert_eq!(passed, [20]);
     p.round(0).await;
     for gift in &carried {
         assert!(stands(&p.user, *gift).await);
@@ -1051,4 +1105,72 @@ async fn an_unreadable_proof_waits_alone_and_retries_without_the_maker() {
     gifts::vouched(carrier).await;
     gifts::read(p.user(), carrier.0, p.delivery).await;
     assert!(p.as_of(first).await > old_first, "retry of the first proof");
+}
+
+/// PC-40 and PC-60: a secret leaves its space only as the gift it is ([`forward`]). Neither a fork
+/// nor a link takes its message, and both take an ordinary one of the same author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_copy_is_made_of_a_secret() {
+    let p = Parties::meet(1, 0, false).await;
+    let secret = p.give(7300).await;
+    let endpoint = &p.creator.endpoint;
+    let thread = endpoint.space_info(p.source).await.unwrap().main_thread;
+    let text = rtk_proto::TextPayload {
+        text: "may be copied".into(),
+        supersedes: None,
+    };
+    let mut compose = rtk_sdk::Compose::new(p.source, thread, Payload::Text(text));
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let sent = endpoint.send(compose).await.unwrap();
+    p.creators.wait_accepted(sent, WAIT).await.unwrap();
+    let text = endpoint.sent_ref(sent).await.unwrap();
+    let allowed = endpoint
+        .publish_derivative_consent(p.source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let seq = p.creators.wait_accepted(allowed, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(p.source).await.unwrap().cursor >= seq
+    })
+    .await;
+    for (message, expected) in [(text, None), (secret, Some(Outcome::PolicyDenied))] {
+        let link = rtk_sdk::links::LinkCreate {
+            space: p.source,
+            level: rtk_types::LinkLevel::L1,
+            verb: rtk_links::LinkVerb::View,
+            mode: rtk_links::RetrievalMode::Repeatable,
+            messages: vec![message],
+            expiry: endpoint.now().saturating_add(DurationMs::from_hours(2)),
+            rights: Default::default(),
+            paste: false,
+            drop: None,
+            shortener: None,
+            join: None,
+            enroll: None,
+        };
+        let origin = format!("https://127.0.0.1:{}", p.world.port);
+        let linked = endpoint.prepare_link(link, origin, None).await;
+        assert_eq!(linked.err().map(|error| error.outcome()), expected, "link");
+        let forked = endpoint
+            .fork_space(
+                vec![message],
+                p.world.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::space_management::CreationOptions {
+                    name: "copy".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
+                    retention: None,
+                    group: Default::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(forked.err().map(|error| error.outcome()), expected, "fork");
+    }
 }

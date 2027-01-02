@@ -10,6 +10,7 @@
 //! ```
 use crate::{Error, Result, endpoint::EndpointRuntime, ops::domain};
 use rtk_crypto::KeyStore;
+use rtk_env::log::{Step, note};
 use rtk_sdk::provision::{Connection, RemoteBrokerProvision};
 use rtk_types::Outcome;
 use std::{
@@ -27,7 +28,7 @@ pub mod upkeep;
 pub use copies::{
     GOES_ON, Restored, Standing, WAY_BACK, back_up, hold_operator, require_original, restore,
 };
-pub use journals::copy_heads;
+pub use journals::{copy_heads, move_journals};
 pub use resume::{Resumed, resume, resume_with};
 
 /// What the broker pins of the organization.
@@ -62,6 +63,16 @@ pub enum Certificate {
     },
 }
 
+/// The TLS-terminating proxy in front of a broker.
+#[derive(Clone, Debug)]
+pub struct Proxy {
+    /// The authority (PEM) of the client certificate the proxy shows the broker. The broker then
+    /// takes no other connection.
+    pub clients: PathBuf,
+    /// What the certificate members see at the proxy chains to, when that is not a public one.
+    pub authority: Option<PathBuf>,
+}
+
 /// What an operator decides about a new server.
 #[derive(Clone, Debug)]
 pub struct Setup {
@@ -74,6 +85,8 @@ pub struct Setup {
     /// Addresses members use instead of what the host name resolves to; needed for private ones.
     pub addresses: Vec<IpAddr>,
     pub certificate: Certificate,
+    /// A reverse proxy ends TLS in front of the broker (§4.9).
+    pub proxy: Option<Proxy>,
     /// A file with the `[journal.object_store]` tables of a broker's configuration, for a server
     /// whose journals are not to be lost with its disk (§19). Chosen here for good: journals do not
     /// move between stores.
@@ -112,13 +125,13 @@ impl Layout {
     pub fn connection(&self) -> PathBuf {
         self.root.join(CONNECTION)
     }
-    /// Refuse a directory whose name leaves no room for the daemon's socket in it, before anything
+    /// Refuse a directory whose path leaves no room for the daemon's socket in it, before anything
     /// is made there: a Unix socket's path has at most 107 bytes.
     pub(crate) fn require_short(&self) -> Result<()> {
         if self.operator().join("api/rtkd.sock").as_os_str().len() > 107 {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
-                "the name of this directory is too long for the daemon's socket in it: use one of at most 80 bytes",
+                "the path of this directory is too long for the daemon's socket in it: use one of at most 84 bytes",
             ));
         }
         Ok(())
@@ -162,22 +175,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
     }
     // Before anything is made, because what is wrong with it is easily put right now.
     let journals = journals::Journals::read(setup.journals.as_deref())?;
-    if setup
-        .backup_retention_days
-        .is_some_and(|days| days > rtk_kt::StorageDeclaration::MAX_DAYS)
-    {
-        return Err(Error::malformed("backup retention in days"));
-    }
-    if let Some(limit) = journals.backup_limit()
-        && setup.backup_retention_days.is_none_or(|days| days > limit)
-    {
-        return Err(Error::Explained {
-            outcome: Outcome::Malformed,
-            reason: format!(
-                "With --journals, declare --backup-retention-days (at most {limit} for this lock)."
-            ),
-        });
-    }
+    journals.check_backups(setup.backup_retention_days)?;
     for directory in [&layout.root, &layout.broker()] {
         rtk_ipc::ensure_secure_socket_dir(directory)?;
     }
@@ -188,14 +186,20 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         EndpointRuntime::open_as(&layout.operator(), &crate::endpoint::EnrollAs::Person).await?;
     let mut anchor = runtime.broker_anchor().await?;
     anchor.namespace = Some(namespace(&runtime, &anchor, &setup.domain)?);
-    let (tls, authority) = certificate(&broker, destination.host(), &setup.certificate)?;
+    let (tls, own_authority) = certificate(&broker, destination.host(), &setup.certificate)?;
+    let authority = match &setup.proxy {
+        Some(proxy) => read_authority(proxy.authority.as_deref())?,
+        None => own_authority,
+    };
     let connection = Connection {
         broker: RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: authority,
             broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
             anchor: anchor.clone(),
             addresses: setup.addresses.clone(),
+            behind_proxy: setup.proxy.is_some(),
         },
         kt: rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
         witness_routes: Default::default(),
@@ -258,11 +262,13 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
     let (key, kt) = rtk_sdk::local_broker::existing_identity(&broker).map_err(domain)?;
     let connection = Connection {
         broker: RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: format!("wss://{listen}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der"))?,
             broker: key,
             anchor: rtk_codec::from_slice(&std::fs::read(broker.join(TRUST))?).map_err(domain)?,
             addresses: vec![listen.ip()],
+            behind_proxy: false,
         },
         kt,
         witness_routes: Default::default(),
@@ -358,12 +364,16 @@ fn path_text(path: &Path) -> Result<String> {
 
 /// Prepare the broker's certificate. Returns what its configuration says about it, and the
 /// certificate authority members need, empty for a public one.
-fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, Vec<u8>)> {
-    let authority = |file: &Option<PathBuf>| match file {
+/// A certificate authority for the connection file. None: the public web roots.
+fn read_authority(file: Option<&Path>) -> Result<Vec<u8>> {
+    match file {
         None => Ok(Vec::new()),
         Some(file) => rtk_sdk::provision::certificate_from_pem(&std::fs::read_to_string(file)?)
             .map_err(domain),
-    };
+    }
+}
+
+fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, Vec<u8>)> {
     match source {
         Certificate::PrivateAuthority => {
             let der = issue(broker, host)?;
@@ -383,7 +393,13 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
         } => {
             let (chain, key) = (std::path::absolute(chain)?, std::path::absolute(key)?);
             rtk_net::tls::TlsIdentity::from_files(&chain, &key).map_err(|error| {
-                tracing::error!(%error, "unusable certificate chain or key");
+                note!(
+                    Error,
+                    Step::Tls,
+                    "unusable certificate chain or key",
+                    os_error = error.raw_os_error().unwrap_or_default(),
+                    outcome = Outcome::PolicyDenied
+                );
                 Error::refused(
                     Outcome::PolicyDenied,
                     "the certificate chain and its key, which only this account may read",
@@ -395,7 +411,7 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
                     key,
                     acme: None,
                 },
-                authority(root)?,
+                read_authority(root.as_deref())?,
             ))
         }
         Certificate::Acme {
@@ -425,7 +441,7 @@ fn certificate(broker: &Path, host: &str, source: &Certificate) -> Result<(Tls, 
                     key: "tls-key.pem".into(),
                     acme: Some(section),
                 },
-                authority(root)?,
+                read_authority(root.as_deref())?,
             ))
         }
     }
@@ -499,6 +515,14 @@ fn issue_as(
     Ok(root)
 }
 
+/// The line about how long backups are kept.
+fn backups(days: Option<u64>) -> String {
+    days.map_or_else(
+        || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
+        |days| format!("backup_retention_days = {days}\n"),
+    )
+}
+
 fn configuration(
     setup: &Setup,
     broker: &Path,
@@ -510,14 +534,19 @@ fn configuration(
     let layer = setup.encryption_layer.map_or_else(String::new, |v| {
         format!("encryption_layer = {}\n", quoted(v.name()))
     });
-    let backups = setup.backup_retention_days.map_or_else(
-        || "# backup_retention_days = ...  # unknown until declared\n".to_owned(),
-        |days| format!("backup_retention_days = {days}\n"),
-    );
+    let backups = backups(setup.backup_retention_days);
+    let proxy = match &setup.proxy {
+        Some(proxy) => format!(
+            "# TLS ends at a reverse proxy. Its client certificate has to come from this authority.\n\
+             proxy_ca = {}\n",
+            path_text(&std::path::absolute(&proxy.clients)?)?
+        ),
+        None => String::new(),
+    };
     let text = format!(
         "# The broker of this server. `rtkd server init` wrote it; edit it freely, then run\n\
          # `rtkd server check` and restart. It never holds a secret, only the files that do.\n\
-         [server]\nlisten = \"{listen}\"\ntls_cert = {chain}\ntls_key = {key}\n\
+         [server]\nlisten = \"{listen}\"\ntls_cert = {chain}\ntls_key = {key}\n{proxy}\
          \n[state]\ndir = {state}\n\
          # The operator dates log heads. For independent witnesses, see [journal] and\n\
          # `rtkd server witnesses`.\n\

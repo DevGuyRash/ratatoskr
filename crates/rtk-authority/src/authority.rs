@@ -34,7 +34,19 @@ pub struct Member {
     pub principal: PrincipalId,
     pub kind: PrincipalKind,
     pub handle: Option<String>,
+    /// The member that added this agent (§4.2).
+    pub agent_of: Option<PrincipalId>,
+    /// Since when it is on probation (§13.3). `rtkd org-root end-probation` ends that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation_since: Option<Timestamp>,
+    pub added_at: Timestamp,
     pub devices: Vec<DeviceId>,
+}
+
+/// End the probation of one member (§13.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndProbation {
+    pub principal: PrincipalId,
 }
 
 /// Root-certified namespace and the exact operator keys authorized to manage this authority.
@@ -346,6 +358,7 @@ pub(crate) enum RateTable {
 type RateBuckets = std::collections::BTreeMap<[u8; 32], (Timestamp, u32)>;
 /// One org authority. Storage types are the repository's existing backend seam.
 pub struct Authority<P, J, K> {
+    pub(crate) trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) db: Database<P, J>,
     pub(crate) config: OrgConfiguration,
     configuration_signature: rtk_crypto::Signature,
@@ -353,6 +366,8 @@ pub struct Authority<P, J, K> {
     pub(crate) root: OrgRoot,
     pub(crate) keys: Arc<K>,
     pub(crate) authority_key: String,
+    agent_tickets: rtk_identity::AgentTicketRules,
+    pub(crate) objection_window: DurationMs,
     pub(crate) clock: Arc<dyn rtk_env::Clock>,
     pub(crate) compute: Arc<ComputePool>,
     pub(crate) pending_devices:
@@ -494,6 +509,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             db.commit(tx).await?;
         }
         let authority = Self {
+            trace: Default::default(),
             db,
             restore_status,
             config,
@@ -503,6 +519,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             verifier_keys: None,
             keys,
             authority_key,
+            agent_tickets: Default::default(),
+            objection_window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
             clock,
             compute,
             kt_seeds,
@@ -522,6 +540,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             authority.finish_retirement().await?;
         }
         Ok(authority)
+    }
+    /// Hold the authority to the deployment's security bounds: the objection window of the
+    /// credentials it issues and renews from now on (§3.9).
+    pub fn held_to(mut self, bounds: rtk_types::SecurityBounds) -> Self {
+        self.objection_window = bounds.controller_objection_window();
+        self
+    }
+    pub fn with_agent_tickets(mut self, rules: rtk_identity::AgentTicketRules) -> Self {
+        self.agent_tickets = rules;
+        self
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
@@ -592,7 +620,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         if c.org != self.config.org
             || !self.config.operators.contains(&c.signer)
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || c.expiry <= now
             || c.expiry <= c.issued_at
             || c.expiry.saturating_since(c.issued_at) > DurationMs::from_hours(1)
@@ -672,6 +700,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         principal,
                         kind: credential.kind,
                         handle: credential.handle,
+                        agent_of: credential.agent_of,
+                        probation_since: self.on_probation(principal).await?,
+                        added_at: credential.issued_at,
                         devices: record
                             .devices
                             .iter()
@@ -768,6 +799,197 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             token,
         })
     }
+    // Under the writer fence. An invitation consumes a place until redemption or expiry.
+    // The membership feed identifies descendants, including those admitted by device code.
+    async fn reserve_agent(
+        &self,
+        parent: &PrincipalCredential,
+        ticket: &EnrollmentTicket,
+        tx: &mut Transaction,
+    ) -> Result<std::result::Result<(), rtk_identity::AgentTicketRefusal>> {
+        if let Err(reason) = self.agent_tickets.permits(parent) {
+            return Ok(Err(reason));
+        }
+        let now = self.clock.now();
+        let mut families = rtk_identity::AgentFamilies::default();
+        let mut from = 1;
+        loop {
+            let page = self.db.notifications(from, 128).await?;
+            for (_, notice) in page.notifications {
+                if let AuthorityNotification::Enrolled(enrollment) = notice
+                    && enrollment.credential.statement.agent_of.is_some()
+                {
+                    let id = enrollment.credential.statement.principal_id;
+                    let record: PrincipalRecord = self
+                        .db
+                        .read(key("principal", &id)?)
+                        .await?
+                        .ok_or_else(missing)?;
+                    let member = &record.enrollment.credential.statement;
+                    let active = !record.revoked && member.expiry > now;
+                    families.record(member, active.then_some(member.issued_at));
+                }
+            }
+            if page.next_cursor <= from {
+                break;
+            }
+            from = page.next_cursor;
+        }
+        let family = families.root(parent.principal_id);
+        let issued = key("agent-tickets", &family)?;
+        let held: Vec<(Timestamp, EnrollmentTicketId)> =
+            self.db.read(issued).await?.unwrap_or_default();
+        let (mut today, mut unused) = (0, 0);
+        let day = DurationMs::from_days(1);
+        let mut keep = Vec::new();
+        for (date, id) in held {
+            let recent = date.saturating_add(day) > now;
+            let prior: TicketRecord = self
+                .db
+                .read(key("ticket", &id)?)
+                .await?
+                .ok_or_else(missing)?;
+            let pending = prior.ticket.expiry > now && !prior.ticket.is_used();
+            today += usize::from(recent);
+            unused += usize::from(pending);
+            if recent || pending {
+                keep.push((date, id));
+            }
+        }
+        let live = families.live(family).count();
+        if let Err(reason) = self.agent_tickets.capacity(today, unused, live) {
+            return Ok(Err(reason));
+        }
+        keep.push((ticket.issued_at, ticket.id));
+        tx.changes.push(self.db.change(issued, &keep).await?);
+        Ok(Ok(()))
+    }
+
+    /// §4.2. The parent's signed request names the key that can open the invitation.
+    pub async fn issue_agent_ticket(
+        &self,
+        request: Signed<rtk_identity::AgentTicketRequest>,
+        rng: &mut dyn Rng,
+    ) -> Result<std::result::Result<rtk_identity::TicketGrant, rtk_identity::AgentTicketRefusal>>
+    {
+        let r = &request.statement;
+        request.verify(&self.active_device(r.device).await?)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &r.device)?)
+            .await?
+            != Some(r.parent)
+        {
+            return Err(denied());
+        }
+        self.require_high_risk_identity(r.parent).await?;
+        self.charge_device_write(r.device).await?;
+        let mut tx = self.begin_write().await?;
+        request.verify(&self.active_device(r.device).await?)?;
+        let parent = self.current_parent(r.parent, r.device).await?;
+        let now = self.clock.now();
+        if !r.is_fresh(now) {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        let nonce = key("agent-recipient", &(r.parent, r.recipient))?;
+        if self.db.raw(nonce).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let (mut ticket, token) = EnrollmentTicket::issue(
+            TicketIssuer::Principal(r.parent),
+            self.config.org,
+            None,
+            EnrollmentMode::AgentTicket,
+            now,
+            rtk_types::defaults::TICKET_LIFETIME,
+            rng,
+        )?;
+        let mut opening = [0; 16];
+        rng.fill_bytes(&mut opening);
+        let principal = PrincipalCredential::id_for_home(self.config.org, opening);
+        ticket.principal = Some(principal);
+        if let Err(reason) = self.reserve_agent(&parent, &ticket, &mut tx).await? {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Operator,
+                "family cannot add another agent",
+                parent = r.parent,
+                outcome = rtk_types::HasOutcome::outcome(&reason)
+            );
+            return Ok(Err(reason));
+        }
+        let tk = key("ticket", &ticket.id)?;
+        if self.db.raw(tk).await?.is_some() {
+            return Err(Error::Refused(Outcome::CasConflict));
+        }
+        let record = TicketRecord {
+            admitting_device: None,
+            ticket,
+            plan: EnrollmentPlan {
+                principal,
+                home_nonce: Some(opening),
+                kind: PrincipalKind::Agent,
+                controllers: None,
+                recovery_key: None,
+                client_class: ClientClass::Native,
+                key_custody: KeyCustody::PrincipalHeld,
+                credential_expiry: now
+                    .saturating_add(rtk_identity::CREDENTIAL_LIFETIME)
+                    .min(self.config.authority.expiry),
+            },
+        };
+        tx.changes.push(self.db.change(tk, &record).await?);
+        let grant = rtk_identity::TicketGrant {
+            claim_key: self.storage_public().await?,
+            sealed_token: rtk_crypto::hpke_seal(
+                &r.recipient,
+                rtk_identity::TICKET_GRANT_CONTEXT,
+                &record.ticket.id.0,
+                token.expose(),
+            )?,
+            ticket: record.ticket,
+        };
+        tx.changes.push(self.db.change(nonce, &true).await?);
+        tx.changes.push(
+            self.db
+                .change(
+                    key("agent-parent", &grant.ticket.id)?,
+                    &(r.parent, r.device, r.may_add_agents),
+                )
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Operator,
+            "issued agent ticket under family limits",
+            parent = r.parent,
+            principal
+        );
+        Ok(Ok(grant))
+    }
+
+    async fn current_parent(
+        &self,
+        parent: PrincipalId,
+        device: DeviceId,
+    ) -> Result<PrincipalCredential> {
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &parent)?)
+            .await?
+            .ok_or_else(missing)?;
+        self.active_device(device).await?;
+        if self.db.read::<PrincipalId>(key("device", &device)?).await? != Some(parent)
+            || record
+                .high_risk_withheld_until
+                .is_some_and(|end| self.clock.now() < end)
+        {
+            return Err(denied());
+        }
+        Ok(record.enrollment.credential.statement)
+    }
+
     pub async fn issue_parent_ticket(
         &self,
         request: Signed<ParentTicketRequest>,
@@ -845,6 +1067,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
+        if let Err(reason) = self
+            .reserve_agent(&parent.enrollment.credential.statement, &ticket, &mut tx)
+            .await?
+        {
+            return Err(Error::Refused(rtk_types::HasOutcome::outcome(&reason)));
+        }
         let record = TicketRecord {
             admitting_device: Some(r.device),
             ticket,
@@ -885,7 +1113,58 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await
     }
 
-    /// The original signed decision, including on a retry after a lost enrollment reply.
+    /// Since when `principal` is on probation.
+    async fn on_probation(&self, principal: PrincipalId) -> Result<Option<Timestamp>> {
+        let status = self.link_status(principal).await?;
+        Ok(status
+            .filter(|status| status.statement.probationary)
+            .map(|status| status.statement.issued_at))
+    }
+
+    /// End a member's probation on the operator's word (§13.3). Whoever was expelled, or whose
+    /// identity was issued again and is still open to an objection, stays on it.
+    pub async fn end_probation(
+        &self,
+        command: Signed<OperatorCommand<EndProbation>>,
+    ) -> Result<Signed<rtk_identity::PrincipalStatus>> {
+        let mut tx = self.begin_write().await?;
+        let principal = self.operator(&command, &mut tx).await?.principal;
+        let record: PrincipalRecord = self
+            .db
+            .read(key("principal", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let now = self.clock.now();
+        if record.revoked
+            || record
+                .high_risk_withheld_until
+                .is_some_and(|until| now < until)
+        {
+            return Err(denied());
+        }
+        let status = self.link_status(principal).await?.ok_or_else(missing)?;
+        if !status.statement.probationary {
+            return Ok(status);
+        }
+        let ended = self
+            .sign(rtk_identity::PrincipalStatus {
+                version: status.statement.version.saturating_add(1),
+                probationary: false,
+                issued_at: now,
+                ..status.statement
+            })
+            .await?;
+        tx.changes.push(
+            self.db
+                .change(key("link-status", &principal)?, &ended)
+                .await?,
+        );
+        self.db.commit(tx).await?;
+        Ok(ended)
+    }
+
+    /// The latest signed word on a principal's probation. An enrollment that lost its reply is
+    /// answered with it again.
     pub async fn link_status(
         &self,
         principal: PrincipalId,
@@ -1033,14 +1312,11 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             || confirmed.device != claim.device
             || confirmed.decision != CeremonyDecision::Confirm
             || confirmed.confirmed_at < proposal.created_at
-            || confirmed.confirmed_at > now
+            || confirmed.confirmed_at.is_ahead_of(now)
             || confirmed.confirmed_at >= proposal.expiry
             || now >= proposal.expiry
             || proposal.created_at < record.ticket.issued_at
-            || !matches!(
-                confirmed.channel,
-                CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-            )
+            || confirmed.channel != CeremonyChannel::SeparateDevice
             || confirmed.rendered != rendered_digest(&proposal, &value.render())?
             || value.working_controller == value.recovery_controller
             || [
@@ -1111,6 +1387,37 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         rendering: String,
         verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
     ) -> Result<EnrollmentResult> {
+        self.enroll_presentation(claim, Some(rendering), verifier)
+            .await
+    }
+
+    /// Determine whose current journal must authorize a sealed enrollment.
+    pub async fn agent_parent(
+        &self,
+        ticket: EnrollmentTicketId,
+    ) -> Result<(PrincipalId, DeviceId)> {
+        let (parent, device, _): (PrincipalId, DeviceId, bool) = self
+            .db
+            .read(key("agent-parent", &ticket)?)
+            .await?
+            .ok_or_else(denied)?;
+        Ok((parent, device))
+    }
+
+    pub async fn enroll_agent(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
+        self.enroll_presentation(claim, None, verifier).await
+    }
+
+    async fn enroll_presentation(
+        &self,
+        claim: rtk_identity::TicketClaim,
+        rendering: Option<String>,
+        verifier: impl rtk_identity::WebAuthnVerifier + Send + 'static,
+    ) -> Result<EnrollmentResult> {
         let presentation = claim.presentation;
         let digest = presentation.digest()?;
         let id = presentation.proof.ticket;
@@ -1129,10 +1436,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let tk = key("ticket", &id)?;
         let mut record: TicketRecord = self.db.read(tk).await?.ok_or_else(missing)?;
-        if record.ticket.mode != EnrollmentMode::HumanFirstDevice
-            || record.plan.kind != PrincipalKind::Human
-        {
-            return Err(denied());
+        match (rendering.is_some(), record.ticket.mode, record.plan.kind) {
+            (true, EnrollmentMode::HumanFirstDevice, PrincipalKind::Human) => {}
+            (false, EnrollmentMode::AgentTicket, PrincipalKind::Agent) => {
+                let (parent, device) = self.agent_parent(id).await?;
+                self.current_parent(parent, device).await?;
+            }
+            _ => return Err(denied()),
         }
         let now = self.clock.now();
         let keys = self.keys.clone();
@@ -1152,7 +1462,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 let checked = ticket.redeem_presentation(
                     &EnrollmentToken::from_bytes(&token)?,
                     &presentation,
-                    Some(&rendering),
+                    rendering.as_deref(),
                     Some(&verifier),
                     now,
                 )?;
@@ -1254,8 +1564,29 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .db
             .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
             .await?;
+        // An agent that a member's device let in is that member's.
+        let parent: Option<(PrincipalId, DeviceId, bool)> = if plan.kind == PrincipalKind::Agent {
+            self.db.read(key("agent-parent", &ticket)?).await?
+        } else {
+            None
+        };
+        let agent_of = match (plan.kind, &certificate.statement.admitted_by) {
+            (PrincipalKind::Agent, Admitter::Device(device))
+                if *device == certificate.statement.device =>
+            {
+                parent.map(|(id, _, _)| id)
+            }
+            (PrincipalKind::Agent, Admitter::Device(device)) => {
+                self.db.read::<PrincipalId>(key("device", device)?).await?
+            }
+            _ => None,
+        };
         let credential = self
             .sign(PrincipalCredential {
+                agent_of,
+                may_add_agents: parent.is_some_and(|(_, _, allowed)| allowed),
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey,
                 reissued: reissue.is_some(),
                 home_nonce: plan.home_nonce,
@@ -1264,6 +1595,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 org: self.config.org,
                 handle: None,
                 controller_set: Some(controllers.clone()),
+                objection_windows: rtk_proto::ObjectionWindows::issued(
+                    self.objection_window,
+                    self.clock.now(),
+                ),
                 issued_at: self.clock.now(),
                 expiry: plan.credential_expiry,
             })
@@ -1309,6 +1644,24 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             record.reissued_from = Some(notice.old);
             record.high_risk_withheld_until = Some(notice.objection_until);
+        }
+        // Whom somebody on probation adds begins on it, and so does whoever replaces them (§13.3).
+        let from = record.reissued_from.or(agent_of);
+        if let Some(from) = from
+            && self.on_probation(from).await?.is_some()
+        {
+            let status = self
+                .sign(rtk_identity::PrincipalStatus::enrolled_by_link(
+                    self.config.org,
+                    plan.principal,
+                    result.credential.statement.issued_at,
+                ))
+                .await?;
+            tx.changes.push(
+                self.db
+                    .change(key("link-status", &plan.principal)?, &status)
+                    .await?,
+            );
         }
         let mut entry = crate::transparency::entry(&record);
         let first = &result.certificate;
@@ -1474,7 +1827,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         for device in &record.devices {
             let id = device.statement.device;
             if device.statement.principal != principal
-                || device.statement.issued_at > self.clock.now()
                 || self.db.raw(key("device", &id)?).await?.is_some()
                 || self
                     .db
@@ -1539,13 +1891,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         // its clock ran ahead is recognized by the day it says it did.
         let renewed: Option<Timestamp> = self.db.read(key(RENEWED_AT, &principal)?).await?;
         if !rtk_identity::renewal_due(held.expiry, now)
+            && !rtk_identity::window_differs(held, self.objection_window, now)
             && held.issued_at <= now
             && renewed.is_none_or(|at| at <= now)
         {
             return Ok(record);
         }
         let authority = &self.config.authority;
-        let Some(next) = rtk_identity::CredentialRenewal::next(held, authority, now) else {
+        let Some(next) =
+            rtk_identity::CredentialRenewal::next(held, authority, self.objection_window, now)
+        else {
             return Ok(record);
         };
         self.record_renewal(rtk_identity::CredentialRenewal {
@@ -1566,6 +1921,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if record.revoked
             || renewal.authority.key != self.config.authority.key
             || next.handle != held.handle
+            || next.recovery_receipts != held.recovery_receipts
+            || next.external_roles != held.external_roles
         {
             return Err(denied());
         }
@@ -1575,6 +1932,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let principal = next.principal_id;
         record.enrollment.credential = renewal.credential;
         record.authority_certificate = renewal.authority;
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&record.authority_certificate)?,
+        );
         tx.changes.push(self.db.change(pk, &record).await?);
         let renewed_at = self.clock.now();
         tx.changes.push(
@@ -1596,41 +1957,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         record: &PrincipalRecord,
         code: Option<VerifyingKey>,
     ) -> Result<Option<rtk_identity::DeviceSet>> {
-        let first = &record.enrollment.certificate;
-        Ok(Some(match first.statement.admitted_by {
-            Admitter::Device(d) if d == first.statement.device => {
-                rtk_identity::DeviceSet::from_initial(
-                    first.clone(),
-                    &first.statement.device_key,
-                    code,
-                )?
-            }
-            Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
-                first.clone(),
-                self.root.certified(&record.authority_certificate),
-                &self.root,
-                first.statement.issued_at,
-                record.enrollment.credential.statement.kind,
-                code,
-            )?,
-            Admitter::Device(_) => {
-                let entry = self.kt_entry(record).await?;
-                let Some(proof) = entry.sponsored_admission() else {
-                    // Earlier records predate approval publication. They retain the existing
-                    // signed removal and addition checks, but cannot establish a new set.
-                    return Ok(None);
-                };
-                rtk_identity::DeviceSet::from_sponsored(
-                    first.clone(),
-                    proof,
-                    self.root.certified(&record.authority_certificate),
-                    &self.root,
-                    record.enrollment.credential.statement.kind,
-                    code,
-                )?
-            }
-            Admitter::RecoverySigner(_) => return Err(denied()),
-        }))
+        let sponsor = self.sponsor(record).await?;
+        initial_devices(record, code, &self.root, sponsor.as_ref())
+    }
+
+    pub(crate) async fn sponsor(
+        &self,
+        record: &PrincipalRecord,
+    ) -> Result<Option<Signed<rtk_proto::SponsoredAdmission>>> {
+        let first = &record.enrollment.certificate.statement;
+        if matches!(first.admitted_by, Admitter::Device(by) if by != first.device) {
+            return Ok(self.kt_entry(record).await?.sponsored_admission().cloned());
+        }
+        Ok(None)
     }
     /// The device set of `record`, with what the principal's journal changed in it.
     pub(crate) async fn device_set(
@@ -1653,6 +1992,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             // signed removal and addition checks, but cannot establish a new set.
             return Ok(None);
         };
+        set = set
+            .with_enrolled_controllers(&record.enrollment.credential.statement)?
+            .with_history_root(&self.root);
         let mut recoveries = record.recoveries.iter();
         let mut changes = history.changes.iter().peekable();
         let mut removed = rtk_identity::history::KeysOfRemoved::new();
@@ -1660,7 +2002,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             if index > 0 {
                 let signer = match certificate.statement.admitted_by {
                     Admitter::Device(id) => set.device(id).ok_or_else(missing)?.current_key(),
-                    Admitter::RecoverySigner(_) => set.recovery_key().ok_or_else(missing)?,
+                    Admitter::RecoverySigner(_) => {
+                        match record.proofs.get(&certificate.statement.device) {
+                            Some(rtk_identity::DeviceProof::ExternalRecovery(_, role)) => {
+                                role.mandate.delegate
+                            }
+                            _ => set.recovery_key().ok_or_else(missing)?,
+                        }
+                    }
                     _ => return Err(denied()),
                 };
                 set.admit_certificate(
@@ -2163,12 +2512,25 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Ok(record);
         }
         record.require_room(c.admitted_by)?;
-        let signer = record.recovery_key.ok_or_else(missing)?;
-        // A spent code signs for nobody any more.
-        admission
-            .certificate
-            .verify(&signer)
-            .map_err(|_| missing())?;
+        let signer = if let Some(role) = &admission.rotation.statement.role {
+            let credential = &record.enrollment.credential.statement;
+            let set = credential.controller_set.as_ref().ok_or_else(denied)?;
+            let grant = role.required_role(
+                c.principal,
+                &rtk_identity::RecoveryAction::Admit(Box::new(c.clone())),
+                now,
+                set,
+            )?;
+            if !self.kt_entry(&record).await?.holds_role(&grant) {
+                return Err(denied());
+            }
+            role.mandate.delegate
+        } else {
+            record.recovery_key.ok_or_else(missing)?
+        };
+        // A spent code signs for nobody any more. Also bind a detached mandate
+        // to the same admission and replacement as the journal will accept.
+        admission.announced(signer, now).map_err(|_| missing())?;
         if let Some(controllers) = &admission.controllers {
             controllers.named_by(&signer)?;
             // The org manages these controllers, and a code never takes them over (§25 F1).
@@ -2184,9 +2546,9 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if c.admitted_by != Admitter::RecoverySigner(c.principal)
             || c.client_class != ClientClass::Native
             || c.key_custody != KeyCustody::PrincipalHeld
-            || c.issued_at > now
+            || c.issued_at.is_ahead_of(now)
             || rotation.principal != c.principal
-            || rotation.rotated_at > now
+            || rotation.rotated_at.is_ahead_of(now)
             || rotation.new_key == c.device_key
         {
             return Err(denied());
@@ -2207,7 +2569,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         entry.devices.push(c.clone());
         record.proofs.insert(
             c.device,
-            rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+            rtk_identity::DeviceProof::recovery(
+                &admission.announcement,
+                &admission.rotation.statement,
+            ),
         );
         record.devices.push(admission.certificate.clone());
         record.recovery_key = Some(rotation.new_key);
@@ -2243,3 +2608,41 @@ pub const DEVICE_AUTHENTICATION: StatementClass = StatementClass::new(
     "ratatoskr.authority.device-authentication",
     KeyClass::Device,
 );
+
+pub(crate) fn initial_devices(
+    record: &PrincipalRecord,
+    code: Option<VerifyingKey>,
+    root: &OrgRoot,
+    sponsor: Option<&Signed<rtk_proto::SponsoredAdmission>>,
+) -> Result<Option<rtk_identity::DeviceSet>> {
+    let first = &record.enrollment.certificate;
+    Ok(Some(match first.statement.admitted_by {
+        Admitter::Device(d) if d == first.statement.device => {
+            rtk_identity::DeviceSet::from_initial(first.clone(), &first.statement.device_key, code)?
+        }
+        Admitter::OrgEnrollment(_) => rtk_identity::DeviceSet::from_initial_org(
+            first.clone(),
+            root.certified(&record.authority_certificate),
+            root,
+            first.statement.issued_at,
+            record.enrollment.credential.statement.kind,
+            code,
+        )?,
+        Admitter::Device(_) => {
+            let Some(proof) = sponsor else {
+                // Earlier records predate approval publication. They retain the existing
+                // signed removal and addition checks, but cannot establish a new set.
+                return Ok(None);
+            };
+            rtk_identity::DeviceSet::from_sponsored(
+                first.clone(),
+                proof,
+                root.certified(&record.authority_certificate),
+                root,
+                record.enrollment.credential.statement.kind,
+                code,
+            )?
+        }
+        Admitter::RecoverySigner(_) => return Err(denied()),
+    }))
+}

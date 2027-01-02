@@ -54,6 +54,7 @@ fn declared(
     identity: &rtk_sdk::Identity,
     root: &SigningKey,
     now: Timestamp,
+    valid_for: DurationMs,
 ) -> Signed<MemberPosture> {
     let separation = rtk_types::ControllerSeparation::Cc2;
     let credential = &identity.credential.statement;
@@ -63,7 +64,7 @@ fn declared(
         device: identity.certificate.statement.device,
         generation: Generation(1),
         at: now,
-        expires: now.saturating_add(DurationMs::from_days(1)),
+        expires: now.saturating_add(valid_for),
         declaration: rtk_policy::MemberDeclaration {
             controller_separation: separation,
             ..Default::default()
@@ -147,7 +148,12 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
 
 /// This principal lets others of its org invite it and share a space with it without asking its
 /// human each time.
-async fn trusts_its_org(runtime: &EndpointRuntime, org: rtk_types::OrgId, now: Timestamp) {
+async fn trusts_its_org(
+    runtime: &EndpointRuntime,
+    org: rtk_types::OrgId,
+    now: Timestamp,
+    lifetime: DurationMs,
+) {
     use rtk_proto::{
         ConsentAction, ConsentDecision, ConsentManifest, ConsentRule, ConsentScope, ConsentSubject,
     };
@@ -162,7 +168,7 @@ async fn trusts_its_org(runtime: &EndpointRuntime, org: rtk_types::OrgId, now: T
     ]
     .into_iter()
     .map(|action| {
-        let expires = Some(now.saturating_add(DurationMs::from_days(1)));
+        let expires = Some(now.saturating_add(lifetime));
         ConsentRule::new(
             ConsentSubject::Anyone,
             action,
@@ -231,6 +237,11 @@ pub async fn moderated_team(
     .await
 }
 
+/// Two people introduced by the broker's log through the ordinary DM workflow.
+pub async fn direct_pair(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment(env, &["", ""], false, Some(0), &(EnrollAs::Person, true)).await
+}
+
 /// As [`team`], but no daemon was told who the others are.
 pub async fn strangers(env: &Env, configs: &[&str]) -> (Vec<Daemon>, Process, String) {
     deployment(env, configs, false, None, &(EnrollAs::Agent, true)).await
@@ -247,6 +258,42 @@ pub async fn device_key(daemon: &mut Daemon) -> SigningKey {
         .unwrap();
     daemon.restart().await;
     key
+}
+
+/// An organization-enrolled service outside every space. It needs no KT
+/// bootstrap on the original broker (§4.2).
+pub async fn outside_service(daemon: &mut Daemon) -> crate::common::Identity {
+    use rtk_crypto::{KeyClass, OsRng};
+    use rtk_proto::{Admitter, PrincipalKind};
+    drop(daemon.process.take());
+    let authority = keys(daemon.state.path())
+        .await
+        .signing_key(ORG_KEYS[1])
+        .unwrap()
+        .unwrap();
+    let identity = daemon.public_bootstrap().identity;
+    let mut credential = identity.credential.statement;
+    let mut certificate = identity.certificate.statement;
+    let nonce = crate::common::random16();
+    let principal = rtk_proto::PrincipalCredential::id_for_home(credential.org, nonce);
+    credential.home_nonce = Some(nonce);
+    let device = rtk_types::DeviceId::from_bytes(crate::common::random16());
+    let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
+    credential.principal_id = principal;
+    credential.kind = PrincipalKind::Service;
+    credential.controller_set = None;
+    certificate.principal = principal;
+    certificate.device = device;
+    certificate.device_key = key.verifying_key();
+    certificate.admitted_by = Admitter::OrgEnrollment(credential.org);
+    daemon.restart().await;
+    crate::common::Identity {
+        principal,
+        device,
+        key,
+        certificate: Signed::sign(certificate, &authority).unwrap(),
+        credential: Signed::sign(credential, &authority).unwrap(),
+    }
 }
 
 /// What a human sees of `proposal` at `daemon`, and their confirmation of it, signed elsewhere
@@ -275,7 +322,7 @@ pub async fn confirmed(
             rendered: rendered.digest,
             channel: rtk_proto::CeremonyChannel::SeparateDevice,
             device,
-            confirmed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            confirmed_at: daemon.now(),
         },
         key,
     )
@@ -298,6 +345,8 @@ async fn deployment(
         enrollment,
         (None, ""),
         None,
+        None,
+        None,
     )
     .await
 }
@@ -314,6 +363,8 @@ pub async fn restricted_team(
         None,
         &(EnrollAs::Agent, true),
         (Some(faults), ""),
+        None,
+        None,
         None,
     )
     .await
@@ -340,7 +391,26 @@ pub async fn journal_team(
         None,
         &(EnrollAs::Agent, !enroll_device),
         (None, ""),
+        None,
         Some(configure),
+        None,
+    )
+    .await
+}
+
+/// A founder, a member who will be left out, and two deputies. The
+/// second deputy is an agent with its own controller and device.
+pub async fn recovery_team(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""; 4],
+        true,
+        Some(0),
+        &(EnrollAs::Person, true),
+        (None, ""),
+        Some(AgentDevice::Standalone(3)),
+        None,
+        None,
     )
     .await
 }
@@ -354,10 +424,56 @@ pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Proce
         &(EnrollAs::Agent, true),
         (None, rates),
         None,
+        None,
+        None,
     )
     .await
 }
 
+/// The second installation belongs to somebody outside the group.
+/// Only their named agent joins, with its own device and endpoint.
+pub async fn named_team(env: &Env) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &["", ""],
+        true,
+        Some(0),
+        &(EnrollAs::Person, true),
+        (None, ""),
+        Some(AgentDevice::Named),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Two known agents whose devices can observe the broker's current head directly.
+pub async fn watched_team(
+    env: &Env,
+    config: &str,
+    witnesses: &rtk_broker::witnessing::JournalWitnessing,
+) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[config, config],
+        true,
+        None,
+        &(EnrollAs::Agent, true),
+        (None, ""),
+        None,
+        None,
+        Some(witnesses),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+enum AgentDevice {
+    Standalone(usize),
+    Named,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn deployment_with_faults(
     env: &Env,
     configs: &[&str],
@@ -365,7 +481,9 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     (faults, broker_extra): (Option<&str>, &str),
+    agent: Option<AgentDevice>,
     journal: Option<&(dyn Fn(&Path) + Sync)>,
+    witnesses: Option<&rtk_broker::witnessing::JournalWitnessing>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -386,7 +504,14 @@ async fn deployment_with_faults(
             )
             .unwrap();
         }
-        let runtime = EndpointRuntime::open_as(state.path(), who).await.unwrap();
+        let enroll = if matches!(agent,Some(AgentDevice::Standalone(i)) if i == states.len()) {
+            &EnrollAs::Agent
+        } else {
+            who
+        };
+        let runtime = EndpointRuntime::open_as(state.path(), enroll)
+            .await
+            .unwrap();
         now = runtime.endpoint().now();
         identities.push(runtime.endpoint().identity().await.unwrap());
         if anchor.is_none() {
@@ -395,6 +520,28 @@ async fn deployment_with_faults(
         drop(runtime);
         states.push(state);
     }
+    // Provision the named agent through the installation's ordinary
+    // enrollment. The daemon finishes its first setup on launch (§4.9).
+    let named = if matches!(agent, Some(AgentDevice::Named)) {
+        let host = states.last().unwrap().path();
+        drop(keys(host).await);
+        let owner = EndpointRuntime::open(host).await.unwrap();
+        let dir = host
+            .join("agents")
+            .join(rtk_types::PrincipalId::from_bytes(crate::common::random16()).to_string());
+        rtk_ipc::ensure_secure_socket_dir(host.join("agents")).unwrap();
+        rtk_ipc::ensure_secure_socket_dir(&dir).unwrap();
+        std::fs::write(dir.join("name"), "courier").unwrap();
+        std::fs::write(dir.join("unfinished"), b"").unwrap();
+        let member = EndpointRuntime::open_agent(&dir, &owner, None)
+            .await
+            .unwrap();
+        now = member.endpoint().now();
+        identities.push(member.endpoint().identity().await.unwrap());
+        Some(dir)
+    } else {
+        None
+    };
     let anchor = anchor.unwrap();
     let root = keys(states[0].path())
         .await
@@ -425,6 +572,19 @@ async fn deployment_with_faults(
         &anchors,
         broker_extra,
     );
+    if let Some(watched) = witnesses {
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        let text = text.replace(
+            "[journal.authority]",
+            "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+        );
+        std::fs::write(&broker_config, text).unwrap();
+        std::fs::write(
+            broker_state.join("witnessing.rce"),
+            rtk_codec::to_vec(watched).unwrap(),
+        )
+        .unwrap();
+    }
     if let Some(configure) = journal {
         configure(&broker_config);
     }
@@ -436,7 +596,9 @@ async fn deployment_with_faults(
     }
     // Strangers know each other by the broker's own log alone, which its operator hands out with the
     // broker's address, as for a shipped server.
-    let log = (!introduced).then(|| {
+    // The mixed team must still be able to obtain witnessed lookups
+    // after several days. Use the actual service throughout that journey.
+    let log = (!introduced || agent.is_some()).then(|| {
         let text = std::fs::read_to_string(&broker_config).unwrap();
         let own = text.replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
         assert_ne!(text, own);
@@ -447,11 +609,13 @@ async fn deployment_with_faults(
         Process::broker(&broker_config, &env.path("captures"), faults, false).await;
     assert_eq!(mode, "Serving");
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,
         anchor,
         addresses: vec![address.ip()],
+        behind_proxy: false,
     };
 
     // The deployment hands every endpoint its org's declarations while attached to its broker,
@@ -468,7 +632,14 @@ async fn deployment_with_faults(
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
-        if !known.is_empty() {
+        if let Some(watched) = witnesses {
+            static_kt::pin_live(
+                state.path(),
+                &remote,
+                rtk_sdk::local_broker::kt_trust(&broker_state).unwrap(),
+                watched,
+            );
+        } else if !known.is_empty() && log.is_none() {
             static_kt::pin(state.path());
         }
         if let Some(log) = &log {
@@ -480,15 +651,69 @@ async fn deployment_with_faults(
         runtime.start_remote_broker(&remote.endpoint).await.unwrap();
         let endpoint = runtime.endpoint();
         if known.is_empty() && *separated {
-            let posture = declared(&identities[index], &root, now);
+            let posture = declared(&identities[index], &root, now, DurationMs::from_days(1));
             endpoint.record_posture(posture).await.unwrap();
-        } else if !known.is_empty() {
-            for (facts, identity) in known.iter().zip(&identities) {
-                endpoint.record_principal(facts.clone()).await.unwrap();
-                let posture = declared(identity, &root, now);
-                endpoint.record_posture(posture).await.unwrap();
+            if moderator == Some(index) {
+                // The direct pair's owner also previews an email notice.
+                // This does not approve contact or bypass the DM airlock.
+                endpoint
+                    .set_agent_policy(rtk_policy::AgentConsentPolicy {
+                        approved_destinations: ["email".to_owned()].into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
             }
-            trusts_its_org(&runtime, remote.anchor.org, now).await;
+        } else if !known.is_empty() {
+            // Authenticate the same organization and allow contact through
+            // day three. Only the deputies' administrative role should lapse.
+            let lifetime = DurationMs::from_days(if agent.is_some() { 4 } else { 1 });
+            let live = if witnesses.is_some() {
+                let source = runtime.kt_source().await.unwrap();
+                static_kt::observe(&runtime, &source).await;
+                Some(source)
+            } else {
+                log.as_ref().map(|_| {
+                    let broker = format!("https://{address}");
+                    let network = crate::support::local_https(remote.ca.clone(), &broker);
+                    rtk_sdk::KtSource { broker, network }
+                })
+            };
+            let introduce = async |runtime: &EndpointRuntime| {
+                let endpoint = runtime.endpoint();
+                for (facts, identity) in known.iter().zip(&identities) {
+                    let mut facts = facts.clone();
+                    if live.is_some() {
+                        facts.kt.clear();
+                    }
+                    endpoint.record_principal(facts).await.unwrap();
+                    if let Some(log) = &live {
+                        endpoint
+                            .refresh_principal_kt(log, identity.credential.statement.principal_id)
+                            .await
+                            .unwrap();
+                    }
+                    let posture = declared(identity, &root, now, lifetime);
+                    endpoint.record_posture(posture).await.unwrap();
+                }
+                trusts_its_org(runtime, remote.anchor.org, now, lifetime).await;
+            };
+            introduce(&runtime).await;
+            if let Some(dir) = &named
+                && dir.starts_with(state.path())
+            {
+                let member = EndpointRuntime::reopen_agent(dir, &runtime).await.unwrap();
+                member.attach_with(&runtime).await.unwrap();
+                introduce(&member).await;
+                member
+                    .sequencer()
+                    .await
+                    .unwrap()
+                    .register_endpoint_state()
+                    .await
+                    .unwrap();
+                member.shutdown().await;
+            }
         }
         let client = runtime.sequencer().await.unwrap();
         client.register_endpoint_state().await.unwrap();

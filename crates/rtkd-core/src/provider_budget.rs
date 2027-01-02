@@ -5,7 +5,8 @@ use crate::ops::domain;
 use crate::{Error, Result};
 use rtk_custodian::ModelReservation;
 use rtk_custodian::adapter::{OperationManifest, ParamMap};
-use rtk_delivery::{BudgetCommand, BudgetId, CostInput, Reservation};
+use rtk_delivery::{BudgetCommand, BudgetId, CostInput, ProviderModel, Reservation};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{EffectPermit, Endpoint};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{HasOutcome, Outcome, RequestId, SpaceId};
@@ -15,10 +16,39 @@ use rtk_types::{HasOutcome, Outcome, RequestId, SpaceId};
 pub(crate) struct ProviderBudget {
     pub ledger: BudgetId,
     reservation: Reservation,
+    usage_reference: Option<[u8; 32]>,
 }
 
 /// Whether `operation` calls a provider that charges for it.
 pub(crate) use rtk_sdk::secret_driver::bound::charges;
+
+pub(crate) fn cost_input(
+    adapter: &str,
+    operation: &OperationManifest,
+    parameters: Option<&ParamMap>,
+) -> Result<(CostInput, ProviderModel)> {
+    let Some(Parameter::Text(model)) = parameters.and_then(|p| p.get("model")) else {
+        return Err(Error::malformed("a provider call names its model"));
+    };
+    let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
+        Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
+        _ => return Err(Error::malformed("a provider call names its output limit")),
+    };
+    Ok((
+        CostInput {
+            // A token is at least one byte of the conversation.
+            max_input: operation.content_max,
+            max_output: Some(max_output),
+            provider_output_cap: true,
+            // A provider call declares no tool or side effect beyond itself.
+            tool_cost: Some(0),
+        },
+        ProviderModel {
+            adapter: adapter.to_owned(),
+            model: model.clone(),
+        },
+    ))
+}
 
 impl ProviderBudget {
     /// Reserve every input token the conversation of `operation` can hold, and the output that
@@ -28,38 +58,32 @@ impl ProviderBudget {
         ledger: BudgetId,
         space: SpaceId,
         request: RequestId,
+        adapter: &str,
         operation: &OperationManifest,
         parameters: Option<&ParamMap>,
     ) -> Result<Self> {
-        let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
-            Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
-            _ => return Err(Error::malformed("a provider call names its output limit")),
-        };
+        let (input, model) = cost_input(adapter, operation, parameters)?;
         endpoint
-            .monetary_budget(BudgetCommand::Reserve {
-                ledger,
-                space,
-                request,
-                input: CostInput {
-                    // A token is at least one byte of the conversation.
-                    max_input: operation.content_max,
-                    max_output: Some(max_output),
-                    provider_output_cap: true,
-                    // A provider call declares no tool or side effect beyond itself.
-                    tool_cost: Some(0),
-                },
-            })
+            .reserve_provider(ledger, space, request, input, model)
             .await
             .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;
-        let reservation = endpoint
+        let binding = endpoint
             .model_cost_binding(ledger, request)
             .await
-            .map_err(domain)?
+            .map_err(domain)?;
+        let usage_reference = binding
+            .report_key
+            .as_ref()
+            .map(|_| binding.usage_reference())
+            .transpose()
+            .map_err(domain)?;
+        let reservation = binding
             .reservation
             .ok_or_else(|| Error::refused(Outcome::BudgetUnboundable, "provider call maximum"))?;
         Ok(Self {
             ledger,
             reservation,
+            usage_reference,
         })
     }
 
@@ -72,7 +96,11 @@ impl ProviderBudget {
     ) -> Result<ModelReservation> {
         let digest = conversation
             .ok_or_else(|| Error::malformed("a provider call names its conversation"))?;
-        ModelReservation::from_reserved(&self.reservation, permit.ext_key, digest).map_err(domain)
+        Ok(
+            ModelReservation::from_reserved(&self.reservation, permit.ext_key, digest)
+                .map_err(domain)?
+                .with_usage_reference(self.usage_reference),
+        )
     }
 }
 
@@ -114,7 +142,13 @@ pub(crate) async fn settle(
             .monetary_budget(BudgetCommand::Ambiguous { ledger, request })
             .await
     {
-        tracing::warn!(outcome = %error.outcome(), "provider reservation stays reserved until recovery settles it");
+        note!(
+            Warn,
+            Step::Gateway,
+            "provider reservation stays reserved until recovery settles it",
+            request,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -126,7 +160,13 @@ pub(crate) async fn cancel_unstarted(endpoint: &Endpoint, ledger: BudgetId, requ
         .monetary_budget(BudgetCommand::Cancel { ledger, request })
         .await
     {
-        tracing::warn!(outcome = %error.outcome(), "provider reservation stays reserved until recovery settles it");
+        note!(
+            Warn,
+            Step::Gateway,
+            "reservation of a provider call that was not sent stays until recovery settles it",
+            request,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -145,7 +185,15 @@ pub(crate) async fn watch<T>(
             .wait_provider_cancel(ledger, permit.space, permit.request)
             .await
         {
-            tracing::warn!(outcome = %error.outcome(), "provider cancellation unavailable");
+            note!(
+                Warn,
+                Step::Gateway,
+                "provider cancellation unavailable; the call runs to its end",
+                space = permit.space,
+                request = permit.request,
+                attempt = permit.attempt,
+                outcome = error.outcome()
+            );
             return;
         }
         loop {

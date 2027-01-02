@@ -280,11 +280,15 @@ impl EnrollmentAuthentication {
         enrollment: &FirstDeviceAuthentication,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<(), IdentityError> {
-        if !matches!(self.key, KeyMaterial::Passkey { .. }) {
+        // A person signs in to their organization with a passkey of its relying party, never with
+        // a key made for this program.
+        if !matches!(self.key, KeyMaterial::Passkey { .. })
+            || crate::external::by_security_key(&self.assertion)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         crate::external::verify_webauthn(
-            verifier.ok_or(IdentityError::WebAuthnUnavailable)?,
+            Some(verifier.ok_or(IdentityError::WebAuthnUnavailable)?),
             &self.key,
             FIRST_DEVICE_AUTHENTICATION,
             enrollment,
@@ -394,6 +398,8 @@ impl LinkInvitation {
 /// The new device's answer to a [`LinkInvitation`], signed by its locally generated key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkOffer {
+    /// Provenance of the code making the offer (§3.4), covered by both signatures.
+    pub client_class: rtk_types::ClientClass,
     /// The invitation's digest.
     pub invitation: [u8; 32],
     /// The new device.
@@ -422,7 +428,12 @@ pub fn link_comparison(invitation: &LinkInvitation, offer: &LinkOffer) -> String
 
 /// The transcript a link ceremony's [`DeviceLinkRequest`] carries.
 pub fn link_transcript(invitation: &LinkInvitation, offer: &LinkOffer) -> Vec<u8> {
-    [invitation.nonce.as_slice(), &offer.nonce].concat()
+    [
+        invitation.nonce.as_slice(),
+        &offer.nonce,
+        offer.client_class.as_str().as_bytes(),
+    ]
+    .concat()
 }
 
 /// A verified link offer: the invitation it answers, still unexpired, and its proof of
@@ -519,7 +530,7 @@ impl RecoveryAdmission {
             certificate,
             self.controllers.as_ref(),
         )?;
-        if certificate.issued_at > now {
+        if certificate.issued_at.is_ahead_of(now) {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())
@@ -810,7 +821,7 @@ impl EnrollmentTicket {
         };
         if *certificate != expected
             || certificate.issued_at < self.issued_at
-            || certificate.issued_at > now
+            || certificate.issued_at.is_ahead_of(now)
         {
             return Err(IdentityError::NotAdmitted);
         }
@@ -926,11 +937,8 @@ fn verify_first_device_ceremony(
         || confirmed.device != proof.device
         || confirmed.confirmed_at < proposal.created_at
         || confirmed.confirmed_at >= proposal.expiry
-        || confirmed.confirmed_at > now
-        || !matches!(
-            confirmed.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || confirmed.confirmed_at.is_ahead_of(now)
+        || confirmed.channel != CeremonyChannel::SeparateDevice
         || rendered_digest(proposal, rendering)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmed.rendered
@@ -986,10 +994,7 @@ pub fn prepare_human_enrollment(
         || rendered_digest(proposal, rendered)
             .map_err(|_| IdentityError::Invalid("ceremony digest"))?
             != confirmed.rendered
-        || !matches!(
-            confirmed.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || confirmed.channel != CeremonyChannel::SeparateDevice
         || recovery_controller == working_controller
     {
         return Err(IdentityError::CeremonyRequired {
@@ -1171,6 +1176,10 @@ pub enum DeviceProof {
     Link(Box<LinkEvidence>),
     /// A recovery already includes the new device's signed announcement.
     Recovery(Box<Signed<crate::RecoveryAnnouncement>>),
+    ExternalRecovery(
+        Box<Signed<crate::RecoveryAnnouncement>>,
+        Box<crate::RecoveryRoleUse>,
+    ),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1183,6 +1192,17 @@ pub struct LinkEvidence {
 }
 
 impl DeviceProof {
+    pub fn recovery(
+        announcement: &Signed<crate::RecoveryAnnouncement>,
+        rotation: &crate::RecoveryKeyRotation,
+    ) -> Self {
+        let announcement = Box::new(announcement.clone());
+        match &rotation.role {
+            Some(role) => Self::ExternalRecovery(announcement, role.clone()),
+            None => Self::Recovery(announcement),
+        }
+    }
+
     /// The new device's signature for a direct admission.
     pub fn direct(
         certificate: &Signed<DeviceCertificate>,
@@ -1231,6 +1251,7 @@ impl DeviceProof {
                     expires: evidence.expires,
                 };
                 let offer = LinkOffer {
+                    client_class: cert.client_class,
                     invitation: invitation.digest()?,
                     device: cert.device,
                     device_key: cert.device_key,
@@ -1244,7 +1265,7 @@ impl DeviceProof {
                     &evidence.signature,
                 )
             }
-            Self::Recovery(announcement) => {
+            Self::Recovery(announcement) | Self::ExternalRecovery(announcement, _) => {
                 let expected = crate::RecoveryAnnouncement {
                     controller_set: announcement.statement.controller_set.clone(),
                     ..crate::RecoveryAnnouncement::recovered(cert)

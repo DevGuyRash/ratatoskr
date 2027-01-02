@@ -8,7 +8,7 @@ use rtk_explain::{
     },
 };
 
-impl World {
+impl<B: PrimaryFixture> World<B> {
     pub(super) fn explain_requests(&mut self) -> Result<(), Error> {
         let head = self.store.applied_head(JournalKind::Authority)?;
         let mut authority = Vec::new();

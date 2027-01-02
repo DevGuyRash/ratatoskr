@@ -12,12 +12,16 @@
 use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
 use crate::{Error, Result, config::ConsentConfig};
+use rtk_env::log::{self, note};
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentScope, ConsentSubject,
     ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
 };
 use rtk_sdk::ConsentUnderReview;
 use rtk_types::{Outcome, PrincipalId, Timestamp};
+
+/// The protection and its limits, shown before the controller decides (§12.9).
+const CONTROLLER_LIMIT: &str = "An injected or misbehaving agent that does not control a controller key cannot widen its own exposure. A malicious or compromised controller can loosen the manifest. This protection does not cover a sidecar that can reach the controller key (CC-3) or a compromised endpoint that already holds the plaintext.";
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 /// What somebody hears whose widening has its place in the space.
@@ -66,7 +70,13 @@ pub async fn apply(
         if runtime.enrollment().is_ok()
             && let Err(error) = crate::roles::enrollment::renew_consent(runtime).await
         {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
+            note!(
+                Warn,
+                log::Step::Consent,
+                "the organization did not renew this agent's consent",
+                principal = runtime.principal(),
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         return Ok(());
     }
@@ -100,7 +110,7 @@ pub(crate) async fn standing(runtime: &EndpointRuntime) -> Result<rtk_api::dto::
         ),
         None => (
             State::Unreviewed,
-            "Nobody has reviewed what this agent accepts: introductions wait in `rtk airlock list` until the person who controls it approves with `rtk consent review`. Without that, it declines them 30 days after it was enrolled.",
+            "Nobody has reviewed what this agent accepts: introductions wait in `rtk airlock list`. Without `rtk consent review`, its initial allowances lapse after 30 days.",
         ),
         Some(review) if review.due() < endpoint.now() => (
             State::Lapsed,
@@ -118,7 +128,7 @@ pub(crate) async fn standing(runtime: &EndpointRuntime) -> Result<rtk_api::dto::
     Ok(ConsentStanding {
         state,
         due: review.as_ref().map(rtk_sdk::ConsentReview::due),
-        explanation: explanation.into(),
+        explanation: format!("{explanation} {CONTROLLER_LIMIT}"),
     })
 }
 
@@ -179,6 +189,12 @@ pub enum Step {
     Review { code: Option<String> },
     /// Refuse a principal from now on.
     Block { principal: PrincipalId },
+    /// Release one earlier publication's copy limits on a single thread.
+    LiftThread {
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        code: Option<String>,
+    },
     /// Show what widening a published derivative decision means, or do it with the code it was
     /// shown with.
     Widen {
@@ -240,15 +256,7 @@ pub(crate) async fn block(runtime: &EndpointRuntime, other: PrincipalId) -> Resu
         |held| held.statement,
     );
     let mut again = Vec::new();
-    for action in [
-        ConsentAction::Contact,
-        ConsentAction::Admission,
-        ConsentAction::Dispatch,
-        ConsentAction::Secrets,
-        ConsentAction::Wake,
-        ConsentAction::Mention,
-        ConsentAction::ReplyNotification,
-    ] {
+    for action in rtk_sdk::BLOCK_ACTIONS {
         let deny = rtk_proto::ConsentRule::new(
             ConsentSubject::Principal(other),
             action,
@@ -343,6 +351,25 @@ pub(crate) async fn reset(runtime: &EndpointRuntime, code: Option<&str>) -> Resu
     sign_shown(runtime, body, code).await
 }
 
+const LIFTED: &str = "The signed thread release was published. Other restrictions still apply. Run lift-thread again to check for another publication.";
+
+pub(crate) async fn lift_thread(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+    code: Option<&str>,
+) -> Result<(Option<(rtk_types::ProposalId, String)>, &'static str)> {
+    let body = runtime
+        .endpoint()
+        .thread_release(space, thread)
+        .await
+        .map_err(domain)?;
+    match sign_shown(runtime, body, code).await? {
+        Loosening::Shown(id, text) => Ok((Some((id, text)), LIFTED)),
+        Loosening::Signed(decision) => Ok((None, loosen(runtime, *decision).await?)),
+    }
+}
+
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
 /// last decided (§12.9 `consent:loosen`). Without the code it shows what that means. With it, the
 /// controller keys this machine holds sign exactly that, and it counts from its place in the space.
@@ -409,6 +436,7 @@ pub(crate) enum Loosening {
 
 /// Separate local instructions from the exact decision being approved.
 fn preview(hints: &str, decision: &str, code: Option<&str>) -> String {
+    let hints = format!("{CONTROLLER_LIMIT}\n{hints}");
     match code {
         Some(code) => format!(
             "Local hints only (not covered by the code). Verify the IDs independently.\n{hints}\n\nDecision covered by the code:\n{decision}\nCode: {code}"
@@ -438,7 +466,12 @@ async fn sign_shown(
     let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
     let here = immediate
         || (keys.len() == 1
-            && (reset || matches!(body, ControllerStatementBody::DerivativeLoosen { .. })));
+            && (reset
+                || matches!(
+                    body,
+                    ControllerStatementBody::DerivativeLoosen { .. }
+                        | ControllerStatementBody::LiftThread { .. }
+                )));
     let mut decision = format!("Principal {}.\n", runtime.principal());
     let mut stable = body.clone();
     match &mut stable {
@@ -458,6 +491,7 @@ async fn sign_shown(
             decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
         }
         ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::MentionPull { .. } => {
             decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
         }
@@ -484,7 +518,8 @@ async fn sign_shown(
             hints.push('\n');
         }
         if here {
-            hints.push_str("It is signed with keys on this machine, which every program of your account can use.");
+            hints.push_str("It is signed with keys on this machine. ");
+            hints.push_str(crate::ceremony::SHARED_MEANS);
         } else {
             let command = if reset { "replace" } else { "loosen" };
             let body = serde_json::to_string(&statement.body)
@@ -528,6 +563,7 @@ pub(crate) fn decided_here(body: &ControllerStatementBody) -> bool {
     matches!(
         body.opened(),
         ControllerStatementBody::DerivativeLoosen { .. }
+            | ControllerStatementBody::LiftThread { .. }
             | ControllerStatementBody::MentionPull { .. }
     )
 }
@@ -564,13 +600,17 @@ pub(crate) async fn loosen(
             _ => Err(Error::denied("the proposed decision did not take effect")),
         };
     }
+    let lift = matches!(
+        decision.statement.body.opened(),
+        ControllerStatementBody::LiftThread { .. }
+    );
     let id = endpoint.widen_derivative_consent(decision).await;
     let id = id.map_err(domain)?;
     client
         .wait_accepted(id, BROKER_WAIT)
         .await
         .map_err(domain)?;
-    Ok(WIDENED)
+    Ok(if lift { LIFTED } else { WIDENED })
 }
 
 /// `rtk consent review`: what is in force for this agent and what its operator still has to
@@ -689,7 +729,6 @@ fn render(
     remote: bool,
 ) -> String {
     use std::fmt::Write;
-    let signed = shown.review.is_some();
     let rule = |text: &mut String, rule: &rtk_proto::ConsentRule| {
         let mut limits = String::new();
         if let Some(ceiling) = rule.ceiling() {
@@ -701,11 +740,14 @@ fn render(
         if let Some(derivative) = rule.derivative() {
             let _ = write!(limits, ", derivatives {derivative:?}");
         }
-        if !signed
-            && rule.action() == ConsentAction::Contact
+        if rule.action() == ConsentAction::Contact
             && rule.decision() == ConsentDecision::Allow
+            && !matches!(
+                rule.subject(),
+                rtk_proto::ConsentSubject::DirectIntroduction { .. }
+            )
         {
-            limits.push_str(", but introductions wait until you approve this version");
+            limits.push_str(", introductions still wait in the airlock");
         }
         let named = rtk_policy::RuleRef::from_rule(rule);
         let end = rule
@@ -772,6 +814,25 @@ fn render(
                 .map(ToString::to_string)
                 .collect(),
         );
+        // A ceiling is shown only where the operator set one: none set is not "none".
+        if let Some(most) = policy.wake_ceiling {
+            list(&mut text, "woken at most at", vec![most.to_string()]);
+        }
+        if !policy.refused.is_empty() {
+            let refused = policy.refused.iter().map(|action| format!("{action:?}"));
+            list(&mut text, "allowed to nobody", refused.collect());
+        }
+        if let Some(most) = &policy.derivatives {
+            list(
+                &mut text,
+                "copies of its messages at most",
+                vec![format!("{most:?}")],
+            );
+        }
+        if let Some(platforms) = &policy.bridge_platforms {
+            let platforms = platforms.iter().cloned().collect();
+            list(&mut text, "platforms it may opt in to", platforms);
+        }
     }
     match &shown.review {
         Some(review) if remote => {
@@ -811,6 +872,10 @@ fn render(
             ControllerStatementBody::ControllerChange { .. } => {
                 ("the controller keys of this principal change", &[][..])
             }
+            ControllerStatementBody::RevealAllow { .. } => (
+                "the value of a stored secret can be shown on the device that asked",
+                &[][..],
+            ),
             _ => (
                 "another signed change of this principal takes effect",
                 &[][..],

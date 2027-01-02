@@ -152,6 +152,26 @@ const KEEP: [ConsentAction; 4] = [
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_broker_reason_is_visible_on_the_sender_receipt() {
+    let t = Team::new(Arc::new(SystemClock), 417).await;
+    t._broker.grant_no_wake(1);
+    let sender = &t.alice.endpoint;
+    let id = sender
+        .send(wake(t.space, t.thread, t.bob.principal))
+        .await
+        .unwrap();
+    let message = t.delivered(&t.alice, &t.a, id, &t.bob).await;
+    assert_eq!(sender.wake_granted(id).await.unwrap(), WakeLevel::None);
+    let outcome = sender.wake_outcome(id).await.unwrap().unwrap();
+    assert_eq!(outcome.to_string(), "wake-denied: unreported");
+    assert_eq!(
+        sender.message_trace(message).await.unwrap().wake_outcome,
+        Some(outcome)
+    );
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wake_budgets_hold_across_dispatches_and_refill_with_their_window() {
     let clock = ManualClock::new(SystemClock.now());
     let t = Team::new(Arc::new(clock.clone()), 401).await;
@@ -286,7 +306,30 @@ async fn a_mention_its_target_refuses_is_reported_with_the_uniform_result() {
             == vec![(t.bob.principal, MentionResult::Unresolved)]
     })
     .await;
+    let mut attempt = wake(t.space, t.thread, t.bob.principal);
+    attempt.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(t.bob.principal),
+        start: 0,
+        end: 4,
+    });
+    let blocked = t.alice_sends(attempt).await;
+    assert_eq!(
+        t.bob.endpoint.dispatch(blocked).await.unwrap().level,
+        WakeLevel::None,
+        "ordinary wake consent cannot override a refused mention"
+    );
     let stranger = PrincipalId::from_bytes([0x42; 16]);
+    for principal in [stranger, t.bob.principal] {
+        for (start, end) in [(0, 1), (2, 2)] {
+            let error = t
+                .alice
+                .endpoint
+                .send_mentions(t.space, t.thread, "é".into(), vec![(principal, start, end)])
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::Malformed);
+        }
+    }
     let (_, results) = t
         .alice
         .endpoint
@@ -392,6 +435,31 @@ async fn a_mention_into_an_unfollowed_thread_is_valid_but_not_delivered_until_su
     assert_eq!(
         t.alice.endpoint.mention_results(mention).await.unwrap(),
         vec![(t.bob.principal, MentionResult::Valid)]
+    );
+    t.bob.endpoint.burn_local(mention).await.unwrap();
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(mention)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    assert_eq!(
+        t.alice.endpoint.mention_results(mention).await.unwrap(),
+        vec![(t.bob.principal, MentionResult::Valid)],
+        "burning one copy does not change the sender's copy"
+    );
+    t.alice.endpoint.burn_local(mention).await.unwrap();
+    assert_eq!(
+        t.alice
+            .endpoint
+            .mention_results(mention)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
     );
     t.close().await;
 }

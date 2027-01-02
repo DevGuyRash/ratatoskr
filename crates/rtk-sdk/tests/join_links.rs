@@ -18,7 +18,7 @@ use common::{Member, WAIT, eventually};
 use parties::*;
 use rtk_proto::{CeremonyDecision, Payload, PrincipalKind};
 use rtk_sdk::links::{LinkCreate, LinkCredential};
-use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption};
+use rtk_sdk::{Compose, Endpoint, EnrollSpec, JoinStatus, LinkRedemption, SdkError};
 use rtk_types::{
     ConfidentialityLabel, DurationMs, LinkId, LinkLevel, Outcome, PrincipalId, SpaceId, ThreadId,
 };
@@ -223,6 +223,86 @@ async fn offline_guest() {
     shutdown(world).await;
 }
 
+#[test]
+fn a_guest_refusing_the_welcome_is_removed_and_the_ticket_stays_spent() {
+    join_runtime::on_stack(refused_guest);
+}
+
+async fn refused_guest() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, carol_client) = stranger(&world, 315).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let seen = redeem(&world, &carol, &url).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let parties = [(&carol.endpoint, &carol_client), (alice, &world.client)];
+    drive(&parties, "the redemption reaches its creator", || async {
+        !alice.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    decide(&world, link, &seen, CeremonyDecision::Confirm).await;
+    // Alice takes the last step of a round, so Carol did not look for the Welcome yet.
+    drive(&parties, "the Welcome is handed over", || async {
+        status(alice, &seen).await == JoinStatus::Admitted
+    })
+    .await;
+    assert_eq!(status(&carol.endpoint, &seen).await, JoinStatus::Pending);
+    let deny = ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Admission,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    carol.narrow_consent(&world.pki, vec![deny], &[]).await;
+    drive(&parties, "the signed refusal causes a removal", || async {
+        status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
+            && !alice
+                .space_info(space)
+                .await
+                .unwrap()
+                .members
+                .contains(&carol.principal)
+    })
+    .await;
+    assert!(
+        carol
+            .endpoint
+            .join_progress(seen.request)
+            .await
+            .unwrap()
+            .unwrap()
+            .waiting
+            .is_none()
+    );
+    assert!(
+        alice
+            .admission_notice(Some(space))
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("rtk invite")
+    );
+    let info = world
+        .client
+        .link_get(space, link, world.origin())
+        .await
+        .unwrap();
+    assert_eq!(info.redemptions, 1);
+    let (other, waiting) = stranger(&world, 316).await;
+    assert!(redeem(&world, &other, &url).await.is_err());
+    for client in [bob_client, carol_client, waiting] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// Two people redeem one single-use link. The first holds it, the second gets the uniform
 /// not-found, and is let in once the creator refused the first, who stays out.
 #[test]
@@ -259,6 +339,7 @@ async fn exclusive_redemption() {
         alice.drive_pending_joins(&world.client).await.unwrap();
     }
     let waiting = alice.link_redeemers(link).await.unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(waiting.len(), 1, "one ticket, one redeemer");
     assert_eq!(waiting[0].device, carol.device);
 
@@ -453,12 +534,27 @@ async fn open_label() {
         async move { at.space_info(space).await.unwrap().label == ConfidentialityLabel::OpenSealed }
     };
     assert!(!open(&bob.endpoint).await);
+    let approved = request(&world, space, &[thread], true);
+    let draft = alice
+        .prepare_link(approved.clone(), world.origin(), None)
+        .await
+        .unwrap();
     let mut input = request(&world, space, &[thread], false);
     input.mode = rtk_links::RetrievalMode::Repeatable;
     input.join.as_mut().unwrap().uses = 2;
     let (link, url) = create(&world, input).await;
     eventually(&bob.endpoint, || open(&bob.endpoint)).await;
     assert!(open(alice).await);
+    let fresh = alice
+        .prepare_link(approved, world.origin(), None)
+        .await
+        .unwrap();
+    assert_ne!(draft.link, fresh.link);
+    assert_eq!(
+        fresh.declaration.source_label,
+        ConfidentialityLabel::OpenSealed
+    );
+    assert!(alice.link_over(draft.link).await.unwrap());
 
     let mut guests = Vec::new();
     for seed in [343, 344] {
@@ -529,7 +625,18 @@ async fn revoked_link() {
     let (carol, carol_client) = stranger(&world, 353).await;
     let (dave, dave_client) = stranger(&world, 354).await;
     let alice = &world.alice.endpoint;
-    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let input = request(&world, space, &[thread], true);
+    let (link, url) = create(&world, input.clone()).await;
+    // An unrelated installed partner advertises the local address.
+    let remote = world.pki.separate_org(89);
+    let other = remote.connection(
+        format!("127.0.0.1:{}", world.port).parse().unwrap(),
+        vec![1; 32],
+    );
+    dave.endpoint
+        .trust_partners(Some(world.pki.partners(vec![other])))
+        .await
+        .unwrap();
     let ticket = dave
         .endpoint
         .open_join_ticket(&url, None, &world.holder())
@@ -542,6 +649,9 @@ async fn revoked_link() {
     })
     .await;
     world.client.revoke_link(space, link).await.unwrap();
+    let (replacement, new_url) = create(&world, input).await;
+    assert_ne!(replacement, link);
+    assert_ne!(new_url, url);
     drive(&parties, "the redeemer is not admitted", || async {
         status(&carol.endpoint, &seen).await == JoinStatus::NotAdmitted
     })
@@ -601,6 +711,12 @@ async fn disallowed_link() {
     assert_eq!(level, Outcome::PolicyDenied);
     let gateway = refusal(alice, |input| input.level = LinkLevel::L3).await;
     assert_ne!(gateway, Outcome::DurablyQueued);
+    // Nobody joins a host-confidential space unseen (PC-61).
+    let unseen = refusal(alice, |input| {
+        input.join.as_mut().unwrap().approve_on_redeem = false;
+    })
+    .await;
+    assert_eq!(unseen, Outcome::PolicyDenied);
     // A single use is a single use, and somebody has to be let in somewhere.
     let twice = refusal(alice, |input| input.join.as_mut().unwrap().uses = 2).await;
     assert_eq!(twice, Outcome::Malformed);
@@ -661,6 +777,7 @@ async fn enroll_by_code() {
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
+    assert!(alice.admission_notice(Some(space)).await.unwrap().is_some());
     assert_eq!(
         (&waiting.code, waiting.device),
         (&seen.code, device.device())
@@ -713,6 +830,81 @@ async fn enroll_by_code() {
     let members = alice.space_info(space).await.unwrap().members;
     assert_eq!(members, BTreeSet::from([world.alice.principal]));
 
+    // §13.3: it is on probation, and so is the agent somebody adds for it.
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(364));
+    let added = rtk_sdk::AddedAgent {
+        agent_of: Some(principal),
+        may_add_agents: false,
+    };
+    let grant = alice
+        .issue_operators_agent_ticket(recipient.public_key(), None, added)
+        .await
+        .unwrap();
+    let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+    let child = handoff.ticket.principal.unwrap();
+    let presented = new_device(&world, 366)
+        .await
+        .present_enrollment_ticket(handoff.ticket, common::controllers(child), None, None, None)
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    alice
+        .redeem_enrollment_ticket(claim, world.pki.authority.clone())
+        .await
+        .unwrap();
+    let on_probation = async || {
+        let members = alice.members_on_probation().await.unwrap();
+        members.into_keys().collect::<BTreeSet<_>>()
+    };
+    assert_eq!(on_probation().await, BTreeSet::from([principal, child]));
+    let unsent = async |who| {
+        let authority = world.pki.authority.clone();
+        let status = alice.unsent_probation(who, authority).await.unwrap();
+        status.map(|status| (status.statement.version, status.statement.probationary))
+    };
+    // The link's use brought the server the word on the first. That on its agent is still to go.
+    assert_eq!(unsent(principal).await, None);
+    assert_eq!(unsent(child).await, Some((1, true)));
+    // Its end is for the one that is named.
+    alice.end_probation(vec![principal]).await.unwrap();
+    assert_eq!(on_probation().await, BTreeSet::from([child]));
+    assert_eq!(unsent(principal).await, Some((2, false)));
+
+    // A later window signed by the authority must survive the issuer's inventory for
+    // replacement of the org root. Restoring the ticket's initial window would change replay.
+    let now = world.pki.now();
+    let authority = world
+        .pki
+        .authority_cert
+        .renewed(&world.pki.root, now)
+        .unwrap();
+    let renewal = rtk_identity::CredentialRenewal::sign(
+        &credential,
+        authority,
+        &world.pki.authority,
+        DurationMs::from_hours(48),
+        now,
+    )
+    .unwrap();
+    let mut facts = alice.identity_facts(principal).await.unwrap();
+    facts.credential = renewal.credential.clone();
+    facts.authority = renewal.authority;
+    alice.record_principal(facts).await.unwrap();
+    let inventory = alice
+        .issued_credentials(world.pki.authority.verifying_key())
+        .await
+        .unwrap();
+    let held = inventory
+        .issued
+        .iter()
+        .find(|held| held.credential.principal_id == principal)
+        .unwrap();
+    assert!(!held.altered);
+    assert_eq!(held.credential, renewal.credential.statement);
+
     // The ticket is used up for everybody else.
     let other = Member::enroll(&world.pki, 363, PrincipalKind::Agent).await;
     let late = other
@@ -720,6 +912,56 @@ async fn enroll_by_code() {
         .open_enrollment_link(&url, None, &network)
         .await;
     assert_eq!(refused(late.map(drop)), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+/// §13.3: somebody on probation gives no secret to a stranger, who is anybody of another
+/// organization. Its own organization is none.
+#[test]
+fn nobody_on_probation_gives_a_secret_to_another_organization() {
+    join_runtime::on_stack(no_secret_to_strangers);
+}
+
+async fn no_secret_to_strangers() {
+    let world = world().await;
+    let (bob, client) = stranger(&world, 367).await;
+    common::introduce(&world.alice, &bob).await;
+    let space = bare_space(&world).await;
+    let asks = async |who| {
+        let found = bob.endpoint.secret_recipient(space, who, None).await;
+        matches!(found.unwrap_err(), SdkError::OnProbation(_))
+    };
+    let someone_else = PrincipalId::from_bytes([77; 16]);
+    let submit = async |version, probationary| {
+        let status = rtk_proto::Signed::sign(
+            rtk_broker::wire::PrincipalStatus {
+                principal: bob.principal,
+                org: world.pki.authority_cert.org,
+                version,
+                probationary,
+                issued_at: world.pki.now(),
+            },
+            &world.pki.authority,
+        )
+        .unwrap();
+        let body = rtk_broker::wire::PrincipalStatusSubmit { status };
+        let _: rtk_broker::wire::AuthorityAck = world.client.request(&body, WAIT).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.own_probation().await.unwrap().is_some() == probationary
+        })
+        .await;
+    };
+    assert!(!asks(someone_else).await);
+    submit(1, true).await;
+    assert!(asks(someone_else).await);
+    assert!(!asks(world.alice.principal).await);
+    let own = bob.endpoint.own_probation().await.unwrap().unwrap();
+    // It reads who can end it.
+    let ends = format!("rtk enroll --end-probation {}", bob.principal);
+    assert!(own.to_string().contains(&ends));
+    submit(2, false).await;
+    assert!(!asks(someone_else).await);
+    client.stop().await.ok();
     shutdown(world).await;
 }
 
@@ -1070,13 +1312,13 @@ async fn enrollment_answer(
 }
 
 /// A device that belongs to nobody yet.
-async fn new_device(world: &World, seed: u64) -> Endpoint {
+async fn new_device<P>(world: &World<P>, seed: u64) -> Endpoint {
     new_device_at(world, seed, world.pki.clock.clone()).await
 }
 
 /// As [`new_device`], with a clock of its own.
-async fn new_device_at(
-    world: &World,
+async fn new_device_at<P>(
+    world: &World<P>,
     seed: u64,
     clock: std::sync::Arc<dyn rtk_env::Clock>,
 ) -> Endpoint {
@@ -1088,8 +1330,8 @@ async fn new_device_at(
 }
 
 /// `device` redeems the enrollment link behind `url` for an agent: who it will be, and the code.
-async fn redeem_enrollment(
-    world: &World,
+async fn redeem_enrollment<P>(
+    world: &World<P>,
     device: &Endpoint,
     url: &str,
 ) -> (PrincipalId, LinkRedemption) {
@@ -1099,8 +1341,8 @@ async fn redeem_enrollment(
 }
 
 /// What `device` presents to become the agent behind the enrollment link `url`.
-async fn present(
-    world: &World,
+async fn present<P>(
+    world: &World<P>,
     device: &Endpoint,
     url: &str,
 ) -> (LinkId, PrincipalId, rtk_identity::TicketPresentation) {
@@ -1119,7 +1361,7 @@ async fn present(
     (link, principal, *presentation)
 }
 
-fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
+fn enrollment<P>(world: &World<P>, space: SpaceId) -> LinkCreate {
     let mut input = request(world, space, &[], true);
     input.verb = rtk_links::LinkVerb::Enroll;
     input.join = None;
@@ -2054,5 +2296,270 @@ async fn reissued_guest() {
     );
     client.stop().await.ok();
     bob_client.stop().await.ok();
+    shutdown(world).await;
+}
+/// The broker knows even the links made after the restored snapshot. A replacement leaf
+/// cannot turn a reservation into a use. A use already taken still belongs to one device.
+async fn restored_creator<
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+>(
+    world: World<P>,
+) {
+    use rtk_links::machine::State;
+    let space = bare_space(&world).await;
+    let (mut bob, client) = second_member(&world, space, 751).await;
+    empower(
+        &world,
+        space,
+        &bob,
+        &["read", "send", "invite", "declassify", "link:create:L1"],
+    )
+    .await;
+    let authority = &world.pki.authority;
+    let network = world.holder();
+    let mut snapshot = None;
+    let mut claims = Vec::new();
+    for i in 0..4 {
+        let mut input = enrollment(&world, space);
+        input.enroll.as_mut().unwrap().approve_on_redeem = false;
+        let prepared = bob
+            .endpoint
+            .prepare_link(input, world.origin(), None)
+            .await
+            .unwrap();
+        let created = client.create_link(prepared.link).await.unwrap();
+        let link = prepared.link;
+        let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+        let url = credential.share_url().unwrap().to_string();
+        let device = new_device(&world, 760 + i).await;
+        let (principal, _) = redeem_enrollment(&world, &device, &url).await;
+        assert!(
+            device
+                .enrollment_link_answer(link, &network)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if i != 3 {
+            bob.endpoint.drive_pending_joins(&client).await.unwrap();
+            let taken = client.approved_enrollments(authority).await.unwrap();
+            let pending = taken.iter().find(|e| e.link == link).unwrap();
+            if i == 1 {
+                snapshot = Some(bob.snapshot());
+                let approval = bob
+                    .endpoint
+                    .enroll_redeemer(pending, authority.clone())
+                    .await
+                    .unwrap();
+                client.answer_enrollment(link, approval).await.unwrap();
+            }
+        }
+        claims.push((link, device, principal, url));
+    }
+    common::stopped(&client).await;
+    bob.restore(&world.pki, &snapshot.unwrap()).await;
+    assert_eq!(
+        bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let client = connect(&world, &bob);
+    client.connected(WAIT).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let request = bob
+        .endpoint
+        .rejoin_request(space, world.alice.principal)
+        .await
+        .unwrap();
+    let pending = alice.readmit(request).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    bob.endpoint
+        .accept_welcome(alice.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+
+    let taken = client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].link, claims[0].0);
+    let approval = bob
+        .endpoint
+        .enroll_redeemer(&taken[0], authority.clone())
+        .await
+        .unwrap();
+    client
+        .answer_enrollment(taken[0].link, approval)
+        .await
+        .unwrap();
+    let live = client.link_inventory(space).await.unwrap();
+    let rows = client
+        .link_list(space, None, 16, world.origin())
+        .await
+        .unwrap();
+    for (i, (link, device, principal, url)) in claims.into_iter().enumerate() {
+        assert!(!live.contains_key(&link));
+        let row = rows.iter().find(|r| r.declaration.link == link).unwrap();
+        assert!(world.fetch(&url, true).await.is_err());
+        if i == 3 {
+            assert_eq!(row.state, State::ServingRevoked);
+            assert_eq!(row.redemptions, 0);
+            assert!(ticket_gone(&device, link, &network).await);
+            continue;
+        }
+        assert_eq!((row.state, row.redemptions), (State::Consumed, 1));
+        let answer = device.enrollment_link_answer(link, &network).await;
+        if i == 2 {
+            assert_eq!(
+                refused(answer.map(drop)),
+                Outcome::OutcomeUnknown { reason: None }
+            );
+            assert!(bob.endpoint.identity_facts(principal).await.is_err());
+        } else {
+            let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+                panic!("the authority's answer survives");
+            };
+            assert_eq!(
+                device
+                    .install_link(*approval)
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .principal_id,
+                principal
+            );
+        }
+    }
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_enrollment_creator_sqlite() {
+    restored_creator(world().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_enrollment_creator_postgres() {
+    let Some((primary, _journal, _cluster)) = common::pg::stores().await else {
+        return;
+    };
+    let pki = broker_pki();
+    let clock = pki.clock.clone();
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    restored_creator(with_primary(pki, alice, tempfile::tempdir().unwrap(), primary, clock).await)
+        .await;
+}
+
+#[test]
+fn a_projection_guest_reads_the_selected_seed_after_the_add() {
+    join_runtime::on_stack(projection_seed);
+}
+
+async fn projection_seed() {
+    let world = world().await;
+    let host = &world.alice.endpoint;
+    let creator = world.alice.principal;
+    let source = bare_space(&world).await;
+    let thread = host.space_info(source).await.unwrap().main_thread;
+    let authority = |export_grants| rtk_sdk::AuthorityRules {
+        rights: Some(rights(&[
+            "send",
+            "read",
+            "project",
+            "declassify",
+            "space:admin",
+            "invite",
+            "admit",
+        ])),
+        export_grants,
+        ..Default::default()
+    };
+    let id = host
+        .publish_authority(source, creator, authority(vec![]))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let id = host
+        .publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let mut compose = text(source, thread, "selected before the guest joined");
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    let id = host.send(compose).await.unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    let selected = host.sent_ref(id).await.unwrap();
+    let destination = host
+        .fork_space(
+            vec![selected],
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::space_management::CreationOptions {
+                name: "projected".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: None,
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+    host.publish_space(&world.client, destination)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    eventually(host, || async {
+        !host
+            .projection_inventory(source, None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let first = host.projection_inventory(source, None, 1).await.unwrap()[0].message;
+    let main = host.space_info(destination).await.unwrap().main_thread;
+    let mut input = request(&world, destination, &[main], true);
+    input.join.as_mut().unwrap().projection = Some(first);
+    let (link, url) = create(&world, input).await;
+    let (guest, client) = stranger(&world, 359).await;
+    let audience = BTreeSet::from([creator, guest.principal]);
+    let grants = rights(&["project", "declassify"])
+        .into_iter()
+        .map(|right| rtk_sdk::ExportGrant {
+            right,
+            source_thread: Some(thread),
+            destination,
+            audience: audience.clone(),
+            issued_at: world.pki.now(),
+            expiry: world.pki.now().saturating_add(DurationMs::from_mins(10)),
+        })
+        .collect();
+    let id = host
+        .publish_authority(source, creator, authority(grants))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    admit(&world, link, &url, &guest, &client).await;
+    assert!(guest.endpoint.body(first).await.is_err());
+    eventually(&guest.endpoint, || async {
+        for entry in guest.endpoint.history(destination).await.unwrap() {
+            let Ok(manifest) = guest.endpoint.projection_manifest(entry.message).await else {continue};
+            assert_eq!(manifest.statement.selection.audience, audience);
+            assert_eq!(manifest.statement.selection.sources, [selected]);
+            let Payload::External(value) = guest.endpoint.body(entry.message).await.unwrap().payload else {panic!("copy")};
+            let content: rtk_sdk::DerivedContent = rtk_codec::from_slice(&value.content).unwrap();
+            return matches!(content.payloads.as_slice(), [Payload::Text(message)] if message.text == "selected before the guest joined");
+        }
+        false
+    }).await;
+    client.stop().await.ok();
     shutdown(world).await;
 }

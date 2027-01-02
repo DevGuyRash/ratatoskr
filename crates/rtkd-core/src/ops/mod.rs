@@ -35,11 +35,13 @@ pub mod link;
 pub mod message;
 pub mod notification;
 pub(crate) mod notify;
+mod rehearse;
 #[cfg(all(feature = "opaque", feature = "notify"))]
 pub(crate) use notify::saved_preferences;
 pub(crate) use recovery::DEVICE_LOSS;
 mod custodian;
 mod org_root;
+mod pair_succession;
 mod recovery;
 mod reminder;
 mod reports;
@@ -53,9 +55,11 @@ pub mod up;
 mod webhook;
 pub mod withdrawal;
 
-/// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
+/// One owner per endpoint for join exchanges, appointed sessions, link duties and reconciliation.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
+    stop: tokio_util::sync::CancellationToken,
+    successors: tokio_util::task::AbortOnDropHandle<()>,
     links: tokio_util::task::AbortOnDropHandle<()>,
     reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
@@ -89,6 +93,23 @@ pub struct DispatchContext {
 }
 
 impl DispatchContext {
+    /// This context as each local agent has it: with the agent's endpoint and state directory, as
+    /// for a call it makes itself.
+    #[cfg(feature = "notify")]
+    pub(crate) async fn of_agents(&self) -> Vec<Arc<Self>> {
+        let agents = self.agents.bindings().await.into_iter();
+        agents
+            .map(|(endpoint, state_dir)| {
+                Arc::new(Self {
+                    endpoint: Some(endpoint),
+                    state_dir,
+                    caller: None,
+                    ..self.clone()
+                })
+            })
+            .collect()
+    }
+
     /// A run borrows its principal's endpoint, never the authority to end its gifts.
     async fn require_secret_owner(&self) -> Result<()> {
         if let Some(caller) = self.caller
@@ -100,8 +121,107 @@ impl DispatchContext {
         Ok(())
     }
 
-    /// The classes in force now. A system install verifies its custodian's construction afresh
-    /// (§17.5), so damage, or a repair, shows at the next question.
+    /// Whether this work is for somebody whom the custodian of an ordinary install is kept from: an
+    /// agent that the launcher confined, or anybody while every agent of this account is confined
+    /// ([`crate::custody::ConfinedPeer`]). The custodian runs as its own user there, and a confined agent
+    /// reaches neither its process nor its files (§17.5 "Linux, user install").
+    pub(crate) async fn confined(&self) -> Option<crate::custody::Confined> {
+        if !matches!(self.custodian, Some(CustodianPeer::Local(_))) {
+            return None;
+        }
+        if let Some(confined) = crate::custody::Confined::of(&self.classes) {
+            return Some(confined);
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get() {
+            return peer.holds().await;
+        }
+        None
+    }
+
+    /// A program that the launcher does not confine acts here as the agent `who`.
+    pub(crate) fn unconfined_agent(&self, principal: rtk_types::PrincipalId, who: &str) {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        self.lifecycle.adapters.outside(principal);
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        let _ = principal;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get() {
+            peer.unconfined(who);
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
+        let _ = who;
+    }
+
+    /// The daemon's own part in work somebody asked it for: what it does later by itself is judged by
+    /// what everybody on this device can reach.
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) fn own(&self) -> Self {
+        let mut own = self.clone();
+        own.caller = None;
+        if own.in_containers()
+            || matches!(own.custodian, Some(CustodianPeer::Local(_)))
+                && crate::custody::Confined::of(&own.classes).is_some()
+        {
+            own.classes.custodian = rtk_types::CustodianClass::Sc3;
+            own.classes.enforcement = rtk_types::EnforcementClass::X1;
+        }
+        own
+    }
+
+    /// Whether the services of this installation have containers of their own.
+    pub(crate) fn in_containers(&self) -> bool {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(CustodianPeer::Service(peer)) = &self.custodian {
+            return peer.in_containers();
+        }
+        false
+    }
+
+    /// Whether an agent asks whose own construction nobody here saw. The operator is none.
+    async fn by_unseen_agent(&self) -> bool {
+        match self.classes.enforcement {
+            rtk_types::EnforcementClass::X2 => false,
+            rtk_types::EnforcementClass::X0 => true,
+            _ => match self.caller {
+                Some(caller) => !self.agents.is_owner(caller.token).await,
+                None => false,
+            },
+        }
+    }
+
+    /// The classes in force now toward whoever asks. A system install verifies its custodian's
+    /// construction afresh (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
         #[cfg(any(
             target_os = "linux",
@@ -110,7 +230,11 @@ impl DispatchContext {
             windows
         ))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
-            match peer.classes(self.lifecycle.veiled_unavailable()).await {
+            let beside = peer.in_containers() && self.by_unseen_agent().await;
+            match peer
+                .classes(self.lifecycle.veiled_unavailable(), beside)
+                .await
+            {
                 Ok(classes) => return classes,
                 Err(error) => tracing::warn!(%error, "installed custodian classes"),
             }
@@ -135,16 +259,50 @@ impl DispatchContext {
         {
             classes.custodian = class;
         }
+        if self.confined().await.is_some() {
+            classes.custodian = rtk_types::CustodianClass::Sc2;
+            classes.construction_id = Some(rtk_labels::platform::LINUX_CONFINEMENT.into());
+            classes.s2_guidance = None;
+            classes
+                .unavailable
+                .retain(|id| !id.as_str().starts_with("secret.s2."));
+            return classes;
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(peer) = self.lifecycle.confinement.get()
+            && let Some(reason) = peer.shortfall().await
+        {
+            let guidance = classes.s2_guidance.unwrap_or_default();
+            classes.s2_guidance = Some(format!(
+                "{guidance} It is refused to the daemon itself, for sharing, webhooks and bridges, because {reason}."
+            ).trim_start().to_owned());
+        }
         classes
     }
     /// Exercise authenticated dispatch as an activated run in an in-process
     /// deployment, using the same binding and withdrawal as the agent worker.
     #[cfg(feature = "test-support")]
     pub async fn dispatch_as_run(self: &Arc<Self>, request: Request) -> Result<Value> {
+        let class = rtk_adapters::activation::RunClass::UNCONFINED;
+        self.dispatch_as_run_at(class, request).await
+    }
+
+    /// The same for a run that the launcher measured `class` of.
+    #[cfg(feature = "test-support")]
+    pub async fn dispatch_as_run_at(
+        self: &Arc<Self>,
+        class: rtk_adapters::activation::RunClass,
+        request: Request,
+    ) -> Result<Value> {
         let binding = crate::api::RunBinding {
             endpoint: self.endpoint()?,
             state_dir: self.state_dir.clone(),
-            class: rtk_adapters::activation::RunClass::UNCONFINED,
+            class: watch::channel(Some(class)).1,
         };
         let token = self.agents.lend_run(&self.tokens, binding).await?;
         let caller = ApiCaller {
@@ -152,6 +310,7 @@ impl DispatchContext {
             token: token.id(),
             frontend: None,
             administrator: false,
+            person: false,
         };
         let result =
             dispatch_with_caller(Some(caller), request.operation(), request, self.clone()).await;
@@ -163,7 +322,9 @@ impl DispatchContext {
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
         for (_, mut driver) in drivers {
+            driver.stop.cancel();
             driver.joins.close().await;
+            let _ = driver.successors.await;
             crate::endpoint::end(&mut driver.links).await;
             crate::endpoint::end(&mut driver.reconciler).await;
         }
@@ -187,6 +348,21 @@ impl DispatchContext {
             ..self.clone()
         }
     }
+    /// Start the installation and any agents with durable appointments.
+    /// Each may have to come back without a session at home (§§4.9, 18.4).
+    pub async fn resume_endpoints(&self) {
+        self.resume_joins().await;
+        for agent in self.agents.endpoints().await {
+            if agent
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|spaces| !spaces.is_empty())
+            {
+                self.resume_joins_of(agent).await;
+            }
+        }
+    }
     pub async fn resume_joins(&self) {
         if let Ok(endpoint) = self.endpoint() {
             self.resume_joins_of(endpoint).await;
@@ -195,15 +371,33 @@ impl DispatchContext {
     /// Keep the join exchanges of `endpoint` moving while this daemon runs.
     pub(crate) async fn resume_joins_of(&self, endpoint: Arc<EndpointRuntime>) {
         let mut drivers = self.join_driver.lock().await;
-        if drivers.contains_key(&endpoint.device()) || endpoint.sequencer().await.is_err() {
+        let device = endpoint.device();
+        if drivers.contains_key(&device) {
             return;
         }
-        let device = endpoint.device();
+        // The home service can be gone at startup (§18.4). A durable
+        // appointment also needs the reconciler and link duties. Each
+        // operation still obtains its own live client, including joins.
+        if endpoint.sequencer().await.is_err()
+            && !endpoint
+                .endpoint()
+                .succession_routes()
+                .await
+                .is_ok_and(|routes| !routes.is_empty())
+        {
+            return;
+        }
         // Whoever asks, the duties are those of `endpoint`, with its own records.
         let duties = Arc::new(match self.agents.runtime_of(endpoint.principal()).await {
             Some((agent, state_dir)) => self.for_owned_task().acting_as(agent, state_dir),
             None => self.for_owned_task(),
         });
+        let stop = self.lifecycle.shutdown.child_token();
+        let successors = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let runtime = endpoint.clone();
+            let stop = stop.clone();
+            async move { runtime.follow_successors(stop).await }
+        }));
         let driver = rtk_sdk::JoinDriver::start(endpoint.endpoint().clone(), move || {
             let endpoint = endpoint.clone();
             async move {
@@ -213,15 +407,23 @@ impl DispatchContext {
                 Some((client, Some(kt)))
             }
         });
-        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(duties.clone()),
-        ));
+        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let duties = duties.clone();
+            async move {
+                tokio::join!(
+                    crate::link_duties::run(duties.clone()),
+                    recovery::late_duties(duties)
+                );
+            }
+        }));
         let reconciler =
             tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::reconciler::run(duties)));
         drivers.insert(
             device,
             Drivers {
                 joins: driver,
+                stop,
+                successors,
                 links,
                 reconciler,
             },
@@ -295,7 +497,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
             "this was changed since you read it: read it again, and repeat this with what it says now"
         }
         Outcome::EpochStale => {
-            "this was sent before a change that a device may have missed, so it goes no further there. Whoever made the request reads in `rtk request get` what became of it. Only where that says `epoch-stale` they cancel it, because somebody else may still take it, and submit it again with a new key"
+            "the device may have missed a change. Refresh the space and check the operation's status before trying again. For a request, use `rtk request get`. If it says `epoch-stale`, cancel the old request before submitting it with a new key"
         }
         Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
             "The effect may have happened. Check `rtk request get` with space and request and inspect `rtk reconcile` including not_established. Never repeat an unresolved external effect."
@@ -318,6 +520,12 @@ fn plainly(outcome: &Outcome) -> &'static str {
         }
         Outcome::CapabilityAbsent => {
             "Check this build and the selected session with the operator. Verify that the needed driver is installed and its evidence available."
+        }
+        Outcome::JournalUnavailable => {
+            "The server or this device cannot record this decision now, so it was not carried out. `rtk daemon status` shows under `server_restricted` whether the server refuses everything of the kind until its operator acts. Otherwise repeat it in a minute with the same key."
+        }
+        Outcome::BrokerRecordRegressed => {
+            "The server's record is older than what this device or another member saw. Work with outside effects stops until a person decides: read `rtk space recovery` for the space, and ask whoever runs the server whether it was restored."
         }
         Outcome::CeremonyRequired => {
             "Give the proposal ID to the named human approver for confirmation on their own device. Resume the original operation with that proposal where requested."
@@ -416,14 +624,39 @@ async fn dispatch_scoped(
     let context = if let Some(caller) = caller {
         let mut scoped = (*context).clone();
         scoped.caller = Some(caller);
-        if let Some(run) = context.agents.run(caller.token).await {
+        if let Some(mut run) = context.agents.run(caller.token).await {
+            let class = (*run
+                .class
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| Error::denied("agent run ended before classification"))?)
+            .ok_or_else(|| Error::denied("missing agent run class"))?;
+            if !context.tokens.is_active(caller.token) {
+                return Err(Error::denied("agent run ended"));
+            }
             // An activated agent acts for the principal that was woken, at the class its run
             // really has (PRD §12.6).
             activated = Some(run.endpoint.principal());
+            if class.enforcement != rtk_types::EnforcementClass::X2 {
+                context.unconfined_agent(
+                    run.endpoint.principal(),
+                    &run.endpoint.principal().to_string(),
+                );
+            }
             scoped.endpoint = Some(run.endpoint);
             scoped.state_dir = run.state_dir;
-            scoped.classes.enforcement = run.class.enforcement;
+            scoped.classes.enforcement = class.enforcement;
+            scoped.classes.custodian = class.custodian;
         } else if let Some((endpoint, state_dir)) = context.agents.endpoint(caller.token).await {
+            // An agent that the launcher confines has a credential of its run, never this one. With
+            // `up` the operator makes the agent.
+            if operation != OperationId::Up {
+                context.unconfined_agent(
+                    endpoint.principal(),
+                    &crate::api::agent_name(&state_dir)
+                        .unwrap_or_else(|| endpoint.principal().to_string()),
+                );
+            }
             scoped.endpoint = Some(endpoint);
             scoped.state_dir = state_dir;
         } else if context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
@@ -591,7 +824,7 @@ async fn dispatch_scoped(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .complete_fork_attachments(
+                    .complete_held_files(
                         destination,
                         rtk_proto::MAX_BUNDLE_LEN as u64,
                         client.as_ref(),
@@ -702,7 +935,7 @@ async fn dispatch_scoped(
         }
         Report | ReportOffer | ReportDeclare | ReportRecipients | ReportPreserve | ReportList
         | ReportRead => apart(move || reports::dispatch(operation, request, context)),
-        SpaceRecovery | SpaceRecover => {
+        SpaceSuccession | SpaceRecovery | SpaceRecover => {
             apart(move || recovery::dispatch(operation, request, context))
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
@@ -806,16 +1039,17 @@ async fn dispatch_scoped(
         NotifyAdd | NotifyRemove | NotifyList => {
             apart(move || notify::dispatch(operation, request, context))
         }
-        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallStart | CallJoin
-        | CallLeave | CallEnd | CallMute | CallRecord | CallSetSpeakingMode => {
+        CallList | CallMediaStatus | CallAudioWrite | CallAudioRead | CallVideoWrite
+        | CallVideoRead | CallSpeechRead | CallStart | CallJoin | CallLeave | CallEnd
+        | CallMute | CallRecord | CallSetSpeakingMode => {
             apart(move || call::dispatch(operation, request, context))
         }
         BlobWrite | BlobRead | BlobRemove | BundleExport | BundleImport => {
             apart(move || transfer::dispatch(operation, request, context))
         }
         SecurityAnswer => apart(move || security::dispatch(operation, request, context)),
-        StateList | StateRead | StateWrite | StateWriters | StateHistory | StateWatch
-        | Evidence | Explain | Preflight | Rehearse | Pair => {
+        StateList | StateRead | StateWrite | StateResult | StateWriters | StateHistory
+        | StateWatch | Evidence | Explain | Preflight | Rehearse | Pair => {
             apart(move || diagnostics::dispatch(operation, request, context))
         }
     };
@@ -833,6 +1067,7 @@ async fn dispatch_scoped(
         }
         error
     });
+    let result = on_probation(result, joins.endpoint.as_ref()).await;
     if operation != Preflight {
         joins.resume_joins().await;
     }
@@ -851,6 +1086,52 @@ async fn dispatch_scoped(
             .needs_controller(principal, message::REPLIES_STOPPED);
     }
     result
+}
+
+/// Where a refusal can come from this principal's own probation, say so and who ends it (§13.3).
+async fn on_probation(
+    result: Result<Value>,
+    runtime: Option<&Arc<EndpointRuntime>>,
+) -> Result<Value> {
+    let limits = |outcome: &Outcome| {
+        matches!(
+            outcome,
+            Outcome::PolicyDenied | Outcome::WakeDenied { .. } | Outcome::Overloaded
+        )
+    };
+    let refused = match &result {
+        Err(Error::Refused { outcome, .. } | Error::Explained { outcome, .. }) => limits(outcome),
+        Err(_) => false,
+        Ok(answer) => [
+            &answer["reply"]["outcome"],
+            &answer["reply"]["result"]["wake_outcome"],
+        ]
+        .into_iter()
+        .filter_map(|said| serde_json::from_value(said.clone()).ok())
+        .any(|said| limits(&said)),
+    };
+    let Some(runtime) = runtime.filter(|_| refused) else {
+        return result;
+    };
+    let Ok(Some(own)) = runtime.endpoint().own_probation().await else {
+        return result;
+    };
+    let own = own.to_string();
+    let with = |said: Option<&str>| match said {
+        Some(said) if said.contains(&own) => said.to_owned(),
+        Some(said) => format!("{said} {own}"),
+        None => own.clone(),
+    };
+    match result {
+        Err(error) => Err(Error::Explained {
+            outcome: error.outcome(),
+            reason: with(error.reason()),
+        }),
+        Ok(mut answer) => {
+            answer["reply"]["reason"] = with(answer["reply"]["reason"].as_str()).into();
+            Ok(answer)
+        }
+    }
 }
 
 fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_types::SpaceId>) {
@@ -945,20 +1226,36 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        secret_destination_gaps: Vec::new(),
+        secret_destination_check: None,
         handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
             principal: change.principal, from: change.from.clone(), to: change.to.clone(),
             initiator: change.initiator.clone(), at: change.at,
         }).collect(),
+        pending_leaves: info.pending_leaves.iter().map(|(&principal, &(due_at, overdue))|
+            rtk_api::dto::PendingLeave { principal, due_at, overdue }).collect(),
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            since: row.since.0,
+            join_notice: row.join_notice.clone(),
             comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
-            principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
+            principal: row.principal, agent_of: row.agent_of, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
+            declared_custody: row.declared_custody,
+            secret_custody: row.declared_custody
+                .and_then(rtk_labels::platform::custody_warning)
+                .map(str::to_owned),
         }).collect(),
+        retention: info.retention,
+        auditor: info.auditor,
+        default_burn: info.default_burn.clone(),
+        retention_changes: info.retention_changes.clone(),
         template_policy: Some(info.template_policy.clone()),
         label_text: info.label_text.clone(),
         space: info.space,
+        creator: Some(info.creator),
         name: info.name.clone(),
         confidentiality: info.confidentiality,
+        profile: info.profile.into(),
         discoverability: info.discoverability,
         label: info.label,
         policy_generation: info.policy_generation,
@@ -974,6 +1271,7 @@ pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
         } else {
             "This device never read something that was sent in this space, or was let in again and only one member told it how things stand. It may have been an emergency stop. So its agents start nothing here. You can read and write as before, but it lets no other device back in, and may be unable to change the members or the policy for up to a week. By itself it asks the other members for what it missed. If that can't be had any more, it asks a member who may invite to let it in again, and its agents go on once a second member confirms the state. If it knew of a stop that it is no longer told of, that also ends when somebody who may do so lifts the stop once more. If nobody can let it in, agree over another channel who goes on, then one of you runs `rtk space recover` with the step `propose` and names them in `members`. That starts a new space, where a stop has to be raised again.".into()
         }),
+        undeclared: None,
         verification: verification_view(info),
         introductions_held: Vec::new(),
         size_buckets: info.size_buckets.clone(),

@@ -15,6 +15,7 @@ use crate::outbound::PlatformTransport;
 use crate::registration::Registration;
 use crate::store::{get, key, put};
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_types::{Outcome, PrincipalId, SpaceId};
 use serde::{Deserialize, Serialize};
 
@@ -47,8 +48,38 @@ pub const ASKED_TOO_OFTEN: &str = "You have asked for people too often. Try agai
 
 /// How often one platform user may ask for somebody within [`ASKING`]: each request can look up a name
 /// and put a question before a person (PRD §13.3).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Requests(Vec<(bool, rtk_types::Timestamp)>);
+#[derive(Serialize)]
+pub(crate) enum Admission {
+    Existing,
+    New,
+    Full,
+}
+impl Requests {
+    pub(crate) fn decide(&self, now: rtk_types::Timestamp) -> Admission {
+        let mut count = 0;
+        for (same, at) in &self.0 {
+            if at.saturating_add(ASKING) > now {
+                if *same {
+                    return Admission::Existing;
+                }
+                count += 1;
+            }
+        }
+        if count >= MAX_ASKED {
+            Admission::Full
+        } else {
+            Admission::New
+        }
+    }
+}
+
 const MAX_ASKED: usize = 20;
 const ASKING: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
+
+#[cfg(feature = "email")]
+const DAY: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(24);
 
 /// Requests kept at once for one attachment; more wait on the platform's own retry.
 const PENDING: usize = 64;
@@ -58,6 +89,25 @@ struct Start {
     event: String,
     account: Account,
     text: String,
+    #[serde(default)]
+    ask: Ask,
+}
+/// What a platform user asks of the bridge itself.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Ask {
+    /// To talk to somebody.
+    #[default]
+    Talk,
+    /// To be told what is new in these conversations (PRD §17.6 "See updates").
+    Updates(Vec<rtk_types::RegistrationId>),
+    /// Something by a mail that only claims to be from them.
+    #[cfg(feature = "email")]
+    Unproven,
+}
+/// Whether the command `name` asks something of the bridge itself, and is no operation of the space.
+pub(crate) fn asks_the_bridge(name: &str) -> bool {
+    [START, crate::updates::UPDATES].contains(&name)
 }
 
 /// What a pass over the start requests of one attachment did.
@@ -81,6 +131,7 @@ impl<T> Bridge<T> {
         event: &str,
         account: Account,
         text: String,
+        ask: Ask,
     ) -> Result<()> {
         let config = registration.config();
         if account.platform != config.platform || account.workspace != config.namespace {
@@ -92,6 +143,7 @@ impl<T> Bridge<T> {
             event: event.to_owned(),
             account,
             text,
+            ask,
         };
         self.store
             .transaction(move |tx| {
@@ -163,6 +215,24 @@ impl<T: PlatformTransport> Bridge<T> {
         let tell = |text: &'static str| {
             self.deliver_direct(registration, about, user, Some(text.to_owned()))
         };
+        match &start.ask {
+            Ask::Talk => {}
+            Ask::Updates(conversations) => {
+                let said = self.choose_updates(conversations, &start.text).await?;
+                tell(said.unwrap_or_else(|usage| usage)).await?;
+                return said.map(drop).map_err(|_| Error(Outcome::Malformed));
+            }
+            #[cfg(feature = "email")]
+            Ask::Unproven => {
+                // Once a day at most, so that nobody can have the bridge flood a mailbox by writing
+                // in its name.
+                let day = self.clock.now().as_millis() / DAY.as_millis();
+                let about = crate::dialogue::statement_about(config.space, &("prove", user, day))?;
+                self.deliver_direct(registration, about, user, Some(crate::email::PROVE.into()))
+                    .await?;
+                return Err(Outcome::NotAdmitted.into());
+            }
+        }
         let mut words = start.text.split_whitespace();
         let target = words.next();
         let keep = match (words.next(), words.next()) {
@@ -195,7 +265,7 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::NotFound.into());
         };
         // Said first, once: what the bridge would create, before it creates anything.
-        let (_, offer, said) = self.start_plan(&start.account, keep).await?;
+        let (_, offer, said) = self.start_plan(&start.account, counterpart, keep).await?;
         let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
         let waits = progress == Progress::Waits;
         let said = if asks && waits {
@@ -238,17 +308,28 @@ impl<T: PlatformTransport> Bridge<T> {
             &(account.platform, &account.workspace, &account.user),
         )?;
         let event = start.event.clone();
+        let store = self.store.clone();
         self.store
             .transaction(move |tx| {
                 let mut all: Vec<(String, rtk_types::Timestamp)> =
                     get(tx, &asked)?.unwrap_or_default();
+                let requests = Requests(all.iter().map(|(id, at)| (*id == event, *at)).collect());
+                let decision = requests.decide(now);
+                crate::trace::record(&store, crate::trace::START, &requests, &decision, now);
+                match decision {
+                    Admission::Existing => return Ok(true),
+                    Admission::Full => {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Bridge,
+                            "platform start limit reached",
+                            limit = MAX_ASKED
+                        );
+                        return Ok(false);
+                    }
+                    Admission::New => {}
+                }
                 all.retain(|(_, at)| at.saturating_add(ASKING) > now);
-                if all.iter().any(|(known, _)| *known == event) {
-                    return Ok(true);
-                }
-                if all.len() >= MAX_ASKED {
-                    return Ok(false);
-                }
                 all.push((event, now));
                 put(tx, &asked, &all)?;
                 Ok(true)
@@ -280,7 +361,13 @@ impl<T: PlatformTransport> Bridge<T> {
             [] => None,
             [one] => Some(*one),
             several => {
-                tracing::warn!(target: "rtk_service", %space, members = ?several, "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked. The organization's identity authority has to give the name to one of them");
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked; the organization's identity authority has to give the name to one of them",
+                    space,
+                    holders = several.len()
+                );
                 None
             }
         };

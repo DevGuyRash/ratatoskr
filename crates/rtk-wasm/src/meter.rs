@@ -8,8 +8,9 @@ use std::{
 };
 
 /// Host policy limits, not PRD security defaults (the PRD sets no numeric extension
-/// budgets). Fuel/output are cumulative per generation; allocations/handles/memory
-/// and concurrency are live gauges; network quotas reset per destination window.
+/// budgets). An instance's fuel, wall clock and output are cumulative over a
+/// [`BUDGET_WINDOW`]; allocations/handles/memory and concurrency are live gauges;
+/// network quotas reset per destination window.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Budget {
     pub fuel: u64,
@@ -145,6 +146,31 @@ impl Window {
 pub(crate) struct Account {
     pub usage: Usage,
     windows: BTreeMap<String, Window>,
+    since: Option<Timestamp>,
+}
+
+/// How long an instance's fuel, wall clock and output last (PRD §16.3). An instance can run for as
+/// long as its host does: it goes on after it spent a window, and overruns none.
+pub const BUDGET_WINDOW: DurationMs = DurationMs::from_hours(1);
+
+impl Account {
+    /// Start a new window where the last one is over. The live gauges are left alone: they track
+    /// what is held now.
+    pub fn renew(&mut self, now: Timestamp) {
+        if self
+            .since
+            .is_none_or(|since| now.saturating_since(since) >= BUDGET_WINDOW)
+        {
+            self.restart();
+            self.since = Some(now);
+        }
+    }
+    pub fn restart(&mut self) {
+        self.usage.fuel = 0;
+        self.usage.wall_clock_ms = 0;
+        self.usage.output = 0;
+        self.since = None;
+    }
 }
 pub(crate) type SharedAccount = Arc<Mutex<Account>>;
 

@@ -12,10 +12,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BrokerError, BrokerResult};
 
+/// The operator explicitly publishes this root-signed list (§18.1).
+pub const PUBLIC_PARTNERS: &str = "public-partner-orgs.rce";
+pub const PARTNER_LIST_PATH: &str = "/v1/partner-orgs";
+pub const MAX_PARTNER_LIST: usize = 1024 * 1024;
+
 /// The whole configuration file.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Operator limits for the broker's outgoing webhooks.
+    #[serde(default)]
+    pub webhooks: WebhookConfig,
     /// Directory subjects suppressed by this operator (§13.3), including later revisions.
     #[serde(default)]
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
@@ -26,6 +34,7 @@ pub struct BrokerConfig {
     /// The primary store.
     pub store: StoreConfig,
     /// The authority and execution-evidence journals.
+    #[serde(default)]
     pub journal: JournalConfig,
     /// The sequencer lease coordinator.
     #[serde(default)]
@@ -33,6 +42,11 @@ pub struct BrokerConfig {
     /// Bounded operational limits.
     #[serde(default)]
     pub limits: Limits,
+    /// The security bounds this server is held to where they differ from the shipped ones (§3.9),
+    /// written as in a daemon's configuration: `kt-max-staleness` for the logs of partners' orgs and
+    /// `dedup-retention` for the events of webhooks it takes in for members.
+    #[serde(default)]
+    pub bounds: std::collections::BTreeMap<rtk_types::Param, String>,
     /// Rate limits and abuse controls (§13.3).
     #[serde(default)]
     pub rate: RateLimits,
@@ -46,6 +60,10 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Servers that took single conversations over (§18.4). Readers of a copy ask them through
+    /// this server whether the original was deleted (§8.8).
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
     /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
     #[cfg(feature = "acme")]
     pub acme: Option<rtk_net::renewal::AcmeConfig>,
@@ -93,8 +111,30 @@ impl BrokerConfig {
         Ok(config)
     }
 
+    /// The security bounds that `[bounds]` states. One that this server follows nothing of is refused,
+    /// so that no setting is without effect.
+    pub fn security_bounds(&self) -> BrokerResult<rtk_types::SecurityBounds> {
+        use rtk_types::Param;
+        let mut chosen = rtk_types::SecurityBounds::default();
+        for (parameter, text) in &self.bounds {
+            if !matches!(parameter, Param::KtMaxStaleness | Param::DedupRetention) {
+                return Err(BrokerError::Config(format!(
+                    "bounds.{parameter}: the server follows no setting of this bound; remove it"
+                )));
+            }
+            let value = parameter.read(text).ok_or_else(|| {
+                BrokerError::Config(format!("bounds.{parameter} is no value with a unit"))
+            })?;
+            chosen
+                .set(*parameter, value)
+                .map_err(|outcome| BrokerError::Config(format!("bounds: {outcome}")))?;
+        }
+        Ok(chosen)
+    }
+
     fn validate(&self) -> BrokerResult<()> {
         self.limits.validate()?;
+        self.security_bounds()?;
         if self
             .operator
             .backup_retention_days
@@ -111,6 +151,25 @@ impl BrokerConfig {
         {
             return Err(BrokerError::Config(
                 "the OHTTP gateway role must be declared".into(),
+            ));
+        }
+        let JournalConfig {
+            authority,
+            evidence,
+            object_store,
+            ..
+        } = &self.journal;
+        if matches!(self.store, StoreConfig::Postgres { .. })
+            && authority.is_none()
+            && evidence.is_none()
+            && object_store.is_none()
+        {
+            return Err(BrokerError::Config(
+                "a broker on PostgreSQL keeps its journals in a second PostgreSQL cluster that \
+                 shares nothing with the first: name one database there in [journal.authority] and \
+                 another in [journal.evidence]. An object store in [journal.object_store] is the \
+                 alternative"
+                    .into(),
             ));
         }
         match self.journal.targets()? {
@@ -146,7 +205,11 @@ impl BrokerConfig {
                 "client certificates end at the reverse proxy: set proxy_ca or client_ca".into(),
             ));
         }
-        if let StoreConfig::Sqlite { path, spaces } = &self.store {
+        {
+            let (path, spaces) = match &self.store {
+                StoreConfig::Sqlite { path, spaces } => (Some(path), spaces),
+                StoreConfig::Postgres { spaces, .. } => (None, spaces),
+            };
             let mut seen = std::collections::BTreeSet::new();
             for entry in spaces {
                 if !seen.insert(entry.space) {
@@ -155,7 +218,10 @@ impl BrokerConfig {
                         entry.space
                     )));
                 }
-                if entry.database.as_ref() == Some(path) {
+                if path.is_none() && entry.database.is_some() {
+                    return Err(BrokerError::Config("database files require SQLite".into()));
+                }
+                if path.is_some() && entry.database.as_ref() == path {
                     return Err(BrokerError::Config(format!(
                         "{} already uses the shared database; name a database of its own",
                         entry.space
@@ -170,6 +236,12 @@ impl BrokerConfig {
     }
 
     /// Resolve a path from the configuration against the state directory.
+    pub fn signing_directory(&self) -> PathBuf {
+        self.state.successor.map_or_else(
+            || self.state.dir.clone(),
+            |n| self.state.dir.join(format!("sequencer-{n}")),
+        )
+    }
     pub fn state_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_owned()
@@ -183,7 +255,8 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
     let lowered = conninfo.to_ascii_lowercase();
     if lowered.contains("password") || lowered.contains(":@") || lowered.contains("passfile") {
         return Err(BrokerError::Config(
-            "a database connection string must not carry a password; use TLS client certificates"
+            "a database connection string must not carry a password. Name a TLS client certificate \
+             beside it: client = { tls_cert = \"broker.pem\", tls_key = \"broker.key\" }"
                 .into(),
         ));
     }
@@ -205,6 +278,18 @@ pub struct ObliviousGatewayConfig {
 pub struct DailyGatewaySeed {
     pub utc_day: u64,
     pub seed_file: PathBuf,
+}
+
+/// Destination policy for webhook challenges, ping and member delivery (§17.3).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Empty allows all otherwise eligible public HTTPS origins.
+    pub allowed_origins: Vec<String>,
+    /// Takes precedence over the allowed list.
+    pub denied_origins: Vec<String>,
+    /// Local bind address, with no fallback.
+    pub source_address: Option<std::net::IpAddr>,
 }
 
 /// The TLS listener.
@@ -236,6 +321,14 @@ pub struct ServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateConfig {
+    /// A fresh signing-key directory below the same surviving server state.
+    /// The original server omits this. Each replacement takes a new number.
+    pub successor: Option<std::num::NonZeroU32>,
+    /// The directory holding the former server's `broker.seed` if that no longer lies in `dir`.
+    /// A replacement needs it once, while it is installed, to take over the attachments of
+    /// earlier messages (§18.4). Without it they are withheld and the rest goes on.
+    #[serde(default)]
+    pub former_seed: Option<PathBuf>,
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
@@ -253,6 +346,9 @@ pub struct StateConfig {
     pub embedded: bool,
     /// Optional root outside personal server backups (§19).
     pub progress_dir: Option<PathBuf>,
+    /// Set for one start by [`crate::accept_loss`], and by no configuration file.
+    #[serde(skip)]
+    pub(crate) acceptance: Option<crate::journal::Acceptance>,
 }
 
 /// How one hot space is stored apart from the others (§15.2).
@@ -275,6 +371,17 @@ fn default_weight() -> std::num::NonZeroU16 {
     std::num::NonZeroU16::MIN
 }
 
+/// The TLS certificate a PostgreSQL server knows the broker by, in place of a password. Both files
+/// are read for each connection, so they can be renewed in place.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertificate {
+    /// The certificate chain (PEM).
+    pub tls_cert: PathBuf,
+    /// The owner-only PKCS#8 private key (PEM).
+    pub tls_key: PathBuf,
+}
+
 /// The primary store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
@@ -293,11 +400,17 @@ pub enum StoreConfig {
         conninfo: String,
         /// The CA certificate (PEM) the server's certificate must chain to.
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
+        /// Relative shares of sequenced writer admission (§15.2).
+        #[serde(default)]
+        spaces: Vec<SpaceStore>,
     },
 }
 
 /// The two journals: either both in one object store, or each in the store named for it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JournalConfig {
     /// The authority journal (§19), unless an object store holds both.
@@ -404,6 +517,9 @@ pub enum JournalTarget {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
     },
 }
 
@@ -425,6 +541,10 @@ pub enum LeaseConfig {
     Raft {
         /// Hex broker IDs (SHA-256 of each member's broker signing key), including this broker.
         members: Vec<String>,
+        /// Hex broker IDs of members that are gone for good, whose places `members` gives to
+        /// others. The majority of the rest takes them out; they are never listened to again.
+        #[serde(default)]
+        former: Vec<String>,
         /// Local durable Raft state; never shared between members.
         path: PathBuf,
         /// Lease duration; renewals require the Raft majority.
@@ -437,6 +557,9 @@ pub enum LeaseConfig {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
         /// How long an unrenewed lease stays valid.
         #[serde(default = "default_lease_ttl")]
         ttl_ms: u64,
@@ -483,6 +606,8 @@ pub struct Limits {
     pub retry_after_ms: u64,
     /// The largest request hop count accepted (§6.4).
     pub max_hops: u32,
+    /// How long a join request may wait for a decision (§13.9).
+    pub airlock_window_ms: u64,
     /// Maximum claim lease length (§14.2). Longer requests are refused, never silently shortened.
     pub claim_lease_ms: u64,
     /// A long-poll waits at most this long.
@@ -509,6 +634,9 @@ pub struct Limits {
     pub pool_per_sink: usize,
 }
 
+/// Default request ancestry limit for spaces and sequencers (§6.4).
+pub const DEFAULT_MAX_HOPS: u32 = 8;
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -527,7 +655,8 @@ impl Default for Limits {
             subscription_buffer: 256,
             catch_up_page: 128,
             retry_after_ms: 1_000,
-            max_hops: 8,
+            max_hops: crate::config::DEFAULT_MAX_HOPS,
+            airlock_window_ms: rtk_types::defaults::AIRLOCK_WINDOW.as_millis(),
             claim_lease_ms: rtk_proto::CLAIM_LEASE.as_millis(),
             long_poll_ms: 25_000,
             compute_threads: 0,
@@ -567,6 +696,7 @@ impl Limits {
             || self.write_timeout_ms == 0
             || self.session_ttl_ms == 0
             || self.replay_window_ms == 0
+            || self.airlock_window_ms == 0
             || self.claim_lease_ms == 0
             || self.wake_budget_window_ms == 0
             || self.max_blob_chunks == 0
@@ -628,6 +758,10 @@ pub struct RateLimits {
     pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
+    /// Refused cursor reads, shared by all devices of a principal.
+    pub refused_cursors: Rate,
+    /// Refused cursor reads on one authenticated session.
+    pub refused_cursors_per_session: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
     /// Searches of transparent spaces, per member and per org.
@@ -636,9 +770,11 @@ pub struct RateLimits {
     pub feeds: Rate,
     /// Session establishments, per device.
     pub sessions: Rate,
+    /// Reaction updates across spaces, per principal and per org (§6.9).
+    pub reactions: Rate,
     /// Push pings, per device.
     pub pings: Rate,
-    /// Link fetches, per address.
+    /// Link fetches, per address and independently per link across all readers.
     pub link_fetches: Rate,
     /// Link and paste creations, per identity and per org (§13.3).
     pub link_creations: Rate,
@@ -662,10 +798,15 @@ impl Default for RateLimits {
             readmissions: Rate::new(600, 3_600_000),
             secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
+            // Even on probation a full session window of concurrent
+            // successful reads can reserve its places before any finish.
+            refused_cursors: Rate::new(2048, 60_000),
+            refused_cursors_per_session: Rate::new(512, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),
             feeds: Rate::new(600, 60_000),
             sessions: Rate::new(30, 60_000),
+            reactions: Rate::new(30, 60_000),
             pings: Rate::new(30, 60_000),
             link_fetches: Rate::new(120, 60_000),
             link_creations: Rate::new(60, 3_600_000),
@@ -773,6 +914,28 @@ pub struct PeerConfig {
     /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
     /// peering across orgs; cluster-only peers with no homed orgs need no such map.
     pub kt: Option<PathBuf>,
+    /// Signed steps of the peer's key changes (`server-keys.rce`), in their order. Only needed
+    /// where the peer cannot show them itself, because it was lost right after a change or its
+    /// witnesses have not signed yet. Otherwise this broker follows the peer by itself.
+    #[serde(default)]
+    pub key_changes: Vec<PathBuf>,
+    /// The key of the partner's server that this one stands in for, after the members of a shared
+    /// space appointed it (§18.4). That server's entry stays, with its orgs. This one names none.
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
+/// A server that took over a conversation, as this one reaches it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    /// `https://host:port`, without a trailing slash.
+    pub origin: String,
+    /// The CA certificate (PEM) of its listener. Without one: the public web roots.
+    pub ca: Option<PathBuf>,
+    /// The addresses of the host. Empty: the public ones its name resolves to.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.
@@ -846,6 +1009,27 @@ transparency_report_cadence = "yearly"
         assert_eq!(config.lease, LeaseConfig::Single);
         assert_eq!(config.limits, Limits::default());
         assert!(config.state.bootstrap_kt.is_empty());
+    }
+
+    /// PRD §3.9: a server may be stricter, never looser, and says of no bound that it follows it
+    /// where it does not.
+    #[test]
+    fn takes_the_security_bounds_that_it_follows() {
+        let with = |line: &str| BrokerConfig::parse(&format!("{BASE}\n[bounds]\n{line}"));
+        let bounds = with("kt-max-staleness = \"30m\"\ndedup-retention = \"60d\"")
+            .unwrap()
+            .security_bounds()
+            .unwrap();
+        assert_eq!(bounds.kt_max_staleness(), DurationMs::from_mins(30));
+        assert_eq!(bounds.dedup_retention(), DurationMs::from_days(60));
+        for refused in [
+            "kt-max-staleness = \"25h\"",
+            "dedup-retention = \"8d\"",
+            "dedup-retention = \"60\"",
+            "consent-freshness = \"10m\"",
+        ] {
+            assert!(with(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

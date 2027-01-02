@@ -105,7 +105,7 @@ async fn outlasts(
         "notify registration" | "webhook registration" => answer
             .open::<wire::NotifyStatus>()
             .is_ok_and(|s| !s.removed),
-        "attachment" => answer
+        "attachment" | "attachment of a message" => answer
             .open::<rtk_broker::blob::BlobChunk>()
             .is_ok_and(|b| b.index == 0 && !b.chunk.is_empty()),
         "another member's journal" | "own journal" => {
@@ -166,24 +166,36 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         ingest: false,
     };
     accepted(&mut alice, declared).await;
-    let (chunks, sealed) =
-        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"a small file").unwrap();
-    let blob = sealed.ciphertext_hash;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let put = BlobPut {
+    // One file is not in a message yet, so its uploader names it alone. The other was sent.
+    let mut uploads = Vec::new();
+    for bytes in [b"a small file".as_slice(), b"a sent file"] {
+        let (chunks, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, bytes).unwrap();
+        let blob = sealed.ciphertext_hash;
+        for (index, chunk) in chunks.iter().enumerate() {
+            let put = BlobPut {
+                cards: None,
+                space,
+                blob,
+                index: index as u32,
+                chunk: chunk.clone(),
+            };
+            accepted(&mut alice, put).await;
+        }
+        let seal = BlobSeal {
             space,
             blob,
-            index: index as u32,
-            chunk: chunk.clone(),
+            chunks: chunks.len() as u32,
         };
-        accepted(&mut alice, put).await;
+        accepted(&mut alice, seal).await;
+        uploads.push(blob);
     }
-    let seal = BlobSeal {
-        space,
-        blob,
-        chunks: chunks.len() as u32,
-    };
-    accepted(&mut alice, seal).await;
+    let (blob, sent) = (uploads[0], uploads[1]);
+    let mut send = message(&alice.id, space, 1, &Spec::text(), b"with a file");
+    attach(&mut alice, &mut send, &[(sent, None)], now()).await;
+    let reply = alice.call(&send).await;
+    let reply = open_or_refusal::<rtk_proto::SendAccepted>(&reply).unwrap();
+    let target = reply.annotation.statement.message_ref();
+    let sent = read_for(&mut alice, target, sent).await;
 
     let mut asked: Vec<(&str, Ask)> = Vec::new();
     let mut ask = |name, frame: Ask| asked.push((name, frame));
@@ -191,6 +203,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         "endpoint.feeds",
         Box::new(move |client: &Client| {
             let query = FeedQuery {
+                control_after: None,
                 nonce: nonce(),
                 device: client.id.device,
                 spaces: vec![space],
@@ -203,6 +216,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         "burn.sync",
         Box::new(move |client: &Client| {
             let query = rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: nonce(),
@@ -239,6 +253,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
     #[cfg(feature = "gateway-links")]
     {
         let query = wire::LinkDiagnosticRead {
+            after: 0,
             space,
             link: rtk_types::LinkId::from_bytes(random16()),
         };
@@ -261,6 +276,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
         index: 0,
     };
     ask("attachment", Box::new(wrapped(query)));
+    ask("attachment of a message", Box::new(wrapped(sent)));
     let query = wire::IdentityLogRead {
         principal: other,
         after: 0,

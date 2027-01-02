@@ -25,10 +25,12 @@ use crate::Result;
 use crate::device_changes::ByCertificate;
 use crate::endpoint::Ctx;
 use crate::facts::{self, ChainEntry, PrincipalFacts};
+use crate::first_code::Why;
 use crate::identity_journal::{entries, is_own, read_through};
 use crate::identity_recovery::Ignored;
+use rtk_env::log::{Step, note};
 pub(crate) use rtk_identity::history::Told;
-use rtk_identity::history::{History, Known};
+use rtk_identity::history::{History, IgnoredRecovery, Known};
 use rtk_identity::{
     ContestedDevices, DeviceSetChange, IdentityEvent, IdentityRecord, JournalIndex,
     JournaledIdentity,
@@ -71,31 +73,76 @@ fn objects(record: &IdentityRecord) -> bool {
 /// A space carried `change` of its principal's devices before the journal has it, or this device made
 /// it: take it on behind what the journal says. One that does not check there is left out.
 pub(crate) fn hear(ctx: &Ctx<'_>, change: DeviceSetChange) -> Result<()> {
-    let principal = change.principal();
-    // Whom the recovery code admitted comes in with its announcement alone, which opens the window to
-    // object (§4.6).
-    if matches!(
-        &change,
-        DeviceSetChange::Admitted { certificate, .. }
-            if matches!(certificate.statement.admitted_by, Admitter::RecoverySigner(_))
-    ) || facts::load(ctx.tx, principal)?.is_none_or(|held| has(&held, &change))
-    {
+    hear_all(ctx, change.principal(), vec![change])
+}
+
+/// [`hear`] of several changes of `principal`'s devices at once, in an order in which they check.
+pub(crate) fn hear_all(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    changes: Vec<DeviceSetChange>,
+) -> Result<()> {
+    let Some(held) = facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let told: Vec<_> = (changes.into_iter())
+        .filter(|change| {
+            // Whom the recovery code admitted comes in with its announcement alone, which opens the
+            // window to object (§4.6).
+            let recovered = matches!(
+                change,
+                DeviceSetChange::Admitted { certificate, .. }
+                    if matches!(certificate.statement.admitted_by, Admitter::RecoverySigner(_))
+            );
+            !recovered && change.principal() == principal && !has(&held, change)
+        })
+        .map(|change| Told {
+            change,
+            follows: None,
+        })
+        .collect();
+    if told.is_empty() {
         return Ok(());
     }
-    let told = Told {
-        change,
-        follows: None,
-    };
-    derive(
-        ctx,
-        principal,
-        read_through(ctx, principal)?,
-        vec![told.clone()],
-    )?;
-    if !facts::load(ctx.tx, principal)?.is_some_and(|held| has(&held, &told.change)) {
-        tracing::info!(target: "rtk_sdk", %principal, "a device-set change that was told did not check");
+    derive(ctx, principal, read_through(ctx, principal)?, told.clone())?;
+    let held = facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+    if told.iter().any(|told| !has(&held, &told.change)) {
+        note!(
+            Refused,
+            Step::Admission,
+            "a device-set change that was told did not check",
+            principal,
+            told = told.len()
+        );
     }
     Ok(())
+}
+
+/// How `device` came by the key it has, for somebody who knows its principal's first device: its
+/// admission and that of whoever admitted it, and what keys these had, in an order in which they check.
+pub(crate) fn lineage(facts: &PrincipalFacts, device: DeviceId) -> Vec<DeviceSetChange> {
+    let mut line = BTreeSet::new();
+    let mut next = Some(device);
+    while let Some(device) = next.filter(|device| line.insert(*device)) {
+        next =
+            facts
+                .entry(device)
+                .and_then(|entry| match entry.certificate.statement.admitted_by {
+                    Admitter::Device(admitter) => Some(admitter),
+                    _ => None,
+                });
+    }
+    told_in(facts)
+        .into_iter()
+        .map(|told| told.change)
+        .filter(|change| match change {
+            DeviceSetChange::Admitted { certificate, .. } => {
+                line.contains(&certificate.statement.device)
+            }
+            DeviceSetChange::KeyRotated { rotation, .. } => line.contains(&rotation.device),
+            _ => false,
+        })
+        .collect()
 }
 
 /// Take on `card`, what somebody showed of a principal. It has to check by itself. `record` verifies
@@ -182,7 +229,18 @@ pub(crate) fn derive(
     let mut visits = journal.len();
     let first = crate::first_code::in_force(ctx, &held, &journal)?;
     // What an objection leads to also depends on who held the controllers.
-    if !journal.iter().filter_map(record_in).any(objects) {
+    if !journal.iter().filter_map(record_in).any(|r| {
+        matches!(r, IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated{rotation,..}) if rotation.statement.controllers.is_some()) ||
+        matches!(r, IdentityRecord::BindingEvidence{..} | IdentityRecord::BindingRevocation{..}) || objects(r)
+            || matches!(
+                r,
+                IdentityRecord::Posture {status:Some(_),..} | IdentityRecord::DeviceStanding(_)
+                    | IdentityRecord::Recovery {
+                        controllers: Some(_),
+                        ..
+                    }
+            )
+    }) {
         journal.retain(|entry| decides(&entry.event));
     }
     let start = PrincipalFacts {
@@ -200,13 +258,26 @@ pub(crate) fn derive(
     let set = match crate::receive::verdict(set)? {
         Ok(set) => set,
         Err(outcome) => {
-            tracing::warn!(target: "rtk_sdk", %principal, %outcome, "the first device of an identity does not check now, so its journal is not followed");
+            note!(
+                Warn,
+                Step::Admission,
+                "the first device of an identity does not check now, so its journal is not followed",
+                principal,
+                outcome
+            );
             return Ok(());
         }
     };
     let index = JournalIndex::of(&journal);
     let first_device = start.chain.first().ok_or(Outcome::NotAdmitted)?.clone();
-    let start_history = History::new(set, first_device, ctx.now, first.contradicted, &index);
+    let start_history = History::new(
+        set,
+        first_device,
+        held.credential.statement.objection_windows.clone(),
+        ctx.now,
+        first.contradicted,
+        &index,
+    );
 
     let read = journal.partition_point(|entry| entry.position <= through);
     let mut contested = ContestedDevices::default();
@@ -225,8 +296,8 @@ pub(crate) fn derive(
             && let Some(why) = journaled.ignored(record)
         {
             let why = match why {
-                Some(why) => why,
-                None => first.why_none.to_owned(),
+                IgnoredRecovery::NoCode => first.why_none,
+                why => Why::Checked(why),
             };
             if let Some(ignored) = Ignored::of(record, why) {
                 ignored.say(ctx)?;
@@ -264,7 +335,13 @@ pub(crate) fn derive(
         }
     }
     if left > 0 {
-        tracing::info!(target: "rtk_sdk", %principal, changes = left, "something told of an identity does not fit its journal and does not count");
+        note!(
+            Refused,
+            Step::Admission,
+            "something told of an identity does not fit its journal and does not count",
+            principal,
+            changes = left
+        );
     }
     for lists in [whole.facts, journaled.facts] {
         let facts = PrincipalFacts {
@@ -282,7 +359,13 @@ pub(crate) fn derive(
             if let Err(outcome) =
                 crate::receive::verdict(facts::record_derived(ctx.tx, trust, ctx.now, facts))?
             {
-                tracing::error!(target: "rtk_sdk", %principal, %outcome, "a derived history of an identity did not check as a whole");
+                note!(
+                    Error,
+                    Step::Admission,
+                    "a derived history of an identity did not check as a whole",
+                    principal,
+                    outcome
+                );
                 continue;
             }
         }
@@ -291,7 +374,14 @@ pub(crate) fn derive(
         }
         break;
     }
-    tracing::debug!(target: "rtk_sdk::device_history", %principal, entries = journal.len(), steps = visits + index.steps(), "derived the devices of an identity");
+    note!(
+        Debug,
+        Step::Admission,
+        "derived the devices of an identity",
+        principal,
+        entries = journal.len(),
+        steps = visits + index.steps()
+    );
     Ok(())
 }
 

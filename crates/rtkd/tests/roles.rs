@@ -400,6 +400,7 @@ fn imported(
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: Vec::new(),
@@ -415,6 +416,7 @@ fn imported(
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(

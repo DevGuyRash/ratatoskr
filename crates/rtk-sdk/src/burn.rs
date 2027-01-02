@@ -70,11 +70,14 @@ pub(crate) fn derived(
     if let Some(body) = body {
         crate::effect::replay::burned(tx, &body.payload);
     }
+    crate::consent_ask::forget(tx, message)?;
+    crate::set_aside::forget(tx, message)?;
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
     crate::backup::burn(tx, message)?;
     crate::derivation::burn_manifest(tx, message)?;
+    crate::lineage::forget(tx, message)?;
     crate::reinitialize::burned(tx, message)?;
     let key = seq_key(message.space, message.seq);
     let header = &record.header.statement;
@@ -134,8 +137,20 @@ pub(crate) fn derived(
     }
     tx.delete(kind::NOTICE, &key)?;
     tx.delete(kind::TOOK_EFFECT, &key)?;
+    tx.delete(crate::ops::VERIFIED_DEPTH, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
+    tx.delete(crate::mention::LOCAL, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
+    if let Some(rtk_proto::Payload::Reaction(reaction)) = body.map(|b| &b.payload) {
+        let mut slot = crate::ops::reaction_key(reaction.target);
+        slot.extend_from_slice(record.sender.as_bytes());
+        if tx
+            .get::<(rtk_types::Seq, rtk_proto::ReactionToken)>(kind::REACTION, &slot)?
+            .is_some_and(|(seq, _)| seq == message.seq)
+        {
+            tx.delete(kind::REACTION, &slot)?;
+        }
+    }
     tx.delete(kind::CO_DEVICES, &key)?;
     if record.status == MessageStatus::Own {
         crate::outbox::forget_body(tx, header.idempotency_key)?;
@@ -152,50 +167,7 @@ pub(crate) fn derived(
         tx.delete(kind::REPLIED_TO, &reply_key(target, message))?;
     }
     tx.delete(kind::REDACTION, &key)?;
-    tx.delete(crate::attachment::ERASED, &key)?;
     Ok(())
-}
-
-/// Before timed bodies were excluded from reporting, a denied message could leave
-/// its whole opening outside the attachment expiry index. Remove those copies once
-/// on upgrade, preserving the openings that moderators can actually verify (§9.4).
-pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
-    const DONE: &[u8] = b"timed-evidence-removed";
-    if tx.exists(kind::SINGLETON, DONE)? {
-        return Ok(());
-    }
-    let mut after = None;
-    loop {
-        let page = tx.scan_after::<Option<MessageRef>>(
-            crate::reporting::EVIDENCE,
-            &[],
-            after.as_deref(),
-            64,
-        )?;
-        if page.is_empty() {
-            break;
-        }
-        for (key, target) in page {
-            if let Some(bytes) = tx.get_secret(crate::reporting::EVIDENCE, &key)?
-                && crate::store::stored_body(&bytes)?.has_timed_attachments()
-            {
-                tx.delete(crate::reporting::EVIDENCE, &key)?;
-                if let Some(mut held) = tx.get::<MessageRecord>(kind::MESSAGE, &key)? {
-                    if let Some(target) =
-                        target.filter(|target| target.space == held.reference().space)
-                    {
-                        tx.delete(kind::QUOTE, &reply_key(target, held.reference()))?;
-                    }
-                    if matches!(held.status, MessageStatus::Denied(_)) && in_the_clear(&held) {
-                        held.erase_frame();
-                        tx.put(kind::MESSAGE, &key, &held)?;
-                    }
-                }
-            }
-            after = Some(key);
-        }
-    }
-    tx.put(kind::SINGLETON, DONE, &())
 }
 
 /// Index a quoting reply by its target. A target already burned here never leaves its excerpt
@@ -299,6 +271,7 @@ fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) 
     let key = seq_key(reply.space, reply.seq);
     // A redacted opening cannot be reported. Discard the entire quarantined copy.
     tx.delete(crate::reporting::EVIDENCE, &key)?;
+    crate::set_aside::quote_burned(tx, reply)?;
     let mut record = tx.get::<MessageRecord>(kind::MESSAGE, &key)?;
     if let Some(record) = &mut record
         && in_the_clear(record)
@@ -365,12 +338,13 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
             .is_empty()
         || tx.exists(kind::REGISTER_INDEX, &key)?
         || tx.exists(kind::NOTICE, &key)?
+        || tx.exists(crate::mention::LOCAL, &key)?
         || crate::dispatch::replied_to(tx, message)?
         || tx.exists(kind::ANSWERED, &key)?
         || !tx
             .scan::<crate::ops::MentionResult>(kind::MENTION_RESULT, &key)?
             .is_empty()
         || !tx
-            .scan::<rtk_proto::ReactionToken>(kind::REACTION, &key)?
+            .scan::<(rtk_types::Seq, rtk_proto::ReactionToken)>(kind::REACTION, &key)?
             .is_empty())
 }

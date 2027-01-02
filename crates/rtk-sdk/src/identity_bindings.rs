@@ -15,6 +15,7 @@
 //! the journal holds before the revocation: a grant or renewal one of them makes counts for
 //! nothing, and no other step counts the key's signature from that time on.
 
+use rtk_env::log::{self, note};
 use rtk_identity::{
     BindingEvidence, BindingRevocation, BindingRevocationProof, ExternalRoleBinding,
     IdentityAttestation, IdentityState, RevocationState, StatementState,
@@ -329,6 +330,29 @@ fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity
     }
 }
 
+/// Whose bindings are decided, with the objection windows of that principal's credential.
+#[derive(Clone, Copy)]
+struct Owner<'a> {
+    id: PrincipalId,
+    windows: &'a rtk_proto::ObjectionWindows,
+}
+
+impl Owner<'_> {
+    fn authorized(self, at: rtk_identity::JournalPoint) -> rtk_identity::Authorized {
+        rtk_identity::Authorized {
+            at: Some(at),
+            windows: self.windows.clone(),
+        }
+    }
+}
+
+/// The objection windows of `principal`'s credential.
+fn windows(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_proto::ObjectionWindows> {
+    Ok(crate::facts::load(ctx.tx, principal)?
+        .map(|facts| facts.credential.statement.objection_windows)
+        .unwrap_or_default())
+}
+
 /// The binding `record` grants, built through the identity crate's constructors from its
 /// evidence and inputs and decided at `at`, where the principal's journal holds its
 /// authorization: the controllers that sign it count only through the bindings of `earlier`
@@ -339,7 +363,7 @@ fn openpgp_certificate(evidence: &BindingEvidence) -> Result<Option<rtk_identity
 /// the adopted WebAuthn `verifier`; without one a passkey binding is refused as
 /// `capability-absent`, and a passkey controller's signature counts for nothing.
 fn grant(
-    principal: PrincipalId,
+    owner: Owner<'_>,
     record: &BindingRecord,
     at: rtk_identity::JournalPoint,
     earlier: &[ExternalRoleBinding],
@@ -356,12 +380,12 @@ fn grant(
         verifier,
     )?;
     let evidence = &record.evidence;
-    let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
+    let (binding, attestation) = binding_attestation(owner.id, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let mut built = match &binding.key {
         KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms { key, .. } => {
             ExternalRoleBinding::new_verified_ed25519(
-                principal,
+                owner.id,
                 binding.role,
                 attestation,
                 &record.set,
@@ -369,7 +393,7 @@ fn grant(
                 &record.authorization,
                 key,
                 record.installed_at,
-                Some(at),
+                owner.authorized(at),
                 record.kt_head_at,
                 staleness,
                 evidence.external_key_expiry,
@@ -385,7 +409,7 @@ fn grant(
                 _ => None,
             };
             let mut built = ExternalRoleBinding::new_verified_external(
-                principal,
+                owner.id,
                 binding.role,
                 attestation,
                 &record.set,
@@ -393,7 +417,7 @@ fn grant(
                 &record.authorization,
                 openpgp,
                 record.installed_at,
-                Some(at),
+                owner.authorized(at),
                 record.kt_head_at,
                 staleness,
                 evidence.external_key_expiry,
@@ -409,9 +433,9 @@ fn grant(
             &record.set,
             earlier,
             &record.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             record.installed_at,
-            Some(at),
+            owner.authorized(at),
             record.kt_head_at,
             staleness,
         )?,
@@ -426,7 +450,8 @@ fn grant(
 
 /// Rechecking a stored authorization can remove authority, but cannot open a window that
 /// its original decision never opened (§4.11, §12.9, F1). A single signature identifies the
-/// window path even in records written before its end was kept explicitly.
+/// window path even in records written before its end was kept explicitly. A decision that was
+/// taken is judged by what counted then, not by a bound the deployment stated since.
 #[allow(clippy::too_many_arguments)]
 fn check_original_decision(
     statement: &SignedControllerStatement,
@@ -560,7 +585,7 @@ impl Step {
 /// there. In the order of `records`; `None` where a record's binding is refused, or not granted
 /// before `until`.
 fn rebuild(
-    principal: PrincipalId,
+    owner: Owner<'_>,
     records: &[([u8; 32], BindingRecord)],
     histories: &[History],
     until: Option<rtk_identity::JournalPoint>,
@@ -605,7 +630,7 @@ fn rebuild(
             {
                 Err(SdkError::Outcome(Outcome::PolicyDenied))
             }
-            (Step::Grant, None) => grant(principal, record, at, &others, verifier).map(Some),
+            (Step::Grant, None) => grant(owner, record, at, &others, verifier).map(Some),
             (Step::Renewal(n), Some(binding)) => {
                 let renewal = &record.renewals[n];
                 let mut candidate = binding.clone();
@@ -618,10 +643,17 @@ fn rebuild(
                     if suspect_statement(&renewal.authorization, &renewal.set, at, &compromised) {
                         Err(SdkError::Outcome(Outcome::PolicyDenied))
                     } else {
-                        renew(&mut candidate, principal, renewal, at, &others, verifier)
+                        renew(&mut candidate, owner, renewal, at, &others, verifier)
                     };
                 if let Err(error) = renewed {
-                    tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding's renewal does not verify; the binding stands as it was");
+                    note!(
+                        Refused,
+                        log::Step::Admission,
+                        "a stored role binding's renewal does not verify; the binding stands as it was",
+                        at = at.at,
+                        position = at.position,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 } else {
                     *binding = candidate;
                 }
@@ -638,7 +670,14 @@ fn rebuild(
             Ok(Some(binding)) => bindings[index] = Some(binding),
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(&error), "a stored role binding no longer verifies");
+                note!(
+                    Refused,
+                    log::Step::Admission,
+                    "a stored role binding no longer verifies and does not count",
+                    at = at.at,
+                    position = at.position,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 bindings[index] = None;
                 refused[index] = true;
             }
@@ -650,7 +689,7 @@ fn rebuild(
 /// Renew `built` with `renewal`, decided where the journal holds it, `at`.
 fn renew(
     built: &mut ExternalRoleBinding,
-    principal: PrincipalId,
+    owner: Owner<'_>,
     renewal: &Renewal,
     at: rtk_identity::JournalPoint,
     earlier: &[ExternalRoleBinding],
@@ -669,16 +708,16 @@ fn renew(
     )?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let (next, attestation) =
-        binding_attestation(principal, &renewal.authorization, &renewal.evidence)?;
+        binding_attestation(owner.id, &renewal.authorization, &renewal.evidence)?;
     if let KeyMaterial::Passkey { .. } = &next.key {
         built.renew_passkey(
             attestation,
             &renewal.set,
             earlier,
             &renewal.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             renewal.at,
-            Some(at),
+            owner.authorized(at),
             renewal.kt_head_at,
             staleness,
         )?;
@@ -700,7 +739,7 @@ fn renew(
         &renewal.authorization,
         openpgp,
         renewal.at,
-        Some(at),
+        owner.authorized(at),
         renewal.kt_head_at,
         staleness,
         renewal.evidence.external_key_expiry,
@@ -768,22 +807,25 @@ fn verified(
 ) -> Result<Vec<([u8; 32], BindingRecord, ExternalRoleBinding)>> {
     let (records, histories) = stored(ctx, principal)?;
     Ok(verify_records(
-        principal,
+        Owner {
+            id: principal,
+            windows: &windows(ctx, principal)?,
+        },
         records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     ))
 }
 
 /// The binding `records` of `principal` that verify, rebuilt in the order the journal holds
 /// their steps ([`rebuild`]), in the order of `records`.
 fn verify_records(
-    principal: PrincipalId,
+    owner: Owner<'_>,
     records: Vec<([u8; 32], BindingRecord)>,
     histories: &[History],
     verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
 ) -> Vec<([u8; 32], BindingRecord, ExternalRoleBinding)> {
-    let bindings = rebuild(principal, &records, histories, None, verifier);
+    let bindings = rebuild(owner, &records, histories, None, verifier);
     records
         .into_iter()
         .zip(bindings)
@@ -829,9 +871,53 @@ pub(crate) fn import(ctx: &Ctx<'_>, bindings: Vec<StoredBinding>) -> Result<()> 
 /// principal's journal. Any other principal's external controller keys verify only through
 /// bindings this endpoint holds, so without them its statements by external keys fail closed.
 pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
-    Ok(verified(ctx, principal)?
+    live_with(ctx, principal, Some(ctx.inner.webauthn()))
+}
+
+/// [`live`], with passkeys checked by `verifier`.
+pub(crate) fn live_with(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<Vec<ExternalRoleBinding>> {
+    let (records, histories) = stored(ctx, principal)?;
+    let windows = windows(ctx, principal)?;
+    let owner = Owner {
+        id: principal,
+        windows: &windows,
+    };
+    Ok(rebuild(owner, &records, &histories, None, verifier)
         .into_iter()
-        .map(|(_, _, binding)| binding)
+        .flatten()
+        .collect())
+}
+
+/// Every stored binding of `principal`, also one that does not verify: a compromise it declares
+/// counts against the others.
+pub(crate) fn held(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<StoredBinding>> {
+    Ok(stored(ctx, principal)?
+        .0
+        .into_iter()
+        .map(|(id, record)| StoredBinding { id, record })
+        .collect())
+}
+
+/// What [`live_with`] says of the bindings that [`held`] gave.
+pub(crate) fn of_stored(
+    facts: &crate::PrincipalFacts,
+    held: Vec<StoredBinding>,
+    journal: &[rtk_identity::JournaledIdentity],
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<Vec<ExternalRoleBinding>> {
+    let records = held.into_iter().map(|held| (held.id, held.record));
+    let (records, histories) = ordered(records.collect(), journal)?;
+    let owner = Owner {
+        id: facts.principal(),
+        windows: &facts.credential.statement.objection_windows,
+    };
+    Ok(rebuild(owner, &records, &histories, None, verifier)
+        .into_iter()
+        .flatten()
         .collect())
 }
 
@@ -881,7 +967,16 @@ pub(crate) fn publication(
     principal: PrincipalId,
 ) -> Result<(Vec<ExternalRoleBinding>, Vec<KeyRole>)> {
     let (records, histories) = stored(ctx, principal)?;
-    let bindings = rebuild(principal, &records, &histories, None, ctx.inner.webauthn());
+    let bindings = rebuild(
+        Owner {
+            id: principal,
+            windows: &windows(ctx, principal)?,
+        },
+        &records,
+        &histories,
+        None,
+        Some(ctx.inner.webauthn()),
+    );
     let mut installed = Vec::new();
     let mut voided = Vec::new();
     for ((_, record), binding) in records.iter().zip(bindings) {
@@ -905,8 +1000,15 @@ pub(crate) fn suspect(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
+    suspects(&live(ctx, principal)?)
+}
+
+/// The compromised keys among `bindings`, each with the time from which on it counts for nothing.
+pub(crate) fn suspects(
+    bindings: &[ExternalRoleBinding],
+) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
     let mut suspect = Vec::new();
-    for binding in live(ctx, principal)? {
+    for binding in bindings {
         if let Some(since) = binding.compromised_since() {
             suspect.push((binding.key().id()?, since));
         }
@@ -952,7 +1054,8 @@ pub(crate) fn suspect_actions(
                         SuspectRemedy::RevertControllerSet
                     }
                     ControllerStatementBody::DerivativeRelax { .. }
-                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. } => SuspectRemedy::Quarantine,
                     body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
@@ -1009,6 +1112,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
                 body,
                 ControllerStatementBody::DerivativeRelax { .. }
                     | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. }
             )
             && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?
@@ -1030,7 +1134,14 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
         .filter(|version| version.replaced_at >= since)
         .min_by_key(|version| version.replaced_at);
     if let Some(version) = first {
-        tracing::warn!(target: "rtk_sdk", "consent manifest returned to its version before a suspect range");
+        note!(
+            Warn,
+            log::Step::Consent,
+            "consent manifest returned to its version before a suspect range",
+            since,
+            replaced_at = version.replaced_at
+        );
+        crate::consent::changing(ctx)?;
         let reverted = match ctx
             .tx
             .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
@@ -1075,7 +1186,10 @@ fn binding_record(
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let (records, histories) = stored(ctx, principal)?;
     checked_record(
-        principal,
+        Owner {
+            id: principal,
+            windows: &windows(ctx, principal)?,
+        },
         statement,
         evidence,
         set,
@@ -1085,13 +1199,13 @@ fn binding_record(
         kt_head_at,
         &records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn checked_record(
-    principal: PrincipalId,
+    owner: Owner<'_>,
     statement: &SignedControllerStatement,
     evidence: BindingEvidence,
     set: ControllerSet,
@@ -1115,7 +1229,7 @@ fn checked_record(
     }) {
         return Ok((*id, record.clone()));
     }
-    let state = rebuild(principal, records, histories, Some(point), verifier);
+    let state = rebuild(owner, records, histories, Some(point), verifier);
     // The key's latest binding there, renewed when it holds the role the statement names.
     let current = (records.iter().zip(&state).enumerate())
         .filter_map(|(index, ((id, record), binding))| Some((index, id, record, binding.as_ref()?)))
@@ -1138,7 +1252,7 @@ fn checked_record(
             .collect();
         renew(
             &mut current.clone(),
-            principal,
+            owner,
             &renewal,
             point,
             &others,
@@ -1160,7 +1274,7 @@ fn checked_record(
         granted: granted.filter(|granted| Some(*granted) != authorized),
     };
     let earlier: Vec<_> = state.into_iter().flatten().collect();
-    let binding = grant(principal, &record, point, &earlier, verifier)?;
+    let binding = grant(owner, &record, point, &earlier, verifier)?;
     Ok((binding.binding_id()?, record))
 }
 
@@ -1215,13 +1329,17 @@ pub fn replay_authority(
     context: &rtk_identity::IdentityContext<'_>,
     now: Timestamp,
 ) -> Result<IdentityState> {
+    let owner = Owner {
+        id: context.owner,
+        windows: context.windows,
+    };
     let mut records = Records::new();
     let mut installed = std::collections::BTreeSet::new();
     let mut recorded = Vec::new();
     loop {
         let (ordered_records, histories) = ordered(records, entries)?;
         records = ordered_records;
-        let bindings: Vec<_> = rebuild(context.owner, &records, &histories, None, context.verifier)
+        let bindings: Vec<_> = rebuild(owner, &records, &histories, None, context.verifier)
             .into_iter()
             .flatten()
             .collect();
@@ -1287,7 +1405,7 @@ pub fn replay_authority(
             let Some(evidence) = evidence else { continue };
             let (set, _, authorized, decided) = binding_decision(&state, grant.digest)?;
             let Ok((id, record)) = checked_record(
-                context.owner,
+                owner,
                 &grant.statement,
                 evidence,
                 set,
@@ -1362,7 +1480,13 @@ pub(crate) fn install_authorized(
     if own {
         ctx.tx.delete(kind::BINDING_EVIDENCE, &digest)?;
     }
-    tracing::info!(target: "rtk_sdk", "external-key role binding installed");
+    note!(
+        Info,
+        log::Step::Admission,
+        "external-key role binding installed",
+        principal,
+        own
+    );
     Ok(())
 }
 
@@ -1390,7 +1514,14 @@ pub(crate) fn apply_journaled_revocations(
             RevocationState::Authorized => {}
             RevocationState::Unbound => continue,
             RevocationState::Refused(error) => {
-                tracing::debug!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(error), "a journaled binding revocation is not authorized");
+                note!(
+                    Refused,
+                    log::Step::Admission,
+                    "a journaled binding revocation is not authorized",
+                    principal,
+                    position = record.position,
+                    outcome = rtk_types::HasOutcome::outcome(error)
+                );
                 continue;
             }
         }
@@ -1416,7 +1547,14 @@ pub(crate) fn apply_journaled_revocations(
             .find(|(id, ..)| *id == revocation.binding)
             .map(|(.., mut binding)| binding.record_journaled_revocation(revocation, point));
         if let Some(Err(error)) = &applies {
-            tracing::warn!(target: "rtk_sdk", outcome = %rtk_types::HasOutcome::outcome(error), "a journaled binding revocation does not apply");
+            note!(
+                Refused,
+                log::Step::Admission,
+                "a journaled binding revocation does not apply",
+                principal,
+                position = record.position,
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
         }
         if !matches!(applies, Some(Ok(()))) {
             continue;
@@ -1475,6 +1613,15 @@ impl Endpoint {
                     || matches!(binding.key, KeyMaterial::Ed25519(_))
                 {
                     return Err(Outcome::PolicyDenied.into());
+                }
+                // §3.9: the longer it lasts, the longer a revocation nobody saw keeps authority.
+                if binding.expiry.saturating_since(binding.validity_start)
+                    > ctx.bounds()?.longest_role_binding()
+                {
+                    return Err(Outcome::BoundViolated {
+                        parameter: rtk_types::Param::ExternalKeyRoleBindingLifetime,
+                    }
+                    .into());
                 }
                 // Both directions and the controller set's signatures must verify now: a
                 // binding signed in one direction is never journaled, so never shown as bound.
@@ -1540,8 +1687,8 @@ impl Endpoint {
                                 requested_at,
                                 ctx.now.max(requested_at),
                                 requested_at,
-                                rtk_types::defaults::KT_MAX_STALENESS,
-                                ctx.inner.webauthn(),
+                                ctx.bounds()?.kt_max_staleness(),
+                                Some(ctx.inner.webauthn()),
                             )?;
                             statement.clone()
                         }
@@ -1634,9 +1781,218 @@ impl Endpoint {
         .await
     }
 
+    /// Claimed third-party issuers on a local identity binding. An issuer hint is advisory.
+    #[cfg(feature = "openpgp")]
+    pub async fn certification_claims(&self) -> Result<Vec<(ControllerKeyId, Vec<Vec<u8>>)>> {
+        self.run(|ctx| {
+            let mut claims = Vec::new();
+            for (_, record, binding) in verified(ctx, ctx.principal()?)? {
+                if let Some(armored) = public_certificate(&record) {
+                    let cert = rtk_crypto::OpenPgpCert::from_armored(armored)?;
+                    claims.push((binding.key().id()?, cert.certification_issuers()));
+                }
+            }
+            Ok(claims)
+        })
+        .await
+    }
+
+    /// A live two-way controller grant to carry with a code replacement (§4.11).
+    pub async fn handover_grant(
+        &self,
+        key: ControllerKeyId,
+        source: Option<&crate::KtSource>,
+    ) -> Result<rtk_identity::ControllerGrant> {
+        let principal = self.identity().await?.credential.statement.principal_id;
+        let entry = self.proven_kt_entry(principal, source).await?;
+        self.run(move |ctx| {
+            let (_, mut record, binding) =
+                find(ctx, principal, key)?.ok_or(Outcome::NotAdmitted)?;
+            let (authorization, evidence, set) = if let Some(latest) = record.renewals.pop() {
+                (latest.authorization, latest.evidence, latest.set)
+            } else {
+                (record.authorization, record.evidence, record.set)
+            };
+            let initial = ctx
+                .identity()?
+                .credential
+                .statement
+                .controller_set
+                .ok_or(Outcome::NotAdmitted)?;
+            let status = if set == initial {
+                None
+            } else {
+                let root = crate::trust::root(ctx, ctx.identity()?.credential.statement.org)?;
+                let entries = crate::identity_journal::journal_entries(ctx.tx, principal, true)?;
+                let status = entries.into_iter().rev().find_map(|item| {
+                    let rtk_identity::IdentityEvent::Record(
+                        rtk_identity::IdentityRecord::Posture {
+                            status: Some(status),
+                            ..
+                        },
+                    ) = item.event
+                    else {
+                        return None;
+                    };
+                    (status.statement.set == set
+                        && rtk_identity::ControllerStatus::verify(
+                            &status,
+                            principal,
+                            &root,
+                            item.sequenced_at,
+                        )
+                        .is_ok())
+                    .then_some(status)
+                });
+                Some(status.ok_or(Outcome::PolicyInputStale)?)
+            };
+            let grant = rtk_identity::ControllerGrant {
+                authorization,
+                evidence,
+                status,
+            };
+            if !entry.holds_role(&grant.role()?)
+                || binding.revoked_at().is_some()
+                || ctx.now < binding.validity_start()
+                || ctx.now >= binding.expiry()
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "controller grant is not current in the home log",
+                    principal
+                );
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(grant)
+        })
+        .await
+    }
+
     /// This principal's installed external-key role bindings, rebuilt from their evidence.
     pub async fn external_bindings(&self) -> Result<Vec<ExternalRoleBinding>> {
         self.run(|ctx| live(ctx, ctx.principal()?)).await
+    }
+}
+
+#[cfg(feature = "openpgp")]
+fn public_certificate(record: &BindingRecord) -> Option<&str> {
+    record
+        .renewals
+        .last()
+        .map_or(&record.evidence, |r| &r.evidence)
+        .openpgp_certificate
+        .as_deref()
+}
+
+#[cfg(feature = "openpgp")]
+fn certification_time(at: Timestamp) -> Result<std::time::SystemTime> {
+    std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::from_millis(at.as_millis()))
+        .ok_or_else(|| Outcome::Malformed.into())
+}
+
+/// The public identity certificate accompanies only offers to a space that names its certifier.
+pub(crate) fn certification(
+    ctx: &Ctx<'_>,
+    policy: &rtk_policy::TemplatePolicy,
+) -> Result<Option<String>> {
+    let Some(named) = policy.admission_certifier.as_deref() else {
+        return Ok(None);
+    };
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (ctx, named);
+        Err(Outcome::CapabilityAbsent.into())
+    }
+    #[cfg(feature = "openpgp")]
+    {
+        if named.len() > 32768 {
+            return Err(Outcome::Malformed.into());
+        }
+        let issuer = rtk_crypto::OpenPgpCert::from_armored(named)?;
+        let at = certification_time(ctx.now)?;
+        for (_, record, binding) in verified(ctx, ctx.principal()?)? {
+            if binding.role() != rtk_proto::BindingRole::IdentityAttestation
+                || binding.revoked_at().is_some()
+                || ctx.now < binding.validity_start()
+                || ctx.now >= binding.expiry()
+            {
+                continue;
+            }
+            if let Some(text) = public_certificate(&record)
+                && text.len() <= 32768
+                && rtk_crypto::OpenPgpCert::from_armored(text)?.certified_by(&issuer, at)
+            {
+                return Ok(Some(text.to_owned()));
+            }
+        }
+        Err(Outcome::NotAdmitted.into())
+    }
+}
+
+/// Check the candidate's certificate against the exact witnessed lookup used for this Add.
+pub(crate) fn require_certification(
+    policy: &rtk_policy::TemplatePolicy,
+    certificate: Option<&str>,
+    entry: &rtk_kt::KtEntry,
+    at: Timestamp,
+) -> Result<()> {
+    let Some(named) = policy.admission_certifier.as_deref() else {
+        return Ok(());
+    };
+    #[cfg(not(feature = "openpgp"))]
+    {
+        let _ = (named, certificate, entry, at);
+        Err(Outcome::CapabilityAbsent.into())
+    }
+    #[cfg(feature = "openpgp")]
+    {
+        let Some(text) = certificate.filter(|s| s.len() <= 32768 && named.len() <= 32768) else {
+            return Err(Outcome::NotAdmitted.into());
+        };
+        let issuer = rtk_crypto::OpenPgpCert::from_armored(named)?;
+        let subject = rtk_crypto::OpenPgpCert::from_armored(text)?;
+        let time = certification_time(at)?;
+        if subject.certified_by(&issuer, time) {
+            for attr in &entry.attributes {
+                let rtk_kt::KtAttribute::AttestedKey {
+                    key,
+                    purpose: rtk_proto::BindingRole::IdentityAttestation,
+                    ..
+                } = attr
+                else {
+                    continue;
+                };
+                let KeyMaterial::OpenPgp {
+                    primary,
+                    fingerprint,
+                } = key
+                else {
+                    continue;
+                };
+                if *primary != subject.fingerprint()
+                    || subject
+                        .signing_key_expiry(fingerprint)?
+                        .is_some_and(|end| time >= end)
+                {
+                    continue;
+                }
+                let id = key.id()?;
+                if entry.attributes.iter().any(|a|matches!(a,rtk_kt::KtAttribute::ExternalKeyRole(b) if b.key_fingerprint==id.0 && b.role==rtk_proto::BindingRole::IdentityAttestation.kt_name()
+                    && b.valid_from<=at && b.expires_at.is_some_and(|end|at<end) && b.revoked_at.is_none() && b.compromised_since.is_none())){
+                    rtk_env::log::note!(Info,rtk_env::log::Step::Admission,"named certifier signed the witnessed identity key",principal=entry.principal);
+                    return Ok(());
+                }
+            }
+        }
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "no current certification by the key named in space policy",
+            principal = entry.principal
+        );
+        Err(Outcome::NotAdmitted.into())
     }
 }
 
@@ -1647,6 +2003,15 @@ mod tests {
     use rtk_identity::JournalPoint;
 
     const PRINCIPAL: PrincipalId = PrincipalId::from_bytes([7; 16]);
+
+    fn owner() -> Owner<'static> {
+        static SHIPPED: std::sync::LazyLock<rtk_proto::ObjectionWindows> =
+            std::sync::LazyLock::new(Default::default);
+        Owner {
+            id: PRINCIPAL,
+            windows: &SHIPPED,
+        }
+    }
     const HOUR: u64 = 3_600_000;
 
     fn at(ms: u64) -> Timestamp {
@@ -1750,7 +2115,7 @@ mod tests {
                 .collect(),
             journal,
         )?;
-        Ok(verify_records(PRINCIPAL, records, &histories, None)
+        Ok(verify_records(owner(), records, &histories, None)
             .into_iter()
             .map(|(_, _, binding)| binding)
             .collect())
@@ -1777,7 +2142,7 @@ mod tests {
         revoked: JournalPoint,
         since: Option<Timestamp>,
     ) -> BindingRecord {
-        let binding = grant(PRINCIPAL, record, record.authorized.unwrap(), &[], None).unwrap();
+        let binding = grant(owner(), record, record.authorized.unwrap(), &[], None).unwrap();
         let statement = binding.revocation_statement(since).unwrap();
         let mut record = record.clone();
         record.revocations.push(RevocationRecord {

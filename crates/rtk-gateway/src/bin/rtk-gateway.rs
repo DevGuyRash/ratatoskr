@@ -17,6 +17,7 @@ rtk-gateway declare CONFIG OPERATOR INFRASTRUCTURE   record who operates this ga
 rtk-gateway enroll CONFIG TICKET|@FILE               present an enrollment ticket; prints the claim
 rtk-gateway install CONFIG APPROVAL|@FILE            install the identity the claim was answered with
 rtk-gateway run CONFIG                               serve until stopped
+rtk-gateway notices                                  licenses and notices of everything in this program
 
 To the running gateway, on the same machine and as the same user:
 rtk-gateway status CONFIG
@@ -28,6 +29,10 @@ CONFIG is a JSON file of paths and names. Credentials are private files, never U
 configuration values. Nothing is served before the operator's declaration is recorded.";
 
 fn main() {
+    #[cfg(windows)]
+    rtk_sdk::services::net::install_loopback_connector(|address| {
+        Box::pin(rtk_sdk::services::ipc::door::connect(address))
+    });
     use rtk_sdk::services::crypto::log::{Program, init};
     let role = if std::env::args_os().nth(1).is_some_and(|s| s == "custodian") {
         Program::Custodian
@@ -81,10 +86,10 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
         ["--version"] => println!(
-            "rtk-gateway {}\n{}",
-            env!("CARGO_PKG_VERSION"),
-            rtk_sdk::services::env::evidence_reference()
+            "{}",
+            rtk_sdk::services::env::build_description("rtk-gateway", env!("CARGO_PKG_VERSION"))
         ),
+        ["notices"] => println!("{}", rtk_sdk::services::env::notices()),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         ["installed-evidence"] => println!("{}", launch::installed_evidence().await?),
         #[cfg(any(target_os = "linux", target_os = "macos"))]

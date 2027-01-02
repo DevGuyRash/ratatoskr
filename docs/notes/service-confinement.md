@@ -1,29 +1,53 @@
 # Confinement of the platform's own services
 
-PRD §17.5 names a mechanism for each system. This note says which one is written, and from what documentation.
+PRD §17.5 names a mechanism for each system, in the rows of installations an administrator makes. It limits what one of our own services can do once it was taken over. It is never counted as the confinement of an agent (X2), and a user install has none of it. `rtk --service endpoint daemon status` says for the endpoint and its custodian what each process saw of its own confinement, and `rtk gateway` says it for the gateway. Nothing here has run on Windows, macOS or FreeBSD.
 
 ## Windows
 
-Every installed service has the service SID type `Restricted` (`rtkd-core/src/service/windows_install.rs`). Source: [SERVICE_SID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info), read on 30 December 2026.
+Each service and each custodian gets an AppContainer of its own, and its token is write-restricted. No certificate is needed.
 
-- The token becomes write-restricted. Its restricted list holds the service SID, the logon SID of the service, `S-1-1-0` (everyone) and `S-1-5-33`. A write needs one of these as well as the ordinary permission.
-- Inference, not shown: the account of a service is `NT SERVICE\<name>`, whose SID is the service SID, so the directories and pipes that name the account stay writable.
-- All services of one process have to be restricted. Each of ours has its own process.
-- Microsoft says that a change takes effect at the next start of the system. An upgraded installation therefore needs a restart before it can count on the restriction.
-
-Written, not run on Windows. AppContainer isn't used: starting a process in one needs a call that takes `unsafe` code.
+- **Who starts what.** The program the service manager starts does no work. It makes the container, named like the service, starts itself in it with the same arguments, and passes on readiness and stopping. Both are in a job that ends the inner process with the outer one. If Windows refuses the container, the service does not start and `service.log` says why. `win-custody` has these calls in a safe interface ([why this one](../DEPENDENCIES.md#win-custody)).
+- **Network.** A custodian gets `internetClient` and `privateNetworkClientServer`. The endpoint, the bridges and the gateway also get `internetClientServer`, since others may call them. The process that starts them compares the token with this list, and the status shows what the running process holds.
+- **This computer's own addresses.** Windows lets no container reach `127.0.0.1` or be reached there, except by an exemption that Microsoft describes [for development only](https://learn.microsoft.com/en-us/windows/apps/develop/communication/interprocess-communication). We don't set it. The outer process listens and connects in place of the inner one, for TCP, and hands each connection over by a pipe (`rtk-ipc/src/door.rs`). It opens no other address. UDP to this computer, and connections from a chosen source address to it, don't go through: the status says so.
+- **Files and pipes.** An access needs the account and the container both. Our lists name the account, and beside it `S-1-15-2-1`, which stands for all containers. Since each account runs one container, that lets in nobody else. Pipes name the exact container, because the operator's account also runs containers of other programs.
+- **Files you name yourself,** such as a TLS key, have to be readable for the account and for `ALL APPLICATION PACKAGES`: `icacls FILE /grant "*S-1-15-2-1:R"`.
+- **The restricted token** comes from the service SID type `Restricted` ([SERVICE_SID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/ns-winsvc-service_sid_info)). A write then also needs an entry for the service, its logon, everyone or `S-1-5-33`. Microsoft says a change takes effect at the next start of the system, so an installation that was upgraded needs a restart. No process can observe this part, and the status says it is configured, not measured.
+- **Outside the container** stays the service `rtk-launcher`, which starts the virtual machines: `wslc` acts by the ordinary token.
 
 ## macOS
 
-App Sandbox isn't applied. It comes with entitlements in the signature of a program, so it needs the signing certificate. The entitlement would also hold for `rtkd` in a user install, which works in directories the person chooses, so the services need a program signed separately.
+macOS puts a program into the App Sandbox by entitlements in its signature. So this needs the Developer ID certificate, and a build without it installs its services unconfined, as before, and the status begins with "Not confined".
+
+- **Who starts what.** launchd starts a small signed program, one for each account (`packaging/macos/start.rs`). Its signature names what that account may reach. It then becomes the installed `rtkd`, and the sandbox stays. Apple's engineers say that a child process [inherits the sandbox](https://developer.apple.com/forums/thread/678819) whatever its program is signed with, and a child, too, becomes that program only after it has the sandbox. So `rtkd` itself stays the program it is in a user install, for the operator and as the sandbox launcher, all of which run outside.
+- **What is signed.** `packaging/macos/sign-services.sh` makes the 22 starters. They are built into `rtkd`, so the release signers' digest covers them. The installer asks `codesign` whether macOS accepts each, before launchd hears of it.
+- **What each may reach:** the network, the installed files and `/etc/ratatoskr` for reading, its own directories and log for writing, the socket of the sandbox launcher, and for a service the socket of its custodian (`Service::sandbox_starters`). A file you name yourself, such as a TLS key, has to be below `/etc/ratatoskr` or in the service's own directory.
+- **What is observed.** No program can ask macOS for its [effective sandbox](https://developer.apple.com/forums/thread/858464). The service tries to write to `/private/tmp`, where everybody may, and counts "not permitted" as the answer of the sandbox. Where the installation has starters and the write succeeds, the service does not start.
+- **Containers.** macOS gives each signed program a directory for its temporary files in the home directory of its account. Other programs, root's too, may be refused it, and an upgrade copies a service's state. So these accounts have a home of their own below `/var/lib/rtk-containers`. What macOS keeps of it after a removal holds nothing of ours but temporary files.
+- **Upgrades.** The starters belong to the service's files in the receipt. A release with them, one without, and going back from either to the other each put the matching definition and program in place.
+- **The gateway** comes with the installer (`--gateway-executable`). macOS refuses a sandboxed process the start of a program it wrote itself, so `rtk gateway install` through a confined endpoint leads nowhere. That is an inference from how macOS marks such files, not shown.
+
+**Against it stands:** an Apple engineer writes that the App Sandbox is for apps, that it may be made to work for daemons, and that this is ["not a well-trodden path"](https://developer.apple.com/forums/thread/118718). For a daemon under an account of its own, as ours are, nothing of Apple's says whether it works. So run the proof below before a release carries starters: if macOS refuses them, an upgrade goes back by itself, and a first installation fails.
+
+`-` in place of a certificate signs for one Mac alone. The workflow's `macos` proof uses that and runs twice, without starters and with them, so the sandbox can be tried on a Mac of GitHub's before there is a certificate.
 
 ## FreeBSD
 
-Written on 30 December 2026. **None of these lines has ever been compiled for FreeBSD or run on it.** The jail is in `agent-machines.md`.
+Written on 30 December 2026 and 1 January 2027. **None of it has ever run on FreeBSD.** The compiler accepts it for `x86_64-unknown-freebsd`, checked on Linux against a standard library built from the compiler's own sources; no program was linked. The agents' jail is in `agent-machines.md`.
+
+| Process | Account | What confines it |
+|---|---|---|
+| Custodian | its own | Capability mode, entered before it serves anybody |
+| The process beside it, `rtkd custodian --outside` | the custodian's | Its account alone. It uses names for the custodian, by a fixed list, and holds no key |
+| Endpoint, each bridge, the gateway and what it starts | its own | A jail of its own, **not** capability mode |
+| The process that keeps such a jail, `rtkd sandbox-launcher --service` | root | Nothing. It takes no input from anybody |
+| Launcher of the agents' jails | root | Nothing. It serves the accounts of this installation alone |
+| Starter of the operator's agents | the operator's | Nothing. It starts the operator's own programs |
+| Guest in an agent's jail | the agent's | The jail, and capability mode once the program runs |
+| An agent's program | the agent's | The jail without a network |
 
 ### Users and services
 
-`rtkd-core/src/service/freebsd.rs` and `rcd.rs` install what `macos.rs` and `launchd.rs` do on a Mac, and `plain.rs` holds what the two have in common. Each service and each custodian has an account of its own that nobody can log in as. rc.d starts `daemon(8)`, which runs the program under that account, writes its output to a file under `/var/log/ratatoskr` and starts it again however it ends. Only the launcher of the jails stays root.
+`rtkd-core/src/service/freebsd.rs` and `rcd.rs` install what `macos.rs` and `launchd.rs` do on a Mac, and `plain.rs` holds what the two have in common. Each service and each custodian has an account of its own that nobody can log in as. rc.d starts `daemon(8)`, which runs the program, writes its output to a file under `/var/log/ratatoskr` and starts it again however it ends. A custodian's has its account from the start. What makes jails is root: the launcher, and the process that keeps a service's jail.
 
 Read in the sources of FreeBSD 15.0 (`releng/15.0`):
 
@@ -51,12 +75,31 @@ In capability mode the kernel refuses every global name: paths, addresses and ot
 - make a session's directory with its sockets, and an empty file for the creator's token, which the custodian writes itself;
 - check the installation, read four files that the administrator configured, and make the next file of the log.
 
-Each request has its own connection, handed over on one channel, so none waits for another. Descriptors come back over the same connection. If either process ends, so does the other, and `daemon(8)` starts the custodian again. The custodian's one file that changes while it serves is reached from its open directory (`custody/room.rs`).
+Each request has its own connection, handed over on one channel, so none waits for another. Descriptors come back over the same connection. If either process ends, so does the other, and `daemon(8)` starts the custodian again. The files that change while it serves, its sealed key with the state counter and the marks of a restore and a new administrator, are reached from their open directory (`rtk_crypto::private_fs::Directory`).
 
 SQLite works there because everything it uses is open: one connection in WAL mode, whose three files stay open, and temporary tables in memory. It cannot remove the WAL file when it closes; the next start takes it up.
 
 **The guest in the jail** enters once the program has started (`sandbox/guest.rs`). It only carries bytes from then on. The program itself is the operator's and stays outside capability mode; the jail confines it.
 
-**Not in capability mode yet:** the endpoint, the gateway and the bridges. **Never in it:** the launcher, the starter and the second process above, whose work is to start programs or to use names.
+**Never in it:** the launcher, the starter and the second process above, whose work is to start programs or to use names, and the services below.
+
+### The jail of a service
+
+The endpoint, the bridges and the gateway cannot do their work in capability mode. Two calls forbid it:
+
+- **`open(2)`, made by SQLite.** They make databases while they serve: one for each agent that is enrolled, each space of the embedded server, each attachment of a bridge and each session of the gateway. SQLite opens the database, its log and its shared memory by path, and has no way to take a descriptor instead. A file layer of our own would need `unsafe` code, which only `rtk-ffi` may hold. The custodian escapes this because it has one store, open before it enters.
+- **`execve(2)`.** They start programs by path: the process of a call's media, the gateway's released program, an agent's keeper.
+
+So each runs in a jail of its own, the strictest thing that leaves it both (`service/enclosure.rs` says what is in it, `sandbox/jail.rs` makes it). rc.d starts `rtkd sandbox-launcher --service NAME` as root, which makes the jail and runs the service in it under the service's account.
+
+- **What it sees:** the system's programs and `/etc`, read-only; its state; the directory of the installation's sockets; the directory of its custodian, which its account cannot enter and whose owner it checks; and, for the endpoint, the workspaces in `agents-endpoint.toml`, read-only. No home directory, log, other service's state or other part of the disk is there. A file you name yourself, such as a TLS key, has to be below `/etc`, `/usr/local` or the service's state.
+- **What it cannot do:** use raw sockets, read another process's memory, make another jail, change file flags or the computer's name, or use System V memory.
+- **What the jail leaves open:** the network, which is the computer's own. A service can connect to any address, `127.0.0.1` included. That is the difference to capability mode that matters most.
+- **What is observed.** A service starts only when the kernel says that it is in a jail (`security.jail.jailed`) and root's mark `/.ratatoskr-service` lies in its root. The status then says "a jail of its own, not capability mode". It never counts toward SC-2, which the custodian's own confinement earns.
+- **The end.** When the service or its keeper ends, the jail goes with everything in it. A keeper that was killed leaves it; the next start, a stop by the installer and a removal take it back.
+
+Read in `releng/15.0`: `jexec.c` attaches, becomes the user and then replaces itself with the program, so the signal to stop reaches the service, and it keeps the environment unless it is given `-l`. `null_vfsops.c` refuses with `EDEADLK` to mount a directory upon its own view in an earlier mount, so the sockets' directory is one mount that can be written to, where each subdirectory belongs to one account. `null_vnops.c` has no operation of its own for Unix sockets, from which follows, not shown, that they work through the mount. `jail -R` removes a jail without reading `jail.conf` (`jail.8`).
+
+Rejected: FreeBSD 15's service jails (`NAME_svcj` in `rc.conf`) keep the whole disk in view.
 
 What the mode allows is marked `CAPENABLED` in `sys/kern/syscalls.master` of `releng/15.0`: among others `accept4`, `sendmsg`, `recvmsg`, `socketpair`, `kevent`, `wait4`, `getsockopt`, `fcntl`, `flock`, `mmap`, `fsync`, and `openat`, `renameat` and `unlinkat`. `open`, `bind`, `connect`, `access`, `stat` and `unlink` are not. `kill` reaches only the process itself (`kern_sig.c`), so the guest cannot end its program; the launcher removes the jail with everything in it. A kernel without `options CAPABILITY_MODE` answers `ENOSYS` (`cap_enter.2`), and the custodian then does not start. That SQLite never opens a file by name after the first use of its store is inferred from how its WAL mode works.

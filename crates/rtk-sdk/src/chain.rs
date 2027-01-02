@@ -10,8 +10,9 @@
 //! processed); from the committer-signed checkpoint carried in a Welcome for devices that sent
 //! before this endpoint joined.
 
+use rtk_broker::wire::qualified_device;
 use rtk_proto::{ChainHead, ChainLink, Checkpoint, SignedHeader};
-use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Ctx;
@@ -38,6 +39,139 @@ fn chain_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     key
 }
 
+/// Where a space keeps what it knows of one member's device ([`slot`]).
+pub(crate) fn member_key(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Vec<u8>> {
+    Ok(chain_key(space, slot(tx, space, principal, device)?))
+}
+
+// A signed header names the device number. The MLS leaf and device
+// signature establish which principal's independent chain it advances.
+const FIRST: &str = "chain-first-principal";
+/// Under the slots of everybody who came in under a number after its first holder.
+const LATER: &str = "chain-later-principal";
+
+pub(crate) fn slot(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<DeviceId> {
+    Ok(
+        match tx.get::<PrincipalId>(FIRST, &chain_key(space, device))? {
+            Some(first) if first != principal => qualified_device(principal, device),
+            Some(_) => device,
+            None => {
+                let own = qualified_device(principal, device);
+                if tx.exists(LATER, &chain_key(space, own))? {
+                    own
+                } else {
+                    device
+                }
+            }
+        },
+    )
+}
+
+/// The place of `member` in the space.
+pub(crate) fn slot_of(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<DeviceId> {
+    slot(tx, space, member.principal, member.device)
+}
+
+/// `roster` with each member's place where the device number was, for a comparison with what is filed
+/// by place. These certificates verify nothing.
+pub(crate) fn placed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<Vec<rtk_proto::DeviceCertificate>> {
+    roster
+        .iter()
+        .map(|member| {
+            Ok(rtk_proto::DeviceCertificate {
+                device: slot_of(tx, space, member)?,
+                ..member.clone()
+            })
+        })
+        .collect()
+}
+
+/// This device's own place in the space.
+pub(crate) fn own_slot(ctx: &Ctx<'_>, space: SpaceId) -> Result<DeviceId> {
+    slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)
+}
+
+/// The chains that are not filed under the sender's device number, for whoever joins.
+fn later_holders(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<DeviceId>> {
+    let mut slots = Vec::new();
+    for (key, ()) in tx.scan::<()>(LATER, space.as_bytes())? {
+        let slot: [u8; 16] =
+            crate::store::exact(key.get(16..32).unwrap_or_default(), "later device holder")?;
+        slots.push(DeviceId::from_bytes(slot));
+    }
+    Ok(slots)
+}
+
+/// What the committer's checkpoint says of them, before this device files anybody's chain.
+pub(crate) fn learn_later(tx: &Tx<'_>, space: SpaceId, checkpoint: &Checkpoint) -> Result<()> {
+    for slot in &checkpoint.later_holders {
+        tx.put(LATER, &chain_key(space, *slot), &())?;
+    }
+    Ok(())
+}
+
+/// Since when a member device has its present key, as far as this device saw.
+const KEY_SINCE: &str = "member-key-since";
+
+/// Since when the device at `slot` is here with `key`. `None` if it has another one, or none.
+pub(crate) fn key_since(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    slot: DeviceId,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Option<Seq>> {
+    Ok(tx
+        .get::<(rtk_crypto::VerifyingKey, Seq)>(KEY_SINCE, &chain_key(space, slot))?
+        .filter(|(held, _)| held == key)
+        .map(|(_, since)| since))
+}
+
+/// `at` is the position that showed them like this, or the beginning for whoever was there before.
+/// The first holder retains the pre-existing chain through departures,
+/// readmissions and rotations. A Welcome supplies the same ordered leaves.
+pub(crate) fn remember(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    members: &[rtk_proto::DeviceCertificate],
+    at: Seq,
+) -> Result<()> {
+    for member in members {
+        let key = chain_key(space, member.device);
+        let slot = slot(tx, space, member.principal, member.device)?;
+        let place = chain_key(space, slot);
+        if tx
+            .get::<(rtk_crypto::VerifyingKey, Seq)>(KEY_SINCE, &place)?
+            .is_none_or(|(held, _)| held != member.device_key)
+        {
+            tx.put(KEY_SINCE, &place, &(member.device_key, at))?;
+        }
+        if slot != member.device {
+            tx.put(LATER, &chain_key(space, slot), &())?;
+        } else if !tx.exists(FIRST, &key)? {
+            tx.put(FIRST, &key, &member.principal)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn load(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<ChainState>> {
     tx.get(kind::SENDER_CHAIN, &chain_key(space, device))
 }
@@ -54,12 +188,22 @@ pub(crate) fn start(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<()>
     Ok(())
 }
 
-/// How far back a device can still say what its sender chains were.
+/// Recent positions can be answered without walking authenticated headers.
 const REMEMBERED: u64 = 256;
 /// What each recent item changed in a space's chains: the sender's head before it.
 const STEP: &str = "sender-chain-step";
 /// The position a space's chains start at here, where that is not the beginning.
 const START: &str = "sender-chain-start";
+const ADMISSION: &str = "sender-chain-admission";
+
+/// The checkpoint whose signer and MLS authenticator were checked while
+/// accepting this stay's Welcome. No pre-admission messages are disclosed.
+pub(crate) fn admission(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Option<rtk_broker::succession::fresh::Admission>> {
+    tx.get(ADMISSION, space.as_bytes())
+}
 
 /// Start chains from a checkpoint's heads.
 pub(crate) fn start_from(tx: &Tx<'_>, space: SpaceId, heads: &[ChainHead]) -> Result<()> {
@@ -95,6 +239,11 @@ pub(crate) fn heads(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<ChainHead>> {
     Ok(heads)
 }
 
+/// The position this device's chains of `space` start at: it holds what came after.
+pub(crate) fn began_at(tx: &Tx<'_>, space: SpaceId) -> Result<Seq> {
+    Ok(tx.get(START, space.as_bytes())?.unwrap_or(Seq(0)))
+}
+
 /// The chain heads of a space after everything up to `position` and nothing later, or `None` when
 /// this device was not there or no longer remembers.
 pub(crate) fn heads_at(
@@ -103,14 +252,69 @@ pub(crate) fn heads_at(
     position: Seq,
 ) -> Result<Option<Vec<ChainHead>>> {
     let cursor = crate::space::load(tx, space)?.cursor;
-    let start = tx.get::<Seq>(START, space.as_bytes())?.unwrap_or(Seq(0));
-    if position > cursor || position < start || cursor.0.saturating_sub(position.0) >= REMEMBERED {
+    let start = began_at(tx, space)?;
+    if position > cursor || position < start {
         return Ok(None);
     }
     let mut now: std::collections::BTreeMap<DeviceId, ChainHead> = heads(tx, space)?
         .into_iter()
         .map(|head| (head.sender, head))
         .collect();
+    if cursor.0 - position.0 >= REMEMBERED {
+        // The rolling cache is an optimization. For an older checkpoint,
+        // walk the intact local journal backwards. Each authenticated
+        // header names its predecessor. Verify the link against the known
+        // successor before moving back. Broker notices advance no chain.
+        for n in (position.0 + 1..=cursor.0).rev() {
+            let seq = Seq(n);
+            let Some(at) = crate::receive::shown(tx, space, seq)? else {
+                return Ok(None);
+            };
+            let Some((sender, index)) = crate::space_archive::sender_position(tx, space, seq)?
+            else {
+                let Some(notice) = tx.get::<rtk_broker::wire::NoticeDeliver>(
+                    crate::native_broker::NOTICE,
+                    &seq_key(space, seq),
+                )?
+                else {
+                    return Ok(None);
+                };
+                if notice.annotation != at {
+                    return Ok(None);
+                }
+                continue;
+            };
+            let (Some(row), Some(next)) = (
+                crate::receive::message(tx, space, seq)?,
+                now.get_mut(&sender),
+            ) else {
+                return Ok(None);
+            };
+            let header = &row.header;
+            let previous = header.statement.prev_link;
+            if index == 0
+                || next.position != index
+                || slot(tx, space, row.sender, header.statement.sender_device)? != sender
+                || header.statement.space != space
+                || at.statement.space != space
+                || at.statement.seq != seq
+                || header.digest()? != at.statement.header_digest
+                || previous.next(index, header)? != next.link
+            {
+                return Ok(None);
+            }
+            if index == 1 {
+                if previous != ChainLink::GENESIS {
+                    return Ok(None);
+                }
+                now.remove(&sender);
+            } else {
+                next.position = index - 1;
+                next.link = previous;
+            }
+        }
+        return Ok(Some(now.into_values().collect()));
+    }
     let later = tx.scan_after::<(DeviceId, ChainState)>(
         STEP,
         space.as_bytes(),
@@ -136,7 +340,7 @@ pub(crate) fn heads_at(
 
 /// The authenticator of the group's current epoch.
 pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
-    let authenticator = crate::endpoint::with_mls(ctx, |p, _| {
+    let authenticator = crate::endpoint::with_space_mls(ctx, space, |p, _| {
         Ok(rtk_mls::Group::from_space(space).epoch_authenticator(p)?)
     })?;
     authenticator
@@ -148,11 +352,16 @@ pub(crate) fn authenticator(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32
 /// Take the next authenticated header of its sender at sequence `seq`. A broken link keeps the
 /// two conflicting artifacts as evidence and contradicts the space; the chain then follows the
 /// header it received.
-pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Result<()> {
+pub(crate) fn append(
+    ctx: &mut Ctx<'_>,
+    seq: Seq,
+    header: &SignedHeader,
+    principal: PrincipalId,
+) -> Result<()> {
     let statement = &header.statement;
-    let key = chain_key(statement.space, statement.sender_device);
-    let state =
-        load(ctx.tx, statement.space, statement.sender_device)?.unwrap_or(ChainState::GENESIS);
+    let sender = slot(ctx.tx, statement.space, principal, statement.sender_device)?;
+    let key = chain_key(statement.space, sender);
+    let state = load(ctx.tx, statement.space, sender)?.unwrap_or(ChainState::GENESIS);
     let position = state
         .position
         .checked_add(1)
@@ -164,30 +373,19 @@ pub(crate) fn append(ctx: &mut Ctx<'_>, seq: Seq, header: &SignedHeader) -> Resu
             &seq_key(statement.space, seq),
             &(state, header.clone()),
         )?;
-        if let Some(sender) = crate::facts::principal_of(ctx.tx, statement.sender_device)? {
-            crate::contradiction::concerns(ctx, statement.space, sender)?;
-        }
+        crate::contradiction::concerns(ctx, statement.space, principal)?;
         crate::space::contradict_with(ctx, statement.space, "sender-chain-gap")?;
     }
     let next = ChainState {
         position,
         link: statement.prev_link.next(position, header)?,
     };
-    ctx.tx.put(
-        STEP,
-        &seq_key(statement.space, seq),
-        &(statement.sender_device, state),
-    )?;
+    ctx.tx
+        .put(STEP, &seq_key(statement.space, seq), &(sender, state))?;
     if let Some(old) = seq.0.checked_sub(REMEMBERED) {
         ctx.tx.delete(STEP, &seq_key(statement.space, Seq(old)))?;
     }
-    crate::space_archive::sequenced(
-        ctx.tx,
-        statement.space,
-        seq,
-        statement.sender_device,
-        position,
-    )?;
+    crate::space_archive::sequenced(ctx.tx, statement.space, seq, sender, position)?;
     ctx.tx.put(kind::SENDER_CHAIN, &key, &next)
 }
 
@@ -218,7 +416,7 @@ pub(crate) fn checkpoint(
         heads.push(own);
     }
     heads.sort_by_key(|head| head.sender);
-    let epoch = crate::endpoint::with_mls(ctx, |p, v| {
+    let epoch = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
     })?;
     let epoch_authenticator = authenticator(ctx, space)?;
@@ -231,6 +429,8 @@ pub(crate) fn checkpoint(
             epoch_authenticator,
             signer: ctx.inner.device,
             readmission: readmission(ctx, space)?,
+            burns: None,
+            later_holders: later_holders(ctx.tx, space)?,
         },
         ctx.inner.keys().signing(),
     )?)
@@ -241,12 +441,13 @@ pub(crate) fn checkpoint(
 pub(crate) fn accept_checkpoint(
     ctx: &mut Ctx<'_>,
     checkpoint: &rtk_proto::Signed<Checkpoint>,
+    header: &SignedHeader,
     inviter_key: &rtk_crypto::VerifyingKey,
     space: SpaceId,
     position: Seq,
 ) -> Result<()> {
     let statement = checkpoint.verify(inviter_key)?;
-    let (epoch, authenticator) = crate::endpoint::with_mls(ctx, |p, v| {
+    let (epoch, authenticator) = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         let group = rtk_mls::Group::from_space(space);
         Ok((group.info(p, v)?.epoch, group.epoch_authenticator(p)?))
     })?;
@@ -265,5 +466,13 @@ pub(crate) fn accept_checkpoint(
     // Nothing of an earlier stay in the space joins on to these heads.
     ctx.tx.delete_prefix(STEP, space.as_bytes())?;
     ctx.tx.put(START, space.as_bytes(), &position)?;
+    ctx.tx.put(
+        ADMISSION,
+        space.as_bytes(),
+        &rtk_broker::succession::fresh::Admission {
+            checkpoint: checkpoint.clone(),
+            header: header.clone(),
+        },
+    )?;
     start_from(ctx.tx, space, &statement.chain_heads)
 }

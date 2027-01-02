@@ -3,11 +3,14 @@
 use crate::outbound::{PlatformRequest, PlatformTransport};
 use crate::{Platform, Result};
 use rtk_custodian::protocol::{GateAnswer, GateCall, UseCall};
+#[cfg(feature = "email")]
+use rtk_env::log::{Step, note};
 use rtk_sdk::{CallResult, EffectPermit, ExternalResponse};
 use rtk_types::{Outcome, SecretHandleId};
-use std::{future::Future, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, future::Future, path::PathBuf, sync::Arc};
 
-use rtk_custodian::adapter::platform::{Output, Profile, Request};
+use rtk_custodian::adapter::platform::{Output, Profile, Relay, Request};
+const SEALED_FILE: &str = "https://matrix.invalid/encrypted/";
 /// Builds the authenticated passport using current gate/cell/policy facts. The request
 /// grammar, public routing and journal permit are independently checked before IPC.
 pub trait BoundUseAuthorizer: Send + Sync {
@@ -70,6 +73,7 @@ impl<G: Gate + ?Sized> Gate for Arc<G> {
     }
 }
 /// The custodian's authenticated use socket. The token is for IPC only.
+#[derive(Clone)]
 pub struct SocketGate {
     socket: PathBuf,
     token: Arc<rtk_ipc::ClientToken>,
@@ -194,8 +198,29 @@ fn valid(body: &[u8]) -> Option<bool> {
         .as_bool()
 }
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// Give the custodian a body that no single call holds, and get the name a use has for it.
+    pub(crate) async fn stage(&self, body: &[u8]) -> Result<[u8; 32]> {
+        let digest = rtk_crypto::sha256(body);
+        let size = u32::try_from(body.len()).map_err(crate::error::malformed)?;
+        let mut offset = 0;
+        for part in body.chunks(rtk_custodian::adapter::platform::staged::STAGED_PART) {
+            let call = GateCall::StageBody {
+                digest,
+                size,
+                offset,
+                part: part.to_vec(),
+            };
+            match self.gate.call(call).await? {
+                GateAnswer::Done => {}
+                GateAnswer::Refused(outcome) => return Err(outcome.into()),
+                _ => return Err(Outcome::Malformed.into()),
+            }
+            offset += u32::try_from(part.len()).map_err(crate::error::malformed)?;
+        }
+        Ok(digest)
+    }
     /// Whether the custodian finds the signature in `request`, a verification use, valid.
-    pub(crate) async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
+    pub async fn verdict(&self, handle: SecretHandleId, request: Request) -> Result<bool> {
         let (status, bytes) = self.use_bound(handle, request, None).await?;
         match valid(&bytes) {
             Some(valid) if status == 200 => Ok(valid),
@@ -206,6 +231,48 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
 impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, G> {
     fn origin(&self) -> &str {
         self.origin.as_str()
+    }
+    async fn private(&self, credential: SecretHandleId) -> Result<bool> {
+        if self.profile.platform != "github" {
+            return Ok(true);
+        }
+        let (status, bytes) = self
+            .use_bound(credential, Request::Repository, None)
+            .await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        Ok(answer.get("private").and_then(serde_json::Value::as_bool) == Some(true))
+    }
+    async fn keys_of(
+        &self,
+        registration: &crate::registration::Registration,
+        user: &str,
+    ) -> Result<BTreeSet<String>> {
+        let config = registration.config();
+        if !config.matrix_relay() {
+            return Ok(BTreeSet::new());
+        }
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::Keys { user: user.into() },
+        };
+        let credential = config.credential.ok_or(Outcome::CapabilityAbsent)?;
+        let (status, bytes) = self.use_bound(credential, request, None).await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        let keys: BTreeSet<String> =
+            serde_json::from_value(answer["keys"].take()).map_err(crate::error::malformed)?;
+        if keys.is_empty() {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(keys)
     }
     fn request(
         &self,
@@ -224,6 +291,14 @@ impl<A: BoundUseAuthorizer, G: Gate> PlatformTransport for CustodianPlatform<A, 
             return Err(Outcome::TargetMismatch.into());
         }
         delivery.bound_request(registration, &self.profile.account)
+    }
+    fn uses(&self, handle: SecretHandleId, request: &PlatformRequest) -> Option<[u8; 32]> {
+        let request = Request::decode(&request.body).ok()?;
+        rtk_sdk::secret_driver::bound::uses(
+            handle,
+            &format!("bound:bridge-platform:{}", request.operation()),
+            &self.profile.parameters(&request).ok()?,
+        )
     }
     async fn send(
         &self,
@@ -347,6 +422,25 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         }))
     }
 }
+impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// What Discord says of `channel`. One the bot cannot see is nowhere.
+    pub(crate) async fn channel(
+        &self,
+        handle: SecretHandleId,
+        channel: String,
+    ) -> Result<crate::ingest::Place> {
+        let (status, bytes) = self
+            .use_bound(handle, Request::Channel { channel }, None)
+            .await?;
+        match status {
+            200 => serde_json::from_slice(&bytes)
+                .map(|channel| crate::ingest::Place::of(&channel))
+                .map_err(crate::error::malformed),
+            403 | 404 => Ok(crate::ingest::Place::default()),
+            _ => Err(Outcome::TargetUnavailable.into()),
+        }
+    }
+}
 pub struct AuthenticatedFiles<'a, A, G = SocketGate> {
     pub transport: &'a CustodianPlatform<A, G>,
     pub credential: SecretHandleId,
@@ -358,7 +452,21 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
         &self,
         file: &crate::ingest::IncomingFile,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        let request = if self.transport.profile.platform == "telegram" {
+        let request = if self.transport.profile.platform == "matrix"
+            && let Some(path) = file.url.strip_prefix(SEALED_FILE)
+        {
+            let encoded = format!("token={path}");
+            let (_, token) = url::form_urlencoded::parse(encoded.as_bytes())
+                .next()
+                .ok_or(crate::Error(Outcome::Malformed))?;
+            let (registration, room, event) =
+                serde_json::from_str(&token).map_err(crate::error::malformed)?;
+            Request::MatrixRelay {
+                registration,
+                room,
+                action: Relay::File { event },
+            }
+        } else if self.transport.profile.platform == "telegram" {
             let id = file
                 .url
                 .strip_prefix("https://telegram.invalid/file/")
@@ -388,6 +496,14 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
         Ok(bytes)
     }
 }
+/// What a mailbox holds after a position in it.
+#[cfg(feature = "email")]
+pub enum MailboxRead {
+    Mail(MailboxEvent),
+    Quiet,
+    /// The server numbered the mailbox anew (UIDVALIDITY), so the position names nothing in it.
+    Renumbered,
+}
 
 #[cfg(feature = "email")]
 pub struct MailboxEvent {
@@ -407,7 +523,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         after_uid: u32,
         uid_validity: Option<u32>,
         idle: bool,
-    ) -> Result<Option<MailboxEvent>> {
+    ) -> Result<MailboxRead> {
         if self.profile.platform != "email" {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -429,7 +545,11 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         let json: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
         let Some(mail) = json.get("mail").and_then(|v| v.as_str()) else {
-            return Ok(None);
+            let now = json.get("uid_validity").and_then(|v| v.as_u64());
+            return Ok(match (uid_validity, now) {
+                (Some(before), Some(now)) if now != u64::from(before) => MailboxRead::Renumbered,
+                _ => MailboxRead::Quiet,
+            });
         };
         let uid = u32::try_from(
             json.get("uid")
@@ -446,7 +566,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         if uid <= after_uid || validity == 0 {
             return Err(Outcome::Malformed.into());
         }
-        Ok(Some(MailboxEvent {
+        Ok(MailboxRead::Mail(MailboxEvent {
             source: format!("email/{}", self.profile.account),
             namespace: self.profile.account.clone(),
             id: format!("{validity}/{uid}"),
@@ -567,6 +687,7 @@ struct Position {
     acknowledge: Option<String>,
     resume: Option<rtk_custodian::adapter::platform::Cursor>,
     poll: Option<String>,
+    known: Known,
     mail: Option<(u32, u32)>,
 }
 pub enum Progress {
@@ -578,7 +699,7 @@ pub enum Progress {
     /// The session cannot be resumed: its position is forgotten.
     Ended,
     /// Where the next poll starts, or nowhere in particular.
-    Poll(Option<String>),
+    Poll(Option<String>, Known),
     Mail(u32, u32),
 }
 
@@ -605,6 +726,28 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
 }
 impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
     type Ack = Progress;
+    async fn retire(&self, registration: &crate::registration::Registration) -> Result<()> {
+        let config = registration.config();
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::End,
+        };
+        let (status, _) = self
+            .transport
+            .use_bound(
+                config
+                    .credential
+                    .ok_or(crate::Error(Outcome::CapabilityAbsent))?,
+                request,
+                None,
+            )
+            .await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        Ok(())
+    }
     async fn next(
         &self,
         registration: &crate::registration::Registration,
@@ -653,8 +796,13 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                                 .await?;
                             Err(Outcome::TargetUnavailable.into())
                         }
-                        Session::Event(session) => Ok(vec![(
-                            session.event.map(Inbound::Event),
+                        Session::Event(mut session) => Ok(vec![(
+                            {
+                                if let Ok(event) = &mut session.event {
+                                    self.place(event, now).await?;
+                                }
+                                session.event.map(Inbound::Event)
+                            },
                             Progress::Socket {
                                 acknowledge: session.acknowledge,
                                 resume: session.cursor,
@@ -664,10 +812,7 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 }
             }
             "matrix" | "telegram" => {
-                let known_key = crate::store::key("poll-known", &source)?;
-                let before: poll::Known =
-                    self.store.get(known_key.clone()).await?.unwrap_or_default();
-                let mut known = before.clone();
+                let mut known = position.known.clone();
                 // One bot's updates are read on the turn of any of its attachments.
                 let mut targets = std::collections::BTreeSet::new();
                 for id in self.store.attachments().await? {
@@ -679,22 +824,33 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                         Err(error) => return Err(error),
                     }
                 }
-                let batch = self
-                    .transport
-                    .poll(
-                        self.credential,
-                        &source,
-                        &config.namespace,
-                        &targets,
-                        position.poll.clone(),
-                        &mut known,
-                        now,
-                    )
-                    .await?;
-                // Kept before the position moves past the message that told of it.
-                if known != before {
-                    self.store.put(known_key, known).await?;
-                }
+                let batch = if config.matrix_relay() {
+                    if config.credential != Some(self.credential) {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    self.transport
+                        .relay_poll(
+                            self.credential,
+                            config,
+                            &source,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                } else {
+                    self.transport
+                        .poll(
+                            self.credential,
+                            &source,
+                            &config.namespace,
+                            &targets,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                };
                 let mut items: Vec<_> = batch
                     .events
                     .into_iter()
@@ -707,11 +863,14 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                     )
                     .collect();
                 match items.last_mut() {
-                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor, known),
                     // Nothing to receipt: the cursor can move at once.
-                    None if position.poll != batch.next_cursor => {
-                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
-                            .await?;
+                    None if position.poll != batch.next_cursor || known != position.known => {
+                        self.commit_position(
+                            registration,
+                            vec![Progress::Poll(batch.next_cursor, known)],
+                        )
+                        .await?;
                     }
                     None => {}
                 }
@@ -719,10 +878,11 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
             }
             #[cfg(feature = "email")]
             "email" => {
-                let (after, validity) = position.mail.map_or((0, None), |(uid, v)| (uid, Some(v)));
+                let (after, validity) = position
+                    .mail
+                    .map_or((0, None), |(uid, v)| (uid, (v != 0).then_some(v)));
                 Ok(self
-                    .transport
-                    .receive_mail(self.credential, "INBOX".into(), after, validity, false)
+                    .mail_after(registration, after, validity)
                     .await?
                     .into_iter()
                     .map(|mail| {
@@ -742,7 +902,72 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
         self.commit_position(registration, acks).await
     }
 }
+#[cfg(feature = "email")]
 impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    /// The next mail after `after`. The server says when one arrives (IMAP IDLE, PRD §25 E3).
+    async fn mail_after(
+        &self,
+        registration: &crate::registration::Registration,
+        after: u32,
+        validity: Option<u32>,
+    ) -> Result<Option<MailboxEvent>> {
+        let read = self
+            .transport
+            .receive_mail(self.credential, "INBOX".into(), after, validity, true)
+            .await?;
+        match read {
+            MailboxRead::Mail(mail) => Ok(Some(mail)),
+            MailboxRead::Quiet => Ok(None),
+            // RFC 9051 §2.3.1.1. It is read from its start; what was taken before is known by its
+            // content.
+            MailboxRead::Renumbered => {
+                note!(
+                    Info,
+                    Step::Bridge,
+                    "the mailbox was numbered anew and is read from its start"
+                );
+                self.commit_position(registration, vec![Progress::Mail(0, 0)])
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+}
+impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
+    /// Say where a Discord message was said, if not in an attachment's first channel: a thread is
+    /// a channel of its own, and the message does not say of which. A channel can be renamed or
+    /// moved, so it is asked for again after an hour.
+    async fn place(
+        &self,
+        event: &mut crate::ingest::VerifiedEvent,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let Some(channel) = event.unplaced()? else {
+            return Ok(());
+        };
+        for id in self.store.attachments().await? {
+            match crate::registration::Registration::open(self.store.clone(), id).await {
+                Ok(held) if held.config().place() == channel => return Ok(()),
+                Ok(_) | Err(crate::Error(Outcome::NotFound)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let kept = crate::store::key("discord-channel", &(self.credential, &channel))?;
+        let known: Option<(rtk_types::Timestamp, crate::ingest::Place)> =
+            self.store.get(kept.clone()).await?;
+        let place = match known {
+            Some((at, place)) if at.saturating_add(rtk_types::DurationMs::from_hours(1)) > now => {
+                place
+            }
+            _ => {
+                let place = self.transport.channel(self.credential, channel).await?;
+                self.store.put(kept, (now, place.clone())).await?;
+                place
+            }
+        };
+        event.placed(place);
+        Ok(())
+    }
     async fn commit_position(
         &self,
         registration: &crate::registration::Registration,
@@ -765,7 +990,10 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
                         position.resume = resume;
                     }
                 }
-                Progress::Poll(cursor) => position.poll = cursor,
+                Progress::Poll(cursor, known) => {
+                    position.poll = cursor;
+                    position.known = known;
+                }
                 Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
             }
         }

@@ -164,8 +164,76 @@ fn restates(old: &ConsentManifest, new: &ConsentManifest) -> bool {
         })
 }
 
+/// A reference rule issued independently on two devices can have different
+/// end dates. Compare both narrowings to the later end, so the earlier
+/// end still wins. This base is never installed.
+pub(crate) fn align_expiries(base: &mut ConsentManifest, held: &ConsentManifest) {
+    for rule in base.rules.iter_mut().filter(|r| renewable(r)) {
+        if let Some(later) = held
+            .rules
+            .iter()
+            .filter(|candidate| {
+                candidate.expiry() > rule.expiry()
+                    && at(rule, candidate.expiry()).as_ref() == Some(*candidate)
+            })
+            .max_by_key(|r| r.expiry())
+        {
+            *rule = later.clone();
+        }
+    }
+}
+
+/// Carry only a signed reissue of the same allowances, never a new review
+/// date or a replacement that would require the journal's objection window.
+pub(crate) fn repeat_issue(
+    ctx: &Ctx<'_>,
+    set: &rtk_proto::ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<bool> {
+    let ControllerStatementBody::ConsentReplace(next) = statement.statement.body.opened() else {
+        return Err(Outcome::PolicyDenied.into());
+    };
+    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        return Ok(false);
+    };
+    if next.version <= held.version {
+        return Ok(true);
+    }
+    follows(&held, next)?;
+    if !is_agent(ctx)?
+        || statement.statement.principal != ctx.principal()?
+        || next.principal != held.principal
+        || !restates(&held, next)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::governance::require_use_from(ctx, set, statement)?;
+    bounded(ctx, next, statement.statement.signed_at.min(ctx.now))?;
+    crate::identity_bindings::retain_manifest(ctx, &held)?;
+    if let Some(mut review) = review(ctx)? {
+        review.issued = held
+            .rules
+            .iter()
+            .zip(&next.rules)
+            .filter(|(old, _)| review.issued.contains(old))
+            .map(|(_, new)| new.clone())
+            .collect();
+        ctx.tx.put(kind::SINGLETON, REVIEW, &review)?;
+    }
+    issue(ctx, Some(&held), next)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Consent,
+        "applied signed expiry changes from another device",
+        from = held.version,
+        to = next.version
+    );
+    Ok(true)
+}
+
 /// Put `next` in force, which says what `held` said with other ends, or is the first version.
 fn issue(ctx: &Ctx<'_>, held: Option<&ConsentManifest>, next: &ConsentManifest) -> Result<()> {
+    crate::consent::changing(ctx)?;
     let decision = match held {
         Some(held) => Decision {
             version: next.version,
@@ -192,16 +260,17 @@ fn decision(ctx: &Ctx<'_>, held: &ConsentManifest) -> Result<Decision> {
         }))
 }
 
-/// The version a loosening or replacement a controller signed becomes here. It names the version
-/// it was made from, which has to be the one in force, or one that says the same with other ends:
-/// renewing an allowance must not void what a controller decided meanwhile. Where nobody decided
-/// anything yet, which is so on a device linked later, it applies whatever it was made from.
+/// A controller can only widen the exact version it signed against. Keep
+/// a withdrawal pending across expiry-only renewals if it still only narrows.
 pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<ConsentManifest> {
     if signed.principal != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
     bounded(ctx, signed, ctx.now)?;
-    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+    let Some(mut held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        if signed.base_version.unwrap_or(0) != 0 || signed.version != 1 {
+            return Err(Outcome::CasConflict.into());
+        }
         return Ok(signed.clone());
     };
     let decision = decision(ctx, &held)?;
@@ -212,11 +281,27 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     if !applies {
         return Err(Outcome::CasConflict.into());
     }
-    let mut next = signed.clone();
-    if next.base_version != Some(held.version) || next.version <= held.version {
-        next.base_version = Some(held.version);
-        next.version = next.version.max(held.version.saturating_add(1));
+    if signed.base_version == Some(held.version) {
+        if signed.version <= held.version {
+            return Err(Outcome::CasConflict.into());
+        }
+        return Ok(signed.clone());
     }
+    let mut next = signed.clone();
+    next.base_version = Some(held.version);
+    // A newly linked device may have seen fewer renewals. Do not renumber a
+    // valid withdrawal backwards and strand the controller's next edit.
+    next.version = signed
+        .version
+        .max(held.version.checked_add(1).ok_or(Outcome::CasConflict)?);
+    // Removing contact permission returns to ask or deny. An intervening
+    // renewal cannot keep strangers admitted against the controller's will.
+    held.rules.retain(|r| {
+        r.action() != rtk_proto::ConsentAction::Contact
+            || r.decision() != ConsentDecision::Allow
+            || next.rules.iter().any(|n| n.action() == r.action())
+    });
+    rtk_policy::validate_narrowing(&held, &next).map_err(|_| Outcome::CasConflict)?;
     Ok(next)
 }
 
@@ -325,8 +410,20 @@ pub(crate) fn take_blocks(
     next.version = held.version.saturating_add(1);
     next.issued_at = ctx.now;
     crate::identity_bindings::retain_manifest(ctx, &held)?;
+    crate::consent::changing(ctx)?;
     keep_decision(ctx, manifest.as_ref(), &next)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
+}
+
+pub(crate) fn install_edit(
+    ctx: &Ctx<'_>,
+    held: &ConsentManifest,
+    next: &ConsentManifest,
+) -> Result<()> {
+    crate::identity_bindings::retain_manifest(ctx, held)?;
+    crate::consent::changing(ctx)?;
+    keep_decision(ctx, Some(held), next)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", next)
 }
 
 /// Let `next`, which only refuses more than `held`, leave the decision in force the one it was.
@@ -377,9 +474,7 @@ pub(crate) fn keep_denials(
         // Do not add a block just to remove it again in a second
         // version. Peers can receive the next statement before the lift.
         let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
-        denials.retain(|rule| {
-            next.rules.contains(rule) || crate::blocks::is_block(rule) && !lifted.contains(rule)
-        });
+        denials.retain(|rule| next.rules.contains(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     for rule in denials {
@@ -388,6 +483,14 @@ pub(crate) fn keep_denials(
         }
     }
     Ok(next)
+}
+
+pub(crate) fn answers_withdrawal(rule: &ConsentRule, space: Option<rtk_types::SpaceId>) -> bool {
+    use rtk_proto::ConsentScope::{Space, Thread};
+    rule.decision() == ConsentDecision::Deny
+        && rule.action() == rtk_proto::ConsentAction::Derivatives
+        && *rule.subject() == rtk_proto::ConsentSubject::ViaBridge
+        && space.is_none_or(|id| matches!(rule.scope(), Space(s) | Thread(s, _) if s == id))
 }
 
 /// Take the withdrawals that `opt_in` answers out of `rules`: those of the same bridge, no wider
@@ -399,20 +502,17 @@ pub(crate) fn lift_withdrawals(
     opt_in: &ConsentRule,
     rules: &mut Vec<ConsentRule>,
 ) -> Result<()> {
-    use rtk_proto::ConsentScope::{Global, Space, Thread};
-    let answered = |rule: &ConsentRule| {
-        rule.decision() == ConsentDecision::Deny
-            && (rule.subject(), rule.action(), rule.bridge())
-                == (opt_in.subject(), opt_in.action(), opt_in.bridge())
-            && match (opt_in.scope(), rule.scope()) {
-                (Global, _) => true,
-                (Space(opted), Space(held) | Thread(held, _)) => opted == held,
-                _ => false,
-            }
+    let space = match opt_in.scope() {
+        rtk_proto::ConsentScope::Global => None,
+        rtk_proto::ConsentScope::Space(id) => Some(id),
+        _ => return Err(Outcome::PolicyDenied.into()),
     };
+    let answered =
+        |rule: &ConsentRule| rule.bridge() == opt_in.bridge() && answers_withdrawal(rule, space);
     let mut denials = denials(ctx)?;
     if ctx.tx.exists(SUBMITTED_HERE, &statement.digest()?)? {
-        denials.retain(|rule| !answered(rule));
+        let lifted = crate::blocks::lifted_by(ctx, statement.digest()?)?;
+        denials.retain(|rule| !answered(rule) || !lifted.contains(rule));
         ctx.tx.put(kind::SINGLETON, DENIED_HERE, &denials)?;
     }
     rules.retain(|rule| !answered(rule) || denials.contains(rule));
@@ -456,8 +556,7 @@ fn review(ctx: &Ctx<'_>) -> Result<Option<ConsentReview>> {
     ctx.tx.get(kind::SINGLETON, REVIEW)
 }
 
-/// Whether a live rule this principal's controller signed allows `action` in `world`. An
-/// allowance from anywhere else, such as the unsigned reference manifest, does not count.
+/// Whether a live, reviewed rule explicitly accepts this direct introduction.
 pub(crate) fn controller_allows(
     ctx: &Ctx<'_>,
     action: rtk_proto::ConsentAction,
@@ -470,9 +569,13 @@ pub(crate) fn controller_allows(
     let Some(review) = review(ctx)? else {
         return Ok(false);
     };
-    manifest
-        .rules
-        .retain(|rule| rule.decision() != ConsentDecision::Allow || review.issued.contains(rule));
+    manifest.rules.retain(|rule| {
+        rule.decision() != ConsentDecision::Allow
+            || matches!(
+                rule.subject(),
+                rtk_proto::ConsentSubject::DirectIntroduction { .. }
+            ) && review.issued.contains(rule)
+    });
     Ok(rules.evaluate(ctx, action, world, false)?.is_allow())
 }
 
@@ -524,9 +627,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut lifted = Vec::new();
             for rule in denials(ctx)? {
-                if !next.rules.contains(&rule)
-                    && (!crate::blocks::is_block(&rule) || crate::blocks::seen(ctx, &next, &rule)?)
-                {
+                if !next.rules.contains(&rule) && crate::blocks::seen(ctx, &next, &rule)? {
                     lifted.push(rule);
                 }
             }
@@ -549,6 +650,7 @@ impl Endpoint {
     /// from the operator's configuration, never from a request an agent can make.
     pub async fn set_agent_policy(&self, policy: AgentConsentPolicy) -> Result<()> {
         self.run_changed(move |ctx| {
+            crate::consent::changing(ctx)?;
             ctx.tx
                 .put(kind::SINGLETON, crate::ops::AGENT_POLICY, &policy)
         })
@@ -605,7 +707,7 @@ impl Endpoint {
             if crate::ops::consent_config(ctx.tx)?.0.is_some() {
                 return Ok(());
             }
-            match reference(ctx)? {
+            match initial(ctx)? {
                 Some(manifest) => issue(ctx, None, &manifest),
                 None => Ok(()),
             }
@@ -683,7 +785,8 @@ impl Endpoint {
             follows(&held, next)?;
             crate::identity_bindings::retain_manifest(ctx, &held)?;
             reviewed(ctx, next, issued.reviewed_at)?;
-            issue(ctx, Some(&held), next)
+            issue(ctx, Some(&held), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }
@@ -693,7 +796,7 @@ impl Endpoint {
     /// again. `None` when nothing is due.
     pub async fn consent_to_issue(&self) -> Result<Option<ConsentManifest>> {
         self.run(|ctx| {
-            let Some(reference) = reference(ctx)? else {
+            let Some(reference) = initial(ctx)? else {
                 return Ok(None);
             };
             let due = || match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
@@ -788,7 +891,8 @@ impl Endpoint {
                 crate::identity_bindings::retain_manifest(ctx, held)?;
             }
             reviewed(ctx, next, statement.statement.signed_at.min(ctx.now))?;
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await?;
         // What waited for this decision is decided by it.
@@ -829,10 +933,39 @@ impl Endpoint {
                     ctx.tx.put(kind::SINGLETON, REVIEW, &version)?;
                 }
             }
-            issue(ctx, held.as_ref(), next)
+            issue(ctx, held.as_ref(), next)?;
+            crate::blocks::reissued(ctx, &statement)
         })
         .await
     }
+}
+
+/// An operator can propose a standing opt-in only at enrollment. It remains visible
+/// as a loosening against the release reference and needs a controller signature.
+fn initial(ctx: &Ctx<'_>) -> Result<Option<ConsentManifest>> {
+    let Some(mut manifest) = reference(ctx)? else {
+        return Ok(None);
+    };
+    if crate::ops::consent_config(ctx.tx)?
+        .1
+        .is_some_and(|policy| policy.initial_direct_introductions)
+    {
+        manifest.rules.push(ConsentRule::new(
+            rtk_proto::ConsentSubject::DirectIntroduction {
+                org: ctx.identity()?.credential.statement.org,
+                principal: None,
+            },
+            rtk_proto::ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(ctx.now.saturating_add(ALLOWANCE)),
+            false,
+            None,
+            None,
+        )?);
+    }
+    Ok(Some(manifest))
 }
 
 /// The release's reference manifest for this principal (F3), if it has one.

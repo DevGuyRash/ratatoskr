@@ -99,6 +99,30 @@ pub struct ContainedRequest<'a> {
     pub method: Option<&'a str>,
     pub path: Option<&'a str>,
 }
+impl ContainedRequest<'_> {
+    /// The same placement and route check before journaling and at admission (§7.11).
+    pub fn check(&self, allowed: &UseForm) -> Result<()> {
+        if let UseForm::Contained {
+            form,
+            position,
+            method,
+            path_prefix,
+        } = allowed
+            && self.form == *form
+            && self.position == position
+            && method.as_deref().is_none_or(|m| self.method == Some(m))
+            && path_prefix.as_deref().is_none_or(|prefix| {
+                self.path
+                    .is_some_and(|path| crate::policy::path_within(prefix, path))
+            })
+        {
+            return Ok(());
+        }
+        Err(Error::denied(
+            "contained form, position, method or path denied",
+        ))
+    }
+}
 pub struct UseContext<'a> {
     /// Current independent capability observations and the operation registry's effect class.
     pub observed_capabilities: &'a crate::custody::CapabilityEvidence,
@@ -113,6 +137,9 @@ pub struct UseContext<'a> {
     pub network_policy_allowed: bool,
     pub adapter: Option<&'a AdapterAdmission<'a>>,
     pub contained: Option<ContainedRequest<'a>>,
+    /// An independent review found that nothing of the credential comes back from the paths this
+    /// contained use may reach (§7.11, the upgrade of MRA-4 to MRA-3).
+    pub surface_reviewed: bool,
     /// Custodian decryption result: format, authenticated integrity, accepted provenance.
     pub decryption: Option<(crate::custody::DecryptionFormat, bool, bool)>,
     /// Effective authority, approval and andon decisions from the domain evaluators.
@@ -132,7 +159,7 @@ pub struct UseContext<'a> {
     pub release: ReleaseId,
     pub gate_minted_lifetime: DurationMs,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum CredentialAction {
     UseAtGate,
     MintExpiring {
@@ -140,7 +167,7 @@ pub enum CredentialAction {
         high_value: bool,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AdmittedUse {
     pub(crate) handle: SecretHandleId,
     pub(crate) lineage: rtk_types::LineageId,
@@ -309,6 +336,42 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
+    // Compute the new window on a copy. Only successful admission installs it.
+    fn next_window(
+        &self,
+        custodian: CustodianId,
+        clause: &crate::policy::UseClause,
+        now: Timestamp,
+    ) -> Result<RateWindow> {
+        let mut window = self
+            .rates
+            .get(&(custodian, clause.name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(rate) = clause.rate {
+            window.admit(rate, now)?;
+        }
+        Ok(window)
+    }
+
+    /// Local rate refusals for new calls at this instant (§21.5). No admission or ledger entry.
+    pub fn rate_refusals(
+        &self,
+        policy: &UsePolicy,
+        custodian: CustodianId,
+        now: Timestamp,
+    ) -> Vec<(String, Outcome)> {
+        policy
+            .uses
+            .iter()
+            .filter_map(|clause| {
+                self.next_window(custodian, clause, now)
+                    .err()
+                    .map(|error| (clause.name.clone(), error.outcome))
+            })
+            .collect()
+    }
+
     /// Admit one comparison of agent-supplied bytes with the value under a live
     /// reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or the check
     /// that a typed use or a request it sends does not carry the value (§7.11 scrubbing). Only
@@ -330,7 +393,11 @@ impl UseState {
     ) -> Result<()> {
         self.live(policy, now, now)?;
         let clause = policy.clause(use_name)?;
-        if clause.form.is_veiled() || clause.class != UseClass::Mediated(MraClass::Mra4) {
+        // A contained tool holds what it is answered whatever its class: it stays compared.
+        if clause.form.is_veiled()
+            || clause.class != UseClass::Mediated(MraClass::Mra4)
+                && !matches!(clause.form, UseForm::Contained { .. })
+        {
             return Err(Error::denied(
                 "value comparison outside a reveal-equivalent use",
             ));
@@ -450,7 +517,7 @@ impl UseState {
         ledger: &LeakageLedger,
         now: Timestamp,
     ) -> Result<()> {
-        self.preflight(policy, passport, context, ledger, now)
+        self.preflight(policy, passport, context, ledger, now, false)
             .map(|_| ())
     }
 
@@ -461,6 +528,7 @@ impl UseState {
         context: &UseContext<'_>,
         ledger: &LeakageLedger,
         now: Timestamp,
+        spends: bool,
     ) -> Result<AdmissionPlan> {
         let p = policy.policy();
         let request = passport.request();
@@ -644,33 +712,26 @@ impl UseState {
                     charged = false;
                 }
             }
-            UseForm::Contained {
-                form,
-                position,
-                method,
-                path_prefix,
-            } => {
+            UseForm::Contained { .. } => {
                 let actual = context
                     .contained
                     .as_ref()
                     .ok_or_else(|| Error::denied("contained request evidence missing"))?;
-                if actual.form != *form
-                    || actual.position != position
-                    || method.as_deref().is_some_and(|m| actual.method != Some(m))
-                    || path_prefix.as_deref().is_some_and(|prefix| {
-                        actual
-                            .path
-                            .is_none_or(|path| !crate::policy::path_within(prefix, path))
-                    })
-                {
-                    return Err(Error::denied(
-                        "contained form, position, method or path denied",
-                    ));
-                }
+                actual.check(&clause.form)?;
                 if p.high_value {
                     return Err(Error::denied("high-value pass-through refused"));
                 }
-                if recipient.agent
+                let reviewed = class == UseClass::Mediated(MraClass::Mra3);
+                if reviewed && !context.surface_reviewed {
+                    return Err(Error::outside());
+                }
+                if reviewed && recipient.agent && !p.acknowledgments.reviewed_not_tested {
+                    return Err(Error::denied(
+                        "a reviewed surface requires reviewed-not-tested acknowledgment",
+                    ));
+                }
+                if !reviewed
+                    && recipient.agent
                     && !context.grant.is_some_and(|g| {
                         g.permits(
                             ControllerGrantKind::PassThrough,
@@ -688,7 +749,10 @@ impl UseState {
                 if !context.veiled_cell_available {
                     return Err(Outcome::CapabilityAbsent.into());
                 }
-                ledger.require_veiled()?;
+                // A retry returns the bytes its use already paid for, the last ones included.
+                if spends {
+                    ledger.require_veiled()?;
+                }
                 charged = true;
             }
         }
@@ -717,7 +781,9 @@ impl UseState {
             ));
         }
         match (context.operation_effect, request.effect) {
-            (EffectClass::E1, UseEffect::Internal) => {}
+            // A caller may journal a use without an external effect: its key then names the
+            // release, whose stored bytes a retry gets.
+            (EffectClass::E1, UseEffect::Internal | UseEffect::Journaled { .. }) => {}
             (
                 EffectClass::E2,
                 UseEffect::Journaled {
@@ -813,7 +879,7 @@ impl UseState {
             write_residual,
             candidates,
             output,
-        } = self.preflight(policy, passport, context, ledger, now)?;
+        } = self.preflight(policy, passport, context, ledger, now, true)?;
         let p = policy.policy();
         let request = passport.request();
         let nonce = (request.cell_key.to_bytes(), request.nonce);
@@ -833,14 +899,8 @@ impl UseState {
         } else {
             let mut counts = self.counts.clone();
             let mut new_ledger = ledger.clone();
-            let mut window = self
-                .rates
-                .get(&(context.custodian, clause.name.clone()))
-                .cloned()
-                .unwrap_or_default();
-            if let Some(rate) = clause.rate {
-                window.admit(rate, now)?;
-            } else if candidates > 0 {
+            let window = self.next_window(context.custodian, clause, now)?;
+            if clause.rate.is_none() && candidates > 0 {
                 return Err(Error::bound(Param::SecretUseRate));
             }
             for _ in 0..candidates {
@@ -1111,7 +1171,7 @@ impl UseState {
         {
             return Err(Error::denied("child requires its transferred partition"));
         }
-        if ledger.id() != p.lineage {
+        if ledger.id() != input.leakage.lineage {
             return Err(Error::denied("wrong relay lineage"));
         }
         let child_digest = child.digest()?;
@@ -1154,8 +1214,11 @@ impl UseState {
         })
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LeakTransfer {
+    /// The lineage the relaying custodian registered the value under. The policy only proposes one:
+    /// a value it held before stays in the lineage it has (CI-3′).
+    pub lineage: rtk_types::LineageId,
     pub source: SliceId,
     /// The relaying custodian as its leakage slices name it.
     pub owner: CustodianId,
@@ -1177,6 +1240,7 @@ pub struct RelayContext<'a> {
     pub revocation_as_of: Timestamp,
     pub path: RecipientPath,
 }
+#[derive(Serialize)]
 pub struct RelayDecision {
     pub policy: UsePolicy,
     pub transferred: u64,

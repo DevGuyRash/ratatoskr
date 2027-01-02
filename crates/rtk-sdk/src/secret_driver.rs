@@ -139,7 +139,7 @@ pub async fn verify(
             if cert.after < after
                 || cert.after >= message.seq
                 || !sdk
-                    .secret_relayer_stayed(gift.space, device, cert.after)
+                    .secret_relayer_stayed(gift.space, from.principal, device, cert.after)
                     .await?
             {
                 return Err(invalid());
@@ -237,8 +237,8 @@ fn names_only(
     rows.peek().is_some() && rows.all(|named| named.principal == me)
 }
 
-/// The creator's activation and its pass-through grants to this principal, where the message
-/// carries them and the creator's identity bears them out (§25 D4, §20.1). A grant without that
+/// The creator's activation and its use grants to this principal, where the message
+/// carries them and the creator's identity bears them out (§25 D3/D4, §20.1). A grant without that
 /// evidence is none: the use it names then asks for one.
 async fn confirmed(
     endpoint: &Endpoint,
@@ -249,9 +249,18 @@ async fn confirmed(
         return Ok((None, Vec::new()));
     };
     let root = bundle.root.as_ref().unwrap_or(&bundle.policy);
-    let (device_key, controllers) = endpoint
+    let (device_key, entry) = endpoint
         .check_creator_ceremony(root.creator, confirmation, source)
         .await?;
+    let controllers = entry
+        .controller_set
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
+    let confirmed = &confirmation.statement;
+    let touched = matches!(
+        confirmed.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    );
     let activation = DeviceActivation {
         confirmation: confirmation.clone(),
         device_key,
@@ -266,59 +275,76 @@ async fn confirmed(
     for clause in &bundle.policy.uses {
         let mut signers = std::collections::BTreeSet::new();
         let mut first = None;
+        let Some(kind) = root.needed_grant(clause) else {
+            continue;
+        };
         for grant in bundle.grants.iter().filter(|grant| {
-            grant.statement.recipient == me && grant.statement.use_name == clause.name
+            let statement = &grant.statement;
+            statement.kind == kind
+                && statement.acknowledgment == kind.acknowledgment()
+                && statement.creator == root.creator
+                && statement.handle == root.handle
+                && statement.generation == root.generation
+                && statement.expires == root.expires
+                && statement.recipient == me
+                && statement.use_name == clause.name
+                && statement.destination == clause.destination
         }) {
+            if !grant.covers(root) {
+                continue;
+            }
             let Some(key) = controllers
                 .keys()
                 .iter()
-                .find_map(|material| match material {
-                    rtk_proto::KeyMaterial::Ed25519(key) if grant.verify(key).is_ok() => Some(*key),
-                    _ => None,
-                })
+                .find(|key| grant.verify(key).is_ok())
             else {
                 continue;
             };
-            signers.insert(rtk_proto::KeyMaterial::Ed25519(key).id().map_err(domain)?);
+            let id = key.id().map_err(domain)?;
+            if matches!(key, rtk_proto::KeyMaterial::Passkey { .. })
+                && (!touched
+                    || entry
+                        .touch_controller(confirmed.device, id, endpoint.now())
+                        .is_none())
+            {
+                continue;
+            }
+            signers.insert(id);
             first.get_or_insert((grant, key));
         }
         if let Some((grant, key)) = first
             && signers.len() >= usize::from(controllers.use_threshold())
         {
-            granted.push(confirmed_grant(grant, key));
+            granted.push(grant_facts(grant, key, true, touched));
         }
     }
     Ok((Some(activation), granted))
 }
 
-/// A creator controller's grant whose separate-device ceremony this endpoint checked against the
-/// creator's identity (§25 D4).
-fn confirmed_grant(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
-) -> rtk_custodian::protocol::GrantFacts {
-    grant_facts(grant, key, true, rtk_types::ControllerSeparation::Cc1)
-}
-
-/// The identity facts a controller grant earned, taken from what verified it. A grant inside
-/// the digest a separate, active device of this principal signed was decided by a human on a
-/// channel the agent cannot drive, in a completed ceremony (the CC-1 condition, §20.1). Any
-/// other grant has only this host's reported controller class, and rtk-secrets refuses a CC-3
-/// one as `ceremony-required`: a reachable controller key alone is not a separated decision.
+/// The controller and channel checked for a grant. A security key on a host
+/// with a separated session earns CC-2, never the CC-1 of a separate device.
 pub fn grant_facts(
-    grant: &rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>,
-    key: rtk_crypto::VerifyingKey,
+    grant: &rtk_secrets::policy::SignedGrant,
+    key: &rtk_proto::KeyMaterial,
     separated: bool,
-    host: rtk_types::ControllerSeparation,
-) -> rtk_custodian::protocol::GrantFacts {
-    rtk_custodian::protocol::GrantFacts {
+    touched: bool,
+) -> GrantFacts {
+    use rtk_types::ControllerSeparation;
+    let (key, passkey) = match key {
+        rtk_proto::KeyMaterial::Ed25519(key) => (Some(*key), None),
+        key => (None, Some(Box::new(key.clone()))),
+    };
+    GrantFacts {
         grant: grant.clone(),
         key,
+        passkey,
         human: separated,
-        separation: if separated {
-            rtk_types::ControllerSeparation::Cc1
+        separation: if !separated {
+            ControllerSeparation::Cc3
+        } else if touched {
+            ControllerSeparation::Cc2
         } else {
-            host
+            ControllerSeparation::Cc1
         },
         user_verified: separated,
         ceremony_completed: separated,
@@ -382,6 +408,20 @@ async fn carry_standing(endpoint: &Endpoint, gate: &impl Gate, gift: SecretGift)
     }
 }
 
+/// Tell the custodian that this endpoint was restored, if it ever was, before anything is spent
+/// there (§4.6 step 2). It discards its slices once for each restoration.
+pub async fn tell_of_restore(endpoint: &crate::Endpoint, gate: &impl Gate) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let Some(at) = endpoint.rejoin_state().await?.detected_at else {
+        return Ok(());
+    };
+    match gate.ask(GateCall::EndpointRestored { at }).await? {
+        GateAnswer::Done => Ok(()),
+        GateAnswer::Refused(outcome) => Err(outcome.into()),
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
 /// Carry the custodian's challenge verbatim. Neither carrier supplies its cursors or time.
 pub async fn carry_feed<F, Fut>(
     gate: &impl Gate,
@@ -404,6 +444,7 @@ where
                     admission: page.admission,
                     handle,
                     snapshot: page.snapshot,
+                    openings: page.openings,
                 }
             }
             GateAnswer::Refused(Outcome::PolicyInputStale) if !raced => {
@@ -415,6 +456,43 @@ where
         }
     }
     Err(Outcome::PolicyInputStale.into())
+}
+
+/// Show the custodian the votes that moved `space` to another server, if any did. Whether the
+/// failed page or delivery is worth another try.
+pub async fn follow_space(
+    sdk: &crate::Endpoint,
+    gate: &impl Gate,
+    space: rtk_types::SpaceId,
+) -> Result<bool> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    // A server that replaced its key first: the votes may already be under the new one.
+    let news = sdk.server_key_news().await?;
+    let changed = news.is_some();
+    if let Some(news) = news {
+        match gate.ask(GateCall::FollowKeys(news)).await? {
+            GateAnswer::Done => {}
+            GateAnswer::Refused(outcome) => return Err(outcome.into()),
+            _ => return Err(Outcome::Malformed.into()),
+        }
+    }
+    let moves = sdk.moved_from_home(space).await?;
+    if moves.is_empty() {
+        return Ok(changed);
+    }
+    match gate.ask(GateCall::Follow { space, moves }).await? {
+        GateAnswer::Done => Ok(true),
+        GateAnswer::Refused(outcome) => Err(outcome.into()),
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
+/// Whether a page was refused as a custodian refuses one of a server it does not know.
+pub fn may_have_moved(error: &crate::SdkError) -> bool {
+    matches!(
+        rtk_types::HasOutcome::outcome(error),
+        Outcome::PolicyInputStale | Outcome::SignatureInvalid | Outcome::NotAdmitted
+    )
 }
 
 /// Recovery and the original caller race safely on the same outbox binding.
@@ -444,7 +522,9 @@ pub async fn queue_copy(
         rtk_proto::Payload::Secret(payload.clone()),
     );
     compose.burn = Some(sdk.secret_burn(space, payload.handle.expiry()).await?);
-    sdk.requeue_relay(compose, request, intent).await.map(Some)
+    sdk.requeue_idempotent(compose, request, intent)
+        .await
+        .map(Some)
 }
 
 /// Retry signed posts left by a lost use reply. Acknowledge only durable outbox entries.
@@ -545,11 +625,49 @@ pub async fn queue_ledger(
         endpoint,
         space,
         &ledger.statement.readers,
-        "rtk.secret.use-ledger/1",
+        crate::secret_audit::CONTROL,
         body,
     )
     .await
 }
+/// Persist local evidence only after the custodian returned a reveal and its use was published.
+/// Replaying the publication after a crash writes the same space position.
+pub async fn published_reveal(
+    endpoint: &Endpoint,
+    space: rtk_types::SpaceId,
+    sequence: rtk_types::Seq,
+    generation: rtk_types::Generation,
+    ledger: &rtk_proto::Signed<rtk_custodian::UseLedgerEntry>,
+    signers: Vec<rtk_proto::ControllerKeyId>,
+) -> Result<()> {
+    let rtk_custodian::LedgerEvent::Reveal { device, recipient } = ledger.statement.event else {
+        return Err(Outcome::TargetMismatch.into());
+    };
+    let at = ledger.statement.at;
+    let handle = ledger.statement.handle;
+    endpoint
+        .run(move |ctx| {
+            if recipient != ctx.principal()? {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            crate::diagnostics::record_action(
+                ctx.tx,
+                &rtk_explain::explain::ControllerAction {
+                    signers,
+                    at,
+                    space,
+                    sequence,
+                    action: rtk_explain::explain::ControllerUse::Reveal {
+                        handle,
+                        generation,
+                        device,
+                    },
+                },
+            )
+        })
+        .await
+}
+
 /// Queue a sealed, idempotent record in the secret's space (§7.11).
 pub async fn queue_record(
     endpoint: &crate::Endpoint,

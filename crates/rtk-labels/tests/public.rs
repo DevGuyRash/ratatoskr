@@ -109,6 +109,7 @@ fn base_input() -> LabelInputs {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: BTreeSet::new(),
+        profile: Default::default(),
     }
 }
 
@@ -917,6 +918,7 @@ fn disclosure_event(
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let intent = DisclosureIntent {
+        webhook: None,
         ledger_id: ledger,
         attempt_id: attempt,
         space,
@@ -1228,11 +1230,16 @@ fn evidence_requires_real_status_set_and_bound_unavailable_wins() {
 #[test]
 fn evidence_claims_require_signature_and_running_build_context() {
     let mut manifest = EvidenceManifest::new([4; 32], "sqlite");
-    assert!(
+    // §23.3: whatever §3.6 or §12.7 calls enforced or verified is inside, so a new capability has
+    // to be placed on one side or the other.
+    assert_eq!(
         manifest
             .outside_security_relevant_set
             .iter()
-            .any(|id| id.as_str() == "template.team")
+            .map(|id| id.as_str())
+            .filter(|id| !id.starts_with("interop."))
+            .collect::<Vec<_>>(),
+        ["cli.json.inbox", "template.team"]
     );
     assert!(
         manifest
@@ -1323,7 +1330,7 @@ fn guarantee_rejects_unknown_unmet_conditions() {
 #[test]
 fn guarantee_evidence_uses_registered_capabilities() {
     let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
-    let claim_capability = manifest.capabilities.keys().next().cloned().unwrap();
+    let claim_capability = "core.signature-binding".parse().unwrap();
     let ids: Vec<_> = manifest.capabilities.keys().cloned().collect();
     for id in ids {
         manifest.set_status(&id, EvidenceStatus::Rehearsed).unwrap();
@@ -1346,6 +1353,12 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    for id in ["burn-and-expiry", "burn-key-erasure"] {
+        let view =
+            guarantees::evaluate(id, &Bounds::ok(), &BTreeSet::new(), Some(&verified)).unwrap();
+        assert_eq!(view.assurance, None);
+        assert_eq!(view.evidence_label, "unproven in this build");
+    }
     let claim = verified.claim(&claim_capability, "enforced").unwrap();
     assert_eq!(claim.capability, claim_capability);
     assert!(
@@ -1643,6 +1656,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1721,6 +1735,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1930,6 +1945,7 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -2027,12 +2043,29 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 27);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 28);
     let carry = rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::SecretCarry).unwrap();
     for field in ["space ID", "log position", "deletion", "deadline"] {
         assert!(carry.exposed.contains(field));
     }
-    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 30);
+    assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(|entry| {
+        entry.contains("couriers see file presence")
+            && entry.contains("ordered references")
+            && entry.contains("deadline")
+            && entry.contains("readable backups")
+    }));
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
+    );
+    // §3.3: a push provider isn't the host, and learns something all the same.
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("Push providers") && entry.contains("when"))
+    );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
@@ -2070,6 +2103,8 @@ fn normative_catalogs_and_status_registries_are_complete() {
         "receipts",
         "budgets-cost-14-3",
         "burn-and-expiry",
+        "burn-receipts",
+        "burn-key-erasure",
         "exposure",
         "human-ceremonies",
         "wake",
@@ -2251,13 +2286,18 @@ fn rejected_disclosures_never_claim_delivery() {
                 &mut replayed_history,
             )
             .unwrap();
-        // D8: restore cannot know the attempt never started; its conservative mark survives.
-        assert_eq!(replayed_history.exposures().len(), 1);
-        assert_eq!(history.exposures().is_empty(), !started);
-        assert!(replayed_history.render().contains("possibly delivered"));
-        assert!(!history.render().contains("was delivered"));
-        assert_eq!(history.render().contains("possibly delivered"), started);
-        assert_eq!(history.exposures().len(), usize::from(started));
+        // Replay retains its conservative mark, qualified by the definite refusal.
+        assert!(
+            replayed_history
+                .exposures()
+                .iter()
+                .any(|record| matches!(record, labels::ExposureRecord::Mark(_)))
+        );
+        for evidence in [&history, &replayed_history] {
+            assert!(evidence.render().contains("refused"));
+            assert!(!evidence.render().contains("possibly delivered"));
+            assert!(!evidence.render().contains("was delivered"));
+        }
         assert!(!ledger.entry(id).unwrap().counts_as_exposure());
         assert_eq!(
             ledger
@@ -2644,6 +2684,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     }
                     Resolution::ConfirmedNotDone => {
                         assert!(rendered.contains("did not occur"));
+                        assert!(!rendered.contains("possibly delivered"));
                     }
                     Resolution::Abandoned => assert_eq!(reconciled_history, history),
                 }
@@ -2780,7 +2821,30 @@ fn bridge_assurance_names_each_property_for_each_mode() {
                         .statement
                         .contains("encrypted from the bridge to your key")
                 );
-                assert!(bridge.statement.contains("unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"));
+                for field in [
+                    "addresses",
+                    "Date",
+                    "size",
+                    "outer MIME structure",
+                    "Message-ID",
+                    "In-Reply-To",
+                    "References",
+                    "transport path",
+                    "timing",
+                ] {
+                    assert!(bridge.statement.contains(field), "{field}");
+                    // Somebody who joins later never saw the approval, and reads it in the label.
+                    let mail = rtk_labels::inventory::Destination {
+                        id: rtk_labels::inventory::DestinationId([0; 16]),
+                        name: "mail.example".into(),
+                        kind: rtk_labels::inventory::DestinationKind::Bridge {
+                            platform: "email".into(),
+                            mode,
+                        },
+                        placement: rtk_labels::inventory::Placement::EndpointLocal,
+                    };
+                    assert!(mail.display_name().contains(field), "{field}");
+                }
             }
             BridgeMode::Mirror => assert_eq!(
                 bridge.plaintext_recipients,
@@ -3788,6 +3852,7 @@ fn host_confidential_render_keeps_label_reduction_notes() {
         &mut label,
         &ConfigFacts {
             member_declaration_missing: true,
+            witnesses_independent: true,
             ..ConfigFacts::default()
         },
     );
@@ -4097,6 +4162,16 @@ fn disclosure_answer_filters_attempt_and_link_observations_by_entry() {
         answer.observed_by_broker,
         ["webhook delivered", "link redeemed"]
     );
+    // §17.3 "Burn and webhooks": what a sink was sent stays with it, and the words say so.
+    let told = answer.summary();
+    let webhook = told
+        .lines()
+        .find(|line| line.contains("Emitted to a named sink at "));
+    assert!(
+        webhook.is_some_and(|line| line.contains("Not recallable.")),
+        "{told}"
+    );
+    assert_eq!(told.matches("Not recallable.").count(), 1);
     // An exposure that may have happened is never reported as harmless.
     assert!(answer.declared.iter().all(|line| line.state == "possible"));
     assert_ne!(link_attempt.attempt_id, unrelated_attempt.attempt_id);
@@ -4248,5 +4323,26 @@ fn current_presentation_keeps_the_same_epoch_barrier_as_sequenced_history() {
     assert_eq!(
         history.ranges()[0].decision.label,
         rtk_types::ConfidentialityLabel::Sealed
+    );
+}
+
+#[test]
+fn matrix_relay_distinguishes_the_operator_and_recipients_from_the_homeserver() {
+    let label = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::RelaySealed, true, "matrix");
+    assert_eq!(
+        label.plaintext_recipients,
+        ["bridge operator", "Matrix recipients"]
+    );
+    assert!(
+        label
+            .statement
+            .contains("Matrix homeservers see ciphertext")
+    );
+    assert!(label.statement.contains("room membership"));
+    assert!(label.statement.contains("Deletion is not guaranteed"));
+    assert!(
+        label
+            .statement
+            .contains("do not establish a Ratatoskr identity")
     );
 }

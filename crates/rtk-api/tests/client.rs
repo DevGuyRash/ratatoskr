@@ -107,6 +107,7 @@ fn inbox() -> InboxRequest {
 fn page_reply() -> Response<InboxPage> {
     ops::Inbox::response(Reply::Completed {
         result: InboxPage {
+            admission_notice: None,
             messages: vec![],
             next_cursor: Some("cursor-2".into()),
         },
@@ -453,6 +454,7 @@ async fn cancelled_sse_wait_resumes_partial_event_and_drop_closes_socket() {
     let (mut server, listener) = Server::new().await;
     let response = ops::InboxWatch::response(Reply::Completed {
         result: InboxPage {
+            admission_notice: None,
             messages: vec![],
             next_cursor: Some("next".into()),
         },
@@ -542,6 +544,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                     let output = match spec.decode_request(&bytes).unwrap() {
                         Request::MessageSend(args) => {
                             *stored.lock().unwrap() = Some(MessageView {
+                                disclosures: None,
                                 provenance: None,
                                 message,
                                 author: PrincipalId::from_bytes([4; 16]),
@@ -558,6 +561,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 reply: None,
                                 mentions: vec![],
                                 refs: args.refs,
+                                links: vec![],
                                 attachments: vec![],
                                 supersedes: None,
                                 superseded_by: None,
@@ -565,6 +569,7 @@ async fn send_then_read_preserves_the_same_json_and_typed_surface_contract() {
                                 shared: None,
                                 burn_label: None,
                                 host_readable: Some(false),
+                                conversation: None,
                             });
                             json!(
                                 ops::MessageSend::response(Reply::Reported {
@@ -690,7 +695,9 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
             thread: rtk_types::ThreadId::from_bytes([4; 16]),
             starter: rtk_types::DeviceId::from_bytes([3; 16]),
             forwarded_by: None,
+            forwarder_logging: None,
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
+            own: None,
             muted: vec![],
             recorders: vec![],
             active: true,

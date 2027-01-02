@@ -62,34 +62,33 @@ fn owned_signed_wire_records_match_golden_vectors() {
         unknown_paths: vec!["extension".into()],
     };
     let attestation = Signed::sign(
-        OrgEgressAttestation {
-            org_managed_policy: true,
-            org: OrgId::from_bytes([4; 16]),
-            declaration_digest: rtk_proto::tagged_digest(
-                "ratatoskr.egress-declaration",
-                &declaration,
-            )
-            .unwrap(),
-        },
+        OrgEgressAttestation::sign_for(
+            OrgId::from_bytes([4; 16]),
+            &declaration,
+            declaration.issued_at,
+            DurationMs::from_days(7),
+        )
+        .unwrap(),
         &org_key,
     )
     .unwrap();
     let signed = Signed::sign(declaration, &device_key).unwrap();
     vector("egress-declaration", &signed);
     vector("org-egress-attestation", &attestation);
-    SequencedDeclaration::verify(
+    let declaration = SequencedDeclaration::verify(
         signed,
         &device_key.verifying_key(),
         rtk_types::Seq(1),
-        Some((
-            &attestation,
-            &org_key.verifying_key(),
-            rtk_types::EnforcementClass::X2,
-            true,
-            &OrgId::from_bytes([4; 16]),
-        )),
+        Some(OrgEvidence {
+            attestation: &attestation,
+            org: OrgId::from_bytes([4; 16]),
+            key: &org_key.verifying_key(),
+            class: Some(rtk_types::EnforcementClass::X2),
+            now: Timestamp::from_millis(42),
+        }),
     )
     .unwrap();
+    assert_eq!(declaration.org_signature(), Some(OrgSignature::Counts));
     let reattestation = Signed::sign(
         Reattestation {
             space,

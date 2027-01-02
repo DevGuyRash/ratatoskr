@@ -35,6 +35,8 @@ use crate::store::{Tx, kind, seq_key};
 
 const CONSENT: &[u8] = b"consent-manifest";
 pub(crate) const AGENT_POLICY: &[u8] = b"agent-consent-policy";
+/// The operations that nobody here carries out any more ([`Endpoint::offer_operation`]).
+pub(crate) const WITHDRAWN_OPERATIONS: &[u8] = b"withdrawn-operations";
 
 /// The operation of the error-watcher template (PRD §11.8): it reports one [`ObservedError`].
 pub const WATCH_OPERATION: &str = "ratatoskr.error-watcher.watch";
@@ -58,17 +60,17 @@ pub(crate) fn queue_result(
     result: ResultPayload,
     expected: Option<Generation>,
     reply_to: Option<MessageRef>,
+    extension: Option<rtk_proto::ExtensionOrigin>,
 ) -> Result<OutboxId> {
     let request = result.request;
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
         .claim
-        .filter(|claim| {
-            claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g)
-        })
+        .filter(|claim| claim.is_own(ctx) && expected.is_none_or(|g| claim.generation == g))
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     let mut compose = Compose::new(space, thread, Payload::Result(result));
     compose.reply_to = reply_to;
+    compose.extension = extension;
     if reply_to.is_some() && ctx.delegate.is_some() {
         compose.automatic = Some(true);
     }
@@ -95,6 +97,8 @@ pub(crate) fn queue_result(
     outbox::queue(ctx, compose)
 }
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
+/// The keys a space used before, for members that can read what was said then.
+pub(crate) const EARLIER_LOCATOR_KEYS_CONTROL: &str = "rtk-sdk.locator-keys-earlier";
 
 /// Stored, unfiltered state for review, replication and restrictions. For permission
 /// decisions use [`crate::consent::for_decision`] so a withdrawn mechanism cannot grant.
@@ -105,6 +109,240 @@ pub(crate) fn consent_config(
         tx.get(kind::SINGLETON, CONSENT)?,
         tx.get(kind::SINGLETON, AGENT_POLICY)?,
     ))
+}
+
+pub(crate) fn may_post(
+    policy: &crate::SpacePolicy,
+    sender: PrincipalId,
+    notice: &NoticePayload,
+    at: Timestamp,
+) -> bool {
+    rtk_delivery::NoticeBoard::may_post(
+        notice,
+        policy.holds_at(sender, "notice:post", at),
+        policy.holds_at(sender, "space:admin", at),
+    )
+}
+
+fn keep_notice(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    author: PrincipalId,
+    notice: &NoticePayload,
+) -> Result<()> {
+    tx.put_with_secret(
+        kind::NOTICE,
+        &seq_key(message.space, message.seq),
+        &NoticeRecord {
+            message,
+            author,
+            safety: notice.safety,
+            scope: notice.scope.clone(),
+            expiry: notice.expiry,
+            cancelled: false,
+        },
+        Some(notice.text.as_bytes()),
+    )
+}
+
+/// Scopes select briefings, not access to the space's notice board. An unqualified
+/// description such as "build" still addresses everyone in the space.
+pub(crate) fn briefing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
+    let me = ctx.principal()?;
+    let policy = space::load(ctx.tx, space)?.policy;
+    let mut notices = active_notices(ctx, space)?;
+    notices.retain(|notice| match notice.scope.split_once(':') {
+        Some(("role", name)) => policy
+            .roles_of(me, Some(ctx.now))
+            .any(|role| role.role == name),
+        Some(("principal", id)) => id == me.to_string(),
+        Some(_) => false,
+        None => true,
+    });
+    Ok(notices)
+}
+
+/// The welcome carries only the standing notice itself, never ordinary conversation,
+/// quoted history or attachment keys. Keep its original signatures
+/// and dates so all subsequent reads and burns use the ordinary message path.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StandingNotice {
+    pub author: PrincipalId,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    #[serde(with = "serde_bytes")]
+    plaintext: Vec<u8>,
+}
+
+impl Drop for StandingNotice {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.plaintext);
+    }
+}
+
+/// Whether a notice can be handed to somebody who comes later. What it names beside its text goes
+/// along: other messages by their references, which open nothing, and files by their keys, whose bytes
+/// the server gives only to whoever was there. A quote would show what was said before, and the key of
+/// a file with an end of its own would outlast that end (§7.9).
+fn can_be_handed(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
+    header.kind == Kind::Notice
+        && matches!(body.payload, Payload::Notice(_))
+        && body.quote.is_none()
+        && body.effect_key.is_none()
+        && !body.has_timed_attachments()
+}
+
+fn is_addressed(header: &rtk_proto::PublicHeader, to: PrincipalId) -> bool {
+    match &header.audience {
+        rtk_proto::Audience::ThreadSubscribers => true,
+        rtk_proto::Audience::Principals(named) => named.contains(&to),
+    }
+}
+
+/// How many notices that are in force a newcomer was not given, and until when the last one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LeftOut {
+    count: u32,
+    until: Timestamp,
+}
+
+/// [`LeftOut`] of this device, by space.
+const LEFT_OUT: &str = "standing-notices-left-out";
+
+/// The notices in force that `to` is addressed by, and what of them cannot be handed over.
+pub(crate) fn standing_notices(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    to: PrincipalId,
+) -> Result<(Vec<StandingNotice>, Option<LeftOut>)> {
+    let mut notices = Vec::new();
+    let mut left_out: Option<LeftOut> = None;
+    for notice in active_notices(ctx, space)? {
+        let held = receive::held(ctx.tx, notice.message)?;
+        let plaintext = receive::held_plaintext(ctx.tx, &held)?;
+        let body = crate::store::stored_body(&plaintext)?;
+        if !is_addressed(&held.header.statement, to) {
+            continue;
+        }
+        if crate::burn::redacted(ctx.tx, notice.message)?
+            || !can_be_handed(&held.header.statement, &body)
+        {
+            let before = left_out.unwrap_or(LeftOut {
+                count: 0,
+                until: notice.expiry,
+            });
+            left_out = Some(LeftOut {
+                count: before.count.saturating_add(1),
+                until: before.until.max(notice.expiry),
+            });
+        } else {
+            notices.push(StandingNotice {
+                author: held.sender,
+                header: held.header,
+                annotation: held.annotation,
+                plaintext: plaintext.to_vec(),
+            });
+        }
+    }
+    Ok((notices, left_out))
+}
+
+/// Keep how many notices this device was not given, to say so (§14.7).
+pub(crate) fn keep_left_out(tx: &Tx<'_>, space: SpaceId, left_out: Option<LeftOut>) -> Result<()> {
+    match left_out {
+        Some(left_out) => {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Admission,
+                "some standing notices were not handed to this device",
+                space,
+                count = u64::from(left_out.count)
+            );
+            tx.put(LEFT_OUT, space.as_bytes(), &left_out)
+        }
+        None => tx.delete(LEFT_OUT, space.as_bytes()),
+    }
+}
+
+pub(crate) fn install_notices(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    notices: &[StandingNotice],
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let mut active = BTreeSet::new();
+    for notice in notices {
+        let at = crate::sequencer::verify_item(ctx, &notice.annotation)?;
+        let message = at.message_ref();
+        let header = &notice.header.statement;
+        let body = SealedBody::from_plaintext(&notice.plaintext)?;
+        if at.space != space
+            || header.space != space
+            || at.seq >= commit
+            || !active.insert(message)
+            || notice.header.digest()? != at.header_digest
+            || !can_be_handed(header, &body)
+            || !is_addressed(header, me)
+            || !crate::facts::load(ctx.tx, notice.author)?.is_some_and(|facts| {
+                facts
+                    .keys_of(header.sender_device)
+                    .any(|key| notice.header.verify(key).is_ok())
+            })
+            || rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                &body.encode()?,
+            )
+            .is_err()
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let Payload::Notice(payload) = &body.payload else {
+            return Err(Outcome::HeaderMismatch.into());
+        };
+        let held = receive::MessageRecord {
+            header: notice.header.clone(),
+            annotation: notice.annotation.clone(),
+            sender: notice.author,
+            sender_certificate: None,
+            mls: Vec::new(),
+            bundled: Vec::new(),
+            joined: 0,
+            authority_generation: None,
+            status: MessageStatus::HistoryOnly,
+            received_at: ctx.now,
+            superseded_by: None,
+            refused_at: None,
+            roles: None,
+        };
+        if receive::message(ctx.tx, space, at.seq)?.is_some()
+            || crate::facts::burn_notice(ctx.tx, space, at.seq)?.is_some()
+            || crate::dispatch::views_limited(&held)
+            || payload.expiry <= ctx.now
+        {
+            continue;
+        }
+        ctx.tx.put_with_secret(
+            kind::MESSAGE,
+            &seq_key(space, at.seq),
+            &held,
+            Some(&notice.plaintext),
+        )?;
+        keep_notice(ctx.tx, message, notice.author, payload)?;
+    }
+    // A returning device may have missed a cancellation.
+    for (key, mut old) in ctx
+        .tx
+        .scan::<NoticeRecord>(kind::NOTICE, space.as_bytes())?
+    {
+        if old.message.seq < commit && !old.cancelled && !active.contains(&old.message) {
+            old.cancelled = true;
+            ctx.tx.put(kind::NOTICE, &key, &old)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
@@ -131,11 +369,20 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
             message: notice.message,
             author: notice.author,
             text: String::from_utf8_lossy(&text).into_owned(),
+            safety: notice.safety,
             scope: notice.scope,
             expiry: notice.expiry,
         });
     }
     Ok(active)
+}
+
+/// Additional terms bound to an idempotent submission (§6.8, §8.4, §14.3).
+#[derive(Default)]
+pub struct RequestTerms {
+    pub role: Option<rtk_api::dto::RoleAddress>,
+    pub budget: Option<rtk_proto::BudgetClaim>,
+    pub independently_reproducible_evidence: bool,
 }
 
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
@@ -169,13 +416,15 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
-    /// The message that carries the request.
-    pub message: MessageRef,
+    /// Absent until a sequencer has assigned the submission a position.
+    pub message: Option<MessageRef>,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
     pub state: rtk_delivery::RequestState,
     pub accepted: bool,
+    /// While evidence is held by an open dispute, the principals who may resolve it.
+    pub dispute_resolvers: BTreeSet<PrincipalId>,
     pub outcome: Option<Outcome>,
     pub result: Option<(ResultStatus, MessageRef)>,
     pub claim: Option<(DeviceId, Generation, Timestamp)>,
@@ -289,21 +538,25 @@ pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
 pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
 
 /// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
-/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+/// a uniform refusal unless the target explicitly revealed its rule (§12.9).
 pub(crate) fn report_mention(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     mentioner: PrincipalId,
     message: MessageRef,
     status: rtk_wake::MentionStatus,
+    reason: Option<rtk_crypto::HpkeEnvelope>,
 ) -> Result<()> {
-    let result = MentionResult::from(status);
+    let body = match reason {
+        Some(sealed) => rtk_codec::to_vec(&(message, sealed))?,
+        None => rtk_codec::to_vec(&(message, MentionResult::from(status)))?,
+    };
     let mut compose = Compose::new(
         record.space,
         record.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: MENTION_RESULT_CONTROL.into(),
-            body: rtk_codec::to_vec(&(message, result))?,
+            body,
         }),
     );
     compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
@@ -352,6 +605,136 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
     key
 }
 
+// §6.13. A newcomer can check a predecessor without receiving its payload or
+// inserting it in local history. Each live fallback matters if a newer write burns.
+// The space-scoped digest allows matching a later name without listing old names.
+pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
+const INHERITED: &str = "register-inherited";
+const INHERITED_ENDS: &str = "register-inherited-ends";
+pub(crate) type RegisterEnds = std::collections::BTreeMap<Seq, Timestamp>;
+
+fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
+    Ok(tx.get(INHERITED, space.as_bytes())?.unwrap_or_default())
+}
+
+pub(crate) fn register_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<(RegisterSnapshot, RegisterEnds)> {
+    let tx = ctx.tx;
+    let mut snapshot = inherited(tx, space)?;
+    let mut ends: RegisterEnds = tx
+        .get(INHERITED_ENDS, space.as_bytes())?
+        .unwrap_or_default();
+    let record = space::load(tx, space)?;
+    for &seq in snapshot.values().flatten() {
+        if let Some(end) = replacement_deadline(ctx, &seq_key(space, seq))? {
+            ends.entry(seq)
+                .and_modify(|at| *at = (*at).min(end))
+                .or_insert(end);
+        }
+    }
+    for name in register_names(tx, space)? {
+        let key = register_key(space, &name);
+        let tag = rtk_crypto::sha256(&key);
+        for (seq, _, burned) in register_log(tx, &key)?.writes {
+            if !burned {
+                snapshot.entry(tag).or_default().insert(seq);
+                if let Some(held) = receive::message(tx, space, seq)? {
+                    let header = &held.header.statement;
+                    let envelope = crate::space_management::message_envelope(tx, &record, header)?;
+                    let class =
+                        crate::dispatch::effective_burn(ctx, &record, held.reference(), header)?;
+                    if let Some(at) = rtk_retention::policy::next_deadline(
+                        &envelope,
+                        &class,
+                        held.annotation.statement.delivered_at,
+                        None,
+                        None,
+                    )? {
+                        ends.insert(seq, at);
+                    }
+                }
+            }
+        }
+    }
+    Ok((snapshot, ends))
+}
+
+pub(crate) fn inherit_registers(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    mut snapshot: RegisterSnapshot,
+    mut ends: RegisterEnds,
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for versions in snapshot.values() {
+        for &seq in versions {
+            if seq.0 == 0 || seq >= commit || !seen.insert(seq) {
+                return Err(Outcome::HeaderMismatch.into());
+            }
+        }
+    }
+    // On readmission keep the values we already hold. Never turn a locally
+    // erased version back into a readable write.
+    for name in register_names(tx, space)? {
+        let key = register_key(space, &name);
+        if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
+            for (seq, _, _) in register_log(tx, &key)?.writes {
+                versions.remove(&seq);
+                ends.remove(&seq);
+            }
+        }
+    }
+    snapshot.retain(|_, versions| !versions.is_empty());
+    if !ends.keys().all(|seq| seen.contains(seq)) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
+    tx.put(INHERITED, space.as_bytes(), &snapshot)
+}
+
+pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    let mut snapshot = inherited(tx, space)?;
+    if snapshot.values_mut().any(|versions| versions.remove(&seq)) {
+        if let Some(mut ends) = tx.get::<RegisterEnds>(INHERITED_ENDS, space.as_bytes())?
+            && ends.remove(&seq).is_some()
+        {
+            tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
+        }
+        snapshot.retain(|_, versions| !versions.is_empty());
+        tx.put(INHERITED, space.as_bytes(), &snapshot)?;
+    }
+    Ok(())
+}
+
+fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
+    let snapshot = inherited(ctx.tx, space)?;
+    if let Some(versions) = snapshot.get(&rtk_crypto::sha256(key)) {
+        let ends: RegisterEnds = ctx
+            .tx
+            .get(INHERITED_ENDS, space.as_bytes())?
+            .unwrap_or_default();
+        for &seq in versions.iter().rev() {
+            // There is no local message for the usual retention gate to expire.
+            if ends.get(&seq).is_none_or(|end| *end > ctx.now)
+                && replacement_deadline(ctx, &seq_key(space, seq))?.is_none_or(|end| end > ctx.now)
+            {
+                return Ok(Some(seq));
+            }
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Message,
+                "the retention deadline for an inherited register position passed",
+                space,
+                seq
+            );
+        }
+    }
+    Ok(None)
+}
+
 // A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
 // in the existing row format. Older rows may still name an acknowledgment directly.
 pub(crate) fn replacement_deadline(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Timestamp>> {
@@ -384,6 +767,13 @@ pub(crate) fn retire_by(
             &key,
             &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
         )?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Message,
+            "a replacement set an earlier deadline for the previous register write",
+            space = replacement.space,
+            seq = prior
+        );
     }
     Ok(())
 }
@@ -395,12 +785,26 @@ pub(crate) fn current_register(
     space: SpaceId,
     register: &str,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
+    register_through(ctx, space, register, None)
+}
+
+// Only accepted writes appear in this log. Replay the checked prefix
+// with all subsequent burns still in force, including for older values.
+fn register_through(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    register: &str,
+    mut through: Option<Seq>,
+) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
         return Ok(Err(outcome));
     }
     let key = register_key(space, register);
     loop {
-        let log = register_log(ctx.tx, &key)?;
+        let mut log = register_log(ctx.tx, &key)?;
+        if let Some(end) = through {
+            log.writes.retain(|(seq, _, _)| *seq <= end);
+        }
         let current = register_state(&log, register).current().cloned();
         if let Some(sink) = ctx.inner.trace.get() {
             let input = rtk_delivery::trace::Input::Register(
@@ -420,8 +824,20 @@ pub(crate) fn current_register(
         let Some(current) = current else {
             return Ok(Ok(None));
         };
+        if inherited_head(ctx, space, &key)?.is_some_and(|seq| seq > current.seq) {
+            return Ok(Ok(None));
+        }
         let decision = match receive::message(ctx.tx, space, current.seq)? {
-            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?
+                .and_then(|()| crate::dispatch::uncounted_read(&held)),
+            // Original register logs could stand alone. An indexed write must
+            // still have its message to establish the applicable burn class.
+            None if ctx
+                .tx
+                .exists(kind::REGISTER_INDEX, &seq_key(space, current.seq))? =>
+            {
+                Err(Outcome::NotVisible)
+            }
             None => Ok(()),
         };
         match decision {
@@ -431,7 +847,8 @@ pub(crate) fn current_register(
                     value: current.value,
                 })));
             }
-            Err(Outcome::TargetBurned) => continue,
+            // A preview evaluates expiry without changing the stored log.
+            Err(Outcome::TargetBurned) => through = Some(Seq(current.seq.0.saturating_sub(1))),
             Err(outcome) => return Ok(Err(outcome)),
         }
     }
@@ -489,6 +906,32 @@ fn void(error: SdkError) -> Result<Outcome> {
     }
 }
 
+/// Apply a control that is no part of the space's state and by which somebody takes back an approval,
+/// restricts or cancels a request, or orders the steps of a workflow.
+fn settle_work(
+    ctx: &mut Ctx<'_>,
+    (message, at): (MessageRef, Timestamp),
+    (sender, header): (PrincipalId, &rtk_proto::PublicHeader),
+    name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let space = message.space;
+    let device = header.sender_device;
+    match name {
+        crate::approval::REVOKE_CONTROL => {
+            crate::approval::record_revocation(ctx, space, sender, device, bytes)
+        }
+        crate::safety::CONTROL => crate::safety::receive(ctx, space, sender, device, bytes, at),
+        crate::safety::CONSTRAINT_CONTROL => {
+            crate::safety::receive_constraints(ctx, space, sender, bytes)
+        }
+        crate::coordination::CONTROL => {
+            crate::coordination::receive(ctx, message, sender, header, bytes, at)
+        }
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
@@ -498,7 +941,8 @@ fn void(error: SdkError) -> Result<Outcome> {
 /// reactions, locator keys, admission data), but nothing executable or authority-bearing comes
 /// of it: its request is never runnable, and no approval, claim, result, reconciliation or
 /// ceremony evidence in it counts. The space's own state is order-dependent state like the rest:
-/// it applies.
+/// it applies. So does what takes something away ([`crate::state_control::takes_away`]): nobody sends
+/// it again, and what it restricts may be live here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sequenced(
     ctx: &mut Ctx<'_>,
@@ -512,6 +956,16 @@ pub(crate) fn apply_sequenced(
 ) -> Result<Option<Outcome>> {
     let message = annotation.statement.message_ref();
     let at = annotation.statement.delivered_at;
+    if matches!(
+        header.statement.claimed_state_change,
+        Some(StateChange::RoleChange | StateChange::AuthorityChange)
+    ) {
+        let key = message.space.as_bytes();
+        let kind = crate::local_broker::SPENDING_CHANGE;
+        if ctx.tx.get::<Seq>(kind, key)? < Some(message.seq) {
+            ctx.tx.put(kind, key, &message.seq)?;
+        }
+    }
     // Of the space's own state this is judged where that is. A close counts by its header alone.
     if crate::state_control::lasts(&body.payload)
         && crate::state_control::of(&body.payload).is_none()
@@ -520,8 +974,27 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(Outcome::HeaderMismatch));
     }
+    if matches!(&body.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name, ..}) if name == crate::SUMMARY_CONTROL)
+        && !crate::summary::declared(ctx, &record.policy, sender, at)?
+    {
+        return Ok(Some(Outcome::PolicyDenied));
+    }
+    // Only cache a structural count proved here. An author's higher claim
+    // applies to that reply alone and cannot certify the ancestry of another.
+    if let Some(parent) = body.reply_to {
+        let depth = derived_depth(ctx.tx, 0, Some(parent))?;
+        if depth.verified {
+            ctx.tx.put(
+                VERIFIED_DEPTH,
+                &seq_key(message.space, message.seq),
+                &depth.depth,
+            )?;
+        }
+    }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
+    crate::custody_evidence::listed(ctx, record.space, message.seq, &body.payload)?;
     crate::derivation::record(ctx, message, sender, body)?;
+    crate::lineage::record(ctx, message, at, &header.statement, body)?;
     if own && !history_only {
         // The copy is sequenced whatever becomes of the note about it, and has to be known here
         // for as long as it is held anywhere.
@@ -532,9 +1005,6 @@ pub(crate) fn apply_sequenced(
     }
     crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx, message, body)?;
-    if !header.statement.burn_class.is_per_principal() {
-        crate::search::index(ctx.tx, message, body)?;
-    }
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         crate::mention::record_sent(ctx, record, &header.statement, &body.mentions, message)?;
@@ -547,6 +1017,9 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(void(error)?));
     }
+    if matches!(&body.payload, Payload::Secret(_)) {
+        crate::custody_evidence::wanted(ctx, record.space)?;
+    }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
@@ -558,6 +1031,18 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::custody_evidence::CONTROL => {
+                crate::custody_evidence::received(ctx, record.space, bytes)?;
+            }
+            crate::secret_audit::CONTROL => {
+                crate::secret_audit::receive(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement.audience,
+                    bytes,
+                )?;
+            }
             crate::secret_proof::CONTROL if !own && !history_only => {
                 crate::secret_proof::receive(
                     ctx,
@@ -636,7 +1121,13 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::missed::COPY_CONTROL => {
-                if let Err(error) = crate::missed::given(ctx, message, bytes, own) {
+                if let Err(error) = crate::missed::given(
+                    ctx,
+                    message,
+                    own,
+                    (sender, header.statement.sender_device),
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -651,17 +1142,44 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::consent::PUBLISHED_CONTROL if !history_only => {
-                crate::consent::apply_published(ctx, record.space, sender, bytes)?;
-            }
-            crate::approval::REVOKE_CONTROL if !history_only => {
-                crate::approval::record_revocation(
+            crate::consent::PUBLISHED_CONTROL => {
+                if let Err(outcome) = receive::verdict(crate::consent::apply_published(
                     ctx,
                     record.space,
                     sender,
-                    header.statement.sender_device,
                     bytes,
-                )?;
+                ))? {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Consent,
+                        "ignored invalid or superseded contact rules",
+                        sender,
+                        outcome
+                    );
+                    return Ok(Some(outcome));
+                }
+            }
+            crate::approval::REVOKE_CONTROL
+            | crate::safety::CONTROL
+            | crate::safety::CONSTRAINT_CONTROL
+            | crate::coordination::CONTROL => {
+                let from = (sender, &header.statement);
+                if !history_only {
+                    if let Err(error) = settle_work(ctx, (message, at), from, name, bytes) {
+                        return Ok(Some(void(error)?));
+                    }
+                } else if crate::state_control::takes_away(&body.payload) {
+                    ctx.tx.raw().execute_batch("SAVEPOINT old_control")?;
+                    let settled = settle_work(ctx, (message, at), from, name, bytes);
+                    if settled.is_err() {
+                        ctx.tx.raw().execute_batch("ROLLBACK TO old_control")?;
+                    }
+                    ctx.tx.raw().execute_batch("RELEASE old_control")?;
+                    // What it names may be history here as well. Nobody is told that it was refused.
+                    if let Err(outcome) = receive::verdict(settled)? {
+                        tracing::info!(target: "rtk_sdk", %outcome, "nothing here for an old control to take away");
+                    }
+                }
             }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
                 if let Err(error) = crate::reputation::apply_response(
@@ -705,8 +1223,30 @@ pub(crate) fn apply_sequenced(
                     bytes,
                 )?;
             }
+            crate::bridge_support::PAIR_LINK_CONTROL if !history_only => {
+                if let Err(error) =
+                    crate::bridge_support::receive_pair_link(ctx, record, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::external::INGEST_DECLARED_CONTROL => {
-                crate::external::record_ingest(ctx, record, sender, bytes)?;
+                crate::external::record_ingest(
+                    ctx,
+                    record,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::registrations::NOTIFY_CONTROL => {
+                crate::registrations::notify(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
             }
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
@@ -757,8 +1297,29 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::admission_key::REQUESTS_CONTROL if !own && !history_only => {
+                if let Err(error) =
+                    crate::admission_key::receive_requests(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::reporting::OFFER_CONTROL if !history_only => {
                 crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
+            }
+            crate::succession::late::CONTROL if !history_only => {
+                let by = (sender, header.statement.sender_device);
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
+                if let Err(error) =
+                    crate::succession::late::receive(ctx, record, message, by, at, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
             }
             crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
                 crate::space_archive::receive_request(
@@ -786,11 +1347,17 @@ pub(crate) fn apply_sequenced(
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
-            crate::departure::CONTROL if !history_only && !own => {
+            // Also from a stale bundle: it proves itself, and a commit behind it is judged by it.
+            crate::departure::CONTROL if !own => {
                 if let Err(error) = crate::departure::receive(
                     ctx,
                     record,
-                    header.statement.sender_device,
+                    crate::chain::slot(
+                        ctx.tx,
+                        record.space,
+                        sender,
+                        header.statement.sender_device,
+                    )?,
                     at,
                     bytes,
                 ) {
@@ -819,24 +1386,52 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::governance::NARROWING_CONTROL if !history_only => {
-                let device = header.statement.sender_device;
+            crate::consent::BOUNDARY_CONTROL if bytes.is_empty() => {}
+            crate::governance::LIFT_CONTROL if !history_only => {
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
                 if let Err(error) =
-                    crate::governance::apply_narrowing(ctx, message, sender, device, bytes)
+                    crate::governance::apply_lift(ctx, record, sender, message.seq, at, bytes)
                 {
                     return Ok(Some(void(error)?));
+                }
+            }
+            crate::governance::NARROWING_CONTROL => {
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
+                let device = header.statement.sender_device;
+                match crate::governance::apply_narrowing(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement,
+                    bytes,
+                ) {
+                    Err(error) => return Ok(Some(void(error)?)),
+                    // A late earlier position can change which four count. Keep
+                    // the valid publication for replay even if it has no effect.
+                    Ok(false) => return Ok(own.then_some(Outcome::Overloaded)),
+                    Ok(true) => {}
                 }
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
-            crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
+            crate::identity_journal::IDENTITY_CONTROL if !own => {
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
                 }
             }
-            crate::identity_link::DEVICE_SET_CONTROL if !history_only && !own => {
+            crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
                     tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
                 }
@@ -877,8 +1472,8 @@ pub(crate) fn apply_sequenced(
                 }
             }
             // Also from a stale bundle: the later decision holds, whichever arrives first.
-            crate::blocks::CONTROL if !own => {
-                let heard = crate::blocks::receive(ctx, record, sender, bytes);
+            crate::blocks::CONTROL | crate::blocks::CHANGES_CONTROL if !own => {
+                let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
                     tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
                 }
@@ -916,35 +1511,15 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds_at(sender, "space:admin", at);
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
-            crate::safety::CONTROL if !history_only => {
-                if let Err(error) = crate::safety::receive(
-                    ctx,
-                    record.space,
-                    sender,
-                    header.statement.sender_device,
-                    bytes,
-                    annotation.statement.delivered_at,
-                ) {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            crate::safety::CONSTRAINT_CONTROL if !history_only => {
-                if let Err(error) =
-                    crate::safety::receive_constraints(ctx, record.space, sender, bytes)
-                {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            crate::coordination::CONTROL if !history_only => {
-                if let Err(error) = crate::coordination::receive(
-                    ctx,
-                    record.space,
-                    sender,
-                    &header.statement,
-                    bytes,
-                    annotation.statement.delivered_at,
-                ) {
-                    return Ok(Some(void(error)?));
+            EARLIER_LOCATOR_KEYS_CONTROL if locators_enabled(ctx.tx)? => {
+                let (keys, []) = bytes.as_chunks::<EARLIER_KEY>() else {
+                    return Err(Outcome::Malformed.into());
+                };
+                for key in keys {
+                    let (id, key) = key.split_at(16);
+                    let id = LocatorKeyId(crate::store::exact(id, "locator key ID")?);
+                    let key = Zeroizing::new(crate::store::exact(key, "locator key")?);
+                    keep_locator_key(ctx.tx, record.space, id, &key, false)?;
                 }
             }
             crate::request_lifecycle::CONTROL if !history_only => {
@@ -1007,7 +1582,10 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 rtk_kt::ComparisonArtifacts {
                     checkpoint: checkpoint.clone(),
-                    kt_checkpoint: crate::verification::note_for(ctx, checkpoint.statement.signer)?,
+                    kt_checkpoint: crate::verification::note_for(
+                        ctx,
+                        crate::facts::signed_by(ctx.tx, checkpoint.statement.signer, checkpoint)?,
+                    )?,
                 },
                 Some(at),
             )?;
@@ -1018,13 +1596,19 @@ pub(crate) fn apply_sequenced(
             crate::effect::receive_attempt_copy(
                 ctx,
                 record.space,
-                header.statement.sender_device,
+                (sender, header.statement.sender_device),
                 attempt,
             )?;
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
-            ctx.tx
-                .put(kind::OUTCOME_DETAILS, attempt_id.as_bytes(), &message)?;
+            // By sender, so that nobody else's message takes the place of the executor's.
+            let device = header.statement.sender_device;
+            let sender = crate::chain::slot(ctx.tx, record.space, sender, device)?;
+            ctx.tx.put(
+                kind::OUTCOME_DETAILS,
+                &crate::effect::details_key(*attempt_id, sender),
+                &message,
+            )?;
         }
         Payload::DefectReport(_) if own && !history_only => {
             crate::reputation::defect_reported(ctx, message, &header.statement.audience)?;
@@ -1038,6 +1622,25 @@ pub(crate) fn apply_sequenced(
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
+            // Expiry does not depend on whether somebody read the register
+            // between the deadline and this conditional write.
+            while let Some(prior) = register.current()
+                && let Some(held) = receive::message(ctx.tx, record.space, prior.seq)?
+                && let Err(Outcome::TargetBurned) =
+                    crate::dispatch::retention_gate(ctx, held.reference())?
+            {
+                register.burn(prior.seq)?;
+                log = register_log(ctx.tx, &key)?;
+            }
+            if let Some(seq) = inherited_head(ctx, record.space, &key)?
+                && register.current().is_none_or(|current| seq > current.seq)
+            {
+                // A comparison base only. Never persist or expose a synthetic value.
+                register = Register::new(&write.register);
+                register
+                    .write(seq, Vec::new(), None)
+                    .map_err(|err| err.outcome())?;
+            }
             let entitled = record
                 .policy
                 .may_write_register(&write.register, sender, at);
@@ -1051,35 +1654,34 @@ pub(crate) fn apply_sequenced(
                     Err(Outcome::PolicyDenied)
                 },
             );
-            if result.is_ok() {
-                log.writes.push((message.seq, write.clone(), false));
-                let mode: rtk_delivery::RegisterHistory = ctx
-                    .tx
-                    .get(
-                        "register-history-mode",
-                        &rtk_codec::to_vec(&(record.space, &write.register))?,
-                    )?
-                    .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
-                    (mode, prior)
-                {
-                    // Each acknowledgment waits independently. Only verified evidence
-                    // supplies a deadline, even if this replacement itself burns first.
-                    match trigger {
-                        BurnTrigger::AfterAck => ctx.tx.put(
-                            crate::acknowledgment::REPLACED,
-                            &seq_key(record.space, message.seq),
-                            &seq,
-                        )?,
-                        BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
-                        BurnTrigger::AfterDuration { after } => retire_by(
-                            ctx,
-                            seq,
-                            message,
-                            annotation.statement.delivered_at.saturating_add(after),
-                        )?,
-                        _ => return Err(Outcome::PolicyDenied.into()),
-                    }
+            if let Err(error) = result {
+                return Ok(own.then(|| error.outcome()));
+            }
+            log.writes.push((message.seq, write.clone(), false));
+            let mode: rtk_delivery::RegisterHistory = ctx
+                .tx
+                .get(
+                    crate::coordination::HISTORY,
+                    &rtk_codec::to_vec(&(record.space, &write.register))?,
+                )?
+                .unwrap_or(rtk_delivery::RegisterHistory::All);
+            if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) = (mode, prior) {
+                // Each acknowledgment waits independently. Only verified evidence
+                // supplies a deadline, even if this replacement itself burns first.
+                match trigger {
+                    BurnTrigger::AfterAck => ctx.tx.put(
+                        crate::acknowledgment::REPLACED,
+                        &seq_key(record.space, message.seq),
+                        &seq,
+                    )?,
+                    BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
+                    BurnTrigger::AfterDuration { after } => retire_by(
+                        ctx,
+                        seq,
+                        message,
+                        annotation.statement.delivered_at.saturating_add(after),
+                    )?,
+                    _ => return Err(Outcome::PolicyDenied.into()),
                 }
             }
             ctx.tx.put(kind::REGISTER, &key, &log)?;
@@ -1088,9 +1690,6 @@ pub(crate) fn apply_sequenced(
                 &seq_key(record.space, message.seq),
                 &write.register,
             )?;
-            if let Err(error) = result {
-                return Ok(own.then(|| error.outcome()));
-            }
         }
         Payload::Text(TextPayload {
             supersedes: Some(target),
@@ -1104,12 +1703,35 @@ pub(crate) fn apply_sequenced(
                 && held.header.statement.kind == Kind::Text
                 && target.seq < message.seq
             {
-                held.superseded_by = Some(
-                    held.superseded_by
-                        .map_or(message.seq, |s| s.max(message.seq)),
-                );
+                // Concurrent edits can name any earlier version. Append to the
+                // sequenced tail, keeping the signed target in the body (§6.10).
+                let root = edit_root(ctx.tx, *target)?;
+                let key = seq_key(record.space, root);
+                if let Some(tail) = ctx.tx.get::<Seq>(EDIT_TAIL, &key)? {
+                    if tail >= message.seq {
+                        return Ok(None);
+                    }
+                    held =
+                        ctx.tx
+                            .require(kind::MESSAGE, &seq_key(record.space, tail), "edit tail")?;
+                }
+                let previous = held.reference().seq;
+                held.superseded_by = Some(message.seq);
                 ctx.tx
-                    .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
+                    .put(kind::MESSAGE, &seq_key(record.space, previous), &held)?;
+                ctx.tx
+                    .put(EDIT_ROOT, &seq_key(record.space, message.seq), &root)?;
+                ctx.tx.put(EDIT_TAIL, &key, &message.seq)?;
+            } else if target.space == record.space
+                && target.seq < record.joined_at
+                && receive::message(ctx.tx, target.space, target.seq)?.is_none()
+            {
+                // What this member can read of that time is in its archive (§7.3).
+                ctx.tx.put(
+                    EDIT_OF_ARCHIVED,
+                    &archived_edit(*target, sender),
+                    &message.seq,
+                )?;
             }
         }
         Payload::Request(request) => {
@@ -1124,7 +1746,7 @@ pub(crate) fn apply_sequenced(
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
-            crate::safety::record_request(ctx, &held_request)?;
+            crate::safety::record_request(ctx, &held_request, &body.lineage.parent_constraints)?;
             crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
@@ -1142,7 +1764,7 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 &header.statement,
                 result,
-                message,
+                (message, sender),
                 annotation.statement.delivered_at,
             )?;
         }
@@ -1161,11 +1783,24 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Reaction(reaction) => {
             // Reactions coalesce per principal and carry no authority (§6.9).
-            let mut key = seq_key(reaction.target.space, reaction.target.seq);
+            let mut key = reaction_key(reaction.target);
             key.extend_from_slice(sender.as_bytes());
-            ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
+            if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
+                .is_none_or(|held| held.status != MessageStatus::Burned)
+                && ctx
+                    .tx
+                    .get::<(Seq, ReactionToken)>(kind::REACTION, &key)?
+                    .is_none_or(|(seq, _)| seq < message.seq)
+            {
+                ctx.tx
+                    .put(kind::REACTION, &key, &(message.seq, reaction.token))?;
+            }
         }
         Payload::Notice(notice) => {
+            let allowed = may_post(&record.policy, sender, notice, at);
+            if notice.safety && !allowed {
+                return Ok(Some(Outcome::PolicyDenied));
+            }
             match notice.supersedes {
                 // A cancellation: only by the notice's author or a holder of `space:admin`.
                 Some(target) if target.space == record.space => {
@@ -1180,38 +1815,14 @@ pub(crate) fn apply_sequenced(
                         ctx.tx
                             .put(kind::TOOK_EFFECT, &seq_key(record.space, message.seq), &())?;
                         // Cancellation is encoded by an empty payload, independent of clock skew.
-                        if !notice.text.is_empty()
-                            && record.policy.holds_at(sender, "notice:post", at)
-                        {
-                            ctx.tx.put_with_secret(
-                                kind::NOTICE,
-                                &seq_key(record.space, message.seq),
-                                &NoticeRecord {
-                                    message,
-                                    author: sender,
-                                    scope: notice.scope.clone(),
-                                    expiry: notice.expiry,
-                                    cancelled: false,
-                                },
-                                Some(notice.text.as_bytes()),
-                            )?;
+                        if !notice.text.is_empty() && allowed {
+                            keep_notice(ctx.tx, message, sender, notice)?;
                         }
                     }
                 }
                 Some(_) => {}
-                None if record.policy.holds_at(sender, "notice:post", at) => {
-                    ctx.tx.put_with_secret(
-                        kind::NOTICE,
-                        &seq_key(record.space, message.seq),
-                        &NoticeRecord {
-                            message,
-                            author: sender,
-                            scope: notice.scope.clone(),
-                            expiry: notice.expiry,
-                            cancelled: false,
-                        },
-                        Some(notice.text.as_bytes()),
-                    )?;
+                None if allowed => {
+                    keep_notice(ctx.tx, message, sender, notice)?;
                 }
                 None => {}
             }
@@ -1234,6 +1845,9 @@ pub(crate) fn apply_sequenced(
         }
         _ => {}
     }
+    if !header.statement.burn_class.is_per_principal() {
+        crate::search::index(ctx.tx, message, body)?;
+    }
     Ok(None)
 }
 
@@ -1249,6 +1863,12 @@ pub(crate) fn addressed(
         Audience::Principals(principals) => principals.contains(&me),
         Audience::ThreadSubscribers => subscribed(tx, record.space, header.thread, me)?,
     })
+}
+
+pub(crate) fn reaction_key(target: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(target.space, target.seq);
+    key.extend_from_slice(target.header_digest.as_bytes());
+    key
 }
 
 fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
@@ -1318,7 +1938,16 @@ pub(crate) fn human_approval(
 
 fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
     let (id, key): (LocatorKeyId, [u8; 32]) = rtk_codec::from_slice(bytes)?;
-    let key = Zeroizing::new(key);
+    keep_locator_key(tx, space, id, &Zeroizing::new(key), current)
+}
+
+fn keep_locator_key(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    id: LocatorKeyId,
+    key: &Zeroizing<[u8; 32]>,
+    current: bool,
+) -> Result<()> {
     let mut storage_key = space.as_bytes().to_vec();
     storage_key.extend_from_slice(&id.0);
     // Members keep every locator key the space has had (append-only, §6.12).
@@ -1354,11 +1983,23 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
     })
 }
 
+pub(crate) const VERIFIED_DEPTH: &str = "reply-verified-depth";
+
 fn derived_depth(
     tx: &Tx<'_>,
     claimed: u32,
     parent: Option<MessageRef>,
 ) -> Result<rtk_wake::ReplyDepth> {
+    if let Some(target) = parent
+        && let Some(depth) = tx.get::<u32>(VERIFIED_DEPTH, &seq_key(target.space, target.seq))?
+        && receive::message(tx, target.space, target.seq)?
+            .is_some_and(|held| held.reference() == target && held.has_content())
+    {
+        return Ok(rtk_wake::ReplyDepth {
+            depth: claimed.max(depth.saturating_add(1)),
+            verified: true,
+        });
+    }
     rtk_wake::reply_depth(claimed, parent, |target| {
         let Some(held) = receive::message(tx, target.space, target.seq)? else {
             return Ok(None);
@@ -1383,18 +2024,10 @@ pub(crate) fn limits_of(
     space: &SpaceRecord,
     held: &receive::MessageRecord,
 ) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
-    let header = &held.header.statement;
-    let sequenced_at = held.annotation.statement.delivered_at;
     // This device's clock may run behind the sequencer's.
-    let now = ctx.now.max(sequenced_at);
-    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let now = ctx.now.max(held.annotation.statement.delivered_at);
     let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: held.reference(),
-            sequenced_at,
-            burn: header.burn_class.clone(),
-            retention,
-        }],
+        &[crate::space_management::source_class(ctx.tx, space, held)?],
         now,
     )?;
     let mut triggers = triggers.triggers().to_vec();
@@ -1464,7 +2097,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         ..
     }) = &compose.payload
     {
-        return prepare_edit(ctx, *original, compose.automatic);
+        return prepare_edit(ctx, *original, compose);
     }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
@@ -1481,6 +2114,9 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
     if held.status == MessageStatus::Burned {
         return Err(Outcome::TargetBurned.into());
+    }
+    if !held.has_content() {
+        return Err(Outcome::NotVisible.into());
     }
     let chain = chain_of(ctx.tx, target)?;
     let automatic = match compose.automatic {
@@ -1509,6 +2145,22 @@ fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
     }
 }
 
+const EDIT_ROOT: &str = "edit-root";
+const EDIT_TAIL: &str = "edit-tail";
+/// A member's latest edit that names a message from before this device joined, by
+/// `space ‖ seq ‖ editor`: whether the editor wrote that message shows once it is opened.
+const EDIT_OF_ARCHIVED: &str = "edit-of-archived";
+
+fn archived_edit(target: MessageRef, editor: PrincipalId) -> Vec<u8> {
+    [&seq_key(target.space, target.seq)[..], editor.as_bytes()].concat()
+}
+
+fn edit_root(tx: &Tx<'_>, message: MessageRef) -> Result<Seq> {
+    Ok(tx
+        .get(EDIT_ROOT, &seq_key(message.space, message.seq))?
+        .unwrap_or(message.seq))
+}
+
 /// The message at `seq` and the edits that replaced it, oldest first.
 fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::MessageRecord>> {
     /// More edits in a row than this are not followed.
@@ -1531,10 +2183,15 @@ fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::Messag
 /// answers them, and two agents that edit what they said in turn stop like two that reply. As
 /// for a reply, `automatic` is what its sender says, and one that a person asked for is not
 /// stopped.
-fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>) -> Result<u32> {
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, compose: &Compose) -> Result<u32> {
+    let automatic = compose.automatic;
     let body = receive::message_body(ctx.tx, original.space, original.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let answers = crate::store::stored_body(&body)?.reply_to;
+    // Editing an existing reply may preserve a since-burned target, never add a new one.
+    if answers != compose.reply_to || original.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let mine = versions(ctx.tx, original.space, original.seq)?;
     let mut depth = 0;
     let mut heard: Vec<_> = answers.into_iter().collect();
@@ -1670,9 +2327,10 @@ impl Endpoint {
         manifest: Option<ConsentManifest>,
         policy: Option<AgentConsentPolicy>,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let principal = ctx.principal()?;
             let (old, _) = consent_config(ctx.tx)?;
+            crate::consent::changing(ctx)?;
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -1686,11 +2344,12 @@ impl Endpoint {
                 {
                     return Err(Outcome::SeparationRequired.into());
                 }
-                if let Some(old) = &old {
-                    rtk_policy::validate_narrowing(old, new)?;
-                    crate::identity_bindings::retain_manifest(ctx, old)?;
+                if old.is_some() {
+                    crate::governance::install_narrowing(ctx, new)?;
+                    crate::blocks::tell(ctx, None)?;
+                } else {
+                    ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
                 }
-                ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
             if let Some(policy) = &policy {
                 ctx.tx.put(kind::SINGLETON, AGENT_POLICY, policy)?;
@@ -1926,7 +2585,7 @@ impl Endpoint {
     }
 
     /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
-    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// and reaches every member as a control with the choice in its signed header. A message to the thread's subscribers is
     /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
     /// delivered`. Either choice settles an open offer to subscribe.
     pub async fn set_subscription(
@@ -1949,17 +2608,16 @@ impl Endpoint {
             )?;
             ctx.tx
                 .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: SUBSCRIPTION_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(thread, subscribed))?,
-                    }),
-                ),
-            )
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_CONTROL.into(),
+                    body: rtk_codec::to_vec(&(thread, subscribed))?,
+                }),
+            );
+            compose.state_change = Some((StateChange::Subscription(subscribed), Generation(0)));
+            outbox::queue(ctx, compose)
         })
         .await
     }
@@ -2026,7 +2684,7 @@ impl Endpoint {
     /// stays plain text and its result is `mention-unresolved`. A roster member who does not
     /// follow the thread is `valid, not delivered` (offer it a subscription with
     /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
-    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// mention reports `mention-unresolved` unless its denying rule opts into disclosure, through
     /// [`mention_results`](Self::mention_results). A mention never grants wake.
     pub async fn send_mentions(
         &self,
@@ -2040,11 +2698,7 @@ impl Endpoint {
             let mut sealed = Vec::new();
             let mut results = Vec::new();
             for (principal, start, end) in mentions {
-                let in_text =
-                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
-                if !in_text {
-                    return Err(SdkError::Outcome(Outcome::Malformed));
-                }
+                crate::mention::check_range(&text, start, end)?;
                 if !info.members.contains(&principal) {
                     results.push(MentionResult::Unresolved);
                     continue;
@@ -2159,14 +2813,46 @@ impl Endpoint {
         intent: [u8; 32],
         independently_reproducible_evidence: bool,
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_addressed_idempotent(
+            spec,
+            requested_id,
+            key,
+            intent,
+            RequestTerms {
+                independently_reproducible_evidence,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Resolve a role once, in the same transaction that binds the submission key.
+    pub async fn request_addressed_idempotent(
+        &self,
+        mut spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        terms: RequestTerms,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
+                if let Some(role) = terms.role {
+                    if !spec.wake_targets.is_empty() || spec.audience != Audience::ThreadSubscribers
+                    {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    let (audience, wake) =
+                        crate::mention::request_route(ctx, spec.space, &role, spec.wake)?;
+                    spec.audience = audience;
+                    spec.wake_targets = wake.wake_targets().clone();
+                }
                 queue_request(
                     ctx,
                     spec,
-                    None,
+                    terms.budget,
                     requested_id,
-                    independently_reproducible_evidence,
+                    terms.independently_reproducible_evidence,
                 )
                 .map(|(id, _)| id)
             })?;
@@ -2202,6 +2888,7 @@ impl Endpoint {
                 },
                 None,
                 None,
+                None,
             )
         })
         .await
@@ -2217,7 +2904,7 @@ impl Endpoint {
         reply_to: Option<MessageRef>,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            queue_result(ctx, space, thread, result, Some(generation), reply_to)
+            queue_result(ctx, space, thread, result, Some(generation), reply_to, None)
         })
         .await
     }
@@ -2269,52 +2956,9 @@ impl Endpoint {
     ) -> Result<Option<RequestSnapshot>> {
         self.run_changed(move |ctx| {
             let Some(record) = crate::request::load(ctx.tx, space, request)? else {
-                return Ok(None);
+                return queued_request(ctx, space, request);
             };
-            let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
-            lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
-            crate::safety::retire(ctx, space, &lifecycle)?;
-            // While nobody has the request, an executor's refusal is what became of it.
-            let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
-            let open = !taken && record.result.is_none();
-            let last_generation = record.last_generation(ctx.tx)?;
-            let mut outcome = lifecycle.outcome_at(ctx.now);
-            if open && outcome == Some(Outcome::DurablyQueued) {
-                if record.claim.is_none() && last_generation != Generation(0) {
-                    outcome = Some(Outcome::DeclinedByExecutor);
-                }
-                if record.requester == ctx.principal()? {
-                    // An exhaustion report can arrive ahead of the signed declines.
-                    // Only the ordered history establishes closure and authorizes erasure.
-                    outcome = crate::client::denial(ctx, record.message())?
-                        .filter(|o| *o != Outcome::NoWillingExecutor)
-                        // Of those that came before somebody took it, only that of a device that was let
-                        // in again still counts: it asks whoever asked to do something.
-                        .filter(|o| {
-                            let returned =
-                                matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
-                            record.claim.is_none() || returned
-                        })
-                        .or(outcome);
-                }
-            }
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
-            Ok(Some(RequestSnapshot {
-                space: record.space,
-                message: record.message(),
-                request: record.request_id(),
-                thread: record.header.statement.thread,
-                deadline: record.deadline,
-                state: lifecycle.state(),
-                accepted: lifecycle.accepted(),
-                last_generation,
-                outcome,
-                result: record.result,
-                claim_expires_at: record.claim.map(|claim| claim.expires()),
-                claim: record
-                    .claim
-                    .map(|claim| (claim.device, claim.generation, claim.at)),
-            }))
+            snapshot(ctx, record, true).map(Some)
         })
         .await
     }
@@ -2372,9 +3016,12 @@ impl Endpoint {
         space: SpaceId,
         register: String,
     ) -> Result<Option<RegisterValue>> {
-        self.run_changed(move |ctx| current_register(ctx, space, &register))
-            .await?
-            .map_err(SdkError::Outcome)
+        self.run_changed(move |ctx| {
+            let (source, through) = crate::succession::read_prefix(ctx, space)?;
+            register_through(ctx, source, &register, through)
+        })
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Read a register's sequenced write references without decrypting unrelated history.
@@ -2390,6 +3037,7 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         }
         self.run(move |ctx| {
+            let (space, through) = crate::succession::read_prefix(ctx, space)?;
             let record = space::load(ctx.tx, space)?;
             if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                 return Err(Outcome::NotVisible.into());
@@ -2416,6 +3064,9 @@ impl Endpoint {
                         key.get(16..24).unwrap_or_default(),
                         "register index key",
                     )?));
+                    if through.is_some_and(|end| seq > end) {
+                        return Ok(refs);
+                    }
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
                         refs.push(held.reference());
                         if refs.len() == limit {
@@ -2463,7 +3114,8 @@ impl Endpoint {
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
-    /// The answer goes to whoever the question was put to, or without one as
+    /// Where this principal's controllers have to sign, `expiry` is put off by the time their
+    /// objection window may take. The answer goes to whoever the question was put to, or without one as
     /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
@@ -2473,9 +3125,31 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let audience = crate::approval::answered_to(ctx, &request)?;
-            if ctx.inner.registry.resolve(&request.op).ceremony_required {
+            let human = ctx.inner.registry.resolve(&request.op).ceremony_required;
+            let controllers = !human
+                && decision == ApprovalDecision::Approve
+                && crate::approval::controller_required(ctx, &request)?;
+            let expiry = if controllers {
+                expiry.saturating_add(crate::approval::settling_time(ctx)?)
+            } else {
+                expiry
+            };
+            let approval = approval_statement(ctx, &request, decision, expiry)?;
+            let resumed = if controllers {
+                crate::approval::pending_decision(ctx, &approval, &audience)?
+            } else {
+                None
+            };
+            let approval = if let Some(held) = resumed {
+                held
+            } else if human || controllers {
                 // Proposed and kept; the machine path refuses (committed, so the proposal stays).
-                let value = human_approval(ctx, &request, decision, expiry)?;
+                let value = crate::ceremony::HumanApprovalDecision {
+                    approval,
+                    schema: ctx.inner.registry.resolve(&request.op).args_schema_id,
+                    args: request.args,
+                    scope: request.scope,
+                };
                 let refused = crate::ceremony::require(
                     ctx,
                     crate::ceremony::TypedDecision::HumanApproval(value),
@@ -2498,8 +3172,9 @@ impl Endpoint {
                     )?;
                 }
                 return Ok(Err(refused));
-            }
-            let approval = approval_statement(ctx, &request, decision, expiry)?;
+            } else {
+                approval
+            };
             let signed = Signed::sign(approval, ctx.inner.keys().signing())?;
             let mut compose =
                 Compose::new(request.space, request.thread, Payload::Approval(signed));
@@ -2519,7 +3194,7 @@ impl Endpoint {
         proposal: rtk_types::ProposalId,
         confirmation: Signed<rtk_proto::CeremonyConfirmation>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let pending = crate::ceremony::pending(ctx.tx, proposal)?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
             #[cfg(feature = "calls")]
@@ -2597,6 +3272,15 @@ impl Endpoint {
             else {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             };
+            // A device confirmation cannot substitute for the controller signatures on a managed decision.
+            if !ctx
+                .inner
+                .registry
+                .resolve(&decision.approval.op_id)
+                .ceremony_required
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             crate::ceremony::complete_own(
                 ctx,
                 &pending,
@@ -2659,10 +3343,10 @@ impl Endpoint {
     /// How many principals reacted to `target` with `token`.
     pub async fn reactions(&self, target: MessageRef, token: ReactionToken) -> Result<usize> {
         self.run(move |ctx| {
-            let all: Vec<(Vec<u8>, ReactionToken)> = ctx
+            let all = ctx
                 .tx
-                .scan(kind::REACTION, &seq_key(target.space, target.seq))?;
-            Ok(all.into_iter().filter(|(_, t)| *t == token).count())
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &reaction_key(target))?;
+            Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await
     }
@@ -2784,6 +3468,9 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
+            if change.is_claim() && crate::request::refused(ctx.tx, &held)? {
+                return Err(Outcome::NotVisible.into());
+            }
             if change.is_claim() && crate::dispatch::is_agent(ctx)? {
                 crate::dispatch::require_asked_since(ctx, &held)?;
             }
@@ -2800,8 +3487,7 @@ impl Endpoint {
             }
             if change.is_renewal() {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
-                if claim.device != ctx.inner.device
-                    || claim.principal != ctx.principal()?
+                if !claim.is_own(ctx)
                     || claim.generation != generation
                     || claim.expires() <= ctx.now
                     || held.deadline <= ctx.now
@@ -2847,10 +3533,20 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message because its user chose to (§8.2). Everybody else
     /// keeps theirs. Inside the retention floor the copy has to stay
     /// (`burn-conflicts-retention-floor`), or is only hidden until then when its sender chose
-    /// `hide-until-floor` (§8.3).
-    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<()> {
+    /// `hide-until-floor` (§8.3). Returns until when it stays hidden, if it is not gone yet.
+    pub async fn burn_own_copy(&self, message: MessageRef) -> Result<Option<Timestamp>> {
         self.run_changed(move |ctx| {
-            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)
+            crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Own)?;
+            let held = crate::receive::held(ctx.tx, message)?;
+            if !held.has_content() {
+                return Ok(None);
+            }
+            let record = crate::space::load(ctx.tx, message.space)?;
+            let header = &held.header.statement;
+            let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
+            Ok(Some(
+                envelope.floor_at(held.annotation.statement.delivered_at)?,
+            ))
         })
         .await
     }
@@ -2858,7 +3554,7 @@ impl Endpoint {
     /// Burn this endpoint's own copy of a message (§8.2): its plaintext, flags and index
     /// entries go here and nowhere else.
     pub async fn burn_local(&self, message: MessageRef) -> Result<()> {
-        self.burn_own_copy(message).await
+        self.burn_own_copy(message).await.map(drop)
     }
 
     /// Create a locator for a held message (§6.12): `AEAD(locator_key, {space, kind, seq,
@@ -2866,6 +3562,7 @@ impl Endpoint {
     /// `ratatoskr:loc/<key-id>.<sealed>` (see [`web_locator`] for the web form). It carries no
     /// content and no authority. A typed request's message makes a `request` locator.
     pub async fn create_locator(&self, message: MessageRef) -> Result<String> {
+        rtk_env::failpoint!("locator.create")?;
         self.run_changed(move |ctx| {
             let held = receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message)
@@ -3025,28 +3722,17 @@ impl Endpoint {
         scope: String,
         expiry: Timestamp,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            if !record
-                .policy
-                .holds_at(ctx.principal()?, "notice:post", ctx.now)
-            {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
-            }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Notice(NoticePayload {
-                        text,
-                        scope,
-                        expiry,
-                        supersedes: None,
-                    }),
-                ),
-            )
-        })
+        self.post_notice_payload(
+            space,
+            thread,
+            NoticePayload {
+                safety: false,
+                text,
+                scope,
+                expiry,
+                supersedes: None,
+            },
+        )
         .await
     }
 
@@ -3062,35 +3748,46 @@ impl Endpoint {
         expiry: Timestamp,
         supersedes: MessageRef,
     ) -> Result<OutboxId> {
+        self.post_notice_payload(
+            space,
+            thread,
+            NoticePayload {
+                safety: false,
+                text,
+                scope,
+                expiry,
+                supersedes: Some(supersedes),
+            },
+        )
+        .await
+    }
+
+    /// Post or replace an ordinary or safety-class notice (§12.9, §14.7).
+    pub async fn post_notice_payload(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        notice: NoticePayload,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let me = ctx.principal()?;
-            if !record.policy.holds_at(me, "notice:post", ctx.now) {
+            if !may_post(&record.policy, me, &notice, ctx.now) {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let pinned = ctx
-                .tx
-                .get::<NoticeRecord>(kind::NOTICE, &seq_key(supersedes.space, supersedes.seq))?
-                .filter(|pinned| pinned.message == supersedes)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if supersedes.space != space
-                || (pinned.author != me && !record.policy.holds_at(me, "space:admin", ctx.now))
-            {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if let Some(target) = notice.supersedes {
+                let pinned = ctx
+                    .tx
+                    .get::<NoticeRecord>(kind::NOTICE, &seq_key(target.space, target.seq))?
+                    .filter(|pinned| pinned.message == target)
+                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+                if target.space != space
+                    || (pinned.author != me && !record.policy.holds_at(me, "space:admin", ctx.now))
+                {
+                    return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
             }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    thread,
-                    Payload::Notice(NoticePayload {
-                        text,
-                        scope,
-                        expiry,
-                        supersedes: Some(supersedes),
-                    }),
-                ),
-            )
+            outbox::queue(ctx, Compose::new(space, thread, Payload::Notice(notice)))
         })
         .await
     }
@@ -3114,6 +3811,7 @@ impl Endpoint {
                     notice.space,
                     thread,
                     Payload::Notice(NoticePayload {
+                        safety: false,
                         text: String::new(),
                         scope: pinned.scope,
                         expiry: ctx.now,
@@ -3121,6 +3819,18 @@ impl Endpoint {
                     }),
                 ),
             )
+        })
+        .await
+    }
+
+    /// How many notices in force in `space` this device was not given when it came, because they quote
+    /// what was said before or have a file that ends by itself. Whoever posted one can post it again.
+    pub async fn notices_left_out(&self, space: SpaceId) -> Result<u32> {
+        self.run(move |ctx| {
+            let left_out = ctx.tx.get::<LeftOut>(LEFT_OUT, space.as_bytes())?;
+            Ok(left_out
+                .filter(|left_out| left_out.until > ctx.now)
+                .map_or(0, |left_out| left_out.count))
         })
         .await
     }
@@ -3137,6 +3847,7 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
+            crate::succession::retention_route(ctx.tx, message)?;
             let sequenced_at = check_burn(ctx, message)?;
             // Members hold it against the sequencer when a burn was asked for before the message or
             // after the burn, by the sequencer's own time. Whatever this device's clock says (§3.9),
@@ -3168,6 +3879,22 @@ impl Endpoint {
         key: RequestId,
         intent: [u8; 32],
     ) -> Result<OutboxId> {
+        self.report_defect_by(space, thread, report, recurring, None, key, intent)
+            .await
+    }
+
+    /// [`Self::report_defect`] of what an extension found, tagged as that extension's (§16.2c).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn report_defect_by(
+        &self,
+        space: SpaceId,
+        thread: Option<ThreadId>,
+        report: DefectReport,
+        recurring: bool,
+        extension: Option<rtk_proto::ExtensionOrigin>,
+        key: RequestId,
+        intent: [u8; 32],
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
                 let record = space::load(ctx.tx, space)?;
@@ -3177,6 +3904,7 @@ impl Endpoint {
                     thread.unwrap_or(record.main_thread),
                     Payload::DefectReport(report),
                 );
+                compose.extension = extension;
                 // Defects have no request lease. Pick one stable owner other than
                 // the reporter, keeping the full role as the report's audience.
                 let me = ctx.principal()?;
@@ -3198,7 +3926,10 @@ impl Endpoint {
 
 /// The role a defect report goes to: the current members the space's `owner` role names, or its
 /// creator, who holds the owner's rights, where nobody published one (§6.1, §11.8).
-fn owner_role(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<BTreeSet<PrincipalId>> {
+pub(crate) fn owner_role(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+) -> Result<BTreeSet<PrincipalId>> {
     let mut owners = crate::mention::current_holders(&record.policy, "owner").map_or_else(
         || BTreeSet::from([record.policy.creator]),
         |(_, holders)| holders,
@@ -3247,6 +3978,7 @@ pub(crate) fn burn_floor(
 /// A notice as members hold it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct NoticeRecord {
+    safety: bool,
     message: MessageRef,
     author: PrincipalId,
     scope: String,
@@ -3261,7 +3993,6 @@ pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).
-#[cfg(feature = "surface")]
 pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     Ok(tx
         .get::<NoticeRecord>(kind::NOTICE, &seq_key(message.space, message.seq))?
@@ -3271,6 +4002,8 @@ pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 /// A notice in force.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeView {
+    /// Non-waivable administrator notice (§12.9).
+    pub safety: bool,
     /// The notice message.
     pub message: MessageRef,
     /// Its author.
@@ -3286,7 +4019,8 @@ pub struct NoticeView {
 /// How a locator resolved (§6.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocatorResolution {
-    /// The holder can see the target and the digest matches: open it in place.
+    /// The holder can see the target and the digest matches: open it in place. A message from
+    /// before the holder joined, as any version of it, may be in its archive (§7.3).
     Resolved(MessageRef),
     /// The target was edited: open the latest version, marked as edited.
     Superseded {
@@ -3319,17 +4053,7 @@ fn locators_enabled(tx: &Tx<'_>) -> Result<bool> {
 fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<OutboxId> {
     crate::withdrawal::require_named(ctx.tx, "locator")?;
     let body = new_locator_key_body(ctx, record.space)?;
-    outbox::queue(
-        ctx,
-        Compose::new(
-            record.space,
-            record.main_thread,
-            Payload::Control(ControlPayload::Domain {
-                name: LOCATOR_KEY_CONTROL.into(),
-                body: body.to_vec(),
-            }),
-        ),
-    )
+    queue_locator_keys(ctx, record, LOCATOR_KEY_CONTROL, &body)
 }
 
 /// A fresh locator key recorded as the space's current one; the encoded `(id, key)`.
@@ -3361,18 +4085,52 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
     let record = space::load(ctx.tx, space)?;
     let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
+    queue_locator_keys(ctx, &record, LOCATOR_KEY_CONTROL, &body)?;
+    // Who may read what was said before also opens the references made then. Anybody else would
+    // only learn from the earlier keys which positions such references name.
+    if !matches!(record.group.history, rtk_mls::HistoryPolicy::Archive { .. }) {
+        return Ok(());
+    }
+    let mut earlier = Zeroizing::new(Vec::new());
+    for (at, other) in ctx
+        .tx
+        .scan::<LocatorKeyId>(kind::LOCATOR_KEY, space.as_bytes())?
+    {
+        if other != id
+            && let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &at)?
+        {
+            earlier.extend_from_slice(&other.0);
+            earlier.extend_from_slice(&key);
+        }
+    }
+    for keys in earlier.chunks(EARLIER_KEYS * EARLIER_KEY) {
+        queue_locator_keys(ctx, &record, EARLIER_LOCATOR_KEYS_CONTROL, keys)?;
+    }
+    Ok(())
+}
+
+/// An earlier locator key as that control carries it: its ID, then the key.
+const EARLIER_KEY: usize = 16 + 32;
+/// How many earlier locator keys one control carries.
+const EARLIER_KEYS: usize = 128;
+
+fn queue_locator_keys(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    name: &str,
+    body: &[u8],
+) -> Result<OutboxId> {
     outbox::queue(
         ctx,
         Compose::new(
-            space,
+            record.space,
             record.main_thread,
             Payload::Control(ControlPayload::Domain {
-                name: LOCATOR_KEY_CONTROL.into(),
+                name: name.into(),
                 body: body.to_vec(),
             }),
         ),
-    )?;
-    Ok(())
+    )
 }
 
 fn current_locator_key(
@@ -3439,27 +4197,24 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
 pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
     crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    // Find the key by ID in any space this endpoint is a member of.
+    // Whoever sees a locator sees its key's ID, and any member of another space can send a key
+    // under that ID there. Such a key opens nothing, and must not hide the one that does.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
-    let (storage_key, _) = keys
-        .into_iter()
-        .find(|(_, id)| *id == locator.key_id)
-        .ok_or_else(not_visible)?;
-    let key = ctx
-        .tx
-        .get_secret(kind::LOCATOR_KEY, &storage_key)?
-        .ok_or_else(not_visible)?;
-    let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
-    let target = LocatorKey::from_sealed_control(locator.key_id, key)
-        .open(locator)
-        .map_err(|_| not_visible())?;
-    if !storage_key.starts_with(target.space.as_bytes()) {
-        return Err(not_visible());
+    for (storage_key, _) in keys.into_iter().filter(|(_, id)| *id == locator.key_id) {
+        let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &storage_key)? else {
+            continue;
+        };
+        let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
+        if let Ok(target) = LocatorKey::from_sealed_control(locator.key_id, key).open(locator)
+            && storage_key.starts_with(target.space.as_bytes())
+        {
+            return Ok(target);
+        }
     }
-    Ok(target)
+    Err(not_visible())
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+fn resolve_locator(ctx: &mut Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     let locator = locator::parse(text).map_err(|_| not_visible())?;
     let target = open_locator(ctx, &locator)?;
@@ -3497,7 +4252,7 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
                 thread,
             });
         }
-        return Err(not_visible());
+        return archived_target(ctx, &record, &target)?.ok_or_else(not_visible);
     };
     // Header possession is not receipt of the target (§6.12). A burned body retains its
     // authenticated sender certificate; metadata-only burn notices never acquire one.
@@ -3539,6 +4294,45 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     })
 }
 
+/// The same for a message from before this member joined, which it holds in its archive (§7.3).
+fn archived_target(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    target: &LocatorTarget,
+) -> Result<Option<LocatorResolution>> {
+    let Some(held) = crate::space_archive::held(ctx, record, target.seq)? else {
+        return Ok(None);
+    };
+    if held.message.header_digest != target.header_digest {
+        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+    }
+    let versions = crate::space_archive::versions(ctx, record, held.message, held.sender)?;
+    // An edit made since is among the messages this member received.
+    let mut since = None;
+    for version in &versions {
+        since = since.max(
+            ctx.tx
+                .get::<Seq>(EDIT_OF_ARCHIVED, &archived_edit(*version, held.sender))?,
+        );
+    }
+    let mut latest = versions.last().copied();
+    if let Some(seq) = since
+        && let Some(edit) = receive::message(ctx.tx, target.space, seq)?
+    {
+        if edit.has_content() && crate::dispatch::retention_gate(ctx, edit.reference())?.is_ok() {
+            latest = Some(edit.reference());
+        }
+        latest = latest_version(ctx, &edit)?.or(latest);
+    }
+    Ok(Some(match latest {
+        Some(latest) if latest != held.message => LocatorResolution::Superseded {
+            original: held.message,
+            latest,
+        },
+        _ => LocatorResolution::Resolved(held.message),
+    }))
+}
+
 /// Edit chains followed at most this far (each step is one keyed read).
 const MAX_EDIT_CHAIN: usize = 10_000;
 
@@ -3547,6 +4341,17 @@ const MAX_EDIT_CHAIN: usize = 10_000;
 /// chain). None when no later version is valid.
 fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option<MessageRef>> {
     let space = held.reference().space;
+    if held.superseded_by.is_none() {
+        return Ok(None);
+    }
+    let root = edit_root(ctx.tx, held.reference())?;
+    if let Some(seq) = ctx.tx.get::<Seq>(EDIT_TAIL, &seq_key(space, root))?
+        && let Some(tail) = receive::message(ctx.tx, space, seq)?
+        && tail.has_content()
+        && crate::dispatch::retention_gate(ctx, tail.reference())?.is_ok()
+    {
+        return Ok(Some(tail.reference()));
+    }
     let mut latest = None;
     let mut next = held.superseded_by;
     for _ in 0..MAX_EDIT_CHAIN {
@@ -3637,11 +4442,17 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         }),
         _ => None,
     };
-    let sequencer = crate::sequencer::key(ctx, target.space)?;
-    let relaxed = match &target_held {
-        Some(source) => crate::derivation::relaxed(ctx, target, source.sender, Some(reply.seq))?
-            .map(|policy| policy.quote),
-        None => None,
+    let sequencer = match &target_held {
+        Some(held) => crate::sequencer::key_of(ctx, &held.annotation)?,
+        None => crate::sequencer::key(ctx, target.space)?,
+    };
+    let relaxed = match (&target_held, &target_body) {
+        (Some(source), Some(body)) => {
+            let author = crate::reshare::decides(body, source.sender)?;
+            crate::derivation::relaxed(ctx, target, author, Some(reply.seq))?
+                .map(|policy| policy.quote)
+        }
+        _ => None,
     };
     let rendering = rtk_retention::derivatives::render_quote_with_relaxation(
         rtk_retention::derivatives::QuoteContext {
@@ -3651,7 +4462,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             held: held_target,
             feed: &feed,
             managed: &managed,
-            max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+            max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
             devices: &roster,
             broker_key: &sequencer,
         },
@@ -3674,13 +4485,16 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetBurned)) => {
             ReplyState::TargetBurned
         }
-        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch)) => {
-            ReplyState::TargetMismatch
-        }
+        // A reply that names a later message than itself is refused by the check, not hidden.
+        Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetMismatch))
+        | Err(rtk_retention::Error::Refused(Outcome::TargetMismatch)) => ReplyState::TargetMismatch,
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(Outcome::TargetUnavailable)) => {
             ReplyState::TargetUnavailable(None)
         }
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(outcome)) => {
+            if outcome == Outcome::QuoteHiddenSyncRequired {
+                crate::burn_sync::schedule(ctx, reply.space)?;
+            }
             if target_held.is_some() {
                 ReplyState::Resolved(Some(Quoted::Hidden(outcome)))
             } else {
@@ -3694,6 +4508,155 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
         )) => ReplyState::Resolved(Some(Quoted::Hidden(outcome))),
         Err(error) => return Err(error.into()),
     })
+}
+
+pub(crate) fn snapshot(
+    ctx: &Ctx<'_>,
+    record: crate::request::RequestRecord,
+    retire: bool,
+) -> Result<RequestSnapshot> {
+    let space = record.space;
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
+    lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
+    if retire {
+        crate::safety::retire(ctx, space, &lifecycle)?;
+    }
+    // While nobody has the request, an executor's refusal is what became of it.
+    let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
+    let open = !taken && record.result.is_none();
+    let last_generation = record.last_generation(ctx.tx)?;
+    let mut outcome = lifecycle.outcome_at(ctx.now);
+    if open && outcome == Some(Outcome::DurablyQueued) {
+        if record.claim.is_none() && last_generation != Generation(0) {
+            outcome = Some(Outcome::DeclinedByExecutor);
+        }
+        if record.requester == ctx.principal()? {
+            // An exhaustion report can arrive ahead of the signed declines.
+            // Only the ordered history establishes closure and authorizes erasure.
+            outcome = crate::client::denial(ctx, record.message())?
+                .filter(|o| *o != Outcome::NoWillingExecutor)
+                // Of those that came before somebody took it, only that of a device that was let
+                // in again still counts: it asks whoever asked to do something.
+                .filter(|o| {
+                    let returned =
+                        matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
+                    record.claim.is_none() || returned
+                })
+                .or(outcome);
+        }
+    }
+    let outcome = outcome.map(|outcome| crate::request::became(&record, outcome));
+    Ok(RequestSnapshot {
+        space: record.space,
+        message: Some(record.message()),
+        request: record.request_id(),
+        thread: record.header.statement.thread,
+        deadline: record.deadline,
+        state: lifecycle.state(),
+        accepted: lifecycle.accepted(),
+        dispute_resolvers: crate::request_lifecycle::dispute_resolvers(ctx, &record)?,
+        last_generation,
+        outcome,
+        result: record.result,
+        claim_expires_at: record.claim.map(|claim| claim.expires()),
+        claim: record
+            .claim
+            .map(|claim| (claim.device, claim.generation, claim.at)),
+    })
+}
+
+const SUBMITTED: &str = "submitted-request";
+
+/// A durable submission has a deadline before it has a sequenced header (§6.5).
+pub(crate) fn queued_request(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<RequestSnapshot>> {
+    let Some((id, deadline)) = ctx
+        .tx
+        .get::<(OutboxId, Timestamp)>(SUBMITTED, &crate::request::key(space, request))?
+    else {
+        return Ok(None);
+    };
+    let entry =
+        outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("submitted request"))?;
+    let lifecycle =
+        rtk_delivery::RequestLifecycle::submit(request, Generation(1), entry.created_at, deadline)?;
+    let outcome = match outbox::status(ctx, id)? {
+        outbox::OutboxStatus::Failed(outcome)
+            if !matches!(outcome, Outcome::OutcomeUnknown { .. }) =>
+        {
+            Some(outcome)
+        }
+        _ if ctx.now >= deadline => lifecycle.outcome_at(ctx.now),
+        outbox::OutboxStatus::Held(outcome) | outbox::OutboxStatus::Failed(outcome) => {
+            Some(outcome)
+        }
+        _ => lifecycle.outcome_at(ctx.now),
+    };
+    Ok(Some(RequestSnapshot {
+        space,
+        request,
+        thread: entry.meta.thread,
+        deadline,
+        outcome,
+        message: None,
+        state: lifecycle.state(),
+        accepted: false,
+        dispute_resolvers: BTreeSet::new(),
+        result: None,
+        claim: None,
+        last_generation: Generation(0),
+        claim_expires_at: None,
+    }))
+}
+
+pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
+
+/// The target broker resolves a local parent first. Else require one
+/// authenticated, readable origin. A delegate never borrows the host's read
+/// authority, and an inaccessible origin looks just like an absent one.
+pub(crate) fn parent_record(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    parent: RequestId,
+) -> Result<crate::request::RequestRecord> {
+    let held = if let Some(local) = crate::request::load(ctx.tx, space, parent)? {
+        local
+    } else {
+        let me = ctx.principal()?;
+        let mut found = None;
+        for origin in crate::request::origins(ctx.tx, parent)? {
+            let Some(record) = crate::space::find(ctx.tx, origin)? else {
+                continue;
+            };
+            if !record.policy.holds_at(me, "read", ctx.now) || !record.is_operational() {
+                continue;
+            }
+            let held = crate::request::require(ctx.tx, origin, parent)?;
+            if held.history_only || crate::request::refused(ctx.tx, &held)? {
+                continue;
+            }
+            if ctx.delegate.is_some() {
+                let read = rtk_policy::OperationRequest {
+                    space: Some(origin),
+                    thread: Some(held.header.statement.thread),
+                    ..rtk_policy::OperationRequest::new(crate::GATEWAY_READ, Vec::new())
+                };
+                if crate::receive::verdict(crate::delegate::require(ctx, &read))?.is_err() {
+                    continue;
+                }
+            }
+            crate::sequencer::verify_item(ctx, &held.annotation)?;
+            if found.replace(held).is_some() {
+                return Err(Outcome::TargetMismatch.into());
+            }
+        }
+        found.ok_or(Outcome::DependencyMissing)?
+    };
+    crate::safety::require_current(ctx, &held)?;
+    Ok(held)
 }
 
 pub(crate) fn queue_request(
@@ -3714,19 +4677,23 @@ pub(crate) fn queue_request(
         spec.deadline,
         independently_reproducible_evidence,
     )?;
-    // Spending is a high-risk right, withheld during a recovery window (§4.6). No threshold is
-    // configured, so every claimed amount is above it.
-    if budget.is_some() {
-        crate::identity_journal::require_high_risk(ctx)?;
-    }
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
+    let mut foreign = None;
     let parent = match spec.parent {
         None => None,
         Some(parent) => {
-            let held = crate::request::load(ctx.tx, spec.space, parent)?
-                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            let held = parent_record(ctx, spec.space, parent)?;
+            if crate::request::refused(ctx.tx, &held)? {
+                return Err(Outcome::DependencyMissing.into());
+            }
+            if held.space != spec.space {
+                foreign = Some((
+                    held.space,
+                    crate::safety::constraints(ctx, held.space, parent)?,
+                ));
+            }
             // An agent that has a part done goes on with the whole.
             if crate::dispatch::is_agent(ctx)? && crate::safety::asked_before(ctx, held.message())?
             {
@@ -3749,6 +4716,7 @@ pub(crate) fn queue_request(
         spec.space,
         spec.thread,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             op: spec.op.clone(),
             args: spec.args,
             deadline: spec.deadline,
@@ -3758,6 +4726,9 @@ pub(crate) fn queue_request(
     // A request states nothing about derivatives, so what its author decided for the space holds.
     compose.derivative_policy = crate::derivation::standing_policy(ctx, spec.space)?;
     compose.budget_claim = budget;
+    if let Some((_, constraints)) = &foreign {
+        compose.parent_constraints = rtk_codec::to_vec(constraints)?;
+    }
     compose.audience = spec.audience;
     compose.wake = spec.wake;
     compose.wake_targets = spec.wake_targets;
@@ -3770,6 +4741,13 @@ pub(crate) fn queue_request(
         effect_key,
     });
     let id = outbox::queue(ctx, compose)?;
+    if let Some((origin, _)) = foreign {
+        ctx.tx.put(FOREIGN_PARENT, &id.0, &origin)?;
+    }
+    let key = crate::request::key(spec.space, request_id);
+    if !ctx.tx.exists(SUBMITTED, &key)? {
+        ctx.tx.put(SUBMITTED, &key, &(id, spec.deadline))?;
+    }
     Ok((id, request_id))
 }
 

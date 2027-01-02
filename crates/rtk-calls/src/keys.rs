@@ -90,8 +90,12 @@ impl EpochKeys {
         if snapshot.epoch != call.epoch() {
             return Err(Error::EpochStale);
         }
-        let mut members: Vec<_> = snapshot.members.iter().map(|m| m.device).collect();
-        members.sort();
+        // The call's roster holds the members by their places: two of them can have one device number,
+        // and with one ordinal they would send under the same keys.
+        let members: Vec<_> = call.roster().iter().copied().collect();
+        if members.len() != snapshot.members.len() {
+            return Err(Error::Malformed);
+        }
         let context = KeyContext {
             call: call.id(),
             space: call.space(),
@@ -199,6 +203,9 @@ impl MediaCrypto {
         if encoded.len() != FRAME_BYTES {
             return Err(Error::Nonconforming);
         }
+        self.encrypt_slot(encoded)
+    }
+    pub(crate) fn encrypt_slot(&mut self, encoded: &[u8]) -> Result<Vec<u8>, Error> {
         let frame = MediaFrameView::try_new(&mut self.counter, encoded)
             .map_err(|_| Error::CounterExhausted)?;
         let ciphertext = frame.encrypt(&self.enc).map_err(|_| Error::Transport)?;
@@ -208,6 +215,16 @@ impl MediaCrypto {
         if bytes.len() != ENCRYPTED_FRAME_BYTES {
             return Err(Error::DecryptFailed);
         }
+        let (sender, plaintext) = self.decrypt_slot(bytes)?;
+        if plaintext.len() != FRAME_BYTES {
+            return Err(Error::DecryptFailed);
+        }
+        Ok((sender, plaintext))
+    }
+    pub(crate) fn decrypt_slot(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<(DeviceId, Zeroizing<Vec<u8>>), Error> {
         let frame = EncryptedFrameView::try_from(bytes).map_err(|_| Error::DecryptFailed)?;
         let kid = frame.header().key_id();
         let index = (kid & 0xffff) as usize;
@@ -225,9 +242,6 @@ impl MediaCrypto {
         frame
             .validated_decrypt_into(key, &mut *plaintext, &mut self.replay)
             .map_err(|_| Error::DecryptFailed)?;
-        if plaintext.len() != FRAME_BYTES {
-            return Err(Error::DecryptFailed);
-        }
         Ok((sender, plaintext))
     }
 }

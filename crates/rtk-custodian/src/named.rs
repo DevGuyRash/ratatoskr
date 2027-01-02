@@ -20,8 +20,25 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
 use rtk_proto::{CustodianRecipient, Signed};
-use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
+use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
+
+/// Only the organization can attest the principal kind and current controller
+/// set needed for a reveal. A local admission establishes neither.
+pub(crate) struct DecidingDevice {
+    pub controllers: Vec<rtk_proto::KeyMaterial>,
+    pub kind: Option<rtk_proto::PrincipalKind>,
+    pub controller_set: Option<rtk_proto::ControllerSet>,
+    pub settled: Vec<rtk_identity::SettledReveal>,
+}
+
+/// Whether a security key's touch is what `confirmed` rests on.
+pub(crate) fn touches(confirmed: &rtk_proto::CeremonyConfirmation) -> bool {
+    matches!(
+        confirmed.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    )
+}
 
 /// What root pinned for this custodian.
 #[derive(Clone, Debug)]
@@ -42,6 +59,9 @@ pub struct KeyPins {
 /// the endpoint's word.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyEvidence {
+    /// Public transitions only. Each step must continue the custodian's own pin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rotations: Vec<rtk_identity::OrgRootStatement>,
     /// The identity authority that named the device, certified by the org's root.
     pub authority: IdentityAuthorityKeyCertificate,
     /// Whose key it is.
@@ -130,7 +150,7 @@ impl Custodian {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pins);
     }
 
-    fn pins(&self) -> Option<KeyPins> {
+    pub(crate) fn pins(&self) -> Option<KeyPins> {
         self.inner
             .pins
             .read()
@@ -160,6 +180,59 @@ impl Custodian {
         self.checked_device(principal, evidence, &pins, None).await
     }
 
+    /// Keep verified changes even if the name brought with them is refused.
+    /// An old name without the chain cannot reinstate a retired root on restart.
+    async fn follow_root(
+        &self,
+        pinned: &OrgRoot,
+        rotations: &[rtk_identity::OrgRootStatement],
+    ) -> Result<OrgRoot> {
+        let org = pinned.org();
+        let current = |meta: &crate::state::Meta| {
+            meta.rotated_roots
+                .get(&org)
+                .filter(|(installed, _)| *installed == pinned.key())
+                .map_or_else(|| pinned.clone(), |(_, held)| held.clone())
+        };
+        let before = self.read(|state, _| Ok(current(&state.meta))).await?;
+        if rotations.is_empty() {
+            return Ok(before);
+        }
+        let now = self.now();
+        let mut root = before.clone();
+        let rotations = rotations.to_vec();
+        let next = self
+            .compute(move || -> Result<OrgRoot> {
+                for statement in &rotations {
+                    if !matches!(statement, rtk_identity::OrgRootStatement::Rotation { .. }) {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    root.apply(statement, now).map_err(|error| {
+                        Error::new(error.outcome(), "organization root rotation")
+                    })?;
+                }
+                Ok(root)
+            })
+            .await??;
+        if next != before {
+            self.transact(|txn, _| {
+                let held = current(txn.meta());
+                if held == next {
+                    return Ok(());
+                }
+                if held != before {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                txn.meta_mut()
+                    .rotated_roots
+                    .insert(org, (pinned.key(), next.clone()));
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(next)
+    }
+
     async fn checked_device(
         &self,
         principal: PrincipalId,
@@ -168,10 +241,10 @@ impl Custodian {
         partner: Option<rtk_types::OrgId>,
     ) -> Result<NamedDevice> {
         let now = self.now();
-        let named = NamedDevice::verify(&evidence.named, &evidence.authority, &pins.root, now)
-            .map_err(|error| {
-                Error::new(error.outcome(), "the identity authority's named device")
-            })?;
+        let root = self.follow_root(&pins.root, &evidence.rotations).await?;
+        let named = NamedDevice::verify(&evidence.named, &evidence.authority, &root, now).map_err(
+            |error| Error::new(error.outcome(), "the identity authority's named device"),
+        )?;
         if named.principal != principal {
             return Err(Error::policy("the named device is another principal's"));
         }
@@ -181,9 +254,10 @@ impl Custodian {
             &[],
             &pins.witnesses,
             now,
-            defaults::KT_MAX_STALENESS,
+            self.inner.bounds.kt_max_staleness(),
             &pins.origin,
-            &pins.log_key,
+            // The log's server may have replaced its key since the pins were installed.
+            &self.newest_log(&pins.log_key),
         )
         .map_err(kt)?;
         let entry = rtk_kt::principal_entry_at_fresh_head(
@@ -252,7 +326,55 @@ impl Custodian {
         device: rtk_types::DeviceId,
         key: &rtk_crypto::VerifyingKey,
         evidence: Option<&KeyEvidence>,
-    ) -> Result<NamedDevice> {
+        admitted: Option<&crate::ingest::ImportDevice>,
+    ) -> Result<DecidingDevice> {
+        if let Some(pin) = admitted {
+            if pin.principal != principal
+                || pin.device != device
+                || pin.key != *key
+                || pin.controllers.is_empty()
+            {
+                return Err(Error::policy(
+                    "confirmation differs from the administrator's admitted device",
+                ));
+            }
+            let mut controllers = pin.controllers.clone();
+            // A device lost, revoked or recovered from elsewhere leaves the log, not this
+            // installation (§4.7). Where root pinned a log, it is asked within the bound of §3.9.
+            if self.pins().is_some() {
+                match evidence {
+                    Some(evidence) => {
+                        let named = self.named_device(principal, evidence).await?;
+                        if named.device != device || named.key != *key {
+                            return Err(Error::policy("the evidence is for another key"));
+                        }
+                        let set = evidence.lookup.entry.controller_set.as_ref();
+                        controllers.retain(|key| set.is_some_and(|set| set.keys().contains(key)));
+                        if controllers.is_empty() {
+                            return Err(Error::new(
+                                Outcome::SeparationRequired,
+                                "the admitted device's controllers are no longer in force",
+                            ));
+                        }
+                    }
+                    None if pin.admitted_at.is_some_and(|at| {
+                        at.is_fresh(self.now(), self.inner.bounds.kt_max_staleness())
+                    }) => {}
+                    None => {
+                        return Err(Error::new(
+                            Outcome::PolicyInputStale,
+                            "no current evidence that the admitted device still stands",
+                        ));
+                    }
+                }
+            }
+            return Ok(DecidingDevice {
+                controllers,
+                kind: None,
+                controller_set: None,
+                settled: Vec::new(),
+            });
+        }
         self.can_check_named_keys()?;
         let evidence = evidence.ok_or_else(|| {
             Error::new(
@@ -296,7 +418,72 @@ impl Custodian {
                 "the confirming device holds no controller apart from the agents",
             ));
         }
-        Ok(named)
+        Ok(DecidingDevice {
+            controllers: named.controllers,
+            kind: named.kind,
+            controller_set: named.controller_set,
+            settled: named.settled,
+        })
+    }
+
+    /// Check that the person of `principal` gave `confirmed` by touching a security key that is their
+    /// controller, on a device where no agent reaches them (§20.1, §25 B3): `key` is that device's,
+    /// and the log says the rest. No controller is on such a device itself, so nobody there signs
+    /// a grant.
+    pub(crate) async fn touching_person(
+        &self,
+        principal: PrincipalId,
+        confirmed: &rtk_proto::CeremonyConfirmation,
+        key: &rtk_crypto::VerifyingKey,
+        evidence: &[KeyEvidence],
+    ) -> Result<DecidingDevice> {
+        self.can_check_named_keys()?;
+        let evidence = evidence
+            .iter()
+            .find(|evidence| evidence.named.statement.device == confirmed.device)
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "no evidence for the device a security key confirmed on",
+                )
+            })?;
+        let named = self.named_device(principal, evidence).await?;
+        if named.device != confirmed.device || named.key != *key {
+            return Err(Error::policy("the evidence is for another key"));
+        }
+        let entry = &evidence.lookup.entry;
+        let touched = entry
+            .touch_key(confirmed, self.now())
+            .filter(|_| named.kind == Some(rtk_proto::PrincipalKind::Human))
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::SeparationRequired,
+                    "a security key's touch does not separate this decision from the agents",
+                )
+            })?;
+        rtk_identity::verify_listed_presence(touched, confirmed)
+            .map_err(|error| Error::new(error.outcome(), "the security key's signature"))?;
+        let controllers = entry
+            .controller_set
+            .iter()
+            .flat_map(|set| set.keys().iter())
+            .filter(|key| match key {
+                rtk_proto::KeyMaterial::Ed25519(_) => true,
+                rtk_proto::KeyMaterial::Passkey { .. } => key.id().is_ok_and(|id| {
+                    entry
+                        .touch_controller(confirmed.device, id, self.now())
+                        .is_some()
+                }),
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        Ok(DecidingDevice {
+            controllers,
+            kind: named.kind,
+            controller_set: entry.controller_set.clone(),
+            settled: named.settled,
+        })
     }
 
     pub(crate) async fn certified_recipient(
@@ -382,6 +569,7 @@ impl Custodian {
             )
             .await?;
         if recipient.principal != policy.creator {
+            self.check_named_floor(policy, &named)?;
             let missing = || {
                 Error::new(
                     Outcome::PolicyInputStale,
@@ -392,7 +580,10 @@ impl Custodian {
             let proof = acceptance
                 .verify(&named.key)
                 .map_err(|_| Error::from(Outcome::DeclinedByRecipientPolicy))?;
-            if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
+            if !proof
+                .at
+                .is_fresh(self.now(), self.inner.bounds.consent_freshness())
+            {
                 return Err(missing());
             }
             let expected = if policy.carry_key.is_some() {
@@ -421,5 +612,29 @@ impl Custodian {
             }
         }
         Ok(current)
+    }
+}
+
+impl Custodian {
+    /// The certified class is an upper bound. The receiver checks its actual
+    /// path and execution class again before opening and using the envelope.
+    pub(crate) fn check_named_floor(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        named: &NamedDevice,
+    ) -> Result<()> {
+        use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
+        let certificate = named.custodian.as_ref().ok_or(Outcome::PolicyInputStale)?;
+        check_s2(
+            policy,
+            &self.observed_capabilities(policy),
+            named.kind == Some(rtk_proto::PrincipalKind::Agent),
+            rtk_types::EnforcementClass::X1,
+            Custody {
+                class: certificate.statement.custodian_class,
+                basis: ClassBasis::Declared,
+            },
+        )?;
+        Ok(())
     }
 }

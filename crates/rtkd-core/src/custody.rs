@@ -23,14 +23,17 @@ use serde::{Deserialize, Serialize};
     windows
 ))]
 mod administration;
-#[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
-pub(crate) mod control;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
     target_os = "freebsd",
     windows
 ))]
+mod confined;
+#[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
+pub(crate) mod control;
+#[cfg(all(test, target_os = "linux"))]
+mod nameless;
 mod room;
 #[cfg(any(
     target_os = "linux",
@@ -46,6 +49,14 @@ mod service;
     windows
 ))]
 pub(crate) use administration::{pin_recovery, restore_installed};
+mod successor;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use confined::ConfinedPeer;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -62,6 +73,14 @@ pub(crate) use service::whole;
     windows
 ))]
 pub use service::{ServicePeer, run_service};
+pub use successor::succeed;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
+pub use successor::succeed_installed;
 #[cfg(feature = "remote-custodian")]
 pub mod remote_host;
 use std::{
@@ -209,9 +228,7 @@ pub(crate) fn ungranted(
     all(any(unix, windows), feature = "egress-proxy")
 ))]
 pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Result<&'static str> {
-    proposal
-        .map(|_| "creator pass-through grant")
-        .ok_or_else(no_grant)
+    proposal.map(|_| "creator's grant").ok_or_else(no_grant)
 }
 #[cfg(any(
     test,
@@ -239,11 +256,12 @@ const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.d
 #[derive(Clone)]
 pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
-    directory: PathBuf,
+    directory: Arc<room::Kept>,
     keys: Arc<FileKeyStore>,
     /// Only a user install accepts a restore through the operator’s ingest socket.
     replaceable: bool,
     restart: CancellationToken,
+    sessions: TaskTracker,
 }
 impl Restores {
     /// Hold `backup` for a restore, in place of any staged before.
@@ -310,27 +328,28 @@ impl Restores {
         }
         let written = (|| -> Result<()> {
             let bytes = rtk_codec::to_vec(&restored).map_err(domain)?;
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(self.directory.join(RESTORE_FILE))
-                .map_err(|error| Error::Io(error.error))?;
-            rtk_crypto::private_fs::sync_directory(&self.directory)?;
-            Ok(())
+            self.directory.replace(RESTORE_FILE, &bytes)
         })();
         if let Err(error) = written {
             custodian.resume_without_restore().await;
             return IngestAnswer::Refused(error.outcome());
         }
-        // The answer goes out before the custodian restarts and adopts the restored identity.
-        let restart = self.restart.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            restart.cancel();
-        });
+        self.restart_soon();
         IngestAnswer::Restored {
             custodian: restored.custodian(),
         }
+    }
+
+    /// Restart the custodian once the answer to this request went out.
+    fn restart_soon(&self) {
+        let restart = self.restart.clone();
+        self.sessions.spawn(async move {
+            tokio::select! {
+                () = restart.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+            restart.cancel();
+        });
     }
 }
 
@@ -506,6 +525,70 @@ mod refusals {
     }
 }
 
+#[cfg(all(test, feature = "postgres"))]
+mod shared_database {
+    use super::*;
+
+    /// A database on another machine is reached over TLS 1.3 with the custodian's certificate, or
+    /// not at all.
+    #[tokio::test]
+    async fn a_remote_database_is_reached_with_the_custodians_certificate_alone() {
+        let mut cluster = match rtk_testkit::PgCluster::start().await {
+            Ok(cluster) => cluster,
+            Err(skip) => return skip.report(),
+        };
+        let (servers, clients) = (rtk_testkit::TestCa::new(), rtk_testkit::TestCa::new());
+        cluster
+            .require_certificates(&servers.issue_localhost(), &clients)
+            .await;
+        let database = cluster.create_database().await;
+        let dir = tempfile::tempdir().unwrap();
+        let shown = clients.issue_client("postgres");
+        let client = rtk_broker::config::ClientCertificate {
+            tls_cert: dir.path().join("client.pem"),
+            tls_key: dir.path().join("client-key.pem"),
+        };
+        std::fs::write(&client.tls_cert, shown.cert_pem()).unwrap();
+        use std::io::Write;
+        rtk_crypto::private_fs::create(&client.tls_key)
+            .unwrap()
+            .write_all(shown.key_pem().as_bytes())
+            .unwrap();
+        let session = async |client| {
+            let provision = NetworkProvision {
+                ca: servers.cert_der().to_vec(),
+                destinations: vec![],
+                postgres: Some(CustodianDatabase {
+                    connection: format!(
+                        "host=localhost hostaddr=127.0.0.1 port={} user=postgres dbname={database} connect_timeout=10",
+                        cluster.primary().port()
+                    ),
+                    ca: None,
+                    client,
+                }),
+                ports: Vec::new(),
+                bounds: Default::default(),
+            };
+            let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
+                panic!("the custodian keeps its state in PostgreSQL");
+            };
+            let row = pool
+                .get()
+                .await
+                .ok()?
+                .query_one(
+                    "SELECT version FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                    &[],
+                )
+                .await
+                .unwrap();
+            row.get::<_, Option<String>>(0)
+        };
+        assert_eq!(session(Some(client)).await.as_deref(), Some("TLSv1.3"));
+        assert_eq!(session(None).await, None);
+    }
+}
+
 #[cfg(test)]
 mod restore_steps {
     use super::*;
@@ -578,11 +661,37 @@ mod restore_steps {
 
 /// Operator-selected destinations and private CA for a custodian deployment. Values and
 /// passwords are forbidden here. The endpoint may use these public pins when signing policy.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkProvision {
+    /// The CA of `destinations`, and empty without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ca: Vec<u8>,
+    /// The only servers the custodian reaches, where there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<PinnedDestination>,
-    pub postgres: Option<String>,
+    /// What the operator opens beside HTTPS on 443 at public servers, each as `smtps:465` (PRD
+    /// §17.3). A port is open to the protocol it is named with only. Not beside `destinations`,
+    /// which open their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
+    pub postgres: Option<CustodianDatabase>,
+    /// The security bounds that this custodian is held to where they differ from the shipped ones
+    /// (§3.9): durations in milliseconds.
+    #[serde(default)]
+    pub bounds: rtk_types::SecurityBounds,
+}
+/// The custodians' shared PostgreSQL database. A server on another machine is reached over TLS 1.3
+/// alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustodianDatabase {
+    pub connection: String,
+    /// The CA certificate the server's must chain to, where it isn't [`NetworkProvision::ca`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca: Option<Vec<u8>>,
+    /// The certificate and key the server knows the custodian by, with absolute paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<rtk_broker::config::ClientCertificate>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PinnedDestination {
@@ -592,10 +701,80 @@ pub struct PinnedDestination {
 }
 pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
 
+/// The most destinations, and the most ports, a [`NETWORK_FILE`] names.
+const MAX_NETWORK: usize = 32;
+
+/// What the custodian whose [`NETWORK_FILE`] is in `state` cannot reach of `origins` until its
+/// operator opens the port (PRD §17.3).
+pub(crate) fn closed_ports<'a>(
+    state: &Path,
+    origins: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<ClosedPorts>> {
+    let provision = network_provision(state)?.unwrap_or_default();
+    if !provision.destinations.is_empty() {
+        return Ok(None);
+    }
+    let open = provision.open_ports()?.allowed_ports;
+    let mut missing = Vec::new();
+    for origin in origins {
+        let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+        let port = (target.protocol(), target.port());
+        if !open.contains(&port) && !missing.contains(&port) {
+            missing.push(port);
+        }
+    }
+    let closed = !missing.is_empty();
+    Ok(closed.then_some(ClosedPorts {
+        ports: provision.ports,
+        missing,
+    }))
+}
+
+/// The ports a custodian's operator has not opened, and the ones they have.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedPorts {
+    ports: Vec<String>,
+    pub(crate) missing: Vec<(rtk_net::Protocol, u16)>,
+}
+impl ClosedPorts {
+    /// The refusal, with the line the file needs.
+    pub(crate) fn refusal(&self) -> Error {
+        let named = |(protocol, port): &(rtk_net::Protocol, u16)| {
+            format!("\"{}:{port}\"", protocol.scheme())
+        };
+        let line: Vec<_> = self
+            .ports
+            .iter()
+            .map(|port| format!("\"{port}\""))
+            .chain(self.missing.iter().map(named))
+            .collect();
+        Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!(
+                "the custodian reaches port 443 alone until its operator opens others. Its network file ({NETWORK_FILE}, see `rtk operator show custodian-network`) needs the line \"ports\": [{}]; then restart the custodian",
+                line.join(", ")
+            ),
+        }
+    }
+}
+
 impl NetworkProvision {
     /// The destinations the custodian may reach and the only CA it trusts for them.
     fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
-        if self.destinations.is_empty() || self.destinations.len() > 32 {
+        if self.destinations.is_empty() && !self.ports.is_empty() {
+            if !self.ca.is_empty() {
+                return Err(Error::malformed(
+                    "a custodian's own CA is for `destinations`, and its network file has none",
+                ));
+            }
+            return Ok((self.open_ports()?, rtk_net::tls::TrustRoots::Public));
+        }
+        if !self.ports.is_empty() {
+            return Err(Error::malformed(
+                "a custodian's network file has `destinations`, which open their own ports, or `ports`, not both",
+            ));
+        }
+        if self.destinations.is_empty() || self.destinations.len() > MAX_NETWORK {
             return Err(Error::malformed("custodian destination bounds"));
         }
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -617,13 +796,33 @@ impl NetworkProvision {
         Ok((policy, roots))
     }
 
+    /// Public servers on 443, and on the ports the operator opened.
+    fn open_ports(&self) -> Result<rtk_net::NetworkPolicy> {
+        if self.ports.len() > MAX_NETWORK {
+            return Err(Error::malformed("custodian port bounds"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        for named in &self.ports {
+            let port = named.split_once(':').and_then(|(scheme, port)| {
+                let number: u16 = port.parse().ok().filter(|number| *number != 0)?;
+                (number.to_string() == port)
+                    .then_some((rtk_net::Protocol::from_scheme(scheme)?, number))
+            });
+            policy.allowed_ports.insert(port.ok_or_else(|| {
+                Error::malformed("a custodian's `ports` are named like `smtps:465`")
+            })?);
+        }
+        Ok(policy)
+    }
+
     /// How its PostgreSQL store is reached, when it names one.
     #[cfg(feature = "postgres")]
-    pub(crate) fn database(&self) -> Result<Option<tokio_postgres::Config>> {
-        let Some(dsn) = &self.postgres else {
+    pub(crate) fn database(&self) -> Result<Option<(tokio_postgres::Config, &CustodianDatabase)>> {
+        let Some(database) = &self.postgres else {
             return Ok(None);
         };
-        let config: tokio_postgres::Config = dsn
+        let config: tokio_postgres::Config = database
+            .connection
             .parse()
             .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
         if config.get_password().is_some() {
@@ -631,32 +830,69 @@ impl NetworkProvision {
                 "custodian configuration cannot hold a password",
             ));
         }
-        Ok(Some(config))
+        Ok(Some((config, database)))
     }
 
     /// Its PostgreSQL store, when it names one.
     pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
         #[cfg(feature = "postgres")]
         {
-            let Some(config) = self.database()? else {
+            #[cfg_attr(
+                not(any(target_os = "linux", target_os = "freebsd")),
+                allow(unused_mut)
+            )]
+            let Some((mut config, database)) = self.database()? else {
                 return Ok(None);
             };
-            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-            let manager = match crate::outside::held() {
-                Some(outside) => deadpool_postgres::Manager::from_connect(
-                    config,
-                    outside,
-                    deadpool_postgres::ManagerConfig::default(),
-                ),
-                None => deadpool_postgres::Manager::new(config, tokio_postgres::NoTls),
+            let local = |host: &tokio_postgres::config::Host| match host {
+                tokio_postgres::config::Host::Tcp(_) => false,
+                #[cfg(unix)]
+                tokio_postgres::config::Host::Unix(_) => true,
             };
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
-            deadpool_postgres::Pool::builder(manager)
-                .max_size(8)
-                .build()
+            let remote =
+                !config.get_hostaddrs().is_empty() || !config.get_hosts().iter().all(local);
+            let pool = |manager| {
+                deadpool_postgres::Pool::builder(manager)
+                    .max_size(8)
+                    .build()
+                    .map(|pool| Some(StoreConfig::Postgres(pool)))
+                    .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
+            };
+            let root = || database.ca.as_ref().unwrap_or(&self.ca).clone().into();
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if let Some(outside) = crate::outside::held() {
+                let tls = match remote {
+                    true => Some(
+                        rtk_broker::pg::Handed::new(&mut config, vec![root()]).map_err(domain)?,
+                    ),
+                    false => None,
+                };
+                let servers = crate::outside::Servers {
+                    outside,
+                    tls,
+                    certificate: database.client.is_some(),
+                };
+                return pool(deadpool_postgres::Manager::from_connect(
+                    config,
+                    servers,
+                    deadpool_postgres::ManagerConfig::default(),
+                ));
+            }
+            if remote {
+                return rtk_broker::pg::pool_with_roots(
+                    &database.connection,
+                    vec![root()],
+                    database.client.as_ref(),
+                    8,
+                )
                 .map(|pool| Some(StoreConfig::Postgres(pool)))
-                .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
+                .map_err(domain);
+            }
+            // A socket on this machine carries no TLS.
+            pool(deadpool_postgres::Manager::new(
+                config,
+                tokio_postgres::NoTls,
+            ))
         }
         #[cfg(not(feature = "postgres"))]
         match &self.postgres {
@@ -706,7 +942,7 @@ enum Command {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
-        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
         evidence: rtk_custodian::ingest::Delivery,
     },
     Generate {
@@ -735,6 +971,8 @@ enum Command {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        /// The bits its largest charged answer needs (CI-1′).
+        need_bits: u32,
     },
     AcceptInCell {
         payload: rtk_proto::SecretPayload,
@@ -782,12 +1020,21 @@ enum Command {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
     pub identity: CustodianIdentity,
     pub conformance: rtk_proto::Signed<rtk_custodian::ConformanceStatement>,
+    /// Its word that no agent reaches the session of the person who decides here, where an
+    /// administrator installed it so.
+    pub apart: Option<rtk_proto::Signed<rtk_identity::AgentsApart>>,
     /// Whether veiled uses can run in this custodian's T-CELL (§7.11).
     pub t_cell: rtk_custodian::TCellStatus,
     /// The cores its L cells run on, which no E cell may run on (§7.11 T-CELL).
     pub cell_cores: Vec<usize>,
+    /// In a container of its own: the volume its keys are on, by which its client knows that it has
+    /// not mounted the same (§17.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 }
 impl CustodianInfo {
     /// Why veiled use is unavailable here, when it is.
@@ -882,7 +1129,7 @@ impl CustodianPeer {
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::refused(
                 Outcome::CapabilityAbsent,
-                "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
+                "a remote custodian takes no value here. For import use secret put --at-custodian and enter the value on its machine",
             )),
         }
     }
@@ -942,6 +1189,40 @@ impl CustodianPeer {
             (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
         }
     }
+    /// Whether this custodian has a network file of its own that this daemon cannot read. An
+    /// installed one takes the same copy as its daemon.
+    pub(crate) fn names_own_network(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Service(_) => false,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => true,
+        }
+    }
+    /// Refuse a custodian on another machine whose operator did not set it up for this bridge: it
+    /// would take credentials for any use (§17.5). One on this host was started as a bridge's.
+    pub(crate) async fn require_bridge(&self, principal: PrincipalId) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        if let Self::Remote(remote) = self
+            && remote.standing().bridge != Some(principal)
+        {
+            remote.describe().await?;
+            if remote.standing().bridge != Some(principal) {
+                return Err(Error::denied(
+                    "run rtkd remote-custodian bridge for this bridge on the custodian's machine and restart it",
+                ));
+            }
+        }
+        #[cfg(not(feature = "remote-custodian"))]
+        let _ = principal;
+        Ok(())
+    }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
     /// (`Custodian::takes_named_keys`).
     pub(crate) fn stands_apart(&self) -> bool {
@@ -958,6 +1239,24 @@ impl CustodianPeer {
             Self::Remote(remote) => !remote.vouched,
         }
     }
+    /// An installed custodian can also check a creator-only import against
+    /// the device admitted by its administrator after the service started.
+    pub(crate) fn needs_import_evidence(&self, principal: PrincipalId) -> Result<bool> {
+        match self {
+            Self::Local(_) => Ok(false),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Service(peer) => Ok(crate::service::import_device(peer.service)?
+                .is_none_or(|pin| pin.principal != principal)),
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => Ok(true),
+        }
+    }
+
     /// Refuse what this custodian will even with evidence ([`rtk_custodian::KeyEvidence`]): one
     /// apart from this daemon for which root pinned no organization and log checks no key.
     pub(crate) fn checks_named_keys(&self) -> Result<()> {
@@ -1023,9 +1322,27 @@ impl CustodianPeer {
         handle: rtk_types::SecretHandleId,
         confirmation: rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
         device_key: rtk_crypto::VerifyingKey,
-        grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
         evidence: rtk_custodian::ingest::Delivery,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        #[cfg(feature = "remote-custodian")]
+        if matches!(self, Self::Remote(_)) {
+            return match self
+                .gate(GateCall::ActivateEntry {
+                    creator,
+                    handle,
+                    confirmation,
+                    device_key,
+                    grants,
+                    evidence,
+                })
+                .await?
+            {
+                GateAnswer::Activated(answer) => Ok(*answer),
+                GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "remote activation")),
+                _ => Err(Error::malformed("remote activation reply")),
+            };
+        }
         match decode(
             &self
                 .command(encode(&Command::Activate {
@@ -1180,10 +1497,11 @@ impl CustodianPeer {
     }
     pub async fn isolated_cell(
         &self,
-        _confined: &crate::sandbox::SandboxEvidence,
+        _confined: impl Into<Confined>,
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
+        need_bits: u32,
     ) -> Result<(rtk_secrets::CellId, Vec<u8>)> {
         match decode(
             &self
@@ -1191,6 +1509,7 @@ impl CustodianPeer {
                     principal,
                     key,
                     valid_until,
+                    need_bits,
                 })?)
                 .await?,
         )? {
@@ -1585,6 +1904,46 @@ impl CustodianPeer {
 /// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
 pub use rtk_custodian::REMOTE;
 
+/// The separate creator channel, only on the machine running remote-custodian serve.
+fn entry_socket(state: &Path) -> Result<PathBuf> {
+    let socket = state.join("remote-custodian/entry.sock");
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(|_| {
+        Error::malformed(
+            "the entry socket path is too long. Choose a shorter --state-dir for the custodian",
+        )
+    })?;
+    Ok(socket)
+}
+
+/// Open the local entry channel as the OS user running the remote custodian.
+/// Neither the credential nor the socket name comes from the daemon.
+pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream> {
+    let socket = entry_socket(state)?;
+    let seed = crate::user_service::read_token(&socket.with_extension("token"))?;
+    let (_, token) = token_from_entropy(seed)?;
+    Ok(rtk_ipc::connect_local(socket, &token).await?)
+}
+
+/// Whoever a cell acts for is kept from this custodian and the daemon, although both run as the same
+/// user (§17.5 "Linux, user install"): an agent that the launcher confined, or the daemon itself while
+/// every agent of the account is ([`ConfinedPeer`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Confined(());
+impl From<&crate::sandbox::SandboxEvidence> for Confined {
+    fn from(_: &crate::sandbox::SandboxEvidence) -> Self {
+        Self(())
+    }
+}
+impl Confined {
+    /// From the class that the launcher measured for whoever asks.
+    pub(crate) fn of(asker: &rtk_api::dto::ClassReport) -> Option<Self> {
+        (asker.enforcement == rtk_types::EnforcementClass::X2
+            && asker.custodian == CustodianClass::Sc2)
+            .then_some(Self(()))
+    }
+}
+
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
 /// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity
 /// maintenance round certifies it and reads the entry back.
@@ -1604,6 +1963,13 @@ pub enum Separated {
         windows
     ))]
     Service(Arc<ServicePeer>),
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
+    Confined(Arc<ConfinedPeer>),
     #[cfg(feature = "remote-custodian")]
     Remote(Arc<RemoteCustodian>),
 }
@@ -1624,6 +1990,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.carries(info.identity.custodian_key),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.carries(info.identity.custodian_key),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(peer) => peer
                 .established()
@@ -1639,6 +2012,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.certify(endpoint).await,
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.certify(endpoint).await,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => remote.certify(endpoint).await,
         }
@@ -1653,6 +2033,13 @@ impl Separated {
                 windows
             ))]
             Self::Service(peer) => peer.publication(published),
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
+            Self::Confined(peer) => peer.publication(published),
             #[cfg(feature = "remote-custodian")]
             Self::Remote(remote) => remote.publication(published),
         }
@@ -1677,6 +2064,8 @@ pub struct RemoteCustodian {
 #[cfg(feature = "remote-custodian")]
 struct Standing {
     checks_keys: bool,
+    /// The bridge it serves alone, as its last answer said.
+    bridge: Option<PrincipalId>,
     /// The digest of the statement that earns SC-1 from here, or why there is none.
     accepted: std::result::Result<[u8; 32], &'static str>,
     /// The digest this device certified last for the principal's KT entry.
@@ -1708,6 +2097,7 @@ impl RemoteCustodian {
             client: Default::default(),
             standing: std::sync::Mutex::new(Standing {
                 checks_keys: false,
+                bridge: None,
                 accepted: Err("the remote custodian has not answered with its own keys yet"),
                 certified: None,
                 published: None,
@@ -1759,6 +2149,7 @@ impl RemoteCustodian {
         let mut standing = self.standing();
         standing.accepted = accepted;
         standing.checks_keys = seen.checks_keys;
+        standing.bridge = seen.bridge;
         standing.clocks_apart = seen.clocks_apart;
         drop(standing);
         Ok((answer, seen))
@@ -1838,12 +2229,16 @@ impl RemoteCustodian {
     async fn describe(&self) -> Result<CustodianInfo> {
         let seen = self.exchange(GateCall::Conformance).await?.1;
         Ok(CustodianInfo {
+            service_confinement: None,
             identity: seen.identity,
             conformance: seen.statement,
+            // Where the agents of this computer are is nothing another one can see.
+            apart: None,
             t_cell: rtk_custodian::TCellStatus::Unavailable {
                 reason: "T-CELL unavailable: veiled cells run beside a custodian on this host, and this daemon's custodian is remote".to_owned(),
             },
             cell_cores: Vec::new(),
+            volume: None,
         })
     }
 }
@@ -1959,6 +2354,15 @@ struct Opened {
 /// Open the custodian whose state is in `state`. `conformance` states what this installation's
 /// construction earns, given the digest of the running executable. `installed` is the T-CELL of a
 /// system install. `restart` ends the role, for a restore the next start adopts.
+/// The store of the custodian in `directory`: its own file, or the database it was given.
+fn store_of(provision: Option<&NetworkProvision>, directory: &Path) -> Result<StoreConfig> {
+    Ok(provision
+        .map(NetworkProvision::store)
+        .transpose()?
+        .flatten()
+        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db"))))
+}
+
 async fn open_role(
     state: &Path,
     installed: Option<CellBackend>,
@@ -1968,6 +2372,8 @@ async fn open_role(
 ) -> Result<Opened> {
     let provision = network_provision(state)?;
     let directory = state.join("custodian");
+    let store = store_of(provision.as_ref(), &directory)?;
+    successor::begin(&store, &directory).await?;
     let compute = pool()?;
     let store_directory = directory.clone();
     // An installed custodian's account on Windows has its own data protection (§17.5).
@@ -1997,12 +2403,6 @@ async fn open_role(
             rtk_net::tls::TrustRoots::Public,
         ),
     };
-    let store = provision
-        .as_ref()
-        .map(NetworkProvision::store)
-        .transpose()?
-        .flatten()
-        .unwrap_or_else(|| StoreConfig::Sqlite(directory.join("custodian.db")));
     let conformance = conformance(build_digest);
     let replaceable = installed.is_none();
     let custodian = open_custodian(
@@ -2027,18 +2427,28 @@ async fn open_role(
             conformance,
             cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-            reviewed_adapters: Default::default(),
+            bounds: provision
+                .as_ref()
+                .map(|provision| provision.bounds)
+                .unwrap_or_default(),
+            designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
+            reviewed_adapters: rtk_custodian::adapter::review::Reviews::load(&directory)
+                .map_err(domain)?,
         },
         &directory,
     )
     .await?;
+    custodian
+        .judge_reflection(&directory)
+        .await
+        .map_err(domain)?;
     let restores = Restores {
         staged: Default::default(),
-        directory: directory.clone(),
+        directory: Arc::new(room::Kept::open(&directory)?),
         keys,
         replaceable,
         restart,
+        sessions: TaskTracker::new(),
     };
     Ok(Opened {
         info: describe(&custodian)?,
@@ -2075,10 +2485,16 @@ fn names() -> Result<Arc<dyn rtk_net::Dns>> {
 
 fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
     Ok(CustodianInfo {
+        service_confinement: rtk_ipc::service_confinement(),
         identity: custodian.identity(),
         conformance: custodian.statement().map_err(domain)?,
+        apart: None,
         t_cell: custodian.t_cell(),
         cell_cores: custodian.cell_cores(),
+        #[cfg(target_os = "linux")]
+        volume: crate::service::container::custody_volume(),
+        #[cfg(not(target_os = "linux"))]
+        volume: None,
     })
 }
 
@@ -2109,24 +2525,29 @@ struct Calls {
     ))]
     installed: Option<administration::Administered>,
     cancellation: CancellationToken,
-    sessions: TaskTracker,
-    failed: mpsc::UnboundedSender<Error>,
+    failed: Option<mpsc::Sender<Error>>,
 }
 impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
         let context = rtk_env::log::Context::current().sealed();
-        self.sessions.spawn(context.scope(async move {
+        self.restores.sessions.spawn(context.scope(async move {
             if let Err(error) = session.await {
-                let _ = failed.send(error);
+                if let Some(failed) = failed {
+                    // The personal role exits on the first failure. Never block its shutdown
+                    // waiting for a second receive once it has begun joining these sessions.
+                    let _ = failed.try_send(error);
+                } else {
+                    tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
+                }
             }
         }));
     }
     async fn stop(&self) {
         self.cancellation.cancel();
-        self.sessions.close();
-        self.sessions.wait().await;
+        self.restores.sessions.close();
+        self.restores.sessions.wait().await;
     }
 
     fn info(&self) -> Arc<CustodianInfo> {
@@ -2134,6 +2555,21 @@ impl Calls {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The device the administrator of an installed service admitted, for the person's decisions
+    /// this custodian checks itself (§17.5).
+    fn admitted(&self) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Some(installed) = &self.installed {
+            return crate::service::import_device(installed.service);
+        }
+        Ok(None)
     }
 
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
@@ -2159,7 +2595,23 @@ impl Calls {
 
     async fn answer_inner(&self, command: Result<Command>, bytes: &[u8]) -> Result<Answer> {
         Ok(match command {
-            Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
+            Ok(Command::Describe) => {
+                let mut info = (*self.info()).clone();
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
+                if self
+                    .installed
+                    .as_ref()
+                    .is_some_and(|installed| installed.agents_apart())
+                {
+                    info.apart = self.custodian.agents_apart().ok();
+                }
+                Answer::Description(Box::new(info))
+            }
             Ok(Command::Provision {
                 principal,
                 device,
@@ -2206,9 +2658,17 @@ impl Calls {
                     Answer::Refused(error.outcome)
                 }
             },
-            Ok(Command::Gate(call)) => Answer::Gate(Box::new(
-                rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
-            )),
+            Ok(Command::Gate(call)) => {
+                #[cfg(feature = "adapter-cloud")]
+                if matches!(&*call, rtk_custodian::protocol::GateCall::Use(asked)
+                    if asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
+                {
+                    self.custodian.admit_import_device(self.admitted()?);
+                }
+                Answer::Gate(Box::new(
+                    rtk_custodian::serve::answer_gate(&self.custodian, *call).await,
+                ))
+            }
             Ok(Command::Activate {
                 creator,
                 handle,
@@ -2216,18 +2676,22 @@ impl Calls {
                 device_key,
                 grants,
                 evidence,
-            }) => Answer::Ingest(Box::new(
-                self.custodian
-                    .activate_delivery(
-                        &creator,
-                        handle,
-                        &confirmation,
-                        &device_key,
-                        &grants,
-                        &evidence,
-                    )
-                    .await,
-            )),
+            }) => {
+                let admitted = self.admitted()?;
+                Answer::Ingest(Box::new(
+                    self.custodian
+                        .activate_delivery(
+                            &creator,
+                            handle,
+                            &confirmation,
+                            &device_key,
+                            &grants,
+                            &evidence,
+                            admitted.as_ref(),
+                        )
+                        .await,
+                ))
+            }
             Ok(Command::DropBoxRecipient { drop_box }) => {
                 match self.custodian.drop_box_recipient(&drop_box) {
                     Ok(recipient) => Answer::Recipient(recipient),
@@ -2360,9 +2824,10 @@ impl Calls {
                 principal,
                 key,
                 valid_until,
+                need_bits,
             }) => Answer::Gate(Box::new(
                 self.custodian
-                    .register_isolated_execution(principal, key, valid_until, 0)
+                    .register_isolated_execution(principal, key, valid_until, need_bits)
                     .await
                     .map_or_else(
                         |error| GateAnswer::Refused(error.outcome()),
@@ -2398,7 +2863,7 @@ impl Calls {
         command: Result<Command>,
         seed: Zeroizing<[u8; 32]>,
     ) -> Result<Answer> {
-        let room = self.sessions.len() < MAX_CREATORS;
+        let room = self.restores.sessions.len() < MAX_CREATORS;
         Ok(match command {
             #[cfg(all(target_os = "linux", feature = "notify"))]
             Ok(Command::Veiled(call)) => {
@@ -2656,7 +3121,23 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         &state,
         None,
         None,
-        |build| user_install(stated_at(&state, build), build),
+        |build| {
+            #[cfg(target_os = "linux")]
+            match confined::record(&state, build) {
+                Ok(record) => {
+                    return recorded(
+                        Ok(record),
+                        CustodianClass::Sc2,
+                        rtk_custodian::CONFINEMENT,
+                        build,
+                    );
+                }
+                Err(error) => {
+                    tracing::info!(target: "rtk_service", %error, "this custodian states SC-3");
+                }
+            }
+            user_install(stated_at(&state, build), build)
+        },
         context.cancellation.clone(),
     )
     .await?;
@@ -2671,13 +3152,14 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                 &provision,
                 move || crate::partners::installed(&state),
                 context.cancellation.clone(),
-            )?;
+            )
+            .await?;
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
             .map_err(domain)?,
     }
-    let (failed, mut failures) = mpsc::unbounded_channel();
+    let (failed, mut failures) = mpsc::channel(1);
     let calls = Calls {
         custodian: custodian.clone(),
         info: std::sync::RwLock::new(Arc::new(info)),
@@ -2696,8 +3178,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         ))]
         installed: None,
         cancellation: context.cancellation.clone(),
-        sessions: TaskTracker::new(),
-        failed,
+        failed: Some(failed),
     };
     context.ready_with(Some(custodian.clone()))?;
     let result = {

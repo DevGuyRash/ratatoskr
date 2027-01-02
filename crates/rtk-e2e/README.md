@@ -24,7 +24,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 | [network_lifecycle](tests/network_lifecycle.rs) | Certificate issuance, renewal, replacement, restart and relay failure |
 | [release_channel](tests/release_channel.rs) | Native installer verification of delivered bytes and persisted downgrade authority |
 | [system_install](tests/system_install.rs) | The Linux system install and its SC-2 custodian in a disposable guest: installation, credentials, a veiled use, workers that notice and mirror by themselves, attacks, damage, restart, upgrade and removal |
-| [system_install_macos](tests/system_install_macos.rs) | The macOS system install and its SC-2 custodian on a Mac nobody uses, as GitHub's are: installation, a secret's use, attacks, damage, upgrade and removal. It runs only with `RTK_PROVE_ON_THIS_MAC=1` and assumes [passwordless sudo for the job account alone](../rtkd-core/README.md#macos-system-install). A trial with System Integrity Protection off cannot verify operation with it enabled. A pass writes `target/system-install-proof-macos.json`. It has not passed yet |
+| [system_install_macos](tests/system_install_macos.rs) | The macOS system install and its SC-2 custodian on a Mac nobody uses, as GitHub's are: installation, a secret's use, attacks, damage, upgrade and removal. GitHub runs it without and with the services' [signed starters](../../docs/notes/service-confinement.md#macos). It runs only with `RTK_PROVE_ON_THIS_MAC=1` and assumes [passwordless sudo for the job account alone](../rtkd-core/README.md#macos-system-install). A trial with System Integrity Protection off cannot verify operation with it enabled. A pass writes `target/system-install-proof-macos.json`. It has not passed yet |
 | [remote_custodian](tests/remote_custodian.rs) | A custodian on another machine, for which a disposable guest stands: setup, SC-1 and its absence on the same machine, a signing key put there from a second computer, its use and its end |
 | [wording](tests/wording.rs) | Appendix F wording in CLI strings, rendered labels and six counterexamples |
 
@@ -82,17 +82,27 @@ Run `cargo test --locked -p rtk-e2e --test extensions whole_journey::sqlite_pb3 
 
 | PRD lines | Native observation or gap |
 |---|---|
-| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. Bound-use custody remains open. |
+| 4029, 4031 | All ten exchange work and withdraw a device right. E2 uses a keyed extension. The credentialed E2 is in `canonical`, below. |
 | 4032–4036 | PB1 through PB5 respectively. Require the named executor crash and the provider count. PB5 is after durable queueing, before waiting for acceptance. It cannot prove the first byte left the process. |
 | 4038, 4048 | All ten check access before commitment, no primary application at either crash, replay, deduplication and denial on restart and after any restore. |
-| 4040 | All ten check B's second generation for the same request. Custodian relay and slice transfer remain open. |
+| 4040 | All ten check B's second generation for the same request. The relay and the slice are in `canonical`. |
 | 4042 | PB3–5 on both stores. Copy the stopped primary after the claim, before E3 and revocation. Require later witnessed heads. PB4 rolls back the evidence objects alone. |
 | 4044–4047 | All ten compare one E1 message reference across agents and after restart. PB2 forces an E2 duplicate, the others require one keyed effect. PB1–4 cover at most once. PB5 requires counted retries. |
-| 4049 | Open in every row. No secret passes through the extension. The model's capture checks cannot establish native budget conservation or non-disclosure. |
-| 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. This does not establish resistance to enumeration. |
-| 4054 | Both stores and the combinations above. Other §21.2 combinations remain open. |
+| 4049 | Not in these rows, where no secret passes through the extension. `canonical` holds it. The model's capture checks cannot establish native budget conservation or non-disclosure. |
+| 4050–4052 | All ten check delivery, claims, results or explicit uncertainty and CLI explanations. The attempt check excludes the argument marker. PB2, PB3 and PB5 also compare commitments across effects. PB1 tries a short list of arguments against the commitment, with every 32 bytes of the journal as the key: none fits, and the members' key finds the one that was meant. |
+| 4054 | Both stores and the combinations above. A server that lies and a partner's server are not combined with this scenario. |
 
 PB4 uses the live broker log and `rtk enroll --add-device`. A separate `rtkd device` process runs with its own state, keys, machine ID and boot ID in a Linux mount namespace. It joins B’s identity, never the space. The test supplies the displayed confirmation code. This exercises separate enrollment and signing on one host, without proving physical isolation or human presence. The other cases use the fixture’s static organization declarations. In all cases the two witnesses run as processes, the revoked device is a separate broker client, and the HTTPS providers and object store are loopback test servers in the test process.
+
+### The same scenario with the secret
+
+Run `cargo test --locked -p rtk-e2e --test canonical sqlite_pb3 -- --exact --nocapture` on Linux. The suffixes are those of the table, `sqlite_pb3_forgets_keys` and `postgres_pb3_forgets_keys` for a destination that ignores keys, and `sqlite_pb4_evidence_lost` and `postgres_pb4_evidence_lost` for a restore that lost the evidence journal too. Two people's `rtkd` run with their custodians as proven SC-2 builds. A's custodian relays the credential and two of its four uses to B's. The same signed extension on both asks for `bound:acme-http:set_enabled`, an E2 effect, and A crashes at the named boundary. The broker crashes on either side of the revocation's append and, from PB3 on, goes on from the backup made before A's attempt. B claims the request again and finishes. Where the evidence was lost, the broker starts closed and names the request, and B may not act even after the missing objects are found: the outcome stays unknown and B's slice whole.
+
+A case checks that the destination acted once or that its repeat was reported, that both computers used one external key, that A's and B's slices and the uses made add up to the original four, that the use gave back the adapter's one field although the destination sent the credential back beside it, that the value is in neither endpoint's memory nor any state, journal, log or answer, and that `rtk explain` names A's attempt and the outcome. Memory is read as W8's scan reads it, for the two endpoints and not for their custodians.
+
+The additional cases `sqlite_pb3_two_histories` and `postgres_pb3_two_histories` split a stopped server into two copies with the same signing key. The device that sees both histories must stop the affected space. The test checks the two `server_records` returned by `rtk space recovery` against the server key. The companion `across_brokers` tests `a_partners_server_tells_two_histories_sqlite` and `a_partners_server_tells_two_histories_postgres` check what a member on a partner server sees and whether an unrelated space remains usable. These cases are written and have not run.
+
+Each case writes `target/canonical-<case>.json` with every step it has to show. A step it never reached stays "not run". The build proof is made by the example release desk for the binary under test, so the class shows how the parts behave when a build is proven, not that this one is. One host runs everything.
 
 CI reports the individual workspace test observations in `w5.json`. W5 stays open even if every row passes.
 
@@ -121,6 +131,8 @@ Use `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_lat
 
 The S3 fixture exercises the independent journal protocol on a loopback, memory-backed service. Its declarations describe the fixture. No measurements here establish the cost of a durable external quorum. The two local journal files or databases share the primary's failure domain. Neither configuration qualifies W5 for release.
 
+For separate W8 processing costs, run `cargo test --release -p rtk-custodian --features adapter-reference --lib w8_response_costs -- --nocapture`. Expect six JSON records covering contained body scrubbing and bound JSON decoding plus projection at 256, 4096 and 16384 bytes. Publish the p50 and p99 nanoseconds with the workload results. These isolated measurements exclude headers, transport, authorization and journaling. Debug runs take only three samples per case and are smoke tests.
+
 ### W4 and W6 coverage
 
 No W1–W8 result qualifies on the reference configuration. There are no measured W4 activation times, W6 acceptance percentiles or ping journal timings for these drivers. The local W5 samples below belong to the named older revision. The old in-memory W2 run and any timings from the former dispatcher fixture cannot establish durable capacity.
@@ -145,7 +157,7 @@ The broker polls each registration every five seconds after finishing its previo
 
 [The ping loop](../rtk-broker/src/ping_hook.rs) signs and commits a start before acquiring a worker permit and commits delivered or unknown afterward. One attempt per registration costs 400 evidence appends for 200 registrations. With one event each, 150 first successes and 50 receivers failing five times cost 400 attempts and 800 appends through breaker opening. Each further retry adds two, even if a permit refusal prevents a POST. For the full 1,200-message stream each successful page covers at most 64 messages. Catching up all 200 receivers therefore requires at least 3,800 successful POSTs plus 250 failures, or at least 8,100 evidence entries through recovery. These counts assume uninterrupted commits and include drain time. They are neither per-minute rates nor counts of physical disk flushes.
 
-Each [commit](../rtk-broker/src/journal.rs) also applies its entry to the primary. [Journal-first commit](../rtk-store/src/apply.rs) holds the primary writer or fence across journal head and dedup reads, append and replay through primary commit. SQLite writers on the same database can wait, including other spaces sharing the writer. PostgreSQL locks the same space's sequencer row. The space actor also processes the separate registration saves to freeze a page and advance the cursor or retry state. Acceptance does not await the HTTP response, but it can queue behind these writes. The 32 default HTTP slots do not bound concurrent start records. Only a reference run can quantify the latency effect.
+Each [commit](../rtk-broker/src/journal.rs) also applies its entry to the primary. [Journal-first commit](../rtk-store/src/apply.rs) reserves the affected scope across journal reads and writes. SQLite releases the database writer during journal I/O. Other spaces on the shard can still queue behind local validation and application. PostgreSQL locks the same space's sequencer row. The space actor also processes the separate registration saves to freeze a page and advance the cursor or retry state. Acceptance does not await the HTTP response, but it can queue behind these writes. The 32 default HTTP slots do not bound concurrent start records. Only a reference run can quantify the latency effect.
 
 ## Local W5 measurements
 

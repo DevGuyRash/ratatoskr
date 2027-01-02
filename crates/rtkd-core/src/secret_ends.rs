@@ -21,6 +21,7 @@ use crate::ops::{DispatchContext, domain};
 use crate::secret_state::{self, End, Published, Record};
 use crate::{Error, Result};
 use rtk_custodian::protocol::{GateAnswer, GateCall};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{SecretEnd, SecretGift, SecretRevocationAck, SecretStanding};
 use rtk_types::{Generation, HasOutcome, Outcome, RequestId, SecretHandleId, SpaceId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -367,6 +368,19 @@ pub(crate) async fn require_givable(
     Ok(())
 }
 
+/// Whether the message `record` went out in was withheld because its recipients' yes lapsed while it
+/// waited. They are asked again, and it is sent anew.
+async fn lapsed(sdk: &rtk_sdk::Endpoint, record: &Record) -> Result<bool> {
+    let Some(outbox) = record.outbox else {
+        return Ok(false);
+    };
+    match sdk.outbox_status(outbox).await {
+        Ok(status) => Ok(status == rtk_sdk::OutboxStatus::Failed(Outcome::PolicyInputStale)),
+        Err(error) if error.outcome() == Outcome::NotFound => Ok(false),
+        Err(error) => Err(domain(error)),
+    }
+}
+
 /// Send an installed generation to the space, once the journal carries the end of the generation
 /// before it. Each step can be asked again: the caller holds the handle's lock, and [`settle`]
 /// goes on where a crash or a lost connection stopped it.
@@ -378,7 +392,8 @@ pub(crate) async fn deliver(
     let sdk = endpoint.endpoint();
     let client = endpoint.sequencer().await?;
     let (handle, generation) = (record.policy.handle, record.policy.generation);
-    if record.outbox.is_none() {
+    let again = lapsed(sdk, record).await?;
+    if record.outbox.is_none() || again {
         // Installation is durable. Repeat this acknowledgment after a crash before publication.
         if matches!(
             crate::ops::secret::creation_origin(record)?,
@@ -420,6 +435,8 @@ pub(crate) async fn deliver(
             record.replaced = true;
             secret_state::save(&context.state_dir, record)?;
         }
+        rtk_env::failpoints::rendezvous("secret.sealed").await;
+        crate::ops::secret::recipients::still_agreed(endpoint, record).await?;
         failpoint("secret.sent.before")?;
         let main_thread = sdk
             .space_info(record.space)
@@ -437,10 +454,13 @@ pub(crate) async fn deliver(
             rtk_proto::Payload::Secret(payload),
         );
         compose.burn = Some(burn);
-        let outbox = sdk
-            .send_idempotent(compose, RequestId::from_bytes(key), intent)
-            .await
-            .map_err(domain)?;
+        let key = RequestId::from_bytes(key);
+        let outbox = if again {
+            sdk.requeue_idempotent(compose, key, intent).await
+        } else {
+            sdk.send_idempotent(compose, key, intent).await
+        }
+        .map_err(domain)?;
         failpoint("secret.sent.after")?;
         record.outbox = Some(outbox);
         secret_state::save(&context.state_dir, record)?;
@@ -470,6 +490,8 @@ pub(crate) enum Word {
     /// It was asked whether it holds this generation, and handed it where it did not.
     Holds(Generation),
     Retired(Generation),
+    /// The issuer confirmed that this generation's value is revoked.
+    Confirmed(Generation),
     Lapsed(Generation),
     Closed {
         burned: bool,
@@ -562,7 +584,7 @@ async fn publish_pending(
     }
     // The record may have rotated while other handles were closed.
     let mut created = secret_state::load(&context.state_dir, handle)?;
-    if created.outbox.is_none()
+    if (created.outbox.is_none() || lapsed(endpoint.endpoint(), &created).await?)
         && created.payload.is_some()
         && !matches!(
             endpoint
@@ -576,6 +598,65 @@ async fn publish_pending(
         deliver(context, endpoint, &mut created).await?;
     }
     Ok(())
+}
+
+/// The members opened the space again as another one, because its server's record was lost or split
+/// (§18.4). What this device gave in the old one it gives again there: the same policy, which its
+/// person confirmed, and the same sealed envelopes, under a statement of its own for the new space.
+/// The recipients are asked again before it goes out. Whether there was something to give again.
+async fn give_again(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    created: &mut Record,
+) -> Result<bool> {
+    let sdk = endpoint.endpoint();
+    let Some(there) = sdk
+        .retired_destination(created.space)
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(false);
+    };
+    // The count of a sequenced one is in the old space's log, sealed to that group's key.
+    let counted = created.policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced;
+    let (Some(payload), Some(authority), false) =
+        (&mut created.payload, &created.authority, counted)
+    else {
+        return Ok(false);
+    };
+    // First the custodian, which takes nobody's word for the new space but the members' votes.
+    if !rtk_sdk::secret_driver::follow_space(
+        sdk,
+        &crate::secret_register::Transport(custodian),
+        there,
+    )
+    .await
+    .map_err(crate::secret_reception::feed_error)?
+    {
+        return Err(Error::refused(
+            Outcome::PolicyInputStale,
+            "this device holds no signed list of who could vote for the new space, so its secrets have to be given again by hand",
+        ));
+    }
+    let stated = authority.statement.clone();
+    let authority = sdk
+        .sign_onward_authority(
+            stated.nonce,
+            stated.generation,
+            there,
+            stated.origin,
+            stated.root,
+            stated.onward,
+        )
+        .await
+        .map_err(domain)?;
+    payload.authority = Some(authority.clone());
+    created.authority = Some(authority);
+    created.space = there;
+    created.outbox = None;
+    secret_state::save(&context.state_dir, created)?;
+    Ok(true)
 }
 
 async fn settle_created(
@@ -622,6 +703,12 @@ async fn settle_created(
         .secret_standing(created.gift()?)
         .await
         .map_err(domain)?;
+    if !matches!(standing, SecretStanding::Ended(_))
+        && give_again(context, endpoint, custodian, &mut created).await?
+    {
+        pending.entry(created.space).or_default().push(handle);
+        return Ok(());
+    }
     match standing {
         // Its message was burned in another way than here, or another device of this principal
         // revoked it.
@@ -641,7 +728,9 @@ async fn settle_created(
         // This device may come back into the space, and what it made itself is still its own.
         SecretStanding::Ended(SecretEnd::Outside | SecretEnd::CreatorAway) => {}
         SecretStanding::Stands { .. } | SecretStanding::Unknown => {
-            if created.outbox.is_none() && told.insert((handle, Word::Asked)) {
+            if (created.outbox.is_none() || lapsed(endpoint.endpoint(), &created).await?)
+                && told.insert((handle, Word::Asked))
+            {
                 pending.entry(created.space).or_default().push(handle);
             }
         }
@@ -747,7 +836,12 @@ pub(crate) async fn standing_here(
     let client = endpoint.sequencer().await?;
     client.refresh_authority().await.map_err(domain)?;
     if let Err(error) = settle(context, endpoint, custodian, &mut Told::new()).await {
-        tracing::warn!(target: "rtk_service", %error, "ended secrets wait before a custody backup");
+        note!(
+            Warn,
+            Step::Custodian,
+            "ended secrets wait before a custody backup",
+            outcome = error.outcome()
+        );
     }
     let state = &context.state_dir;
     let mut stands = BTreeSet::new();
@@ -786,7 +880,14 @@ pub(crate) async fn standing_here(
                 stands.insert((handle, generation));
             }
             Ok(None) => {}
-            Err(_) => {
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "a secret is left out of a custody backup: whether it stands is not known",
+                    handle,
+                    outcome = error.outcome()
+                );
                 omitted.insert(handle);
             }
         }
@@ -864,6 +965,33 @@ async fn drop_received(
     Ok(())
 }
 
+/// Pass on what the creator's custodian said of values that this one replaced.
+async fn confirm_ends(
+    endpoint: &EndpointRuntime,
+    custodian: &CustodianPeer,
+    gift: rtk_sdk::SecretGift,
+    told: &mut Told,
+) -> Result<()> {
+    let said = endpoint
+        .endpoint()
+        .issuer_confirmed(gift)
+        .await
+        .map_err(domain)?;
+    for (entry, key) in said {
+        let Some(scope) = entry.statement.scope else {
+            continue;
+        };
+        let word = (gift.handle, Word::Confirmed(scope.generation));
+        if told.contains(&word) {
+            continue;
+        }
+        let entry = Box::new(entry);
+        tell(custodian, GateCall::IssuerConfirmed { entry, key }).await?;
+        told.insert(word);
+    }
+    Ok(())
+}
+
 async fn settle_received(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
@@ -897,6 +1025,7 @@ async fn settle_received(
         }
         // A custodian restored from before it took this one in gets it again.
         SecretStanding::Stands { .. } => {
+            confirm_ends(endpoint, custodian, received.gift, told).await?;
             let Some(payload) = received.payload.as_ref().filter(|_| received.accepted) else {
                 return Ok(());
             };
@@ -918,12 +1047,14 @@ async fn settle_received(
             }
             let payload = payload.clone();
             received.refresh_standing(endpoint.endpoint()).await?;
-            match custodian
-                .gate(GateCall::Accept {
-                    payload,
-                    facts: received.facts.clone(),
-                })
-                .await?
+            match crate::secret_reception::take_in(
+                context,
+                endpoint,
+                custodian,
+                payload,
+                received.facts.clone(),
+            )
+            .await?
             {
                 GateAnswer::Accepted(_) => Ok(()),
                 // It lost what was spent of the secret with its store, and gives nothing back.

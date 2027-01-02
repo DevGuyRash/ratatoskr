@@ -1,10 +1,6 @@
 use super::*;
 use rand_core::RngCore;
 
-fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value> {
-    crate::api::reported(operation, outcome, None, None)
-}
-
 fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
     use rtk_proto::ControllerStatementBody;
     matches!(
@@ -13,6 +9,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
                 | ControllerStatementBody::MentionPull { .. }
         ) | (
             OperationId::ConsentReplace,
@@ -24,6 +21,9 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentAnswer,
             ControllerStatementBody::AskAnswer { .. }
+                | ControllerStatementBody::DispatchAllow { .. }
+                | ControllerStatementBody::Approval { .. }
+                | ControllerStatementBody::RevealAllow { .. }
         ) | (
             OperationId::ConsentDerivativeRelax,
             ControllerStatementBody::DerivativeRelax { .. }
@@ -37,6 +37,49 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ControllerRevert,
             ControllerStatementBody::ControllerChange { .. }
         )
+    )
+}
+
+/// A statement nobody signed is a decision for the principal's controllers (§20.1): the caller hears
+/// under which ID it waits, and where it is signed.
+pub(super) async fn ask_controllers(
+    operation: OperationId,
+    endpoint: &crate::endpoint::EndpointRuntime,
+    statement: rtk_proto::ControllerStatement,
+) -> Result<Value> {
+    use rtk_proto::ControllerStatementBody as Body;
+    if statement.principal != endpoint.principal() {
+        return crate::api::reported(operation, Outcome::NotAdmitted, None, None);
+    }
+    let sdk = endpoint.endpoint();
+    let (proposal, how) = match statement.body.opened().clone() {
+        // These are about something that waits already, and that is what a person has to read.
+        Body::AskAnswer { proposal, .. } | Body::DispatchAllow { proposal } => {
+            sdk.proposal(proposal).await.map_err(domain)?;
+            (
+                proposal,
+                "Read it with `rtk proposal get`. On the deciding device, give `rtkd device sign` an object with that text as `proposal` and \"allow\" or \"deny\" as `answer`, and bring back what it prints.",
+            )
+        }
+        Body::Veto { change } => (
+            rtk_sdk::proposal_id(&change),
+            crate::appeal::STATEMENT_OBJECTION,
+        ),
+        body => {
+            if let Some(elsewhere) = crate::second_device::decided_elsewhere(&body) {
+                return Err(Error::refused(Outcome::CapabilityAbsent, elsewhere));
+            }
+            (
+                sdk.ask_controllers(body).await.map_err(domain)?,
+                "The controllers sign this. Give `rtkd device sign` on the device that holds their keys the text that `rtk proposal get` prints as `proposal`, bring back what it prints, and run this command again with it.",
+            )
+        }
+    };
+    crate::api::reported(
+        operation,
+        Outcome::CeremonyRequired,
+        Some(proposal),
+        Some(how),
     )
 }
 
@@ -115,33 +158,64 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Andon, Request::Andon(input)) => {
-            let scope = match input.scope {
-                rtk_proto::AndonScope::Space => rtk_sdk::AndonScope::Space,
-                rtk_proto::AndonScope::Principal(principal) => {
-                    rtk_sdk::AndonScope::Principal(principal)
+            use rtk_api::dto::AndonTarget;
+            let (role, target) = match input.scope {
+                AndonTarget::Space => (false, rtk_sdk::AndonTarget::Space),
+                AndonTarget::Principal(principal) => {
+                    (false, rtk_sdk::AndonTarget::Principals([principal].into()))
                 }
-                rtk_proto::AndonScope::Thread(_) => {
-                    return governance_refused(operation, Outcome::TargetUnavailable);
+                AndonTarget::Principals(principals) if principals.len() > 256 => {
+                    return Err(Error::malformed("an andon names at most 256 members"));
                 }
+                AndonTarget::Principals(principals) => (
+                    false,
+                    rtk_sdk::AndonTarget::Principals(principals.into_iter().collect()),
+                ),
+                AndonTarget::Role(role) => (true, rtk_sdk::AndonTarget::Role(role)),
             };
             // The two controls are independent: the message names only the addressed control,
             // and every member merges it into what it holds in sequence order. Computing the
             // new record here from what this endpoint has applied so far would let a control
             // issued before the previous one is applied overwrite it at every member.
-            endpoint
+            let sent = endpoint
                 .endpoint()
-                .andon(input.space, scope, input.control, input.raised)
+                .andon_for(input.space, target, input.control, input.raised)
                 .await
                 .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            let reason = match (role, input.raised) {
+                (false, _) => "It holds once `andon.list` shows it.",
+                (true, true) => {
+                    "It holds these members, who have the role now. Whoever gets the role later is not held; `andon.list` names them."
+                }
+                (true, false) => "It is lifted for the members named here and for nobody else.",
+            };
+            crate::api::done_but(
+                operation,
+                rtk_api::dto::AndonSent {
+                    scopes: sent.into_iter().map(andon_scope).collect(),
+                },
+                reason,
+            )
         }
         (OperationId::AndonList, Request::AndonList(input)) => crate::api::completed(
             operation,
             rtk_api::dto::AndonsInForce {
                 andons: andons(endpoint.endpoint(), input.space).await?,
+                joined_later: endpoint
+                    .endpoint()
+                    .andons_joined_later(input.space)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .map(|later| rtk_api::dto::AndonJoinedLater {
+                        role: later.role,
+                        control: later.control,
+                        principals: later.principals.into_iter().collect(),
+                    })
+                    .collect(),
             },
         ),
         (OperationId::Interrupt, Request::Interrupt(input)) => {
@@ -158,7 +232,7 @@ pub(super) async fn dispatch(
             compose.wake = rtk_types::WakeLevel::Interrupt;
             compose.audience = rtk_proto::Audience::Principals([input.target].into());
             compose.wake_targets.insert(input.target);
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let sdk = endpoint.endpoint();
             let id = sdk.send(compose).await.map_err(domain)?;
             client
@@ -223,6 +297,12 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let decision = rtk_sdk::proposal_decision(&held.proposal).map_err(domain)?;
+            if let rtk_sdk::TypedDecision::ControllerStatement(_) = decision {
+                return Err(Error::refused(
+                    Outcome::CeremonyRequired,
+                    crate::ceremony::CONTROLLERS_SIGN,
+                ));
+            }
             if let rtk_sdk::TypedDecision::Identity(identity) = decision {
                 let answer =
                     crate::identity::confirm(&endpoint, input.proposal, &identity, confirmation)
@@ -233,8 +313,10 @@ pub(super) async fn dispatch(
                 return answer;
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
-            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) = decision {
-                let client = endpoint.sequencer().await?;
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(gap) = &decision {
+                let client = endpoint
+                    .sequencer_for(gap.destination.unwrap_or(gap.space))
+                    .await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
                     .await;
@@ -283,7 +365,7 @@ pub(super) async fn dispatch(
                     .acknowledge_membership(growth.space, Some(confirmation))
                     .await
                     .map_err(domain)?;
-                if let Ok(client) = endpoint.sequencer().await {
+                if let Ok(client) = endpoint.sequencer_for(growth.space).await {
                     client.flush();
                 }
                 context
@@ -347,7 +429,7 @@ pub(super) async fn dispatch(
             // The decision is durable in the outbox; the answer is where the space stands once
             // the broker has sequenced it.
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(space)
                 .await?
                 .wait_accepted(queued, std::time::Duration::from_secs(30))
                 .await
@@ -367,7 +449,14 @@ pub(super) async fn dispatch(
         }
         (OperationId::RoleList, Request::RoleList(input)) => {
             let spaces = match input.space {
-                Some(space) => vec![space],
+                Some(space) => vec![
+                    endpoint
+                        .endpoint()
+                        .recovery_prefix(space)
+                        .await
+                        .map_err(domain)?
+                        .0,
+                ],
                 None => endpoint.endpoint().spaces().await.map_err(domain)?,
             };
             let mut roles = Vec::new();
@@ -384,9 +473,14 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(roles, &input)?)
         }
         (OperationId::RoleGet, Request::RoleGet(input)) => {
+            let (source, _) = endpoint
+                .endpoint()
+                .recovery_prefix(input.space)
+                .await
+                .map_err(domain)?;
             let role = endpoint
                 .endpoint()
-                .role_record(input.space, input.role)
+                .role_record(source, input.role)
                 .await
                 .map_err(domain)?;
             crate::api::completed(operation, role_view(role)?)
@@ -423,7 +517,7 @@ pub(super) async fn dispatch(
                         .into_iter()
                         .map(|(role, version)| rtk_api::dto::HeldRoleView { role, version })
                         .collect(),
-                    grants: view.grants.into_iter().map(grant_view).collect(),
+                    grants: view.grants.into_iter().filter_map(grant_view).collect(),
                     stated: stated(view.rules, endpoint.endpoint().now()),
                     decision: view.decision.map(|(operation, outcome)| {
                         rtk_api::dto::AuthorityDecisionView {
@@ -459,10 +553,10 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
             };
-            let capability = endpoint
-                .sequencer()
+            let (capability, pending) = endpoint
+                .sequencer_for(input.space)
                 .await?
-                .issue_grant(
+                .issue_grant_with_publication(
                     input.space,
                     input.principal,
                     holder,
@@ -472,16 +566,32 @@ pub(super) async fn dispatch(
                 )
                 .await
                 .map_err(domain)?;
-            crate::api::completed(
-                operation,
-                rtk_api::dto::GrantView {
-                    principal: input.principal,
-                    rights: input.rights,
-                    expiry: input.expiry,
-                    capability_ref: rtk_api::dto::Rce::new(&capability)
-                        .map_err(|_| Error::malformed("capability reference"))?,
-                },
-            )
+            let result = rtk_api::dto::GrantView {
+                principal: input.principal,
+                rights: input.rights,
+                expiry: input.expiry,
+                capability_ref: rtk_api::dto::Rce::new(&capability)
+                    .map_err(|_| Error::malformed("capability reference"))?,
+            };
+            match pending {
+                rtk_sdk::GrantPublication::Unconfirmed(outcome) => crate::api::reported_result(
+                    operation,
+                    outcome,
+                    result,
+                    "Space acceptance is unknown. Keep the reference and do not issue the grant again.",
+                ),
+                rtk_sdk::GrantPublication::Queued => crate::api::done_but(
+                    operation,
+                    result,
+                    "Grant queued. Space acceptance is pending. Keep the reference and do not issue it again.",
+                ),
+                rtk_sdk::GrantPublication::BrokerPending(error) => {
+                    crate::api::done_but(operation, result, &publication_pending(&error))
+                }
+                rtk_sdk::GrantPublication::Published | rtk_sdk::GrantPublication::NoProjection => {
+                    crate::api::completed(operation, result)
+                }
+            }
         }
         (OperationId::ConsentList, Request::ConsentList(input)) => {
             let principal = input.principal.unwrap_or(endpoint.principal());
@@ -586,7 +696,19 @@ pub(super) async fn dispatch(
                 requests = sdk.join_requests(input.space).await.map_err(domain)?;
             }
             let items = requests.into_iter().map(join_request_view).collect();
-            crate::api::completed(operation, super::thread::page(items, &input)?)
+            let page = super::thread::page(items, &input)?;
+            let unread = sdk
+                .unread_join_requests(input.space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(
+                operation,
+                rtk_api::dto::JoinRequestPage {
+                    items: page.items,
+                    next_cursor: page.next_cursor,
+                    unread,
+                },
+            )
         }
         (OperationId::JoinGet, Request::JoinGet(input)) => {
             let request = endpoint
@@ -619,12 +741,12 @@ pub(super) async fn dispatch(
                 .capability_ref
                 .decode()
                 .map_err(|_| Error::malformed("capability reference"))?;
-            endpoint
+            let queued = endpoint
                 .endpoint()
-                .revoke_grant(input.space, capability)
+                .queue_grant_revocation(input.space, capability)
                 .await
                 .map_err(domain)?;
-            crate::api::reported(operation, Outcome::DurablyQueued, None, None)
+            change_answer(operation, &endpoint, input.space, queued).await
         }
         (OperationId::ConsentNarrow, Request::ConsentNarrow(input)) => {
             let manifest = narrow_manifest(&endpoint, &input).await?;
@@ -659,8 +781,17 @@ pub(super) async fn dispatch(
             if !statement_matches(operation, &statement.statement.body) {
                 return crate::api::reported(operation, Outcome::Malformed, None, None);
             }
+            if statement.signatures.is_empty() {
+                return ask_controllers(operation, &endpoint, statement.statement).await;
+            }
             if crate::consent::decided_here(&statement.statement.body) {
+                let body = statement.statement.body.clone();
                 let said = crate::consent::loosen(&endpoint, statement).await?;
+                endpoint
+                    .endpoint()
+                    .controllers_answered(&body)
+                    .await
+                    .map_err(domain)?;
                 return crate::api::reported(operation, Outcome::DurablyQueued, None, Some(said));
             }
             let sdk = endpoint.endpoint();
@@ -683,7 +814,18 @@ pub(super) async fn dispatch(
                         .await
                 }
             }
-            .map_err(domain)?;
+            .map_err(|error| {
+                if matches!(operation, OperationId::ConsentReplace | OperationId::ConsentLoosen)
+                    && error.outcome() == Outcome::CasConflict
+                {
+                    Error::refused(Outcome::CasConflict, "Consent changed. Run `rtk consent ls`, review the current rules and sign the edit against that version.")
+                } else {
+                    domain(error)
+                }
+            })?;
+            sdk.controllers_answered(&submitted.statement.body)
+                .await
+                .map_err(domain)?;
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
@@ -796,21 +938,22 @@ fn role_view(role: rtk_sdk::RoleRecord) -> Result<rtk_api::dto::RoleView> {
     })
 }
 
-fn grant_view(grant: rtk_policy::ScopedGrant) -> rtk_api::dto::ScopedGrantView {
+fn grant_view(grant: rtk_policy::ScopedGrant) -> Option<rtk_api::dto::ScopedGrantView> {
     let (thread, operation) = match grant.target {
+        rtk_policy::GrantTarget::TemplatePublisher { .. } => return None,
         rtk_policy::GrantTarget::Space(_) => (None, None),
         rtk_policy::GrantTarget::Thread(_, thread) => (Some(thread), None),
         rtk_policy::GrantTarget::Operation { op, .. } => (None, Some(op)),
         rtk_policy::GrantTarget::OperationThread { thread, op, .. } => (Some(thread), Some(op)),
     };
-    rtk_api::dto::ScopedGrantView {
+    Some(rtk_api::dto::ScopedGrantView {
         right: grant.right,
         thread,
         operation,
         issued_at: grant.issued_at,
         expiry: grant.expiry,
         authority_generation: grant.authority_generation,
-    }
+    })
 }
 
 async fn role_write(
@@ -903,6 +1046,17 @@ fn stated(
     }
 }
 
+fn publication_pending(error: &rtk_sdk::SdkError) -> String {
+    let next = match error {
+        rtk_sdk::SdkError::PublisherNeeded =>
+            "A role editor’s or administrator’s device will update the broker when it next synchronizes.".to_owned(),
+        rtk_sdk::SdkError::AdministratorNeeded =>
+            "An administrator’s device must publish the looser wake limits.".to_owned(),
+        _ => format!("Broker update unconfirmed ({}). An authorized device will retry on synchronization.", error.outcome()),
+    };
+    format!("The space accepted the change. Devices apply it as they receive it. {next}")
+}
+
 /// Wait for `queued`, a change of `space`'s authority, to be sequenced, and bring the rights the
 /// sequencer enforces in line with it (PRD §11.3). Offline, or where this member may not align
 /// them, the next maintenance round of a member that may does.
@@ -915,7 +1069,14 @@ pub(super) async fn change_answer(
     space: rtk_types::SpaceId,
     queued: rtk_sdk::OutboxId,
 ) -> Result<Value> {
-    let Ok(client) = endpoint.sequencer().await else {
+    // Unlike a role edit, a revocation takes effect here in the transaction
+    // that queues publication, even when the broker never accepts it.
+    let revoked = operation == OperationId::GrantRevoke;
+    const LOCAL: &str = "Revoked on this device. Publication to the space is unconfirmed.";
+    let Ok(client) = endpoint.sequencer_for(space).await else {
+        if revoked {
+            return waiting(operation, LOCAL);
+        }
         return waiting(
             operation,
             "Not sent yet: there is no connection to the broker. It goes out when there is one, and nothing has changed until then.",
@@ -926,15 +1087,31 @@ pub(super) async fn change_answer(
     let stands = endpoint.endpoint().outbox_status(queued).await;
     match (sent, stands.map_err(domain)?) {
         (_, rtk_sdk::OutboxStatus::Accepted { seq }) => {
-            let _ = endpoint
+            if let Err(error) = endpoint
                 .endpoint()
                 .align_broker_rights(&client, space)
-                .await;
+                .await
+            {
+                return waiting(operation, &publication_pending(&error));
+            }
             waiting(
                 operation,
                 &format!("In effect since position {} of the space.", seq.0),
             )
         }
+        (_, rtk_sdk::OutboxStatus::Failed(outcome)) if revoked => {
+            let reason = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                LOCAL
+            } else {
+                "Revoked on this device. Publication to the space failed."
+            };
+            crate::api::reported(operation, outcome, None, Some(reason))
+        }
+        (_, rtk_sdk::OutboxStatus::Held(outcome)) if revoked => waiting(
+            operation,
+            &format!("Revoked on this device. Publication to the space is waiting for {outcome}."),
+        ),
+        (_, rtk_sdk::OutboxStatus::Queued) if revoked => waiting(operation, LOCAL),
         (_, rtk_sdk::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
             crate::api::reported(operation, outcome, None, Some(UNCONFIRMED))
         }
@@ -1118,18 +1295,25 @@ async fn join(
     context: &Arc<DispatchContext>,
     input: rtk_api::dto::JoinRequest,
 ) -> Result<Value> {
-    let space = match (input.space, input.link) {
-        (Some(space), None) => space,
-        (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
+    let (space, handle_key) = match (input.space, input.link) {
+        (Some(space), None) => (space, None),
+        (None, Some(link)) if input.introduction.is_none() => {
             let agreed = input.accept_disclosure;
-            let joined = super::link::join(link, agreed, endpoint, context).await?;
-            return crate::api::completed(
-                OperationId::Join,
-                rtk_api::dto::JoinView {
-                    next_step: joined.next_step(),
-                    ..join_view(joined.progress, Some(joined.redemption))
-                },
-            );
+            if let Some(handle) = super::link::handle(&link, agreed, endpoint, context).await? {
+                (handle.space, Some(handle.key))
+            } else {
+                if !input.note.is_empty() {
+                    return Err(Error::malformed("a guest ticket takes no join note"));
+                }
+                let joined = super::link::join(link, agreed, endpoint, context).await?;
+                return crate::api::completed(
+                    OperationId::Join,
+                    rtk_api::dto::JoinView {
+                        next_step: joined.next_step(),
+                        ..join_view(joined.progress, Some(joined.redemption))
+                    },
+                );
+            }
         }
         _ => {
             return Err(Error::malformed(
@@ -1153,6 +1337,26 @@ async fn join(
             ),
             _ => domain(error),
         })?;
+    if let Some(expected) = handle_key {
+        if expected != key.public {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "handle key differs from the verified space card",
+                space
+            );
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "admission key changed",
+            ));
+        }
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Admission,
+            "verified handle against signed space card",
+            space
+        );
+    }
     // The request introduces this principal to an approver that may never have met it.
     if let Some(kt) = &kt {
         endpoint
@@ -1250,6 +1454,7 @@ fn join_request_view(request: rtk_sdk::JoinRequestInfo) -> rtk_api::dto::JoinReq
             })
             .collect(),
         untrusted_note: request.note,
+        trust_floor: request.trust_floor.into(),
         expires: request.expires,
         approved: request.approved,
         approved_by: request
@@ -1346,10 +1551,7 @@ async fn accept_invitation(
         .find(|item| item.proposal == proposal)
         .ok_or_else(|| Error::refused(Outcome::NotFound, "airlock"))?
         .space;
-    let channel = match confirmation.statement.channel {
-        rtk_proto::CeremonyChannel::SharedShell => format!(" {}", crate::ceremony::SHARED_LABEL),
-        _ => String::new(),
-    };
+    let channel = crate::ceremony::label(endpoint, &confirmation.statement).await?;
     if confirmation.statement.decision == rtk_proto::CeremonyDecision::Decline {
         sdk.decline_invitation(space, proposal)
             .await
@@ -1434,18 +1636,20 @@ pub(super) async fn andons(
     Ok(andon_views(endpoint.andons(space).await.map_err(domain)?))
 }
 
+fn andon_scope(scope: rtk_sdk::AndonScope) -> rtk_api::dto::AndonScope {
+    match scope {
+        rtk_sdk::AndonScope::Space => rtk_api::dto::AndonScope::Space,
+        rtk_sdk::AndonScope::Principal(principal) => rtk_api::dto::AndonScope::Principal(principal),
+    }
+}
+
 pub(super) fn andon_views(
     andons: Vec<(rtk_sdk::AndonScope, rtk_sdk::Andon)>,
 ) -> Vec<rtk_api::dto::AndonView> {
     andons
         .into_iter()
         .map(|(scope, andon)| rtk_api::dto::AndonView {
-            scope: match scope {
-                rtk_sdk::AndonScope::Space => rtk_proto::AndonScope::Space,
-                rtk_sdk::AndonScope::Principal(principal) => {
-                    rtk_proto::AndonScope::Principal(principal)
-                }
-            },
+            scope: andon_scope(scope),
             pause_dispatch: andon.pause_dispatch,
             stop_execution: andon.stop_execution,
         })

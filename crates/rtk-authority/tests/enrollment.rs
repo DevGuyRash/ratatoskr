@@ -331,7 +331,7 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             rendered: rendered_digest(&proposal, &decision.render().unwrap()).unwrap(),
             channel: CeremonyChannel::SeparateDevice,
             device: human.certificate.statement.device,
-            confirmed_at: f.clock.now(),
+            confirmed_at: f.clock.now().saturating_add(DurationMs::from_millis(500)),
         },
         &human_key,
     )
@@ -339,7 +339,10 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     let signed = Signed::sign(decision.certificate.clone(), &human_key).unwrap();
     let future_confirmation = Signed::sign(
         CeremonyConfirmation {
-            confirmed_at: f.clock.now().saturating_add(DurationMs::from_millis(1)),
+            confirmed_at: f
+                .clock
+                .now()
+                .saturating_add(DurationMs::from_millis(60_001)),
             ..confirmation.statement.clone()
         },
         &human_key,

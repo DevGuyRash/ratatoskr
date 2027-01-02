@@ -2,7 +2,7 @@
 //! and its application is repaired before the restarted broker serves; a broken authority chain
 //! starts the broker fail-closed with cursor reads only; an incomplete evidence journal marks
 //! the open E2/E3 requests `outcome-unknown: evidence-gap` and refuses new attempts; an
-//! unavailable journal refuses E2/E3 at runtime and refuses a start. Crashes are real process
+//! unavailable journal refuses E2/E3 at runtime and starts with cursor reads only. Crashes are real process
 //! aborts at named failpoints. Every scenario runs on SQLite and on PostgreSQL.
 
 mod common;
@@ -46,8 +46,10 @@ on_both! {
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
-    an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
+    an_unavailable_journal_refuses_e2_e3_and_allows_cursor_reads => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
+    the_audit_log_goes_on_with_the_new_messages_of_a_restored_primary => audit_after_restore;
+    a_restored_primary_gets_the_members_of_its_spaces_back => members_after_restore;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
     a_log_restored_with_its_own_journal_is_not_served_as_the_current_one => kt_restored_locally;
@@ -246,6 +248,7 @@ async fn partner_marks(env: Env) {
     }
 
     let gap = GapResolution {
+        destination: None,
         space,
         request,
         attempt: Some(ack.attempt_id),
@@ -287,6 +290,7 @@ async fn partner_marks(env: Env) {
         time,
         next_attempt_epoch: None,
         ceremony: Some(Box::new(ReconciliationCeremony {
+            destination: None,
             posture: Some(vec![1].into()),
             created_at: time,
             expiry: proposal.expiry,
@@ -296,9 +300,55 @@ async fn partner_marks(env: Env) {
     };
     let broker = env.start(options()).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    // The same request and key cannot turn a decision about a discarded
+    // attempt into an ordinary resolution on a live broker.
+    let mut archived = resolution.clone();
+    let destination = rtk_types::SpaceId::from_bytes(random16());
+    let proof = archived.ceremony.as_mut().unwrap();
+    proof.destination = Some(destination);
+    let mut confirmation = proof.confirmation.statement.clone();
+    let review = GapResolution {
+        destination: Some(destination),
+        ..gap
+    };
+    confirmation.rendered =
+        rtk_proto::rendered_digest(&proposal, &review.render(proposal.id, proposal.expiry))
+            .unwrap();
+    proof.confirmation = Signed::sign(confirmation, &id.key).unwrap();
+    archived
+        .verify_ceremony(space, &id.key.verifying_key())
+        .unwrap();
+    let mut changed = archived.clone();
+    changed.attempt_id = rtk_types::AttemptId::from_bytes(random16());
+    assert!(
+        changed
+            .verify_ceremony(space, &id.key.verifying_key())
+            .is_err()
+    );
+    let event = EvidenceEvent::Reconciliation(Signed::sign(archived, &id.key).unwrap());
+    assert!(matches!(
+        open_or_refusal::<AttemptAck>(
+            &owner
+                .call(&AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None
+                })
+                .await
+        ),
+        Err(Outcome::PolicyDenied)
+    ));
     let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
-    let settled =
-        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();
+    let settled = open_or_refusal::<AttemptAck>(
+        &owner
+            .call(&AttemptAppend {
+                space,
+                event,
+                approvals_through: None,
+            })
+            .await,
+    )
+    .unwrap();
     assert_eq!(settled.position, 3);
     owner.close().await;
     broker.stop().await;
@@ -406,6 +456,19 @@ async fn closed_return(env: Env) {
     let evidence = env.journal_head(Db::Evidence, scope).await;
     let heads = witnessed_pair(&[authority], &[evidence], &log_key(7));
     filled(&env, &heads).await;
+    // This directory has no local return note. The record on the shared
+    // evidence store must stop even an inspection before ordinary startup.
+    let path = write_config(&env, &env.path("candidate"), "");
+    let mut candidate = rtk_broker::BrokerConfig::load(&path).unwrap();
+    candidate.state.successor = std::num::NonZeroU32::new(2);
+    let error = rtk_broker::succession_offer(&candidate, space)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("finish the partner return"),
+        "{error}"
+    );
     let pending = env.path("state/partner-recovery.rce");
     std::fs::write(&pending, rtk_codec::to_vec(&heads).unwrap()).unwrap();
     for _ in 0..2 {
@@ -548,12 +611,28 @@ async fn older_layout(env: Env) {
     let config = rtk_broker::BrokerConfig::load(&path).unwrap();
     let broker = rtk_broker::launch(&config, false).await.unwrap();
     broker.shutdown().await;
+    let destination = env.path("replacement");
+    let mut replacement =
+        rtk_broker::BrokerConfig::load(&write_config(&env, &destination, "")).unwrap();
+    replacement.state.successor = std::num::NonZeroU32::new(1);
     // An otherwise current primary can also carry an incompatible revision.
     for change in [
         "UPDATE rtk_primary_layout SET version=0",
         "DROP TABLE rtk_primary_layout",
     ] {
         env.execute(Db::Primary, change, &[]).await;
+        // The operator inspects the external primary before claiming its fresh directory.
+        let space = rtk_types::SpaceId::from_bytes([7; 16]);
+        let error = rtk_broker::succession_offer(&replacement, space)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(error.to_string().contains("development build"));
+        assert!(matches!(
+            rtk_broker::place::standing(&destination).unwrap(),
+            rtk_broker::place::Standing::Unclaimed
+        ));
         for restored in [false, true] {
             let error = rtk_broker::launch(&config, restored).await.err().unwrap();
             assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
@@ -720,6 +799,7 @@ async fn broken_authority_chain(env: Env) {
     let chunk = vec![3u8; 64];
     let blob = rtk_crypto::sha256(&chunk);
     let put = rtk_broker::blob::BlobPut {
+        cards: None,
         space,
         blob,
         index: 0,
@@ -737,7 +817,7 @@ async fn broken_authority_chain(env: Env) {
     policy.max_hops = 4;
     let reply = alice.call(&PolicyChange { space, policy }).await;
     let ack: AuthorityAck = open_or_refusal(&reply).unwrap();
-    assert_eq!(ack.position, 2);
+    assert_eq!(ack.position, 3, "after the creation and the commit");
     alice.close().await;
     bob.close().await;
     broker.stop().await;
@@ -838,6 +918,7 @@ async fn broken_authority_chain(env: Env) {
     unavailable(&bob.call(&revoke).await, "an authority event");
     unavailable(
         &bob.call(&rtk_broker::blob::BlobPut {
+            cards: None,
             space,
             blob: [4; 32],
             index: 0,
@@ -1007,6 +1088,7 @@ async fn keyed_lookup(env: Env) {
                 pending.remove(&record.request_id);
             }
             let result = AttemptAppend {
+                approvals_through: None,
                 space,
                 event: EvidenceEvent::Outcome(Signed::sign(record, &holder.key).unwrap()),
             };
@@ -1186,6 +1268,8 @@ fn spent(
         rtk_crypto::KeyClass::RecoverySigner,
     );
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: device.principal,
         new_key: next.verifying_key(),
@@ -1366,16 +1450,16 @@ async fn decided_removal(env: Env) {
         compromised_since: None,
         requested_at: now(),
     };
-    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+    let signed_until = |signer: &Identity, removed: &Identity, decision, channel, expiry| {
         let proposal = Proposal {
             id: rtk_types::ProposalId::from_bytes(random16()),
             class: CeremonyClass::DeviceLinking,
             principal,
             decision: Vec::new(),
             created_at: now(),
-            expiry: now(),
+            expiry,
         };
-        let shown = render_device_removal(principal, removed.device);
+        let shown = render_device_removal(principal, removed.device, expiry);
         let confirmation = CeremonyConfirmation {
             proposal: proposal.id,
             class: proposal.class,
@@ -1384,9 +1468,23 @@ async fn decided_removal(env: Env) {
             channel,
             // Whoever signs says that it is the device to be removed.
             device: phone.device,
-            confirmed_at: now(),
+            confirmed_at: now()
+                .checked_sub(rtk_types::DurationMs::from_mins(1))
+                .unwrap(),
         };
-        RemovalGround::Confirmed(Box::new(Signed::sign(confirmation, &signer.key).unwrap()))
+        RemovalGround::Confirmed {
+            confirmation: Box::new(Signed::sign(confirmation, &signer.key).unwrap()),
+            expiry,
+        }
+    };
+    let confirmed = |signer: &Identity, removed: &Identity, decision, channel| {
+        signed_until(
+            signer,
+            removed,
+            decision,
+            channel,
+            now().saturating_add(rtk_types::DurationMs::from_mins(5)),
+        )
     };
     let (yes, apart) = (CeremonyDecision::Confirm, CeremonyChannel::SeparateDevice);
     let mut stolen = Client::connect(broker.addr, &env.ca, &further).await;
@@ -1394,6 +1492,7 @@ async fn decided_removal(env: Env) {
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
     // Nor by journaling the removal itself, which revokes the device as well.
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.device,
         removed_at: now(),
@@ -1409,13 +1508,20 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
+    let expired = signed_until(&phone, &phone, yes, apart.clone(), now());
+    let mut extended = expired.clone();
+    if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
+        *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
+    }
     for ground in [
+        expired,
+        extended,
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
-        confirmed(&further, &phone, yes, apart),
-        confirmed(&phone, &further, yes, apart),
-        confirmed(&phone, &phone, CeremonyDecision::Decline, apart),
+        confirmed(&further, &phone, yes, apart.clone()),
+        confirmed(&phone, &further, yes, apart.clone()),
+        confirmed(&phone, &phone, CeremonyDecision::Decline, apart.clone()),
         confirmed(&phone, &phone, yes, CeremonyChannel::SharedShell),
     ] {
         let reply = stolen
@@ -1620,6 +1726,7 @@ async fn appealed(env: Env) {
     // The broker journals what the remover signed with the revocation, and takes it from nobody else.
     let decided = |signer: &rtk_crypto::SigningKey| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: founder.device,
             removed_at: now(),
@@ -1686,11 +1793,16 @@ async fn appealed(env: Env) {
     )
     .unwrap();
     let object = |device: &Identity, change| {
-        let veto = DeviceControllerVeto { principal, change };
+        let veto = DeviceControllerVeto {
+            signer: device.key.verifying_key(),
+            principal,
+            change,
+        };
         RecoveryAppeal::Object(Signed::sign(veto, &device.key).unwrap())
     };
     let remove = |device: &Identity, removed: &Identity| {
         let removal = DeviceSetRemoval {
+            ground: None,
             principal,
             device: removed.device,
             removed_at: now(),
@@ -1703,6 +1815,7 @@ async fn appealed(env: Env) {
     let digest = event.digest().unwrap();
     // What the recovered device itself journals against its recovery is no objection.
     let own = DeviceControllerVeto {
+        signer: thief.key.verifying_key(),
         principal,
         change: digest,
     };
@@ -1855,6 +1968,7 @@ async fn objects(
     )
     .unwrap();
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: by.key.verifying_key(),
         principal: by.principal,
         change: event.digest().unwrap(),
     };
@@ -2098,6 +2212,8 @@ async fn recovery_codes(env: Env) {
     let fresh = || env.org.device_of(other.principal);
     let (code, next) = (recovery_code(), recovery_code());
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: other.principal,
         new_key: next.verifying_key(),
@@ -2158,16 +2274,20 @@ async fn recovery_settled(env: Env) {
     let settled = recovery_code();
     let (principal, device) = (founder.principal, first.device);
     let consent = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device,
         removed_at: now(),
     };
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device,
         removed_at: now(),
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: settled.verifying_key(),
@@ -2249,6 +2369,7 @@ async fn unreadable(env: Env) {
     let stranger = env.org.identity();
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
     let veto = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: stranger.principal,
         change: [7; 32],
     };
@@ -2266,9 +2387,21 @@ async fn unreadable(env: Env) {
         assert_eq!(refused(&reply), Outcome::Malformed);
     }
     let own = rtk_identity::DeviceControllerVeto {
+        signer: founder.key.verifying_key(),
         principal: founder.principal,
         change: [7; 32],
     };
+    let invalid = rtk_proto::Signed::sign(own.clone(), &stranger.key).unwrap();
+    assert_eq!(
+        offered(
+            &env,
+            &mut session,
+            rtk_identity::IdentityRecord::DeviceVeto(invalid),
+            false
+        )
+        .await,
+        Err(Outcome::SignatureInvalid)
+    );
     let own = rtk_proto::Signed::sign(own, &founder.key).unwrap();
     let own = rtk_identity::IdentityRecord::DeviceVeto(own);
     offered(&env, &mut session, own, false).await.unwrap();
@@ -2364,6 +2497,7 @@ async fn recovered_twice(env: Env) {
     )
     .unwrap();
     let veto = DeviceControllerVeto {
+        signer: first.key.verifying_key(),
         principal,
         change: event.digest().unwrap(),
     };
@@ -2436,9 +2570,32 @@ async fn expelled(env: Env) {
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
+    // It listed itself. Nobody else could unlist it afterwards (§13.1).
+    let mut listed = Client::connect(broker.addr, &env.ca, &member).await;
+    let card = principal_card(&member, 1, rtk_types::WakeTier::B, "reviewer");
+    let reply = listed.call(&rtk_broker::wire::CardPublish { card }).await;
+    open_or_refusal::<rtk_broker::wire::CardAck>(&reply).unwrap();
+    listed.close().await;
+    let cards = async |broker: &TestBroker| {
+        let reply = Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/directory?q=reviewer", Vec::new(), &[])
+            .await;
+        rtk_codec::from_slice::<Vec<rtk_proto::Signed<rtk_proto::Card>>>(&reply.body)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(cards(&broker).await, 1);
+
     let decision = expel(member.principal, member.principal);
     let reply = session.call(&decision).await;
     let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert_eq!(cards(&broker).await, 0);
+    // Nobody takes an expelled principal off probation (§13.3).
+    let released = env.org.principal_status(member.principal, 1, false);
+    assert_eq!(
+        refused(&session.call(&released).await),
+        Outcome::PolicyDenied
+    );
     // The issuer goes away without submitting a second frame. The very entry
     // that barred the member must carry its signed expulsion.
     session.close().await;
@@ -2498,7 +2655,8 @@ async fn expelled(env: Env) {
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
-    // Expulsion also withdraws the listing. After a restart the certificate
+    assert_eq!(cards(&broker).await, 0);
+    // Expulsion also withdraws the device's log entry. After a restart the certificate
     // therefore fails admission before the separate revocation check.
     let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
     let current: KtCurrent = open_or_refusal(
@@ -2634,6 +2792,21 @@ async fn embedded_restore(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let (chunks, file) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"a file").unwrap();
+    let put = rtk_broker::blob::BlobPut {
+        cards: None,
+        space,
+        blob: file.ciphertext_hash,
+        index: 0,
+        chunk: chunks[0].clone(),
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&put).await).unwrap();
+    let seal = rtk_broker::blob::BlobSeal {
+        space,
+        blob: put.blob,
+        chunks: 1,
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&seal).await).unwrap();
     alice.close().await;
     bob.close().await;
     broker.stop().await;
@@ -2660,13 +2833,41 @@ async fn embedded_restore(env: Env) {
         requested_at: now(),
     };
     assert_eq!(refused(&alice.call(&revoke).await), gap);
+    // Nothing can be deleted here either. A message that has reached its end is held back, and what
+    // follows it goes on.
+    let short = altered_header(&alice.id, space, &Spec::text(), b"over soon", |header| {
+        header.burn_class.triggers =
+            rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                after: rtk_types::DurationMs::from_millis(500),
+            }]);
+    });
+    let short = message_with(short, space, 1, b"over soon");
+    open_or_refusal::<rtk_proto::SendAccepted>(&alice.call(&short).await).unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     resume(&mut bob, space, 0).await;
     let sent = send_text(&mut alice, space, 1, b"messages flow").await;
     let got = items_through(&mut bob, sent.annotation.statement.seq.0, WAIT).await;
+    assert!(
+        got.iter()
+            .all(|item| item.body() != Some(b"over soon".to_vec()))
+    );
     assert_eq!(
         got.last().and_then(Item::body),
         Some(b"messages flow".to_vec())
     );
+    // T-EMB-4. Files stay shut meanwhile, also to their uploader.
+    let get = rtk_broker::blob::BlobGet {
+        space,
+        blob: put.blob,
+        index: 0,
+    };
+    assert_eq!(refused(&alice.call(&get).await), gap);
+    assert_eq!(refused(&alice.call(&put).await), gap);
+    let delete = rtk_broker::blob::BlobDelete {
+        space,
+        blob: put.blob,
+    };
+    assert_eq!(refused(&alice.call(&delete).await), gap);
     // Delivery evidence flows with the messages (§5.1, §9.2), a burn claim among it.
     let receipts = [
         rtk_proto::ReceiptKind::DeliveredToEndpoint,
@@ -2718,6 +2919,134 @@ async fn restore_stays_open(env: Env) {
         let process = Process::spawn(&config, None, restored).await;
         assert_eq!(process.mode, "FailClosed", "started with {restored}");
         process.stop().await;
+    }
+}
+
+/// The audit log lies apart from the primary and is not put back with it (§9.3, §19). The restored
+/// primary gives new messages the numbers that lost ones had, and each of them is still recorded.
+async fn audit_after_restore(env: Env) {
+    use rtk_retention::audit::{AuditKind, AuditLog, AuditSubject};
+    let alice = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let space = create_space(&mut client).await;
+    let scope = Scope::Space(space);
+    let kept = send_text(&mut client, space, 0, b"in the backup").await;
+    broker.running.audit_records(scope).await.unwrap();
+    client.close().await;
+    broker.stop().await;
+    let older = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let mut lost = Vec::new();
+    for body in [b"lost one", b"lost two"] {
+        lost.push(send_text(&mut client, space, 0, body).await);
+    }
+    let recorded = broker.running.audit_records(scope).await.unwrap();
+    client.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&older, env.seed, Start::default(), None)
+        .await;
+    let mut client = Client::connect(broker.addr, &env.ca, &alice).await;
+    let new = send_text(&mut client, space, 0, b"after the restore").await;
+    assert_eq!(
+        new.annotation.statement.seq, lost[0].annotation.statement.seq,
+        "the restored primary gives the number again"
+    );
+    let records = broker.running.audit_records(scope).await.unwrap();
+    assert!(records.starts_with(&recorded), "nothing recorded changes");
+    let mut chain = AuditLog::new(scope);
+    let sent: Vec<_> = records
+        .into_iter()
+        .map(|record| chain.apply(&record, &broker.key).unwrap())
+        .filter_map(|event| match (event.kind, event.subject) {
+            (AuditKind::Sent, AuditSubject::Message(target)) => Some(target.seq),
+            _ => None,
+        })
+        .collect();
+    let seq = |accepted: &rtk_proto::SendAccepted| accepted.annotation.statement.seq;
+    // Once each, whether they are still there or not, and the new one behind them.
+    assert!(
+        sent.ends_with(&[seq(&kept), seq(&lost[0]), seq(&lost[1]), seq(&new)]),
+        "{sent:?}"
+    );
+    client.close().await;
+    broker.stop().await;
+}
+
+/// Two spaces from after the backup and before it. The new one comes back with its creator and the
+/// member it was given, who go on in it. A member who was removed from the old one stays removed,
+/// and the commit that did it leaves no gap (§19).
+async fn members_after_restore(env: Env) {
+    let [owner_id, member_id, leaver_id] = [(); 3].map(|()| env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+    let (old, _) = space_with(&mut owner, &mut [&mut member, &mut leaver]).await;
+    let kept = send_text(&mut leaver, old, 1, b"in the backup").await;
+    for client in [owner, member, leaver] {
+        client.close().await;
+    }
+    broker.stop().await;
+    let older = older_primary(&env).await;
+
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+    let removal = commit(&owner_id, old, 1, Generation(1), &[], &[leaver_id.device]);
+    let removed: rtk_proto::SendAccepted = open_or_refusal(&owner.call(&removal).await).unwrap();
+    let late = |body| message(&leaver_id, old, 1, &Spec::text(), body);
+    let refusal = refused(&leaver.call(&late(b"after the removal")).await);
+    let (new, added) = space_with(&mut owner, &mut [&mut member]).await;
+    for client in [owner, member, leaver] {
+        client.close().await;
+    }
+    broker.stop().await;
+
+    // The second start finds what the first one stored.
+    let mut expected = removed.annotation.statement.seq.0;
+    assert_eq!(expected, kept.annotation.statement.seq.0 + 1);
+    for start in 0..2_u64 {
+        let broker = env
+            .start_with(&older, env.seed, Start::default(), None)
+            .await;
+        assert_eq!(broker.mode, ServingMode::Serving);
+        assert_eq!(broker.report.failures, []);
+        assert_eq!(broker.report.closed_spaces, []);
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+        let mut leaver = Client::connect(broker.addr, &env.ca, &leaver_id).await;
+        assert_eq!(
+            refused(&leaver.call(&late(b"after the restore")).await),
+            refusal
+        );
+        let reply = owner.call(&removal).await;
+        let again: rtk_proto::SendAccepted = open_or_refusal(&reply).unwrap();
+        assert!(again.deduplicated, "the commit is in the log");
+        assert_eq!(again.annotation.statement, removed.annotation.statement);
+
+        resume(&mut member, new, 0).await;
+        let welcome = items_through(&mut member, added, WAIT).await;
+        assert!(
+            matches!(welcome.first(), Some(Item::Welcome(_))),
+            "{welcome:?}"
+        );
+        for from in [&mut owner, &mut member] {
+            let sent = send_text(from, new, 1, b"goes on").await;
+            assert!(sent.annotation.statement.seq.0 > added + 2 * start);
+        }
+        expected += 1;
+        let sent = send_text(&mut member, old, 2, b"goes on").await;
+        assert_eq!(sent.annotation.statement.seq.0, expected);
+        for client in [owner, member, leaver] {
+            client.close().await;
+        }
+        broker.stop().await;
     }
 }
 
@@ -3157,51 +3486,13 @@ async fn behind_witness(env: Env) {
     process.stop().await;
 }
 
-/// A broker whose journal store cannot be reached refuses to start; a running broker whose
+/// A broker whose journal store cannot be reached starts fail-closed; a running broker whose
 /// journal append fails refuses the E2/E3 attempt with `journal-unavailable` while ordinary
 /// messages continue (GATE-EVIDENCE-FAILCLOSED, AT-JNL-7).
 async fn journal_unavailable(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let text = std::fs::read_to_string(&config).unwrap();
-    let unreachable = match env.backend {
-        Backend::Sqlite => {
-            let missing = env.path("no-such-directory").join("authority.db");
-            let original = format!(
-                "path = \"{}\"",
-                env.path("authority.db")
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            );
-            text.replace(
-                &original,
-                &format!(
-                    "path = \"{}\"",
-                    missing.to_string_lossy().replace('\\', "/")
-                ),
-            )
-        }
-        Backend::Postgres => {
-            let pg = env.pg.as_ref().unwrap();
-            let original = pg.conninfo(&pg.authority);
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let dead = original.replace(
-                &format!("port={}", pg.cluster.primary().port()),
-                &format!("port={closed}"),
-            );
-            text.replace(&original, &dead)
-        }
-    };
-    assert_ne!(unreachable, text);
-    let broken = state.join("unreachable.toml");
-    std::fs::write(&broken, unreachable).unwrap();
-    let (status, _) = Process::refused(&broken).await;
-    assert!(!status.success(), "no start without the journal store");
-
     let process = Process::spawn(&config, Some("journal.before_append=error"), false).await;
     assert_eq!(process.mode, "Serving");
     let alice_id = env.org.identity();
@@ -3228,7 +3519,7 @@ async fn journal_unavailable(env: Env) {
     let mut alice = Client::connect(process.addr, &env.ca, &alice_id).await;
     let bob_id = env.org.identity();
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let request = request_and_claim(&mut bob, space, EffectClass::E2).await;
     alice.close().await;
     bob.close().await;
@@ -3257,6 +3548,86 @@ async fn journal_unavailable(env: Env) {
     alice.close().await;
     bob.close().await;
     process.stop().await;
+
+    // Keep the other journal available. Loss of evidence marks uncertain
+    // requests durably, so exercise that case last.
+    for journal in ["authority", "evidence"] {
+        let unreachable = match env.backend {
+            Backend::Sqlite => {
+                let missing = env.path("no-such-directory").join(format!("{journal}.db"));
+                let original = format!(
+                    "path = \"{}\"",
+                    env.path(&format!("{journal}.db"))
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                );
+                text.replace(
+                    &original,
+                    &format!(
+                        "path = \"{}\"",
+                        missing.to_string_lossy().replace('\\', "/")
+                    ),
+                )
+            }
+            Backend::Postgres => {
+                let pg = env.pg.as_ref().unwrap();
+                let original = pg.conninfo(if journal == "authority" {
+                    &pg.authority
+                } else {
+                    &pg.evidence
+                });
+                let closed = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let dead = original.replace(
+                    &format!("port={}", pg.cluster.primary().port()),
+                    &format!("port={closed}"),
+                );
+                text.replace(&original, &dead)
+            }
+        };
+        assert_ne!(unreachable, text);
+        let broken = state.join("unreachable.toml");
+        std::fs::write(&broken, unreachable).unwrap();
+
+        let process = Process::spawn(&broken, None, false).await;
+        assert_eq!(process.mode, "FailClosed");
+        let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+        let read = bob
+            .call(&CursorRead {
+                space,
+                after: Seq(added),
+                max: 1,
+            })
+            .await;
+        assert_eq!(
+            Item::from_frame(&read).and_then(|item| item.body()),
+            Some(b"request".to_vec())
+        );
+        let reply = bob
+            .call(&attempt(
+                &bob_id,
+                space,
+                request,
+                Generation(1),
+                EffectClass::E2,
+            ))
+            .await;
+        assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+        bob.close().await;
+        let marked =
+            process.lines.lock().unwrap().iter().any(|line| {
+                line.starts_with("evidence-gap") && line.contains(&request.to_string())
+            });
+        assert_eq!(
+            marked,
+            journal == "evidence",
+            "only missing evidence makes this request uncertain"
+        );
+        process.stop().await;
+    }
 }
 
 /// A server restored from a backup of its own disk knows nothing of a device removed since (§19).
@@ -3275,6 +3646,7 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     let chunk = b"sealed attachment".to_vec();
     let blob = rtk_crypto::sha256(&chunk);
     let put = rtk_broker::blob::BlobPut {
+        cards: None,
         space,
         blob,
         index: 0,
@@ -3292,9 +3664,18 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
         blob,
         index: 0,
     };
+    assert_eq!(refused(&phone.call(&fetch).await), Outcome::NotFound);
+    let mut send = message(&owner_id, space, 1, &Spec::text(), b"stored for the phone");
+    attach(&mut owner, &mut send, &[(blob, None)], now()).await;
+    let accepted = open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&send).await).unwrap();
+    let fetch = read_for(
+        &mut phone,
+        accepted.annotation.statement.message_ref(),
+        blob,
+    )
+    .await;
     let fetched: rtk_broker::blob::BlobChunk = open_or_refusal(&phone.call(&fetch).await).unwrap();
     assert_eq!(fetched.chunk, chunk);
-    send_text(&mut owner, space, 1, b"stored for the phone").await;
     owner.close().await;
     phone.close().await;
     broker.stop().await;
@@ -3403,6 +3784,8 @@ async fn reversed_changes(env: Env) {
     journaled(&env, &mut session, record).await;
     let change = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey| {
         let rotation = rtk_identity::RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: founder.principal,
             old_key: Some(from.verifying_key()),
@@ -3538,6 +3921,8 @@ async fn recorded_codes(env: Env) {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding};
     use rtk_proto::Signed;
     let broker = env.start(Start::default()).await;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(broker.running.trace_decisions(trace.clone()));
     let founder = env.org.identity();
     let principal = founder.principal;
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
@@ -3646,6 +4031,8 @@ async fn recorded_codes(env: Env) {
         .unwrap();
     // This correctly signed rotation predates the change that brought its signer.
     let rotation = rtk_identity::RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(next.verifying_key()),
@@ -3673,6 +4060,22 @@ async fn recorded_codes(env: Env) {
     let (_, at) = journaled(&env, &mut session, record).await;
     assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
     assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
+    // §15.4. Either store gave the server the same journal that decides it again.
+    let limits = rtk_codec::Limits {
+        max_size: rtk_proto::MAX_FRAME_LEN,
+        max_depth: 48,
+        max_seq_len: 65_536,
+    };
+    let mut decided = std::collections::BTreeSet::new();
+    for record in trace.take() {
+        if record.machine == rtk_broker::identity_trace::MACHINE {
+            let again = rtk_broker::identity_trace::replay(&record.input, limits, record.at);
+            assert_eq!(again.unwrap(), record.decision);
+            decided.insert(record.decision);
+        }
+    }
+    // Before the first recovery, after it and after the second.
+    assert!(decided.len() >= 3, "{}", decided.len());
 }
 
 /// §4.6. A device listed by the authority before this journal has a key
@@ -3879,6 +4282,43 @@ async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
     broker.stop().await;
     server.abort();
     let _ = server.await;
+}
+
+/// §5.1. Replace the files in place without using the broker's restore command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn succession_checks_personal_progress_even_under_a_standalone_config() {
+    use rtk_broker::place::{self, Copied, Standing};
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let dir = env.path("personal/broker");
+    let path = write_config(&env, &dir, "");
+    let mut config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    config.state.embedded = true;
+    config.state.progress_dir = Some(env.dir.path().to_owned());
+    let first = rtk_broker::launch(&config, false).await.unwrap();
+    first.shutdown().await;
+    let primary = env.path(&Stores::main(&env).primary);
+    let backup = std::fs::read(&primary).unwrap();
+    let second = rtk_broker::launch(&config, false).await.unwrap();
+    let mut alice = Client::connect(second.local_addr, &env.ca, &env.org.identity()).await;
+    let mut bob = Client::connect(second.local_addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    alice.close().await;
+    second.shutdown().await;
+    std::fs::write(primary, backup).unwrap();
+    // The location alone says that these files belong here.
+    place::claim(&dir, &dir.canonicalize().unwrap()).unwrap();
+    assert_eq!(place::standing(&dir).unwrap(), Standing::Here);
+    config.state.embedded = false;
+    config.state.successor = std::num::NonZeroU32::new(2);
+    assert!(matches!(
+        rtk_broker::succession_offer(&config, space).await,
+        Err(rtk_broker::BrokerError::Refused(Outcome::Fenced))
+    ));
+    assert_eq!(
+        place::standing(&dir).unwrap(),
+        Standing::Copy(Copied::Declared)
+    );
 }
 
 /// §5.1. Replace the files in place without using the broker's restore command.
@@ -4153,9 +4593,10 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
         &format!("[state]\nprogress_dir = {:?}", counters),
     );
     std::fs::write(&config, text).unwrap();
+    let logs = env.path("broker-logs");
     let run = || {
         std::process::Command::new(env!("CARGO_BIN_EXE_rtk-broker"))
-            .env("RUST_LOG", "warn")
+            .env("RTK_LOG_DIRECTORY", &logs)
             .arg("--parent-stdin")
             .arg(&config)
             .output()
@@ -4206,7 +4647,12 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
     let again = run();
     assert!(
         again.status.success()
-            && String::from_utf8_lossy(&again.stderr).contains("Cannot check for rollback"),
+            && rtk_crypto::log::read(rtk_crypto::log::PRIVATE, &logs, Default::default())
+                .unwrap()
+                .iter()
+                .any(
+                    |row| row["file"] == "crates/rtk-broker/src/place.rs" && row["level"] == "warn"
+                ),
         "{again:?}"
     );
 }
@@ -4214,3 +4660,143 @@ async fn a_personal_counter_can_survive_a_home_restore_and_warns_if_missing() {
 #[cfg(target_os = "linux")]
 #[path = "support/personal.rs"]
 mod personal_starts;
+
+/// PRD §22.2: the record of a deployment describes the server it runs on as it runs now, and holds
+/// no credential.
+#[tokio::test]
+async fn a_deployment_describes_the_postgresql_server_it_runs_on() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let config = write_config(&env, &env.path("broker"), "");
+    let config = rtk_broker::BrokerConfig::load(&config).unwrap();
+    let admin = env.pg.as_ref().unwrap().cluster.connect("postgres").await;
+    admin
+        .batch_execute("ALTER SYSTEM SET archive_command = 'copy --password=marker'")
+        .await
+        .unwrap();
+    for limit in ["7MB", "9MB"] {
+        admin
+            .batch_execute(&format!("ALTER SYSTEM SET work_mem = '{limit}'"))
+            .await
+            .unwrap();
+        admin
+            .batch_execute("SELECT pg_reload_conf()")
+            .await
+            .unwrap();
+        let kib = limit.trim_end_matches("MB").parse::<u32>().unwrap() * 1024;
+        // The server takes a new configuration when it gets to it.
+        let servers = tokio::time::timeout(WAIT, async {
+            loop {
+                let servers = config.describe_postgres().await.unwrap();
+                if servers
+                    .iter()
+                    .all(|found| found.server.settings["work_mem"] == kib.to_string())
+                {
+                    break servers;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the record follows the server's settings");
+        let uses = servers
+            .iter()
+            .flat_map(|found| found.used_for.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            uses,
+            ["journal.authority", "journal.evidence", "store"].into()
+        );
+        let said: String = admin
+            .query_one("SELECT current_setting('server_version')", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(servers.iter().all(|found| found.server.version == said));
+        assert!(!format!("{servers:?}").contains("marker"));
+    }
+}
+
+#[test]
+fn one_request_can_prove_its_attempts_across_signed_work_pages() {
+    use rtk_broker::succession::fresh::{OriginalAttempt, Work, WorkProgress};
+    use rtk_types::{AttemptId, DeviceId, EffectId, RequestId, SpaceId};
+    let request = RequestId::from_bytes(random16());
+    let effect = EffectId::from_bytes([4; 32]);
+    let attempts: Vec<_> = (0..257_u128)
+        .map(|id| OriginalAttempt {
+            request,
+            effect,
+            attempt: AttemptId::from_bytes(id.to_be_bytes()),
+            class: EffectClass::E2,
+            executor: DeviceId::from_bytes([3; 16]),
+            claim_generation: Generation(2),
+            digest: [9; 32],
+            epoch: 0,
+            recorded: None,
+            resolution: None,
+        })
+        .collect();
+    let required: Vec<_> = attempts.iter().map(|a| a.attempt).collect();
+    let work = Work {
+        unrecorded: false,
+        home: None,
+        page: None,
+        part: None,
+        appointment: [1; 32],
+        head: rtk_proto::JournalHead::genesis(Scope::Space(SpaceId::from_bytes(random16()))),
+        attempts,
+    };
+    let pages = work.pages();
+    assert_eq!(pages.len(), 3);
+    let mut progress = WorkProgress::default();
+    assert!(
+        !progress
+            .include(&pages[0], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        progress
+            .include(&pages[2], request, effect, &required)
+            .is_err()
+    );
+    assert!(
+        !progress
+            .include(&pages[1], request, effect, &required)
+            .unwrap()
+    );
+    let mut resumed: WorkProgress =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&progress).unwrap()).unwrap();
+    assert!(
+        resumed
+            .include(&pages[2], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        resumed
+            .include(&pages[2], request, effect, &required)
+            .unwrap()
+    );
+    assert!(
+        resumed
+            .include(
+                &pages[2],
+                request,
+                effect,
+                &[AttemptId::from_bytes([9; 16])]
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn an_overfull_recovery_index_reports_the_limit_and_keeps_the_journals() {
+    use rtk_broker::succession::check_capacity;
+    use rtk_types::HasOutcome;
+    check_capacity("execution attempts", 65_536, 65_536).unwrap();
+    let error = check_capacity("execution attempts", 65_537, 65_536).unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Overloaded);
+    assert!(error.to_string().contains("65536 execution attempts"));
+    assert!(error.to_string().contains("Do not trim"));
+}

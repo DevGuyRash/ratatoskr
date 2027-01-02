@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCreateRequest {
+    /// As the receiving member, prepare a signed drop offer for this creator instead of publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub receive_for: Option<PrincipalId>,
+    /// As creator, name the receiver by its signed offer returned from receive_for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
     /// Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,12 +31,16 @@ pub struct LinkCreateRequest {
     pub level: LinkLevel,
     #[schemars(with = "Via<rtk_policy::LinkVerb>")]
     pub verb: rtk_policy::LinkVerb,
-    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
-    pub mode: rtk_policy::RetrievalMode,
+    /// Defaults to once for tickets and L3 views, repeatable otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_policy::RetrievalMode>>")]
+    pub mode: Option<rtk_policy::RetrievalMode>,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub expiry: Timestamp,
+    /// Omission selects the deployment lifetime for this level or ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expiry: Option<Timestamp>,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Option<Via<PrincipalId>>")]
@@ -140,6 +151,15 @@ pub struct LinkRequest {
     pub link: LinkId,
 }
 
+/// A fixed snapshot. Report how many messages were withheld without identifying them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LinkSnapshotView {
+    pub items: Vec<super::MessageView>,
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub skipped: usize,
+}
+
 /// Open by public ID with an existing local grant reference, never a credential in a URL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -182,6 +202,15 @@ pub struct LinkPostRequest {
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
+    /// A prepared receiver has a signed offer and no URL. Give this to the named creator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
+    /// Who can open this link and where protection ends (§13.4–8).
+    #[serde(default)]
+    pub sharing_notice: String,
+    /// Messages omitted because their authors restricted derivatives.
+    #[serde(default)]
+    pub skipped: usize,
     /// The creator's private handoff of the shareable URL with its key fragment, available
     /// only in the caller's own staging namespace and only in the reply to the creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -315,6 +344,7 @@ pub enum SecretInputSource {
     Stdin,
     Terminal,
     File,
+    Custodian,
 }
 
 impl SecretInputSource {
@@ -340,6 +370,11 @@ pub struct SecretPutRequest {
     /// it never passes through the endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exchange: Option<SecretExchangeInput>,
+    /// With `origin: exchange`, the key the custodian has a cloud provider issue the new token
+    /// with (§7.11 "exchange"). Nothing is uploaded, so `value_len` is 0. A person confirms each
+    /// token on their separate device: the provider can neither list nor revoke it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint: Option<SecretMintInput>,
     /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
     /// next policy generation, and custodians use the newest generation they hold. Use counts
     /// start afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one
@@ -364,6 +399,16 @@ pub struct SecretExchangeInput {
     /// without an answer"). The daemon then settles such an exchange by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
+}
+
+/// The key a cloud provider's token is issued with. Its policy names the issuer, the account and the
+/// scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMintInput {
+    /// A secret of the caller in the same space, with the use `bound:assertion-exchange:exchange`.
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub key: SecretHandleId,
 }
 
 /// What `generate` creates inside the custodian (§7.11 "generate").
@@ -421,6 +466,16 @@ pub enum SecretPutResult {
     Handoff(SecretIngestPlan),
     /// A generated secret, sealed in custody and published to its space.
     Created(SecretCreated),
+    /// Waiting for local entry at the remote custodian. No value has been received.
+    Remote {
+        #[schemars(with = "Via<RequestId>")]
+        entry: RequestId,
+        #[schemars(with = "Via<ProposalId>")]
+        proposal: ProposalId,
+        #[schemars(with = "Via<Timestamp>")]
+        expires: Timestamp,
+        next: String,
+    },
 }
 
 /// A secret the custodian generated at `secret.put`: only its handle and public part leave
@@ -620,8 +675,11 @@ pub struct WebhookRegisterRequest {
     pub selector: Option<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expiry: Option<Timestamp>,
+    #[serde(default)]
     pub scope: ExternalEffectScope,
+    #[serde(default)]
     pub stance: WebhookStance,
+    #[serde(default)]
     pub signing: WebhookSigning,
     /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
     /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
@@ -690,6 +748,21 @@ pub struct IngestProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<WebhookPublicKey>,
     pub domain: String,
+    /// The profile that another Ratatoskr deployment published for its egress webhook, for a Standard
+    /// Webhooks sender. With it an event older than those this endpoint remembers is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<WebhookSenderProfile>,
+}
+
+/// How a deployment signs, identifies and repeats its events, signed by the endpoint that sends
+/// them (§17.3, §25 E4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookSenderProfile {
+    /// The signed profile as unpadded base64url.
+    pub signed: String,
+    /// The key it is signed with. Whoever gave you the profile vouches for it.
+    pub signer: WebhookPublicKey,
 }
 
 /// Metadata a registrant can add to its pings (§17.3 "Ping webhook").
@@ -708,6 +781,9 @@ pub struct WebhookView {
     /// Earlier attempts that may also have reached the sink, from this receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_possible_duplicates: Option<u64>,
+    /// Possible extra deliveries by webhook-id in recent successful egress history.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub possible_duplicates: std::collections::BTreeMap<String, u64>,
     /// The ping registrant's latest broker-signed sink acceptance (§9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,
@@ -732,6 +808,10 @@ pub struct WebhookView {
     /// those a rotation is retiring. For an ingest registration, the provider keys it accepts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signing_keys: Vec<WebhookPublicKey>,
+    /// For the sink of an egress webhook that is itself a Ratatoskr deployment: what its ingest
+    /// registration takes as `sender`. Absent where the events are encrypted to the sink's key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_profile: Option<WebhookSenderProfile>,
     /// A secret the broker made for the other side to hold: a `compat-hmac` ping's sink, or the
     /// provider of a host-terminated ingest. Both sides can forge with it. It is shown here once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -797,17 +877,21 @@ pub struct BridgeAttachRequest {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub platform: Platform,
-    #[schemars(with = "Via<rtk_proto::BridgeMode>")]
-    pub mode: rtk_proto::BridgeMode,
+    /// Without it, mail to a person whose OpenPGP or S/MIME key is bound is relay-sealed, and
+    /// everything else is mirrored (PRD §17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_proto::BridgeMode>>")]
+    pub mode: Option<rtk_proto::BridgeMode>,
     pub operator: String,
     pub infrastructure: String,
     #[schemars(with = "Via<E3Stance>")]
     pub stance: E3Stance,
     #[schemars(with = "Option<Via<ProposalId>>")]
     pub approval: Option<ProposalId>,
-    /// For relay-sealed mail, the caller's armored OpenPGP certificate. The bridge encrypts only
-    /// to the key the caller's live mail-encryption binding names in it (PRD §4.11, §17.6). It
-    /// needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
+    /// For relay-sealed mail, the caller's armored OpenPGP certificate, or their S/MIME one as
+    /// PEM. The bridge encrypts only to the key the caller's live mail-encryption binding names in
+    /// it (PRD §4.11, §17.6). An S/MIME key is one on P-256, P-384 or P-521 for key agreement, or
+    /// an RSA one of at least 3072 bits for key encipherment. An OpenPGP certificate needs an X25519 (Curve25519) encryption subkey, or an RSA one of at least 3072 bits; with
     /// only NIST-curve, X448 or smaller RSA subkeys the answer is `policy-denied`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 1048576))]
@@ -980,12 +1064,18 @@ pub struct GatewayRequest {
 /// Public gateway declaration and delegates, never their credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GatewayView {
+    /// Native service process only. This supplies no agent execution class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub operator: String,
     pub infrastructure: String,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub delegates: Vec<PrincipalId>,
+    /// Each of those delegates: its scope, how it proves itself and what its tool was examined for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<DelegateView>,
     /// Whose messages the delegates cannot read, for each space where that is so (§12.9).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub closed: Vec<GatewayClosedAuthors>,
@@ -1017,11 +1107,28 @@ pub struct GatewayInstallView {
 
 /// The hosted assistants whose tools are classified by examination (§25 A1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum HostedAssistant {
     Grokbot,
     Muse,
     Dots,
+    ClaudeConnector,
+    ChatgptConnector,
+    OpenapiActions,
+    N8nHttp,
+}
+
+/// What a gateway delegate proves about itself with each request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GatewayDelegateProof {
+    /// Whether it signs every request with its own key. If not, its credential is a bearer:
+    /// whoever holds a copy is this delegate.
+    pub signs_requests: bool,
+    /// The hosted tool it was registered for. Null: no named tool, and nothing examined.
+    pub tool: Option<HostedAssistant>,
+    /// The reach that tool was shown to have and the day, or that nothing was shown, or that the
+    /// examination has lapsed.
+    pub examined: String,
 }
 
 /// Record a dated examination of a hosted assistant at the running gateway.
@@ -1131,6 +1238,8 @@ pub enum DelegateState {
     Revoked,
     /// The daemon that served it stopped.
     DaemonStopped,
+    /// Work was stopped in its space, and the daemon ended its program (§14.5).
+    WorkStopped,
 }
 
 /// A delegate's scope and state. Its credential is never here: only where to find it.
@@ -1162,6 +1271,10 @@ pub struct DelegateView {
     pub isolation: String,
     /// Why the delegate is D2 although a program was given.
     pub isolation_unavailable: Option<String>,
+    /// For `GD`: what whoever acts as this delegate has to show, and what its tool was examined
+    /// for. The operator grants by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<GatewayDelegateProof>,
     /// How a program the daemon started ended, and the end of what it printed.
     pub exit: Option<i32>,
     pub output: Option<String>,
@@ -1193,7 +1306,12 @@ pub struct CallStartRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<ThreadId>")]
     pub thread: ThreadId,
-    pub hidden_speaking: bool,
+    /// `true` hides from the forwarder who speaks: everybody sends without a pause and receives
+    /// every voice. `false` shows it and saves bandwidth, where an administrator chose that for the
+    /// space with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one
+    /// it is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_speaking: Option<bool>,
     /// The wake the announcement asks for (§11.1); the caller's wake rights and each recipient's
     /// own policy decide what is granted.
     #[serde(default)]
@@ -1245,10 +1363,18 @@ pub struct CallView {
     #[schemars(with = "Via<DeviceId>")]
     pub starter: DeviceId,
     /// Who runs the forwarder if the starter's daemon does not, by the starter's word. They see
-    /// which devices join, their network addresses and when they send, and hear nothing.
+    /// which devices join, their network addresses and packet sizes and times, including visible video.
     pub forwarded_by: Option<String>,
+    /// What the outside forwarder signs about packet metadata. Its promise is advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarder_logging: Option<String>,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
+    /// This device's own entry among `participants`, while it takes part. It is not the device's number
+    /// where somebody else in the space had that number first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub own: Option<DeviceId>,
     /// Participants that muted themselves or were muted.
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub muted: Vec<DeviceId>,
@@ -1340,18 +1466,20 @@ pub enum WebhookKind {
     Egress,
     Ingest,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExternalEffectScope {
     Notify,
     Page,
     Deploy,
     Billing,
+    #[default]
     Unknown,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum WebhookSigning {
+    #[default]
     Ed25519,
     CompatHmac,
 }
@@ -1375,9 +1503,10 @@ pub enum DigestCadence {
     Hourly,
     Daily,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "class", rename_all = "kebab-case")]
 pub enum WebhookStance {
+    #[default]
     E3AtMostOnce,
     DuplicateTolerant,
     E2 {

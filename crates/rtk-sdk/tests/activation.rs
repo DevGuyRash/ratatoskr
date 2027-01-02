@@ -120,6 +120,10 @@ impl Pair {
 
     /// Alice asks Bob to do something, with a wake.
     async fn asks(&self) -> (RequestId, MessageRef) {
+        self.asks_under(None).await
+    }
+
+    async fn asks_under(&self, parent: Option<RequestId>) -> (RequestId, MessageRef) {
         let alice = &self.alice.endpoint;
         let capability = alice
             .grant_capability(
@@ -138,7 +142,7 @@ impl Pair {
                 args: Vec::new(),
                 capability,
                 deadline: self.pki.now().saturating_add(DurationMs::from_hours(2)),
-                parent: None,
+                parent,
                 audience: Audience::ThreadSubscribers,
                 wake: WakeLevel::Normal,
                 wake_targets: [self.bob.principal].into(),
@@ -593,6 +597,7 @@ async fn restart_erases_only_the_last_view_and_its_report_opening() {
             false,
             DurationMs::from_mins(30),
             t.pki.now().saturating_add(DurationMs::from_hours(1)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -880,6 +885,22 @@ async fn a_wake_that_joined_a_refused_message_is_due() {
     t.close().await;
 }
 
+/// An organization limits how its agents are woken, whatever a controller allowed (PRD §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_ceiling_holds_for_every_wake() {
+    let t = Pair::new(9196).await;
+    let bob = &t.bob.endpoint;
+    let first = t.wakes("first").await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [first]);
+    let mut policy = bob.agent_policy().await.unwrap().unwrap_or_default();
+    policy.wake_ceiling = Some(WakeLevel::None);
+    bob.set_agent_policy(policy).await.unwrap();
+    let after = t.wakes("after").await;
+    assert!(bob.take_wakes(16).await.unwrap().is_empty());
+    assert_eq!(t.state(after).await, InboxState::InboxOnly);
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stored_join_cannot_start_a_wake_after_withdrawal() {
     let t = Pair::new(9194).await;
@@ -1025,6 +1046,55 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     assert!(!acknowledged(after).await);
     assert!(!acknowledged(early).await);
     assert!(acknowledged(again).await);
+    t.close().await;
+}
+
+/// §3.9, §9.2: the answer about wakes rests on what recipients report. One that reports a dispatch
+/// from before its validation fails it, and one that never reported the validation leaves it open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reported_dispatch_before_its_validation_fails_the_answer() {
+    let t = Pair::new(9195).await;
+    let alice = &t.alice.endpoint;
+    let key = rtk_crypto::KeyStore::signing_key(&*t.bob.keystore, rtk_sdk::DEVICE_KEY);
+    let key = key.unwrap().unwrap();
+    let signed = |kind, message, at| {
+        let subject = ReceiptSubject::Message(message);
+        let receipt = Receipt::new(kind, subject, Issuer::Device(t.bob.device), at);
+        Signed::sign(receipt.unwrap(), &key).unwrap()
+    };
+    let answer = async || {
+        let checked = alice.checked_conditions(t.space).await.unwrap();
+        let wake = checked.view("wake", None).unwrap();
+        wake.states()[rtk_labels::basis::VALIDATED_FIRST]
+    };
+    // Bob's own endpoint reports each validation, and it dispatches nothing here.
+    let first = t.sends(t.text("first", WakeLevel::None)).await;
+    let second = t.sends(t.text("second", WakeLevel::None)).await;
+    let validated = async |message| {
+        let receipts = alice.receipts(message).await.unwrap();
+        let found = receipts
+            .iter()
+            .find(|receipt| receipt.kind() == ReceiptKind::Validated);
+        found.map(|receipt| receipt.observed_at())
+    };
+    for message in [first, second] {
+        eventually(alice, || async { validated(message).await.is_some() }).await;
+    }
+    assert_eq!(answer().await, None);
+
+    t.clock.advance(DurationMs::from_secs(2));
+    let after = signed(ReceiptKind::DispatchAttempted, first, t.clock.now());
+    t.broker.hand_receipts(t.alice.device, vec![after]).await;
+    eventually(alice, || async { answer().await == Some(true) }).await;
+
+    let before = validated(second).await.unwrap().as_millis() - 1;
+    let before = signed(
+        ReceiptKind::DispatchAttempted,
+        second,
+        rtk_types::Timestamp::from_millis(before),
+    );
+    t.broker.hand_receipts(t.alice.device, vec![before]).await;
+    eventually(alice, || async { answer().await == Some(false) }).await;
     t.close().await;
 }
 
@@ -1345,6 +1415,11 @@ async fn private_request_watch_counts_a_sequenced_claim() {
         wake: WakeLevel::Normal,
         text: "claimed".into(),
     };
+    let children = rtk_sdk::QuorumWakeSpec {
+        id: RequestId::from_bytes([9; 16]),
+        target: rtk_sdk::QuorumTarget::Children(request),
+        ..watch.clone()
+    };
     let pending = t
         .alice
         .endpoint
@@ -1365,5 +1440,172 @@ async fn private_request_watch_counts_a_sequenced_claim() {
             && matches!(records[0].progress, rtk_sdk::QuorumProgress::Fired(_))
     })
     .await;
+    let pending = t
+        .alice
+        .endpoint
+        .arrange_private_quorum(children)
+        .await
+        .unwrap();
+    assert_eq!(pending.progress, rtk_sdk::QuorumProgress::Pending);
+    let (child, message) = t.asks_under(Some(request)).await;
+    t.held(message).await;
+    let id = t
+        .bob
+        .endpoint
+        .claim(t.space, t.thread, child, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    t.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        let records = t.alice.endpoint.quorums(Some(t.space)).await.unwrap();
+        records.len() == 2
+            && records
+                .iter()
+                .all(|r| matches!(r.progress, rtk_sdk::QuorumProgress::Fired(_)))
+    })
+    .await;
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_denial_between_preparation_and_launch_stops_the_briefing() {
+    let t = Pair::new(9521).await;
+    let bob = &t.bob.endpoint;
+    let (_, message) = t.asks().await;
+    t.held(message).await;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    let mut next = common::consent::manifest(&t.bob).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(
+        ConsentSubject::Principal(t.alice.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+    ));
+    bob.narrow_consent(next).await.unwrap();
+    let hook = bob
+        .authorize_briefing(None, Vec::new(), vec![message])
+        .await;
+    assert_eq!(hook.unwrap_err().outcome(), Outcome::DeclinedByExecutor);
+    let stopped = bob.start_activation(run, vec![message]).await;
+    assert_eq!(stopped.unwrap_err().outcome(), Outcome::DeclinedByExecutor);
+    assert!(!bob.open_activation().await.unwrap().unwrap().started);
+    bob.finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    assert!(bob.open_requests(16).await.unwrap().is_empty());
+    assert!(
+        !bob.unacknowledged(16)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.entry.message == message)
+    );
+    t.close().await;
+}
+
+/// Both requests and the change have the same clock reading. Only space order separates them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_allowance_does_not_accept_an_older_request_first_fetched_after_the_change() {
+    let mut t = Pair::new(9524).await;
+    let bob = &t.bob.endpoint;
+    let mut held = common::consent::manifest(&t.bob).await;
+    held.base_version = Some(held.version);
+    held.version += 1;
+    let dispatch = held
+        .rules
+        .iter_mut()
+        .find(|r| r.action() == ConsentAction::Dispatch)
+        .unwrap();
+    *dispatch = ConsentRule::new(
+        ConsentSubject::Principal(t.bob.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        dispatch.expiry(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    bob.narrow_consent(held).await.unwrap();
+    t.b.close().await;
+    let alice = &t.alice.endpoint;
+    let capability = alice
+        .grant_capability(
+            t.space,
+            alice.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (id, _) = alice
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: t.pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [t.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let old = alice.sent_ref(id).await.unwrap();
+    let mut policy = bob.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    bob.set_agent_policy(policy).await.unwrap();
+    t.b = common::consent::online(&t.broker, &t.bob).await;
+    let fence = bob
+        .send_text(t.space, t.thread, "ready".into())
+        .await
+        .unwrap();
+    t.b.wait_accepted(fence, WAIT).await.unwrap();
+    assert!(bob.inbox_entry(old).await.unwrap().is_none());
+    let (_, new) = t.asks().await;
+    t.held(new).await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [new]);
+    t.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_optional_ack_is_local_by_default_but_a_request_can_be_acknowledged() {
+    let t = Pair::new(5921).await;
+    let note = t.sends(t.text("private read", WakeLevel::None)).await;
+    let (_, request) = t.asks().await;
+    t.held(request).await;
+    let bob = &t.bob.endpoint;
+    bob.acknowledge(note).await.unwrap();
+    bob.acknowledge(request).await.unwrap();
+    let ack = |receipt: &Receipt| receipt.kind() == ReceiptKind::AcknowledgedByAgent;
+    assert!(!bob.receipts(note).await.unwrap().iter().any(ack));
+    assert!(bob.receipts(request).await.unwrap().iter().any(ack));
+    eventually(&t.alice.endpoint, || async {
+        t.alice
+            .endpoint
+            .receipts(request)
+            .await
+            .unwrap()
+            .iter()
+            .any(ack)
+    })
+    .await;
+    assert!(
+        !t.alice
+            .endpoint
+            .receipts(note)
+            .await
+            .unwrap()
+            .iter()
+            .any(ack)
+    );
     t.close().await;
 }

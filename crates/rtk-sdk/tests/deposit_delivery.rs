@@ -63,6 +63,7 @@ async fn waiting_secrets(
         rights: Default::default(),
         paste: false,
         drop: Some(DropSpec {
+            offer: None,
             uses: 5,
             secret_receiver: Some(rtk_links::machine::DropReceiver {
                 principal: creator.principal,
@@ -419,7 +420,10 @@ async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
     })
     .await;
     let annotation = rtk_proto::DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space,
         seq: item.seq,

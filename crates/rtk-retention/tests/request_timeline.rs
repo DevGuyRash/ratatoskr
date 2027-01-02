@@ -68,6 +68,23 @@ fn a_dispute_closes_after_its_window_and_never_while_it_is_open() {
     );
 }
 
+#[test]
+fn a_request_that_states_its_windows_closes_by_them_also_after_a_redrive() {
+    let windows = rtk_types::ClosingWindows {
+        acceptance: rtk_types::DurationMs::from_days(1),
+        dispute: rtk_types::DurationMs::from_days(2),
+    };
+    let mut timeline = RequestTimeline::submitted(Some(Submit(windows))).unwrap();
+    for (n, change, day) in [(1, DeadLetter, 0), (2, Complete, 10)] {
+        let digest = HeaderDigest::from_bytes([n; 32]);
+        timeline.record(change, digest, Timestamp::from_millis(day * DAY));
+        assert_eq!(
+            timeline.closes_at(OnDisputeClose).unwrap(),
+            Some(Timestamp::from_millis((day + 3) * DAY))
+        );
+    }
+}
+
 const REQUESTER: u8 = 1;
 const WORKER: u8 = 2;
 const STRANGER: u8 = 3;

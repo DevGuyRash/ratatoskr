@@ -222,3 +222,60 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         Some(Outcome::PolicyDenied)
     );
 }
+
+/// PRD §3.9 (P17): the operator makes a security bound stricter with `rtk config set`, and from the
+/// next start on what exceeds it is refused under its name. A looser one is not taken in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stricter_bound_of_the_operator_holds_after_the_restart() {
+    let mut daemon = Daemon::start().await;
+    let (status, up) = daemon.cli(&["up"], None).await;
+    assert!(status.success());
+    let principal: rtk_types::PrincipalId =
+        serde_json::from_value(up["reply"]["result"]["principal"].clone()).unwrap();
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "a project",
+        "--without-separation",
+    ];
+    let (_, created) = daemon.cli(&create, None).await;
+    let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
+    let space = completed(created).space;
+    let grant = async |daemon: &Daemon, minutes: u64| {
+        let request = GrantRequest {
+            space,
+            principal,
+            rights: vec![rtk_policy::Right::new("spend").unwrap()],
+            expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_mins(minutes)),
+            delegable: false,
+            thread: None,
+        };
+        outcome(daemon.call::<ops::GrantIssue>(&request).await)
+    };
+    let strict = Some(Outcome::BoundViolated {
+        parameter: rtk_types::Param::CapabilityTokenLifetimeSensitive,
+    });
+    assert_ne!(
+        grant(&daemon, 30).await,
+        strict,
+        "the shipped bound is an hour"
+    );
+    let set = async |daemon: &Daemon, lifetime: &str| {
+        let current = completed(daemon.call::<ops::ConfigGet>(&Empty {}).await).toml;
+        let mut settings: toml::Table = current.parse().unwrap();
+        let bound = (
+            "capability-token-lifetime-sensitive".to_owned(),
+            lifetime.into(),
+        );
+        settings.insert("bounds".into(), toml::Table::from_iter([bound]).into());
+        let toml = settings.to_string();
+        outcome(rtk::<ops::ConfigSet>(daemon, &["config", "set"], &ConfigDocument { toml }).await)
+    };
+    assert_eq!(set(&daemon, "2h").await, strict);
+    assert_eq!(set(&daemon, "10m").await, None);
+    daemon.restart().await;
+    assert_eq!(grant(&daemon, 30).await, strict);
+    assert_ne!(grant(&daemon, 5).await, strict);
+}

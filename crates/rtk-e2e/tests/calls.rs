@@ -61,29 +61,18 @@ async fn world(measured: bool) -> World {
             .await,
     );
     // Calls need a space that requires them of every device (§6.14, §23.4).
-    let space = completed(
-        daemon
-            .call::<ops::SpaceCreate>(&SpaceCreateRequest {
-                name: "calls".into(),
-                template: "template.team".parse().unwrap(),
-                confidentiality: rtk_types::Confidentiality::Sealed,
-                discoverability: rtk_types::Discoverability::Private,
-                required_capabilities: vec!["call.sframe".parse().unwrap()],
-                required_proven: Vec::new(),
-                keep_little: false,
-                default_burn: None,
-                retention: None,
-                policy: None,
-                profile: CryptoProfile::Standard,
-                history_policy: HistoryPolicy::None,
-                archive_custodians: vec![],
-                witnesses: None,
-                kt_max_staleness: None,
-                verified_within: None,
-            })
-            .await,
-    )
-    .space;
+    let create = [
+        "space",
+        "create",
+        "--name",
+        "calls",
+        "--require",
+        "call.sframe",
+    ];
+    let (status, created) = daemon.cli(&create, None).await;
+    assert!(status.success(), "{created}");
+    let created: Response<SpaceView> = serde_json::from_value(created).unwrap();
+    let space = completed(created).space;
     let threads = completed(
         daemon
             .call::<ops::ThreadList>(&PageRequest {
@@ -152,7 +141,7 @@ impl World {
         CallStartRequest {
             space: self.ids.space,
             thread: self.ids.thread,
-            hidden_speaking: true,
+            hidden_speaking: Some(true),
             wake: Default::default(),
             wake_targets: vec![],
         }
@@ -267,6 +256,14 @@ async fn shipped_daemon_serves_a_call_and_withdraws_a_dead_media_process() {
     );
     assert!(text.contains("\"assurance\": \"unreviewed\""));
 
+    let (code, text) = daemon
+        .cli_human(&["call", "list", "--args", r#"{"limit":10}"#])
+        .await;
+    assert!(code.success());
+    assert!(
+        text.starts_with("call media is unproven in this build\n"),
+        "{text}"
+    );
     let (code, listed) = daemon
         .cli(&["call", "list", "--args", r#"{"limit":10}"#], None)
         .await;

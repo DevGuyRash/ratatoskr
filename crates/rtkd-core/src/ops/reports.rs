@@ -1,8 +1,8 @@
 //! Reporting a message to a space's moderator, and receiving reports (PRD §9.4).
 use super::*;
 use rtk_api::dto::{
-    MessageRequest, Page, ReportPreserved, ReportRecipientView, ReportSummary, ReportView,
-    ReportedMessageView, ReportingState, ReportingView,
+    Page, ReportPreserved, ReportRecipientView, ReportSummary, ReportView, ReportedMessageView,
+    ReportingState, ReportingView,
 };
 use rtk_sdk::{EncryptedReport, ReportDraft, ReportPlan};
 use rtk_types::{DurationMs, MessageRef, PrincipalId};
@@ -18,10 +18,15 @@ pub(super) async fn dispatch(
     let endpoint = runtime.endpoint();
     match (operation, request) {
         (OperationId::Report, Request::Report(input)) => {
+            let space = input
+                .messages
+                .first()
+                .ok_or_else(|| Error::malformed("report messages"))?
+                .space;
             report(
                 input,
                 endpoint,
-                runtime.sequencer().await?,
+                runtime.sequencer_for(space).await?,
                 &context.changes,
             )
             .await
@@ -33,6 +38,7 @@ pub(super) async fn dispatch(
                     input.host_operated,
                     input.retention,
                     input.expires,
+                    input.onward_policy,
                 )
                 .await
                 .map_err(domain)?;
@@ -119,7 +125,30 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, page)
         }
         (OperationId::ReportRead, Request::ReportRead(input)) => {
-            crate::api::completed(operation, read(endpoint, input).await?)
+            let space = input.message.space;
+            let report = if endpoint
+                .retired_destination(space)
+                .await
+                .map_err(domain)?
+                .is_some()
+            {
+                // A new space cannot answer for the retired space's reports.
+                endpoint.read_report(input.message).await
+            } else {
+                runtime
+                    .sequencer_for(space)
+                    .await?
+                    .read_report(input.message)
+                    .await
+            }
+            .map_err(domain)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Client,
+                "checked the evidence for a report",
+                space
+            );
+            crate::api::completed(operation, read(endpoint, report)?)
         }
         _ => Err(Error::malformed("report operation mismatch")),
     }
@@ -135,6 +164,7 @@ fn recipient_view(recipient: &rtk_sdk::ReportRecipient) -> ReportRecipientView {
         principal: recipient.principal,
         device: recipient.device,
         host_operated: recipient.host_operated,
+        onward_policy: recipient.onward_policy.clone(),
         retention: recipient.retention,
         expires: recipient.expires,
     }
@@ -147,8 +177,7 @@ fn summary(entry: &rtk_sdk::HistoryEntry) -> ReportSummary {
     }
 }
 
-async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<ReportView> {
-    let report = endpoint.read_report(input.message).await.map_err(domain)?;
+fn read(endpoint: &rtk_sdk::Endpoint, report: rtk_sdk::ReceivedReport) -> Result<ReportView> {
     let messages = report
         .items
         .into_iter()
@@ -157,13 +186,17 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                 message: item.message,
                 context: item.context,
                 verified: false,
+                evidence: None,
                 sender_device: None,
                 content: None,
+                use_policy: None,
                 refused: None,
             };
             match item.verified {
                 Ok(proved) => {
                     view.verified = true;
+                    view.evidence = Some(proved.evidence);
+                    view.use_policy = proved.use_policy;
                     view.sender_device = Some(proved.sender_device);
                     view.content = proved
                         .body
@@ -244,19 +277,12 @@ async fn report_to(
         (input.context, &mut bundle.context),
     ] {
         for message in messages {
-            // One preserved before its burn is sealed already.
-            packets.push(match endpoint.preserved_report(message).await {
-                Ok(packet) => packet,
-                Err(error) if error.outcome() == Outcome::NotFound => {
-                    match seal(endpoint, &client, message, input.moderator, false, intent).await? {
-                        Ok(packet) => packet,
-                        Err(outcome) => {
-                            return crate::api::reported(OperationId::Report, outcome, None, None);
-                        }
-                    }
+            match seal(endpoint, &client, message, input.moderator, false, intent).await? {
+                Ok(packet) => packets.push(packet),
+                Err(outcome) => {
+                    return crate::api::reported(OperationId::Report, outcome, None, None);
                 }
-                Err(error) => return Err(domain(error)),
-            });
+            }
         }
     }
     let id = endpoint
@@ -382,7 +408,7 @@ async fn preserve(
     let Some(moderator) = endpoint.preservable(message).await.map_err(domain)? else {
         return Ok(Err(Outcome::PolicyDenied));
     };
-    let client = runtime.sequencer().await?;
+    let client = runtime.sequencer_for(message.space).await?;
     let intent = super::message::intent_digest(OperationId::ReportPreserve, &message)?;
     seal(endpoint, &client, message, moderator, true, intent).await
 }

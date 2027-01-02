@@ -32,11 +32,18 @@ pub struct CostInput {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefensibleCost {
+    /// A slot-only advisory admission. Its ledger debit is zero, its price is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unpriced: bool,
     amount: u64,
     price_version: Generation,
     provider_output_limit: u64,
 }
 impl DefensibleCost {
+    /// This reserves a provider slot only. No finite monetary maximum is known.
+    pub const fn unpriced(self) -> bool {
+        self.unpriced
+    }
     pub const fn amount(self) -> u64 {
         self.amount
     }
@@ -66,6 +73,7 @@ pub fn defensible_maximum(
             .checked_add(output.checked_mul(p.output_price)?)?
             .checked_add(input.tool_cost?)?;
         Some(DefensibleCost {
+            unpriced: false,
             amount,
             price_version: p.version,
             provider_output_limit: output,
@@ -223,6 +231,24 @@ impl BudgetLedger {
     pub const fn concurrency_cap(&self) -> u32 {
         self.concurrency_cap
     }
+    /// Only an explicitly advisory controlled ledger may admit unpriced generation.
+    /// The provider still receives a finite limit and the slot lasts through ambiguity.
+    pub fn advisory_slot(&self, output: Option<u64>) -> Result<DefensibleCost> {
+        if self.mode != BudgetMode::Advisory || self.control != CredentialControl::Controlled {
+            return Err(Outcome::BudgetUnboundable.into());
+        }
+        Ok(DefensibleCost {
+            amount: 0,
+            price_version: Generation(0),
+            unpriced: true,
+            provider_output_limit: output
+                .filter(|limit| *limit > 0)
+                .ok_or(Outcome::BudgetUnboundable)?,
+        })
+    }
+    pub const fn control(&self) -> CredentialControl {
+        self.control
+    }
     pub fn advisory(&self) -> bool {
         self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
@@ -296,6 +322,9 @@ impl BudgetLedger {
         now: Timestamp,
     ) -> Result<Reservation> {
         authority?;
+        if cost.unpriced && self.advisory_slot(Some(cost.provider_output_limit))? != cost {
+            return Err(Outcome::BudgetUnboundable.into());
+        }
         if let Some(old) = self.reservations.get(&id) {
             return if old.operation == operation && old.maximum == cost {
                 Ok(old.clone())

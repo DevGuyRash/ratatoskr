@@ -12,6 +12,7 @@ use instant_acme::{ChallengeType, OrderStatus};
 use rand_core::OsRng;
 use rtk_crypto::{AeadKey, AeadNonce, ComputePool};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_types::DurationMs;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,15 @@ impl CertificateRenewal {
                             error.kind, alert.serving_current_until
                         );
                         let delay = retry_delay;
+                        note!(
+                            Warn,
+                            Step::Tls,
+                            "certificate renewal failed; the current one is served on and renewal tried again",
+                            retry = delay,
+                            serving = alert.serving_current_until.is_some(),
+                            serving_until = alert.serving_current_until.unwrap_or_default(),
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
                         retry_delay = retry_delay.saturating_mul(2).min(MAX_RETRY_DELAY);
                         delay
                     }
@@ -373,7 +383,7 @@ impl CertificateRenewal {
         next.install(&identity)
             .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
         self.write("order", Zeroizing::new(Vec::new())).await?;
-        tracing::info!(expires = ?after, "certificate renewed");
+        note!(Info, Step::Tls, "certificate renewed", expires = after);
         Ok(())
     }
 }

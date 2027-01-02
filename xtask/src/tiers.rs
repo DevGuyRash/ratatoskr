@@ -1,7 +1,7 @@
 //! Crate tier order (docs/ARCHITECTURE.md §2).
 //!
 //! A crate may depend only on crates in lower tiers, or on crates earlier in its own tier's
-//! list. The dev tier adds three rules: `rtk-harness` may depend on tiers 0–3 only; any crate
+//! list. In tiers 1 and 2 only the named neighbours may. The dev tier adds three rules: `rtk-harness` may depend on tiers 0–3 only; any crate
 //! may dev-depend on `rtk-testkit`; and the only shipped crate that may depend on a dev crate is
 //! `rtk-cli`, on `rtk-harness`, optionally (its `rehearse` feature).
 
@@ -75,6 +75,15 @@ pub const TIERS: [(&str, &[&str]); 6] = [
 
 const SURFACES: usize = 4;
 
+/// The tiers whose crates take what a neighbour would answer as an input or a trait.
+const NARROW: [usize; 2] = [1, 2];
+/// What may depend on a neighbour there all the same, besides `rtk-explain`, which composes them.
+const NEIGHBOURS: [(&str, &str); 3] = [
+    ("rtk-secrets", "rtk-policy"),
+    ("rtk-api", "rtk-ipc"),
+    ("rtk-store-pg", "rtk-store"),
+];
+
 /// (tier index, position in tier) of a crate in [`TIERS`].
 fn position(name: &str) -> Option<(usize, usize)> {
     TIERS
@@ -106,6 +115,11 @@ pub fn check(packages: &[Package]) -> Vec<String> {
                 false
             } else {
                 to < from
+                    && (to.0 != from.0
+                        || !NARROW.contains(&from.0)
+                        || dep.kind == DepKind::Dev
+                        || package.name == "rtk-explain"
+                        || NEIGHBOURS.contains(&(package.name.as_str(), dep.name.as_str())))
             };
             if !allowed {
                 violations.push(format!(

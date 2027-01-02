@@ -16,6 +16,34 @@ use std::{
 
 pub const WAIT: Duration = Duration::from_secs(60);
 
+pub async fn wait_for_audit(state: &std::path::Path, space: rtk_types::SpaceId) {
+    let scope = rtk_codec::to_vec(&rtk_proto::Scope::Space(space)).unwrap();
+    until("signed audit prefix", async || {
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("audit.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM audit_records WHERE scope=?1)",
+            [&scope],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    })
+    .await;
+}
+
+pub async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
 /// W5 and W7 require durable acknowledgments. The default disposable cluster
 /// tests process crashes with disk flushes disabled.
 /// The node must be stopped and already configured for TLS.
@@ -37,10 +65,58 @@ pub async fn start_durable_node(cluster: &mut rtk_testkit::PgCluster, name: &str
     }
 }
 
+pub fn local_https(ca: Vec<u8>, origin: &str) -> rtk_net::Network {
+    use rtk_net::{Destination, InternalDestination, Network, NetworkPolicy, Protocol};
+    use std::sync::Arc;
+    let destination = Destination::parse(origin).unwrap();
+    let mut policy = NetworkPolicy::default();
+    policy.allowed_origins.insert(destination.origin().clone());
+    policy
+        .allowed_ports
+        .insert((Protocol::Https, destination.port()));
+    policy.internal_destinations.push(InternalDestination {
+        origin: destination.origin().clone(),
+        addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
+    });
+    let tls = rtk_net::tls::ClientTls::new(
+        rtk_net::tls::TrustRoots::Private(vec![ca.into()]),
+        None,
+        None,
+        Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    Network::new(policy, Arc::new(rtk_net::SystemDns::new().unwrap()), tls)
+}
+
 pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || rtk_testkit::bin_path(package, name))
         .await
         .unwrap()
+}
+
+/// The program a release ships, where the release job has built and audited it already (PRD §23.2:
+/// evidence belongs to the exact build). Everywhere else the one of the test profile.
+pub async fn released_binary(package: &'static str, name: &'static str) -> PathBuf {
+    let released = std::env::var_os("RTK_RELEASE_PLATFORM").and_then(|_| {
+        let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+        Some(
+            PathBuf::from(std::env::var_os("RTK_RESULTS_DIR")?)
+                .join("binaries")
+                .join(file),
+        )
+    });
+    match released {
+        Some(program) => program,
+        None => binary(package, name).await,
+    }
+}
+
+pub(super) async fn timed_binary(name: &'static str) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        rtk_testkit::bin_path_with_features(name, name, &["test-clock"])
+    })
+    .await
+    .unwrap()
 }
 
 pub struct Process {
@@ -101,12 +177,28 @@ impl Process {
         failpoints: Option<&str>,
         restore: bool,
     ) -> (Self, std::net::SocketAddr, String) {
-        let executable = binary("rtk-broker", "rtk-broker").await;
+        Self::broker_at(config, captures, failpoints, restore, 0).await
+    }
+    pub async fn broker_at(
+        config: &Path,
+        captures: &Path,
+        failpoints: Option<&str>,
+        restore: bool,
+        elapsed_ms: u64,
+    ) -> (Self, std::net::SocketAddr, String) {
+        let executable = if elapsed_ms == 0 {
+            binary("rtk-broker", "rtk-broker").await
+        } else {
+            timed_binary("rtk-broker").await
+        };
         let mut command = rtk_testkit::crash_command(executable);
         if restore {
             command.arg("--restore");
         }
-        command.arg(config).env_clear();
+        command
+            .arg(config)
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
@@ -152,8 +244,8 @@ pub struct Daemon {
     pub client: rtk_api::LocalClient,
     pub authorization: zeroize::Zeroizing<String>,
     executable: PathBuf,
+    elapsed_ms: u64,
     failpoints: Option<String>,
-    partner_cli: Option<PathBuf>,
 }
 impl Daemon {
     pub async fn start() -> Self {
@@ -164,15 +256,15 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true, false, true).await;
+            Self::launch(state.path(), &executable, None, true, 0, true).await;
         Self {
             state,
             process: Some(process),
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints: None,
-            partner_cli: None,
         }
     }
     /// The `rtkd` executable this daemon runs.
@@ -221,7 +313,7 @@ impl Daemon {
             &executable,
             failpoints.as_deref(),
             false,
-            false,
+            0,
             expect_custodian,
         )
         .await;
@@ -231,17 +323,16 @@ impl Daemon {
             client,
             authorization,
             executable,
+            elapsed_ms: 0,
             failpoints,
-            partner_cli: None,
         }
     }
-    async fn launch(
+    fn spawn_daemon(
         state: &Path,
         executable: &Path,
         failpoints: Option<&str>,
         person: bool,
-        partner_test: bool,
-        expect_custodian: bool,
+        elapsed_ms: u64,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -256,12 +347,15 @@ impl Daemon {
             // As an installed one: a command that names its agent finds the daemon by its state.
             .arg("--share-token")
             .args(person.then_some("--person"))
-            .env_clear();
+            .env_clear()
+            .env("RTK_TEST_ELAPSED_MS", elapsed_ms.to_string());
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
         }
-        if partner_test {
-            command.env("RTK_E2E_PARTNERS", "1");
+        // Where a test's own PKCS#11 token is.
+        let device = state.join("softhsm2.conf");
+        if device.exists() {
+            command.env("SOFTHSM2_CONF", device);
         }
         let mut process = Process::spawn(command, &state.join("captures"), "daemon");
         process
@@ -274,6 +368,33 @@ impl Daemon {
         let mut client =
             rtk_api::LocalClient::new(state.join("api/rtkd.sock"), nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
+        (process, client, authorization)
+    }
+    /// PRD §18.4. A status request can start background work itself.
+    /// Leave the daemon entirely alone until an outside observer sees it act.
+    pub fn restart_without_requests(&mut self) {
+        drop(self.process.take());
+        let (process, client, authorization) = Self::spawn_daemon(
+            self.state.path(),
+            &self.executable,
+            self.failpoints.as_deref(),
+            false,
+            self.elapsed_ms,
+        );
+        self.process = Some(process);
+        self.client = client;
+        self.authorization = authorization;
+    }
+    async fn launch(
+        state: &Path,
+        executable: &Path,
+        failpoints: Option<&str>,
+        person: bool,
+        elapsed_ms: u64,
+        expect_custodian: bool,
+    ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
+        let (mut process, client, authorization) =
+            Self::spawn_daemon(state, executable, failpoints, person, elapsed_ms);
         tokio::time::timeout(Duration::from_secs(180), async {
             loop {
                 if let Some(status) = process.child.try_wait().unwrap() {
@@ -314,19 +435,26 @@ impl Daemon {
         .expect("daemon readiness");
         (process, client, authorization)
     }
-    /// Only the two-server journey uses these test builds, from the next restart on.
-    pub async fn enable_partner_test(&mut self) {
-        let (daemon, cli) = tokio::task::spawn_blocking(|| {
-            let features = &["rtkd-core/test-support"];
-            (
-                rtk_testkit::bin_path_with_features("rtkd", "rtkd", features),
-                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features),
-            )
-        })
-        .await
-        .unwrap();
-        self.executable = daemon;
-        self.partner_cli = Some(cli);
+    pub fn now(&self) -> rtk_types::Timestamp {
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_millis(self.elapsed_ms))
+    }
+    pub async fn restart_at(&mut self, elapsed_ms: u64) {
+        assert!(elapsed_ms >= self.elapsed_ms);
+        self.elapsed_ms = elapsed_ms;
+        self.executable = timed_binary("rtkd").await;
+        self.restart().await;
+    }
+    /// Restart from a folder that holds `rtkd` and `rtk` side by side, as a package puts them.
+    pub async fn restart_as_installed(&mut self, programs: &std::path::Path) {
+        for (from, name) in [
+            (self.executable.clone(), "rtkd"),
+            (binary("rtk-cli", "rtk").await, "rtk"),
+        ] {
+            std::fs::copy(from, programs.join(name)).unwrap();
+        }
+        self.executable = programs.join("rtkd");
+        self.restart().await;
     }
     pub async fn restart(&mut self) {
         let failpoints = self.failpoints.clone();
@@ -343,7 +471,7 @@ impl Daemon {
             &self.executable,
             failpoints,
             false,
-            self.partner_cli.is_some(),
+            self.elapsed_ms,
             expect_custodian,
         )
         .await;
@@ -404,10 +532,7 @@ impl Daemon {
         args: &[&str],
         input: Option<&[u8]>,
     ) -> (ExitStatus, Vec<u8>) {
-        let mut command = match &self.partner_cli {
-            Some(cli) => Command::new(cli),
-            None => Command::new(binary("rtk-cli", "rtk").await),
-        };
+        let mut command = Command::new(binary("rtk-cli", "rtk").await);
         if json {
             command.arg("--json");
         }
@@ -426,9 +551,6 @@ impl Daemon {
             command
                 .current_dir(state)
                 .env("RTK_API_TOKEN", self.authorization.as_str());
-        }
-        if self.partner_cli.is_some() {
-            command.env("RTK_E2E_PARTNERS", "1");
         }
         command.args(args);
         let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();
@@ -460,10 +582,13 @@ impl Daemon {
         (status, bytes)
     }
 }
-pub fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
+#[track_caller]
+pub fn completed<T>(response: Response<T>) -> T {
     match response.reply {
         Reply::Completed { result } => result,
-        reply => panic!("required completed operation, got {reply:?}"),
+        Reply::Reported { outcome, .. } => {
+            panic!("expected {} to complete, got {outcome}", response.operation)
+        }
     }
 }
 pub fn write_json(path: &Path, value: &impl serde::Serialize) {
@@ -532,7 +657,6 @@ impl Daemon {
     /// Capture the running inode independently of the daemon's own evidence response. Artifact
     /// identity is fixed before restart; the response's configuration is the active deployment.
     pub async fn evidence_case(&self, case: &str, capabilities: &[&str]) -> EvidenceCase {
-        use rtk_env::Clock;
         let manifest = completed(
             self.call::<rtk_api::ops::Evidence>(&rtk_api::dto::Empty {})
                 .await,
@@ -550,6 +674,13 @@ impl Daemon {
             manifest.build_hash, hash,
             "the evidence API identifies the bytes actually running"
         );
+        EvidenceCase::begin(hash, &manifest.configuration, case, capabilities)
+    }
+}
+impl EvidenceCase {
+    /// A case for the program with these bytes in this configuration, unproven until it passed.
+    pub fn begin(hash: [u8; 32], configuration: &str, case: &str, capabilities: &[&str]) -> Self {
+        use rtk_env::Clock;
         let mut records = Vec::new();
         if let Some(directory) = std::env::var_os("RTK_RESULTS_DIR") {
             let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -558,7 +689,7 @@ impl Daemon {
                 .join(format!(
                     "{}-{}",
                     hex(&hash),
-                    hex(&rtk_crypto::sha256(manifest.configuration.as_bytes()))
+                    hex(&rtk_crypto::sha256(configuration.as_bytes()))
                 ));
             std::fs::create_dir_all(&scope).unwrap();
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -568,7 +699,7 @@ impl Daemon {
                     rtk_labels::evidence::ResultTarget::Capability(capability.parse().unwrap());
                 let run = rtk_labels::evidence::EvidenceRun {
                     build_hash: hash,
-                    configuration: manifest.configuration.clone(),
+                    configuration: configuration.to_owned(),
                     case: case.into(),
                     completed_at: rtk_env::SystemClock.now(),
                     target,
@@ -581,7 +712,7 @@ impl Daemon {
                 records.push((scope.join(format!("runtime-{}.rce", hex(&identity))), run));
             }
         }
-        let evidence = EvidenceCase {
+        let evidence = Self {
             records,
             finished: false,
         };

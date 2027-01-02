@@ -482,13 +482,43 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
         .unwrap();
     assert!(key.status.success(), "{key:?}");
     let key: rtk_crypto::VerifyingKey = serde_json::from_slice(&key.stdout).unwrap();
+    let named = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
     let state = tempfile::tempdir().unwrap();
     let config = rtkd_core::config::DaemonConfig::from_json(
-        &serde_json::to_vec(&serde_json::json!({"trust":{"release_signers":[key]}})).unwrap(),
+        &serde_json::to_vec(
+            &serde_json::json!({"trust":{"release_signers":[key, named.verifying_key()]}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
     let daemon = Daemon::resume_binary(state, binary.clone()).await;
+    // §23.4: the same setting names who withdraws a mechanism.
+    let withdraw = async |by: &rtk_crypto::SigningKey| {
+        let statement = rtk_proto::Signed::sign(
+            rtk_policy::CapabilityWithdrawal {
+                capability: "locator".parse().unwrap(),
+                withdrawn_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+                reason: "found broken".into(),
+            },
+            by,
+        )
+        .unwrap();
+        let request = CapabilityWithdrawRequest {
+            statement: Rce::new(&statement).unwrap(),
+        };
+        daemon.call::<ops::CapabilityWithdraw>(&request).await
+    };
+    let stranger = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::OsRng,
+        rtk_crypto::KeyClass::ReleaseSigner,
+    );
+    let refused = withdraw(&stranger).await;
+    assert_eq!(refused.reply.outcome(), Some(&Outcome::SignatureInvalid));
+    assert!(completed(withdraw(&named).await).newly_withdrawn);
     let before = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
     let runs = tempfile::tempdir().unwrap();
     let id: rtk_types::CapabilityId = "core.typed-outcomes".parse().unwrap();
@@ -556,4 +586,94 @@ async fn release_signer_promotes_only_the_exact_daemon_run() {
     after
         .verify(&key, &before.build_hash, &before.configuration)
         .unwrap();
+}
+
+fn refusal<T: std::fmt::Debug>(response: Response<T>) -> Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        reply => panic!("expected a refusal, got {reply:?}"),
+    }
+}
+
+/// PRD §3.5, §7.5. What a member says of its own copies, and of a device it checked in person, goes
+/// through the daemon to the space it names, or is refused for what it leaves out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_renews_and_vouches_through_the_daemon() {
+    let daemon = Daemon::start().await;
+    let up = completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    let space = up.solo.space;
+    let elsewhere = rtk_types::SpaceId::from_bytes([9; 16]);
+    let mut publish = EgressPublishRequest {
+        space,
+        declaration: Rce::new(&EgressDeclaration {
+            space,
+            member: up.principal,
+            device: up.device,
+            policy_generation: Generation(1),
+            issued_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+            refresh_interval: DurationMs::from_days(1),
+            destinations: Vec::new(),
+            persists_plaintext_to_disk: true,
+            user_backup: false,
+            backup_includes_custodian_keys: false,
+            unmediated_paths: Vec::new(),
+            unknown_paths: Vec::new(),
+        })
+        .unwrap(),
+        org_attestation: None,
+    };
+    completed(daemon.call::<ops::EgressPrepareJoin>(&publish).await);
+    let published = completed(daemon.call::<ops::EgressPublish>(&publish).await);
+
+    let refreshed = completed(
+        daemon
+            .call::<ops::EgressRefresh>(&EgressRefreshRequest {
+                space,
+                models: None,
+                org_attestations: Vec::new(),
+                secret_destination: None,
+            })
+            .await,
+    );
+    assert!(refreshed.seq > published.seq);
+    let held = inventory(&daemon, space).await;
+    let latest = held.egress_declarations.last().unwrap();
+    assert_eq!(latest.sequence, refreshed.seq, "the renewal replaced it");
+    assert_eq!(
+        latest.declaration.decode().unwrap().statement.device,
+        up.device
+    );
+    // A declaration speaks for the space it was made for.
+    publish.space = elsewhere;
+    let other = daemon.call::<ops::EgressPrepareJoin>(&publish).await;
+    assert_eq!(refusal(other), Outcome::Malformed);
+
+    let mut vouch = AdmissionReattestRequest {
+        space,
+        device: up.device,
+        principal: None,
+        out_of_band_verified: false,
+    };
+    let unchecked = daemon.call::<ops::AdmissionReattest>(&vouch).await;
+    assert_eq!(refusal(unchecked), Outcome::PolicyDenied);
+    vouch.out_of_band_verified = true;
+    let vouched = completed(daemon.call::<ops::AdmissionReattest>(&vouch).await);
+    assert!(vouched.seq > refreshed.seq);
+    vouch.device = rtk_types::DeviceId::from_bytes([8; 16]);
+    let nobody = daemon.call::<ops::AdmissionReattest>(&vouch).await;
+    assert_eq!(refusal(nobody), Outcome::NotFound);
+
+    let entry = DisclosureDetailRequest {
+        space,
+        ledger: LedgerId([7; 16]),
+    };
+    let unknown = daemon.call::<ops::DisclosureDetail>(&entry).await;
+    assert_eq!(refusal(unknown), Outcome::NotFound);
 }

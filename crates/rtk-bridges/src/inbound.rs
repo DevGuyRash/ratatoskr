@@ -14,6 +14,7 @@ use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
 use crate::routing::{CHOOSE, Route};
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
 use std::{collections::BTreeSet, future::Future};
@@ -29,6 +30,10 @@ pub enum Inbound {
 pub trait InboundSource: Send + Sync {
     /// Progress marker for one event: opaque to the pass, understood by `commit`.
     type Ack: Send;
+    /// Forget a device dedicated to an ended attachment.
+    fn retire(&self, _registration: &Registration) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     /// The next events after the committed position. A refused event is still returned (as an
     /// error) with its marker, so the position can move past it.
     fn next(
@@ -60,6 +65,9 @@ pub struct InboundReport {
 #[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn source_of(registration: &Registration) -> String {
     let config = registration.config();
+    if config.matrix_relay() {
+        return format!("matrix/{}", config.id);
+    }
     format!("{}/{}", config.platform.name(), config.namespace)
 }
 
@@ -73,6 +81,15 @@ enum Proposer {
     /// Whoever wrote a mail that claims to be from this address and that no member signed.
     #[cfg_attr(not(feature = "email"), allow(dead_code))]
     Claimed(crate::identity::Account),
+}
+/// Where a mail belongs.
+#[cfg(feature = "email")]
+enum MailRoute {
+    /// The space whose attachment reads the mailbox.
+    Here,
+    Pair(Box<Registration>),
+    /// Kept as a request to the bridge.
+    Taken,
 }
 /// What became of the operation one platform event typed.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -121,6 +138,12 @@ impl<T> Bridge<T> {
         if !self.ready(registration.config().id).await? {
             return Err(Outcome::CapabilityAbsent.into());
         }
+        let client = self.client_for(registration.config().space).await?;
+        if !std::sync::Arc::ptr_eq(&client, &self.client) {
+            return self
+                .ingest_ready(registration, inbound, files, client.as_ref())
+                .await;
+        }
         self.ingest_ready(registration, inbound, files, blobs).await
     }
 
@@ -131,14 +154,27 @@ impl<T> Bridge<T> {
         registration: &Registration,
         event: &VerifiedEvent,
     ) -> Result<()> {
-        let Some(said) = event.said_by() else {
-            return Ok(());
-        };
+        match event.said_by() {
+            Some(said) => self.after_adoption(registration, said).await,
+            None => Ok(()),
+        }
+    }
+    async fn after_adoption(
+        &self,
+        registration: &Registration,
+        said: rtk_types::Timestamp,
+    ) -> Result<()> {
         let adopted: Option<rtk_types::Timestamp> = self
             .store
             .get(crate::store::key("adopted-at", &registration.config().id)?)
             .await?;
         if adopted.is_some_and(|adopted| said < adopted) {
+            note!(
+                Refused,
+                Step::Bridge,
+                "said on the platform before the attachment was adopted",
+                registration = registration.config().id
+            );
             return Err(Outcome::PolicyDenied.into());
         }
         Ok(())
@@ -157,13 +193,23 @@ impl<T> Bridge<T> {
         let chosen;
         let registration = match &inbound {
             #[cfg(feature = "email")]
-            Inbound::Mail(_) => registration,
+            Inbound::Mail(mail) => {
+                match Box::pin(self.route_mail(registration, mail)).await? {
+                    MailRoute::Here => registration,
+                    MailRoute::Pair(pair) => {
+                        chosen = *pair;
+                        &chosen
+                    }
+                    // It asked something of the bridge itself.
+                    MailRoute::Taken => return Ok(true),
+                }
+            }
             Inbound::Event(event) => {
                 let message = event.message()?;
                 if message
                     .operation
                     .as_ref()
-                    .is_some_and(|op| op.name == crate::start::START)
+                    .is_some_and(|op| crate::start::asks_the_bridge(&op.name))
                 {
                     self.since_adoption(registration, event).await?;
                     return self.accept_start(registration, event, message).await;
@@ -239,7 +285,20 @@ impl<T> Bridge<T> {
             }
             #[cfg(feature = "email")]
             Inbound::Mail(mail) => {
-                let parsed = self.attributed(registration, &mail, now).await?;
+                let mut parsed = self.attributed(registration, &mail, now).await?;
+                if registration.is_pair().await? {
+                    // It answered a mail that only its one user was sent.
+                    parsed.from = config.target.clone();
+                    if let Some((_, words)) = crate::routing::selector(parsed.text.trim_start()) {
+                        parsed.text = words.to_owned();
+                    }
+                }
+                // The mailbox is older than the attachment, and what lay in it was not sent here.
+                // The clocks of two mail servers may be some minutes apart.
+                if let Some(arrived) = crate::email::arrived(&mail.mime) {
+                    let arrived = arrived.saturating_add(rtk_types::DurationMs::from_mins(5));
+                    self.after_adoption(registration, arrived).await?;
+                }
                 let taken = ingest
                     .accept_mail_inner(&self.endpoint, mail, config.space, now, blobs, parsed)
                     .await?;
@@ -266,7 +325,126 @@ impl<T> Bridge<T> {
         Ok(!replay)
     }
 
-    /// An authenticated request to start talking, kept for the bridge's serving pass.
+    /// Where a mail belongs. A mailbox server vouches for no sender, so a mail counts as its
+    /// address's own once it answers one of the bridge's mails to that address: those carry random
+    /// identifiers that only its readers and the providers on the way saw. Such a mail may go on with
+    /// a conversation its author started, or ask something of the bridge. A request by any other mail
+    /// is answered with how to prove it (PRD §17.6 "Start talking").
+    #[cfg(feature = "email")]
+    async fn route_mail(
+        &self,
+        registration: &Registration,
+        mail: &crate::transport::MailboxEvent,
+    ) -> Result<MailRoute>
+    where
+        T: crate::outbound::PlatformTransport,
+    {
+        let parsed = crate::email::ReceivedMail::parse(&mail.mime)?;
+        if parsed.bridge_origin || mail.namespace != registration.config().namespace {
+            return Ok(MailRoute::Here);
+        }
+        let from = parsed.claimed_from.to_ascii_lowercase();
+        let mut proven = false;
+        for id in &parsed.answers {
+            let said: Option<String> = self.store.get(crate::store::key("mail-said", id)?).await?;
+            proven |= said.as_deref() == Some(from.as_str());
+        }
+        let mut pairs = Vec::new();
+        let mut answered = None;
+        for held in self.serving_registrations().await? {
+            let config = held.config();
+            if config.platform != crate::Platform::Email
+                || !held.is_pair().await?
+                || !config.target.eq_ignore_ascii_case(&from)
+            {
+                continue;
+            }
+            for id in &parsed.answers {
+                let root = crate::store::key("mail-root", &(config.id, id))?;
+                if self.store.get::<rtk_types::ThreadId>(root).await?.is_some() {
+                    answered = Some(config.id);
+                }
+            }
+            pairs.push(held);
+        }
+        proven |= answered.is_some();
+        let words = parsed.text.trim_start();
+        let first = words.lines().next().unwrap_or("");
+        let asked = parsed
+            .operation
+            .clone()
+            .filter(|operation| crate::start::asks_the_bridge(&operation.name))
+            // The subject of an answer is the bridge's own, so the request stands in the mail.
+            .or_else(|| {
+                proven
+                    .then(|| crate::ingest::start_request(first))
+                    .flatten()
+            });
+        if let Some(operation) = asked {
+            if parsed.automatic {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if let Some(arrived) = crate::email::arrived(&mail.mime) {
+                let arrived = arrived.saturating_add(rtk_types::DurationMs::from_mins(5));
+                self.after_adoption(registration, arrived).await?;
+            }
+            let ask = if !proven {
+                crate::start::Ask::Unproven
+            } else if operation.name == crate::updates::UPDATES {
+                crate::start::Ask::Updates(pairs.iter().map(|pair| pair.config().id).collect())
+            } else {
+                crate::start::Ask::Talk
+            };
+            let account = crate::identity::Account {
+                platform: crate::Platform::Email,
+                workspace: mail.namespace.clone(),
+                user: from,
+            };
+            account.validate()?;
+            let text = operation.args.get("text").and_then(|text| text.as_str());
+            // One mail has one identity, whatever number its mailbox gives it.
+            let event = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&mail.mime));
+            self.record_start(
+                registration,
+                &event,
+                account,
+                text.unwrap_or("").to_owned(),
+                ask,
+            )
+            .await?;
+            return Ok(MailRoute::Taken);
+        }
+        if !proven || pairs.is_empty() {
+            return Ok(MailRoute::Here);
+        }
+        // Which conversation: the one whose mail it answers, the one it names, or the only one.
+        let mut named = None;
+        if let Some((name, _)) = crate::routing::selector(first) {
+            for pair in &pairs {
+                if self.is_named(pair, name).await? {
+                    named = Some(pair.config().id);
+                }
+            }
+        }
+        let only = (pairs.len() == 1).then(|| pairs[0].config().id);
+        let Some(id) = named.or(answered).or(only) else {
+            let about = crate::dialogue::statement_about(
+                registration.config().space,
+                &("choose", rtk_crypto::sha256(&mail.mime)),
+            )?;
+            self.deliver_direct(registration, about, &from, Some(CHOOSE.into()))
+                .await?;
+            return Err(Outcome::TargetMismatch.into());
+        };
+        let pair = self.registration(id).await?;
+        self.sync(&pair).await?;
+        if !self.ready(id).await? {
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        Ok(MailRoute::Pair(Box::new(pair)))
+    }
+
+    /// An authenticated request to the bridge itself, kept for its serving pass.
     async fn accept_start(
         &self,
         registration: &Registration,
@@ -278,15 +456,23 @@ impl<T> Bridge<T> {
         if event.platform() != config.platform {
             return Err(Outcome::TargetMismatch.into());
         }
-        let text = message
+        let updates = message
             .operation
             .as_ref()
-            .and_then(|operation| operation.args.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        self.record_start(registration, event.event_id(), message.account, text)
-            .await?;
+            .is_some_and(|operation| operation.name == crate::updates::UPDATES);
+        if updates {
+            self.accept_updates(registration, event, message).await?;
+            return Ok(true);
+        }
+        let text = message.command_text();
+        self.record_start(
+            registration,
+            event.event_id(),
+            message.account,
+            text,
+            crate::start::Ask::Talk,
+        )
+        .await?;
         Ok(true)
     }
 
@@ -361,7 +547,15 @@ impl<T> Bridge<T> {
             })
             .await?;
         if let Some(lapsed) = lapsed {
-            tracing::warn!(%registration, lapsed, "a typed operation lapsed: too many wait for the approvers");
+            note!(
+                Refused,
+                Step::Bridge,
+                "a typed operation lapsed: too many wait for the approvers",
+                registration,
+                lapsed,
+                limit = MAX_WAITING,
+                limit_one = MAX_WAITING_ONE
+            );
             return Ok(None);
         }
         Ok(Some(ask))
@@ -575,7 +769,7 @@ impl<T> Bridge<T> {
                 match inbound {
                     Err(Error(outcome)) => report.dropped.push(outcome),
                     Ok(inbound) => {
-                        match self.ingest_ready(registration, inbound, files, blobs).await {
+                        match self.ingest_event(registration, inbound, files, blobs).await {
                             Ok(_) => report.accepted += 1,
                             Err(error) if transient(&error.0) => {
                                 report.deferred = Some(error.0);

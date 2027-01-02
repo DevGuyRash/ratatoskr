@@ -12,8 +12,8 @@
 //! 5. The custodian operator uses [`place`] and [`trust`] to install the declaration and pins.
 //! 6. On the agent's machine, [`connect`] configures the daemon from the approved answer.
 //!
-//! [`serve`] then answers the use API and nothing else: a value reaches this custodian only
-//! sealed to its key, as an import from another device (§7.11). The class it states is SC-1. It
+//! [`serve`] answers the use API and runs a separate local ingest listener for
+//! `rtk secret put --entry` (§7.11). The class it states is SC-1. It
 //! is in force only while the release signers' record covers this build, the daemon has read the
 //! statement's digest in its principal's KT entry, and the daemon runs on another machine.
 //! A separate infrastructure authority signs the physical control declaration. This evidence
@@ -26,6 +26,7 @@ use crate::{
 };
 pub use key_source::KeySource;
 use rtk_custodian::protocol::CustodianIdentity;
+use rtk_env::log::{Step, note};
 use rtk_net::tls::{SpkiPin, TlsIdentity, TrustRoots};
 use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::{CustodianClass, HasOutcome, Outcome};
@@ -48,6 +49,7 @@ const AUTHORITY: &str = "authority.der";
 const SERVER: [&str; 2] = ["server", "server-next"];
 const RELEASE_TRUST: &str = "release-trust.rce";
 const CONFORMANCE: &str = "conformance.rce";
+const BRIDGE: &str = "bridge.rce";
 
 /// Where the custodian is served, as its operator set it up.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +59,9 @@ struct Host {
     addresses: Vec<IpAddr>,
     listen: SocketAddr,
     identity: CustodianIdentity,
+    /// It serves a bridge, whose secrets have bound uses only (§17.5, §17.6).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge: bool,
 }
 
 /// The daemon's client certificate, which it signed itself.
@@ -77,6 +82,8 @@ struct Grant {
     authority: Vec<u8>,
     pins: Vec<[u8; 32]>,
     identity: CustodianIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge: bool,
 }
 
 /// What a person compares between the two screens: 80 bits, so that no other text can be made to
@@ -136,8 +143,13 @@ fn load<T: Serialize + DeserializeOwned>(path: &Path, what: &'static str) -> Res
     rtk_codec::from_slice(&std::fs::read(path)?).map_err(Error::unreadable(what))
 }
 
-fn certificate(error: rcgen::Error) -> Error {
-    tracing::debug!(%error, "remote custodian certificate");
+fn certificate(_: rcgen::Error) -> Error {
+    note!(
+        Error,
+        Step::Tls,
+        "the remote custodian's certificate could not be made",
+        outcome = Outcome::Failed
+    );
     Error::refused(Outcome::Failed, "remote custodian certificate")
 }
 
@@ -165,7 +177,9 @@ fn identity(certificate: &Path, key: &Path) -> Result<TlsIdentity> {
     .map_err(domain)
 }
 
-/// On the custodian's machine: make the custodian, whose use API is served at `url`.
+/// On the custodian's machine: make the custodian, whose use API is served at `url`. One for a
+/// `bridge` takes bound uses only, for as long as it exists.
+#[allow(clippy::too_many_arguments)] // Each is one option of the command.
 pub async fn init(
     state: &Path,
     url: &str,
@@ -174,7 +188,9 @@ pub async fn init(
     release_trust: Option<&Path>,
     conformance: Option<&Path>,
     key_source: KeySource,
+    bridge: bool,
 ) -> Result<()> {
+    super::entry_socket(state)?;
     let files = directory(state);
     if state.join("endpoint.db").try_exists()? {
         return Err(Error::denied(
@@ -272,6 +288,7 @@ pub async fn init(
         }),
         addresses,
         identity: opened.info.identity,
+        bridge,
     };
     // Last: without it nothing here counts as set up.
     write(
@@ -366,6 +383,7 @@ pub fn status(state: &Path) -> Result<()> {
     let digest = crate::process::file_digest(std::fs::File::open(crate::process::program()?)?)?;
     let record = record(&files, digest);
     print(&serde_json::json!({
+        "bridge": served_bridge(&files)?,
         "url": host.url,
         "key_source": host.key_source.name(),
         "basis": "declared",
@@ -512,6 +530,7 @@ fn grant(files: &Path, host: Host, ownership: Option<rtk_custodian::Ownership>) 
             .map(|server| Ok(pin(&std::fs::read(files.join(format!("{server}.der")))?)?.0))
             .collect::<Result<_>>()?,
         identity: host.identity,
+        bridge: host.bridge || served_bridge(files)?.is_some(),
     };
     show(&grant, next)
 }
@@ -557,6 +576,7 @@ pub async fn connect(state: &Path, typed: &str, owner: Option<&str>) -> Result<(
         statement_key: hex(&grant.identity.statement_key.to_bytes()),
         client_certificate: path(CLIENT)?,
         client_key: path(CLIENT_KEY)?,
+        bridge: grant.bridge,
     };
     let configuration = state.join("daemon.toml");
     let text = match std::fs::read_to_string(&configuration) {
@@ -616,6 +636,41 @@ pub fn trust(state: &Path, connection: &Path, fingerprint: &str) -> Result<()> {
     print(
         &serde_json::json!({"fingerprint":pins.fingerprint().map_err(domain)?,"restart_required":true}),
     )
+}
+
+fn served_bridge(files: &Path) -> Result<Option<rtk_custodian::ServedBridge>> {
+    let path = files.join(BRIDGE);
+    path.try_exists()?
+        .then(|| load(&path, "the bridge it serves"))
+        .transpose()
+}
+
+/// Keep the credentials of this one bridge and nobody else's (§17.5, §17.6). The bridge's machine
+/// proposes each credential's policy, so where it may go is named here, by the custodian's operator.
+pub fn bridge(
+    state: &Path,
+    platform: crate::process::BridgePlatform,
+    principal: rtk_types::PrincipalId,
+    accounts: Vec<String>,
+    destinations: Vec<String>,
+) -> Result<()> {
+    let files = directory(state);
+    load::<Host>(&files.join(HOST), "remote custodian")?;
+    let bridge =
+        rtk_custodian::ServedBridge::new(principal, platform.as_str(), accounts, destinations)
+            .map_err(domain)?;
+    if served_bridge(&files)?.is_some_and(|served| {
+        served.principal != bridge.principal || served.platform != bridge.platform
+    }) {
+        return Err(Error::denied(
+            "this custodian keeps another bridge's credentials; give this bridge a custodian of its own",
+        ));
+    }
+    write(
+        &files.join(BRIDGE),
+        &rtk_codec::to_vec(&bridge).map_err(domain)?,
+    )?;
+    print(&serde_json::json!({"bridge":bridge,"restart_required":true}))
 }
 
 /// Replace the entire list, including with a signed empty list.
@@ -716,6 +771,32 @@ pub fn disconnect(state: &Path) -> Result<()> {
 
 /// Serve the custodian's use API until `stop`.
 pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    serve_on(state, stop, crate::second_device::host_mark).await
+}
+
+/// Exercise the server with a simulated second machine in the process tests.
+#[cfg(feature = "test-support")]
+pub async fn serve_fixture(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
+    // The console signed the installation's real, pair-scoped mark. Simulate
+    // separation only for the client's independently scoped connection probe.
+    let machine = placement(&directory(state))?.pair.machine;
+    serve_on(state, stop, move |name| {
+        let mark = crate::second_device::host_mark(name);
+        if mark.machine == Some(machine) {
+            mark
+        } else {
+            rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+        }
+    })
+    .await
+}
+
+async fn serve_on(
+    state: &Path,
+    stop: impl Future<Output = ()>,
+    mark: impl Fn(rtk_types::PrincipalId) -> rtk_identity::HostMark + Clone + Send + Sync + 'static,
+) -> Result<()> {
+    let socket = super::entry_socket(state)?;
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
     let client = match std::fs::read(files.join(CLIENT)) {
@@ -754,6 +835,11 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
             "the store does not belong to this remote custodian",
         ));
     }
+    if let Some(bridge) = served_bridge(&files)? {
+        custodian.serve_only(bridge);
+    } else if host.bridge {
+        custodian.serve_bridge();
+    }
     let path = files.join("recipients.toml");
     if path.try_exists()? {
         let pins = crate::connection::read(&path)?;
@@ -763,7 +849,8 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
             &pins.broker,
             move || crate::partners::installed(&state),
             cancellation.clone(),
-        )?;
+        )
+        .await?;
         custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
     }
     let key = files.join("backup-key.rce");
@@ -774,7 +861,23 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     }
     custodian.establish_conformance(false);
     let listener = tokio::net::TcpListener::bind(host.listen).await?;
-    tracing::info!(target: "rtk_service", listen = %host.listen, "serving the custodian's use API");
+    note!(
+        Info,
+        Step::Listener,
+        "serving the custodian's use API",
+        port = host.listen.port()
+    );
+    let mut seed = Zeroizing::new([0; 32]);
+    rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut *seed)
+        .map_err(|_| Error::refused(Outcome::Failed, "entry credential"))?;
+    let (tokens, _) = super::token_from_entropy(seed.clone())?;
+    let local = rtk_ipc::IpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(tokens),
+    )
+    .await?;
+    write(&socket.with_extension("token"), &*seed)?;
+    let ingest = rtk_custodian::remote::serve_entries(custodian.clone(), local);
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     let served = rtk_custodian::remote::serve_managed(
         custodian.clone(),
@@ -784,7 +887,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
             TrustRoots::Private(vec![client.clone().into()]),
             vec![pin(&client)?],
         ),
-        crate::second_device::host_mark,
+        mark,
         move |identity| {
             if identity.statement_key != host.identity.statement_key {
                 return Err(Outcome::SignatureInvalid.into());
@@ -799,6 +902,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
         stop,
     );
     let result = tokio::select! {
+        result = ingest => result.map_err(domain),
         served = served => served.map_err(|error| {
             Error::refused(error.outcome(), "the custodian's use API")
         }),

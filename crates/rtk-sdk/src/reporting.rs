@@ -30,6 +30,8 @@ pub(crate) const CONTROL: &str = "rtk-sdk.reporting/1";
 pub(crate) const OFFER_CONTROL: &str = "rtk-sdk.report-offer/1";
 const OFFER: &str = "report-offer";
 pub(crate) const EVIDENCE: &str = "header-mismatch-evidence";
+// One authorization per journaled send, consumed atomically with outbox submission.
+const READY: &str = "report-ready";
 const DONE: &str = "report-effect";
 const PRESERVED: &str = "preserved-report";
 const KEY: &str = "rtk-sdk.moderator";
@@ -45,8 +47,60 @@ pub struct ReportRecipient {
     pub device: DeviceId,
     pub key: X25519Public,
     pub host_operated: bool,
+    pub onward_policy: String,
     pub retention: DurationMs,
     pub expires: Timestamp,
+}
+impl ReportRecipient {
+    fn matches(&self, member: &DeviceCertificate) -> bool {
+        self.principal == member.principal && self.device == member.device
+    }
+
+    fn check_terms(&self) -> Result<()> {
+        if self.onward_policy.trim().is_empty()
+            || !rtk_labels::inventory::valid_text(&self.onward_policy, 128)
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
+
+    fn destination(&self) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+        let mut route = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "Moderator {} on {} ({})",
+                self.principal, self.device, self.onward_policy
+            ),
+            kind: DestinationKind::Moderator,
+            placement: Placement::Service {
+                // Unnamed service parties are classified as host-operated.
+                operator: if self.host_operated {
+                    None
+                } else {
+                    Some(
+                        self.principal
+                            .to_string()
+                            .parse()
+                            .map_err(|_| Outcome::Malformed)?,
+                    )
+                },
+                infrastructure: if self.host_operated {
+                    None
+                } else {
+                    Some(
+                        self.device
+                            .to_string()
+                            .parse()
+                            .map_err(|_| Outcome::Malformed)?,
+                    )
+                },
+            },
+        };
+        route.id = route.expected_id().map_err(|_| Outcome::Malformed)?;
+        Ok(route)
+    }
 }
 impl Statement for ReportRecipient {
     fn statement_class(&self) -> StatementClass {
@@ -85,6 +139,15 @@ impl crate::SpacePolicy {
             (None, None) => Reporting::Off,
         }
     }
+    pub(crate) fn moderator_route(
+        &self,
+        now: Timestamp,
+    ) -> Result<Option<rtk_labels::inventory::Destination>> {
+        match self.reporting() {
+            Reporting::To(to) if to.statement.expires > now => to.statement.destination().map(Some),
+            _ => Ok(None),
+        }
+    }
     /// Whether anybody said where reports go, or that they go nowhere. Until then a member that was
     /// given `report` by name keeps it.
     pub(crate) fn reporting_declared(&self) -> bool {
@@ -92,7 +155,21 @@ impl crate::SpacePolicy {
     }
 }
 /// What the space's label says about reporting (§9.4: a space that disables it says so).
-pub(crate) fn label_line(policy: &crate::SpacePolicy) -> String {
+impl crate::SpacePolicy {
+    /// The current moderation model and costs of reporting (§9.4, §12.7).
+    pub fn reporting_label(&self) -> String {
+        let line = label_line(self);
+        if self.policy.confidentiality == rtk_types::Confidentiality::Sealed {
+            format!(
+                "{line} Sealed-space moderation through member reports provides {}.",
+                rtk_policy::SEALED_MODERATION
+            )
+        } else {
+            line
+        }
+    }
+}
+fn label_line(policy: &crate::SpacePolicy) -> String {
     use rtk_labels::{ReportingMode, reporting_label};
     let r = match policy.reporting() {
         Reporting::Off => {
@@ -107,7 +184,7 @@ pub(crate) fn label_line(policy: &crate::SpacePolicy) -> String {
         Reporting::To(recipient) => &recipient.statement,
     };
     format!(
-        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch).{}",
+        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext and every file key, including keys for expired files that may still open other copies, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). The sequencer learns which messages the moderator checks. Declared onward disclosure policy: {:?}.{}",
         reporting_label(ReportingMode::Enabled),
         r.principal,
         r.device,
@@ -115,6 +192,7 @@ pub(crate) fn label_line(policy: &crate::SpacePolicy) -> String {
             .as_millis()
             .div_ceil(DurationMs::from_hours(1).as_millis()),
         r.expires.as_millis(),
+        r.onward_policy,
         if r.host_operated {
             " The host operates this moderator: each report is a disclosure the host can read."
         } else {
@@ -133,6 +211,9 @@ pub struct EncryptedReport {
     pub source: MessageRef,
     pub recipient: DeviceId,
     pub expires: Timestamp,
+    // RCE rejects an old packet when decoding the whole bundle, before
+    // verifying any item or recording evidence, even for mixed context.
+    #[serde(rename = "envelope_v2")]
     pub envelope: HpkeEnvelope,
 }
 /// What a member reports.
@@ -202,6 +283,10 @@ pub struct ReportedMessage {
 /// A reported message whose sender, header and content are proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedMessage {
+    pub evidence: rtk_api::dto::ReportEvidence,
+    /// The reported policy as sent, without the capability token or any envelope.
+    #[cfg(feature = "surface")]
+    pub use_policy: Option<serde_json::Value>,
     pub sender_device: DeviceId,
     /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
     pub on_behalf_of: Option<PrincipalId>,
@@ -213,6 +298,7 @@ pub struct VerifiedMessage {
 
 fn check_recipient(ctx: &Ctx<'_>, value: &Signed<ReportRecipient>) -> Result<()> {
     let c = &value.statement;
+    c.check_terms()?;
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -231,9 +317,10 @@ fn check_member(policy: &ReportingPolicy, roster: &[DeviceCertificate]) -> Resul
         return Ok(());
     };
     let named = &recipient.statement;
+    named.check_terms()?;
     let member = roster
         .iter()
-        .find(|m| m.device == named.device && m.principal == named.principal)
+        .find(|m| named.matches(m))
         .ok_or(Outcome::NotAdmitted)?;
     recipient.verify(&member.device_key)?;
     if named.retention == DurationMs::ZERO {
@@ -289,10 +376,18 @@ pub(crate) fn verify_held(
 pub(crate) fn follow_roster(policy: &mut crate::SpacePolicy, roster: &[DeviceCertificate]) {
     if let Some(declared) = &mut policy.reporting
         && let Some(recipient) = &declared.recipient
-        && roster
+        && !roster
             .iter()
-            .all(|member| member.device != recipient.statement.device)
+            .any(|member| recipient.statement.matches(member))
     {
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Disclosure,
+            "reporting device in the space",
+            from = true,
+            to = false,
+            space = declared.space
+        );
         declared.recipient = None;
     }
 }
@@ -309,18 +404,27 @@ pub(crate) fn receive_offer(
     }
     check_recipient(ctx, &offer)?;
     ctx.tx
-        .put(OFFER, &offer_key(space, offer.statement.device), &offer)
+        .put(OFFER, &offer_key(space, &offer.statement), &offer)
 }
-fn offer_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+fn offer_key(space: SpaceId, recipient: &ReportRecipient) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        recipient.principal.as_bytes(),
+        recipient.device.as_bytes(),
+    ]
+    .concat()
 }
-fn offers(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+fn offers(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
+    let roster = crate::space::shown_roster(ctx, space)?;
     Ok(ctx
         .tx
         .scan::<Signed<ReportRecipient>>(OFFER, space.as_bytes())?
         .into_iter()
         .map(|(_, offer)| offer)
-        .filter(|offer| offer.statement.expires > ctx.now)
+        .filter(|offer| {
+            offer.statement.expires > ctx.now
+                && roster.iter().any(|member| offer.statement.matches(member))
+        })
         .collect())
 }
 fn recipient(
@@ -328,6 +432,7 @@ fn recipient(
     host_operated: bool,
     retention: DurationMs,
     expires: Timestamp,
+    onward_policy: String,
 ) -> Result<Signed<ReportRecipient>> {
     if retention == DurationMs::ZERO || expires <= ctx.now {
         return Err(Outcome::Malformed.into());
@@ -340,17 +445,17 @@ fn recipient(
             key
         }
     };
-    Ok(Signed::sign(
-        ReportRecipient {
-            principal: ctx.principal()?,
-            device: ctx.inner.device,
-            key: key.public_key(),
-            host_operated,
-            retention,
-            expires,
-        },
-        ctx.inner.keys().signing(),
-    )?)
+    let terms = ReportRecipient {
+        principal: ctx.principal()?,
+        device: ctx.inner.device,
+        key: key.public_key(),
+        host_operated,
+        onward_policy,
+        retention,
+        expires,
+    };
+    terms.check_terms()?;
+    Ok(Signed::sign(terms, ctx.inner.keys().signing())?)
 }
 fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result<crate::OutboxId> {
     let thread = crate::space::load(ctx.tx, space)?.main_thread;
@@ -364,7 +469,7 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result
         ),
     )
 }
-fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
+pub(crate) fn declare(ctx: &mut Ctx<'_>, policy: ReportingPolicy) -> Result<crate::OutboxId> {
     crate::facts::require_fresh_in(ctx, policy.space)?;
     // Validate without publishing an unsequenced policy.
     let record = crate::space::load(ctx.tx, policy.space)?;
@@ -440,13 +545,57 @@ fn preserved(ctx: &Ctx<'_>, source: MessageRef) -> Result<Option<EncryptedReport
     };
     Ok(ctx
         .tx
-        .get::<EncryptedReport>(PRESERVED, &crate::store::seq_key(source.space, source.seq))?
+        .get::<(ReportRecipient, EncryptedReport)>(
+            PRESERVED,
+            &crate::store::seq_key(source.space, source.seq),
+        )?
+        .filter(|(terms, _)| terms == &recipient.statement)
+        .map(|(_, packet)| packet)
         .filter(|packet| {
             packet.source == source
                 && packet.recipient == recipient.statement.device
                 && packet.expires > ctx.now
         }))
 }
+/// A raw Compose must spend exactly the same journal authorizations as a ReportDraft.
+pub(crate) fn check_packets(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    bytes: &[u8],
+    queueing: bool,
+) -> Result<()> {
+    let bundle: ReportBundle = rtk_codec::from_slice(bytes)?;
+    if bundle.packets().next().is_none() {
+        return Ok(());
+    }
+    let recipient = current(ctx, space)?.statement;
+    crate::egress::authorize(ctx, space, recipient.destination()?.id)?;
+    for packet in bundle.packets() {
+        if packet.source.space != space
+            || packet.recipient != recipient.device
+            || packet.expires <= ctx.now
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !queueing {
+            continue;
+        }
+        if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
+            crate::dispatch::report_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
+        }
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(packet, &recipient))?);
+        let key = ctx
+            .tx
+            .keys_after(READY, &digest, &[], 1)?
+            .into_iter()
+            .next()
+            .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+        ctx.tx.delete(READY, &key)?;
+    }
+
+    Ok(())
+}
+
 /// Open a packet sealed to this device's moderator key.
 fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
@@ -461,14 +610,23 @@ fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     }
     Ok(report)
 }
-/// Open one packet and verify it by itself: who sent the message, that the broker accepted it, and
-/// that this is what it said.
-pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+const TAG_CHECK: &str = "report-tag-check";
+
+/// Check locally before asking the sequencer about any delivery metadata.
+fn authenticated(
+    ctx: &Ctx<'_>,
+    packet: &EncryptedReport,
+) -> Result<(
+    FrankedReport,
+    PrincipalId,
+    [u8; 32],
+    rtk_crypto::VerifyingKey,
+)> {
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
-    let sender = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender =
+        crate::facts::sender(ctx.tx, header)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     // The sender may have rotated its key or left since.
     let key = crate::evidence::historical_signer(ctx, device, header)?;
     let roster = [(
@@ -479,14 +637,74 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
         },
     )]
     .into();
-    let sequencer = crate::sequencer::key(ctx, header.statement.space)?;
+    let sequencer = crate::sequencer::key_of(ctx, report.annotation())?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(report.annotation())?);
+    // A rotation preserves the franking key. A different server appointed by
+    // the members must rely on the former server's verified signature (§9.4, §18.4).
+    let maker = crate::server_keys::newest(ctx.tx, sequencer)?;
+    Ok((report, sender, digest, maker))
+}
+
+/// `authenticated` checked this exact position and the server's key history. Only an
+/// installed appointment can retire its MAC check. A failed connection never does.
+fn former_server(
+    ctx: &Ctx<'_>,
+    source: MessageRef,
+    maker: rtk_crypto::VerifyingKey,
+) -> Result<bool> {
+    let space = source.space;
+    if maker == crate::succession::retention_key(ctx, space)? {
+        return Ok(false);
+    }
+    if let Some((_, through, _)) = crate::succession::archive(ctx.tx, space)? {
+        return Ok(source.seq <= through);
+    }
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    Ok(crate::sequencer::intervals(&moves).any(|(end, _)| source.seq <= end))
+}
+
+/// Show which evidence established acceptance, independently for each item.
+pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+    use rtk_api::dto::ReportEvidence;
+    let (report, sender, digest, maker) = authenticated(ctx, packet)?;
+    let check = ctx
+        .tx
+        .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?;
+    let evidence = match check {
+        Some(check) => {
+            let checked = check.verify(&crate::server_keys::of_kept(ctx.tx, maker, &check)?)?;
+            if checked.annotation_digest != digest || !checked.valid {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            ReportEvidence::TagChecked
+        }
+        None if former_server(ctx, packet.source, maker)? => {
+            ReportEvidence::FormerServerSignedDeliveryTagNotRechecked
+        }
+        None => return Err(Outcome::PolicyInputStale.into()),
+    };
+    let header = report.header();
+    let device = header.statement.sender_device;
     let statement = &report.annotation().statement;
     // A report carries the bytes its sender committed to. A message's plaintext has them behind
     // their length.
     let mut plaintext = zeroize::Zeroizing::new(Vec::new());
     rtk_codec::write_bytes(&mut plaintext, report.plaintext());
+    let decoded = rtk_proto::SealedBody::from_plaintext(&plaintext).ok();
     Ok(VerifiedMessage {
+        evidence,
+        #[cfg(feature = "surface")]
+        use_policy: decoded.as_ref().and_then(|body| {
+            let Payload::Secret(secret) = &body.payload else {
+                return None;
+            };
+            let bundle = rtk_custodian::PolicyBundle::decode(&secret.policy).ok()?;
+            if bundle.policy.handle != secret.handle.id() {
+                return None;
+            }
+            serde_json::to_value(bundle.policy).ok()
+        }),
         sender_device: device,
         on_behalf_of: crate::delegate::writer(ctx, &header.statement)?,
         entry: HistoryEntry {
@@ -501,9 +719,14 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
                 &header.statement.kind,
             )?,
         },
-        body: rtk_proto::SealedBody::from_plaintext(&plaintext)
-            .ok()
-            .map(|body| SealedBodyView::of(&body, None, None)),
+        body: decoded.as_ref().map(|body| {
+            let mut view = SealedBodyView::of(body, None, None);
+            for (file, source) in view.attachments.iter_mut().zip(&body.attachments) {
+                file.expires_at = source.deadline(statement.delivered_at);
+                file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
+            }
+            view
+        }),
     })
 }
 
@@ -514,8 +737,9 @@ impl Endpoint {
         host_operated: bool,
         retention: DurationMs,
         expires: Timestamp,
+        onward_policy: String,
     ) -> Result<Signed<ReportRecipient>> {
-        self.run(move |ctx| recipient(ctx, host_operated, retention, expires))
+        self.run(move |ctx| recipient(ctx, host_operated, retention, expires, onward_policy))
             .await
     }
     /// Offer this device to the members of `space` as the recipient of their reports.
@@ -525,11 +749,12 @@ impl Endpoint {
         host_operated: bool,
         retention: DurationMs,
         expires: Timestamp,
+        onward_policy: String,
     ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
-            let offer = recipient(ctx, host_operated, retention, expires)?;
+            let offer = recipient(ctx, host_operated, retention, expires, onward_policy)?;
             ctx.tx
-                .put(OFFER, &offer_key(space, ctx.inner.device), &offer)?;
+                .put(OFFER, &offer_key(space, &offer.statement), &offer)?;
             queue(ctx, space, OFFER_CONTROL, rtk_codec::to_vec(&offer)?)
         })
         .await
@@ -651,14 +876,9 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let completed = ctx.tx.scan::<Vec<u8>>(DONE, &[])?;
             for packet in report.packets() {
                 if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
                     crate::dispatch::report_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
-                }
-                let encoded = rtk_codec::to_vec(packet)?;
-                if !completed.iter().any(|(_, known)| known == &encoded) {
-                    return Err(Outcome::JournalUnavailable.into());
                 }
             }
             // The moderator's devices let go of the report when its recipient said they would, or
@@ -700,8 +920,7 @@ impl Endpoint {
         });
         Ok(entries)
     }
-    /// Read a report sent to this device: every message in it opened and verified on its own.
-    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+    async fn report_bundle(&self, report: MessageRef) -> Result<(HistoryEntry, ReportBundle)> {
         let entry = self
             .history_entry(report)
             .await?
@@ -713,6 +932,12 @@ impl Endpoint {
         if bundle.packets().count() > MAX_REPORTED {
             return Err(Outcome::Malformed.into());
         }
+        Ok((entry, bundle))
+    }
+
+    /// Offline read. Until BrokerClient::read_report checks an annotation, its item remains unverified.
+    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+        let (entry, bundle) = self.report_bundle(report).await?;
         self.run_changed(move |ctx| {
             let reason = bundle.reason(ctx, entry.message.space)?;
             let mut items = Vec::new();
@@ -747,6 +972,77 @@ impl Endpoint {
     }
 }
 
+impl crate::BrokerClient {
+    /// Explicit moderator read (§9.4). The sequencer learns the selected delivery metadata.
+    /// Its signed MAC checks also serve passive and subsequent offline views.
+    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+        use rtk_broker::report_tag::{CHECK, Check, Query};
+        let (_, bundle) = self.endpoint.report_bundle(report).await?;
+        let queries = self
+            .endpoint
+            .run(move |ctx| {
+                bundle.reason(ctx, report.space)?;
+                let mut queries = Vec::new();
+                for packet in bundle.packets() {
+                    if packet.source.space != report.space {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    let Ok((opened, _, digest, maker)) =
+                        crate::receive::verdict(authenticated(ctx, packet))?
+                    else {
+                        continue;
+                    };
+                    if ctx.tx.exists(TAG_CHECK, &digest)? {
+                        continue;
+                    }
+                    if former_server(ctx, packet.source, maker)? {
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Client,
+                            "reported message was stamped by an earlier server; its signature stands in for the check",
+                            space = report.space
+                        );
+                    } else {
+                        queries.push((
+                            digest,
+                            Query {
+                                header: opened.header().clone(),
+                                annotation: opened.annotation().clone(),
+                            },
+                        ));
+                    }
+                }
+                Ok(queries)
+            })
+            .await?;
+        for (digest, query) in queries {
+            let answer = self
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability"))?,
+                    CHECK.into(),
+                    query,
+                )
+                .await?;
+            let check: Signed<Check> = rtk_codec::from_slice(&answer.body)?;
+            self.endpoint
+                .run(move |ctx| {
+                    if check
+                        .verify(&crate::sequencer::key(ctx, report.space)?)?
+                        .annotation_digest
+                        != digest
+                    {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    ctx.tx.put(TAG_CHECK, &digest, &check)
+                })
+                .await?;
+        }
+        self.endpoint.read_report(report).await
+    }
+}
+
 pub struct ReportSystem {
     endpoint: Endpoint,
     plan: ReportPlan,
@@ -760,6 +1056,10 @@ impl ReportSystem {
     }
 }
 impl ExternalSystem for ReportSystem {
+    // Posting the packet as a request result would itself deliver it to the moderator.
+    fn private(&self) -> bool {
+        true
+    }
     fn declaration(&self) -> ExternalDeclaration {
         ExternalDeclaration {
             durable_external_keys: true,
@@ -774,7 +1074,11 @@ impl ExternalSystem for ReportSystem {
     fn disclosure(&self) -> Option<Disclosure> {
         Some(Disclosure {
             object: DisclosedObject::Message(self.plan.source),
-            path: DisclosurePath::Report,
+            path: if self.plan.preserve {
+                DisclosurePath::ReportPreserve
+            } else {
+                DisclosurePath::Report
+            },
             recipient_class: RecipientClass::NamedSink,
             host_operated: self.recipient.statement.host_operated,
             expiry: Some(self.recipient.statement.expires),
@@ -806,23 +1110,6 @@ impl ExternalSystem for ReportSystem {
                 if recipient != declared {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                // The source was checked against the record this endpoint holds when the system
-                // was made: a record that is gone now is a fault of its storage.
-                let held = crate::receive::held(ctx.tx, plan.source)?;
-                crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
-                let (_, body) = if held.has_content() {
-                    crate::receive::held_opened(ctx.tx, &held)?
-                } else {
-                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
-                    let bytes = ctx
-                        .tx
-                        .get_secret(EVIDENCE, &key)?
-                        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                    crate::receive::check_opening(ctx.tx, &held, bytes)?
-                };
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,
@@ -842,29 +1129,65 @@ impl ExternalSystem for ReportSystem {
                 } else {
                     reportability.authorize(&policy, Some(&intent), &roster)?;
                 }
-                let report = FrankedReport::from_body(body, held.header, held.annotation)?;
-                let expires = ctx
-                    .now
-                    .saturating_add(recipient.retention)
-                    .min(recipient.expires);
-                let aad = rtk_codec::to_vec(&(plan.source, recipient.device, expires))?;
-                let packet = EncryptedReport {
-                    source: plan.source,
-                    recipient: recipient.device,
-                    expires,
-                    envelope: rtk_crypto::hpke_seal(
-                        &recipient.key,
-                        b"ratatoskr.report",
-                        &aad,
-                        &report.encode()?,
-                    )?,
+                let packet = if !plan.preserve
+                    && let Some(packet) = preserved(ctx, plan.source)?
+                {
+                    packet
+                } else {
+                    // The source was checked against the record this endpoint holds when the system
+                    // was made: a record that is gone now is a fault of its storage.
+                    let held = crate::receive::held(ctx.tx, plan.source)?;
+                    crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
+                    if crate::burn::redacted(ctx.tx, plan.source)? {
+                        return Err(Outcome::TargetBurned.into());
+                    }
+                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                    let body = if held.has_content() {
+                        crate::receive::held_body(ctx.tx, &held)?
+                    } else {
+                        // Quarantined honesty failures retain the authenticated opening.
+                        let bytes = ctx
+                            .tx
+                            .get_secret(EVIDENCE, &key)?
+                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                        crate::store::stored_body(&bytes)?
+                    };
+                    let opening = body.encode()?;
+                    crate::receive::verify_held(&held, &body, &opening)?;
+                    let report = FrankedReport::from_parts(
+                        opening,
+                        body.franking_key,
+                        held.header,
+                        held.annotation,
+                    )?;
+                    let expires = ctx
+                        .now
+                        .saturating_add(recipient.retention)
+                        .min(recipient.expires);
+                    let aad = rtk_codec::to_vec(&(plan.source, recipient.device, expires))?;
+                    EncryptedReport {
+                        source: plan.source,
+                        recipient: recipient.device,
+                        expires,
+                        envelope: rtk_crypto::hpke_seal(
+                            &recipient.key,
+                            b"ratatoskr.report",
+                            &aad,
+                            &report.encode()?,
+                        )?,
+                    }
                 };
                 if plan.preserve {
                     ctx.tx.put(
                         PRESERVED,
                         &crate::store::seq_key(plan.source.space, plan.source.seq),
-                        &packet,
+                        &(recipient, &packet),
                     )?;
+                } else {
+                    let mut key =
+                        rtk_crypto::sha256(&rtk_codec::to_vec(&(&packet, recipient))?).to_vec();
+                    key.extend_from_slice(&permit.ext_key.0);
+                    ctx.tx.put(READY, &key, &())?;
                 }
                 let bytes = rtk_codec::to_vec(&packet)?;
                 ctx.tx.put(DONE, &permit.ext_key.0, &bytes)?;

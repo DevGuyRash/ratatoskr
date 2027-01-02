@@ -224,6 +224,8 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     chain.append_tombstone(&global, &f.devices).unwrap();
     let checkpoint = Checkpoint {
         readmission: None,
+        burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(2),
         chain_heads: vec![chain.head()],
@@ -268,6 +270,7 @@ fn member_burn_projection_refuses_a_generation_rollback_at_the_next_position() {
         prev_hash: EntryHash::GENESIS,
         notice: None,
         proof: None,
+        compacted: None,
     };
     let mut feed = BurnFeed::new(space());
     feed.apply_record(
@@ -287,6 +290,7 @@ fn member_burn_projection_refuses_a_generation_rollback_at_the_next_position() {
         prev_hash: first.head.hash,
         notice: None,
         proof: None,
+        compacted: None,
     };
     assert!(
         feed.apply_record(
@@ -336,6 +340,7 @@ fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_dele
             prev_hash: entry.prev_hash(),
             notice: Some(notice),
             proof: Some((tombstone, f.annotation.clone())),
+            compacted: None,
         },
         &f.broker,
     )
@@ -415,6 +420,22 @@ fn member_burn_projection_authenticates_links_and_never_turns_a_notice_into_dele
             .is_none()
     );
     assert_eq!(metadata_only.journal_head(), entry.head());
+    let mut hidden = feed.clone();
+    let mut omitted = record.statement.clone();
+    omitted.notice = None;
+    omitted.proof = None;
+    hidden
+        .apply_record(
+            &Signed::sign(omitted, &f.broker).unwrap(),
+            &f.broker_public,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(metadata_only.journal_head(), hidden.journal_head());
+    assert_ne!(metadata_only.burn_checkpoint(1), hidden.burn_checkpoint(1));
+    assert_eq!(metadata_only.burn_checkpoint(0), hidden.burn_checkpoint(0));
+    assert_eq!(metadata_only.burn_checkpoint(2), None);
     let effects = feed
         .apply_record(&record, &f.broker_public, Some(&verified), true)
         .unwrap()

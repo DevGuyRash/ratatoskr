@@ -301,6 +301,7 @@ pub fn page(space: Option<rtk_types::SpaceId>, limit: u32) -> rtk_api::dto::Page
 
 pub fn solo() -> rtk_api::dto::SpaceCreateRequest {
     rtk_api::dto::SpaceCreateRequest {
+        external_rejoin: false,
         name: "template.solo".into(),
         template: "template.solo".parse().unwrap(),
         confidentiality: rtk_types::Confidentiality::Sealed,

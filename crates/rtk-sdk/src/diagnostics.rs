@@ -9,17 +9,35 @@ pub struct RoleObservation {
     pub binding_seq: Option<rtk_types::Seq>,
 }
 
+/// The authorized trace and request evidence as observed in the same replay (§21.1).
+pub struct MessageExplanation {
+    pub receipts: Vec<rtk_proto::Receipt>,
+    pub report: rtk_explain::explain::ExplainReport,
+    pub attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
+    pub outcomes: Vec<rtk_proto::Signed<rtk_proto::OutcomeRecord>>,
+    pub evidence_gap: bool,
+}
+
 pub struct MessageTrace {
     /// This sender's space-wide report history has a gap through this position.
     pub reports_missing_through: Option<u64>,
+    pub sender_device: rtk_types::DeviceId,
+    /// Rule the recipient elected to disclose, never an authorization.
+    pub refusal_rule: Option<rtk_policy::RuleRef>,
+    /// Only the recipient learns that one of its own unpublished rules applied.
+    pub private_refusal: bool,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
+    pub sequencer_generation: Generation,
+    /// Authority generation. Zero when the position was never evaluated here.
     pub generation: Generation,
     pub policy_generation: Generation,
     pub requested: WakeLevel,
     pub granted: WakeLevel,
-    /// For this principal's own message, why the broker granted less than was asked (§11.2).
+    /// Why the broker or a recipient reduced this principal's wake (§11.2).
     pub wake_outcome: Option<Outcome>,
+    /// The broker's original reason, even when a recipient also reduced a grant.
+    pub broker_wake_outcome: Option<Outcome>,
     pub received_at: rtk_types::Timestamp,
     pub burn: rtk_proto::HeaderBurnClass,
 }
@@ -54,27 +72,52 @@ pub(crate) fn visible_device(
     device: rtk_types::DeviceId,
 ) -> Result<rtk_types::PrincipalId> {
     let me = ctx.principal()?;
-    let principal =
-        crate::facts::principal_of(ctx.tx, device)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if principal == me {
-        return Ok(principal);
+    // Two people can have a device with this number. Answer for the one that may be shown.
+    let holders = crate::facts::holders(ctx.tx, device)?;
+    if holders.contains(&me) {
+        return Ok(me);
     }
     for (_, record) in ctx
         .tx
         .scan::<crate::space::SpaceRecord>(crate::store::kind::SPACE, &[])?
     {
-        if record.policy.holds_at(me, "read", ctx.now)
-            && crate::space::info(ctx, record.space)?
-                .members
-                .contains(&principal)
-        {
-            return Ok(principal);
+        if record.policy.holds_at(me, "read", ctx.now) {
+            let members = crate::space::info(ctx, record.space)?.members;
+            if let Some(shown) = holders.iter().find(|holder| members.contains(*holder)) {
+                return Ok(*shown);
+            }
         }
     }
     Err(Outcome::NotFound.into())
 }
 
+const ACTION: &str = "controller-space-action";
+
+pub(crate) fn record_action(
+    tx: &crate::store::Tx<'_>,
+    action: &rtk_explain::explain::ControllerAction,
+) -> Result<()> {
+    tx.put(
+        ACTION,
+        &crate::store::seq_key(action.space, action.sequence),
+        action,
+    )
+}
+
+fn actions(tx: &crate::store::Tx<'_>) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+    Ok(tx
+        .scan(ACTION, &[])?
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect())
+}
+
 impl Endpoint {
+    /// Local approvals and completed reveals attributable to controller signatures (§4.11).
+    pub async fn controller_actions(&self) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+        self.run(|ctx| actions(ctx.tx)).await
+    }
+
     /// Compose an authorized metadata target from the same persisted facts execution uses.
     pub async fn explain_metadata(
         &self,
@@ -124,6 +167,7 @@ impl Endpoint {
                     Item::Device(DeviceReport {
                         declared,
                         enforcement_scope,
+                        events: crate::identity_journal::device_events(ctx, principal, device)?,
                         id: device,
                         principal,
                         revoked_at,
@@ -141,7 +185,7 @@ impl Endpoint {
                     let posture = crate::posture::current(
                         ctx.tx,
                         &ctx.inner.trust,
-                        ctx.inner.device,
+                        (me, ctx.inner.device),
                         ctx.now,
                     )?;
                     let keys = set
@@ -186,6 +230,7 @@ impl Endpoint {
                         })
                         .map(|record| crate::identity_journal::proposal_id(&record.digest))
                         .collect();
+                    report.actions = actions(ctx.tx)?;
                     report.suspect_actions =
                         crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
@@ -209,7 +254,20 @@ impl Endpoint {
                     Item::JoinRequest(crate::join_flow::explain_request(ctx, id)?)
                 }
                 Target::Consent(principal) => {
-                    let mut selected = None;
+                    // Membership can have ended in every space. The caller can still
+                    // ask about their own duties without learning a former peer's rules.
+                    let mut selected = if principal == me {
+                        Some(Item::Consent(rtk_explain::consent::ConsentView::evaluate(
+                            me,
+                            None,
+                            ctx.now,
+                            rtk_proto::ConsentAction::Contact,
+                            &Default::default(),
+                            ctx.identity()?.credential.statement.kind,
+                        )))
+                    } else {
+                        None
+                    };
                     for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
                         if !record.policy.holds_at(me, "read", ctx.now)
                             || !crate::space::info(ctx, record.space)?
@@ -221,7 +279,12 @@ impl Endpoint {
                         let rules = crate::consent::published_rules(ctx, record.space, principal)?;
                         let facts = crate::facts::load(ctx.tx, principal)?
                             .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                        let world = crate::consent::world(ctx, &record, me, None)?;
+                        let mut world = crate::consent::world(ctx, &record, me, None)?;
+                        world.sender_roles = crate::consent::roles_for(
+                            ctx,
+                            me,
+                            rules.as_ref().and_then(|r| r.manifest()),
+                        )?;
                         let view = rtk_explain::consent::ConsentView::evaluate(
                             principal,
                             rules.as_ref(),
@@ -249,6 +312,11 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        if intent.statement.ledger_id != id
+                            || !crate::ledger_retention::access(ctx, &intent.statement)?.permits()
+                        {
+                            continue;
+                        }
                         intent
                             .verify(
                                 &crate::receive::verdict(crate::evidence::historical_signer(
@@ -259,52 +327,29 @@ impl Endpoint {
                                 .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                             )
                             .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                        if intent.statement.ledger_id != id {
-                            continue;
-                        }
-                        let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds_at(me, "read", ctx.now)
-                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
-                        {
-                            return Err(Outcome::NotFound.into());
-                        }
-                        let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
-                            ctx.tx.get(
-                                crate::evidence::OUTCOME,
-                                &crate::evidence::outcome_key(
-                                    record.space,
-                                    intent.statement.attempt_id,
-                                ),
-                            )?;
-                        if let Some(outcome) = &outcome {
-                            outcome
-                                .verify(
-                                    &crate::evidence::historical_signer(
-                                        ctx,
-                                        outcome.statement.executor,
-                                        outcome,
-                                    )
-                                    .map_err(|_| {
-                                        crate::store::corrupt("disclosure outcome signer")
-                                    })?,
-                                )
-                                .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
-                        }
-                        let state = match outcome.as_ref().map(|record| record.statement.status) {
-                            Some(rtk_proto::OutcomeStatus::Done) => {
-                                rtk_proto::DisclosureState::Acknowledged
+                        let outcome = crate::effect::disclosure_outcome(ctx, &intent.statement)?;
+                        let (ledger, _) =
+                            crate::label_state::ledger(ctx.tx, intent.statement.space)?;
+                        if let Some(entry) = ledger.entry(id) {
+                            if entry.intent() != &intent.statement {
+                                return Err(crate::store::corrupt("disclosure intent binding"));
                             }
-                            Some(rtk_proto::OutcomeStatus::FailedDefinite) => {
-                                rtk_proto::DisclosureState::Rejected
-                            }
-                            _ => rtk_proto::DisclosureState::Possible,
-                        };
-                        found = Some(Item::Disclosure(DisclosureReport {
-                            intent: intent.statement,
-                            state,
-                            destination: rtk_labels::DetailView::Reduced,
-                            revoked_at: None,
-                        }));
+                            let detail =
+                                crate::ledger_retention::detail(ctx, intent.statement.space, id)?;
+                            found = Some(Item::Disclosure(DisclosureReport::from_entry(
+                                entry, detail,
+                            )));
+                        } else if found.is_none() {
+                            // A sealed intent can arrive before the journaled attempt.
+                            found = Some(Item::Disclosure(DisclosureReport {
+                                state: outcome
+                                    .and_then(|o| o.statement.disclosure_state)
+                                    .unwrap_or(rtk_proto::DisclosureState::Possible),
+                                intent: intent.statement,
+                                destination: rtk_labels::DetailView::Reduced,
+                                revoked_at: None,
+                            }));
+                        }
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
@@ -370,7 +415,11 @@ impl Endpoint {
             )?;
             if let Some(tombstone) = &tombstone {
                 tombstone
-                    .verify(&crate::sequencer::key(ctx, reference.space)?)
+                    .verify(&crate::sequencer::kept_key(
+                        ctx,
+                        reference.space,
+                        tombstone,
+                    )?)
                     .map_err(|_| crate::store::corrupt("burn tombstone"))?;
             }
             Ok(tombstone
@@ -402,18 +451,11 @@ impl Endpoint {
             }
             let held = crate::request::require(ctx.tx, space, request)?;
             let descriptor = ctx.inner.registry.resolve(&held.op);
-            let budget: Option<rtk_proto::Signed<crate::BudgetReservation>> = ctx
-                .tx
-                .get("budget-reservation", &crate::request::key(space, request))?;
-            if let Some(budget) = &budget {
-                budget
-                    .verify(&crate::sequencer::key(ctx, space)?)
-                    .map_err(|_| crate::store::corrupt("budget reservation"))?;
-            }
+            let budget = crate::budget::proof(ctx, &held.header, &held.annotation, held.deadline)?;
             Ok((
                 (descriptor.effect_class == rtk_types::EffectClass::E3)
                     .then_some(descriptor.e3_stance),
-                budget.map(|record| record.statement),
+                budget,
             ))
         })
         .await
@@ -428,17 +470,7 @@ impl Endpoint {
     ) -> Result<Option<Generation>> {
         self.run(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
-            match held.claim {
-                None => Ok(None),
-                Some(claim)
-                    if claim.device == ctx.inner.device
-                        && claim.principal == ctx.principal()?
-                        && claim.expires() > ctx.now =>
-                {
-                    Ok(Some(claim.generation))
-                }
-                Some(_) => Err(Outcome::Fenced.into()),
-            }
+            held.owned_generation(ctx)
         })
         .await
     }
@@ -446,8 +478,11 @@ impl Endpoint {
     /// still applies, including to observations retained after a burn or removal.
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
-            let held = readable_message(ctx, reference)?;
-            let own = held.header.statement.sender_device == ctx.inner.device;
+            let held = readable_message(ctx, reference).map_err(|error| match error {
+                SdkError::Outcome(Outcome::NotVisible) => SdkError::Outcome(Outcome::NotFound),
+                other => other,
+            })?;
+            let own = crate::receive::ours(ctx, &held.header)?;
             let roles = held
                 .roles
                 .as_ref()
@@ -469,6 +504,15 @@ impl Endpoint {
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?;
+            let record = crate::space::load(ctx.tx, reference.space)?;
+            let (refusal_rule, private_refusal) = if own {
+                (crate::request::published_rule(ctx, reference)?, false)
+            } else {
+                crate::request::local_refusal(
+                    ctx.tx,
+                    &crate::store::seq_key(reference.space, reference.seq),
+                )?
+            };
             let trace = MessageTrace {
                 reports_missing_through: if own {
                     ctx.tx
@@ -476,7 +520,18 @@ impl Endpoint {
                 } else {
                     None
                 },
+                sender_device: held.header.statement.sender_device,
+                refusal_rule,
+                private_refusal,
                 roles,
+                broker_wake_outcome: if own {
+                    ctx.tx.get(
+                        crate::outbox::WAKE_OUTCOME,
+                        &held.header.statement.idempotency_key.0,
+                    )?
+                } else {
+                    None
+                },
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(
                         ctx.tx,
@@ -485,16 +540,18 @@ impl Endpoint {
                 } else {
                     None
                 },
-                burn: held.header.statement.burn_class.clone(),
+                burn: rtk_retention::policy::timed_class(
+                    &record.policy.tightenings,
+                    reference.seq,
+                    &held.header.statement,
+                ),
                 received_at: held.received_at,
-                generation: held.annotation.statement.generation,
+                sequencer_generation: held.annotation.statement.generation,
+                generation: held.authority_generation.unwrap_or(Generation(0)),
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
-                granted: held.annotation.statement.wake_granted,
-                entry: crate::receive::HistoryEntry::of(
-                    held,
-                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
-                )?,
+                granted: crate::outbox::effective_wake(ctx.tx, &held.annotation.statement)?,
+                entry: crate::receive::HistoryEntry::of(ctx.tx, held, Some(&record))?,
             };
             Ok(trace)
         })
@@ -509,9 +566,34 @@ impl Endpoint {
         wake: bool,
         request: Option<RequestId>,
     ) -> Result<rtk_explain::explain::ExplainReport> {
+        Ok(self
+            .diagnose_message(reference, wake, request, None)
+            .await?
+            .report)
+    }
+
+    /// With a live client, verify the journal and evaluate it only in a transaction
+    /// that always rolls back. Without one, report the local observations alone.
+    pub async fn diagnose_message(
+        &self,
+        reference: MessageRef,
+        wake: bool,
+        request: Option<RequestId>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageExplanation> {
+        Self::preview_reads(self.diagnose(reference, wake, request, client)).await
+    }
+
+    async fn diagnose(
+        &self,
+        reference: MessageRef,
+        wake: bool,
+        request: Option<RequestId>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageExplanation> {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
-            authority_generation: Some(observed.generation),
+            authority_generation: (observed.generation.0 != 0).then_some(observed.generation),
             role_version: observed.role_version(),
             lifecycle: vec![rtk_explain::explain::LifecycleEvent {
                 stage: rtk_explain::explain::Stage::Sequenced,
@@ -520,12 +602,10 @@ impl Endpoint {
             }],
             ..Default::default()
         };
-        if observed.received_at != observed.entry.at
-            && matches!(
-                observed.entry.status,
-                crate::HistoryStatus::Own | crate::HistoryStatus::Validated
-            )
-        {
+        if matches!(
+            observed.entry.status,
+            crate::HistoryStatus::Own | crate::HistoryStatus::Validated
+        ) {
             trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
                 stage: if observed.entry.status == crate::HistoryStatus::Own {
                     rtk_explain::explain::Stage::Accepted
@@ -536,7 +616,8 @@ impl Endpoint {
                 outcome: None,
             });
         }
-        for receipt in self.receipts(reference).await? {
+        let receipts = self.receipts(reference).await?;
+        for receipt in &receipts {
             for (_, outcome) in receipt.expiry() {
                 trace
                     .denials
@@ -574,30 +655,60 @@ impl Endpoint {
                 .denials
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
-        let item = if let Some(request) = request {
-            let report = self
-                .run(move |ctx| {
+        let replay = match client {
+            Some(client) => Some(client.diagnostic_replay(reference.space).await?),
+            None => None,
+        };
+        let (item, attempts, outcomes, evidence_gap) = self
+            .simulate_evidence(move |ctx| {
+                readable_message(ctx, reference)?;
+                if let Some(replay) = replay {
+                    replay.apply(ctx, reference.space)?;
+                }
+                let mut attempts = Vec::new();
+                let mut outcomes = Vec::new();
+                let mut evidence_gap = false;
+                let item = if let Some(request) = request {
                     let held = crate::request::require(ctx.tx, reference.space, request)?;
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
                     }
-                    crate::effect::execution_summary(ctx, &held)
-                })
-                .await?;
-            rtk_explain::explain::Item::Request(report)
-        } else if wake {
-            rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
-                message: reference,
+                    let mut report = crate::effect::execution_summary(ctx, &held)?;
+                    let snapshot = crate::ops::snapshot(ctx, held, false)?;
+                    report.state = snapshot.state;
+                    report.final_outcome = report
+                        .final_outcome
+                        .or(snapshot.outcome.filter(|o| *o != Outcome::DurablyQueued));
+                    attempts =
+                        crate::EffectRunner::attempt_records_in(ctx, reference.space, request)?;
+                    outcomes = crate::EffectRunner::outcome_records_in(
+                        ctx,
+                        reference.space,
+                        request,
+                        &attempts,
+                    )?;
+                    evidence_gap =
+                        crate::Endpoint::effect_inbox_in(ctx, Some(reference.space), false)?
+                            .effects
+                            .iter()
+                            .any(|effect| effect.request == request && effect.evidence_gap);
+                    rtk_explain::explain::Item::Request(report)
+                } else if wake {
+                    rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
+                        message: reference,
+                    })
+                } else {
+                    rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
+                        disclosures: crate::Endpoint::message_disclosures_in(ctx, reference)?,
+                        message: reference,
+                        kind: observed.entry.kind,
+                        burn: observed.burn,
+                    })
+                };
+                Ok((item, attempts, outcomes, evidence_gap))
             })
-        } else {
-            rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
-                disclosures: self.message_disclosures(reference).await?,
-                message: reference,
-                kind: observed.entry.kind,
-                burn: observed.burn,
-            })
-        };
-        rtk_explain::explain::assemble(
+            .await?;
+        let report = rtk_explain::explain::assemble(
             rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
                 reference,
                 observed.generation,
@@ -608,29 +719,45 @@ impl Endpoint {
             &item,
             &trace,
         )
-        .map_err(|error| error.0.into())
+        .map_err(|error| SdkError::from(error.0))?;
+        Ok(MessageExplanation {
+            receipts,
+            report,
+            attempts,
+            outcomes,
+            evidence_gap,
+        })
     }
 
     /// Resolve a request only among locally held, readable records. An ID reused in more
     /// than one space is ambiguous, so a diagnostic never silently selects one of them.
     pub async fn request_trace_message(&self, request: RequestId) -> Result<MessageRef> {
+        self.request_trace_snapshot(request)
+            .await?
+            .message
+            .ok_or(Outcome::NotFound.into())
+    }
+
+    /// Resolve an explanation even before an acknowledgment arrives (§6.5).
+    pub async fn request_trace_snapshot(
+        &self,
+        request: RequestId,
+    ) -> Result<crate::RequestSnapshot> {
         self.run(move |ctx| {
             let mut found = None;
-            for (_, held) in ctx
-                .tx
-                .scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, &[])?
-            {
-                if held.request_id() != request {
-                    continue;
-                }
-                let record = crate::space::load(ctx.tx, held.space)?;
+            for record in crate::space::all(ctx.tx)? {
                 if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                     continue;
                 }
-                if found.is_some() {
+                let status = match crate::request::load(ctx.tx, record.space, request)? {
+                    Some(held) => Some(crate::ops::snapshot(ctx, held, false)?),
+                    None => crate::ops::queued_request(ctx, record.space, request)?,
+                };
+                if let Some(status) = status
+                    && found.replace(status).is_some()
+                {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                found = Some(held.message());
             }
             found.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
@@ -718,7 +845,7 @@ impl Endpoint {
             let damaged = || crate::store::corrupt("budget settlement notice");
             let annotation = notice
                 .annotation
-                .verify(&crate::sequencer::key(ctx, space)?)
+                .verify(&crate::sequencer::key_of(ctx, &notice.annotation)?)
                 .map_err(|_| damaged())?;
             if annotation.space != space
                 || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?
@@ -744,6 +871,7 @@ pub type RequestLineage = (
     rtk_types::PrincipalId,
     Option<Generation>,
     Generation,
+    Option<Vec<(String, Generation)>>,
 );
 impl Endpoint {
     pub async fn request_diagnostic_lineage(
@@ -759,21 +887,26 @@ impl Endpoint {
             let mut held = crate::request::require(ctx.tx, space, request)?;
             let mut ancestors = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
-            while let Some(parent) = held.header.statement.parent_request {
+            while let Some(parent) = held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement)
+            {
                 if !seen.insert(parent) || seen.len() > 64 {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 held = crate::request::require(ctx.tx, space, parent)?;
-                ancestors.push((
-                    parent,
-                    held.requester,
-                    crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?
-                        .and_then(|row| match row.roles.as_deref()? {
-                            [(_, version)] => Some(*version),
-                            _ => None,
-                        }),
-                    held.annotation.statement.generation,
-                ));
+                let row = crate::receive::message(ctx.tx, space, held.annotation.statement.seq)?;
+                let generation = row
+                    .as_ref()
+                    .and_then(|r| r.authority_generation)
+                    .unwrap_or(Generation(0));
+                let roles = row.and_then(|r| r.roles);
+                let single = match roles.as_deref() {
+                    Some([(_, version)]) => Some(*version),
+                    _ => None,
+                };
+                ancestors.push((parent, held.requester, single, generation, roles));
             }
             ancestors.reverse();
             Ok(ancestors)
@@ -837,7 +970,7 @@ impl Endpoint {
             use rtk_types::HasOutcome;
             let principal=ctx.principal()?;
             let facts=crate::facts::load(ctx.tx,principal)?.ok_or(SdkError::from(Outcome::NotAdmitted))?;
-            match facts.kt_evidence(ctx.tx,ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,rtk_types::defaults::KT_MAX_STALENESS) {
+            match facts.kt_evidence(ctx.tx,ctx.inner.device,&ctx.inner.trust.kt,&ctx.inner.trust,ctx.now,ctx.bounds()?.kt_max_staleness()) {
                 Ok(_)=>{},
                 Err(error) if matches!(error.outcome(),Outcome::PolicyInputStale|Outcome::NotAdmitted)=>return Ok(false),
                 Err(error)=>return Err(error),

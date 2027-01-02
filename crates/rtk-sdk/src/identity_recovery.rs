@@ -14,6 +14,7 @@
 //! once it is connected, so it holds the entry itself. Neither the code nor anything derived from it but those two
 //! signatures ever leaves the native client.
 
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, IdentityRecord, LinkApproval, RecoveredControllers,
     RecoveryAdmission, RecoveryAnnouncement, RecoveryKeyRotation, RecoveryState,
@@ -23,6 +24,7 @@ use rtk_types::{ClientClass, DeviceId, HasOutcome, KeyCustody, Outcome, Principa
 
 use crate::endpoint::Ctx;
 use crate::facts::{ChainEntry, PrincipalFacts, RecoveryChange};
+use crate::first_code::Why;
 use crate::store::kind;
 use crate::{BrokerClient, Endpoint, Result, SdkError};
 
@@ -149,14 +151,39 @@ fn checked(
     let signer = set
         .recovery_key()
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let signer = if let Some(role) = &admission.rotation.statement.role {
+        let head = crate::facts::marks(ctx.tx)?
+            .kt_at
+            .ok_or(Outcome::PolicyInputStale)?;
+        role.live(
+            &crate::identity_bindings::live(ctx, facts.principal())?,
+            ctx.now,
+            head,
+            &ctx.bounds()?,
+        )?;
+        role.mandate.delegate
+    } else {
+        signer
+    };
     if admission.certificate.verify(&signer).is_err()
         || crate::identity_journal::state_of(ctx, facts.principal())?
             .void_codes
             .contains(&signer)
         || crate::first_code::contradicted(ctx, facts)?
-        || crate::first_code::displaced(ctx, facts.principal())?
     {
         return Err(Outcome::NotAdmitted.into());
+    }
+    if crate::first_code::displaced(ctx, facts.principal())? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "recovery waits for the owner to check an unexpected first code",
+            principal = facts.principal()
+        );
+        return Err(SdkError::RecoveryStep {
+            outcome: Outcome::NotAdmitted,
+            reason: "The first recovery code in the identity journal differs from the one made here. Read the device alerts and compare the key with your paper code on a trusted computer. Only if it matches, use `rtk device accept-alerts` and confirm on your separate device. If it differs or no device can confirm, ask your organization to issue a new identity and verify it with your contacts.",
+        });
     }
     if let Some(controllers) = &admission.controllers {
         controllers.named_by(&signer)?;
@@ -172,7 +199,10 @@ fn checked(
         return Err(Outcome::DeviceDuplicate.into());
     }
     facts.require_room(&rtk_identity::DeviceSetChange::Admitted {
-        proof: rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement.clone())),
+        proof: rtk_identity::DeviceProof::recovery(
+            &admission.announcement,
+            &admission.rotation.statement,
+        ),
         certificate: admission.certificate.clone(),
         signer,
     })?;
@@ -201,20 +231,17 @@ fn checked(
 pub(crate) struct Ignored {
     principal: PrincipalId,
     device: DeviceId,
-    why: String,
+    why: Why,
 }
 
 impl Ignored {
     /// `record`, where that is a recovery and something before it in the journal may be missing here.
     pub(crate) fn unread(record: &IdentityRecord) -> Option<Self> {
-        Self::of(
-            record,
-            "its journal is not read as far as this yet".to_owned(),
-        )
+        Self::of(record, Why::Unread)
     }
 
     /// `record`, where that is a recovery, and `why`.
-    pub(crate) fn of(record: &IdentityRecord, why: String) -> Option<Self> {
+    pub(crate) fn of(record: &IdentityRecord, why: Why) -> Option<Self> {
         let IdentityRecord::Recovery {
             certificate: Some(certificate),
             ..
@@ -231,7 +258,7 @@ impl Ignored {
 
     /// Leave a line that says so, once for each reason.
     pub(crate) fn say(&self, ctx: &Ctx<'_>) -> Result<()> {
-        crate::first_code::ignored(ctx, self.principal, self.device, &self.why)
+        crate::first_code::ignored(ctx, self.principal, self.device, self.why)
     }
 }
 
@@ -246,7 +273,7 @@ fn recovered(
 ) -> PrincipalFacts {
     let device_key = certificate.statement.device_key;
     facts.chain.push(ChainEntry {
-        proof: rtk_identity::DeviceProof::Recovery(Box::new(announcement.clone())),
+        proof: rtk_identity::DeviceProof::recovery(announcement, &rotation.statement),
         certificate,
         signer,
     });
@@ -270,7 +297,7 @@ pub(crate) fn with_waiting(
     facts: &PrincipalFacts,
     journal: &[rtk_identity::JournaledIdentity],
     through: u64,
-) -> Result<Option<rtk_identity::DeviceSet>> {
+) -> Result<Option<(PrincipalFacts, rtk_identity::DeviceSet)>> {
     let mut shown: Option<(PrincipalFacts, rtk_identity::DeviceSet)> = None;
     for entry in journal.iter().filter(|entry| entry.position > through) {
         let rtk_identity::IdentityEvent::Record(IdentityRecord::Recovery {
@@ -299,13 +326,16 @@ pub(crate) fn with_waiting(
             shown = Some((tried, set));
         }
     }
-    Ok(shown.map(|(_, set)| set))
+    Ok(shown)
 }
 
 /// This principal's facts and its recovery code in force, where this device may agree to a change of
 /// it. A device that came through a contested recovery changes nothing any more, and a void code
 /// hands over to none.
-fn changeable(ctx: &Ctx<'_>) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey)> {
+fn changeable(
+    ctx: &Ctx<'_>,
+    controllers: bool,
+) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey)> {
     let principal = ctx.principal()?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
@@ -314,7 +344,7 @@ fn changeable(ctx: &Ctx<'_>) -> Result<(PrincipalFacts, rtk_crypto::VerifyingKey
         .recovery_key()
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let state = crate::identity_journal::state_of(ctx, principal)?;
-    if state.void_codes.contains(&code) {
+    if !controllers && state.void_codes.contains(&code) {
         return Err(Outcome::NotFound.into());
     }
     let through = set.recovered_through(ctx.inner.device);
@@ -377,6 +407,7 @@ impl Endpoint {
         let device = self.device();
         let key = self.device_key();
         self.run(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "identity.recovery")?;
             let principal = rotation.statement.principal;
             let expected = DeviceCertificate {
                 device,
@@ -388,8 +419,8 @@ impl Endpoint {
                 issued_at: certificate.statement.issued_at,
             };
             if certificate.statement != expected
-                || certificate.statement.issued_at > ctx.now
-                || rotation.statement.rotated_at > ctx.now
+                || certificate.statement.issued_at.is_ahead_of(ctx.now)
+                || rotation.statement.rotated_at.is_ahead_of(ctx.now)
                 || rotation.statement.new_key == key
             {
                 return Err(Outcome::PolicyDenied.into());
@@ -441,6 +472,7 @@ impl Endpoint {
         authority: rtk_crypto::VerifyingKey,
     ) -> Result<LinkApproval> {
         self.run_changed(move |ctx| {
+            crate::withdrawal::require_named(ctx.tx, "identity.recovery")?;
             let certificate = &admission.certificate.statement;
             let principal = certificate.principal;
             let facts = crate::facts::load(ctx.tx, principal)?
@@ -468,7 +500,14 @@ impl Endpoint {
                 .unwrap_or_default();
             waiting.push(announced);
             ctx.tx.put(ADMITTED, principal.as_bytes(), &waiting)?;
-            tracing::info!(target: "rtk_sdk", %principal, device = %certificate.device, "device admitted by the recovery signer");
+            note!(
+                Info,
+                Step::Admission,
+                "device admitted by the recovery signer; its announcement waits",
+                principal,
+                device = certificate.device,
+                waiting = waiting.len()
+            );
             approval(&facts, admission.certificate, signer)
         })
         .await
@@ -504,7 +543,14 @@ impl Endpoint {
             {
                 Ok(()) => announced.push(record),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a recovery was not announced, and its device stays unpublished");
+                    note!(
+                        Error,
+                        Step::Admission,
+                        "a recovery was not announced, and its device stays unpublished",
+                        principal,
+                        announced = announced.len(),
+                        outcome = error.outcome()
+                    );
                     refused = Some(error);
                     break;
                 }
@@ -606,7 +652,7 @@ impl Endpoint {
                 principal,
                 device: ctx.inner.device,
                 removed,
-                not_before: facts.next_change_at(ctx.now),
+                not_before: ctx.now,
             })
         })
         .await
@@ -639,10 +685,11 @@ impl Endpoint {
                     .recovery_key()
                     .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
                 let rotated_at = proof.rotation.statement.rotated_at;
-                if rotated_at > facts.next_change_at(ctx.now) {
+                if rotated_at.is_ahead_of(ctx.now) {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 let removal = rtk_identity::DeviceSetRemoval {
+                    ground: Some(rtk_identity::RemovalGround::RecoveryCode),
                     principal,
                     device: removed,
                     // The change of the code comes first, and no two changes share a time.
@@ -658,6 +705,17 @@ impl Endpoint {
                     consent: proof.consent,
                     rotation: proof.rotation,
                 };
+                if let Some(role) = &settlement.rotation.statement.role {
+                    let head = crate::facts::marks(ctx.tx)?
+                        .kt_at
+                        .ok_or(Outcome::PolicyInputStale)?;
+                    role.live(
+                        &crate::identity_bindings::live(ctx, principal)?,
+                        ctx.now,
+                        head,
+                        &ctx.bounds()?,
+                    )?;
+                }
                 settlement.check(&set, &code)?;
                 let [rotation, _] = settlement.changes();
                 facts.require_room(&rotation)?;
@@ -715,12 +773,12 @@ impl Endpoint {
     /// one while this device is still there (§4.6, §4.11).
     pub async fn code_change_request(&self) -> Result<rtk_identity::CodeChangeRequest> {
         self.run(move |ctx| {
-            let (facts, signer) = changeable(ctx)?;
+            let (facts, signer) = changeable(ctx, true)?;
             Ok(rtk_identity::CodeChangeRequest {
                 principal: facts.principal(),
                 device: ctx.inner.device,
                 signer,
-                not_before: facts.next_change_at(ctx.now),
+                not_before: ctx.now,
             })
         })
         .await
@@ -761,10 +819,26 @@ impl Endpoint {
                 if rotated(ctx, principal, &rotation)? {
                     return Ok(None);
                 }
-                let (mut tried, _) = changeable(ctx)?;
+                let (mut tried, _) = changeable(ctx, rotation.statement.controllers.is_some())?;
+                if rotation.statement.role.is_some() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                if let Some(proof) = &rotation.statement.controllers {
+                    let state = crate::identity_journal::state_of(ctx, principal)?;
+                    if !rtk_identity::ControllerHandover::current(&state, &proof.set) {
+                        rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Admission,
+                            "recovery handover requires the uncontested current controllers",
+                            principal
+                        );
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                }
                 let at = rotation.statement.rotated_at;
-                if at > tried.next_change_at(ctx.now)
-                    || at < tried.next_change_at(Timestamp::UNIX_EPOCH)
+                if at.is_ahead_of(ctx.now)
+                    || (rotation.statement.old_key.is_none()
+                        && at < tried.next_change_at(Timestamp::UNIX_EPOCH))
                 {
                     return Err(Outcome::PolicyInputStale.into());
                 }

@@ -11,8 +11,8 @@
 //! [`run_scenarios`] reports execution and explicit gaps for every permanent H-* scenario;
 //! [`coverage`] plans parameter pairs without treating planned rows as executed evidence.
 //!
-//! Storage uses the production SQLite backend and rtk-store commit/replay functions, with
-//! per-run independent journal faults. Real process/OS faults, PostgreSQL, custodian adapters
+//! Storage uses production SQLite and PostgreSQL backends and shared commit/replay functions, with
+//! per-run independent journal faults. Real process/OS faults, custodian adapters
 //! and unavailable identity/policy/service assemblies still require their owners and `rtk-e2e`.
 #![forbid(unsafe_code)]
 
@@ -35,6 +35,7 @@ pub use scenario::{
 mod canonical;
 pub mod registry;
 mod suite;
-pub use registry::{Coverage, ScenarioResult, run_scenarios};
+pub use registry::{Coverage, ScenarioResult, SeedRun, run_catalogue, run_scenarios};
 pub use registry::{SCENARIO_IDS, scenario_registry};
+pub use suite::files::file_scenario_on;
 pub mod coverage;

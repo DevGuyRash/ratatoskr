@@ -107,8 +107,10 @@ pub struct Listing {
     pub availability_editable_at: Option<Timestamp>,
 }
 
+const AGENT_OF: &str = "Agent of: ";
+
 /// What a card must disclose whatever its controller writes: an org-managed agent's enrollment
-/// (§4.2) and a one-key controller set (§12.9).
+/// (§4.2), whose agent it is and a one-key controller set (§12.9).
 fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
     let principal = ctx.principal()?;
     let facts =
@@ -127,6 +129,9 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
             "First-device authentication: {}.",
             kind.disclosure()
         ));
+    }
+    if let Some(parent) = facts.credential.statement.agent_of {
+        lines.push(format!("{AGENT_OF}{parent}"));
     }
     let set = crate::identity_journal::settle(ctx)?
         .controller_set
@@ -155,12 +160,13 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
             }
         }
     }
+    let polling = ctx.bounds()?.external_key_status_polling();
     if bindings.iter().any(|binding| {
         !binding.status_sources().is_empty()
             && binding.revoked_at().is_none()
-            && binding.status_high_water().is_none_or(|at| {
-                !at.is_fresh(ctx.now, rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING)
-            })
+            && binding
+                .status_high_water()
+                .is_none_or(|at| !at.is_fresh(ctx.now, polling))
     }) {
         lines.push(rtk_labels::ux::STALE_KEY_WARNING.into());
     }
@@ -168,7 +174,8 @@ fn disclosures(ctx: &Ctx<'_>) -> Result<Vec<String>> {
 }
 
 fn is_disclosure(line: &str) -> bool {
-    line.starts_with("First-device authentication: ")
+    line.starts_with(AGENT_OF)
+        || line.starts_with("First-device authentication: ")
         || line.starts_with("Signing access: ")
         || line == rtk_labels::ux::STALE_KEY_WARNING
         || line == rtk_identity::IdentityMarking::OneKeyControllerTakeover.text()

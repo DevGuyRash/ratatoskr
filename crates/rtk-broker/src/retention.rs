@@ -19,6 +19,9 @@ where
     // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
     for scope in shared.journals.authority.scopes().await? {
         let Scope::Space(space) = scope else { continue };
+        if shared.elsewhere(space) {
+            continue;
+        }
         match stored_deadline(shared, space).await {
             Ok(Some(at)) => {
                 shared
@@ -29,6 +32,12 @@ where
             }
             Ok(None) => {}
             Err(error) => retry(shared, space, &error),
+        }
+        if shared.archive_for(space).is_some() {
+            continue;
+        }
+        if let Err(error) = crate::partner_hook::recover(shared, space).await {
+            tracing::warn!(%space,%error,"owners of webhooks at a partner deferred");
         }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
@@ -330,6 +339,11 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?;
             }
         }
+        // The after-ack path sequences an acknowledgment notice before a
+        // burn. An archive cannot publish that notice or accept new acks.
+        if self.shared.archive_for(self.space).is_some() {
+            return Ok(Fired::waits(due));
+        }
         let recipients = crate::acknowledgment::recipients(record, target.seq, &self.roster);
         if !recipients.is_empty()
             && let Some(bytes) = self
@@ -348,7 +362,8 @@ where
                     .collect::<Result<_, _>>()
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 // The evidence precedes the burn in the log. Its key makes a repetition harmless.
-                // A space that a restore closed takes neither: its caller holds the message back.
+                // The log of a space that a restore closed takes none. The journal holds the receipts
+                // with the burn, and members read them there.
                 if self.state.gap.is_none() {
                     if self.unpublished != 0 {
                         self.publish_notices().await?;
@@ -366,6 +381,7 @@ where
                                     acknowledgments: acknowledgments.clone(),
                                 },
                             },
+                            None,
                             None,
                         )],
                         None,
@@ -403,6 +419,67 @@ where
         Ok(())
     }
 
+    /// Keep the observation once, under the same fence as the eventual deletion.
+    async fn report_hidden(
+        &mut self,
+        lease: SequencerLease,
+        version: (Generation, Option<u64>),
+        target: MessageRef,
+        sender: DeviceId,
+        now: Timestamp,
+        delete_at: Timestamp,
+    ) -> BrokerResult<()> {
+        let mut tx = self.begin(lease).await?;
+        self.sync(&mut tx).await?;
+        self.require_scan_version(version)?;
+        let key = crate::delivery_outcome::key(target.seq);
+        let mut history = tx
+            .get(StateTable::Registers, key)
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_else(|| crate::delivery_outcome::DeliveryHistory::new(target));
+        if history.burned || history.claim.is_some() || history.target != target {
+            return Ok(());
+        }
+        let signing = self.shared.keys.signing();
+        let claim = Receipt::new(
+            ReceiptKind::Burned,
+            ReceiptSubject::Message(target),
+            Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
+            now,
+        )?
+        .with_hidden_until(delete_at)?;
+        let signed = Signed::sign(claim, signing)?;
+        history.claim = Some((sender, signed.clone()));
+        tx.put(StateTable::Registers, key, encode(&history)?)
+            .await?;
+        crate::reports::keep(&mut tx, sender, &[signed.clone().into()]).await?;
+        tx.commit().await?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Delivery,
+            "message withheld under the retention floor",
+            from = false,
+            to = true,
+            seq = target.seq
+        );
+        if let Some(owner) = self.roster.members.get(&sender) {
+            let frame = Frame::wrap(
+                0,
+                &Receipts {
+                    receipts: vec![signed],
+                },
+            )?;
+            self.shared.hub.send(
+                (owner.principal, owner.certificate.statement.device),
+                &frame,
+            );
+        }
+        Ok(())
+    }
+
     /// A handoff checks only its requested rows; maintenance visits the full retained log.
     /// Both paths use the same sequenced burn decision and journal commit (PRD §8.5).
     /// During delivery, return positions retained under a floor as headers only.
@@ -426,11 +503,6 @@ where
         // A storage fence can be shared by two actors. Snapshot the inputs
         // together, but never keep a writer while walking the retained log.
         let lease = self.fence().await?;
-        if full_scan && self.state.gap.is_some() {
-            // A deletion takes a position too. What is due is held back from readers instead.
-            self.retention_next = None;
-            return Ok(hidden);
-        }
         let mut tx = self.begin(lease).await?;
         let version = self.sync(&mut tx).await?.retention_version();
         self.closure = tx
@@ -445,7 +517,7 @@ where
         let mut from = Seq(1);
         let mut requested = targets;
         // Individual burns revalidate their inputs at journal commit too.
-        loop {
+        'scan: loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
                     let Some(seq) = requested.pop_first() else {
@@ -492,6 +564,12 @@ where
                 break;
             }
             for item in page {
+                if shared
+                    .archive_for(self.space)
+                    .is_some_and(|a| item.seq > a.through)
+                {
+                    break 'scan;
+                }
                 from = Seq(item
                     .seq
                     .0
@@ -502,6 +580,7 @@ where
                     continue;
                 };
                 let header = &message.header.statement;
+                let sender = message.sender_slot.unwrap_or(header.sender_device);
                 let target = MessageRef {
                     space: self.space,
                     seq: item.seq,
@@ -513,7 +592,7 @@ where
                     target,
                     self.roster
                         .members
-                        .get(&header.sender_device)
+                        .get(&sender)
                         .map_or(PrincipalId::from_bytes([0; 16]), |member| member.principal),
                     record.accepted_at(),
                 );
@@ -526,8 +605,10 @@ where
                     .event
                     .as_ref()
                     .map_or_else(TriggerFacts::default, |(facts, _)| *facts);
+                let class =
+                    rtk_retention::policy::timed_class(&self.policy.tightenings, item.seq, header);
                 let decision = copy
-                    .evaluate(&envelope, &header.burn_class, now, facts)
+                    .evaluate(&envelope, &class, now, facts)
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
@@ -549,9 +630,17 @@ where
                     (decision, _) => {
                         // A trigger that fired inside the floor deletes at the floor (§8.3).
                         let pending = match decision {
-                            BurnDecision::Hide { cause, .. } => {
+                            BurnDecision::Hide { cause, delete_at } => {
                                 if !full_scan {
                                     hidden.insert(item.seq);
+                                }
+                                if shared.journals.mode() == crate::ServingMode::Serving
+                                    && self.undisputed(item.seq).is_ok()
+                                {
+                                    self.report_hidden(
+                                        lease, version, target, sender, now, delete_at,
+                                    )
+                                    .await?;
                                 }
                                 Some(cause)
                             }
@@ -559,7 +648,7 @@ where
                         };
                         let at = rtk_retention::policy::next_deadline(
                             &envelope,
-                            &header.burn_class,
+                            &class,
                             record.accepted_at(),
                             None,
                             pending,
@@ -569,11 +658,16 @@ where
                         continue;
                     }
                 };
-                if self.state.gap.is_some() {
+                // Another history may hold something else from the gap on, and a restored server whose
+                // evidence is incomplete decides nothing at all (§19): hold it back, so that nobody
+                // reads it after its end and everything else goes on.
+                if self.undisputed(item.seq).is_err()
+                    || shared.journals.mode() != crate::ServingMode::Serving
+                {
                     hidden.insert(item.seq);
                     continue;
                 }
-                let lease = self.writable().await?;
+                let lease = self.decidable().await?;
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: item.seq,
@@ -614,7 +708,7 @@ where
                         None => crate::acknowledgment::principals(
                             &self.roster,
                             &crate::acknowledgment::audience(&record, item.seq, &self.roster),
-                            header.sender_device,
+                            sender,
                         ),
                     };
                     Some((deadline, audience))
@@ -622,9 +716,10 @@ where
                     None
                 };
                 history.wake_denied = record.wake_denied();
-                history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
+                history.sign_burn(sender, header, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
-                let slot = self.notice_slot(now);
+                let slot = self.burn_slot(now);
+                let earlier = self.unplaced().await?;
                 // Another authorization may have come first.
                 let acknowledgments = fired.acknowledgments.filter(|_| {
                     matches!(
@@ -634,22 +729,24 @@ where
                 });
                 let outcome = shared
                     .journals
-                    .commit_authority_data(
+                    .commit_burn(
                         lease,
                         &event,
-                        event.dedup_key()?,
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
-                            notice: Some(slot),
+                            notice: slot,
+                            sequenced_at: slot.is_none().then_some(now),
+                            earlier,
                             acknowledgments,
                             ..Default::default()
                         },
+                        message.link,
                         move |tx| inputs.validate(tx),
                     )
                     .await?;
                 if matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
-                    self.unpublished += 1;
+                    self.unpublished += u64::from(slot.is_some());
                     // Taking the lease may have cleared it since the scan began.
                     self.notices_pending = true;
                 }

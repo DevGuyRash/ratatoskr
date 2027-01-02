@@ -1011,7 +1011,7 @@
     "outcomes": "1685de7f6d4d7b9f39a84498852ac478f61247b3c109da36af1a75430750b787",
     "request": "e2a17004bbcdb83008b33ce25fb69e4618fc5b2f3072233410ce2c05c0698e95",
     "response": "98d295f15476b35d177e9a03be1695b6b5490eb5dfae64f77eba50d5a2de97e2",
-    "schema": "cli.json.message.send/12"
+    "schema": "cli.json.message.send/13"
   },
   "notice.cancel": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",

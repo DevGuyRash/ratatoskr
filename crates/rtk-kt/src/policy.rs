@@ -113,6 +113,66 @@ pub fn evaluate_freshness(
     )
 }
 
+/// [`evaluate_observed_freshness`], from a head that the caller verified itself when it took it
+/// in and kept since. The log may have replaced its key in between. The new key never signed that
+/// head, but what it says still binds the log: a fork from it is a fork, and a later head has to
+/// extend it. Never for a head somebody only claims.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_from_held(
+    note: &CheckpointNote,
+    held: Option<&CheckpointNote>,
+    consistency_proof: &[u8],
+    policy: &WitnessPolicy,
+    direct: Option<&[(String, CheckpointNote, Vec<u8>)]>,
+    now: Timestamp,
+    max_staleness: DurationMs,
+    origin: &str,
+    log_key: &TransparencyPublicKey,
+) -> Result<KtFreshness, KtError> {
+    let replaced = held.filter(|old| old.verify_log_signature(log_key).is_err());
+    let previous = if replaced.is_some() { None } else { held };
+    let proof = if replaced.is_some() {
+        &[]
+    } else {
+        consistency_proof
+    };
+    let judged = evaluate_observed_freshness(
+        note,
+        previous,
+        proof,
+        policy,
+        direct,
+        now,
+        max_staleness,
+        origin,
+        log_key,
+    )?;
+    let Some(old) = replaced else {
+        return Ok(judged);
+    };
+    let (from, to) = (old.head(), note.head());
+    if from.origin != origin {
+        return Err(KtError::SignatureInvalid);
+    }
+    if from.size > to.size {
+        return Ok(KtFreshness::Stale {
+            reason: StaleReason::ReplayedHead,
+        });
+    }
+    if from.size == to.size && from.root != to.root {
+        return Ok(KtFreshness::Contradicted {
+            left: old.clone(),
+            right: note.clone(),
+        });
+    }
+    if crate::verify_consistency(from, to, consistency_proof).is_err() {
+        return Ok(KtFreshness::Stale {
+            reason: StaleReason::InvalidConsistencyProof,
+        });
+    }
+    Ok(judged)
+}
+
 /// Count directly reached witnesses at the current head or a consistency-verified prefix
 /// (PRD §7.6). A prefix's actual cosignature time determines freshness of the extension.
 #[allow(clippy::too_many_arguments)]

@@ -41,6 +41,7 @@ impl DeliveryHistory {
     pub(crate) fn sign_burn(
         &mut self,
         sender: DeviceId,
+        header: &rtk_proto::PublicHeader,
         at: Timestamp,
         key: &rtk_crypto::SigningKey,
         ceiling: Option<(Timestamp, BTreeSet<PrincipalId>)>,
@@ -51,6 +52,9 @@ impl DeliveryHistory {
             Issuer::Broker(rtk_proto::BrokerId::from_key(&key.verifying_key())),
             at,
         )?;
+        if header.file_commitment.is_some() {
+            receipt = receipt.with_files_remaining()?;
+        }
         if let Some((deadline, audience)) = ceiling {
             let outcomes = audience
                 .into_iter()

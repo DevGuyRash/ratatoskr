@@ -1,4 +1,4 @@
-//! The sender-signed public header (§6.3): exactly the 24 fields the broker enforces or needs
+//! The sender-signed public header (§6.3): the fields the broker enforces or needs
 //! to route, and nothing else. There is no reply, mention, locator, register-name, or secret
 //! field, so none can be filled in by mistake; those live in the sealed body.
 //!
@@ -10,13 +10,16 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::ContentCommitment;
 use rtk_types::{
-    BurnClass, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind, OpClass,
-    PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
+    BurnClass, ClosingWindows, DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, Kind,
+    OpClass, PrincipalId, RequestId, RetentionClass, SpaceId, ThreadId, WakeLevel,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
 use crate::sign::{Signed, Statement, classes, tagged_digest};
+
+/// §9.4 disclosure format, and the commitment domain of a message with files.
+pub const FRANKING_VERSION: &str = "rtk.franking/2";
 
 /// A header with its sender device's signature.
 pub type SignedHeader = Signed<PublicHeader>;
@@ -68,6 +71,9 @@ pub struct PublicHeader {
     pub idempotency_key: IdempotencyKey,
     /// The franking commitment to the body (§9.4).
     pub content_commitment: ContentCommitment,
+    /// Hides and binds the complete ordered file list (§§6.3, 7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_commitment: Option<[u8; 32]>,
     /// The space policy generation in force.
     pub policy_generation: Generation,
     /// The capability token authorizing the message (§4.10).
@@ -90,6 +96,19 @@ impl PublicHeader {
     /// `wake_requested` is `none` and lies within an explicit audience; a root request has hop
     /// count zero and a child at least one; a request names its effect class.
     pub fn validate(&self) -> Result<(), ProtoError> {
+        if matches!(
+            self.claimed_state_change,
+            Some(StateChange::Subscription(_))
+        ) && (self.kind != Kind::Control
+            || self.op_class != OpClass::Inform
+            || self.audience != Audience::ThreadSubscribers
+            || self.wake_requested != WakeLevel::None
+            || self.file_commitment.is_some()
+            || self.budget_claim.is_some()
+            || self.parent_request.is_some())
+        {
+            return Err(ProtoError::HeaderMismatch("thread subscription"));
+        }
         if self.wake_requested == WakeLevel::None && !self.wake_targets.is_empty() {
             return Err(ProtoError::Invalid("header: wake targets without a wake"));
         }
@@ -105,6 +124,11 @@ impl PublicHeader {
             (None, _) => return Err(ProtoError::Invalid("header: root request with hops")),
             (Some(_), 0) => return Err(ProtoError::Invalid("header: child request at hop 0")),
             (Some(_), _) => {}
+        }
+        if let Some(StateChange::Submit(windows)) = self.claimed_state_change
+            && (self.kind != Kind::Request || windows.check().is_err())
+        {
+            return Err(ProtoError::Invalid("header: closing windows"));
         }
         if self.kind == Kind::Request && self.effect_class.is_none() {
             return Err(ProtoError::Invalid(
@@ -124,10 +148,25 @@ impl PublicHeader {
         }
     }
 
+    /// How long the request this header submits can be accepted and disputed (§6.5).
+    pub fn closing_windows(&self) -> ClosingWindows {
+        match self.claimed_state_change {
+            Some(StateChange::Submit(windows)) => windows,
+            _ => ClosingWindows::default(),
+        }
+    }
+
     /// The canonical header bytes the franking commitment covers: every field except
     /// `content_commitment` itself (§9.4), so the commitment is not circular.
     pub fn commitment_input(&self) -> Result<Vec<u8>, ProtoError> {
-        Ok(rtk_codec::to_vec(&HeaderForCommitment::of(self))?)
+        let header = HeaderForCommitment::of(self);
+        // A report discloses the file keys, so the signed commitment names the format it is
+        // disclosed in. The input for messages without files is unchanged.
+        if self.file_commitment.is_some() {
+            Ok(rtk_codec::to_vec(&(FRANKING_VERSION, header))?)
+        } else {
+            Ok(rtk_codec::to_vec(&header)?)
+        }
     }
 }
 
@@ -137,7 +176,63 @@ impl Statement for PublicHeader {
     }
 }
 
+/// Detached from the header, which is already MLS authenticated data (§6.3).
+/// The ciphertext changes on re-encryption, while references to the header do not.
+const CONTROL_FRAME: rtk_crypto::StatementClass =
+    rtk_crypto::StatementClass::new("ratatoskr.control-frame/1", rtk_crypto::KeyClass::Device);
+
 impl Signed<PublicHeader> {
+    /// Commit controls are authenticated separately by MLS.
+    pub fn binds_ciphertext(&self) -> bool {
+        self.statement.kind == Kind::Control && self.statement.op_class != OpClass::Membership
+    }
+
+    /// Sign the exact control frame after encryption (§7.7). A device that
+    /// cannot open it can still tell whether the sender supplied these bytes.
+    pub fn bind_frame(
+        &self,
+        key: &rtk_crypto::SigningKey,
+        frame: &mut Vec<u8>,
+    ) -> Result<(), ProtoError> {
+        if self.binds_ciphertext() {
+            let binding = (self.digest()?, rtk_crypto::sha256(frame));
+            frame.extend_from_slice(&key.sign(CONTROL_FRAME, &binding)?.to_bytes());
+        }
+        Ok(())
+    }
+
+    /// The MLS bytes for framing inspection. This does not authenticate them.
+    pub fn frame_content<'a>(&self, frame: &'a [u8]) -> Result<&'a [u8], ProtoError> {
+        if self.binds_ciphertext() {
+            return frame
+                .split_last_chunk::<64>()
+                .map(|(bytes, _)| bytes)
+                .ok_or(ProtoError::HeaderMismatch("missing control binding"));
+        }
+        Ok(frame)
+    }
+
+    /// Check a nonempty delivery or submission and return its MLS bytes.
+    pub fn verify_frame<'a>(
+        &self,
+        key: &rtk_crypto::VerifyingKey,
+        frame: &'a [u8],
+    ) -> Result<&'a [u8], ProtoError> {
+        if !self.binds_ciphertext() {
+            return Ok(frame);
+        }
+        let (bytes, signature) = frame
+            .split_last_chunk::<64>()
+            .ok_or(ProtoError::HeaderMismatch("missing control binding"))?;
+        let binding = (self.digest()?, rtk_crypto::sha256(bytes));
+        key.verify(
+            CONTROL_FRAME,
+            &binding,
+            &rtk_crypto::Signature::from_bytes(signature),
+        )?;
+        Ok(bytes)
+    }
+
     /// The digest that message references, receipts, annotations, and tombstones name.
     pub fn digest(&self) -> Result<HeaderDigest, ProtoError> {
         Ok(HeaderDigest::from_bytes(tagged_digest(
@@ -183,6 +278,16 @@ pub enum Audience {
     /// An explicit subset of principals.
     Principals(BTreeSet<PrincipalId>),
 }
+
+impl Audience {
+    /// Only a single explicitly addressed principal establishes a unique request target (§6.4).
+    pub fn sole_target(&self) -> Option<PrincipalId> {
+        match self {
+            Self::Principals(ids) if ids.len() == 1 => ids.first().copied(),
+            _ => None,
+        }
+    }
+}
 /// A claim or request-state transition a message claims (§6.5, §6.6, §14.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -205,7 +310,6 @@ pub enum StateChange {
     /// public headers from linking copies of the same source selection.
     FollowBurn {
         grant: [u8; 32],
-        files: [u8; 32],
     },
     /// Requester's salted commitment to its sealed acceptance appointment (§6.5).
     Appoint([u8; 32]),
@@ -225,9 +329,21 @@ pub enum StateChange {
     /// Close the space (§8.4 `on-space-close`). The signed header that carries it is the signed
     /// close statement: the sequencer acts on it without reading the sealed body.
     CloseSpace,
+    /// A sealed role revision, authority snapshot or grant withdrawal. Its sequence and
+    /// ciphertext commit together in the authority journal (§12.2, §19).
+    AuthorityChange,
     /// Protect existing messages from the policy control onward, before the
     /// new retention envelope reaches the authority journal (§8.3).
     RaiseRetentionFloor(DurationMs),
+    /// A sealed role creation, edit or authority replacement (§9.3, §12.2).
+    RoleChange,
+    /// A request states how long it can be accepted and disputed (§6.5). One without it has the
+    /// shipped windows.
+    Submit(ClosingWindows),
+    /// The sender follows or stops following the header's thread (§6.3, §6.8).
+    Subscription(bool),
+    /// A sealed approval withdrawal. The approver and audience know which one (§6.9).
+    RevokeApproval,
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.
@@ -251,6 +367,11 @@ impl StateChange {
     /// True only when extending a held generation.
     pub fn is_renewal(self) -> bool {
         matches!(self, Self::Renew | Self::RenewFor(_))
+    }
+
+    /// The transitions carried by a progress report (§6.9, §14.2).
+    pub fn is_progress(self) -> bool {
+        self.is_claim() || self.is_renewal() || self == Self::Decline
     }
 }
 
@@ -305,6 +426,70 @@ pub struct BudgetClaim {
 /// The `capability_ref` field: the serialized capability token (Biscuit, §4.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityRef(#[serde(with = "serde_bytes")] pub Vec<u8>);
+
+/// A live request's Biscuit names the presenting session key (§4.9–4.10). The
+/// device signs its public header and the session signs this presentation, so
+/// the executor can verify possession even after the connection has ended.
+#[derive(Serialize, Deserialize)]
+struct Presentation {
+    device: DeviceId,
+    key: rtk_crypto::VerifyingKey,
+    token: CapabilityRef,
+}
+
+impl Statement for Presentation {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.request.presentation/1",
+            rtk_crypto::KeyClass::Session,
+        )
+    }
+}
+
+impl CapabilityRef {
+    // Zero cannot start a Biscuit protobuf field. Keep raw grants and offline
+    // device credentials distinct from an explicitly session-bound presentation.
+    const PRESENTATION: &[u8] = b"\0session/1";
+
+    pub fn present(
+        self,
+        device: DeviceId,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<Self, ProtoError> {
+        let proof = Signed::sign(
+            Presentation {
+                device,
+                key: key.verifying_key(),
+                token: self,
+            },
+            key,
+        )?;
+        let mut bytes = Self::PRESENTATION.to_vec();
+        bytes.extend(rtk_codec::to_vec(&proof)?);
+        Ok(Self(bytes))
+    }
+
+    /// The authenticated holder and token. A malformed proof never falls back to
+    /// the device key. The broker also compares the key with its actual session.
+    pub fn presentation(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<(rtk_crypto::VerifyingKey, Self)>, ProtoError> {
+        let Some(bytes) = self.0.strip_prefix(Self::PRESENTATION) else {
+            return Ok(None);
+        };
+        let proof: Signed<Presentation> = rtk_codec::from_slice(bytes)?;
+        proof.verify(&proof.statement.key)?;
+        if proof.statement.device != device {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(Some((proof.statement.key, proof.statement.token)))
+    }
+
+    pub fn has_presentation(&self) -> bool {
+        self.0.starts_with(Self::PRESENTATION)
+    }
+}
 
 /// The send idempotency key (§10.1). Deduplicates the send only, never the effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -375,6 +560,8 @@ struct HeaderForCommitment<'a> {
     budget_claim: &'a Option<BudgetClaim>,
     burn_class: &'a HeaderBurnClass,
     retention_class: &'a RetentionClass,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_commitment: Option<[u8; 32]>,
     effect_class: &'a Option<EffectClass>,
     idempotency_key: &'a IdempotencyKey,
     policy_generation: &'a Generation,
@@ -403,6 +590,7 @@ impl<'a> HeaderForCommitment<'a> {
             budget_claim: &h.budget_claim,
             burn_class: &h.burn_class,
             retention_class: &h.retention_class,
+            file_commitment: h.file_commitment,
             effect_class: &h.effect_class,
             idempotency_key: &h.idempotency_key,
             policy_generation: &h.policy_generation,
@@ -436,6 +624,8 @@ struct RawHeader {
     effect_class: Option<EffectClass>,
     idempotency_key: IdempotencyKey,
     content_commitment: ContentCommitment,
+    #[serde(default)]
+    file_commitment: Option<[u8; 32]>,
     policy_generation: Generation,
     capability_ref: Option<CapabilityRef>,
     prev_link: ChainLink,
@@ -467,6 +657,7 @@ impl TryFrom<RawHeader> for PublicHeader {
             effect_class: raw.effect_class,
             idempotency_key: raw.idempotency_key,
             content_commitment: raw.content_commitment,
+            file_commitment: raw.file_commitment,
             policy_generation: raw.policy_generation,
             capability_ref: raw.capability_ref,
             prev_link: raw.prev_link,

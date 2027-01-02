@@ -15,7 +15,12 @@ use rtk_types::{
     DurationMs, HasOutcome, LinkId, LinkLevel, Outcome, ProposalId, SpaceId, ThreadId,
 };
 
-pub fn request(world: &World, space: SpaceId, threads: &[ThreadId], approve: bool) -> LinkCreate {
+pub fn request<P>(
+    world: &World<P>,
+    space: SpaceId,
+    threads: &[ThreadId],
+    approve: bool,
+) -> LinkCreate {
     LinkCreate {
         space,
         level: LinkLevel::L1,
@@ -239,7 +244,7 @@ pub async fn ticket_gone(device: &Endpoint, link: LinkId, network: &rtk_net::Net
 }
 
 /// The space's owner gives `who` the rights `names` on top of its own, at the broker too.
-pub async fn empower(world: &World, space: SpaceId, who: &Member, names: &[&str]) {
+pub async fn empower<P>(world: &World<P>, space: SpaceId, who: &Member, names: &[&str]) {
     let alice = &world.alice.endpoint;
     let given = alice
         .extend_authority(&world.client, space, who.principal, rights(names))
@@ -259,7 +264,7 @@ pub async fn restate(world: &World, space: SpaceId, who: &Member, names: &[&str]
     applied(world, space, who, stated.unwrap()).await;
 }
 
-async fn applied(world: &World, space: SpaceId, who: &Member, sent: rtk_sdk::OutboxId) {
+async fn applied<P>(world: &World<P>, space: SpaceId, who: &Member, sent: rtk_sdk::OutboxId) {
     let seq = world.client.wait_accepted(sent, WAIT).await.unwrap();
     for at in [&who.endpoint, &world.alice.endpoint] {
         eventually(at, || async {
@@ -290,6 +295,7 @@ pub async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8
             Some(rtk_proto::KeyPackageRef([n; 32])),
             alice.now(),
             &key,
+            &mut rtk_crypto::SeededRng::from_u64(900 + u64::from(n)),
         )
         .unwrap();
         let exchange = redemption.statement.exchange().unwrap();
@@ -297,7 +303,9 @@ pub async fn made_up_redeemers(world: &World, link: LinkId, url: &str, count: u8
             &opened.credential,
             redemption,
             b"nobody".to_vec(),
-        );
+            &mut rtk_crypto::SeededRng::from_u64(99),
+        )
+        .unwrap();
         let body = submission.encode().unwrap();
         let public = url.split('#').next().unwrap();
         rtk_links::client::redeem_ticket(&world.holder(), public, body)

@@ -18,6 +18,25 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OpaqueLoginId([u8; 16]);
 
+#[cfg(feature = "opaque")]
+impl OpaqueLoginId {
+    fn part_context(self, offset: u32) -> Vec<u8> {
+        [
+            b"ratatoskr.authority.backup-part/1".as_slice(),
+            &self.0,
+            &offset.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    /// Each continuation proves possession of this login's OPAQUE session key.
+    pub fn part_proof(self, session: &rtk_crypto::OpaqueSecret, offset: u32) -> Secret {
+        zeroize::Zeroizing::new(
+            rtk_crypto::hmac_sha256(session.as_ref(), &self.part_context(offset)).to_vec(),
+        )
+    }
+}
+
 /// Public protocol messages. Uploads, finalizations and session credentials travel as the
 /// frame's secret.
 #[derive(Serialize, Deserialize)]
@@ -44,6 +63,16 @@ pub enum OpaqueOperation {
     WebSession(OpaquePurpose),
     EndBridgeSession,
     FinishBackup(OpaqueLoginId),
+    StageBackup {
+        authorization: Signed<OpaqueRegistrationUpload>,
+        offset: u32,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    ReadBackup {
+        login: OpaqueLoginId,
+        offset: u32,
+    },
 }
 
 impl rtk_proto::FrameBody for OpaqueOperation {
@@ -56,9 +85,11 @@ impl OpaqueOperation {
     pub(super) fn is_backup(&self) -> bool {
         let purpose = match self {
             Self::Register(s) => s.statement.purpose,
-            Self::Upload { authorization, .. } => authorization.statement.purpose,
+            Self::StageBackup { authorization, .. } | Self::Upload { authorization, .. } => {
+                authorization.statement.purpose
+            }
             Self::Login { purpose, .. } => *purpose,
-            Self::Backup(_) | Self::FinishBackup(_) => return true,
+            Self::ReadBackup { .. } | Self::Backup(_) | Self::FinishBackup(_) => return true,
             _ => return false,
         };
         purpose == OpaquePurpose::BackupRetrieval
@@ -71,11 +102,12 @@ impl OpaqueOperation {
 fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
     let purpose = match operation {
         OpaqueOperation::Register(request) => request.statement.purpose,
-        OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
+        OpaqueOperation::StageBackup { authorization, .. }
+        | OpaqueOperation::Upload { authorization, .. } => authorization.statement.purpose,
         OpaqueOperation::Login { purpose, .. } | OpaqueOperation::WebSession(purpose) => *purpose,
-        OpaqueOperation::Backup(_) | OpaqueOperation::FinishBackup(_) => {
-            OpaquePurpose::BackupRetrieval
-        }
+        OpaqueOperation::ReadBackup { .. }
+        | OpaqueOperation::Backup(_)
+        | OpaqueOperation::FinishBackup(_) => OpaquePurpose::BackupRetrieval,
         OpaqueOperation::Finish(_) => return Ok(()),
         OpaqueOperation::FinishBridge(_) | OpaqueOperation::EndBridgeSession => {
             OpaquePurpose::BridgeSession
@@ -92,6 +124,10 @@ fn check_purpose(operation: &OpaqueOperation) -> rtk_authority::Result<()> {
 #[cfg_attr(not(feature = "opaque"), allow(dead_code))]
 #[derive(Default)]
 pub(super) struct Sessions {
+    #[cfg(feature = "opaque")]
+    uploads: std::collections::BTreeMap<PrincipalId, (Signed<OpaqueRegistrationUpload>, Vec<u8>)>,
+    #[cfg(feature = "opaque")]
+    downloads: std::collections::BTreeMap<OpaqueLoginId, Download>,
     #[cfg(feature = "opaque")]
     logins: std::collections::VecDeque<(OpaqueLoginId, Pending)>,
     #[cfg(feature = "opaque")]
@@ -150,9 +186,40 @@ fn require_live_human(
     Ok(())
 }
 
+#[cfg(feature = "opaque")]
+const MAX_TRANSFERS: usize = 4;
+
+#[cfg(feature = "opaque")]
+struct Download {
+    principal: PrincipalId,
+    session: rtk_crypto::OpaqueSecret,
+    expiry: Timestamp,
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+    next: usize,
+}
+
+#[cfg(feature = "opaque")]
+impl Download {
+    fn take(&mut self) -> AuthorityResponse {
+        let end = (self.next + rtk_authority::BACKUP_PART).min(self.bytes.len());
+        let bytes = self.bytes[self.next..end].to_vec();
+        self.next = end;
+        AuthorityResponse::BackupPart {
+            principal: self.principal,
+            total: self.bytes.len() as u32,
+            digest: self.digest,
+            bytes,
+        }
+    }
+}
+
 impl Sessions {
     #[cfg(feature = "opaque")]
     fn prune(&mut self, now: Timestamp) {
+        self.uploads
+            .retain(|_, (auth, _)| now < auth.statement.expiry);
+        self.downloads.retain(|_, transfer| now < transfer.expiry);
         self.logins.retain(|(_, login)| now < login.expiry);
         self.web.retain(|_, session| now < session.expiry);
     }
@@ -185,7 +252,14 @@ impl Sessions {
             let mut outgoing = None;
             let response = match operation {
                 OpaqueOperation::Backup(request) if secret.is_none() => {
-                    AuthorityResponse::BackupStatus(authority.control_backup(request).await?)
+                    let principal = request.statement.principal;
+                    let removing = request.statement.remove.is_some();
+                    let status = authority.control_backup(request).await?;
+                    if removing {
+                        self.downloads.retain(|_, held| held.principal != principal);
+                        self.uploads.remove(&principal);
+                    }
+                    AuthorityResponse::BackupStatus(status)
                 }
                 OpaqueOperation::Backup(_) => return Err(Error::Refused(Outcome::Malformed)),
                 OpaqueOperation::Register(request) => {
@@ -198,6 +272,61 @@ impl Sessions {
                         label: rtk_authority::OPAQUE_HOST_PATH.into(),
                     }
                 }
+                OpaqueOperation::StageBackup {
+                    authorization,
+                    offset,
+                    bytes,
+                } => {
+                    use rtk_authority::{BACKUP_PART, MAX_ENCRYPTED_BACKUP};
+                    let principal = authorization.statement.principal;
+                    if secret.is_some()
+                        || bytes.is_empty()
+                        || bytes.len() > BACKUP_PART
+                        || (offset as usize).saturating_add(bytes.len()) > MAX_ENCRYPTED_BACKUP
+                    {
+                        return Err(Error::Refused(Outcome::PolicyDenied));
+                    }
+                    authority.check_backup_part(&authorization).await?;
+                    if offset == 0 {
+                        if self.uploads.len() >= MAX_TRANSFERS
+                            && !self.uploads.contains_key(&principal)
+                        {
+                            return Err(Error::Refused(Outcome::Overloaded));
+                        }
+                        self.uploads.insert(principal, (authorization, bytes));
+                    } else {
+                        let (_, staged) = self
+                            .uploads
+                            .get_mut(&principal)
+                            .filter(|(held, staged)| {
+                                *held == authorization && staged.len() == offset as usize
+                            })
+                            .ok_or(Error::Refused(Outcome::CasConflict))?;
+                        staged.extend_from_slice(&bytes);
+                    }
+                    AuthorityResponse::Done
+                }
+                OpaqueOperation::ReadBackup { login, offset } => {
+                    let proof = secret.ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    let held = self
+                        .downloads
+                        .get_mut(&login)
+                        .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                    rtk_crypto::verify_hmac_sha256(
+                        held.session.as_ref(),
+                        &login.part_context(offset),
+                        &proof,
+                    )
+                    .map_err(|_| Error::Refused(Outcome::NotAdmitted))?;
+                    if held.next != offset as usize {
+                        return Err(Error::Refused(Outcome::CasConflict));
+                    }
+                    let part = held.take();
+                    if held.next == held.bytes.len() {
+                        self.downloads.remove(&login);
+                    }
+                    part
+                }
                 OpaqueOperation::Upload {
                     authorization,
                     encrypted_backup,
@@ -207,9 +336,34 @@ impl Sessions {
                         authorization.statement.principal,
                         authorization.statement.purpose,
                     );
+                    let encrypted_backup = if purpose == OpaquePurpose::BackupRetrieval
+                        && encrypted_backup.is_none()
+                    {
+                        if self
+                            .uploads
+                            .get(&principal)
+                            .is_none_or(|(held, _)| held != &authorization)
+                        {
+                            return Err(Error::Refused(Outcome::CasConflict));
+                        }
+                        self.uploads.remove(&principal).map(|(_, bytes)| bytes)
+                    } else {
+                        encrypted_backup
+                    };
                     authority
                         .store_opaque_record(authorization, upload, encrypted_backup)
                         .await?;
+                    if purpose == OpaquePurpose::BackupRetrieval {
+                        self.downloads.retain(|_, held| held.principal != principal);
+                        self.uploads.remove(&principal);
+                        use rtk_env::log::{Step, note};
+                        note!(
+                            Info,
+                            Step::Enrollment,
+                            "verified the complete signed backup and committed its replacement",
+                            principal
+                        );
+                    }
                     // A replaced record ends the sessions the old passphrase opened.
                     self.web.retain(|_, session| {
                         session.principal != principal || session.purpose != purpose
@@ -286,6 +440,30 @@ impl Sessions {
                     let access = authority
                         .finish_opaque_login(pending.login, finalization)
                         .await?;
+                    if access.purpose == OpaquePurpose::BackupRetrieval
+                        && access
+                            .encrypted_backup
+                            .as_ref()
+                            .is_some_and(|b| b.len() > rtk_authority::BACKUP_PART)
+                    {
+                        if self.downloads.len() >= MAX_TRANSFERS {
+                            return Err(Error::Refused(Outcome::Overloaded));
+                        }
+                        let bytes = access
+                            .encrypted_backup
+                            .ok_or(Error::Refused(Outcome::NotAdmitted))?;
+                        let mut transfer = Download {
+                            principal: access.principal,
+                            session: access.session_key,
+                            expiry,
+                            digest: rtk_crypto::sha256(&bytes),
+                            bytes,
+                            next: 0,
+                        };
+                        let part = transfer.take();
+                        self.downloads.insert(id, transfer);
+                        return Ok((part, None));
+                    }
                     if access.purpose != OpaquePurpose::BackupRetrieval {
                         let record = authority.principal(access.principal).await?;
                         let credential = &record.enrollment.credential.statement;

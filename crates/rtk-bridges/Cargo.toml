@@ -12,14 +12,14 @@ publish.workspace = true
 default = []
 email = ["rtk-custodian/adapter-platform-email", "custodian-http", "dep:mailparse"]
 openpgp = ["email", "dep:pgp", "rtk-crypto/openpgp"]
-# S/MIME signatures on inbound mail. Relay-sealed mail is encrypted with OpenPGP only.
+# S/MIME signatures on inbound mail, and relay-sealed mail to an S/MIME key.
 smime = ["email", "rtk-crypto/smime"]
 slack = ["rtk-custodian/adapter-platform-slack", "custodian-http"]
 github = ["rtk-custodian/adapter-platform-github", "custodian-http", "dep:pulldown-cmark"]
 discord = ["rtk-custodian/adapter-platform-discord", "custodian-http"]
 sms = ["rtk-custodian/adapter-platform-twilio", "rtk-custodian/adapter-platform-sms", "custodian-http", "dep:time"]
 teams = ["rtk-custodian/adapter-platform-teams", "custodian-http", "dep:rsa"]
-custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc"]
+custodian-http = ["dep:rtk-custodian", "dep:rtk-ipc", "rtk-sdk/secret-driver"]
 matrix = ["rtk-custodian/adapter-platform-matrix", "custodian-http"]
 telegram = ["rtk-custodian/adapter-platform-telegram", "custodian-http"]
 voice = ["rtk-custodian/adapter-platform-voice", "custodian-http"]
@@ -48,7 +48,6 @@ pulldown-cmark = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 serde_bytes.workspace = true
 thiserror.workspace = true
-tracing.workspace = true
 tokio.workspace = true
 http.workspace = true
 url.workspace = true
@@ -62,6 +61,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 
 [dev-dependencies]
 rtk-testkit.workspace = true
+rtk-sdk = { workspace = true, features = ["surface", "test-support"] }
 rtk-identity.workspace = true
 rtk-mls = { workspace = true, features = ["test-support"] }
 rtk-kt.workspace = true

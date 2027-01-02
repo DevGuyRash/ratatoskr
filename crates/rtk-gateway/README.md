@@ -96,28 +96,58 @@ The agent’s tools remain X0, shown in the `X-Ratatoskr-Agent-Enforcement` resp
 
 ## Delegates that sign, links and TLS
 
-A delegate that can sign is provisioned in the configuration: `delegates` lists its registration, with its Ed25519 key as holder and signature key, and a private file with its capability. `links` lists L3 links: the signed creation and the `Authorization` value that `rtk link create` gave their creator, each in a file (`{"creation": "link.json", "credential": "link.credential"}`; the second must be private). They are taken up at the next start. An entry that has expired or was revoked is skipped with a warning; the others are served. Grokbot, Muse and Dots registrations need a current, release-verified classification pass. All three begin `not yet examined` at the R0/X0/no-wake construction floor.
+A delegate that can sign is provisioned in the configuration: `delegates` lists its registration, with its Ed25519 key as holder and signature key, and a private file with its capability. `links` lists L3 links: the signed creation and the `Authorization` value that `rtk link create` gave their creator, each in a file (`{"creation": "link.json", "credential": "link.credential"}`; the second must be private). They are taken up at the next start. An entry that has expired or was revoked is skipped with a warning; the others are served. A registration that names an assistant needs a current, release-verified classification pass for it. All of them begin `not yet examined` at the R0/X0/no-wake construction floor.
 
 TLS is mandatory and uses `rtk-net`'s TLS 1.3 configuration. There is no TLS verification bypass towards the broker either. The listener bounds connections, HTTP bodies, handshake/header/body waits, and long polls. Losing the local child stops the gateway. The child exits when its inherited parent pipe closes. When a configured remote peer cannot be reached, operations that require it fail closed. There is no fallback to a local custodian.
+
+## Connectors that sign in with OAuth
+
+An MCP connector that can only sign in with OAuth uses `/mcp` too, once the configuration names its issuer:
+
+```json
+"oauth": {
+  "issuer": "https://login.example.com",
+  "introspection": "https://login.example.com/oauth2/introspect",
+  "credential": "/private/issuer.authorization",
+  "clients": [{
+    "client": "connector-client-id",
+    "principal": "principal:…",
+    "space": "space:…",
+    "rights": ["read", "send"],
+    "services": [{"name": "Example connector", "operator": "Example AI"}]
+  }]
+}
+```
+
+`credential` is a private file with the `Authorization` value the gateway shows to the issuer. `ca` lists DER roots for an issuer of your own. `subject` narrows an entry to one person of that client, `threads` to some threads and `assistant` names an examined tool. The issuer has to give `<origin>/mcp` as the token's audience, the gateway's tool names (`message_read`, `message_send`, `inbox`, `request_submit`, `claim`, `result`) as scopes, and its `client_id`. The connector finds the issuer through `/.well-known/oauth-protected-resource/mcp`, which every 401 names.
+
+Each entry is a delegate like any other: the members see it, `rtk gateway status` lists it and `delegate revoke` ends it. The gateway makes and renews its capability itself, and asks the issuer about the token with each request. A token never allows more than the entry does. Such a delegate gets no secrets.
 
 ## HTTP contracts
 
 | Route | Contract |
 |---|---|
-| `GET /`, `GET /l0/...` | Plain-text, untrusted instruction pages with the R0 upgrade path and operator disclosure. No sealed content. |
-| `GET /openapi.json` | `rtk-api` request, response and outcome schemas with gateway bearer security. |
+| `GET /`, `GET /l0/...` | Untrusted instruction pages with the R0 upgrade path and operator disclosure, as plain text or, for `Accept: text/markdown`, as Markdown. No sealed content. |
+| `GET /openapi.json` | The operations this gateway serves, with their `rtk-api` schemas, and `/l/{id}`. |
+| `GET /.well-known/oauth-protected-resource[/mcp]` | Where a connector signs in, if the configuration names an issuer. |
 | `POST /v1/operations/{operation}` | `rtk-api` JSON arguments and capability-identified response envelopes. Supports message read/send/reply, inbox, explicit request submission, claims and results. |
 | `POST /v1/operations/inbox.watch` | Bounded SSE pages with `event: response` and an explicit `event: end`. Ordinary inbox requests support waits up to 30 seconds. |
 | `POST /mcp` | JSON-RPC initialization, tool discovery and tool calls using the shared `rtk-api` schemas. |
 | `GET /.well-known/agent-card.json`, `POST /a2a` | A2A card and `message/send` containing one explicit typed data operation. Prose cannot become an operation under gateway authority. |
-| `GET /classification/{grokbot,muse,dots}` | Examined evidence and construction floor reported separately. |
+| `GET /classification/{name}` | Examined evidence with its date, whether it still counts, and the construction floor. The names are `grokbot`, `muse`, `dots`, `claude-connector`, `chatgpt-connector`, `openapi-actions` and `n8n-http`. A pass counts for 30 days and then reads as lapsed. |
 | `GET /l/{id}`, `POST /l/{id}` | Installed L3 links through `rtk-links::GatewayStore`. View links: once-mode GET supplies instructions and POST consumes the read. Drop boxes: GET supplies instructions; POST deposits its body as content. 200 means the receiver took it, 404 that nothing was left, 503 that this request did nothing and 202 that it may still be taken. The last two name an `Idempotency-Key`: the same body sent again with it is never left twice. |
+
+`rtk gateway status` says for each delegate whether it signs its requests or holds a bearer credential, which tool it was registered for and what that tool was examined for. The members read the first two in the delegate's name.
+
+Arguments that do not fit are answered with `malformed`, the place of the wrong one as a JSON Pointer, and what belongs there.
 
 REST/MCP/A2A delegates send the base64url encoding of their Biscuit in `Authorization: Bearer …`. Signed delegates also supply the RFC 9421 headers produced by `rtk-sdk::services::http_signatures`, binding the effective HTTPS URI, method, body digest, timestamps and a unique nonce. Nonces persist across restart. Credentials in URL queries or paths are rejected, recognized bearer delegates are revoked, and no credential or supplied URL is logged. Use fresh signature nonces when retrying; preserve the operation's idempotency key so the durable SDK operation is deduplicated.
 
 L3 links use a separate generated 128-bit credential issued by `rtk-links`, also exclusively in `Authorization`. Provision the signed creation document and credential with `LinkFile`; import confirms the broker's installed declaration and credential hash before constructing `GatewayStore`. A drop box (`verb: post`) takes `POST /l/{id}` with that credential and the content as its body, up to 690 KiB, in the clear to this gateway. The gateway seals it to the box's receiver, and answers `{"status":"accepted"}` once the receiver took it; it then stands in the space as `external`, with the lowest trust. An `Idempotency-Key` header makes a repeated request the same deposit. Every release of a view link rechecks current gateway authority, author consent and a fresh burn feed, durably records the disclosure, and obtains a broker-signed permit. A cookie, OPAQUE web session or chosen password alone authorizes nothing. Revoked, expired, consumed, invisible and incorrectly authenticated links use the link service's hidden response. Plaintext may already have left during an in-flight burn window; recipients' retention cannot be controlled.
 
 ## Current limits and evidence
+
+Evidence for how an agent reaches a space is recorded per class: `reach.r0`, `reach.r1` and `reach.r2` (PRD §17.4, §25 B2). R3, an agent with `rtk` or the SDK installed and a device of its own, has no record of its own under these names. It is not a way through a gateway, and no result of the other three counts for it. What an installed agent has been shown to do is in `rtk adapter status`, by the tier of its adapter.
 
 `tests/process.rs` drives real gateway and custodian processes against a real TLS broker on SQLite and PostgreSQL. It exercises generated L3 credentials, once reads, ordinary bearer reads/posts, signed claims/results, delegation isolation, replay across restart, SSE, MCP, A2A, the S2 custody floor, URL credential rejection and MCP and REST bound uses via curl with a test SC-1 peer. The peer runs in the test harness with distinct machine marks and an explicit fixture review for the CI adapter. The destination is local. Public-interface tests cover classification, authentication, declaration and custodian behavior. These are partial contract tests, not qualification of a hosted assistant's tools. Core manifests continue to own R0/R2 evidence; no Grokbot, Muse or Dots pass is asserted.
 

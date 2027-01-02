@@ -9,7 +9,7 @@ fn signed(key: &rcgen::KeyPair, claims: Value) -> String {
     let encode = |v: Value| URL.encode(v.to_string().as_bytes());
     let input = format!(
         "{}.{}",
-        encode(json!({"alg":"RS256","typ":"JWT"})),
+        encode(json!({"alg":"RS256","typ":"JWT","kid":"active"})),
         encode(claims)
     );
     let signature = key.sign(input.as_bytes()).unwrap();
@@ -123,6 +123,30 @@ fn exchange(
     provider.flush().unwrap();
 }
 
+fn publish_keys(
+    listener: &TcpListener,
+    tls: &Arc<rustls::ServerConfig>,
+    active: &rcgen::KeyPair,
+    other: &rcgen::KeyPair,
+) {
+    let stream = accept(listener);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut provider =
+        rustls::StreamOwned::new(rustls::ServerConnection::new(tls.clone()).unwrap(), stream);
+    let mut lines = BufReader::new(&mut provider).lines().map_while(Result::ok);
+    assert_eq!(lines.next().unwrap(), "GET /keys HTTP/1.1");
+    assert!(lines.any(|line| line.is_empty()));
+    let jwk = |id: &str, key: &rcgen::KeyPair| {
+        let (n, e) = rtk_crypto::oidc_key_parts(key.public_key_raw()).unwrap();
+        json!({"kty":"RSA","kid":id,"use":"sig","alg":"RS256","n":URL.encode(n),"e":URL.encode(e)})
+    };
+    let body = json!({"keys":[jwk("other",other), jwk("active",active)]}).to_string();
+    write!(provider,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    provider.flush().unwrap();
+}
+
 #[test]
 fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     let server = Server::set_up(rtk_testkit::free_port());
@@ -132,9 +156,13 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     let tls = Arc::new(ca.issue_localhost().server_config());
     let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
         .unwrap();
+    let other_key =
+        rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+            .unwrap();
     let config = json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),
-        "token_endpoint":format!("{issuer}/token"),"client_id":"members","rs256":BASE64.encode(key.public_key_raw())});
+        "token_endpoint":format!("{issuer}/token"),"client_id":"members","jwks_uri":format!("{issuer}/keys")});
     std::fs::write(server.machine.state.join("oidc.json"), config.to_string()).unwrap();
+    std::fs::write(server.machine.state.join("oidc-route.json"), json!({"origin":issuer,"ca":BASE64.encode(ca.cert_der().as_ref()),"addresses":["127.0.0.1"]}).to_string()).unwrap();
     let running = server.run();
     let new_device = || {
         let device = server.join();
@@ -145,9 +173,12 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     let agent = new_device();
     let request =
         json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
-    let start = agent.done(&["--start-daemon", "enroll", "--args", &request]);
+    server.machine.done(&["--agent", "assistant", "up"]);
+    let start = server
+        .machine
+        .done(&["--agent", "assistant", "enroll", "--args", &request]);
     assert!(start["credential"].is_null());
-    let person = new_device().for_partners();
+    let person = new_device();
     std::fs::write(
         person.disk.path().join("start"),
         start["handover"].as_str().unwrap(),
@@ -172,6 +203,7 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     };
     let good = signed(&key, claims(&params["nonce"]));
     exchange(&listener, &tls, &params, &good);
+    publish_keys(&listener, &tls, &key, &other_key);
     client.confirm();
     let output = client.client.wait_with_output().unwrap();
     assert!(
@@ -215,6 +247,7 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         "nonce",
         "expired",
         "signature",
+        "retired",
         "missing-auth-time",
         "old-auth-time",
         "consumed",
@@ -261,6 +294,11 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
                     token
                 };
                 exchange(&listener, &tls, &query, &token);
+                if case == "retired" {
+                    publish_keys(&listener, &tls, &other_key, &key);
+                } else if case != "consumed" {
+                    publish_keys(&listener, &tls, &key, &other_key);
+                }
                 "not-admitted"
             }
         };
@@ -273,6 +311,10 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         );
         assert!(!reason.contains("opaque-member") && !reason.contains("unused-by-enrollment"));
     }
+    std::fs::write(server.machine.state.join("oidc.json"), "{").unwrap();
+    let broken = agent.rtk(&["--start-daemon", "enroll", "--args", &request]);
+    assert_eq!(broken["reply"]["outcome"], "malformed", "{broken}");
+    assert!(broken.to_string().contains("oidc.json"));
     std::fs::remove_file(server.machine.state.join("oidc.json")).unwrap();
     let disabled = agent.rtk(&["--start-daemon", "enroll", "--args", &request]);
     assert_eq!(
@@ -285,8 +327,10 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
 #[test]
 fn org_sign_in_explains_disclosure_before_login_and_stops_on_decline() {
     let server = Server::set_up(rtk_testkit::free_port());
+    let key = rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+        .unwrap();
     let config = json!({"issuer":"https://issuer.invalid","authorization_endpoint":"https://issuer.invalid/authorize",
-        "token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(&[1])});
+        "token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(key.public_key_raw())});
     std::fs::write(server.machine.state.join("oidc.json"), config.to_string()).unwrap();
     let running = server.run();
     let agent = server.join();

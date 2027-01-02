@@ -93,6 +93,8 @@ impl Person {
     /// The first device and `code` put `next` in force.
     fn replaces_code(&mut self, f: &Fixture, code: &RecoveryCode, next: &RecoveryCode) {
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: self.principal,
             new_key: next.verifying_key(),
@@ -122,6 +124,8 @@ impl Person {
     ) -> RecoveryAdmission {
         let certificate = self.new_device(f, id, key);
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: self.principal,
             new_key: next.verifying_key(),
@@ -208,6 +212,7 @@ async fn a_linked_device_is_listed_until_the_journal_removes_it() {
     assert_eq!((again.record, again.entry), (read.record, read.entry));
 
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -338,6 +343,7 @@ async fn a_contested_recovery_links_nothing() {
     )
     .unwrap();
     let objection = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
         principal: person.principal,
         change: seen[0].event.as_ref().unwrap().digest().unwrap(),
     };
@@ -410,6 +416,52 @@ async fn controllers_that_moved_are_the_ones_in_force() {
     assert_eq!(set.keys().len(), expected.len());
     assert!(expected.iter().all(|key| set.keys().contains(key)));
     assert_eq!(after.entry.controller_set, Some(set));
+}
+
+/// §12.9: a reveal that one controller key signed is named to the person's custodian once each of
+/// their devices had its time to object, for as long as it can be carried out, and never when one did.
+#[tokio::test]
+async fn only_a_reveal_nobody_objected_to_is_named() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let controllers = f.controllers.remove(&person.principal).unwrap();
+    let asked_at = f.clock.now();
+    let mut digests = Vec::new();
+    for (index, controller) in controllers.iter().enumerate() {
+        let statement = ControllerStatement {
+            principal: person.principal,
+            body: ControllerStatementBody::RevealAllow {
+                secret: SecretHandleId::from_bytes([1; 16]),
+                decision: [index as u8; 32],
+            },
+            signed_at: f.clock.now(),
+        };
+        let signed = SignedControllerStatement::sign_ed25519(statement, &[controller]).unwrap();
+        digests.push(signed.digest().unwrap());
+        person.write(&f, IdentityEvent::Statement(signed));
+    }
+    let veto = rtk_identity::DeviceControllerVeto {
+        signer: person.key.verifying_key(),
+        principal: person.principal,
+        change: digests[1],
+    };
+    let veto = Signed::sign(veto, &person.key).unwrap();
+    person.write(&f, IdentityEvent::Record(IdentityRecord::DeviceVeto(veto)));
+    assert_eq!(person.read_by(&a).await.settled, []);
+
+    let window = DurationMs::from_hours(72);
+    f.clock.advance(window);
+    // An objection the broker took at the last moment may still be on its way.
+    assert_eq!(person.read_by(&a).await.settled, []);
+    f.clock.advance(DurationMs::from_mins(1));
+    let settled = rtk_identity::SettledReveal {
+        decision: [0; 32],
+        at: asked_at.saturating_add(window),
+    };
+    assert_eq!(person.read_by(&a).await.settled, [settled]);
+    f.clock.advance(DurationMs::from_days(2));
+    assert_eq!(person.read_by(&a).await.settled, []);
 }
 
 /// §4.7: for somebody it revoked, and for nobody else, the authority signs one word, and the broker
@@ -521,6 +573,7 @@ async fn a_removal_waits_for_the_device_it_names() {
     let phone = device_key(&mut f);
     person.links(&f, (person.device(), &signer), 80, &phone);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -671,6 +724,7 @@ async fn a_different_first_code_holds_back_only_recovery() {
     let standing = person.read_by(&a).await;
     assert!(standing.active.contains(&device(80)));
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -788,6 +842,7 @@ async fn a_stolen_device_cannot_end_what_the_authority_reads() {
     let removed = [device(80), many(0), many(limit + 5)];
     for device in removed {
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: person.principal,
             device,
             removed_at: f.clock.now(),
@@ -901,6 +956,7 @@ async fn a_removed_devices_late_rotation_reserves_its_key_without_spending_the_c
     )
     .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: person.principal,
         device: device(80),
         removed_at: f.clock.now(),
@@ -1087,5 +1143,57 @@ async fn a_device_that_starts_serving_agents_stops_deciding_in_the_log() {
                 .contains(&rtk_kt::KtAttribute::DecidingDevice(device)),
             person.journal.len() == 1
         );
+    }
+}
+
+/// §20.1, §25 B3: this authority's entry says of a device that a touch separates a decision on it only
+/// while its custodian states that no agent reaches the person there.
+#[tokio::test]
+async fn the_log_says_where_a_touch_counts_while_the_custodian_does() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let (principal, device) = (person.principal, person.device());
+    let custodian = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let custodian_key = rtk_crypto::X25519Public::from_bytes([8; 32]);
+    for (class, apart, counts) in [
+        (rtk_types::CustodianClass::Sc2, false, false),
+        (rtk_types::CustodianClass::Sc2, true, true),
+        // It takes its word back, and one that agents could be never gave a word that counts.
+        (rtk_types::CustodianClass::Sc2, false, false),
+        (rtk_types::CustodianClass::Sc3, true, false),
+    ] {
+        let certificate = rtk_proto::CustodianKeyCertificate {
+            device,
+            custodian_key,
+            custodian_class: class,
+            issued_at: f.clock.now(),
+        };
+        let apart = apart.then(|| {
+            let word = rtk_identity::AgentsApart {
+                custodian: custodian_key,
+            };
+            Signed::sign(word, &custodian).unwrap()
+        });
+        let stated = rtk_identity::DeviceCustodian {
+            principal,
+            certificate: Signed::sign(certificate, &person.key).unwrap(),
+            statement_key: custodian.verifying_key(),
+            earlier: Vec::new(),
+            conformance: [9; 32],
+            apart,
+        };
+        let signed = Signed::sign(stated, &person.key).unwrap();
+        person.write(&f, IdentityEvent::Record(IdentityRecord::Custodian(signed)));
+        let current = person.read_by(&a).await;
+        assert_eq!(
+            current
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::TouchDevice(device)),
+            counts,
+            "{class:?}"
+        );
+        f.clock.advance(DurationMs::from_mins(1));
     }
 }

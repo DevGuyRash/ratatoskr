@@ -15,6 +15,7 @@ use crate::{
     ops::{DispatchContext, domain, secret},
 };
 use rtk_custodian::protocol::AttemptReport;
+use rtk_env::log::{Step, note};
 use rtk_proto::Resolution;
 use rtk_sdk::{EffectPermit, EffectRunner, Shown};
 use rtk_types::{EffectClass, HasOutcome, RequestId};
@@ -56,7 +57,18 @@ impl Pass {
 
 /// The calls that are still open.
 #[derive(Default)]
-struct Waits(BTreeMap<RequestId, Wait>);
+struct Waits(BTreeMap<Waiting, Wait>);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Waiting {
+    Request(RequestId),
+    /// One use of a secret: a request can have many.
+    Use(rtk_types::AttemptId),
+}
+impl From<RequestId> for Waiting {
+    fn from(request: RequestId) -> Self {
+        Self::Request(request)
+    }
+}
 struct Wait {
     /// The questions to an outside system.
     asked: u32,
@@ -64,20 +76,20 @@ struct Wait {
     next: Instant,
 }
 impl Waits {
-    fn due(&self, request: RequestId) -> bool {
+    fn due(&self, of: impl Into<Waiting>) -> bool {
         self.0
-            .get(&request)
+            .get(&of.into())
             .is_none_or(|wait| Instant::now() >= wait.next)
     }
-    fn asked(&self, request: RequestId) -> u32 {
-        self.0.get(&request).map_or(0, |wait| wait.asked)
+    fn asked(&self, of: impl Into<Waiting>) -> u32 {
+        self.0.get(&of.into()).map_or(0, |wait| wait.asked)
     }
     /// Whether an outside system may be asked about it once more.
-    fn may_ask(&self, request: RequestId) -> bool {
-        self.asked(request) < MOST_QUESTIONS
+    fn may_ask(&self, of: impl Into<Waiting>) -> bool {
+        self.asked(of) < MOST_QUESTIONS
     }
-    fn again(&mut self, request: RequestId, asked: bool) {
-        let wait = self.0.entry(request).or_insert(Wait {
+    fn again(&mut self, of: impl Into<Waiting>, asked: bool) {
+        let wait = self.0.entry(of.into()).or_insert(Wait {
             asked: 0,
             passes: 0,
             next: Instant::now(),
@@ -122,7 +134,12 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             extension_results(&endpoint).await,
         ] {
             if let Err(error) = pass {
-                tracing::debug!(outcome = %error.outcome(), "reconciler deferred");
+                note!(
+                    Debug,
+                    Step::Attempt,
+                    "a pass over unknown outcomes deferred",
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -164,12 +181,16 @@ async fn in_custody(
         .await
         .map_err(domain)?;
     for effect in inbox.effects {
+        let waiting = match effect.attempt {
+            Some(attempt) if effect.operation == "secret.use" => Waiting::Use(attempt),
+            _ => effect.request.into(),
+        };
         if !IN_CUSTODY.contains(&effect.operation.as_str())
             || effect.executor != Some(endpoint.device())
             || effect.evidence_gap
             || effect.held_answer.is_some()
             || !effect.may_reconcile
-            || !waits.due(effect.request)
+            || !waits.due(waiting)
         {
             continue;
         }
@@ -188,12 +209,23 @@ async fn in_custody(
                 return Ok(Pass::Open);
             }
             let runner = EffectRunner::new(endpoint.endpoint().clone());
-            let client = endpoint.sequencer().await?;
-            let Some(permit) = runner
-                .open_question(&client, effect.space, effect.request)
-                .await
-                .map_err(domain)?
-            else {
+            let client = endpoint.sequencer_for(effect.space).await?;
+            let step = match waiting {
+                Waiting::Use(attempt) => runner
+                    .open_step(effect.space, effect.request, attempt)
+                    .await
+                    .map_err(domain)?,
+                Waiting::Request(_) => None,
+            };
+            let is_step = step.is_some();
+            let permit = match step {
+                Some(permit) => Some(permit),
+                None => runner
+                    .open_question(&client, effect.space, effect.request)
+                    .await
+                    .map_err(domain)?,
+            };
+            let Some(permit) = permit else {
                 return Ok(Pass::Open);
             };
             let shown = match custodian_report(context, &permit).await? {
@@ -202,7 +234,7 @@ async fn in_custody(
                     // rejection ends this delivery, just as the live sink response does.
                     let resolution = match status {
                         200..=299 => Resolution::ConfirmedDone,
-                        s if rtk_delivery::definite_refusal(s) => Resolution::Abandoned,
+                        s if rtk_delivery::webhook_refusal(s) => Resolution::Abandoned,
                         _ => return Ok(Pass::Open),
                     };
                     Shown {
@@ -213,7 +245,15 @@ async fn in_custody(
                 }
                 // A direct secret.use asks for the adapter call, not delivery of a queued job.
                 AttemptReport::Webhook { .. } if effect.operation == "secret.use" => answered(None),
-                AttemptReport::Done { .. } if effect.operation != WEBHOOK_ONCE => answered(None),
+                // Its caller can still get the answer by repeating the request.
+                AttemptReport::Kept { until } if until > endpoint.endpoint().now() => {
+                    return Ok(Pass::Open);
+                }
+                AttemptReport::Done { .. } | AttemptReport::Kept { .. }
+                    if effect.operation != WEBHOOK_ONCE =>
+                {
+                    answered(None)
+                }
                 AttemptReport::Refused(_) if effect.operation == "secret.use" => Shown {
                     resolution: Resolution::ConfirmedNotDone,
                     response: None,
@@ -221,14 +261,15 @@ async fn in_custody(
                 },
                 _ => return Ok(Pass::Open),
             };
-            runner
-                .settle_shown(&client, &permit, shown)
-                .await
-                .map(Pass::of)
-                .map_err(domain)
+            let settled = if is_step {
+                runner.settle_step(&client, &permit, shown).await
+            } else {
+                runner.settle_shown(&client, &permit, shown).await
+            };
+            settled.map(Pass::of).map_err(domain)
         }
         .await;
-        note(context, waits, effect.request, settled);
+        note(context, waits, effect.request, waiting, settled);
     }
     Ok(())
 }
@@ -247,7 +288,7 @@ async fn shortenings(
         }
         let settled = async {
             let runner = EffectRunner::new(sdk.clone());
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(call.space).await?;
             if let Some(permit) = runner
                 .open_question(&client, call.space, call.request)
                 .await
@@ -281,7 +322,7 @@ async fn shortenings(
                 .map_err(domain)
         }
         .await;
-        note(context, waits, call.request, settled);
+        note(context, waits, call.request, call.request.into(), settled);
     }
     Ok(())
 }
@@ -312,7 +353,7 @@ async fn extension_calls(
             continue;
         }
         let settled = async {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(effect.space).await?;
             let (Some(prefix), Some(retention)) = (
                 operation.outcome_lookup.as_deref(),
                 operation.external_retention,
@@ -355,7 +396,13 @@ async fn extension_calls(
             }
         }
         .await;
-        note(context, waits, effect.request, settled);
+        note(
+            context,
+            waits,
+            effect.request,
+            effect.request.into(),
+            settled,
+        );
     }
     Ok(())
 }
@@ -365,12 +412,32 @@ async fn extension_calls(
 async fn extension_results(endpoint: &EndpointRuntime) -> Result<()> {
     let runner = EffectRunner::new(endpoint.endpoint().clone());
     for (space, request) in runner.pending_extension_results().await.map_err(domain)? {
-        let client = endpoint.sequencer().await?;
+        let client = match endpoint.sequencer_for(space).await {
+            Ok(client) => client,
+            Err(error) => {
+                note!(
+                    Debug,
+                    Step::Extension,
+                    "extension result awaits its sequencer",
+                    space,
+                    request,
+                    outcome = error.outcome()
+                );
+                continue;
+            }
+        };
         if let Err(error) = runner
             .finish_extension_result(&client, space, request)
             .await
         {
-            tracing::debug!(%request, outcome = %error.outcome(), "extension result deferred");
+            note!(
+                Debug,
+                Step::Extension,
+                "extension result deferred",
+                space,
+                request,
+                outcome = error.outcome()
+            );
         }
     }
     Ok(())
@@ -389,26 +456,43 @@ async fn exchanges(
             let settled =
                 secret::finish_exchange(handle, request, waits.may_ask(request), context, endpoint)
                     .await;
-            note(context, waits, request, settled);
+            note(context, waits, request, request.into(), settled);
         }
     }
     Ok(())
 }
 
-fn note(context: &DispatchContext, waits: &mut Waits, request: RequestId, settled: Result<Pass>) {
+fn note(
+    context: &DispatchContext,
+    waits: &mut Waits,
+    request: RequestId,
+    waiting: Waiting,
+    settled: Result<Pass>,
+) {
     match settled {
         Ok(Pass::Settled) => {
-            waits.0.remove(&request);
+            waits.0.remove(&waiting);
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            tracing::info!(%request, "an unknown outcome was settled");
+            note!(
+                Info,
+                Step::Attempt,
+                "an unknown outcome was settled",
+                request
+            );
         }
-        Ok(Pass::Unanswered) => waits.again(request, true),
-        Ok(Pass::Open) => waits.again(request, false),
+        Ok(Pass::Unanswered) => waits.again(waiting, true),
+        Ok(Pass::Open) => waits.again(waiting, false),
         Err(error) => {
-            tracing::debug!(%request, outcome = %error.outcome(), "an unknown outcome stays open");
-            waits.again(request, false);
+            note!(
+                Debug,
+                Step::Attempt,
+                "an unknown outcome stays open; asked again later",
+                request,
+                outcome = error.outcome()
+            );
+            waits.again(waiting, false);
         }
     }
 }

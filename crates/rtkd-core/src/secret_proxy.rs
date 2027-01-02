@@ -12,6 +12,7 @@ use rtk_custodian::{
     protocol::{UseAnswer, UseCall},
     sidecar::{EgressProxy, ProxyInfo, ProxyPermit, ToolConnections, authorization_channel},
 };
+use rtk_env::log::{Step, note};
 use rtk_ipc::{ClientToken, LocalStream, PeerListener, TokenRegistry};
 use rtk_proto::Signed;
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
@@ -31,6 +32,7 @@ use {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProxyRequest {
+    pub on_behalf_of: Option<rtk_types::PrincipalId>,
     pub handle: SecretHandleId,
     pub use_name: String,
     pub cell_key: VerifyingKey,
@@ -46,6 +48,9 @@ pub(crate) struct ProxyUse {
     pub origin: String,
     pub content_digest: Option<[u8; 32]>,
     pub approval_digest: Option<[u8; 32]>,
+    /// What a person has to confirm of this very request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Box<rtk_custodian::protocol::AuthorityChange>>,
     pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
 }
@@ -56,9 +61,12 @@ pub(crate) struct ScrubbedOutput {
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
     pub echoes: Vec<Signed<UseLedgerEntry>>,
-    /// Why the session refused the tool's latest request before it became a `ProxyUse`.
+    /// The refusal the run ends with ([`rtk_custodian::sidecar::ToolOutput::refused`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Outcome>,
+    /// Why requests for the credential never became a `ProxyUse`, each reason once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<Outcome>,
     /// How the tool ended, where the custodian holds its machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<i32>,
@@ -268,6 +276,7 @@ impl ProxyServer {
                 request.use_name,
                 request.cell_key,
                 request.expires,
+                request.on_behalf_of,
                 send,
             )
             .await;
@@ -312,6 +321,7 @@ impl ProxyServer {
                                     output: collected.output,
                                     echoes: collected.echoes,
                                     refused: collected.refused,
+                                    refusals: collected.refusals,
                                     exit,
                                 })
                                 .map_err(|error| error.outcome),
@@ -328,6 +338,7 @@ impl ProxyServer {
                         origin: pending.origin.clone(),
                         content_digest: pending.content_digest,
                         approval_digest: pending.approval_digest,
+                        change: pending.change.clone().map(Box::new),
                         parameters: pending.parameters.clone(),
                         credential_required: pending.credential_required,
                     }),
@@ -397,7 +408,7 @@ impl ProxyServer {
         tokio::select! {
             () = &mut shutdown => {},
             ended = work => if let Err(error) = ended {
-                tracing::warn!(target: "rtk_service", %error, "a tool's session ended early");
+                note!(Warn, Step::Tool, "a tool's session ended early", outcome = rtk_types::HasOutcome::outcome(&error));
             },
         }
         Ok(())

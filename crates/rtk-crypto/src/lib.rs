@@ -55,6 +55,7 @@ mod aead;
 mod device_file;
 mod effect;
 mod error;
+mod file;
 mod franking;
 mod hash;
 mod hpke;
@@ -72,6 +73,8 @@ mod rng;
 mod sign;
 #[cfg(feature = "smime")]
 mod smime;
+#[cfg(feature = "smime")]
+mod smime_encrypt;
 #[cfg(feature = "sshsig")]
 mod sshsig;
 mod stream;
@@ -82,6 +85,7 @@ mod x25519;
 pub use aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadKey, AeadNonce};
 pub use effect::{EffectKey, args_commitment, effect_id, ext_key};
 pub use error::CryptoError;
+pub use file::FileOpening;
 pub use franking::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, broker_tag,
     commit, verify_broker_tag, verify_opening,
@@ -107,15 +111,63 @@ pub use rng::{OsRng, Rng, SeededRng};
 pub use sign::{KeyClass, Signature, SigningKey, StatementClass, VerifyingKey, signed_bytes};
 #[cfg(feature = "smime")]
 pub use smime::{SmimeSigner, verify_smime_detached, verify_smime_statement};
+#[cfg(feature = "smime")]
+pub use smime_encrypt::SmimeRecipient;
 #[cfg(feature = "sshsig")]
-pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, verify_sshsig};
+pub use sshsig::{SSHSIG_CONTROLLER_NAMESPACE, SshPublicKey, unwrap_ssh_key, verify_sshsig};
 pub use stream::{
     AttachmentKey, AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE,
     SealedAttachment, open_attachment, open_attachment_chunk, seal_attachment,
 };
 #[cfg(feature = "webauthn")]
-pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
+pub use webauthn::{
+    PasskeyOptions, PasskeyRegistration, SECURITY_KEY_ORIGIN, SECURITY_KEY_PARTY,
+    WebAuthnRelyingParty,
+};
 pub use x25519::{X25519Public, X25519Secret};
+
+/// PKCS#1 public key used for OIDC (§4.2, RFC 7518 §6.3.1).
+#[cfg(feature = "oidc")]
+#[derive(der::Sequence)]
+struct OidcKey<'a> {
+    modulus: der::asn1::UintRef<'a>,
+    exponent: der::asn1::UintRef<'a>,
+}
+
+/// Read the unsigned RSA components of an operator's RS256 public key.
+#[cfg(feature = "oidc")]
+pub fn oidc_key_parts(key: &[u8]) -> Result<(&[u8], &[u8]), CryptoError> {
+    use der::Decode;
+    let public = OidcKey::from_der(key).map_err(|_| CryptoError::InvalidKey)?;
+    let n = public.modulus.as_bytes();
+    let e = public.exponent.as_bytes();
+    if !(256..=1024).contains(&n.len())
+        || (n.len() == 256 && n[0] < 128)
+        || n.last().is_none_or(|b| b & 1 == 0)
+        || !(1..=5).contains(&e.len())
+        || e == [1]
+        || e.last().is_none_or(|b| b & 1 == 0)
+    {
+        return Err(CryptoError::InvalidKey);
+    }
+    Ok((n, e))
+}
+
+/// Encode the minimal unsigned integers of an OIDC JWK for the RS256 verifier.
+#[cfg(feature = "oidc")]
+pub fn oidc_public_key(n: &[u8], e: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    use der::Encode;
+    let key = OidcKey {
+        modulus: der::asn1::UintRef::new(n).map_err(|_| CryptoError::InvalidKey)?,
+        exponent: der::asn1::UintRef::new(e).map_err(|_| CryptoError::InvalidKey)?,
+    }
+    .to_der()
+    .map_err(|_| CryptoError::InvalidKey)?;
+    if oidc_key_parts(&key)? != (n, e) {
+        return Err(CryptoError::InvalidKey);
+    }
+    Ok(key)
+}
 
 /// Verify the RS256 signing input of an OIDC ID token (PRD §4.2) with the
 /// provider's pinned PKCS#1 DER public key and the TLS provider's verifier.

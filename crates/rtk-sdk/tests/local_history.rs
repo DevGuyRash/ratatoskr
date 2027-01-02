@@ -317,6 +317,7 @@ where
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: bob.principal,
             device: bob.device,
             removed_at: pki.now(),
@@ -705,6 +706,7 @@ async fn observations_use_only_existing_direct_spaces_with_current_colleagues() 
         .unwrap();
     let removal = rtk_proto::Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: peer.principal,
             device: peer.device,
             removed_at: pki.now(),

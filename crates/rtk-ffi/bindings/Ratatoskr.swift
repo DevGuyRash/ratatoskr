@@ -126,4 +126,3 @@ public final class Client {
     }
     deinit { if handle != 0 { _ = rtk_free(handle) } }
 }
-

@@ -441,11 +441,152 @@ async fn explicit_overload_refusals_do_not_consume_the_ambiguous_attempt_cap() {
     client.close().await;
 }
 
+// Stop one authenticated session immediately after transmitting its first
+// message. The other session can finish a complete pass before it resumes.
+struct Pause<T>(T, Option<Arc<tokio::sync::Notify>>);
+
+impl<C: rtk_sdk::Connector> rtk_sdk::Connector for Pause<C> {
+    type Transport = Pause<C::Transport>;
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let (wire, exporter) = self.0.connect().await?;
+        Ok((Pause(wire, self.1.take()), exporter))
+    }
+}
+impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Pause<T> {
+    fn max_frame_len(&self) -> usize {
+        self.0.max_frame_len()
+    }
+    async fn recv(&mut self) -> Result<rtk_proto::Frame, rtk_proto::TransportError> {
+        self.0.recv().await
+    }
+    async fn send(&mut self, frame: rtk_proto::Frame) -> Result<(), rtk_proto::TransportError> {
+        let message = rtk_sdk::SessionBatch::open(&frame).is_ok_and(|batch| {
+            batch
+                .statement
+                .frames
+                .iter()
+                .any(|f| f.is::<rtk_proto::SendMessage>())
+        });
+        self.0.send(frame).await?;
+        if message && let Some(gate) = self.1.take() {
+            gate.notified().await;
+        }
+        Ok(())
+    }
+}
+
+// A pre-existing pin isolates the send-window test from voting. The end-to-end
+// succession test obtains this state through both principals' actual approvals.
+fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
+    #[derive(serde::Serialize)]
+    struct Move {
+        eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
+        previous: rtk_crypto::VerifyingKey,
+        successor: rtk_crypto::VerifyingKey,
+        installed: rtk_proto::Signed<rtk_broker::succession::Installed>,
+    }
+    let successor = new.broker.verifying_key();
+    let statement = rtk_delivery::SuccessionStatement {
+        selection: None,
+        space,
+        new_broker: rtk_proto::BrokerId::from_key(&successor),
+        generation: rtk_types::Generation(1),
+        anchor: rtk_delivery::Anchor {
+            seq: rtk_types::Seq(0),
+            hash: [0; 32],
+        },
+    };
+    let installed = rtk_proto::Signed::sign(
+        rtk_broker::succession::Installed(statement, member.endpoint.now(), successor),
+        &new.broker,
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    db.execute(
+        "INSERT INTO sdk_records(kind,key,value) VALUES('succession-moves',?1,?2)",
+        rusqlite::params![
+            space.as_bytes(),
+            rtk_codec::to_vec(&vec![Move {
+                eligible: [rtk_proto::BrokerId::from_key(&successor)].into(),
+                previous: old.broker.verifying_key(),
+                successor,
+                installed
+            }])
+            .unwrap()
+        ],
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_restart_a_push_reads_only_the_pinging_servers_spaces() {
+    let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let mut next = Pki::new(Arc::new(clock));
+    next.broker = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([72; 32]),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let home = pki.sqlite_broker();
+    let other = next.sqlite_broker();
+    let mut member = Member::enroll(&pki, 8914, PrincipalKind::Human).await;
+    let make = async || {
+        member
+            .endpoint
+            .create_space(
+                pki.template(rtk_policy::SpaceTemplate::Solo),
+                SpaceKind::Solo,
+            )
+            .await
+            .unwrap()
+    };
+    let (stayed, moved) = (make().await, make().await);
+    pin_route(&member, moved, &pki, &next);
+    member
+        .reopen_with_wake(
+            &pki,
+            rtk_sdk::WakeLimits {
+                per_sender: 8,
+                per_recipient: 8,
+                window: DurationMs::from_secs(60),
+            },
+        )
+        .await;
+    let local = BrokerClient::start(member.endpoint.clone(), home.connector());
+    let successor =
+        BrokerClient::start_successor(member.endpoint.clone(), other.connector(), moved);
+    local.connected(WAIT).await.unwrap();
+    successor.connected(WAIT).await.unwrap();
+    // Automatic resume can consume a one-shot refusal. Observe the actual
+    // cursor requests on each connection, after outstanding reads finish.
+    local.read_through(stayed, WAIT).await.unwrap();
+    successor.read_through(moved, WAIT).await.unwrap();
+    for (client, broker, expected) in [(&local, &home, stayed), (&successor, &other, moved)] {
+        let _ = broker.take_cursor_reads(member.device).await;
+        assert_eq!(
+            client.receive_push_ping(WAIT).await.unwrap(),
+            rtk_sdk::PingDecision::Fetch
+        );
+        assert_eq!(
+            broker.take_cursor_reads(member.device).await,
+            [expected].into()
+        );
+    }
+    local.close().await;
+    successor.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
     let clock = ManualClock::new(Timestamp::from_millis(1_800_000_000_000));
     let pki = Pki::new(Arc::new(clock.clone()));
-    let broker = pki.sqlite_broker();
+    let home = pki.sqlite_broker();
+    let mut next = Pki::new(Arc::new(clock.clone()));
+    next.broker = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_seed([76; 32]),
+        rtk_crypto::KeyClass::Broker,
+    );
+    let broker = next.sqlite_broker();
     let member = Member::enroll(&pki, 8904, PrincipalKind::Human).await;
     retry::set_retry_policy(&member, policy(100, DurationMs::from_secs(1)));
     let space = member
@@ -458,7 +599,22 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
         .unwrap();
     let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
     broker.overload_sends(100, true);
-    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let other = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    assert_ne!(space, other);
+    pin_route(&member, space, &pki, &next);
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let client = BrokerClient::start_successor(
+        member.endpoint.clone(),
+        Pause(broker.connector(), Some(gate.clone())),
+        space,
+    );
     client.connected(WAIT).await.unwrap();
     let submission = rtk_types::RequestId::from_bytes([94; 16]);
     let id = member
@@ -494,10 +650,23 @@ async fn an_unanswered_live_send_can_be_redriven_after_its_horizon() {
         .redrive_submission(space, submission)
         .await
         .unwrap();
+    let beside = BrokerClient::start(member.endpoint.clone(), home.connector());
+    beside.connected(WAIT).await.unwrap();
+    let elsewhere = member.endpoint.space_info(other).await.unwrap().main_thread;
+    let independent = member
+        .endpoint
+        .send_text(other, elsewhere, "home".into())
+        .await
+        .unwrap();
+    beside.wait_accepted(independent, WAIT).await.unwrap();
+    assert_eq!(home.send_attempts(), 1);
+    assert_eq!(broker.send_attempts(), 1);
+    gate.notify_one();
     client.flush();
     client.wait_accepted(id, WAIT).await.unwrap();
     client.wait_accepted(later, WAIT).await.unwrap();
     assert_eq!(broker.send_attempts(), 3);
+    beside.close().await;
     client.close().await;
 }
 
@@ -583,15 +752,28 @@ async fn redrive_window_starts_at_exhaustion_and_cannot_be_renewed() {
 /// commit that arrived after an epoch refusal but before its jitter expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn stale_send_follows_a_second_rotation_during_backoff_across_restart() {
-    stale_during_backoff(false).await;
+    stale_during_backoff(Backoff::Rotate).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn export_cannot_resurrect_a_quote_redacted_during_epoch_backoff() {
-    stale_during_backoff(true).await;
+    stale_during_backoff(Backoff::Redact).await;
 }
 
-async fn stale_during_backoff(burn: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn only_an_export_of_the_last_epoch_keeps_a_burned_retry_uncertain() {
+    for exported in [false, true] {
+        stale_during_backoff(Backoff::Miss { exported }).await;
+    }
+}
+
+enum Backoff {
+    Rotate,
+    Redact,
+    Miss { exported: bool },
+}
+
+async fn stale_during_backoff(case: Backoff) {
     let clock = ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
@@ -642,16 +824,29 @@ async fn stale_during_backoff(burn: bool) {
         .acknowledge_membership(space, None)
         .await
         .unwrap();
-    let id = sender
-        .endpoint
-        .reply(
-            source,
-            initial.main_thread,
-            "across rotations".into(),
-            Some("quoted source".into()),
-        )
-        .await
-        .unwrap();
+    let id = if matches!(case, Backoff::Miss { .. }) {
+        sender
+            .endpoint
+            .send_derived(
+                space,
+                initial.main_thread,
+                "across rotations".into(),
+                vec![source],
+            )
+            .await
+            .unwrap()
+    } else {
+        sender
+            .endpoint
+            .reply(
+                source,
+                initial.main_thread,
+                "across rotations".into(),
+                Some("quoted source".into()),
+            )
+            .await
+            .unwrap()
+    };
     let original = sender
         .endpoint
         .outbox_batch(1)
@@ -686,7 +881,7 @@ async fn stale_during_backoff(burn: bool) {
     assert_eq!(exported.len(), 1);
     assert_eq!(exported[0].header, original.header);
     assert!(exported[0].device_generation > original.device_generation);
-    if burn {
+    if matches!(case, Backoff::Redact) {
         b.close().await;
         sender.endpoint.burn_local(source).await.unwrap();
         sender.reopen(&pki).await;
@@ -716,6 +911,45 @@ async fn stale_during_backoff(burn: bool) {
     assert!(sender.endpoint.outbox_batch(1).await.unwrap().is_empty());
     sender.reopen(&pki).await;
     clock.advance(DurationMs::from_secs(6));
+    if let Backoff::Miss { exported } = case {
+        let ep = &sender.endpoint;
+        if exported {
+            let given = common::exported_messages(&sender, space).await;
+            assert_eq!(
+                rtk_mls::Envelope::decode(&given[0].mls).unwrap().epoch,
+                initial.epoch + 2
+            );
+        }
+        let before = broker.send_attempts();
+        broker.overload_sends(100, true);
+        let b = BrokerClient::start(ep.clone(), broker.connector());
+        eventually(ep, || async { broker.send_attempts() > before }).await;
+        b.close().await;
+        ep.apply_feeds(pki.global_burn(&broker, &owner, source, 2).await)
+            .await
+            .unwrap();
+        assert!(ep.outbox_batch(16).await.unwrap().is_empty());
+        let unknown = OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(ep.outbox_status(id).await.unwrap(), unknown);
+        broker.overload_sends(0, false);
+        let b = BrokerClient::start(ep.clone(), broker.connector());
+        b.connected(WAIT).await.unwrap();
+        b.read_through(space, WAIT).await.unwrap();
+        if exported {
+            assert_eq!(ep.outbox_status(id).await.unwrap(), unknown);
+        } else {
+            assert_eq!(
+                b.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+                Outcome::TargetBurned
+            );
+        }
+        assert_eq!(ep.space_info(space).await.unwrap().epoch, initial.epoch + 2);
+        b.close().await;
+        for client in clients {
+            client.close().await;
+        }
+        return;
+    }
     let (retry_id, retry) = sender
         .endpoint
         .outbox_batch(1)

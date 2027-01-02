@@ -188,6 +188,7 @@ pub(super) fn run(
         && federated.validate_commit(&add, &policy, now).is_ok();
     let mut ordinary = add.clone();
     ordinary.label = ConfidentialityLabel::Sealed;
+    super::admission::host_redeems(results, rng, now, &ordinary, &member, &policy)?;
     results.insert(
         "H-ADM-8",
         vec![
@@ -515,6 +516,7 @@ fn recovery(results: &mut Results) -> Result<(), Error> {
     let mut budget = CountBudget::new(
         &BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(6),
             slices: vec![

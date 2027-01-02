@@ -33,6 +33,9 @@ pub struct ReleaseConfiguration {
     pub addresses: Vec<IpAddr>,
 }
 
+/// The release signers' conformance record, beside an installation's `release.db`.
+pub(crate) const CONFORMANCE: &str = "conformance.rce";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleasePackage {
     pub update: rtk_kt::ReleaseUpdate,
@@ -43,6 +46,9 @@ pub struct ReleasePackage {
     pub consistency: BTreeMap<u64, Vec<u8>>,
     #[serde(with = "serde_bytes")]
     pub artifact: Vec<u8>,
+    /// The signers' record of what this build's custodian earns on an ordinary install (§25 F2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conformance: Option<rtk_sdk::installation::ConformanceRecord>,
 }
 
 /// The largest package, and so the largest executable, the channel delivers.
@@ -59,6 +65,55 @@ pub struct ReleaseRecord {
     /// The proof that the log grew from an earlier head, by that head's size: an installation may
     /// have seen any release before this one last.
     pub consistency: BTreeMap<u64, Vec<u8>>,
+}
+
+/// A tier C listing as the release channel hands it over (§17.1, §25 E2): what was tested, that the
+/// release signers signed it and the log has it, and every change of signers up to then.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListingRecord {
+    pub listing: rtk_adapters::pty::TierCListing,
+    pub release: rtk_kt::TestedListing,
+    pub rotations: Vec<(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)>,
+}
+impl ListingRecord {
+    /// The signers in force, where `first` is the set the channel names.
+    pub fn signers(&self, first: &rtk_kt::ReleaseSignerSet) -> Result<rtk_kt::ReleaseSignerSet> {
+        if self.rotations.len() > 32 {
+            return Err(Error::malformed("release rotations"));
+        }
+        in_force(first, &self.rotations)
+    }
+}
+
+/// The signers after `rotations`, each of which the ones before it allowed.
+pub(crate) fn in_force(
+    first: &rtk_kt::ReleaseSignerSet,
+    rotations: &[(rtk_kt::ReleaseSignerSet, Vec<rtk_kt::ReleaseSignature>)],
+) -> Result<rtk_kt::ReleaseSignerSet> {
+    let mut signers = first.clone();
+    for (next, signatures) in rotations {
+        signers.accept_rotation(next, signatures).map_err(domain)?;
+        signers = next.clone();
+    }
+    Ok(signers)
+}
+
+/// Read a small public file of the release channel.
+pub(crate) fn read_public<T: Serialize + serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    const MAX: usize = 256 * 1024;
+    if std::fs::metadata(path)?.len() > MAX as u64 {
+        return Err(Error::malformed("release file size"));
+    }
+    rtk_codec::from_slice_with_limits(
+        &std::fs::read(path)?,
+        rtk_codec::Limits {
+            max_size: MAX,
+            max_depth: 32,
+            max_seq_len: 4096,
+        },
+    )
+    .map_err(|_| Error::malformed("release file"))
 }
 
 /// A release that was installed, and what it was checked against.
@@ -199,6 +254,66 @@ pub(crate) fn open(
 /// Check that `destination` still holds the release its channel accepted (PRD §25 B2): the
 /// program was verified before it was written, and nothing replaced it since.
 pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::ReleaseArtifact> {
+    let image = destination.to_owned();
+    holds(state, destination, image).await
+}
+
+/// The release at `destination` as a copy in memory that nobody can change any more, checked there. It
+/// runs from `/proc/self/fd` while the file is open, so what starts is what was verified. `None` where
+/// this system runs no program from memory.
+#[cfg(target_os = "linux")]
+pub(crate) async fn sealed(state: &Path, destination: &Path) -> Result<Option<std::fs::File>> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use std::os::fd::AsRawFd;
+    let source = destination.to_owned();
+    let copy = crate::custody::pool()?
+        .submit(move || -> Result<Option<std::fs::File>> {
+            let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
+            let memory = match memfd_create("rtk-gateway", flags | MemfdFlags::EXEC) {
+                // Before Linux 6.3 there is no such flag, and every one can run.
+                Err(rustix::io::Errno::INVAL) => memfd_create("rtk-gateway", flags),
+                other => other,
+            };
+            let Ok(memory) = memory else {
+                return Ok(None);
+            };
+            let mut memory = std::fs::File::from(memory);
+            let mut program = std::fs::File::open(source)?;
+            std::io::copy(&mut program, &mut memory)?;
+            fcntl_add_seals(
+                &memory,
+                SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL,
+            )
+            .map_err(std::io::Error::from)?;
+            Ok(Some(memory))
+        })
+        .map_err(domain)?
+        .await
+        .map_err(domain)??;
+    let Some(copy) = copy else {
+        return Ok(None);
+    };
+    let image = format!("/proc/self/fd/{}", copy.as_raw_fd()).into();
+    holds(state, destination, image).await?;
+    Ok(Some(copy))
+}
+
+/// Check that the program now running as `process`, started from `destination`, is that release.
+/// The file was checked by its path, and something may have taken its place before it started.
+pub async fn started(state: &Path, destination: &Path, process: Option<u32>) -> Result<()> {
+    // Linux names the very file a process runs. Elsewhere its place is read again.
+    let image = match process {
+        Some(process) if cfg!(target_os = "linux") => format!("/proc/{process}/exe").into(),
+        _ => destination.to_owned(),
+    };
+    holds(state, destination, image).await.map(|_| ())
+}
+
+async fn holds(
+    state: &Path,
+    destination: &Path,
+    image: PathBuf,
+) -> Result<rtk_kt::ReleaseArtifact> {
     let database = state.join("release.db");
     let destination = destination.to_owned();
     crate::custody::pool()?
@@ -217,7 +332,7 @@ pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::Relea
                         "no verified release is installed",
                     )
                 })?;
-            if rtk_crypto::sha256(&std::fs::read(&destination)?) != accepted.digest {
+            if rtk_crypto::sha256(&std::fs::read(&image)?) != accepted.digest {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
                     "the installed program is not the release that was verified",
@@ -232,6 +347,26 @@ pub async fn installed(state: &Path, destination: &Path) -> Result<rtk_kt::Relea
 
 fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "release channel")
+}
+
+/// Keep the record that came with the installed release, or none if it came without.
+fn keep_conformance(
+    records: &Path,
+    conformance: Option<&rtk_sdk::installation::ConformanceRecord>,
+) -> Result<()> {
+    let path = records.join(CONFORMANCE);
+    let Some(conformance) = conformance else {
+        return match std::fs::remove_file(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        };
+    };
+    use std::io::Write;
+    let mut pending = tempfile::NamedTempFile::new_in(records)?;
+    pending.write_all(&rtk_codec::to_vec(conformance).map_err(domain)?)?;
+    pending.as_file().sync_all()?;
+    pending.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// One installation's release records, held by the only process that may change it. Accepting a
@@ -277,24 +412,53 @@ pub(crate) async fn refresh(
     configuration: &Path,
     destination: &Path,
 ) -> Result<Verified> {
+    prepare(held, configuration, destination).await?.put().await
+}
+
+/// A release that was fetched and checked, and lies beside the file it will replace. Until
+/// [`Prepared::put`], what is installed goes on running.
+pub(crate) struct Prepared {
+    pending: tempfile::NamedTempFile,
+    destination: PathBuf,
+    verified: Verified,
+    state: PathBuf,
+    conformance: Option<rtk_sdk::installation::ConformanceRecord>,
+    /// No other update of this installation runs in between.
+    _lock: Arc<std::fs::File>,
+}
+impl Prepared {
+    /// Put the release in place.
+    pub(crate) async fn put(self) -> Result<Verified> {
+        crate::custody::pool()?
+            .submit(move || {
+                self.pending
+                    .persist(&self.destination)
+                    .map_err(|e| e.error)?;
+                rtk_crypto::private_fs::sync_directory(directory(&self.destination))?;
+                keep_conformance(&self.state, self.conformance.as_ref())?;
+                Ok(self.verified)
+            })
+            .map_err(domain)?
+            .await
+            .map_err(domain)?
+    }
+}
+fn directory(file: &Path) -> &Path {
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Fetch what the channel offers and check it as [`refresh`] does, without replacing anything.
+pub(crate) async fn prepare(
+    held: &Held,
+    configuration: &Path,
+    destination: &Path,
+) -> Result<Prepared> {
     let configuration = configuration.to_owned();
     let pool = crate::custody::pool()?;
     let config: ReleaseConfiguration = pool
-        .submit(move || -> Result<_> {
-            let metadata = std::fs::metadata(&configuration)?;
-            if metadata.len() > 256 * 1024 {
-                return Err(Error::malformed("release configuration size"));
-            }
-            rtk_codec::from_slice_with_limits(
-                &std::fs::read(configuration)?,
-                rtk_codec::Limits {
-                    max_size: 256 * 1024,
-                    max_depth: 32,
-                    max_seq_len: 4096,
-                },
-            )
-            .map_err(|_| Error::malformed("release configuration"))
-        })
+        .submit(move || read_public(&configuration))
         .map_err(domain)?
         .await
         .map_err(domain)??;
@@ -351,7 +515,6 @@ pub(crate) async fn refresh(
     let destination = destination.to_owned();
     let now = clock.now();
     pool.submit(move || -> Result<_> {
-        let _lock = lock;
         let package: ReleasePackage = rtk_codec::from_slice_with_limits(
             &response.body,
             rtk_codec::Limits {
@@ -388,6 +551,15 @@ pub(crate) async fn refresh(
                     "existing installation needs its installer artifact pin",
                 ));
             }
+        } else if destination.exists()
+            && !channel
+                .wrote(&rtk_crypto::sha256(&std::fs::read(&destination)?))
+                .map_err(domain)?
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "the file to replace was not written by an update; move it away first",
+            ));
         }
         let ReleasePackage {
             update,
@@ -395,6 +567,7 @@ pub(crate) async fn refresh(
             trust_changes,
             consistency,
             artifact,
+            conformance,
         } = package;
         let record = ReleaseRecord {
             update,
@@ -403,11 +576,7 @@ pub(crate) async fn refresh(
             consistency,
         };
         let evidence = accept(&mut channel, &config.trust, &record, &artifact, now)?;
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+        let mut pending = tempfile::NamedTempFile::new_in(directory(&destination))?;
         use std::io::Write;
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
@@ -417,12 +586,20 @@ pub(crate) async fn refresh(
             .as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o755))?;
         pending.as_file().sync_all()?;
-        pending.persist(&destination).map_err(|e| e.error)?;
-        rtk_crypto::private_fs::sync_directory(parent)?;
-        Ok(Verified {
-            artifact: record.update.artifact,
-            evidence,
-            new_trust: (*channel.trust() != before).then(|| channel.trust().origin.clone()),
+        channel
+            .record_written(record.update.artifact.digest)
+            .map_err(domain)?;
+        Ok(Prepared {
+            pending,
+            verified: Verified {
+                artifact: record.update.artifact,
+                evidence,
+                new_trust: (*channel.trust() != before).then(|| channel.trust().origin.clone()),
+            },
+            destination,
+            state,
+            conformance,
+            _lock: lock,
         })
     })
     .map_err(domain)?

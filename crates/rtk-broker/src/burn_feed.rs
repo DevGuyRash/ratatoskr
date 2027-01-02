@@ -12,6 +12,39 @@ pub struct Query {
     pub space: SpaceId,
     pub after: u64,
     pub nonce: [u8; 32],
+    /// An earlier position signed by this broker (§19). A member's own
+    /// cursor is never evidence that a restored space must stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witnessed: Option<Box<Witnessed>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Witnessed {
+    Length(Signed<rtk_retention::feed::BurnFeedHead>),
+    Delivery(rtk_proto::SignedAnnotation),
+}
+
+impl Witnessed {
+    fn position(
+        &self,
+        key: &rtk_crypto::VerifyingKey,
+        space: SpaceId,
+    ) -> BrokerResult<rtk_types::Seq> {
+        let (named, seq) = match self {
+            Self::Length(signed) => {
+                let head = signed.verify(key)?;
+                (head.space, head.through)
+            }
+            Self::Delivery(signed) => {
+                let item = signed.verify(key)?;
+                (item.space, item.seq)
+            }
+        };
+        if named != space {
+            return Err(BrokerError::refused(Outcome::TargetMismatch));
+        }
+        Ok(seq)
+    }
 }
 impl Statement for Query {
     fn statement_class(&self) -> StatementClass {
@@ -123,8 +156,13 @@ where
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
     visibility.established().await;
-    let crate::space::Observed { through, at } =
-        crate::space::observe(shared, query.space, shared.now()).await?;
+    let witnessed = query
+        .witnessed
+        .as_deref()
+        .map(|proof| proof.position(&shared.keys.verifying_key(), query.space))
+        .transpose()?;
+    let crate::space::Observed { through, at, .. } =
+        crate::space::observe(shared, query.space, shared.now(), None, witnessed).await?;
     // No length is signed that some member knows to be too short (§19). Whoever is refused asks for
     // the deletions alone, and an answer without a length is given only where there is none.
     let closed = frame.op == CLOSED;
@@ -148,8 +186,22 @@ where
     let mut evidence = Vec::new();
     let mut receipts = 0;
     let mut entries = Vec::new();
-    for entry in journal_entries {
-        let (event, data) = crate::journal::authority_record(entry.body())?;
+    let mut said = journal_entries
+        .iter()
+        .map(|entry| crate::journal::authority_record(entry.body()))
+        .collect::<BrokerResult<Vec<_>>>()?;
+    shared.journals.prove(scope, &mut said).await?;
+    for (entry, (event, mut data)) in journal_entries.into_iter().zip(said) {
+        if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
+            crate::succession::burns::project(
+                &shared.audit.past,
+                &shared.journals.former,
+                &shared.keys,
+                entry.head(),
+                notice,
+                &mut data,
+            )?;
+        }
         if closed {
             let held = data.acknowledgments.as_ref().map_or(0, Vec::len);
             if receipts != 0 && receipts + held > RECEIPTS_PER_PAGE {
@@ -166,6 +218,13 @@ where
             rtk_retention::feed::BurnFeedRecord {
                 head,
                 prev_hash: shared.keys.member_journal_hash(scope, entry.prev_hash())?,
+                compacted: match &event {
+                    rtk_proto::AuthorityEvent::TombstonesCompacted {
+                        compaction,
+                        signers,
+                    } => Some(Box::new((compaction.as_ref().clone(), signers.clone()))),
+                    _ => None,
+                },
                 notice: match event {
                     rtk_proto::AuthorityEvent::Burn(notice) => Some(notice),
                     _ => None,

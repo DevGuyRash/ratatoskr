@@ -102,7 +102,7 @@ pub(super) async fn order(
 
 /// The process entry. It serves until `stop`; `ready` is called once it takes orders.
 pub async fn run(stop: impl Future<Output = ()>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
-    let installation = Installation::for_service()?;
+    let installation = Installation::whole()?;
     installation.verify_self()?;
     if rtk_ipc::current_user_id() != installation.launcher_uid()? {
         return Err(Error::denied(

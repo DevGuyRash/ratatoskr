@@ -19,6 +19,7 @@
 
 use rtk_broker::wire::{AuthorityAck, OrgRootRead, OrgRootSubmit, OrgRoots};
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 pub use rtk_identity::OrgRootStatement;
 use rtk_identity::{IdentityAuthorityKeyCertificate, OrgRoot};
 use rtk_proto::Signed;
@@ -62,6 +63,8 @@ pub struct RootDifference {
     pub broker_behind: bool,
 }
 
+/// A verified successor whose effective date fell within the suspect range.
+const COVERED: &str = "org-root-covered-rotation";
 /// What the broker last said of the root it stands on, by org: key, generation, compromised.
 const AT_BROKER: &str = "org-root-at-broker";
 type AtBroker = (VerifyingKey, u64, bool);
@@ -257,7 +260,14 @@ pub(crate) fn follow(
     for statement in statements {
         let bytes = rtk_codec::to_vec(statement)?;
         if let Err(outcome) = crate::receive::verdict(receive(ctx, space, &bytes))? {
-            tracing::debug!(target: "rtk_sdk", %outcome, "a handed org root was not followed");
+            note!(
+                Refused,
+                Step::Admission,
+                "a handed org root was not followed",
+                space,
+                org = statement.org(),
+                outcome
+            );
         }
     }
     for org in concerned(ctx, space)? {
@@ -383,13 +393,32 @@ fn apply(ctx: &Ctx<'_>, statement: &OrgRootStatement) -> Result<bool> {
         root: mut live,
         mut rotations,
     } = live(ctx.tx, &ctx.inner.trust, org)?;
+    if let Some((_, generation, _)) = live.covered_rotation(statement, ctx.now) {
+        ctx.tx.put(COVERED, org.as_bytes(), statement)?;
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "signed root rotation falls within the declared compromise. Admissions stay stale until an independent pin",
+            org,
+            generation
+        );
+        return Ok(false);
+    }
     if !live.apply(statement, ctx.now)? {
         return Ok(false);
     }
     if matches!(statement, OrgRootStatement::Rotation { .. }) {
+        ctx.tx.delete(COVERED, org.as_bytes())?;
         rotations.push(statement.clone());
     }
-    tracing::warn!(target: "rtk_sdk", %org, compromised = live.is_compromised(), "org root changed");
+    note!(
+        Warn,
+        Step::Admission,
+        "org root changed",
+        org,
+        generation = live.generation(),
+        compromised = live.is_compromised()
+    );
     ctx.tx.put(
         kind::ORG_ROOT,
         org.as_bytes(),
@@ -567,7 +596,13 @@ impl Endpoint {
                 if !earlier.is_empty() || !later.is_empty() {
                     for step in earlier.into_iter().rev() {
                         if let Err(error) = self.publish_org_root(client, step.clone()).await {
-                            tracing::warn!(target:"rtk_sdk",%org,outcome=%error.outcome(),"the broker did not keep an earlier root rotation. Members still on that root may need to repin");
+                            note!(
+                                Warn,
+                                Step::Admission,
+                                "the broker did not keep an earlier root rotation; members still on that root may need to repin",
+                                org,
+                                outcome = error.outcome()
+                            );
                         }
                     }
                     for step in later {
@@ -583,7 +618,13 @@ impl Endpoint {
                     continue;
                 }
                 if let Err(error) = self.relay_org_root(statement).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %error.outcome(), %org, "passed over an org-root statement");
+                    note!(
+                        Refused,
+                        Step::Admission,
+                        "passed over an org-root statement of the broker",
+                        org,
+                        outcome = error.outcome()
+                    );
                 }
             }
             let said: AtBroker = (held.root, held.generation, held.compromised);
@@ -592,7 +633,14 @@ impl Endpoint {
                     return Ok(());
                 }
                 if let Some(other) = difference(&root(ctx, org)?, &said) {
-                    tracing::warn!(target: "rtk_sdk", %org, generation = other.generation, broker_behind = other.broker_behind, "the broker stands on another root of the org");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "the broker stands on another root of the org",
+                        org,
+                        generation = other.generation,
+                        broker_behind = other.broker_behind
+                    );
                 }
                 ctx.tx.put(AT_BROKER, org.as_bytes(), &said)
             })
@@ -621,6 +669,33 @@ impl Endpoint {
     /// The live pinned root of `org`: its key, generation and whether it is compromised.
     pub async fn org_root(&self, org: OrgId) -> Result<OrgRoot> {
         self.run(move |ctx| root(ctx, org)).await
+    }
+
+    /// The current pin and its signed chain for an independently pinned custodian (§18.6).
+    pub async fn org_root_with_rotations(
+        &self,
+        org: OrgId,
+    ) -> Result<(OrgRoot, Vec<OrgRootStatement>)> {
+        self.run(move |ctx| {
+            let held = live(ctx.tx, &ctx.inner.trust, org)?;
+            Ok((held.root, held.rotations))
+        })
+        .await
+    }
+
+    /// A verified rotation seen in a space or during synchronization
+    /// that still requires an independent pin under the live declaration.
+    pub async fn covered_rotation(
+        &self,
+        org: OrgId,
+    ) -> Result<Option<(Timestamp, u64, Timestamp)>> {
+        self.run(move |ctx| {
+            let Some(statement) = ctx.tx.get::<OrgRootStatement>(COVERED, org.as_bytes())? else {
+                return Ok(None);
+            };
+            Ok(root(ctx, org)?.covered_rotation(&statement, ctx.now))
+        })
+        .await
     }
 
     /// When the live root of `org` was declared compromised, if it was.

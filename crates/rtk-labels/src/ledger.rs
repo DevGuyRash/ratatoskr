@@ -92,6 +92,12 @@ pub struct DisclosureAccess {
     pub inspect_disclosure: bool,
 }
 
+impl DisclosureAccess {
+    pub fn permits(self) -> bool {
+        self.inspect_disclosure || (self.member && self.object_visible)
+    }
+}
+
 /// A content-free endpoint declaration for UX-6. Broker observations remain separate receipts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureEntryView {
@@ -212,6 +218,9 @@ impl LedgerEntry {
         if next != DisclosureState::Possible {
             self.final_at = Some(r.time);
         }
+        if self.intent.host_operated && next == DisclosureState::Rejected {
+            history.refused(self.intent.ledger_id, r.time);
+        }
         if self.intent.host_operated
             && matches!(
                 next,
@@ -220,6 +229,7 @@ impl LedgerEntry {
         {
             history.mark(ExposureMark {
                 ledger: self.intent.ledger_id,
+                path: self.intent.path.clone(),
                 object: self.intent.object.clone(),
                 time: r.time,
                 possible: false,
@@ -258,6 +268,7 @@ impl LedgerEntry {
             match r.resolution {
                 Resolution::ConfirmedDone => history.mark(ExposureMark {
                     ledger: self.intent.ledger_id,
+                    path: self.intent.path.clone(),
                     object: self.intent.object.clone(),
                     time: r.time,
                     possible: false,
@@ -380,7 +391,7 @@ impl DisclosureLedger {
         id: LedgerId,
         access: DisclosureAccess,
     ) -> Result<DisclosureEntryView, Error> {
-        if !access.inspect_disclosure && !(access.member && access.object_visible) {
+        if !access.permits() {
             return Err(Error::new(Outcome::NotFound, "disclosure entry"));
         }
         let entry = self
@@ -403,11 +414,13 @@ impl DisclosureLedger {
             .iter()
             .map(|receipt| BrokerObservationView {
                 statement: match receipt.statement.kind() {
-                    rtk_proto::ReceiptKind::WebhookDelivered => "the broker saw a response",
-                    rtk_proto::ReceiptKind::LinkRedeemed => "the broker saw a redemption request",
-                    _ => "broker-observed",
-                }
-                .into(),
+                    rtk_proto::ReceiptKind::WebhookDelivered => "the broker saw a response".into(),
+                    rtk_proto::ReceiptKind::LinkRedeemed => match receipt.statement.subject() {
+                        ReceiptSubject::Link { link, ip_class } => format!("The broker saw a redemption request for link {link} at {} ({ip_class}). Decryption is unknown.", crate::ux::when(receipt.statement.observed_at())),
+                        _ => "broker-observed".into(),
+                    },
+                    _ => "broker-observed".into(),
+                },
                 receipt: receipt.clone(),
             })
             .collect()
@@ -575,6 +588,7 @@ impl DisclosureLedger {
                 if intent.host_operated {
                     history.mark(ExposureMark {
                         ledger: intent.ledger_id,
+                        path: intent.path.clone(),
                         object: intent.object.clone(),
                         time: attempt.time,
                         possible: true,
@@ -685,6 +699,7 @@ impl DisclosureLedger {
         if entry.intent.host_operated {
             history.mark(ExposureMark {
                 ledger: id,
+                path: entry.intent.path.clone(),
                 object: entry.intent.object.clone(),
                 time: now,
                 possible: true,
@@ -877,14 +892,40 @@ impl DisclosureLedger {
     }
 
     pub fn exported_objects(&self, now: Timestamp) -> ExportedObjects {
+        self.count_objects(now, false)
+    }
+
+    /// The endpoint adds the space's registered destinations, including idle ones.
+    /// Keep delivery evidence in the ledger and count its host marks only once.
+    pub fn exports_without_registrations(&self, now: Timestamp) -> ExportedObjects {
+        self.count_objects(now, true)
+    }
+
+    fn count_objects(&self, now: Timestamp, separate_registrations: bool) -> ExportedObjects {
         let mut live = BTreeMap::new();
         let mut historical = BTreeMap::new();
         let mut revoked = BTreeMap::new();
         let mut host_readable = 0;
         let mut objects = BTreeMap::<_, (&str, bool, bool)>::new();
         for e in self.entries.values().filter(|e| e.counts_as_exposure()) {
+            if e.intent.host_operated {
+                host_readable += 1;
+            }
+            if separate_registrations
+                && matches!(
+                    e.intent.path,
+                    DisclosurePath::Webhook | DisclosurePath::Notify(_) | DisclosurePath::Bridge(_)
+                )
+            {
+                continue;
+            }
             let name = match (&e.intent.path, e.exported_object) {
                 (DisclosurePath::Link(_), None) => "link disclosure",
+                // A historical host mark is permanent. It is no assertion that
+                // the registration is still active or the service still enlisted.
+                (DisclosurePath::HostEnlistment(_) | DisclosurePath::HostIngest, _) => {
+                    continue;
+                }
                 (DisclosurePath::Webhook, None) => "webhook delivery",
                 (DisclosurePath::Notify(_), None) => "notify notice",
                 (DisclosurePath::Bridge(_), None) => "bridge delivery",
@@ -894,6 +935,7 @@ impl DisclosureLedger {
                 (DisclosurePath::Bridge(_), _) => "bridge registration",
                 (DisclosurePath::Projection, _) => "projection",
                 (DisclosurePath::Snapshot, _) => "snapshot",
+                (DisclosurePath::ReportPreserve, _) => "preserved locally for report",
                 (DisclosurePath::Report, _) => "report",
                 (DisclosurePath::Archive, _) => "archive",
                 (DisclosurePath::GatewayRead, _) => "gateway read",
@@ -920,9 +962,6 @@ impl DisclosureLedger {
             state.2 |= e
                 .revoked_at
                 .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
-            if e.intent.host_operated {
-                host_readable += 1;
-            }
         }
         for (name, is_live, is_revoked) in objects.into_values() {
             if is_live {

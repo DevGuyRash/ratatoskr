@@ -15,6 +15,7 @@ pub use auth::{
     AuthStore, Authenticated, DelegateRegistration, DelegateService, parse_authorization,
 };
 
+mod contract;
 mod cursor;
 mod server;
 pub use server::{Gateway, parse_rpc};
@@ -29,6 +30,9 @@ pub use custodian::{CustodianClient, CustodianProcess, run_custodian};
 mod l3;
 
 pub mod launch;
+
+mod oauth;
+pub use oauth::OAuthClient;
 
 mod inventory;
 

@@ -64,8 +64,10 @@ impl InProcess {
         {
             log::failure(Step::Broker, &error.outcome());
         }
-        let config =
-            rtkd_core::config::ConfigStore::open(path, active, Arc::new(pool)).map_err(outcome)?;
+        let signers = active.release_signers(state).map_err(outcome)?;
+        let config = rtkd_core::config::ConfigStore::open(path, active, Arc::new(pool))
+            .map_err(outcome)?
+            .with_release_signers(signers);
         // Nothing separates this process from the caller's program, and no custodian runs in it.
         let report = classify(
             &HostProbe::unsupported(Platform::current()),

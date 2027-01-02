@@ -292,7 +292,8 @@ use crate::identity::EnrolledDevice;
 use crate::mirror::fresh_request;
 use crate::outbound::{Delivery, PlatformTransport};
 use crate::registration::Registration;
-use crate::store::key;
+use crate::store::{BridgeStore, get, key, put};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{EffectOutcome, EffectRunner};
 use rtk_types::RequestId;
 
@@ -337,6 +338,9 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(report);
         }
         let me = self.principal().await?;
+        if registration.is_pair().await? {
+            self.tell_pair_link(registration).await?;
+        }
         let cursor_key = key("dialogue-cursor", &config.id)?;
         let mut cursor: Seq = self.store.get(cursor_key.clone()).await?.unwrap_or(Seq(0));
         // A pass reads a bounded number of pages, so one busy space cannot hold the loop; the
@@ -487,16 +491,20 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 
     /// Admit the counterpart of `pair` by the consent kept for it, through the SDK's ordinary
-    /// admission, and hand them the Welcome. An admission under way is finished, not begun again.
-    /// Whoever is no longer in the space where they find the Welcome gets it once they are back, and
-    /// the platform user is told meanwhile that they cannot be reached.
+    /// admission, and hand them the Welcome. An admission under way is finished, not begun again, and
+    /// one that the broker refused uses the consent up: another needs another invitation (PRD §6.11).
+    /// Whoever's device is no longer in the space where it finds the Welcome gets it once that device
+    /// is back, and the platform user is told meanwhile that they cannot be reached.
     async fn take_consent(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
         // They declined since.
         let Some(offer) = self.consent(pair).await? else {
             return Ok(());
         };
-        let (endpoint, client) = (&self.endpoint, &self.client);
+        let endpoint = &self.endpoint;
         let invitation = offer.invitation.clone();
+        let agreed = offer.certificate.statement.device;
+        let session = self.client_for(invitation.statement.space).await?;
+        let client = session.as_ref();
         let done = async || {
             let forgotten = endpoint.forget_native_admission(&invitation).await;
             forgotten.map_err(mapped)
@@ -505,7 +513,11 @@ impl<T: PlatformTransport> Bridge<T> {
         if self.is("pair-admitted", pair).await? {
             return done().await;
         }
-        let admission = match self.under_way(pair).await? {
+        let begun = endpoint.native_admission(&invitation).await;
+        let admission = match begun.map_err(mapped)? {
+            Some(admission) if crate::attach::has_failed(endpoint, admission).await? => {
+                return Err(Outcome::NotAdmitted.into());
+            }
             Some(admission) => admission,
             None => {
                 if !self.is_good(via, pair, &offer).await? {
@@ -515,21 +527,26 @@ impl<T: PlatformTransport> Bridge<T> {
                     .await?
             }
         };
+        rtk_env::failpoint!("bridge.pair.begun").map_err(|_| Error(Outcome::JournalUnavailable))?;
         let welcome = match crate::attach::finish_admission(endpoint, client, admission).await {
             Ok(welcome) => welcome,
-            Err(error) if crate::attach::has_failed(endpoint, admission).await? => {
-                return Err(error);
+            Err(_) if crate::attach::has_failed(endpoint, admission).await? => {
+                return Err(Outcome::NotAdmitted.into());
             }
             // Nobody knows yet whether they are in.
             Err(_) => return Err(Outcome::DurablyQueued.into()),
         };
-        if !self.reaches(via, invitation.statement.invitee).await? {
+        endpoint
+            .publish_pair_policy(client, admission.space)
+            .await
+            .map_err(mapped)?;
+        if !self.reaches(via, agreed).await? {
             self.pair_unreachable(pair).await?;
             return Err(Outcome::TargetUnavailable.into());
         }
         send(
             endpoint,
-            client,
+            &self.client,
             via.config().space,
             &Dialogue::PairWelcome {
                 registration: pair,
@@ -544,15 +561,46 @@ impl<T: PlatformTransport> Bridge<T> {
         done().await
     }
 
-    /// Whether `person` is in the space that `via` serves, where the bridge can speak to them.
-    async fn reaches(&self, via: &Registration, person: PrincipalId) -> Result<bool> {
+    /// Whether `device` is in the space that `via` serves. The Welcome of the device that agreed is
+    /// left there, and another device of the same person cannot use it.
+    async fn reaches(&self, via: &Registration, device: rtk_types::DeviceId) -> Result<bool> {
         let here = self.endpoint.space_info(via.config().space).await;
-        Ok(here.map_err(mapped)?.members.contains(&person))
+        Ok(here.map_err(mapped)?.devices.contains(&device))
+    }
+
+    /// Take the device that was admitted into `pair` out of it again if it left the space `via` before
+    /// it had its Welcome, so that its person can be invited on the device they use now.
+    async fn drop_stranded(&self, via: &Registration, pair: RegistrationId) -> Result<()> {
+        let Some(offer) = self.consent(pair).await? else {
+            return Ok(());
+        };
+        let (space, device) = (
+            offer.invitation.statement.space,
+            offer.certificate.statement.device,
+        );
+        if self.is("pair-admitted", pair).await?
+            || self.under_way(pair).await?.is_none()
+            || self.reaches(via, device).await?
+        {
+            return Ok(());
+        }
+        let endpoint = &self.endpoint;
+        let inside = endpoint.space_info(space).await.map_err(mapped)?;
+        if inside.devices.contains(&device) {
+            let removal = endpoint.queue_native_removal(space, device).await;
+            let removal = removal.map_err(mapped)?;
+            let removed = endpoint.commit_native_change(&self.client, removal).await;
+            removed.map_err(mapped)?;
+        }
+        // The consent goes last: until then this is done again.
+        let forgotten = endpoint.forget_native_admission(&offer.invitation).await;
+        forgotten.map_err(mapped)?;
+        self.store.delete(key("pair-consent", &pair)?).await
     }
 
     /// Whether the counterpart of `pair` can be admitted by `offer`: the invitation is open, they did
-    /// not decline since, and they are still in the space that `via` serves, where they find their
-    /// Welcome. The admission itself refuses a consent that has run out.
+    /// not decline since, and the device that agreed is still in the space that `via` serves, where it
+    /// finds its Welcome. The admission itself refuses a consent that has run out.
     async fn is_good(
         &self,
         via: &Registration,
@@ -562,7 +610,7 @@ impl<T: PlatformTransport> Bridge<T> {
         Ok(self.is_open(&offer.invitation).await?
             && !self.is("pair-declined", pair).await?
             && self
-                .reaches(via, offer.invitation.statement.invitee)
+                .reaches(via, offer.certificate.statement.device)
                 .await?)
     }
 
@@ -575,6 +623,8 @@ impl<T: PlatformTransport> Bridge<T> {
             let ended = self.endpoint.end_invitations(space, invitee).await;
             ended.map_err(mapped)?;
         }
+        rtk_env::failpoint!("bridge.pair.given_up")
+            .map_err(|_| Error(Outcome::JournalUnavailable))?;
         self.pair_unreachable(pair).await
     }
 
@@ -717,9 +767,28 @@ impl<T: PlatformTransport> Bridge<T> {
         if progress.as_ref().is_none_or(|p| !p.delivered && !planned) {
             // The code exists only in the delivery that carries it: a challenge whose delivery
             // was never planned is made again.
+            let keys = match self.transport.keys_of(registration, &account.user).await {
+                Ok(keys) => keys,
+                Err(error) => {
+                    note!(
+                        Refused,
+                        Step::Bridge,
+                        "a link code is said only in an encrypted room the person shares with the bridge alone",
+                        registration = config.id,
+                        outcome = error.0
+                    );
+                    return Err(error);
+                }
+            };
             let (proposal, code) = self
                 .identities()
-                .challenge(account.clone(), record.sender, now, &mut rtk_crypto::OsRng)
+                .challenge(
+                    account.clone(),
+                    keys,
+                    record.sender,
+                    now,
+                    &mut rtk_crypto::OsRng,
+                )
                 .await?;
             text = Some(format!(
                 "Your Ratatoskr link code is {}. Enter it on a device you have enrolled to link \
@@ -776,10 +845,7 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<()> {
         let config = registration.config();
         let now = self.clock.now();
-        let outcome = match self
-            .enrolled(record.sender, confirmation.statement.device)
-            .await
-        {
+        let outcome = match self.enrolled(record.sender, &confirmation.statement).await {
             Ok(device) => self
                 .identities()
                 .confirm_link(proposal, code, Some(&confirmation), &device, now)
@@ -807,11 +873,12 @@ impl<T: PlatformTransport> Bridge<T> {
     async fn enrolled(
         &self,
         principal: PrincipalId,
-        device: rtk_types::DeviceId,
+        confirmation: &rtk_proto::CeremonyConfirmation,
     ) -> Result<EnrolledDevice> {
+        let device = confirmation.device;
         let (key, valid_until) = self
             .endpoint
-            .confirming_device(principal, device)
+            .confirming_device(principal, confirmation)
             .await
             .map_err(mapped)?;
         Ok(EnrolledDevice {
@@ -859,6 +926,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     self.carrier,
                     request,
                     about,
+                    crate::outbound::Part::Statement,
                 )
                 .await?
                 {
@@ -879,8 +947,15 @@ impl<T: PlatformTransport> Bridge<T> {
             }
             None => {
                 let text = text.ok_or(Error(Outcome::JournalUnavailable))?;
-                let delivery = Delivery::direct(registration, about, user, &text, now)?
+                #[cfg_attr(not(feature = "email"), allow(unused_mut))]
+                let mut delivery = Delivery::direct(registration, about, user, &text, now)?
                     .carried_in(self.carrier);
+                // Whoever answers this mail from the address it went to can read what goes there.
+                #[cfg(feature = "email")]
+                if config.platform == crate::Platform::Email {
+                    let said = key("mail-said", &delivery.answerable())?;
+                    self.store.put(said, user.to_ascii_lowercase()).await?;
+                }
                 let request = fresh_request();
                 self.store.put(flight_key.clone(), Some(request)).await?;
                 delivery
@@ -996,6 +1071,173 @@ fn pair_start(account: &Account, counterpart: PrincipalId) -> Result<Vec<u8>> {
     )
 }
 
+/// Private evidence of the first invitation. Invitations can be renewed later.
+/// Neither an attachment registration nor a link ceremony belongs in the pair.
+#[derive(Serialize, Deserialize)]
+struct PairOrigin {
+    account: Account,
+    pair: RegistrationId,
+    attachment: RegistrationId,
+    carrier: SpaceId,
+    invitation: Signed<rtk_sdk::Invitation>,
+    link: Option<ProposalId>,
+}
+
+type LinkProof = (Proposal, Signed<CeremonyConfirmation>);
+
+impl BridgeStore {
+    /// Before reporting continuity, prove that the independent home still
+    /// serves the original carrier and the registration that introduced Q.
+    pub async fn continuing_pair(
+        &self,
+        endpoint: &Endpoint,
+        home: &BrokerClient,
+        space: SpaceId,
+        carrier: SpaceId,
+    ) -> Result<()> {
+        let origin: PairOrigin = self
+            .get(key("pair-origin", &space)?)
+            .await?
+            .ok_or(Error(Outcome::DependencyMissing))?;
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let via = attachment.config().space;
+        let pin = endpoint
+            .pair_service(space)
+            .await
+            .map_err(mapped)?
+            .ok_or(Error(Outcome::PolicyDenied))?;
+        if carrier != origin.carrier
+            || carrier == space
+            || carrier == via
+            || endpoint.sequencer_key(carrier).await.map_err(mapped)? != pin.home
+            || endpoint.sequencer_key(via).await.map_err(mapped)? != pin.home
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        home.refresh_authority().await.map_err(mapped)?;
+        let notebook = endpoint.space_info(carrier).await.map_err(mapped)?;
+        if notebook.state != rtk_sdk::SpaceState::Active
+            || notebook.members != [origin.invitation.statement.inviter].into()
+            || !crate::bridge::stands(endpoint, home, &attachment).await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.pair_voters(endpoint, space).await?;
+        Ok(())
+    }
+
+    /// Inspect the bridge's own records before a possible §18.4 vote. This neither
+    /// certifies home service nor gives the bridge a vote. Only the voters' IDs
+    /// leave the check, never the link evidence or the other space's registration.
+    pub async fn pair_voters(
+        &self,
+        endpoint: &Endpoint,
+        space: SpaceId,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        let (origin, link, proof) = self
+            .transaction(move |tx| {
+                let origin: PairOrigin = get(tx, &key("pair-origin", &space)?)?
+                    .ok_or(Error(Outcome::DependencyMissing))?;
+                let counterpart = origin.invitation.statement.invitee;
+                let active: Option<(SpaceId, RegistrationId)> =
+                    get(tx, &pair_start(&origin.account, counterpart)?)?;
+                if active != Some((space, origin.pair))
+                    || get::<bool>(tx, &key("pair-admitted", &origin.pair)?)? != Some(true)
+                    || get::<bool>(tx, &key("pair-joined", &origin.pair)?)? != Some(true)
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let link: Option<crate::identity::LinkedAccount> =
+                    get(tx, &key("account", &origin.account)?)?;
+                let proof: Option<LinkProof> = get(tx, &key("account-proof", &origin.account)?)?;
+                Ok((origin, link, proof))
+            })
+            .await?;
+        let certificate = endpoint
+            .identity()
+            .await
+            .map_err(mapped)?
+            .certificate
+            .statement;
+        let counterpart = origin.invitation.statement.invitee;
+        let represented = match (origin.link, link, proof) {
+            (None, None, None) => None,
+            (Some(id), Some(link), Some((proposal, signature)))
+                if proposal.id == id
+                    && proposal.class == rtk_proto::CeremonyClass::PlatformAccountLink
+                    && link.account == origin.account
+                    && proposal.decision
+                        == crate::identity::link_decision(&link.account, &link.keys)? =>
+            {
+                // A missing device is not proof of zero enrollment. In particular
+                // never reduce a linked pair to a one-person vote on that basis.
+                let (key, valid_until) = endpoint
+                    .confirming_device(link.principal, &signature.statement)
+                    .await
+                    .map_err(mapped)?;
+                if endpoint.now() >= valid_until {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                let enrolled = EnrolledDevice {
+                    principal: link.principal,
+                    device: link.device,
+                    key,
+                    valid_until,
+                };
+                crate::identity::confirm(
+                    self,
+                    &proposal,
+                    Some(&signature),
+                    &enrolled,
+                    link.linked_at,
+                )?;
+                if let Some(pin) = endpoint.pair_service(space).await.map_err(mapped)?
+                    && pin.enrollment != Some((link.device, key))
+                {
+                    return Err(Outcome::NotAdmitted.into());
+                }
+                Some(link.principal)
+            }
+            _ => return Err(Outcome::PolicyInputStale.into()),
+        };
+        if origin.invitation.statement.space != space
+            || origin.invitation.statement.policy.kind
+                != origin
+                    .account
+                    .pair_kind(&certificate, represented, counterpart)?
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        endpoint
+            .check_bridged_origin(origin.invitation)
+            .await
+            .map_err(mapped)?;
+        let pair = Registration::open(self.clone(), origin.pair).await?;
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let config = pair.config();
+        if !pair.is_pair().await?
+            || attachment.is_pair().await?
+            || config.space != space
+            || attachment.config().space == space
+            || config.registrant != certificate.principal
+            || config.device != certificate.device
+            || config.platform != origin.account.platform
+            || config.namespace != origin.account.workspace
+            || config.target != origin.account.direct_target()
+            || !pair.is_live(endpoint.now()).await
+            || !attachment.is_live(endpoint.now()).await
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let quorum = rtk_delivery::SuccessionQuorum::Bridged {
+            bridge: certificate.principal,
+            counterpart,
+            represented,
+        };
+        Ok(quorum.required().map_err(mapped)?.0)
+    }
+}
+
 /// Where the name is kept by which the platform user reached at `target` asked for `counterpart` and
 /// was told that they are not in yet. `config` is of the attachment or of the pair: both are on the
 /// user's platform.
@@ -1051,7 +1293,9 @@ impl<T: PlatformTransport> Bridge<T> {
         if account.platform != config.platform || account.workspace != config.namespace {
             return Err(Outcome::PolicyDenied.into());
         }
-        let (link, offer, said) = self.start_plan(&account, keep_on_platform).await?;
+        let (link, offer, said) = self
+            .start_plan(&account, counterpart, keep_on_platform)
+            .await?;
         if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
         {
             return Ok(Started {
@@ -1062,9 +1306,13 @@ impl<T: PlatformTransport> Bridge<T> {
             });
         }
         let (space, id) = match self.pair_of(&account, counterpart).await? {
-            Some((space, id)) if self.is_inside(space).await => (space, id),
+            Some((space, id)) if self.is_inside(space).await => {
+                self.drop_stranded(attachment, id).await?;
+                (space, id)
+            }
             _ => {
-                let linked = link.map(|link| link.principal);
+                let linked = link.as_ref().map(|link| link.principal);
+                crate::bridge::boundary("bridge.pair.before_creation")?;
                 let (space, invitation) = crate::identity::start_bridged(
                     &self.endpoint,
                     &account,
@@ -1073,6 +1321,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     template,
                 )
                 .await?;
+                crate::bridge::boundary("bridge.pair.before_registration")?;
                 let id = RegistrationId::from_bytes({
                     let mut bytes = [0u8; 16];
                     rtk_crypto::rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut bytes);
@@ -1080,10 +1329,45 @@ impl<T: PlatformTransport> Bridge<T> {
                 });
                 // Kept before anything is published: whatever stops this from here on, the next try
                 // goes on with this pair and this invitation.
-                let invited = key("pair-invitation", &id)?;
-                self.store.put(invited, invitation).await?;
-                let start = pair_start(&account, counterpart)?;
-                self.store.put(start, (space, id)).await?;
+                let account = account.clone();
+                let attachment = config.id;
+                let carrier = self.carrier;
+                let id = self
+                    .store
+                    .transaction(move |tx| {
+                        if let Some(origin) = get::<PairOrigin>(tx, &key("pair-origin", &space)?)? {
+                            if origin.invitation == invitation
+                                && origin.attachment == attachment
+                                && origin.carrier == carrier
+                            {
+                                return Ok(origin.pair);
+                            }
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        let current: Option<crate::identity::LinkedAccount> =
+                            get(tx, &key("account", &account)?)?;
+                        if current != link {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        let proof: Option<LinkProof> = get(tx, &key("account-proof", &account)?)?;
+                        put(tx, &key("pair-invitation", &id)?, &invitation)?;
+                        put(tx, &pair_start(&account, counterpart)?, &(space, id))?;
+                        put(
+                            tx,
+                            &key("pair-origin", &space)?,
+                            &PairOrigin {
+                                account,
+                                pair: id,
+                                attachment,
+                                carrier,
+                                invitation,
+                                link: proof.map(|(proposal, _)| proposal.id),
+                            },
+                        )?;
+                        Ok(id)
+                    })
+                    .await?;
+                crate::bridge::boundary("bridge.pair.after_registration")?;
                 (space, id)
             }
         };
@@ -1096,6 +1380,56 @@ impl<T: PlatformTransport> Bridge<T> {
             registration: Some(id),
             statement: said,
         })
+    }
+
+    /// The linking ceremony can finish long after an invitation was accepted. A later
+    /// service pass catches it even after restart. Never add that person to the old group.
+    async fn tell_pair_link(&self, registration: &Registration) -> Result<()> {
+        let config = registration.config();
+        let info = self
+            .endpoint
+            .space_info(config.space)
+            .await
+            .map_err(mapped)?;
+        let rtk_sdk::SpaceKind::BridgedPair {
+            platform_user,
+            counterpart,
+            linked_principal: None,
+            ..
+        } = info.kind
+        else {
+            return Ok(());
+        };
+        if !info.members.contains(&counterpart) {
+            return Ok(());
+        }
+        let Some(user) = platform_user.strip_prefix(&format!("{}/", config.namespace)) else {
+            return Err(Outcome::TargetMismatch.into());
+        };
+        let account = Account {
+            platform: config.platform,
+            workspace: config.namespace.clone(),
+            user: user.to_owned(),
+        };
+        if account.direct_target() != config.target
+            || self.pair_of(&account, counterpart).await? != Some((config.space, config.id))
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        let Some(link) = self.identities().linked(&account).await? else {
+            return Ok(());
+        };
+        let told = key("pair-linked", &config.id)?;
+        if self.store.get::<PrincipalId>(told.clone()).await? == Some(link.principal) {
+            return Ok(());
+        }
+        let id = self
+            .endpoint
+            .announce_pair_link(config.space, link.principal)
+            .await
+            .map_err(mapped)?;
+        self.client.wait_accepted(id, WAIT).await.map_err(mapped)?;
+        self.store.put(told, link.principal).await
     }
 
     /// The bridged pair between `account` and `counterpart`, once one was made.
@@ -1158,10 +1492,14 @@ impl<T: PlatformTransport> Bridge<T> {
                 return Ok(());
             }
         }
+        let session = self.client_for(space).await?;
         self.endpoint
-            .publish_space(&self.client, space)
+            .publish_space(&session, space)
             .await
             .map_err(mapped)?;
+        if !std::sync::Arc::ptr_eq(&session, &self.client) {
+            session.refresh_authority().await.map_err(mapped)?;
+        }
         let registration = Registration::pair(
             crate::registration::Config {
                 id,
@@ -1244,6 +1582,7 @@ impl<T: PlatformTransport> Bridge<T> {
     pub(crate) async fn start_plan(
         &self,
         account: &Account,
+        counterpart: PrincipalId,
         keep_on_platform: bool,
     ) -> Result<(
         Option<crate::identity::LinkedAccount>,
@@ -1252,14 +1591,24 @@ impl<T: PlatformTransport> Bridge<T> {
     )> {
         let link = self.identities().linked(account).await?;
         let has_device = match &link {
-            Some(link) => self.can_decide(link).await?,
+            Some(link) => self
+                .endpoint
+                .has_enrolled_device(link.principal)
+                .await
+                .map_err(mapped)?,
             None => false,
         };
         let offer = crate::identity::start_offer(link.as_ref(), has_device);
         let said = if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. })
             && !keep_on_platform
         {
-            format!("{NATIVE_OFFER} {}", crate::identity::BRIDGED_OFFER)
+            // Only the authenticated principal ID and the closed platform vocabulary enter
+            // this command. The person chooses their own target and handle on their device.
+            format!(
+                "{NATIVE_OFFER} On your device run `rtk dm {counterpart} --notify {} TARGET HANDLE`. Replace TARGET with your own destination and HANDLE with your notification credential handle. If consent is pending, repeat once they join. {}",
+                account.platform.name(),
+                crate::identity::BRIDGED_OFFER
+            )
         } else {
             bridged_label(&account.user, self.principal().await?, account.platform)
         };

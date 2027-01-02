@@ -348,10 +348,7 @@ fn private(agent: &Agent<'_>, other: &str) {
     assert!(keys.len() >= 3);
     keys.push(state.join("server.key"));
     let mut held = Vec::new();
-    files(
-        Path::new("/var/lib/rtk-gateway-custodian/gateway"),
-        &mut held,
-    );
+    files(Path::new("/var/lib/rtk-custodian-gateway"), &mut held);
     assert!(held.len() >= 2);
     #[cfg(target_os = "linux")]
     keys.push("/etc/ratatoskr/credentials/gateway.link".into());
@@ -420,6 +417,8 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
                     spki: api.spki(),
                 }],
                 postgres: None,
+                bounds: Default::default(),
+                ports: Vec::new(),
             })
             .unwrap(),
         );
@@ -603,7 +602,7 @@ async fn weakened(
     broker: &common::TestBroker,
     entry: rtk_kt::KtEntry,
 ) {
-    let root = Path::new("/var/lib/rtk-gateway-custodian");
+    let root = Path::new("/var/lib/rtk-custodian-gateway");
     struct Restore<'a>(&'a Path, fs::Permissions);
     impl Drop for Restore<'_> {
         fn drop(&mut self) {
@@ -877,6 +876,7 @@ async fn give(
     };
     let mut budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::None,
         count: None,
         slices: vec![],
@@ -947,6 +947,7 @@ async fn give(
         require_attested: false,
         q_l: Some(16),
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     };
     let mut seed = Zeroizing::new([0; 32]);
@@ -1003,7 +1004,7 @@ async fn give(
         matches!(answer, IngestAnswer::PendingActivation { .. }),
         "{answer:?}"
     );
-    let grant = Signed::sign(
+    let grant = secrets::policy::SignedGrant::sign(
         secrets::policy::ControllerGrant {
             kind: secrets::policy::ControllerGrantKind::PassThrough,
             creator,

@@ -14,6 +14,89 @@ use rtk_types::Outcome;
 use socket::{Socket, call_of, completed, hears, reported, start_request, tone};
 use std::time::Duration;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_playback_requires_the_named_speech_destination() {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let call = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&call).await);
+    completed(b.call::<api_ops::CallJoin>(&call).await);
+    let request = CallSpeechRequest {
+        announcement: call.announcement,
+        provider: "speech service".into(),
+    };
+    assert!(reported(
+        &a.call::<api_ops::CallSpeechRead>(&request).await,
+        Outcome::PolicyDenied
+    ));
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: request.provider.clone(),
+        kind: DestinationKind::ModelProvider {
+            fallback: false,
+            speech_or_realtime: true,
+        },
+        placement: Placement::Service {
+            operator: Some("external".parse().unwrap()),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let id =
+        t.a.endpoint
+            .update_egress_destinations(t.space, vec![], vec![destination.clone()])
+            .await
+            .unwrap();
+    t.ac.wait_accepted(id, common::WAIT).await.unwrap();
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .space_inventories(t.space)
+            .await
+            .unwrap()
+            .plaintext
+            .render()
+            .contains(&request.provider)
+    })
+    .await;
+    let capture = CallAudioInput {
+        announcement: call.announcement,
+        samples: tone(),
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            completed(b.call::<api_ops::CallAudioWrite>(&capture).await);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let batch = completed(a.call::<api_ops::CallSpeechRead>(&request).await);
+            if socket::audible(&batch.frames, t.b.device) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("authorized speech playback receives the other member");
+    let id =
+        t.a.endpoint
+            .update_egress_destinations(t.space, vec![destination.id], vec![])
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(id, common::WAIT).await.unwrap();
+    common::eventually(&t.a.endpoint, || async {
+        t.a.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(reported(
+        &a.call::<api_ops::CallSpeechRead>(&request).await,
+        Outcome::PolicyDenied
+    ));
+    completed(a.call::<api_ops::CallEnd>(&call).await);
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
 /// The guide's CLI on one side and an agent at the local API on the other (§6.14, §17.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_and_agent_exchange_audio() {
@@ -320,13 +403,16 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     // A visible call cannot be started while the space policy is hidden.
     assert!(reported(
         &a.call::<api_ops::CallStart>(&CallStartRequest {
-            hidden_speaking: false,
+            hidden_speaking: Some(false),
             ..start.clone()
         })
         .await,
         Outcome::PolicyDenied
     ));
-    let request = call_of(&a, &t, true).await;
+    // Nobody chose anything, so who speaks stays hidden from the forwarder.
+    let request = call_of(&a, &t, None).await;
+    let unasked = completed(a.call::<api_ops::CallMediaStatus>(&request).await);
+    assert!(unasked.call.hidden_speaking);
     assert!(reported(
         &b.call::<api_ops::CallJoin>(&request).await,
         Outcome::PolicyDenied
@@ -334,6 +420,26 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     t.rights(t.b.principal, false, true).await;
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
+
+    let picture = |call: &CallRequest| CallVideoInput {
+        announcement: call.announcement,
+        pixels: {
+            let mut data = vec![128; 345600];
+            for row in data[..640 * 360].as_chunks_mut::<640>().0 {
+                row[..320].fill(42);
+                row[320..].fill(207);
+            }
+            data
+        },
+    };
+    assert!(reported(
+        &a.call::<api_ops::CallVideoWrite>(&picture(&request)).await,
+        Outcome::CapabilityAbsent
+    ));
+    assert!(reported(
+        &b.call::<api_ops::CallVideoRead>(&request).await,
+        Outcome::CapabilityAbsent
+    ));
 
     // Hosted transcription is a recipient this build does not have; a stale approval id
     // cannot stand in for the ceremony.
@@ -392,10 +498,45 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
         Outcome::TargetUnavailable
     ));
     completed(a.call::<api_ops::CallEnd>(&request).await);
-    // With the policy now visible, a new call may be visible.
-    let again = call_of(&a, &t, false).await;
+    // A caller may still ask for more than the space does, and one who asks for nothing gets what
+    // the space chose.
+    let hidden = call_of(&a, &t, true).await;
+    let view = completed(a.call::<api_ops::CallMediaStatus>(&hidden).await);
+    assert!(view.call.hidden_speaking);
+    completed(a.call::<api_ops::CallEnd>(&hidden).await);
+    let again = call_of(&a, &t, None).await;
     let view = completed(a.call::<api_ops::CallMediaStatus>(&again).await);
     assert!(view.call.active && !view.call.hidden_speaking);
+    completed(a.call::<api_ops::CallJoin>(&again).await);
+    completed(b.call::<api_ops::CallJoin>(&again).await);
+    let input = picture(&again);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let _ = a.call::<api_ops::CallVideoWrite>(&input).await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let pictures = completed(b.call::<api_ops::CallVideoRead>(&again).await);
+            if pictures.frames.iter().any(|f| {
+                f.sender == t.a.device
+                    && f.pixels.len() == 345600
+                    && f.pixels[100].abs_diff(42) < 10
+                    && f.pixels[600].abs_diff(207) < 10
+                    && f.pixels[260000].abs_diff(128) < 10
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a complete picture crosses the forwarder");
+    let stopped = completed(
+        a.call::<api_ops::CallVideoWrite>(&CallVideoInput {
+            announcement: again.announcement,
+            pixels: vec![],
+        })
+        .await,
+    );
+    assert_eq!(stopped.voice, CallVoice::Sending);
+    assert!(hears(&a, &b, &again, t.a.device).await);
     completed(a.call::<api_ops::CallEnd>(&again).await);
     a.close().await;
     b.close().await;
@@ -886,15 +1027,27 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     let calls = completed(b.call::<api_ops::CallList>(&page).await);
     let operators: Vec<_> = calls.items.iter().map(|call| &call.forwarded_by).collect();
     assert_eq!(operators, [&Some(forwarder::OPERATOR.to_owned())]);
+    assert!(
+        calls.items[0]
+            .forwarder_logging
+            .as_ref()
+            .unwrap()
+            .contains("keeps no packet metadata")
+    );
+    assert!(
+        calls.items[0]
+            .forwarder_logging
+            .as_ref()
+            .unwrap()
+            .contains("video stream sizes and times")
+    );
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &b, &request, t.a.device).await);
     assert!(hears(&b, &a, &request, t.b.device).await);
 
-    // Revoking the access stops the next call, not this one.
+    // Revocation alone ends forwarding, even with the service still listening.
     service.command("revoke", "alice").unwrap();
-    assert!(hears(&a, &b, &request, t.a.device).await);
-    service.end();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let ended = async |socket: &Socket| {
@@ -909,6 +1062,7 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     })
     .await
     .expect("the call ends for everybody when its forwarder is gone");
+    service.end();
     a.close().await;
     b.close().await;
     t.close().await;
@@ -966,7 +1120,21 @@ async fn a_call_accepted_while_its_forwarder_is_slow_to_answer_goes_on() {
     })
     .await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
-    let request = call_of(&a, &t, true).await;
+    let (request, ()) = tokio::join!(call_of(&a, &t, true), async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let page = PageRequest {
+            space: Some(t.space),
+            ..Default::default()
+        };
+        completed(
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                a.call::<api_ops::CallList>(&page),
+            )
+            .await
+            .expect("discovery is independent of the forwarder"),
+        );
+    });
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &b, &request, t.a.device).await);
@@ -1005,6 +1173,41 @@ async fn a_forwarder_cannot_send_the_members_to_another_address() {
     })
     .await
     .expect("the start is refused for the address");
+    a.close().await;
+    t.close().await;
+}
+
+/// An acceptance on the other side of a silent connection is not a
+/// successful withdrawal, even if the caller's deadline has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_answer_reports_uncertainty_and_ends_a_late_call() {
+    let t = Team::new().await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    t.gate.hold();
+    let answer = a.call::<api_ops::CallStart>(&start_request(&t, true)).await;
+    assert!(
+        reported(&answer, Outcome::OutcomeUnknown { reason: None }),
+        "{answer:?}"
+    );
+    let calls = t.b.endpoint.call_sessions().await.unwrap();
+    let announcement = calls
+        .into_iter()
+        .find(|(space, _)| *space == t.space)
+        .unwrap()
+        .1
+        .unwrap()
+        .announcement;
+    // Lose the broker session too. The stored log must settle the
+    // outstanding start after reconnect without sending it a second time.
+    t._broker.cut();
+    t.gate.release();
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .call_session(announcement)
+            .await
+            .is_ok_and(|s| !s.call.is_active())
+    })
+    .await;
     a.close().await;
     t.close().await;
 }

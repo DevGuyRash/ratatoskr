@@ -268,6 +268,8 @@ impl WireSchema for rtk_proto::ProgressPayload {
 #[allow(dead_code)]
 #[schemars(rename = "NoticePayload")]
 struct NoticePayloadSchema {
+    #[serde(default)]
+    pub safety: bool,
     pub text: String,
 
     pub scope: String,
@@ -297,24 +299,6 @@ impl WireSchema for rtk_proto::InterruptPayload {
     const NAME: &'static str = "InterruptPayload";
     fn schema(g: &mut SchemaGenerator) -> Schema {
         InterruptPayloadSchema::json_schema(g)
-    }
-}
-
-#[derive(JsonSchema)]
-#[allow(dead_code)]
-#[schemars(rename = "AndonScope")]
-#[serde(rename_all = "kebab-case")]
-enum AndonScopeSchema {
-    Space,
-
-    Thread(Via<ThreadId>),
-
-    Principal(Via<PrincipalId>),
-}
-impl WireSchema for rtk_proto::AndonScope {
-    const NAME: &'static str = "AndonScope";
-    fn schema(g: &mut SchemaGenerator) -> Schema {
-        AndonScopeSchema::json_schema(g)
     }
 }
 
@@ -523,6 +507,10 @@ impl WireSchema for rtk_proto::JoinMode {
     }
 }
 
+fn default_leave_minutes() -> u16 {
+    rtk_policy::TemplatePolicy::default().leave_window_minutes
+}
+
 fn default_webhooks_allowed() -> bool {
     rtk_policy::TemplatePolicy::default().webhooks_allowed
 }
@@ -534,8 +522,16 @@ struct TemplatePolicySchema {
     #[schemars(default)]
     pub checkpoint_before: std::collections::BTreeSet<String>,
     pub notify_allowed: bool,
+    #[schemars(default = "default_leave_minutes", range(min = 1, max = 1440))]
+    pub leave_window_minutes: u16,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
+    #[schemars(default)]
+    pub single_thread: bool,
+    #[schemars(default)]
+    pub disabled_link_levels: Vec<Via<LinkLevel>>,
+    #[schemars(default)]
+    pub admission_certifier: Option<String>,
     pub discoverability: Via<Discoverability>,
     pub confidentiality: Via<Confidentiality>,
     pub join_mode: Via<rtk_proto::JoinMode>,
@@ -588,6 +584,14 @@ enum ConstraintSchema {
     Operation(String),
     Target(Via<PrincipalId>),
     WakeCeiling(Via<WakeLevel>),
+    /// Role only. Each holder may wake only the listed principals.
+    WakeTargets(Vec<Via<PrincipalId>>),
+    /// Role only. Maximum grants per holder in one minute.
+    WakeBudget(u32),
+    WakeBudgetOver {
+        maximum: u32,
+        window: Via<DurationMs>,
+    },
     RateLimit {
         maximum: u64,
         window: Via<DurationMs>,
@@ -834,6 +838,12 @@ struct EvidenceManifestSchema {
 
     #[schemars(length(min = 64, max = 64))]
     pub signature: Option<Vec<u8>>,
+    #[schemars(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        inner(length(min = 64, max = 64))
+    )]
+    pub cosignatures: Vec<Vec<u8>>,
 }
 impl WireSchema for rtk_labels::evidence::EvidenceManifest {
     const NAME: &'static str = "EvidenceManifest";
@@ -852,11 +862,34 @@ serde_enums!(rtk_proto::ConsentAction; rtk_proto::ConsentAction::Contact, rtk_pr
 #[serde(rename_all = "kebab-case")]
 enum ConsentSubjectSchema {
     Principal(Via<PrincipalId>),
-    Role { space: Via<SpaceId>, role: String },
+    Role {
+        space: Via<SpaceId>,
+        role: String,
+    },
     Org(Via<OrgId>),
     Anyone,
     ViaBridge,
     Unknown,
+    DirectIntroduction {
+        org: Via<OrgId>,
+        principal: Option<Via<PrincipalId>>,
+    },
+    NotifyAllowed,
+    PeerNotify,
+    DestinationOutside(std::collections::BTreeSet<String>),
+    PeerBelow(Via<EnforcementClass>),
+    LabelBelow(Via<ConfidentialityLabel>),
+    Secret {
+        principal: Option<Via<PrincipalId>>,
+        sealed: Option<bool>,
+        relay: Option<bool>,
+        class: Option<Via<UseClass>>,
+        name: Option<String>,
+    },
+    Operation {
+        name: String,
+        principal: Option<Via<PrincipalId>>,
+    },
 }
 impl WireSchema for rtk_proto::ConsentSubject {
     const NAME: &'static str = "ConsentSubject";

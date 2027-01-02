@@ -10,6 +10,7 @@ use crate::{
 };
 use rtk_api::dto::SecretMetadataInput;
 use rtk_custodian::protocol::{AttemptReport, GateAnswer, GateCall, IngestAnswer};
+use rtk_env::log::{Step, note};
 use rtk_sdk::links::{
     DepositRef, OpenShortening, SecretDeposit, ShortReleased, ShortenArgs, UnshortenArgs,
 };
@@ -72,7 +73,13 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             continue;
         };
         if let Err(error) = pass(&context, &endpoint, &uses, &mut retries).await {
-            tracing::debug!(outcome = %error.outcome(), "link duties deferred");
+            note!(
+                Debug,
+                Step::Maintenance,
+                "link duties deferred to the next pass",
+                retry = TICK,
+                outcome = error.outcome()
+            );
         }
     }
 }
@@ -98,7 +105,12 @@ async fn unshorten(
 ) -> Result<()> {
     let client = endpoint.sequencer().await?;
     if let Err(error) = crate::identity::settle_enrollment_links(endpoint).await {
-        tracing::debug!(outcome = %error.outcome(), "link enrollments deferred");
+        note!(
+            Debug,
+            Step::Enrollment,
+            "link enrollments deferred",
+            outcome = error.outcome()
+        );
     }
     let pending = endpoint
         .endpoint()
@@ -133,7 +145,13 @@ async fn unshorten(
         if let Err(error) = client.unshorten_link(link, &system).await {
             let delay = retry_delay(retries.get(&link).map(|(_, delay)| *delay));
             retries.insert(link, (tokio::time::Instant::now() + delay, delay));
-            tracing::debug!(outcome = %error.outcome(), "short URL cleanup deferred");
+            note!(
+                Debug,
+                Step::Extension,
+                "short URL cleanup deferred",
+                retry = delay,
+                outcome = error.outcome()
+            );
         } else {
             retries.remove(&link);
         }
@@ -180,21 +198,60 @@ async fn take_deposits(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
 ) -> Result<()> {
-    let client = endpoint.sequencer().await?;
+    // The SDK scopes both new and resumed deposits to their current sequencer.
+    // A missing home must not stop the receiver on an appointed space.
+    let mut clients = endpoint.appointed_clients().await;
+    if let Ok(home) = endpoint.sequencer().await {
+        clients.push(home);
+    }
+    for client in clients {
+        if let Err(error) = collect(context, endpoint, &client).await {
+            note!(
+                Warn,
+                Step::Custodian,
+                "secret box collection deferred on one route; will retry",
+                outcome = error.outcome()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn collect(
+    context: &Arc<DispatchContext>,
+    endpoint: &Arc<EndpointRuntime>,
+    client: &rtk_sdk::BrokerClient,
+) -> Result<()> {
     for deposit in client.secret_deposits().await.map_err(domain)? {
-        if let Err(error) = import(context, endpoint, deposit).await {
-            tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
+        if let Err(error) = import(context, endpoint, client, deposit).await {
+            note!(
+                Debug,
+                Step::Reception,
+                "secret deposit deferred",
+                outcome = error.outcome()
+            );
         }
     }
     for deposit in client.unannounced_deposits().await.map_err(domain)? {
         let handle = deposit_handle(endpoint, &deposit)?;
         if let Err(error) = secret::renew_deposit(handle, endpoint, context).await {
-            tracing::debug!(outcome = %error.outcome(), "deposit proposal not renewed");
+            note!(
+                Debug,
+                Step::Reception,
+                "deposit proposal not renewed",
+                handle,
+                outcome = error.outcome()
+            );
         }
     }
     for deposit in client.abandoned_deposits().await.map_err(domain)? {
         if let Err(error) = discard(context, endpoint, deposit).await {
-            tracing::debug!(outcome = %error.outcome(), "abandoned deposit deferred");
+            note!(
+                Debug,
+                Step::Reception,
+                "abandoned deposit deferred",
+                outcome = error.outcome()
+            );
             continue;
         }
         client.forget_deposit(deposit).await.map_err(domain)?;
@@ -218,9 +275,9 @@ fn deposit_handle(endpoint: &EndpointRuntime, deposit: &DepositRef) -> Result<Se
 async fn import(
     context: &Arc<DispatchContext>,
     endpoint: &Arc<EndpointRuntime>,
+    client: &rtk_sdk::BrokerClient,
     deposit: SecretDeposit,
 ) -> Result<()> {
-    let client = endpoint.sequencer().await?;
     let task = &deposit.task;
     let link = task.declaration.link;
     let intake: Intake = match std::fs::read(intake_path(context, link)) {
@@ -235,6 +292,23 @@ async fn import(
             .reject_deposit(task, Outcome::PolicyDenied)
             .await
             .map_err(domain);
+    }
+    // A box made before a bridge's secrets had bound uses alone (§17.5) can take in nothing any more:
+    // whoever left this is told, and the box ends.
+    let uses = &intake.metadata.policy;
+    let bound = uses.contained_uses.is_empty() && uses.veiled_uses.is_empty();
+    if let Err(error) = crate::secret_state::require_bound(endpoint.enrolls_as(), bound) {
+        note!(
+            Refused,
+            Step::Bridge,
+            "a drop box asks for a use that a bridge may not make; it ends, make one with bound uses",
+            space = task.declaration.space,
+            outcome = error.outcome()
+        );
+        let refused = client.reject_deposit(task, error.outcome()).await;
+        refused.map_err(domain)?;
+        let ended = client.revoke_link(task.declaration.space, link).await;
+        return ended.map(drop).map_err(domain);
     }
     let name = intake.metadata.display_name.clone();
     let custodian = custodian(context)?;
@@ -264,10 +338,18 @@ async fn import(
         }
     }
     rtk_env::failpoint!("secret.deposit.imported").map_err(domain)?;
+    let space = task.declaration.space;
     client
         .take_secret_deposit(deposit, name, proposal)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    note!(
+        Info,
+        Step::Custodian,
+        "custodian holds the deposit; waiting for redemption on the space's sequencer",
+        space = space
+    );
+    Ok(())
 }
 
 /// Remove what the custodian and this daemon hold of a deposit that is nobody's: its link ended
@@ -335,6 +417,15 @@ pub trait ShlinkUse: Send + Sync {
 
     fn clause(&self, operation: &'static str) -> impl Future<Output = Result<UseClause>> + Send;
 
+    /// What the attempt of [`Self::send`] commits to. None where no custodian compares it.
+    fn digest(
+        &self,
+        _clause: &UseClause,
+        _parameters: &BTreeMap<String, Parameter>,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+
     fn send(
         &self,
         clause: &UseClause,
@@ -378,6 +469,14 @@ impl ShlinkUse for Custody<'_> {
             .clause(&format!("bound:shlink:{operation}"))
             .cloned()
             .map_err(domain)
+    }
+
+    fn digest(
+        &self,
+        clause: &UseClause,
+        parameters: &BTreeMap<String, Parameter>,
+    ) -> Option<[u8; 32]> {
+        rtk_sdk::secret_driver::bound::uses(self.credential, &clause.name, parameters)
     }
 
     async fn send(
@@ -520,27 +619,44 @@ impl<U: ShlinkUse> Shortener<U> {
     async fn use_key(
         &self,
         operation: &'static str,
-        mut parameters: BTreeMap<String, Parameter>,
+        parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
-        let clause = match self.uses.clause(operation).await {
-            Ok(clause) => clause,
-            Err(error) => return Ok(ShlinkAnswer::refused(error.outcome())),
-        };
+        match self.hosted(operation, parameters).await {
+            Ok((clause, parameters)) => self.uses.send(&clause, parameters, permit).await,
+            Err(error) => Ok(ShlinkAnswer::refused(error.outcome())),
+        }
+    }
+
+    /// The policy's clause for `operation`, and `parameters` with the hosting choice it names.
+    async fn hosted(
+        &self,
+        operation: &'static str,
+        mut parameters: BTreeMap<String, Parameter>,
+    ) -> Result<(UseClause, BTreeMap<String, Parameter>)> {
+        let clause = self.uses.clause(operation).await?;
+        let denied = || Error::refused(Outcome::PolicyDenied, "shortener hosting");
         let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
             clause.parameters.get("hosting")
         else {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
         };
         let Some(mode) = modes.first().filter(|_| modes.len() == 1) else {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
         };
         if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
         {
-            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+            return Err(denied());
+        }
+        if mode == "unlisted" {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Disclosure,
+                "calling an unlisted personal shortener under its dedicated signed policy"
+            );
         }
         parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
-        self.uses.send(&clause, parameters, permit).await
+        Ok((clause, parameters))
     }
 
     // The custodian compares the supplied long URL inside the adapter. Its
@@ -575,7 +691,8 @@ impl<U: ShlinkUse> Shortener<U> {
         Ok(Some(found))
     }
 
-    async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
+    /// What the custodian is asked for with the arguments of `op`.
+    fn asked(op: &str, args: &[u8]) -> Result<(&'static str, BTreeMap<String, Parameter>)> {
         let text = Parameter::Text;
         let mut parameters = BTreeMap::new();
         let create = op == rtk_sdk::links::SHORTEN;
@@ -598,7 +715,12 @@ impl<U: ShlinkUse> Shortener<U> {
             let args: UnshortenArgs = rtk_codec::from_slice(args).map_err(domain)?;
             parameters.insert("short_url".into(), text(args.short_url));
         }
-        let operation = if create { "create" } else { "delete" };
+        Ok((if create { "create" } else { "delete" }, parameters))
+    }
+
+    async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
+        let create = op == rtk_sdk::links::SHORTEN;
+        let (operation, parameters) = Self::asked(op, args)?;
         let answer = self.use_key(operation, parameters, permit).await?;
         Ok(match answer.result {
             rtk_proto::UseResult::Done { output, .. } => {
@@ -656,6 +778,17 @@ impl<U: ShlinkUse> rtk_sdk::ExternalSystem for Shortener<U> {
 
     fn target(&self) -> &str {
         &self.origin
+    }
+
+    async fn uses(
+        &self,
+        _: Option<rtk_proto::LedgerId>,
+        op: &str,
+        args: &[u8],
+    ) -> Option<[u8; 32]> {
+        let (operation, parameters) = Self::asked(op, args).ok()?;
+        let (clause, parameters) = self.hosted(operation, parameters).await.ok()?;
+        self.uses.digest(&clause, &parameters)
     }
 
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {

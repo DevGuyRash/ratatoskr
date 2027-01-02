@@ -41,10 +41,10 @@ const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
 
 /// A ticket names its serving broker, not a space to locate or relay.
 pub(crate) fn is_redemption(frame: &Frame) -> bool {
-    frame.op == rtk_links::tickets::REDEEM && CAPABILITIES.contains(&frame.cap.as_str())
+    frame.op == rtk_links::tickets::RELAY && CAPABILITIES.contains(&frame.cap.as_str())
 }
 
-const OPS: [&str; 11] = [
+const OPS: [&str; 12] = [
     endpoint::CREATE,
     endpoint::GET,
     endpoint::LIST,
@@ -52,6 +52,7 @@ const OPS: [&str; 11] = [
     endpoint::REVOKE,
     endpoint::INVALIDATE,
     rtk_links::tickets::REDEEM,
+    rtk_links::tickets::RELAY,
     rtk_links::tickets::POLL,
     rtk_links::tickets::CONSUME,
     rtk_links::tickets::ANSWER,
@@ -63,6 +64,7 @@ const MAX_PAGE: u16 = 256;
 pub(crate) struct Handler<P, J> {
     shared: OnceLock<Weak<Shared<P, J>>>,
     posters: Arc<deposits::Posters>,
+    ticket_key: Arc<rtk_crypto::X25519Secret>,
 }
 
 pub(crate) fn register<P, J>(
@@ -76,6 +78,7 @@ where
     let handler = Arc::new(Handler {
         shared: OnceLock::new(),
         posters,
+        ticket_key: Arc::new(rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng)),
     });
     for capability in CAPABILITIES {
         let capability: rtk_types::CapabilityId = capability
@@ -151,6 +154,31 @@ fn credential_key(link: LinkId, credential: [u8; 32]) -> BrokerResult<DedupKey> 
         "ratatoskr.broker.deposit-credential/1",
         &(link, credential),
     )?))
+}
+
+/// Charge the same link across public, session and gateway requests. Do this before
+/// lookup so the limit cannot distinguish a live ID from a missing one.
+pub(super) fn permit_fetch<P, J>(shared: &Shared<P, J>, link: LinkId) -> bool
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rate = shared.rates.link_fetches;
+    let allowed = shared.limiter.allow(
+        "links.fetch",
+        &[(crate::limits::Subject::Link(link), rate)],
+        shared.now(),
+    );
+    if !allowed {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Disclosure,
+            "shared link fetch limit reached",
+            limit = rate.count,
+            window_ms = rate.per_ms
+        );
+    }
+    allowed
 }
 
 /// The link that `id` names in a URL, in its one canonical spelling.
@@ -278,10 +306,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = crate::session::member_of(&shared, caller, space).await?;
-                if !crate::policy::holds(&rights, "read") {
-                    return Err(BrokerError::not_found());
-                }
+                check_creation(&shared, caller, space, level).await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     caller,
@@ -325,10 +350,7 @@ where
                     return Err(BrokerError::not_found());
                 }
                 let space = declaration.space;
-                let rights = crate::session::member_of(&shared, caller, space).await?;
-                if !crate::policy::holds(&rights, "read") {
-                    return Err(BrokerError::not_found());
-                }
+                check_creation(&shared, caller, space, level).await?;
                 if !shared.limiter.allow_identity(
                     "links.create",
                     caller,
@@ -368,7 +390,7 @@ where
                 if row.declaration().level != level {
                     return Err(BrokerError::not_found());
                 }
-                rtk_codec::to_vec(&row.info(shared.now()))?
+                rtk_codec::to_vec(&self.link_info(&shared, &row).await?)?
             }
             endpoint::INVENTORY => {
                 // Only the visibility decision belongs in the short window.
@@ -448,7 +470,10 @@ where
                     .list(query.after, usize::from(query.limit))
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                let infos: Vec<LinkInfo> = rows.iter().map(|row| row.info(shared.now())).collect();
+                let mut infos = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    infos.push(self.link_info(&shared, row).await?);
+                }
                 rtk_codec::to_vec(&infos)?
             }
             endpoint::REVOKE => {
@@ -525,7 +550,7 @@ where
                 }
                 self.deposit_op(&shared, request, &signer).await?
             }
-            rtk_links::tickets::REDEEM => {
+            rtk_links::tickets::REDEEM | rtk_links::tickets::RELAY => {
                 self.redeem_in_session(&shared, request, &restore, &signer)
                     .await?
             }
@@ -543,6 +568,24 @@ where
             corr: request.frame.corr,
             body,
         })
+    }
+
+    /// A device revocation can reach the broker before the room removes the leaf.
+    /// List and explain agree with the inventory even during that interval.
+    async fn link_info(
+        &self,
+        shared: &Shared<P, J>,
+        row: &rtk_links::machine::LinkRecord,
+    ) -> BrokerResult<LinkInfo> {
+        let mut info = row.info(shared.now());
+        let d = row.declaration();
+        if info.state == State::Live
+            && d.verb == rtk_links::LinkVerb::Enroll
+            && shared.is_revoked(d.creator, d.device).await?
+        {
+            info.state = State::ServingRevoked;
+        }
+        Ok(info)
     }
 
     /// End `link` journal-first through the space's sequencer, whose authority applier is the
@@ -625,6 +668,11 @@ where
             };
         }
         let facts = facts(&shared, row.declaration()).await?;
+        let admission_key = facts.admission_key;
+        let handle = request.accept.as_deref() == Some(rtk_links::client::HANDLE);
+        if handle && (request.post || row.declaration().level != LinkLevel::L0) {
+            return Ok(LinkAnswer::NotFound);
+        }
         let response = store
             .serve_matching(
                 ServeRequest {
@@ -649,6 +697,17 @@ where
         }
         if response.status() != http::StatusCode::OK {
             return Ok(LinkAnswer::NotFound);
+        }
+        if handle {
+            let page = rtk_links::client::AdmissionHandle {
+                link,
+                space,
+                key: admission_key.ok_or_else(BrokerError::not_found)?,
+            };
+            return Ok(LinkAnswer::Served(crate::router::LinkResponse {
+                content_type: rtk_links::client::HANDLE.to_owned(),
+                body: rtk_codec::to_vec(&page)?.into(),
+            }));
         }
         let content_type = response
             .headers()
@@ -688,6 +747,28 @@ where
     let rights = crate::session::member_of(shared, caller, space).await?;
     if !crate::policy::holds(&rights, "read") {
         return Err(BrokerError::not_found());
+    }
+    Ok(())
+}
+
+/// Whether `caller` may make a link of `level` in `space` (§13.8). Its own endpoint judged the
+/// request by the sealed grants. This refuses whoever sends a link without such an endpoint.
+pub(crate) async fn check_creation<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+    level: LinkLevel,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let rights = crate::session::member_of(shared, caller, space).await?;
+    if !crate::policy::holds(&rights, "read") {
+        return Err(BrokerError::not_found());
+    }
+    if !crate::policy::holds(&rights, &format!("link:create:{level:?}")) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     Ok(())
 }
@@ -924,6 +1005,7 @@ where
                 endpoint::GET
                 | endpoint::LIST
                 | tickets::POLL
+                | tickets::RELAY
                 | tickets::REDEEM
                 | tickets::CONSUME
                 | tickets::ANSWER => lookup_frame(operation).await,
@@ -960,6 +1042,12 @@ where
         // releasing the worker. A deposit timeout is no verdict on an earlier try.
         let deadline = tokio::time::Instant::now() + crate::server::LINK_LOOKUP;
         Box::pin(async move {
+            if let Some(link) = link_named(&request.id)
+                && let Ok(shared) = self.shared()
+                && !permit_fetch(&shared, link)
+            {
+                return LinkAnswer::NotFound;
+            }
             let deposit =
                 request.post && !request.body.is_empty() && request.authorization.is_some();
             rtk_links::serving::lookup_until(

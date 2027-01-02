@@ -9,7 +9,7 @@ use rtk_identity::IdentityAuthorityKeyCertificate;
 use rtk_policy::{BrokerConsentFilter, OperationRegistry};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, SpaceId, Timestamp};
+use rtk_types::{DeviceId, DurationMs, OrgId, PrincipalId, SpaceId, Timestamp, WakeLevel};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -54,6 +54,10 @@ pub(crate) type Consents = HashMap<PrincipalId, (Vec<u8>, Arc<BrokerConsentFilte
 
 /// Broker-wide state.
 pub(crate) struct Shared<P, J> {
+    /// The conversations whose members appointed this server. Empty for a home broker,
+    /// which serves whatever its own stores hold.
+    pub(crate) appointed: std::collections::BTreeSet<rtk_types::SpaceId>,
+    pub(crate) archive: Vec<crate::succession::Archive>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
@@ -61,6 +65,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) journals: Journals<P, J>,
     pub(crate) keys: Arc<BrokerKeys>,
     pub(crate) limits: Limits,
+    pub(crate) bounds: rtk_types::SecurityBounds,
     pub(crate) rates: RateLimits,
     pub(crate) leases: Leases,
     pub(crate) clock: Arc<dyn Clock>,
@@ -73,9 +78,6 @@ pub(crate) struct Shared<P, J> {
     pub(crate) push_registrations: crate::push::Registrations,
     pub(crate) limiter: RateLimiter,
     pub(crate) trust: Vec<TrustAnchor>,
-    /// Pinned identity-authority certificates as their org root renewed them, by key, from the
-    /// sessions that presented them (§4.1).
-    pub(crate) renewed: Mutex<HashMap<[u8; 32], IdentityAuthorityKeyCertificate>>,
     pub(crate) tracker: TaskTracker,
     pub(crate) cancel: CancellationToken,
     pub(crate) revoked: Mutex<HashSet<(PrincipalId, Option<DeviceId>)>>,
@@ -86,6 +88,10 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_retry_delay: Mutex<HashMap<SpaceId, DurationMs>>,
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
+    /// What this server followed of other servers' key changes.
+    pub(crate) partner_keys: Arc<crate::partner_keys::PartnerKeys>,
+    /// The origin of the organization's log, and its witnesses where this server has any.
+    pub(crate) log_pins: (String, Option<rtk_kt::WitnessPolicy>),
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
     pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,
@@ -93,6 +99,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) audit: crate::audit::AuditStore,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    /// Replacements that are asked for readers of copies (§8.8).
+    pub(crate) sources: crate::projection::Sources,
     pub(crate) pools: crate::pool::Pools,
     /// What the broker offers in capability negotiation (§23.4).
     pub(crate) offer: rtk_proto::CapabilityOffer,
@@ -116,6 +124,32 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    /// Whether this server was appointed to other conversations than this one.
+    pub(crate) fn elsewhere(&self, space: rtk_types::SpaceId) -> bool {
+        !self.appointed.is_empty()
+            && !self.appointed.contains(&space)
+            && self.archive_for(space).is_none()
+    }
+
+    /// Every key that sequenced the spaces of these stores, the present one first: this server's,
+    /// and those of the servers it was appointed after (§18.4).
+    pub(crate) fn sequencer_keys(&self) -> Vec<rtk_crypto::VerifyingKey> {
+        let mut keys = self.keys.own_line();
+        for term in self.audit.past.iter() {
+            if !keys.contains(&term.key) {
+                keys.push(term.key);
+            }
+        }
+        keys
+    }
+
+    pub(crate) fn archive_for(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Option<crate::succession::Archive> {
+        self.archive.iter().find(|a| a.space == space).copied()
+    }
+
     pub(crate) fn check_running(&self) -> crate::BrokerResult<()> {
         if self.cancel.is_cancelled() {
             Err(crate::BrokerError::refused(
@@ -276,6 +310,52 @@ where
         Ok(revoked)
     }
 
+    pub(crate) async fn consent_ceiling(
+        &self,
+        filter: Arc<rtk_policy::BrokerConsentFilter>,
+        now: Timestamp,
+        action: rtk_proto::ConsentAction,
+        mut world: rtk_policy::ConsentWorld,
+    ) -> BrokerResult<Option<WakeLevel>> {
+        if !filter.applies_at(now, action) {
+            return Ok(Some(WakeLevel::Interrupt));
+        }
+        if let Some((maximum, window)) = filter.rate_limit() {
+            let category = match action {
+                rtk_proto::ConsentAction::Wake => "consent-wake",
+                rtk_proto::ConsentAction::Contact => "consent-contact",
+                _ => "consent-dispatch",
+            };
+            let Some(used) =
+                self.limiter
+                    .consent_usage(category, filter.principal, maximum, window, now)
+            else {
+                return Ok(None);
+            };
+            world.rate_usage = Some((window, used));
+        }
+        self.journals
+            .compute()
+            .submit(move || {
+                for wake in [
+                    WakeLevel::Interrupt,
+                    WakeLevel::Urgent,
+                    WakeLevel::Normal,
+                    WakeLevel::None,
+                ] {
+                    if filter.permits(now, action, wake, &world, &[], now)? {
+                        return Ok(Some(wake));
+                    }
+                    if action != rtk_proto::ConsentAction::Wake {
+                        break;
+                    }
+                }
+                Ok::<_, rtk_policy::PolicyError>(None)
+            })?
+            .await?
+            .map_err(crate::BrokerError::from)
+    }
+
     /// The principal's broker-enforced consent filter projection, if it published one. The
     /// journal is read each time, because another broker of the cluster may have taken the last
     /// change; only the checked form of what it holds is kept.
@@ -345,17 +425,6 @@ where
         self.trust.iter().find(|anchor| anchor.org == org)
     }
 
-    /// The renewals of `org`'s identity-authority certificates this broker was shown. Which of them
-    /// count is for [`crate::org_root::trust`] to say.
-    pub(crate) fn renewals(&self, org: OrgId) -> Vec<IdentityAuthorityKeyCertificate> {
-        let renewed = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
-        renewed
-            .values()
-            .filter(|certificate| certificate.org == org)
-            .cloned()
-            .collect()
-    }
-
     /// Take a presented certificate that renews one in force: the same key, certified by the root
     /// in force for longer. Any other changes nothing, so a key the operator did not pin, or took
     /// out of the pinned trust, never comes in this way, and neither does anything while the root
@@ -384,16 +453,15 @@ where
                 return Ok(false);
             };
             Ok(!authorities.contains(&checked)
-                && authorities.iter().any(|held| checked.renews(held))
+                && authorities
+                    .iter()
+                    .filter(|held| held.key == checked.key)
+                    .all(|held| checked.renews(held))
                 && checked.verify(root, now).is_ok())
         })
         .await?;
         if renews {
-            // One certificate per key: a later one, or one a changed root signed, takes its place.
-            self.renewed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(presented.key.to_bytes(), presented);
+            crate::org_root::record_renewal(self, presented).await?;
             if let Some(federation) = &self.federation {
                 federation.judge_unproven();
             }
@@ -497,6 +565,8 @@ where
                         decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
                     {
                         crate::router::AuthorityChange::PrincipalStatus(record.status)
+                    } else if let Ok(record) = decode::<crate::org_root::Renewal>(entry.body()) {
+                        crate::router::AuthorityChange::Renewal(record.renewal)
                     } else {
                         crate::router::AuthorityChange::Core(Box::new(
                             crate::journal::authority_record(entry.body())?.0,

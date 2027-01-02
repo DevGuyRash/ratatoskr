@@ -422,6 +422,70 @@ impl crate::JournalStore for SqliteJournalStore {
         }).await.map_err(journal_failure)
     }
 
+    async fn put_beside(
+        &self,
+        scope: Scope,
+        name: crate::Beside,
+        bytes: Vec<u8>,
+    ) -> StoreResult<()> {
+        self.database
+            .write(scope, move |tx| {
+                tx.execute(
+                    "INSERT INTO journal_beside VALUES(?1,?2,?3,?4) ON CONFLICT DO NOTHING",
+                    params![encode_scope(scope)?, name.entry.0, name.digest, bytes],
+                )
+                .map(drop)
+                .map_err(sqlite_error)
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn beside(
+        &self,
+        scope: Scope,
+        names: Vec<crate::Beside>,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.database
+            .read(move |db| {
+                let scope = encode_scope(scope)?;
+                let mut query = db
+                    .prepare(
+                        "SELECT body FROM journal_beside
+                         WHERE scope=?1 AND dedup_key=?2 AND digest=?3",
+                    )
+                    .map_err(sqlite_error)?;
+                names
+                    .iter()
+                    .map(|name| {
+                        query
+                            .query_row(params![scope, name.entry.0, name.digest], |row| row.get(0))
+                            .optional()
+                            .map_err(sqlite_error)
+                    })
+                    .collect()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn forget_beside(&self, scope: Scope, names: Vec<crate::Beside>) -> StoreResult<()> {
+        self.database
+            .write(scope, move |tx| {
+                let scope = encode_scope(scope)?;
+                for name in &names {
+                    tx.execute(
+                        "DELETE FROM journal_beside WHERE scope=?1 AND dedup_key=?2 AND digest=?3",
+                        params![scope, name.entry.0, name.digest],
+                    )
+                    .map_err(sqlite_error)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
     fn qualification(&self) -> Qualification {
         Qualification::LocalOnly
     }
@@ -451,6 +515,13 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
                 PRIMARY KEY(scope, position),
                 UNIQUE(scope, dedup_key)
             );
+            CREATE TABLE IF NOT EXISTS journal_beside(
+                scope BLOB NOT NULL,
+                dedup_key BLOB NOT NULL,
+                digest BLOB NOT NULL,
+                body BLOB NOT NULL,
+                PRIMARY KEY(scope, dedup_key, digest)
+            ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS journal_entries_scope_position
                 ON journal_entries(scope, position);",
         )
@@ -538,13 +609,13 @@ fn decode_entry(
     Ok(entry)
 }
 
-fn sqlite_error(_: rusqlite::Error) -> StoreError {
-    StoreError::Unavailable
+fn sqlite_error(error: rusqlite::Error) -> StoreError {
+    journal_failure(crate::sqlite::error(error))
 }
 
 fn journal_failure(error: StoreError) -> StoreError {
     match error {
-        StoreError::Backend(_) => StoreError::Unavailable,
+        StoreError::Backend(_) | StoreError::Medium { .. } => StoreError::Unavailable,
         other => other,
     }
 }

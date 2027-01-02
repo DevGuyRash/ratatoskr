@@ -19,45 +19,18 @@
 //! `stop-execution` no tool call of work already running is authorized.
 
 use rtk_proto::{AndonControl, ControlPayload, Payload};
-use rtk_types::{MessageRef, Outcome, PrincipalId, SpaceId};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, SpaceId};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
 use crate::outbox::{self, Compose, OutboxId};
 use crate::space;
 use crate::store::{Tx, kind};
+use serde::{Deserialize, Serialize};
 
-/// What an andon covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum AndonScope {
-    /// Every principal's work in the space.
-    Space,
-    /// One principal's work in the space.
-    Principal(PrincipalId),
-}
-
-/// An andon's two controls; both off releases it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Andon {
-    /// No new work starts.
-    pub pause_dispatch: bool,
-    /// Work already running is interrupted at its next boundary.
-    pub stop_execution: bool,
-}
-
-impl Andon {
-    /// Whether anything is held.
-    pub fn engaged(self) -> bool {
-        self.pause_dispatch || self.stop_execution
-    }
-}
-
-/// The control that raises or clears one andon control: `(scope, control, raised)`.
-pub(crate) const ANDON_CONTROL: &str = "rtk-sdk.andon/2";
-/// The first version of the control: `(scope, andon)`, the sender's whole record for the scope.
-pub(crate) const LEGACY_ANDON_CONTROL: &str = "rtk-sdk.andon";
+pub(crate) use rtk_proto::custody::{ANDON_CONTROL, LEGACY_ANDON_CONTROL};
+pub use rtk_proto::custody::{Andon, AndonScope};
 
 fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
@@ -119,34 +92,20 @@ pub(crate) fn apply(
         tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
         return Ok(());
     }
+    if record.policy.succession.is_some() {
+        crate::succession::past::keep(tx, &record)?;
+    }
     let mut kept = kept(tx, record.space)?;
-    let (scope, andon) = if name == LEGACY_ANDON_CONTROL {
-        let (scope, andon) = rtk_codec::from_slice::<(AndonScope, Andon)>(body)?;
+    let (scope, control, state) = rtk_proto::custody::change(name, body)?;
+    let mut andon: Andon = tx
+        .get(kind::ANDON, &key(record.space, scope))?
+        .unwrap_or_default();
+    andon.update(control, state);
+    let known = kept.entry(scope).or_default();
+    known.update(control, Andon::default());
+    if !known.engaged() {
         kept.remove(&scope);
-        (scope, andon)
-    } else {
-        let (scope, control, raised): (AndonScope, AndonControl, bool) =
-            rtk_codec::from_slice(body)?;
-        let mut andon: Andon = tx
-            .get(kind::ANDON, &key(record.space, scope))?
-            .unwrap_or_default();
-        // A change to one control says nothing about the other (§14.5).
-        let known = kept.entry(scope).or_default();
-        match control {
-            AndonControl::PauseDispatch => {
-                andon.pause_dispatch = raised;
-                known.pause_dispatch = false;
-            }
-            AndonControl::StopExecution => {
-                andon.stop_execution = raised;
-                known.stop_execution = false;
-            }
-        }
-        if !known.engaged() {
-            kept.remove(&scope);
-        }
-        (scope, andon)
-    };
+    }
     // Read in the log, a stop or its end is no longer one member's word.
     keep(tx, record.space, &kept)?;
     let key = key(record.space, scope);
@@ -217,15 +176,21 @@ pub(crate) fn in_doubt(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
         || crate::newcomer::doubted(ctx, space)?)
 }
 /// The andon on what this device itself starts or carries out in `space`: the one in force for its
-/// principal with the stops it keeps to, and both controls while the device may be behind. It says
-/// nothing about anybody else's work, and no shared event is judged by it.
+/// principal with the stops it keeps to, and both controls while the device may be behind, or knows of a
+/// later message than it came to. It says nothing about anybody else's work, and no shared event is judged by it.
 pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
-    if in_doubt(ctx, space)? {
+    if in_doubt(ctx, space)? || crate::receive::behind(ctx, space)? {
         return Ok(Andon {
             pause_dispatch: true,
             stop_execution: true,
         });
     }
+    raised_here(ctx, space)
+}
+
+/// The stops on this principal's work in `space` that this device heard of. Unlike [`on_own_work`],
+/// being behind is none: it keeps work from starting, and ends nothing that runs.
+pub(crate) fn raised_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
     let me = ctx.principal()?;
     let mut combined = in_force(ctx.tx, space, me)?;
     for (scope, stop) in kept(ctx.tx, space)? {
@@ -239,10 +204,194 @@ pub(crate) fn on_own_work(ctx: &Ctx<'_>, space: SpaceId) -> Result<Andon> {
 /// Whether this device's agents are held in `space` by what only this device knows: it may be behind,
 /// or keeps to a stop that the member who let it in again does not know.
 pub(crate) fn held_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
-    Ok(in_doubt(ctx, space)? || !kept(ctx.tx, space)?.is_empty())
+    Ok(in_doubt(ctx, space)?
+        || crate::receive::behind(ctx, space)?
+        || !kept(ctx.tx, space)?.is_empty())
+}
+
+/// Whom one command stops or lets go on (§14.5). Members read single controls: a role is resolved
+/// here, when the command is given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AndonTarget {
+    /// The whole space.
+    Space,
+    /// These members.
+    Principals(BTreeSet<PrincipalId>),
+    /// Whoever holds this named role now.
+    Role(String),
+}
+
+/// What this device last did with a control for a role.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RoleStop {
+    space: SpaceId,
+    role: String,
+    control: AndonControl,
+    raised: bool,
+    /// Everybody it was raised for.
+    reached: BTreeSet<PrincipalId>,
+    /// Those of them whose work was held one by one before. Lifting it for the role leaves them so.
+    before: BTreeSet<PrincipalId>,
+}
+
+impl RoleStop {
+    /// Whom it holds for the role alone.
+    fn own(&self) -> impl Iterator<Item = PrincipalId> + '_ {
+        self.reached.difference(&self.before).copied()
+    }
+}
+
+/// The members who hold a role now and are not held by the control raised for it earlier (§14.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinedLater {
+    pub role: String,
+    pub control: AndonControl,
+    pub principals: BTreeSet<PrincipalId>,
+}
+
+/// Per space, role and control: what this device raised for a role.
+const ROLE_STOPS: &str = "andon-role";
+fn role_key(space: SpaceId, role: &str, control: AndonControl) -> Vec<u8> {
+    let control = match control {
+        AndonControl::PauseDispatch => 0,
+        AndonControl::StopExecution => 1,
+    };
+    [space.as_bytes(), [control].as_slice(), role.as_bytes()].concat()
+}
+
+fn raises(andon: Andon, control: AndonControl) -> bool {
+    match control {
+        AndonControl::PauseDispatch => andon.pause_dispatch,
+        AndonControl::StopExecution => andon.stop_execution,
+    }
+}
+
+/// The members whose own work `control` holds.
+fn held_by(
+    stops: &BTreeMap<AndonScope, Andon>,
+    control: AndonControl,
+) -> impl Iterator<Item = PrincipalId> + '_ {
+    stops.iter().filter_map(move |(scope, andon)| match scope {
+        AndonScope::Principal(principal) if raises(*andon, control) => Some(*principal),
+        _ => None,
+    })
+}
+
+/// Whom `control` goes to for `role`. Raised, that is whoever holds the role now. Lifted, whoever it
+/// was raised for from here, though they may have left the role since; from another device, whoever
+/// holds the role now.
+fn for_role(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+    role: &str,
+    control: AndonControl,
+    raised: bool,
+) -> Result<BTreeSet<PrincipalId>> {
+    let key = role_key(record.space, role, control);
+    let earlier: Option<RoleStop> = ctx.tx.get(ROLE_STOPS, &key)?;
+    if !raised && let Some(mut stop) = earlier.clone().filter(|stop| stop.raised) {
+        stop.raised = false;
+        ctx.tx.put(ROLE_STOPS, &key, &stop)?;
+        return Ok(stop
+            .own()
+            .filter(|principal| record.policy.rights.contains_key(principal))
+            .collect());
+    }
+    let holders = crate::governance::holders(ctx, record, role)?;
+    if holders.is_empty() {
+        return Err(Outcome::TargetUnavailable.into());
+    }
+    if raised {
+        let known = known(ctx.tx, record.space)?;
+        // One that was lifted may not be back from the server yet, so it still reads as held.
+        let own: BTreeSet<_> = earlier.iter().flat_map(RoleStop::own).collect();
+        let mut stop = earlier
+            .filter(|stop| stop.raised)
+            .unwrap_or_else(|| RoleStop {
+                space: record.space,
+                role: role.to_owned(),
+                control,
+                raised,
+                reached: BTreeSet::new(),
+                before: BTreeSet::new(),
+            });
+        stop.before.extend(held_by(&known, control).filter(|held| {
+            holders.contains(held) && !stop.reached.contains(held) && !own.contains(held)
+        }));
+        stop.reached.extend(&holders);
+        ctx.tx.put(ROLE_STOPS, &key, &stop)?;
+    }
+    Ok(holders)
+}
+
+fn queue_change(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+    scope: AndonScope,
+    control: AndonControl,
+    raised: bool,
+) -> Result<OutboxId> {
+    outbox::queue(
+        ctx,
+        Compose::new(
+            record.space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: ANDON_CONTROL.into(),
+                body: rtk_codec::to_vec(&(scope, control, raised))?,
+            }),
+        ),
+    )
+}
+
+/// The space as this device knows it, where its principal may raise and lift an andon.
+fn commanded(ctx: &Ctx<'_>, space: SpaceId) -> Result<space::SpaceRecord> {
+    let record = space::load(ctx.tx, space)?;
+    if !record.policy.holds_at(ctx.principal()?, "andon", ctx.now) {
+        return Err(SdkError::Outcome(Outcome::PolicyDenied));
+    }
+    Ok(record)
 }
 
 impl Endpoint {
+    /// Wait until a stop of execution covers this principal's work in one of `spaces` (§14.5).
+    /// Whoever keeps a program running for that work then ends it: a program that asks this device
+    /// nothing meets no gate.
+    pub async fn execution_stopped(&self, spaces: BTreeSet<SpaceId>) {
+        let mut changes = self.changes();
+        loop {
+            changes.borrow_and_update();
+            let spaces = spaces.clone();
+            let stopped = self
+                .run(move |ctx| {
+                    for space in spaces {
+                        if raised_here(ctx, space)?.stop_execution {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                })
+                .await;
+            match stopped {
+                Ok(true) => return,
+                Ok(false) => {
+                    if changes.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                Err(error) => {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Agent,
+                        "whether work is stopped could not be read; it is read again",
+                        outcome = error.outcome()
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
     /// Raise `control` (or, with `raised` false, clear it) in `scope` of a space (§14.5). The
     /// message names only that control: members merge it into what they hold in sequence order,
     /// so it neither depends on nor overwrites another control, whether or not this endpoint has
@@ -255,21 +404,92 @@ impl Endpoint {
         raised: bool,
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            if !record.policy.holds_at(ctx.principal()?, "andon", ctx.now) {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            let record = commanded(ctx, space)?;
+            queue_change(ctx, &record, scope, control, raised)
+        })
+        .await
+    }
+
+    /// Raise or clear `control` for everybody `target` names, all of them or none, and say for whom.
+    /// Each gets a control of their own, so every member judges it as any other (§14.5).
+    pub async fn andon_for(
+        &self,
+        space: SpaceId,
+        target: AndonTarget,
+        control: AndonControl,
+        raised: bool,
+    ) -> Result<Vec<AndonScope>> {
+        self.run_changed(move |ctx| {
+            let record = commanded(ctx, space)?;
+            let scopes: Vec<_> = match target {
+                AndonTarget::Space => vec![AndonScope::Space],
+                AndonTarget::Principals(principals) => {
+                    // Nobody applies a stop of somebody who is no member.
+                    if principals.is_empty()
+                        || principals
+                            .iter()
+                            .any(|principal| !record.policy.rights.contains_key(principal))
+                    {
+                        return Err(Outcome::TargetUnavailable.into());
+                    }
+                    principals.into_iter().map(AndonScope::Principal).collect()
+                }
+                AndonTarget::Role(role) => for_role(ctx, &record, &role, control, raised)?
+                    .into_iter()
+                    .map(AndonScope::Principal)
+                    .collect(),
+            };
+            for scope in &scopes {
+                queue_change(ctx, &record, *scope, control, raised)?;
             }
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: ANDON_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(scope, control, raised))?,
-                    }),
-                ),
-            )
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Agent,
+                "an andon was queued",
+                space,
+                raised,
+                scopes = scopes.len()
+            );
+            Ok(scopes)
+        })
+        .await
+    }
+
+    /// Who came to a role after this device raised a control for it, and is not held by it. A role
+    /// whose members were all let go on one by one is no longer held.
+    pub async fn andons_joined_later(&self, space: SpaceId) -> Result<Vec<JoinedLater>> {
+        self.run(move |ctx| {
+            let stops = ctx
+                .tx
+                .scan::<RoleStop>(ROLE_STOPS, space.as_bytes())?
+                .into_iter()
+                .map(|(_, stop)| stop)
+                .filter(|stop| stop.raised)
+                .collect::<Vec<_>>();
+            if stops.is_empty() {
+                return Ok(Vec::new());
+            }
+            let record = space::load(ctx.tx, space)?;
+            let known = known(ctx.tx, space)?;
+            let mut later = Vec::new();
+            for stop in stops {
+                let held: BTreeSet<_> = held_by(&known, stop.control).collect();
+                if held.is_disjoint(&stop.reached) {
+                    continue;
+                }
+                let principals: BTreeSet<_> = crate::governance::holders(ctx, &record, &stop.role)?
+                    .into_iter()
+                    .filter(|member| !held.contains(member) && !stop.reached.contains(member))
+                    .collect();
+                if !principals.is_empty() {
+                    later.push(JoinedLater {
+                        role: stop.role,
+                        control: stop.control,
+                        principals,
+                    });
+                }
+            }
+            Ok(later)
         })
         .await
     }

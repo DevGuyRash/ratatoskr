@@ -2,6 +2,7 @@
 //! fill it. A held invitation is accepted through `confirm` with a ceremony over its proposal.
 use super::*;
 use rtk_api::dto::{AirlockItemView, AirlockView, Empty, SentIntroductionView};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{IntroductionStatus, SentIntroduction};
 use std::time::Duration;
 
@@ -76,22 +77,29 @@ fn notice(sent: &SentIntroduction) -> Option<String> {
     if sent.status == IntroductionStatus::Ended(Outcome::SignatureInvalid) {
         return Some(MISMATCH.into());
     }
-    let remove = |device| {
-        format!(
-            "`rtk space remove {} {} --device {device}`",
-            sent.space, sent.recipient
-        )
+    if sent.direct && (!sent.unheard.is_empty() || !sent.refused.is_empty()) {
+        return Some(format!(
+            "A device refused or has not confirmed joining this direct conversation. Ask the other person. If they cannot use it, start a new conversation with `rtk dm {} --new`.",
+            sent.recipient
+        ));
+    }
+    let remove = |device: &rtk_types::DeviceId| {
+        let since = sent.admissions.get(device)?;
+        Some(format!(
+            "`rtk space remove {} {} --device {device} --since {}`",
+            sent.space, sent.recipient, since.0
+        ))
     };
     let unheard = sent.unheard.iter().map(|device| {
         format!(
             "It is not known whether device {device} of the recipient joined. It was added to the space and is a member there, and nothing was heard from it since: it may be reading along, or it may never have come. Ask the recipient. If the device is not in the space for them, {} takes out this one device and nobody else, and then you can invite them again.",
-            remove(device)
+            remove(device).unwrap_or_else(|| "a removal using the current position from space get".into())
         )
     });
     let refused = sent.refused.iter().map(|device| {
         format!(
             "Device {device} of the recipient was added to the space and then refused to join. It is still a member there, and this daemon goes on trying to take it out. {} does the same.",
-            remove(device)
+            remove(device).unwrap_or_else(|| "a removal using the current position from space get".into())
         )
     });
     let mut said: Vec<_> = unheard.chain(refused).collect();
@@ -222,7 +230,13 @@ impl DispatchContext {
             let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
             let error = pass.err()?;
             let outcome = error.outcome();
-            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            note!(
+                Debug,
+                Step::Introductions,
+                "an introduction waits for the next pass",
+                principal = runtime.principal(),
+                outcome
+            );
             Some((outcome, error.explanation()))
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
@@ -263,7 +277,15 @@ impl DispatchContext {
                     .or_insert_with(|| Some(std::time::Instant::now()));
                 if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
                     *since = None;
-                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, reason, "an invitation or introduction makes no progress");
+                    note!(
+                        Warn,
+                        Step::Introductions,
+                        "an invitation or introduction makes no progress",
+                        principal = runtime.principal(),
+                        since = Duration::from_secs(60),
+                        outcome,
+                        development_detail = reason.unwrap_or_default()
+                    );
                 }
             }
         }

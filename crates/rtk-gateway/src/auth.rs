@@ -81,6 +81,10 @@ impl DelegateRegistration {
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     credential_expiry: Timestamp,
+    /// Whether its capability lets it claim requests for work. A record from before this was
+    /// written down counts as if it did until its credential ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claims: Option<bool>,
     registration: DelegateRegistration,
     revoked: bool,
     /// Operator revocation is permanent and must not be cleared by a later assistant
@@ -88,6 +92,8 @@ struct Record {
     operator_revoked: bool,
     revoked_at: Option<Timestamp>,
 }
+/// Set once a delegate that may claim requests was let in.
+const REQUESTS_OFFERED: &[u8] = b"requests/offered";
 impl Record {
     fn expired(&self, now: Timestamp) -> bool {
         self.credential_expiry <= now
@@ -141,6 +147,8 @@ pub struct Authenticated {
     pub registration: DelegateRegistration,
     token: CapabilityToken,
     pub(crate) _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// The tools an OAuth token left of what the delegate may do. `None`: it came as itself.
+    pub(crate) scopes: Option<BTreeSet<String>>,
 }
 impl Authenticated {
     pub(crate) fn credential_digest(&self) -> [u8; 32] {
@@ -470,10 +478,11 @@ impl AuthStore {
         let delegated = self.endpoint.delegate(context);
         let mut allowed = false;
         // A capability that authorizes nothing in the named threads is not worth a credential.
-        for (op, thread) in ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
+        let asked: Vec<_> = ["send", rtk_sdk::GATEWAY_READ, "claim", "secret.use"]
             .into_iter()
             .flat_map(|op| registration.threads.iter().map(move |thread| (op, *thread)))
-        {
+            .collect();
+        for (op, thread) in asked {
             let checked = delegated
                 .authorize(OperationRequest {
                     space: Some(registration.space),
@@ -507,9 +516,9 @@ impl AuthStore {
             ));
         }
         let credential_expiry = delegated.credential_expiry(registration.space).await?;
-        let mut takes_requests = false;
+        let mut claims = false;
         for thread in &registration.threads {
-            takes_requests |= delegated
+            claims |= delegated
                 .authorize(OperationRequest {
                     space: Some(registration.space),
                     thread: Some(*thread),
@@ -561,6 +570,7 @@ impl AuthStore {
                         &key,
                         &Record {
                             credential_expiry,
+                            claims: Some(claims),
                             registration,
                             revoked: false,
                             operator_revoked: false,
@@ -570,12 +580,60 @@ impl AuthStore {
                 })
             })?
             .await??;
-        // An endpoint declines what others ask of it until its operator lists the operation
-        // (§12.9). Giving a delegate `claim` is that decision for ordinary requests for work: the
-        // gateway itself executes none of them.
-        if takes_requests {
+        self.offer_requests().await
+    }
+
+    /// Take in requests for work only while a delegate here may claim them.
+    pub(crate) async fn review_requests(&self) -> Result<()> {
+        let _transition = self.transitions.lock().await;
+        self.offer_requests().await
+    }
+
+    /// An endpoint declines what others ask of it until its operator lists the operation
+    /// (§12.9). Giving a delegate `claim` is that decision for ordinary requests for work, and it
+    /// lasts as long as such a delegate does: the gateway itself executes none of them.
+    async fn offer_requests(&self) -> Result<()> {
+        let private = self.private.clone();
+        let now = self.endpoint.now();
+        let offered = self
+            .compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let mut statement = tx
+                        .prepare("SELECT value FROM endpoint_kv WHERE key>=?1 AND key<?2")
+                        .map_err(store_error)?;
+                    let rows = statement
+                        .query_map(
+                            rusqlite::params![b"delegate/".as_slice(), b"delegate0".as_slice()],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .map_err(store_error)?;
+                    let mut live = false;
+                    for bytes in rows {
+                        let record = decode_record(&bytes.map_err(store_error)?)?;
+                        live |= record.claims.unwrap_or(true)
+                            && !record.revoked
+                            && !record.expired(now)
+                            && match &record.registration.assistant {
+                                Some(assistant) => {
+                                    classification(tx, assistant)?.permits_delegate(now)
+                                }
+                                None => true,
+                            };
+                    }
+                    // The records of those who could are deleted after they end.
+                    let before = get::<bool>(tx, REQUESTS_OFFERED)?.is_some();
+                    if live && !before {
+                        put(tx, REQUESTS_OFFERED, &true)?;
+                    }
+                    Ok((live || before).then_some(live))
+                })
+            })?
+            .await??;
+        // Where nobody was ever let in to claim, what others ask is declined as before.
+        if let Some(offered) = offered {
             self.endpoint
-                .allow_operations(["send".to_owned()].into())
+                .offer_operation("send".to_owned(), offered)
                 .await?;
         }
         Ok(())
@@ -914,6 +972,7 @@ impl AuthStore {
             registration: result,
             token,
             _permit: None,
+            scopes: None,
         })
     }
 }
@@ -947,8 +1006,11 @@ impl AuthStore {
     pub async fn revoke(&self, principal: PrincipalId) -> Result<Option<DelegateRegistration>> {
         let _transition = self.transitions.lock().await;
         self.endpoint.set_delegate_revoked(principal, true).await?;
-        self.end(move |registration| registration.principal == principal)
-            .await
+        let ended = self
+            .end(move |registration| registration.principal == principal)
+            .await?;
+        self.offer_requests().await?;
+        Ok(ended)
     }
 
     /// End every registration for `space`, which this gateway no longer serves. The same
@@ -956,8 +1018,8 @@ impl AuthStore {
     pub(crate) async fn end_space(&self, space: SpaceId) -> Result<()> {
         let _transition = self.transitions.lock().await;
         self.end(move |registration| registration.space == space)
-            .await
-            .map(drop)
+            .await?;
+        self.offer_requests().await
     }
 
     /// Mark the registrations that `ended` names revoked for good; returns the one of them that

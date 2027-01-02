@@ -15,9 +15,7 @@ use crate::state::{LedgerEvent, UseLedgerEntry};
 use rtk_crypto::X25519Public;
 use rtk_proto::{CeremonyChannel, CeremonyDecision, RenderedDigest, SecretEnvelope, Signed};
 use rtk_secrets::custody::{CarryMode, RecipientPath};
-use rtk_secrets::policy::{
-    ControllerEvidence, ControllerGrant, PolicyVerification, UsePolicy, VerifiedControllerGrant,
-};
+use rtk_secrets::policy::{PolicyVerification, UsePolicy};
 use rtk_types::{DeviceId, EnforcementClass, Outcome, PrincipalId};
 
 /// HPKE `info` for a revealed value; the AAD binds the handle, recipient and device.
@@ -33,7 +31,7 @@ pub fn reveal_digest(
     recipient: PrincipalId,
     device: DeviceId,
     reveal_key: &X25519Public,
-    grants: &[Signed<ControllerGrant>],
+    grants: &[rtk_secrets::policy::SignedGrant],
 ) -> RenderedDigest {
     RenderedDigest(
         rtk_proto::tagged_digest(
@@ -67,6 +65,18 @@ impl Custodian {
         }
         let now = self.now();
         let policy = PolicyBundle::decode(&call.payload.policy)?.policy;
+        let grants: Vec<_> = call
+            .grants
+            .iter()
+            .map(|facts| facts.grant.clone())
+            .collect();
+        let digest = reveal_digest(
+            &policy,
+            call.recipient,
+            call.device,
+            &call.reveal_key,
+            &grants,
+        );
         if !self.takes_named_keys() {
             // The authority and the current log must agree on the controller set.
             let named = self
@@ -75,12 +85,15 @@ impl Custodian {
                     call.device,
                     &call.device_key,
                     call.evidence.as_deref(),
+                    None,
                 )
                 .await?;
             let held = |facts: &crate::protocol::GrantFacts| {
-                named
-                    .controllers
-                    .contains(&rtk_proto::KeyMaterial::Ed25519(facts.key))
+                facts.key.is_some_and(|key| {
+                    named
+                        .controllers
+                        .contains(&rtk_proto::KeyMaterial::Ed25519(key))
+                })
             };
             if !policy.recipients.iter().any(|r| {
                 r.principal == call.recipient && r.custodian == self.inner.keys.named_in(&policy)
@@ -102,6 +115,13 @@ impl Custodian {
                         call.grants.len(),
                     )
                 })
+                // Fewer keys count once the authority, which read the person's journal itself, says
+                // that nobody objected to exactly this reveal (§12.9). The endpoint's word is none.
+                && (call.grants.is_empty()
+                    || !named
+                        .settled
+                        .iter()
+                        .any(|settled| settled.decision == digest.0 && settled.at <= now))
             {
                 return Err(Error::new(
                     Outcome::CeremonyRequired,
@@ -125,11 +145,6 @@ impl Custodian {
         {
             return Err(Error::malformed("reveal grants"));
         }
-        let grants: Vec<_> = call
-            .grants
-            .iter()
-            .map(|facts| facts.grant.clone())
-            .collect();
         let statement = call
             .confirmation
             .verify(&call.device_key)
@@ -138,26 +153,12 @@ impl Custodian {
             || statement.decision != CeremonyDecision::Confirm
             || statement.channel != CeremonyChannel::SeparateDevice
             || statement.device != call.device
-            || statement.rendered
-                != reveal_digest(
-                    &policy,
-                    call.recipient,
-                    call.device,
-                    &call.reveal_key,
-                    &grants,
-                )
+            || statement.rendered != digest
         {
             return Err(Error::new(
                 Outcome::CeremonyRequired,
                 "reveal confirmation binding",
             ));
-        }
-        // The gate's facts as the endpoint found them: the right, approvals and andon.
-        if !call.facts.authority_allowed
-            || !call.facts.approvals_satisfied
-            || !call.facts.andon_clear
-        {
-            return Err(Error::new(Outcome::PolicyDenied, "reveal gate facts"));
         }
         let held = self
             .read(|state, _| {
@@ -192,10 +193,9 @@ impl Custodian {
             .clone()
             .ok_or_else(|| Error::denied("secret burned here"))?;
         let custody = self.custody();
-        let observed = self.observed_capabilities(&record.bundle.policy);
         let keys = &self.inner.keys;
         let ledger = self
-            .transact(|txn, _| {
+            .transact(|txn, durable| {
                 let mut record = txn
                     .handle(&call.handle)
                     .cloned()
@@ -210,6 +210,13 @@ impl Custodian {
                     ));
                 }
                 self.check_feed(&record, self.now())?;
+                self.admit_caller(
+                    &record,
+                    crate::evidence::Needed::Use,
+                    call.recipient,
+                    &call.facts,
+                    now,
+                )?;
                 let signers = record.signers();
                 let (credential, root) =
                     record.credential(call.token.clone(), call.recipient, &call.facts.revoked)?;
@@ -230,37 +237,31 @@ impl Custodian {
                 // Every grant must verify; they are one statement, so the first decides.
                 let mut verified_grants = Vec::with_capacity(call.grants.len());
                 for facts in &call.grants {
-                    verified_grants.push(VerifiedControllerGrant::verify(
-                        &facts.grant,
-                        &ControllerEvidence {
-                            creator: record.bundle.policy.creator,
-                            key: facts.key,
-                            human: facts.human,
-                            separation: facts.separation,
-                            user_verified: facts.user_verified,
-                            ceremony_completed: facts.ceremony_completed,
-                        },
-                        now,
-                    )?);
+                    verified_grants.push(facts.verify(&record.bundle.policy, now)?);
                 }
                 let grant = verified_grants.into_iter().next();
                 let mut state = record.state.clone();
-                state.reveal(
-                    &verified,
-                    call.recipient,
-                    RecipientPath {
-                        mode: CarryMode::S3,
-                        agent: call.facts.caller_is_agent,
-                        enforcement: EnforcementClass::X1,
-                        custody,
-                        veiled: false,
-                        signed_same_host_ack: false,
-                        require_attested: false,
-                    },
-                    &observed,
-                    grant.as_ref(),
-                    now,
-                )?;
+                let path = RecipientPath {
+                    mode: CarryMode::S3,
+                    agent: call.facts.caller_is_agent,
+                    enforcement: EnforcementClass::X1,
+                    custody,
+                    veiled: false,
+                    signed_same_host_ack: false,
+                    require_attested: false,
+                };
+                let observed = self.held_capabilities(&durable.state, &record);
+                let (to, grant) = (call.recipient, grant.as_ref());
+                #[cfg(feature = "test-support")]
+                let asked = self.asked(|| {
+                    rtk_secrets::trace::Input::of_reveal(
+                        &state, &verified, to, path, &observed, grant,
+                    )
+                });
+                let revealed = state.reveal(&verified, to, path, &observed, grant, now);
+                #[cfg(feature = "test-support")]
+                self.answered(asked, &revealed, &state, None, now)?;
+                revealed?;
                 record.state = state;
                 let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);

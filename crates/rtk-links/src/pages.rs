@@ -55,8 +55,11 @@ impl Instructions {
             self.level, self.verb, self.mode
         );
         if let Some(key) = self.admission_key {
-            text.push_str(&format!("\nAdmission HPKE key (X25519, base64url): {}. Seal a join request to this key using the documented join-request format; an invite/admit holder decides admission. This key grants no membership.\n", data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes())));
+            text.push_str(&format!("\nAdmission HPKE key (X25519, base64url): {}. Seal a join request to this key using the documented join-request format; an invite/admit holder decides admission. This key grants no membership. Run `rtk join URL` with this handle to request admission.\n", data_encoding::BASE64URL_NOPAD.encode(&key.to_bytes())));
         }
+        // The classes above are the protocol's. What the program that serves this has been shown to
+        // do is another statement, and a reader has to be able to tell the two apart (§23.2).
+        text.push_str(&format!("\nR0 to R3 describe the protocol, not what this server has been shown to do. This server: {}. A hosted tool's own reach counts only as far as its gateway reports a dated examination for it.\n", rtk_env::evidence_reference()));
         response(200, "text/plain; charset=utf-8", text.into_bytes())
     }
 }

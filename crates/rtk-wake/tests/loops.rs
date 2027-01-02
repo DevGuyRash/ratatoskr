@@ -106,6 +106,9 @@ fn graph_cap_fails_closed_and_expired_edges_free_capacity() {
         cycles.record_edge(t(0), p(2), p(3)),
         Ok(CycleDecision::Allowed)
     );
+    assert!(cycles.can_track(t(0), p(1), p(2)));
+    assert!(!cycles.can_track(t(0), p(3), p(4)));
+    assert!(cycles.can_track(t(10), p(3), p(4)));
     assert_eq!(
         cycles.record_edge(t(0), p(3), p(4)),
         Err(WakeError::Overloaded)
@@ -202,5 +205,40 @@ fn authenticated_hops_and_derived_reply_depth_are_bounded() {
     assert_eq!(
         check_auto_reply_depth(8, None, max_depth),
         Err(WakeError::ReplyDepthLimit)
+    );
+}
+
+#[test]
+fn a_longer_loop_stays_stopped_while_its_participants_still_try() {
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 8, 1);
+    for (from, to) in [(1, 2), (2, 3), (3, 1)] {
+        cycles.record_edge(t(1), p(from), p(to)).unwrap();
+    }
+    // Neither somebody outside the loop nor a participant's wake to them keeps it going.
+    assert!(cycles.attempt(t(9), p(4), p(1)).is_empty());
+    assert!(cycles.attempt(t(9), p(2), p(4)).is_empty());
+    assert!(cycles.attempt(t(10), p(1), p(2)).is_empty());
+    assert_eq!(cycles.attempt(t(11), p(4), p(1)), [p(3)]);
+    assert!(cycles.is_quarantined(p(1)) && cycles.is_quarantined(p(2)));
+    assert_eq!(cycles.attempt(t(20), p(1), p(2)), [p(1), p(2)]);
+    assert!(!cycles.is_quarantined(p(1)));
+}
+
+#[test]
+fn device_quiet_time_is_pair_specific_and_includes_either_direction() {
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 8, 1);
+    for peer in [p(2), p(3)] {
+        cycles.record_edge(t(1), p(1), peer).unwrap();
+        cycles.record_edge(t(1), peer, p(1)).unwrap();
+    }
+    cycles.record_edge(t(9), p(1), p(2)).unwrap();
+    cycles.record_edge(t(10), p(4), p(1)).unwrap();
+    assert_eq!(cycles.release_quiet(t(11)), [p(3)]);
+    assert!(cycles.is_quarantined(p(1)));
+    assert_eq!(cycles.release_quiet(t(19)), [p(1), p(2)]);
+    assert!(!cycles.is_quarantined(p(1)));
+    assert_eq!(
+        cycles.record_edge(t(19), p(2), p(1)),
+        Ok(CycleDecision::Allowed)
     );
 }

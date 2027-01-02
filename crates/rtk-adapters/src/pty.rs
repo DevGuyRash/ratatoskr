@@ -5,7 +5,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use rtk_kt::{ReleaseSignerSet, TestedListing, TransparencyPublicKey, WitnessPolicy};
+use rtk_kt::{
+    ListingStatement, ReleaseSignerSet, TestedListing, TransparencyPublicKey, WitnessPolicy,
+};
 use rtk_proto::DispatchableMessage;
 use rtk_types::{DurationMs, Timestamp, WakeLevel};
 use serde::{Deserialize, Serialize};
@@ -73,13 +75,26 @@ impl TerminalMode {
     }
 }
 
+/// How a harness in its tested envelope signs in to its provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Authentication {
+    /// With the login the harness stored itself.
+    Stored,
+    /// With the credential in this environment variable, which the wrapper passes on. Without it
+    /// the harness is not started.
+    Environment(String),
+}
+
 /// The non-terminal parts of a Tier C tested configuration envelope.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TierCEnvelope {
     /// Locale supplied by the wrapper.
     pub locale: String,
-    /// Exact tested arguments, passed as argv. Authentication/configuration names are not
-    /// asserted independently of the real arguments the wrapper supplies.
+    /// How the harness signs in.
+    pub authentication: Authentication,
+    /// Exact tested arguments, passed as argv. They are the configuration profile the wrapper
+    /// supplies: a setting it does not pass is not part of what was tested.
     pub args: Vec<String>,
     /// The fixed terminal mode.
     pub terminal_mode: TerminalMode,
@@ -90,6 +105,7 @@ impl TierCEnvelope {
     pub fn new(locale: impl Into<String>, args: Vec<String>) -> Result<Self, AdapterError> {
         let envelope = Self {
             locale: locale.into(),
+            authentication: Authentication::Stored,
             args,
             terminal_mode: TerminalMode::fixed(),
         };
@@ -106,6 +122,10 @@ impl TierCEnvelope {
                 .args
                 .iter()
                 .any(|arg| arg.len() > MAX_MESSAGE_BYTES || arg.contains('\0'))
+            || matches!(&self.authentication, Authentication::Environment(name)
+                if name.is_empty()
+                    || name.len() > MAX_HARNESS_FIELD
+                    || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
         {
             return Err(AdapterError::InvalidInput("Tier C envelope field"));
         }
@@ -398,6 +418,17 @@ impl TierCListing {
         ))?))
     }
 
+    /// What the release signers sign of this listing, and the release log keeps.
+    pub fn statement(&self) -> Result<ListingStatement, AdapterError> {
+        Ok(ListingStatement {
+            component: self.harness.clone(),
+            build_digest: self.build_digest,
+            envelope_digest: self.release_envelope_digest()?,
+            hosted: false,
+            last_pass: self.signed_at,
+        })
+    }
+
     fn validate_unsigned(&self) -> Result<(), AdapterError> {
         if self.harness.is_empty()
             || self.version.is_empty()
@@ -505,12 +536,7 @@ impl TierCWrapper {
         if release.signatures.len() > MAX_LISTING_SIGNATURES {
             return Err(AdapterError::RecordTooLarge);
         }
-        if release.component != listing.harness
-            || release.build_digest != listing.build_digest
-            || release.envelope_digest != listing.release_envelope_digest()?
-            || release.last_pass != listing.signed_at
-            || release.hosted
-        {
+        if release.statement() != listing.statement()? {
             return Err(AdapterError::EnvelopeMismatch);
         }
         release.verify(
@@ -620,6 +646,7 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
         strip_terminal_controls(&text).replace("[/ratatoskr message]", "[/ratatoskr-message]");
     let reference = message.message().annotation().statement.message_ref();
     let sender = message.message().header().statement.sender_device;
+    let trust = crate::briefing::Trust::from(message.message().body().lineage.trust_floor);
     // Whoever answers in a transparent space is told who reads the answer (§3.5).
     let label = if message.message().host_readable() {
         " space-label=transparent (its host and moderators can read this space)"
@@ -627,7 +654,7 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
         ""
     };
     let mut frame = format!(
-        "{BRACKETED_PASTE_BEGIN}[ratatoskr message untrusted sender-device={sender} space={} seq={} header={}{label}]\n",
+        "{BRACKETED_PASTE_BEGIN}[ratatoskr message untrusted sender-device={sender} space={} seq={} header={}{label} trust-floor=\"{trust}\"]\n",
         reference.space, reference.seq.0, reference.header_digest
     );
     for line in sanitized.split('\n') {
@@ -639,17 +666,58 @@ pub fn frame_quoted_message(message: &DispatchableMessage) -> Result<Vec<u8>, Ad
     Ok(frame.into_bytes())
 }
 
+/// Terminal observations for §15.4. Screen text, the listing and the pasted
+/// message stay local. A permit alone never earns a receipt.
+#[derive(Serialize, Deserialize)]
+pub struct Injection {
+    level: WakeLevel,
+    screen: Option<Screen>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Screen {
+    closed: bool,
+    awaiting_redraw: bool,
+    rows: u16,
+    cols: u16,
+    paste: bool,
+    last_output: Option<Timestamp>,
+    matches_listing: bool,
+}
+
+impl Screen {
+    fn idle(&self, now: Timestamp) -> bool {
+        !self.closed
+            && !self.awaiting_redraw
+            && self.rows == REQUIRED_ROWS
+            && self.cols == REQUIRED_COLS
+            && self.paste
+            && self
+                .last_output
+                .and_then(|last| now.checked_since(last))
+                .is_some_and(|elapsed| elapsed >= DurationMs::from_millis(100))
+            && self.matches_listing
+    }
+}
+
+impl Injection {
+    pub const MACHINE: &'static str = "runtime.pty.inject";
+
+    pub fn decide(&self, now: Timestamp) -> bool {
+        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent)
+            && self.screen.as_ref().is_some_and(|screen| screen.idle(now))
+    }
+}
+
 #[cfg(all(feature = "pty", unix))]
 mod runtime {
     use super::*;
     use filedescriptor::{AsRawFileDescriptor, FileDescriptor};
     use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
     use rtk_env::Clock;
-    use rtk_types::DurationMs;
     use std::io::{self, Write};
     use std::sync::Arc;
 
-    const QUIET: DurationMs = DurationMs::from_millis(100);
     const MAX_DRAIN_BYTES: usize = 4 * 1024 * 1024;
 
     /// Owns the terminal emulator, nonblocking master and child. There is no detached reader
@@ -661,6 +729,7 @@ mod runtime {
         io: FileDescriptor,
         parser: vt100::Parser,
         clock: Arc<dyn Clock>,
+        trace: Option<Arc<dyn rtk_env::TraceSink>>,
         last_output: Option<Timestamp>,
         awaiting_redraw: bool,
         closed: bool,
@@ -674,8 +743,18 @@ mod runtime {
 
     impl TierCWrapper {
         /// Launches the canonical artifact with the signed argv and locale. The only inherited
-        /// variables are PATH/HOME/USER; terminal, locale, geometry and paste mode are checked.
+        /// variables are PATH/HOME/USER and the credential the envelope names; terminal, locale,
+        /// geometry and paste mode are checked.
         pub fn launch(&self, clock: Arc<dyn Clock>) -> Result<PtySession, AdapterError> {
+            self.launch_in(None, clock)
+        }
+
+        /// [`launch`](Self::launch), with `workspace` as the harness's working directory.
+        pub fn launch_in(
+            &self,
+            workspace: Option<&Path>,
+            clock: Arc<dyn Clock>,
+        ) -> Result<PtySession, AdapterError> {
             let program = self.listing.verify_artifact(&self.artifact)?;
             let pair = native_pty_system()
                 .openpty(PtySize {
@@ -699,6 +778,13 @@ mod runtime {
                     command.env(name, value);
                 }
             }
+            if let Authentication::Environment(name) = &self.listing.envelope.authentication {
+                let value = std::env::var_os(name).ok_or(AdapterError::EnvelopeMismatch)?;
+                command.env(name, value);
+            }
+            if let Some(workspace) = workspace {
+                command.cwd(workspace);
+            }
             // portable-pty always supplies SHELL; pin it instead of consulting passwd.
             command.env("SHELL", "/bin/sh");
             command.env("TERM", REQUIRED_TERM);
@@ -715,6 +801,7 @@ mod runtime {
                 io,
                 parser: vt100::Parser::new(REQUIRED_ROWS, REQUIRED_COLS, 0),
                 clock,
+                trace: None,
                 last_output: None,
                 awaiting_redraw: true,
                 closed: false,
@@ -764,33 +851,69 @@ mod runtime {
             Ok(self.parser.screen().contents())
         }
 
-        /// Reads the real terminal, requires a quiet complete idle screen and harness-enabled
-        /// bracketed paste, and returns a receipt only after all bytes have been written.
-        pub fn inject_if_idle(
-            &mut self,
-            message: &DispatchableMessage,
-        ) -> Result<TierCDecision, AdapterError> {
+        /// Whether the harness ended or left its terminal.
+        pub fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        /// Whether the real terminal shows the complete idle screen, quietly, with bracketed paste
+        /// on: the only state anything is written in.
+        pub fn is_idle(&mut self) -> Result<bool, AdapterError> {
+            Ok(self.observe()?.idle(self.clock.now()))
+        }
+
+        pub fn trace_decisions(&mut self, sink: Arc<dyn rtk_env::TraceSink>) {
+            self.trace = Some(sink);
+        }
+
+        fn observe(&mut self) -> Result<Screen, AdapterError> {
             self.pump()?;
             let size = self.master.get_size().map_err(|_| AdapterError::Pty)?;
-            if !matches!(message.level(), WakeLevel::Normal | WakeLevel::Urgent)
-                || self.closed
-                || self.awaiting_redraw
-                || size.rows != REQUIRED_ROWS
-                || size.cols != REQUIRED_COLS
-                || !self.parser.screen().bracketed_paste()
-                || !self.last_output.is_some_and(|last| {
-                    self.clock
-                        .now()
-                        .checked_since(last)
-                        .is_some_and(|elapsed| elapsed >= QUIET)
-                })
-                || self
+            Ok(Screen {
+                closed: self.closed,
+                awaiting_redraw: self.awaiting_redraw,
+                rows: size.rows,
+                cols: size.cols,
+                paste: self.parser.screen().bracketed_paste(),
+                last_output: self.last_output,
+                matches_listing: self
                     .wrapper
                     .listing
                     .idle_screen
                     .matches(&self.parser.screen().contents())
-                    .is_none()
-            {
+                    .is_some(),
+            })
+        }
+
+        /// Writes the message where the terminal [is idle](Self::is_idle), and returns a receipt
+        /// only after all bytes have been written.
+        pub fn inject_if_idle(
+            &mut self,
+            message: &DispatchableMessage,
+        ) -> Result<TierCDecision, AdapterError> {
+            let level = message.level();
+            let screen = matches!(level, WakeLevel::Normal | WakeLevel::Urgent)
+                .then(|| self.observe())
+                .transpose()?;
+            let input = Injection { level, screen };
+            let now = self.clock.now();
+            let allowed = input.decide(now);
+            if let Some(sink) = &self.trace {
+                sink.record(rtk_env::TraceRecord::new(
+                    Injection::MACHINE,
+                    rtk_codec::to_vec(&input).unwrap_or_default(),
+                    rtk_codec::to_vec(&allowed).unwrap_or_default(),
+                    now,
+                ));
+            }
+            if !allowed {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Agent,
+                    "terminal fallback requires a wake and a quiet idle prompt",
+                    level,
+                    idle = input.screen.is_some_and(|s| s.idle(now))
+                );
                 return Ok(TierCDecision::Fallback);
             }
             let bytes = frame_quoted_message(message)?;

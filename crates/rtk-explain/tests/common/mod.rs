@@ -100,6 +100,9 @@ pub fn snapshot() -> PolicySnapshot {
                 interrupt: true,
                 multicast: true,
                 targets: rtk_wake::WakeTargetScope::Any,
+                sender_limit: None,
+                sender_duration: None,
+                borrowed: Default::default(),
                 valid_from: None,
                 valid_until: None,
             },
@@ -127,6 +130,7 @@ pub fn snapshot() -> PolicySnapshot {
                 member_embedded_sequencer: false,
                 operator: OperatorStatementEffects::default(),
                 violated_bounds: BTreeSet::new(),
+                profile: Default::default(),
             },
             history: rtk_labels::LabelHistory::new(),
             inventory: rtk_labels::PlaintextInventory {
@@ -141,7 +145,10 @@ pub fn snapshot() -> PolicySnapshot {
                 host_readable_disclosures: 0,
             },
         },
-        combinations: rtk_labels::ConfigFacts::default(),
+        combinations: rtk_labels::ConfigFacts {
+            witnesses_independent: true,
+            ..Default::default()
+        },
         bounds: rtk_labels::Bounds::ok(),
         observations: Default::default(),
         approvals: rtk_delivery::ApprovalBook::default(),

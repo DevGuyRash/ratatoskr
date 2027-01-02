@@ -7,7 +7,7 @@ use crate::{Result, SdkError, StartupState};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_mls::Group;
 use rtk_proto::{Signed, Statement};
-use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Device-signed monotonic state registered with the broker at every send/commit.
@@ -86,8 +86,95 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Commit receipts are separate from message cursors. A later merge
+/// subsumes earlier generations on the same route, including after restart.
+const MERGED: &str = "received-commit-generation";
+
+pub(crate) fn merged(ctx: &Ctx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+    let generation = ctx.next_generation()?;
+    ctx.tx
+        .put(MERGED, space.as_bytes(), &(space, generation, epoch))?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Reception,
+        "queued generation of a received MLS commit",
+        space,
+        generation,
+        epoch
+    );
+    Ok(())
+}
+
+pub(crate) fn pending(
+    ctx: &Ctx<'_>,
+    route: &crate::succession::Route,
+) -> Result<Option<DeviceState>> {
+    let latest = ctx
+        .tx
+        .scan::<(SpaceId, u64, u64)>(MERGED, &[])?
+        .into_iter()
+        .map(|(_, state)| state)
+        .filter(|(space, ..)| route.serves(*space))
+        .max_by_key(|(_, generation, _)| *generation);
+    Ok(latest.map(|(space, generation, epoch)| DeviceState {
+        device: ctx.inner.device,
+        generation,
+        // A home registration covers the whole device, including partner
+        // deliveries. Never disclose a partner space in this report.
+        epochs: route.space.map(|_| (space, epoch)).into_iter().collect(),
+    }))
+}
+
+pub(crate) fn registered(
+    ctx: &Ctx<'_>,
+    route: &crate::succession::Route,
+    generation: u64,
+) -> Result<()> {
+    if route.space.is_none() {
+        confirmed(ctx.tx, generation)?;
+    }
+    for (key, (space, merged, _)) in ctx.tx.scan::<(SpaceId, u64, u64)>(MERGED, &[])? {
+        if merged <= generation && route.serves(space) {
+            ctx.tx.delete(MERGED, &key)?;
+        }
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Reception,
+        "broker recorded the received commit generation",
+        generation
+    );
+    Ok(())
+}
+
 /// The highest state generation of this device the broker has confirmed.
 const CONFIRMED: &[u8] = b"broker-confirmed-generation";
+pub(crate) fn confirmed_generation(tx: &crate::store::Tx<'_>) -> Result<Option<u64>> {
+    tx.get(kind::SINGLETON, CONFIRMED)
+}
+
+pub(crate) fn one_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<DeviceState> {
+    let epoch = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    Ok(DeviceState {
+        device: ctx.inner.device,
+        generation: ctx.local()?.generation,
+        epochs: vec![(space, epoch)],
+    })
+}
+
+fn named_by(tx: &crate::store::Tx<'_>, partner: &Partner) -> Result<Vec<u8>> {
+    let partner = crate::sequencer::kept_under(tx, partner)?;
+    Ok([ANSWERED, partner.as_slice()].concat())
+}
+
+/// The number above this device's own that the broker of `partner` named, after which the device
+/// already began anew there.
+pub(crate) fn partner_named(tx: &crate::store::Tx<'_>, partner: &Partner) -> Result<u64> {
+    Ok(tx
+        .get(kind::SINGLETON, &named_by(tx, partner)?)?
+        .unwrap_or(0))
+}
+
 /// The broker has this device's state `generation` on record.
 pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
     let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
@@ -100,7 +187,7 @@ pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()
 /// device's are too far apart. The nonce already keeps an old answer out, and which copy is older
 /// is decided by generations and epochs.
 fn require_current(ctx: &Ctx<'_>, at: Timestamp) -> Result<()> {
-    if at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS) {
+    if at.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness()) {
         Ok(())
     } else {
         Err(SdkError::ClocksApart)
@@ -116,6 +203,7 @@ fn local_state(ctx: &mut Ctx<'_>, at: Option<&Partner>) -> Result<DeviceState> {
     let mut epochs = Vec::new();
     for space in crate::space::all(ctx.tx)? {
         if space.state == crate::SpaceState::Active
+            && crate::pair_service::space(ctx.tx)? != Some(space.space)
             && crate::sequencer::partner(ctx.tx, space.space)?.as_ref() == at
             && !crate::native_broker::is_unpublished(ctx.tx, space.space)?
         {
@@ -249,7 +337,7 @@ impl Endpoint {
             // The device's own counter also runs ahead of the broker's record by what it did since
             // the broker last heard of it: a commit made offline, a backup. That is no loss of the
             // broker's while it still has all it confirmed and all that others saw.
-            let confirmed_before: Option<u64> = ctx.tx.get(kind::SINGLETON, CONFIRMED)?;
+            let confirmed_before = confirmed_generation(ctx.tx)?;
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed
                 && confirmed_before.is_some_and(|known| known <= value.generation)
                 && peer_generation.is_none_or(|seen| seen <= value.generation)
@@ -335,8 +423,7 @@ impl Endpoint {
             }
             require_current(ctx, value.at)?;
             let local = local_state(ctx, Some(&partner))?;
-            let seen = [ANSWERED, partner.org.as_bytes()].concat();
-            let answered: u64 = ctx.tx.get(kind::SINGLETON, &seen)?.unwrap_or(0);
+            let answered = partner_named(ctx.tx, &partner)?;
             let mut older = value.generation > local.generation.max(answered);
             for (space, epoch) in &local.epochs {
                 let told = value
@@ -349,7 +436,8 @@ impl Endpoint {
             if older {
                 crate::rejoin::give_up_with(ctx, &partner)?;
                 let told = value.generation.max(answered);
-                ctx.tx.put(kind::SINGLETON, &seen, &told)?;
+                ctx.tx
+                    .put(kind::SINGLETON, &named_by(ctx.tx, &partner)?, &told)?;
             }
             crate::sequencer::compared(ctx, &partner);
             Ok(())
@@ -362,9 +450,15 @@ const SEEN: &str = "generation-seen";
 const RETURNED: &str = "generation-returned";
 const BROKER: &[u8] = b"startup-broker-generation";
 
-fn reader(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<rtk_crypto::VerifyingKey> {
-    let principal = crate::facts::principal_of(ctx.tx, device)?.ok_or(Outcome::NotAdmitted)?;
-    if device == ctx.inner.device
+/// A member's device. Two members' devices can have one number.
+type Reader = (PrincipalId, DeviceId);
+
+fn reader(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (principal, device): Reader,
+) -> Result<rtk_crypto::VerifyingKey> {
+    if (principal, device) == (ctx.principal()?, ctx.inner.device)
         || !crate::space::load(ctx.tx, space)?
             .policy
             .holds_at(principal, "read", ctx.now)
@@ -379,7 +473,9 @@ fn verify_peer(ctx: &Ctx<'_>, peer: &Signed<PeerGeneration>) -> Result<u64> {
     if p.device != ctx.inner.device {
         return Err(Outcome::NotAdmitted.into());
     }
-    peer.verify(&reader(ctx, p.space, p.observer)?)?;
+    let observer =
+        crate::facts::signed_by(ctx.tx, p.observer, peer)?.ok_or(Outcome::NotAdmitted)?;
+    peer.verify(&reader(ctx, p.space, (observer, p.observer))?)?;
     Ok(p.generation)
 }
 
@@ -423,7 +519,7 @@ impl Endpoint {
     async fn exchange_for(
         &self,
         space: SpaceId,
-        recipient: DeviceId,
+        recipient: Reader,
     ) -> Result<rtk_proto::GenerationExchange> {
         self.run(move |ctx| {
             let key = reader(ctx, space, recipient)?;
@@ -450,7 +546,7 @@ impl Endpoint {
                 None
             };
             Ok(rtk_proto::GenerationExchange {
-                recipient,
+                recipient: recipient.1,
                 current,
                 witnessed,
             })
@@ -461,7 +557,7 @@ impl Endpoint {
     async fn receive_exchange(
         &self,
         space: SpaceId,
-        other: DeviceId,
+        other: Reader,
         answer: Signed<rtk_proto::GenerationExchange>,
     ) -> Result<()> {
         self.run(move |ctx| {
@@ -469,8 +565,8 @@ impl Endpoint {
             let exchange = answer.verify(&key)?;
             let current = exchange.current.verify(&key)?;
             if exchange.recipient != ctx.inner.device
-                || current.device != other
-                || current.observer != other
+                || current.device != other.1
+                || current.observer != other.1
                 || current.space != space
             {
                 return Err(Outcome::NotAdmitted.into());
@@ -482,7 +578,7 @@ impl Endpoint {
                 && proof.statement.device == ctx.inner.device
                 && proof.statement.observer == ctx.inner.device
                 && proof.statement.space == space
-                && peer.statement.observer == other
+                && peer.statement.observer == other.1
                 && peer.statement.space == space
                 && verify_peer(ctx, peer)? == proof.statement.generation
             {
@@ -495,7 +591,7 @@ impl Endpoint {
 }
 
 impl crate::BrokerClient {
-    async fn exchange_with(&self, space: SpaceId, other: DeviceId) -> Result<()> {
+    async fn exchange_with(&self, space: SpaceId, other: Reader) -> Result<()> {
         let request = self.endpoint.exchange_for(space, other).await?;
         let frame = self
             .domain_request(
@@ -514,16 +610,27 @@ impl crate::BrokerClient {
         Ok(())
     }
 
+    /// Only for the spaces whose server this connection reaches.
     pub(crate) async fn exchange_counts(&self) -> Result<()> {
+        let only = self.successor_space;
         let pairs = self
             .endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
                 let mut pairs = Vec::new();
                 for space in crate::space::all(ctx.tx)? {
-                    if space.state == crate::SpaceState::Active {
+                    let here = match only {
+                        Some(only) => space.space == only,
+                        None => {
+                            !crate::succession::retired(ctx.tx, space.space)?
+                                && crate::succession::session_key(ctx.tx, space.space)?.is_none()
+                        }
+                    };
+                    if here && space.state == crate::SpaceState::Active {
+                        let own = (ctx.principal()?, ctx.inner.device);
                         for member in crate::space::shown_roster(ctx, space.space)? {
-                            if member.device != ctx.inner.device {
-                                pairs.push((space.space, member.device));
+                            let member = (member.principal, member.device);
+                            if member != own {
+                                pairs.push((space.space, member));
                             }
                         }
                     }
@@ -539,9 +646,13 @@ impl crate::BrokerClient {
     }
 
     /// Return durable observations even after the server lost its cache. A higher count
-    /// arriving after startup triggers a fresh nonce-bound comparison before acting.
+    /// arriving after startup triggers a fresh nonce-bound comparison before acting. The home
+    /// server makes that comparison. What another server returned is judged in its next round.
     pub async fn refresh_device_checkpoints(&self) -> Result<()> {
         self.exchange_counts().await?;
+        if self.successor_space.is_some() {
+            return Ok(());
+        }
         let ahead = self
             .endpoint
             .run(|ctx| {

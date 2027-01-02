@@ -17,7 +17,8 @@
 //!   [`IntroductionId`] (128-bit), [`EffectId`], [`HeaderDigest`] (256-bit),
 //!   [`Seq`], [`Generation`], [`MessageRef`]. Built from bytes the caller supplies; text form
 //!   `<prefix>:<base32>`.
-//! - **Time:** [`Timestamp`] (ms since the Unix epoch) and [`DurationMs`].
+//! - **Time:** [`Timestamp`] (ms since the Unix epoch), [`DurationMs`], and [`Received`] with [`Uptime`]
+//!   for the age of what another machine dated.
 //! - **Data model:** [`Kind`]/[`ExtensionKind`], [`OpClass`], [`EffectClass`], [`E3Stance`],
 //!   [`WakeLevel`], [`Discoverability`], [`Confidentiality`], [`BurnTrigger`]/[`BurnClass`],
 //!   [`RetentionClass`].
@@ -43,7 +44,9 @@ pub mod capabilities;
 mod classes;
 pub mod defaults;
 pub mod operational;
-pub use operational::{OperationalDefaults, RateLimit};
+pub use operational::{ClosingWindows, OperationalDefaults, RateLimit};
+pub mod security_bounds;
+pub use security_bounds::{CUSTODIAN_BOUNDS, SecurityBounds};
 mod error;
 mod ids;
 mod model;
@@ -54,9 +57,9 @@ mod time;
 
 pub use capabilities::{CapabilityId, CapabilityKind};
 pub use classes::{
-    ClientClass, ConfidentialityLabel, ControllerSeparation, CustodianClass, DelegateClass,
-    EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass, OperatingParty, ReachClass,
-    SecretKind, UseClass, WakeTier,
+    ClientClass, ConfidentialityLabel, ControllerSeparation, CryptoProfile, CustodianClass,
+    DelegateClass, EnforcementClass, EvidenceStatus, KeyCustody, LinkLevel, MraClass,
+    OperatingParty, ReachClass, SecretKind, UseClass, WakeTier,
 };
 pub use defaults::Param;
 pub use error::ParseError;
@@ -74,4 +77,4 @@ pub use outcome::{
 };
 pub use quiet_hours::QuietHours;
 pub use secret_handle::{HandleUse, REVEAL_EQUIVALENT_LABEL, SECRET_END_NOTICE, SecretHandle};
-pub use time::{DurationMs, Timestamp};
+pub use time::{DurationMs, Received, Timestamp, Uptime};

@@ -18,6 +18,9 @@ pub struct SendPreview {
 pub struct EndpointPreview {
     pub report: rtk_explain::preflight::PreflightReport,
     pub andons: Vec<(crate::AndonScope, crate::Andon)>,
+    /// Recipients who show this space that they have quiet hours now (§13.1). What still gets
+    /// through stays with them, so how far a wake reaches them is unknown.
+    pub quiet: BTreeSet<rtk_types::PrincipalId>,
 }
 
 pub struct SendPreviewInput {
@@ -32,14 +35,67 @@ pub struct SendPreviewInput {
     pub quote: Option<rtk_proto::Quote>,
 }
 
+fn policy_snapshot(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    info: &SpaceInfo,
+) -> Result<[u8; 32]> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &record.policy,
+        ctx.now,
+        info.epoch,
+        info.cursor,
+    ))?))
+}
+
 impl Endpoint {
+    /// The readable policy when a retry or an early refusal has no new delivery to evaluate.
+    pub async fn preflight_space_snapshot(
+        &self,
+        space: SpaceId,
+    ) -> Result<([u8; 32], rtk_types::ConfidentialityLabel)> {
+        self.inspect(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            let info = crate::space::info(ctx, space)?;
+            Ok((policy_snapshot(ctx, &record, &info)?, info.label))
+        })
+        .await
+    }
+
     /// Source metadata is read without claiming a view, creating a disclosure, or exporting.
     pub async fn preflight_link_inputs(
         &self,
         space: SpaceId,
         references: Vec<MessageRef>,
-        mut input: rtk_policy::LinkRequest,
+        input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
+        // The single-source consent probe also serves callers checking if any content can leave.
+        let mut refused = input.clone();
+        match self.preview_link(space, references, input).await {
+            Ok((request, _)) => Ok(request),
+            Err(error)
+                if matches!(
+                    rtk_types::HasOutcome::outcome(&error),
+                    Outcome::PolicyInputStale | Outcome::PolicyStaleSyncRequired
+                ) =>
+            {
+                refused.author_allows = false;
+                Ok(refused)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve the exact snapshot sources creation would retain and the authors of skipped messages.
+    pub async fn preview_link(
+        &self,
+        space: SpaceId,
+        references: Vec<MessageRef>,
+        mut input: rtk_policy::LinkRequest,
+    ) -> Result<(rtk_policy::LinkRequest, BTreeSet<rtk_types::PrincipalId>)> {
         self.inspect(move |ctx| {
             crate::links::require_level(ctx.tx, input.level)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -47,63 +103,40 @@ impl Endpoint {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
+            if record
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             input.target_confidentiality = info.confidentiality;
             input.target_host_confidential =
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
             input.target_locked = info.kind != crate::SpaceKind::Group;
             input.now = ctx.now;
-            input.author_allows = true;
-            for reference in references {
-                if reference.space != space {
-                    return Err(Outcome::TargetMismatch.into());
+            let resolved = crate::links::resolve_sources(ctx, space, &references)?;
+            input.author_allows =
+                references.is_empty() || resolved.sources.iter().any(|s| s.derivative_allowed);
+            input.earliest_trigger = record
+                .policy
+                .retention_ceiling
+                .map(|duration| ctx.now.saturating_add(duration));
+            for source in resolved
+                .sources
+                .into_iter()
+                .filter(|s| s.derivative_allowed)
+            {
+                for cap in [source.burn_at, source.ceiling_at].into_iter().flatten() {
+                    input.earliest_trigger =
+                        Some(input.earliest_trigger.map_or(cap, |old| old.min(cap)));
                 }
-                let held = crate::receive::message(ctx.tx, space, reference.seq)?
-                    .filter(|held| held.reference() == reference)
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                input.contains_view_once |= held
-                    .header
-                    .statement
-                    .burn_class
-                    .triggers
-                    .triggers()
-                    .iter()
-                    .any(rtk_types::BurnTrigger::is_per_principal);
-                input.contains_secret |= held.header.statement.kind == rtk_types::Kind::Secret;
-                for trigger in held.header.statement.burn_class.triggers.triggers() {
-                    let time = match trigger {
-                        rtk_types::BurnTrigger::AtTime { at } => Some(*at),
-                        rtk_types::BurnTrigger::AfterDuration { after } => Some(
-                            held.annotation
-                                .statement
-                                .delivered_at
-                                .saturating_add(*after),
-                        ),
-                        _ => None,
-                    };
-                    if let Some(time) = time {
-                        input.earliest_trigger =
-                            Some(input.earliest_trigger.map_or(time, |old| old.min(time)));
-                    }
-                }
-                if input.contains_view_once || input.contains_secret {
-                    continue;
-                }
-                let body = crate::receive::held_body(ctx.tx, &held)?;
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                // The author's consent is a verdict; a fault of this endpoint's own storage in
-                // reading it is not the author's refusal.
-                input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
-                    ctx,
-                    reference,
-                    held.sender,
-                    &body,
-                    rtk_policy::DerivativeKind::Snapshot,
-                ))?
-                .is_ok();
             }
-            Ok(input)
+            if let Some(cap) = input.earliest_trigger {
+                input.expiry = input.expiry.map(|expiry| expiry.min(cap));
+            }
+            Ok((input, resolved.withheld))
         })
         .await
     }
@@ -140,7 +173,7 @@ impl Endpoint {
                             declaration = crate::posture::current(
                                 ctx.tx,
                                 &ctx.inner.trust,
-                                entry.certificate.statement.device,
+                                (principal, entry.certificate.statement.device),
                                 ctx.now,
                             )?
                             .map(|posture| posture.declaration);
@@ -162,7 +195,7 @@ impl Endpoint {
     pub async fn preflight_send(&self, input: SendPreviewInput) -> Result<SendPreview> {
         self.inspect(move |ctx| {
             let (compose, deadlines) = input.compose(ctx, String::new())?;
-            send_in(ctx, compose, deadlines).map(|(preview, _)| preview)
+            send_in(ctx, compose, deadlines).map(|(preview, _, _)| preview)
         })
         .await
     }
@@ -188,12 +221,13 @@ impl Endpoint {
 
     /// Inspect the actual text submission before uploading its attachments. An identical
     /// retry reuses the previous entry, so there is no new delivery to predict.
+    /// Each stored source names its message, file index and whether the draft sets a new end.
     pub async fn preview_submission(
         &self,
         mut compose: crate::Compose,
-        copies: Vec<(MessageRef, usize)>,
+        copies: Vec<(MessageRef, usize, bool)>,
         max_bytes: u64,
-        deadlines: Vec<rtk_types::Timestamp>,
+        mut deadlines: Vec<rtk_types::Timestamp>,
         key: rtk_types::RequestId,
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
@@ -201,9 +235,14 @@ impl Endpoint {
             if crate::outbox::replay_idempotent(ctx, compose.space, key, intent)?.is_some() {
                 return Ok(None);
             }
-            for (source, index) in copies {
-                crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
-                    .map_err(SdkError::Outcome)?;
+            for (source, index, sets_end) in copies {
+                let copy =
+                    crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
+                        .map_err(SdkError::Outcome)?;
+                if sets_end {
+                    crate::attachment::require_unset_end(&copy)?;
+                }
+                deadlines.extend(copy.expires_at);
                 compose.derived_from.insert(source);
             }
             preview_in(ctx, compose, deadlines).map(Some)
@@ -252,11 +291,10 @@ fn preview_in(
         return Err(Outcome::Malformed.into());
     };
     let space = compose.space;
-    let wake = rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
     let mut operation = rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(text)?);
     operation.thread = Some(compose.thread);
-    operation.wake_requested = wake.wake_requested();
-    let (mut preview, delivery) = send_in(ctx, compose, deadlines)?;
+    operation.wake_requested = compose.wake;
+    let (mut preview, delivery, wake) = send_in(ctx, compose, deadlines)?;
     let evaluated = evaluate_in(
         ctx,
         space,
@@ -273,12 +311,21 @@ fn send_in(
     ctx: &mut crate::endpoint::Ctx<'_>,
     mut compose: crate::Compose,
     attachment_deadlines: Vec<rtk_types::Timestamp>,
-) -> Result<(SendPreview, Delivery)> {
+) -> Result<(SendPreview, Delivery, rtk_wake::WakeRequest)> {
+    if compose.attachments.len().max(attachment_deadlines.len()) > rtk_proto::MAX_ATTACHMENTS {
+        return Err(Outcome::Malformed.into());
+    }
     let space = compose.space;
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
-    crate::outbox::check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
+    crate::outbox::check_mechanisms(
+        ctx,
+        &record,
+        compose.thread,
+        &compose.payload,
+        &compose.refs,
+    )?;
     let kind = rtk_types::Kind::Text;
     if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
         return Err(Outcome::PolicyDenied.into());
@@ -301,10 +348,7 @@ fn send_in(
     .collect();
     let membership_grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-    if !human
-        && (!crate::egress::agent_allows(ctx, &record)?
-            || membership_grew && !crate::space::agent_policy_validates(ctx, &record)?)
-    {
+    if !crate::egress::posture_allows(ctx, &record, Some(to))? {
         return Err(Outcome::PolicyDenied.into());
     }
     let ceremony_required = (membership_grew && human && record.policy.policy.expansion_hold)
@@ -313,11 +357,11 @@ fn send_in(
         return Err(Outcome::NotFound.into());
     }
     crate::outbox::check_wake_targets(ctx, space, &compose.wake_targets)?;
-    rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
     crate::ops::prepare_quote(ctx, &mut compose)?;
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
-    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
+    let wake = rtk_wake::WakeRequest::new(compose.wake, compose.wake_targets.iter().copied())?;
+    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &mut compose)?;
     let envelope = crate::outbox::send_envelope(ctx.tx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
@@ -331,9 +375,13 @@ fn send_in(
         if crate::transparent::travels(&record, &kind)? {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Err(error) =
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
-        {
+        if let Err(error) = crate::attachment::check_deadline(
+            &record,
+            envelope.retention,
+            at,
+            ctx.now,
+            class.hide_until_floor,
+        ) {
             let outcome = rtk_types::HasOutcome::outcome(&error);
             if !conflicts.contains(&outcome) {
                 conflicts.push(outcome);
@@ -355,12 +403,7 @@ fn send_in(
                 .map(|destination| destination.name)
         })
         .collect();
-    let snapshot = rtk_crypto::sha256(&rtk_codec::to_vec(&(
-        &record.policy,
-        ctx.now,
-        info.epoch,
-        info.cursor,
-    ))?);
+    let snapshot = policy_snapshot(ctx, &record, &info)?;
     Ok((
         SendPreview {
             snapshot,
@@ -371,6 +414,7 @@ fn send_in(
             ceremony_required,
         },
         delivery,
+        wake,
     ))
 }
 
@@ -435,11 +479,18 @@ impl Endpoint {
         operation: rtk_policy::OperationRequest,
         kind: rtk_explain::preflight::ActionKind,
         capability: Option<rtk_proto::CapabilityRef>,
-        request: Option<(rtk_proto::Audience, rtk_types::Timestamp, bool)>,
+        request: Option<RequestPreviewInput>,
     ) -> Result<EndpointPreview> {
         self.inspect(move |ctx| {
             let mut delivery = Delivery::default();
-            if let Some((audience, deadline, reproducible)) = request {
+            if let Some(RequestPreviewInput {
+                audience,
+                deadline,
+                reproducible,
+                parent,
+                claim,
+            }) = request
+            {
                 if deadline <= ctx.now {
                     return Err(Outcome::TimedOut.into());
                 }
@@ -457,13 +508,32 @@ impl Endpoint {
                 ) {
                     return Err(Outcome::PolicyDenied.into());
                 }
+                crate::budget::check_claim(
+                    ctx,
+                    &record,
+                    true,
+                    &audience,
+                    thread,
+                    parent,
+                    claim.as_ref(),
+                )?;
                 delivery.audience = audience;
-                delivery.acceptance = Some(crate::acceptance::contract(deadline, reproducible));
+                delivery.acceptance =
+                    Some(crate::acceptance::contract(ctx, deadline, reproducible)?);
             }
             evaluate_in(ctx, space, operation, kind, capability, delivery)
         })
         .await
     }
+}
+
+/// Proposed request routing, acceptance and spending facts (§6.5, §14.3).
+pub struct RequestPreviewInput {
+    pub audience: rtk_proto::Audience,
+    pub deadline: rtk_types::Timestamp,
+    pub reproducible: bool,
+    pub parent: Option<rtk_types::RequestId>,
+    pub claim: Option<rtk_proto::BudgetClaim>,
 }
 
 #[derive(Default)]
@@ -494,12 +564,23 @@ fn evaluate_in(
         return Err(Outcome::NotFound.into());
     }
     let roster = crate::space::roster(ctx, space)?;
-    let (labels, declarations) =
-        crate::space::label_inputs(ctx, record.space, &record.policy, &roster, info.epoch)?;
+    let assessed = crate::label_state::assess(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group,
+        &roster,
+        info.epoch,
+    )?;
     let rules = record.policy.rules(me).unwrap_or_default().into_owned();
     let rights = record.policy.rights_at(me, ctx.now);
-    let member = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .map(|posture| posture.declaration);
+    let member = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .map(|posture| posture.declaration);
     if rules
         .member
         .as_ref()
@@ -513,20 +594,26 @@ fn evaluate_in(
         .as_ref()
         .map(|value| rtk_crypto::sha256(&value.0));
     let token = if let Some(capability) = capability {
-        let token = rtk_policy::CapabilityToken::from_bytes(capability.0)?;
-        Some(rtk_policy::verify_capability(
+        let (session, token) = crate::capability::request_token(&capability, ctx.inner.device)?;
+        if session.is_some() && session != ctx.inner.live_key().map(|key| key.verifying_key()) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Some(rtk_policy::verify_capability_within(
             &ctx.inner.registry,
             &token,
             crate::capability::issuer(ctx, &record, &token)?.root,
             ctx.now,
             &operation,
             &format!("space:{}", space.to_bare_string()),
-            ctx.inner.keys().signing().verifying_key().to_bytes(),
+            session
+                .unwrap_or_else(|| ctx.inner.keys().verifying_key())
+                .to_bytes(),
             &marks.revoked.iter().cloned().collect::<Vec<_>>(),
             marks
                 .revocation
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
                 .1,
+            ctx.bounds()?.revocation_feed_freshness(),
         )?)
     } else {
         None
@@ -535,7 +622,6 @@ fn evaluate_in(
     let grants =
         crate::authority::grants_for(ctx, &record, me, &operation, boundary, member.as_ref())?;
     let restrictions = crate::authority::restrictions_on(ctx, &record, me, boundary)?;
-    let (ledger, history) = crate::label_state::ledger(ctx.tx, space)?;
     let actual_inventory = crate::label_state::inventories(ctx, space)?;
     let thread = operation.thread.unwrap_or(record.main_thread);
     let mut recipients = std::collections::BTreeMap::new();
@@ -579,6 +665,13 @@ fn evaluate_in(
             }
         }
     }
+    let mut quiet = BTreeSet::new();
+    for &principal in recipients.keys() {
+        if principal != me && crate::availability::quiet_now(ctx, space, principal)? {
+            quiet.insert(principal);
+        }
+    }
+    let own_quiet_hours = crate::quiet_hours::ceiling(ctx)?;
     let identity = ctx.identity()?;
     let controllers = crate::identity_journal::state_of(ctx, me)?.controller_set;
     let controllers =
@@ -595,14 +688,6 @@ fn evaluate_in(
         .wake
         .lock()
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
-    let combinations = crate::runtime_facts::facts(
-        ctx,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &labels,
-        &actual_inventory.plaintext,
-    )?;
     let (source, e1_available) = match ctx.preview {
         Some(crate::endpoint::Preview::Current(head)) => {
             if head.space != space || info.cursor < head.through {
@@ -612,7 +697,7 @@ fn evaluate_in(
         }
         _ => (SnapshotSource::CacheOnly, None),
     };
-    let observations = crate::security_answers::observe(ctx, &record, &labels)?;
+    let observations = crate::security_answers::observe(ctx, &record, &assessed, info.epoch)?;
     let mut snapshot = PolicySnapshot {
         id: rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
             space,
@@ -656,12 +741,24 @@ fn evaluate_in(
                     .credential
                     .statement
                     .kind;
+                let published = crate::consent::published_rules(ctx, space, *principal)?;
+                if let Some(recipient) = recipients.get_mut(principal) {
+                    recipient.world.sender_roles = crate::consent::roles_for(
+                        ctx,
+                        me,
+                        published.as_ref().and_then(|rules| rules.manifest()),
+                    )?;
+                }
                 Ok((
                     *principal,
                     RecipientPolicy {
                         kind,
-                        published: crate::consent::published_rules(ctx, space, *principal)?,
-                        quiet_hours_ceiling: WakeLevel::Interrupt,
+                        published,
+                        quiet_hours_ceiling: if *principal == me {
+                            own_quiet_hours
+                        } else {
+                            WakeLevel::Interrupt
+                        },
                         local_policy_ceiling: if *principal == me {
                             wake.ceiling
                         } else {
@@ -672,9 +769,9 @@ fn evaluate_in(
             })
             .collect::<Result<_>>()?,
         wake: WakeSnapshot {
-            budgets: wake.budgets.clone(),
+            budgets: crate::dispatch::budgets(ctx.tx, wake.limits)?,
             coalescer: rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::from_secs(5)),
-            cycles: wake.cycles.get(&space).cloned().unwrap_or_default(),
+            cycles: crate::dispatch::device_cycles(ctx, space, me)?,
             rights: crate::dispatch::wake_rights(ctx, &record, me),
             group: Some(space),
             role: None,
@@ -682,11 +779,11 @@ fn evaluate_in(
         },
         labels: LabelSnapshot {
             inventory: actual_inventory.plaintext.clone(),
-            inputs: labels,
-            history,
-            exported_objects: ledger.exported_objects(ctx.now),
+            inputs: assessed.input,
+            history: actual_inventory.history,
+            exported_objects: actual_inventory.exported,
         },
-        combinations,
+        combinations: assessed.facts,
         bounds: observations.bounds(),
         observations,
         approvals: rtk_delivery::ApprovalBook::default(),
@@ -791,9 +888,14 @@ fn evaluate_in(
             &snapshot.observations.conditions,
             &snapshot.observations.parameters,
             &andons,
+            (&quiet, own_quiet_hours),
         ),
     ))?));
     let mut report = evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available);
     crate::runtime_facts::scope_to_space(&mut report.combinations);
-    Ok(EndpointPreview { report, andons })
+    Ok(EndpointPreview {
+        report,
+        andons,
+        quiet,
+    })
 }

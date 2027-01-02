@@ -97,6 +97,12 @@
   },
   {
     "platform": "voice",
+    "stage": "NotifyEgress",
+    "test_record": "rtk-custodian tests/platform.rs spoken_notices_use_the_bound_voice_provider and rtkd-core tests/ops_d_notify.rs. Written, not run. Live provider unverified.",
+    "at": 1797999999999
+  },
+  {
+    "platform": "voice",
     "stage": "IngestMirror",
     "test_record": "rtkd-core tests/phone/calls.rs (run by tests/bridge_platforms.rs with feature voice): bridge process, broker, custodian at a declared SC-2, real media and forwarder processes, provider fake. Live provider: not yet proven.",
     "at": 1798000000000

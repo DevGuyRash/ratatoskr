@@ -268,6 +268,35 @@ impl Param {
         self.spec().check(value)
     }
 
+    /// Its value as a configuration writes it, with the unit: `3`, `96bits`, `256MiB`, `24h`, `5/1h`.
+    pub fn read(self, text: &str) -> Option<Value> {
+        if text.len() > 80 {
+            return None;
+        }
+        Some(match self.spec().unit {
+            Unit::Count => Value::Count(text.parse().ok()?),
+            Unit::Bits => Value::Bits(text.strip_suffix("bits")?.parse().ok()?),
+            Unit::Bytes => Value::Bytes(quantity(
+                text,
+                &[
+                    ("GiB", 1 << 30),
+                    ("MiB", 1 << 20),
+                    ("KiB", 1 << 10),
+                    ("B", 1),
+                ],
+            )?),
+            Unit::Duration => Value::Duration(duration(text)?),
+            Unit::Coverage => Value::Coverage(text.parse().ok()?),
+            Unit::Rate => {
+                let (count, per) = text.split_once('/')?;
+                Value::Rate {
+                    count: count.parse().ok()?,
+                    per: duration(per)?,
+                }
+            }
+        })
+    }
+
     /// The fixed default, when there is one.
     pub fn default_value(self) -> Option<Value> {
         match self.spec().default {
@@ -275,6 +304,31 @@ impl Param {
             DefaultValue::Declared(_) | DefaultValue::Derived(_) => None,
         }
     }
+}
+
+/// A duration as a configuration writes it: `250ms`, `30s`, `10m`, `24h`, `30d`.
+pub fn duration(text: &str) -> Option<DurationMs> {
+    quantity(
+        text,
+        &[
+            ("ms", 1),
+            ("s", 1000),
+            ("m", 60_000),
+            ("h", 3_600_000),
+            ("d", 86_400_000),
+        ],
+    )
+    .map(DurationMs::from_millis)
+}
+
+fn quantity(text: &str, units: &[(&str, u64)]) -> Option<u64> {
+    let (n, multiplier) = units
+        .iter()
+        .find_map(|(unit, multiplier)| Some((text.strip_suffix(unit)?, multiplier)))?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<u64>().ok()?.checked_mul(*multiplier)
 }
 
 /// Every registry row, in declaration order (§3.9 rows, then §25 C1).
@@ -323,18 +377,28 @@ pub const BURN_SYNC_MAX_STALENESS: DurationMs = DurationMs::from_mins(15);
 pub const DEDUP_RETENTION: DurationMs = DurationMs::from_days(30);
 /// Floor of the dedup-retention bound (§3.9).
 pub const DEDUP_RETENTION_FLOOR: DurationMs = DurationMs::from_days(7);
+/// Minimum distinct controller signatures for immediate high-risk effect (§25 F1).
+pub const HIGH_RISK_CONTROLLER_KEYS: u8 = 2;
 /// Controller-set objection window (§3.9).
 pub const CONTROLLER_OBJECTION_WINDOW: DurationMs = DurationMs::from_hours(72);
+/// How long a reveal that waited out its objection window can still be carried out (§12.9).
+pub const SETTLED_REVEAL_LIFETIME: DurationMs = DurationMs::from_days(2);
 /// External-key role-binding lifetime (§3.9).
 pub const EXTERNAL_KEY_ROLE_BINDING_LIFETIME: DurationMs = DurationMs::from_days(90);
 /// External-key status polling interval (§3.9).
 pub const EXTERNAL_KEY_STATUS_POLLING: DurationMs = DurationMs::from_hours(24);
 /// Generated passphrase entropy, bits (§3.9).
 pub const PASSPHRASE_ENTROPY_BITS: u32 = 96;
+/// The most a generated passphrase holds: the strength of the key that it wraps.
+pub const PASSPHRASE_ENTROPY_CEILING: u32 = 256;
 /// Argon2id memory cost for passphrase wraps, bytes (§3.9).
 pub const ARGON2ID_MEMORY_BYTES: u64 = 256 * MIB;
 /// Argon2id passes for passphrase wraps (§3.9).
 pub const ARGON2ID_PASSES: u64 = 3;
+/// The most Argon2id memory that a reader spends on a wrap: 1 GiB.
+pub const ARGON2ID_MEMORY_CEILING: u64 = 1024 * MIB;
+/// The most Argon2id passes that a reader spends on a wrap.
+pub const ARGON2ID_PASSES_CEILING: u64 = 8;
 /// Airlock window (§3.9, §25 C1).
 pub const AIRLOCK_WINDOW: DurationMs = DurationMs::from_days(14);
 /// `twin-gate-reissue` (§3.9).
@@ -378,6 +442,8 @@ pub const LINK_L3_LIFETIME: DurationMs = DurationMs::from_hours(1);
 pub const TICKET_LIFETIME: DurationMs = DurationMs::from_hours(24);
 /// `max-auto-reply-depth` (§6.7, §25 C1).
 pub const MAX_AUTO_REPLY_DEPTH: u64 = 8;
+/// Maximum distinct destinations on one device's egress declaration (§7.5).
+pub const MAX_DECLARED_DESTINATIONS: usize = 64;
 /// Automatic replies per sender per thread in an unverified-depth chain (§25 C1).
 pub const UNVERIFIED_DEPTH_AUTO_REPLIES: u64 = 4;
 /// The window for [`UNVERIFIED_DEPTH_AUTO_REPLIES`] (§25 C1).

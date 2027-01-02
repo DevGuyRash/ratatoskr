@@ -60,6 +60,7 @@ pub(super) fn run(
         },
         bridge_attachments: [attachment].into(),
         published_at: manifest.issued_at,
+        bridge_threads: Default::default(),
     };
     let mut projections = ProjectionStore::default();
     projections.accept(projection(&live))?;
@@ -140,6 +141,7 @@ pub(super) fn run(
     for (age, at) in [("fresh", edge), ("stale", stale)] {
         let bridge = || DerivativeKind::Bridge {
             platform: "slack".into(),
+            thread: None,
         };
         let result = export(&projections, at, bridge(), Some(attachment), limit);
         let bridge_ok = if at == edge {
@@ -165,9 +167,7 @@ pub(super) fn run(
     let source = locate(opened.annotation().statement.message_ref(), rng)?;
     let registry = rtk_policy::OperationRegistry::core();
     for (level, reader) in crate::coverage::SNAPSHOTS {
-        use rtk_links::machine::{
-            CreateSpec, CreationAuthority, NamedGateway, SnapshotSource, prepare,
-        };
+        use rtk_links::machine::{CreateSpec, CreationAuthority, NamedGateway, SnapshotSource};
         let id = rtk_links::urls::new_link_id(rng);
         let creator = &add.committer_certificate.statement;
         let authority = CreationAuthority {
@@ -183,7 +183,6 @@ pub(super) fn run(
             ceiling_at: None,
             locked: true,
             gateway_accepted: true,
-            approval_required: false,
             approved_scope: None,
             confirmed_scope: None,
         };
@@ -222,7 +221,7 @@ pub(super) fn run(
                 reader,
                 admission_key: None,
             };
-            Ok(prepare(spec, &authority, time, &registry)?)
+            Ok(super::links::prepare(spec, &authority, time, &registry)?)
         };
         let live_plan = plan(&projections, edge)?;
         let revoked_plan = plan(&restored, reverted.issued_at)?;

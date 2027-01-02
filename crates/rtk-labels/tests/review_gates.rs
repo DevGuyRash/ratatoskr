@@ -24,7 +24,7 @@ fn designed_controller_and_budget_protocols_carry_unreviewed() {
 fn reporting_cannot_make_an_ungated_verifiability_claim() {
     assert_eq!(
         rtk_labels::reporting_label(ReportingMode::Enabled),
-        "reporting enabled; unreviewed; unproven in this build"
+        "reporting enabled; unreviewed; unproven in this build. A reported message is non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake"
     );
     assert_eq!(
         rtk_labels::reporting_label(ReportingMode::DeniabilityKept),
@@ -104,6 +104,7 @@ fn reporting_and_runtime_gates_stay_unproven_without_records() {
         "identity.key-material-binding",
         "extension.endpoint",
         "extension.broker",
+        rtk_types::capabilities::FILE_USE,
     ] {
         assert!(REVIEW_GATED.contains(&id));
         assert!(require_capability(id, None).is_err());

@@ -46,6 +46,7 @@ pub struct SendProfile {
     pub(crate) constant_bitrate: bool,
     pub(crate) dtx: bool,
     pub(crate) voice_metadata: bool,
+    pub(crate) video: bool,
 }
 impl SendProfile {
     /// The encoder and SDP profile constructed by this component, never a remote claim.
@@ -54,6 +55,7 @@ impl SendProfile {
             constant_bitrate: true,
             dtx: false,
             voice_metadata: false,
+            video: false,
         }
     }
     /// Synthetic fixture only; production profiles must come from SDP validation.
@@ -62,10 +64,11 @@ impl SendProfile {
         constant_bitrate: true,
         dtx: false,
         voice_metadata: false,
+        video: false,
     };
     pub fn check(self, mode: SpeakingMode) -> Result<(), Error> {
         if mode == SpeakingMode::Hidden
-            && (!self.constant_bitrate || self.dtx || self.voice_metadata)
+            && (!self.constant_bitrate || self.dtx || self.voice_metadata || self.video)
         {
             return Err(Error::Nonconforming);
         }
@@ -390,6 +393,7 @@ impl Call {
             destination: destination.clone(),
             notify: self.participants.keys().copied().collect(),
             disclosure: DisclosureIntent {
+                webhook: None,
                 ledger_id,
                 attempt_id,
                 space: self.space,

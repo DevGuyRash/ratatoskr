@@ -39,6 +39,7 @@ pub(crate) fn file_digest(mut file: std::fs::File) -> Result<[u8; 32]> {
     }
 }
 
+/// A sandboxed service on macOS may write temporary files only where `TMPDIR` says.
 /// Winsock loads providers under SystemRoot. Role scratch directories
 /// need a writable temporary root after clearing the rest of the environment.
 pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
@@ -48,8 +49,15 @@ pub fn child_environment() -> impl Iterator<Item = (&'static str, OsString)> {
             .map(|root| ("SystemRoot", root))
             .into_iter()
             .chain([("TMP", std::env::temp_dir().into_os_string())])
+            .chain(std::env::var_os(rtk_ipc::door::DOOR).map(|path| (rtk_ipc::door::DOOR, path)))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("TMPDIR")
+            .map(|directory| ("TMPDIR", directory))
+            .into_iter()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     std::iter::empty()
 }
 
@@ -166,6 +174,17 @@ pub fn prepare_managed_child(expected_parent: u32) -> Result<()> {
         return Err(Error::absent("managed parent exited before child entry"));
     }
     Ok(())
+}
+
+/// Opened messages and keys are in the memory of every role. The image of a crashed process would
+/// keep them in a file that no burn reaches, so none is written. Only the soft limit falls: a
+/// program that this one starts can raise its own again.
+#[cfg(unix)]
+pub fn without_core_dumps() -> Result<()> {
+    use nix::sys::resource::{Resource, getrlimit, setrlimit};
+    getrlimit(Resource::RLIMIT_CORE)
+        .and_then(|(_, hard)| setrlimit(Resource::RLIMIT_CORE, 0, hard))
+        .map_err(|_| Error::absent("core dump suppression"))
 }
 
 /// An installed custodian's process starts under systemd, not under a parent that prepared it:

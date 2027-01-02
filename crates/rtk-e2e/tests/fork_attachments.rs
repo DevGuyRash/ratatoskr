@@ -40,6 +40,7 @@ async fn keys_released(state: &std::path::Path) {
 
 fn creation() -> SpaceCreateRequest {
     SpaceCreateRequest {
+        external_rejoin: false,
         name: "attachment fork".into(),
         template: "template.team".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,
@@ -105,6 +106,7 @@ async fn refused_configurations(
                 force_mls_update: false,
                 reporting: true,
                 auditor: None,
+                existing_messages: None,
             })
             .await
             .reply;
@@ -187,6 +189,7 @@ async fn refused_configurations(
             verified_within: None,
             goes_public: false,
             register_writers: None,
+            linked_ceiling: None,
         };
         refused(
             daemon.call::<ops::SpaceUpdate>(&update).await.reply,
@@ -338,11 +341,13 @@ async fn fork_attachments(backend: Backend) {
         Process::broker(&config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,
         anchor,
         addresses: vec![address.ip()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),
@@ -355,9 +360,7 @@ async fn fork_attachments(backend: Backend) {
     let source = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::SpaceKind::Group,
         )
         .await
@@ -454,9 +457,7 @@ async fn fork_attachments(backend: Backend) {
         .endpoint()
         .fork_space(
             vec![original],
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::space_management::CreationOptions {
                 name: "interrupted fork".into(),
                 policy: None,
@@ -640,9 +641,7 @@ async fn fork_attachments(backend: Backend) {
         .endpoint()
         .fork_space(
             vec![original],
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Team)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team),
             rtk_sdk::space_management::CreationOptions {
                 name: "consent withdrawn before upload".into(),
                 policy: None,

@@ -12,6 +12,33 @@ use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPa
 use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceKind, SpaceState, StartupState};
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, HasOutcome, Outcome};
 
+/// §4.6 step 2: before anything is spent, the custodian hears of the restoration from the endpoint
+/// that found it, and from no other.
+#[cfg(feature = "secret-driver")]
+async fn tells_its_custodian(restored: &rtk_sdk::Endpoint, other: &rtk_sdk::Endpoint) {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<rtk_types::Timestamp>>);
+    impl rtk_sdk::secret_driver::Gate for Heard {
+        async fn ask(&self, call: GateCall) -> rtk_sdk::Result<GateAnswer> {
+            let GateCall::EndpointRestored { at } = call else {
+                panic!("only the restoration is told");
+            };
+            self.0.lock().unwrap().push(at);
+            Ok(GateAnswer::Done)
+        }
+    }
+    let gate = Heard::default();
+    rtk_sdk::secret_driver::tell_of_restore(other, &gate)
+        .await
+        .unwrap();
+    rtk_sdk::secret_driver::tell_of_restore(restored, &gate)
+        .await
+        .unwrap();
+    let found = restored.rejoin_state().await.unwrap().detected_at.unwrap();
+    assert_eq!(*gate.0.lock().unwrap(), [found]);
+}
+
 /// PRD §4.6: a queued normal write must not mix an old local generation with a new
 /// hardware counter during startup comparison. The one-worker pool fixes the ordering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -560,6 +587,8 @@ async fn restored_rejoin_case<P, J>(
     assert_eq!(info.state, SpaceState::Rejoining);
     assert!(info.devices.is_empty(), "no restored MLS state is used");
     assert!(bob.endpoint.resync_pending().await.unwrap());
+    #[cfg(feature = "secret-driver")]
+    tells_its_custodian(&bob.endpoint, &alice.endpoint).await;
     // Nothing is sealed under the discarded ratchet.
     assert!(
         bob.endpoint
@@ -1189,4 +1218,87 @@ async fn independent_counter_survives_a_whole_directory_restore() {
     .unwrap();
     assert_eq!(endpoint.startup_state(), StartupState::Restored);
     assert!(endpoint.space_info(space).await.unwrap().devices.is_empty());
+}
+
+/// §4.6 step 4. The inviter goes offline before restore and reads the next message on return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opted_in_space_replaces_the_known_leaf_without_an_online_inviter() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 841, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 842, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "return".into(),
+        policy: None,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
+        retention: None,
+        group: rtk_mls::GroupPolicy {
+            external_rejoin: true,
+            ..Default::default()
+        },
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = alice
+        .endpoint
+        .create_named_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            options,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &alice, &a, &bob, space).await;
+    let thread = bob.endpoint.space_info(space).await.unwrap().main_thread;
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    broker.answer(
+        rtk_broker::endpoint_state::REJOIN_POINT,
+        Box::new(move |_, _, _| {
+            Ok(
+                rtk_codec::to_vec(&(epoch, None::<rtk_proto::Signed<rtk_proto::RejoinPoint>>))
+                    .unwrap(),
+            )
+        }),
+    );
+    a.close().await;
+    b.close().await;
+    let snapshot = bob.snapshot();
+    bob.endpoint
+        .send_text(space, thread, "outside the snapshot".into())
+        .await
+        .unwrap();
+    assert!(!common::exported_messages(&bob, space).await.is_empty());
+    bob.restore(&pki, &snapshot).await;
+    assert_eq!(bob.endpoint.startup_state(), StartupState::Restored);
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    bob.endpoint.drive_rejoin(&b).await.unwrap();
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().state == SpaceState::Active
+    })
+    .await;
+    broker.read_feeds(&b, &[space]).await;
+    bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
+    broker.replay_evidence(&bob.endpoint, space).await;
+    bob.endpoint.complete_resync().await.unwrap();
+    let id = bob
+        .endpoint
+        .send_text(space, thread, "after external return".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    reads(&alice, space, "after external return").await;
+    a.close().await;
+    b.close().await;
 }

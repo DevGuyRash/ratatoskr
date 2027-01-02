@@ -25,7 +25,7 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 
 /// What this gateway carries out for a delegate that calls tools (§17.4). Everything else answers
 /// `unsupported-for-reach-class`, so an agent is not offered it.
-const OPERATIONS: [OperationId; 6] = [
+pub(crate) const OPERATIONS: [OperationId; 6] = [
     OperationId::MessageRead,
     OperationId::MessageSend,
     OperationId::Inbox,
@@ -84,6 +84,8 @@ pub struct Gateway {
     /// What this gateway is telling the members of each space about itself. Held while a delegate
     /// is announced and registered, so that no list without it goes out in between.
     pub(crate) declarations: crate::inventory::Declarations,
+    /// The issuer whose tokens `/mcp` takes, where the operator named one.
+    pub(crate) oauth: Option<crate::oauth::OAuth>,
     /// Wakes the upkeep when the members have something new to be told.
     pub(crate) changed: tokio::sync::Notify,
 }
@@ -126,6 +128,7 @@ impl Gateway {
             observer,
             declarations: Default::default(),
             changed: Default::default(),
+            oauth: None,
             links: Default::default(),
         };
         Ok(gateway)
@@ -185,7 +188,7 @@ impl Gateway {
                 _=shutdown.cancelled()=>break,
                 Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                 accepted=listener.accept(),if tasks.len()<MAX_CONNECTIONS=>{
-                    let (socket,_)=match accepted {
+                    let (socket,peer)=match accepted {
                         Ok(value)=>value,
                         Err(error) if net::retryable_accept(&error) => {
                             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -197,7 +200,7 @@ impl Gateway {
                     let acceptor=tokio_rustls::TlsAcceptor::from(config);let gateway=self.clone();
                     tasks.spawn(async move {
                         let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(socket)).await else{return;};
-                        let service=hyper::service::service_fn(move|request|gateway.clone().respond(request));
+                        let service=hyper::service::service_fn(move|request|gateway.clone().respond(request,peer.ip()));
                         let mut builder=hyper::server::conn::http1::Builder::new();
                         builder.timer(TokioTimer::new()).header_read_timeout(Duration::from_secs(10)).max_headers(64);
                         let _=builder.serve_connection(TokioIo::new(tls),service).await;
@@ -211,8 +214,9 @@ impl Gateway {
     async fn respond(
         self: Arc<Self>,
         request: Request<Incoming>,
+        peer: std::net::IpAddr,
     ) -> std::result::Result<Response<Body>, Infallible> {
-        let response = self.handle(request).await.unwrap_or_else(|e| {
+        let response = self.handle(request, peer).await.unwrap_or_else(|e| {
             json_response(
                 if matches!(e.outcome, Outcome::PolicyDenied | Outcome::SignatureInvalid)
                     && e.reason != "credential-in-url"
@@ -226,7 +230,11 @@ impl Gateway {
         });
         Ok(secure(response))
     }
-    async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Result<Response<Body>> {
+    async fn handle(
+        self: Arc<Self>,
+        request: Request<Incoming>,
+        peer: std::net::IpAddr,
+    ) -> Result<Response<Body>> {
         let (parts, body) = request.into_parts();
         if parts.uri.to_string().len() > 2048 {
             return Err(Outcome::Malformed.into());
@@ -260,45 +268,39 @@ impl Gateway {
             text.push_str("\nGateway API: POST /v1/operations/message.read with {\"message\": <MessageRef>}; POST /v1/operations/message.send with space, thread, text and idempotency_key. Claim and return work with /v1/operations/claim and /v1/operations/result. Poll /v1/operations/inbox, stream /v1/operations/inbox.watch, or use MCP at /mcp. Pass next_cursor back unchanged with the same filters, even on empty pages. A `withheld.` prefix means some mail awaits permission. Renewed mail can arrive after newer mail. Obtain a scoped credential from the operator; put it only in Authorization: Bearer. See /openapi.json for exact JSON schemas. R0 receives no content. No gateway delegate is woken. External tools remain X0.\n");
             text.push_str("\nFor a granted handle, use MCP secret_use or POST /v1/operations/secret.use. Keep the same credential, request ID and arguments on retry. A new ID can repeat an action. Treat outcome-unknown as possibly completed and ask the operator to reconcile it. A policy denial on replay says nothing about the earlier action.\n");
             text.push_str(&format!("\nOperator: {}. Infrastructure: {}. The gateway operator holds the secret values used for delegates. The gateway operator, your fetch/model services and their logs can read responses. These services are outside Ratatoskr's control.\n",self.declaration.operator,self.declaration.infrastructure));
+            text.push_str("\nA bearer credential proves nothing about who sends it: whoever holds a copy is that delegate until it expires or the operator revokes it. A delegate that signs its requests with its own key proves it with each one.\n");
+            // The same words are Markdown, for a client that asks for it.
+            let markdown = parts
+                .headers
+                .get_all(http::header::ACCEPT)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .any(|value| value.contains("text/markdown"));
             return Ok(response(
                 200,
-                "text/plain; charset=utf-8",
+                if markdown {
+                    "text/markdown; charset=utf-8"
+                } else {
+                    "text/plain; charset=utf-8"
+                },
                 text.into_bytes(),
             ));
         }
         if parts.method == Method::GET && path.starts_with("/classification/") {
-            let assistant = match path.trim_start_matches("/classification/") {
-                "grokbot" => crate::classification::Assistant::Grokbot,
-                "muse" => crate::classification::Assistant::Muse,
-                "dots" => crate::classification::Assistant::Dots,
-                _ => return Err(Outcome::NotFound.into()),
-            };
+            let name = path.trim_start_matches("/classification/");
+            let assistant = crate::classification::Assistant::ALL
+                .into_iter()
+                .find(|assistant| assistant.name() == name)
+                .ok_or(Outcome::NotFound)?;
             let record = self.auth.classification(assistant).await?;
+            let now = self.clock.now();
             return Ok(json_response(
                 200,
-                serde_json::json!({"classification":record,"display":{"wake":record.wake.display(),"enforcement":record.enforcement.display(),"reach":record.reach.display()},"construction_floor":record.floor()}),
+                serde_json::json!({"classification":record,"display":{"wake":record.wake.display(now),"enforcement":record.enforcement.display(now),"reach":record.reach.display(now)},"delegates_permitted":record.permits_delegate(now),"construction_floor":record.floor()}),
             ));
         }
         if parts.method == Method::GET && path == "/openapi.json" {
-            let mut api = api::openapi();
-            api["info"]["title"] = serde_json::json!("Ratatoskr gateway");
-            api["info"]["x-evidence"] =
-                serde_json::json!(rtk_sdk::services::env::evidence_reference());
-            api["info"]["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
-            api["info"]["description"] = serde_json::json!(
-                "HTTPS gateway. Encryption ends at its declared operator. Every operation requires a scoped delegate credential; unsupported reach operations return unsupported-for-reach-class."
-            );
-            api["servers"] = serde_json::json!([{"url":self.origin}]);
-            api["security"] = serde_json::json!([{"delegate":[]}]);
-            api["components"]["securitySchemes"] = serde_json::json!({"delegate":{"type":"http","scheme":"bearer","bearerFormat":"Biscuit"}});
-            if let Some(paths) = api["paths"].as_object_mut() {
-                for item in paths.values_mut() {
-                    if let Some(post) = item["post"].as_object_mut() {
-                        post.remove("x-rtk-peer-credentials-required");
-                    }
-                }
-            }
-            return Ok(json_response(200, api));
+            return Ok(json_response(200, crate::contract::document(&self.origin)));
         }
         if parts.method == Method::GET && path == "/.well-known/agent-card.json" {
             return Ok(json_response(
@@ -306,15 +308,40 @@ impl Gateway {
                 serde_json::json!({"name":"Ratatoskr gateway","description":"Declared plaintext A2A recipient; delegated request/result operations, no authority from prose.","url":format!("{}/a2a",self.origin),"evidence":rtk_sdk::services::env::evidence_reference(),"version":env!("CARGO_PKG_VERSION"),"protocolVersion":"0.3.0","capabilities":{"streaming":false},"securitySchemes":{"delegate":{"type":"http","scheme":"bearer"}},"security":[{"delegate":[]}],"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"request-result","name":"Delegated requests and results","description":"Explicit Ratatoskr operations under caller authority","tags":["communication"]}],"operator":self.declaration.operator,"infrastructure":self.declaration.infrastructure}),
             ));
         }
+        if parts.method == Method::GET
+            && matches!(path, crate::oauth::METADATA | crate::oauth::ROOT_METADATA)
+            && let Some(oauth) = &self.oauth
+        {
+            return Ok(json_response(200, oauth.metadata()));
+        }
         if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
             return self
-                .serve_l3(path, &parts.method, &parts.headers, body)
+                .serve_l3(path, &parts.method, &parts.headers, body, peer)
                 .await;
         }
         if parts.method != Method::POST {
             return Ok(response(404, "text/plain", b"Not found.\n".to_vec()));
         }
-        let permit = self.auth.admit(&parts.headers).await?;
+        let mut headers = parts.headers;
+        let mut scopes = None;
+        let permit = match self.auth.admit(&headers).await {
+            Ok(permit) => permit,
+            // Not one of this gateway's own credentials, so it can be an OAuth token.
+            Err(error) if path == "/mcp" && error.outcome != Outcome::Overloaded => {
+                let Some(oauth) = &self.oauth else {
+                    return Err(error);
+                };
+                match oauth.sign_in(&headers, self.clock.now()).await {
+                    Ok(client) => {
+                        headers = client.headers;
+                        scopes = Some(client.scopes);
+                    }
+                    Err(status) => return Ok(oauth_refusal(oauth, status, None)),
+                }
+                self.auth.admit(&headers).await?
+            }
+            Err(error) => return Err(error),
+        };
         let bytes = read_body(body).await?;
         let mut authenticated = self
             .auth
@@ -327,11 +354,12 @@ impl Gateway {
                 )
                 .parse()
                 .map_err(|_| Error::from(Outcome::Malformed))?,
-                parts.headers.clone(),
+                headers,
                 Zeroizing::new(bytes.to_vec()),
             )
             .await?;
         authenticated._permit = Some(permit);
+        authenticated.scopes = scopes;
         if path == "/mcp" {
             return self.mcp(authenticated, &bytes).await;
         }
@@ -344,10 +372,13 @@ impl Gateway {
         let id: OperationId = name
             .parse()
             .map_err(|_| Error::from(Outcome::UnsupportedForReachClass))?;
-        let request = id
-            .spec()
-            .decode_request(&bytes)
-            .map_err(|e| Error::from(e.outcome()))?;
+        if !offers(id) {
+            return Err(Error::new(
+                Outcome::UnsupportedForReachClass,
+                "this gateway does not serve that operation. /openapi.json lists those it does",
+            ));
+        }
+        let request = decode(id, &bytes)?;
         if let api::Request::InboxWatch(args) = request {
             return self.stream(authenticated, args).await;
         }
@@ -604,6 +635,7 @@ impl Gateway {
                 if args.wake != WakeLevel::None
                     || !args.targets.is_empty()
                     || args.capability_ref.is_some()
+                    || args.budget_claim.is_some()
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -864,6 +896,7 @@ impl Gateway {
                 || tokio::time::Instant::now() >= deadline
             {
                 return Ok(dto::InboxPage {
+                    admission_notice: None,
                     messages,
                     next_cursor: Some(self.auth.save_inbox(auth, &args, cursor).await?),
                 });
@@ -961,7 +994,13 @@ impl Gateway {
                 }
                 let tools: Vec<_> = api::mcp_tools()
                     .into_iter()
-                    .filter(|tool| offered.contains(&tool.name))
+                    .filter(|tool| {
+                        offered.contains(&tool.name)
+                            && auth
+                                .scopes
+                                .as_ref()
+                                .is_none_or(|scopes| scopes.contains(&tool.name))
+                    })
                     .collect();
                 serde_json::json!({"tools":tools})
             }
@@ -969,14 +1008,26 @@ impl Gateway {
                 let name = message["params"]["name"]
                     .as_str()
                     .ok_or(Outcome::Malformed)?;
-                let spec = api::operation_for_tool(name).map_err(|e| Error::from(e.outcome()))?;
+                let spec = api::operation_for_tool(name).map_err(|e| {
+                    Error::new(
+                        e.outcome(),
+                        "no such tool. tools/list names those there are",
+                    )
+                })?;
+                if let (Some(oauth), Some(scopes)) = (&self.oauth, &auth.scopes)
+                    && !scopes.contains(name)
+                {
+                    return Ok(oauth_refusal(oauth, StatusCode::FORBIDDEN, Some(name)));
+                }
                 let arguments = serde_json::to_vec(&message["params"]["arguments"])
                     .map_err(|_| Error::from(Outcome::Malformed))?;
-                let request = spec
-                    .decode_request(&arguments)
-                    .map_err(|e| Error::from(e.outcome()))?;
-                let result =
-                    operation_response(request.operation(), self.execute(&auth, request).await);
+                let result = operation_response(
+                    spec.id,
+                    match decode(spec.id, &arguments) {
+                        Ok(request) => self.execute(&auth, request).await,
+                        Err(error) => Err(error),
+                    },
+                );
                 serde_json::json!({"isError":result["reply"]["status"]=="reported","content":[{"type":"text","text":result.to_string()}],"structuredContent":result})
             }
             _ => {
@@ -1057,6 +1108,53 @@ pub(crate) async fn read_at_most(body: Incoming, limit: usize) -> Result<Bytes> 
         .map_err(|_| Error::from(Outcome::TimedOut))?
         .map_err(|_| Error::from(Outcome::Malformed))?
         .to_bytes())
+}
+/// Everything a delegate can ask of this gateway over HTTP.
+pub(crate) fn offered() -> impl Iterator<Item = OperationId> {
+    OPERATIONS
+        .into_iter()
+        .chain([OperationId::SecretUse, OperationId::InboxWatch])
+}
+fn offers(id: OperationId) -> bool {
+    offered().any(|offered| offered == id)
+}
+/// The answer to an OAuth client whose token does not do here.
+fn oauth_refusal(
+    oauth: &crate::oauth::OAuth,
+    status: StatusCode,
+    needed: Option<&str>,
+) -> Response<Body> {
+    let (outcome, reason) = match status {
+        StatusCode::SERVICE_UNAVAILABLE => (
+            Outcome::TargetUnavailable,
+            "the token could not be checked, or this client has no delegate here now. Try again later",
+        ),
+        StatusCode::FORBIDDEN => (
+            Outcome::PolicyDenied,
+            "the token does not cover this. Ask its issuer for the scope named in WWW-Authenticate",
+        ),
+        _ => (
+            Outcome::PolicyDenied,
+            "sign in at the issuer named in the resource metadata, or send a delegate credential of this gateway",
+        ),
+    };
+    let mut refused = json_response(
+        status.as_u16(),
+        serde_json::json!({"outcome": outcome, "reason": reason}),
+    );
+    if status != StatusCode::SERVICE_UNAVAILABLE {
+        refused.headers_mut().insert(
+            http::header::WWW_AUTHENTICATE,
+            oauth.challenge(status, needed),
+        );
+    }
+    refused
+}
+/// A delegate's arguments, or which of them is wrong and what this operation takes.
+fn decode(id: OperationId, arguments: &[u8]) -> Result<api::Request> {
+    id.spec()
+        .decode_request(arguments)
+        .map_err(|error| Error::new(error.outcome(), id.spec().argument_help(arguments)))
 }
 pub(crate) fn operation_response(
     id: OperationId,

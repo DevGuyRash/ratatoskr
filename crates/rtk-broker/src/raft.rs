@@ -13,6 +13,7 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, Scope};
 use rtk_types::{DurationMs, Generation, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -70,6 +71,8 @@ pub(crate) struct LeaseRequest {
     pub(crate) renew: Option<Generation>,
     pub(crate) now: Timestamp,
     pub(crate) ttl: DurationMs,
+    #[serde(default)]
+    pub(crate) expulsion: bool,
 }
 pub(crate) type LeaseReply = Result<rtk_store::SequencerLease, Outcome>;
 pub(crate) const MAX_BATCH: usize = 512;
@@ -183,11 +186,157 @@ impl Answer {
     }
 }
 
+/// The members this broker's configuration names.
+#[derive(Clone)]
+pub(crate) struct Members {
+    pub(crate) now: BTreeSet<BrokerId>,
+    /// Those that are gone for good. A member that lost its Raft state could vote twice in one
+    /// term, so it comes back only as another one, in the place of the one it was.
+    pub(crate) former: BTreeSet<BrokerId>,
+}
+
+impl Members {
+    fn names(&self, id: &BrokerId) -> bool {
+        self.now.contains(id) || self.former.contains(id)
+    }
+
+    /// Whether the configuration accounts for `membership`: it is the configured one, or an earlier
+    /// one with a member that is gone now. So a majority changes only to what the operators of
+    /// that majority configured.
+    fn explain(&self, membership: &openraft::Membership<NodeId, openraft::EmptyNode>) -> bool {
+        membership.get_joint_config().iter().all(|voters| {
+            let voters: BTreeSet<BrokerId> = voters.iter().copied().map(BrokerId::from).collect();
+            voters == self.now
+                || !voters.is_disjoint(&self.former) && voters.iter().all(|id| self.names(id))
+        }) && membership.learner_ids().all(|id| self.names(&id.into()))
+    }
+
+    fn reached(&self, membership: &openraft::Membership<NodeId, openraft::EmptyNode>) -> bool {
+        membership.get_joint_config().len() == 1
+            && membership
+                .voter_ids()
+                .map(BrokerId::from)
+                .eq(self.now.iter().copied())
+    }
+}
+
+/// Which members have had a Raft state, in the primary that they share.
+fn known_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("raft-members", &[])
+}
+
+pub(crate) async fn known(
+    primary: &impl rtk_store::JournalApplier,
+) -> BrokerResult<BTreeSet<BrokerId>> {
+    Ok(primary
+        .state(
+            rtk_store::JournalKind::Evidence,
+            Scope::Deployment,
+            known_key(),
+        )
+        .await?
+        .as_deref()
+        .map(crate::wire::decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+/// This member has its Raft state. Once the configured members are the `settled` ones, the others
+/// are forgotten.
+pub(crate) async fn remember(
+    primary: &impl rtk_store::JournalApplier,
+    holder: BrokerId,
+    settled: Option<&BTreeSet<BrokerId>>,
+) -> BrokerResult<()> {
+    use rtk_store::ApplyTxn;
+    let mut tx = primary
+        .begin_apply(rtk_store::JournalKind::Evidence, Scope::Deployment, None)
+        .await?;
+    let old: BTreeSet<BrokerId> = tx
+        .get(known_key())
+        .await?
+        .as_deref()
+        .map(crate::wire::decode)
+        .transpose()?
+        .unwrap_or_default();
+    let mut new = old.clone();
+    if let Some(settled) = settled {
+        new.retain(|id| settled.contains(id));
+    }
+    new.insert(holder);
+    if new != old {
+        tx.put(known_key(), crate::wire::encode(&new)?).await?;
+        tx.commit().await?;
+    }
+    Ok(())
+}
+
+/// Bring the group to the configured members whenever this one leads it: whoever is new learns the
+/// state first, and then the majority of the old members and that of the new ones agree.
+async fn replace_members(raft: openraft::Raft<TypeConfig>, members: Members) {
+    /// How many entries a new member may still be behind when it gets its vote.
+    const BEHIND: u64 = 64;
+    let goal: BTreeSet<NodeId> = members.now.iter().copied().map(NodeId::from).collect();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let metrics = raft.metrics().borrow().clone();
+        let membership = metrics.membership_config.membership();
+        if metrics.state != openraft::ServerState::Leader
+            || membership.get_joint_config().is_empty()
+        {
+            continue;
+        }
+        if members.reached(membership) {
+            return;
+        }
+        let nodes: BTreeSet<NodeId> = membership.nodes().map(|(id, _)| *id).collect();
+        let voters: BTreeSet<NodeId> = membership.voter_ids().collect();
+        let changed = async {
+            if let Some(new) = goal.difference(&nodes).next() {
+                return raft
+                    .add_learner(*new, openraft::EmptyNode {}, false)
+                    .await
+                    .map(|_| ());
+            }
+            let last = metrics.last_log_index.unwrap_or(0);
+            let ready = goal.difference(&voters).all(|id| {
+                metrics
+                    .replication
+                    .as_ref()
+                    .and_then(|all| all.get(id))
+                    .and_then(|log| *log)
+                    .is_some_and(|log| log.index.saturating_add(BEHIND) >= last)
+            });
+            if ready {
+                raft.change_membership(goal.clone(), false).await?;
+                note!(
+                    Change,
+                    Step::Broker,
+                    "the majority gave the places of former members to others",
+                    from = voters.len(),
+                    to = goal.len()
+                );
+            }
+            Ok(())
+        };
+        // Without a majority the change waits in the log, and a later round finds what became of it.
+        if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), changed).await {
+            note!(
+                Warn,
+                Step::Broker,
+                "the cluster's members did not change yet; tried again next round",
+                goal = goal.len(),
+                development_detail = rtk_env::log::causes(&error)
+            );
+        }
+    }
+}
+
 pub(crate) struct Coordinator {
     pub(crate) storage: crate::raft_store::Storage,
     raft: openraft::Raft<TypeConfig>,
     id: NodeId,
-    members: BTreeSet<BrokerId>,
+    members: Members,
     federation: Weak<Federation>,
     ttl: DurationMs,
     admission: tokio::sync::Semaphore,
@@ -205,7 +354,8 @@ impl Coordinator {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         holder: BrokerId,
-        members: BTreeSet<BrokerId>,
+        members: Members,
+        known: &BTreeSet<BrokerId>,
         path: std::path::PathBuf,
         ttl: DurationMs,
         federation: &Arc<Federation>,
@@ -213,9 +363,9 @@ impl Coordinator {
         tracker: tokio_util::task::TaskTracker,
         cancel: tokio_util::sync::CancellationToken,
     ) -> BrokerResult<Self> {
-        if members.len() < 3
-            || members.len() > 9
-            || !members.contains(&holder)
+        if members.now.len() < 3
+            || members.now.len() > 9
+            || !members.now.contains(&holder)
             || ttl.as_millis() < 1_500
         {
             return Err(BrokerError::Config("Raft needs 3 to 9 pinned members including this broker and a lease TTL of at least 1500 ms".into()));
@@ -238,9 +388,23 @@ impl Coordinator {
         }
         .validate()
         .map_err(|_| BrokerError::Config("invalid Raft configuration".into()))?;
-        let storage = crate::raft_store::Storage::open(path, compute)
+        let lost = known.contains(&holder);
+        let unexplained = !known.iter().all(|id| members.names(id));
+        let storage = crate::raft_store::Storage::open(path, compute, !lost && !unexplained)
             .await
-            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?
+            .ok_or_else(|| {
+                BrokerError::Config(if lost {
+                    "this member of the cluster lost its Raft state, and with it what it had voted for. \
+                     Put its latest state back at `path` of [lease]. If that is gone, this member \
+                     needs a new identity: see \"A member that lost its Raft state\" in the broker's README"
+                        .into()
+                } else {
+                    "this member is new to a cluster that had others. Name those that are gone under \
+                     `former` of [lease], on every member"
+                        .into()
+                })
+            })?;
         let id = NodeId::from(holder);
         let raft = openraft::Raft::new(
             id,
@@ -257,25 +421,22 @@ impl Coordinator {
         tracker.spawn(async move {
             cancelled.cancelled().await;
             if let Err(error) = shutdown.shutdown().await {
-                tracing::warn!(%error, "Raft coordinator shutdown failed");
+                note!(
+                    Warn,
+                    Step::Broker,
+                    "Raft coordinator shutdown failed",
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
-        let recorded: BTreeSet<BrokerId> = raft
-            .metrics()
-            .borrow()
-            .membership_config
-            .membership()
-            .voter_ids()
-            .map(BrokerId::from)
-            .collect();
-        if !recorded.is_empty() && recorded != members {
+        if !members.explain(raft.metrics().borrow().membership_config.membership()) {
             return Err(BrokerError::Config(
-                "configured Raft members differ from the durable membership".into(),
+                "configured Raft members differ from the durable membership. A member that is gone for good is named under `former` of [lease]".into(),
             ));
         }
         // Only the agreed first member bootstraps. All subsequent starts recover the persisted
         // vote/log and membership instead of inventing a new cluster.
-        if members.first() == Some(&holder) {
+        if members.former.is_empty() && members.now.first() == Some(&holder) {
             let initialized = raft
                 .is_initialized()
                 .await
@@ -283,16 +444,41 @@ impl Coordinator {
             match initialized {
                 Ok(false) => {
                     let voters: BTreeSet<NodeId> =
-                        members.iter().copied().map(NodeId::from).collect();
-                    if raft.initialize(voters).await.is_err() {
+                        members.now.iter().copied().map(NodeId::from).collect();
+                    let count = voters.len();
+                    if let Err(error) = raft.initialize(voters).await {
+                        note!(
+                            Error,
+                            Step::Broker,
+                            "the cluster was not started by its first member",
+                            members = count,
+                            outcome = Outcome::TargetUnavailable,
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                         return Err(BrokerError::refused(Outcome::TargetUnavailable));
                     }
+                    note!(
+                        Info,
+                        Step::Broker,
+                        "the cluster was started by its first member",
+                        members = count
+                    );
                 }
                 Ok(true) => {}
                 Err(error) => {
                     return Err(error);
                 }
             }
+        }
+        if !members.former.is_empty() {
+            let change = replace_members(raft.clone(), members.clone());
+            let cancelled = stop.0.clone();
+            tracker.spawn(async move {
+                tokio::select! {
+                    () = change => {}
+                    () = cancelled.cancelled() => {}
+                }
+            });
         }
         Ok(Self {
             storage,
@@ -304,6 +490,13 @@ impl Coordinator {
             admission: tokio::sync::Semaphore::new(64),
             _stop: stop,
         })
+    }
+
+    /// The configured members, when the group's durable state has the same.
+    pub(crate) fn settled(&self) -> Option<&BTreeSet<BrokerId>> {
+        self.members
+            .reached(self.raft.metrics().borrow().membership_config.membership())
+            .then_some(&self.members.now)
     }
 
     pub(crate) async fn write(
@@ -326,18 +519,29 @@ impl Coordinator {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let count = requests.len();
-        let _permit = self
-            .admission
-            .try_acquire()
-            .map_err(|_| BrokerError::refused(Outcome::Overloaded))?;
+        let _permit = self.admission.try_acquire().map_err(|_| {
+            note!(
+                Refused,
+                Step::Broker,
+                "too many lease writes at once",
+                requests = count,
+                outcome = Outcome::Overloaded
+            );
+            BrokerError::refused(Outcome::Overloaded)
+        })?;
         let deadline = Duration::from_millis(self.ttl.as_millis() / 3);
+        let started = tokio::time::Instant::now();
         tokio::time::timeout(deadline, async {
-            let leader = self
-                .raft
-                .metrics()
-                .borrow()
-                .current_leader
-                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            let leader = self.raft.metrics().borrow().current_leader.ok_or_else(|| {
+                note!(
+                    Refused,
+                    Step::Broker,
+                    "lease write has no cluster leader to go to",
+                    requests = count,
+                    outcome = Outcome::Fenced
+                );
+                BrokerError::refused(Outcome::Fenced)
+            })?;
             let result = if leader == self.id {
                 self.local_write(requests).await
             } else {
@@ -359,14 +563,25 @@ impl Coordinator {
             Ok(replies)
         })
         .await
-        .map_err(|_| BrokerError::refused(Outcome::Fenced))?
+        .map_err(|_| {
+            note!(
+                Wait,
+                Step::Broker,
+                "lease write not agreed in time",
+                limit = deadline,
+                elapsed = started.elapsed(),
+                requests = count,
+                outcome = Outcome::Fenced
+            );
+            BrokerError::refused(Outcome::Fenced)
+        })?
     }
 
     async fn local_write(&self, requests: Vec<LeaseRequest>) -> BatchReply {
         if !requests_bounded(&requests)
-            || requests
-                .iter()
-                .any(|request| !self.members.contains(&request.holder) || request.ttl != self.ttl)
+            || requests.iter().any(|request| {
+                !self.members.now.contains(&request.holder) || request.ttl != self.ttl
+            })
         {
             return Err(Outcome::PolicyDenied);
         }
@@ -386,29 +601,34 @@ impl Coordinator {
     }
 
     pub(crate) async fn rpc(&self, peer: BrokerId, rpc: Rpc) -> Option<Answer> {
-        if !self.members.contains(&peer)
+        if !self.members.now.contains(&peer)
             || !rpc.bounded()
             || rtk_env::failpoint!("raft.rpc").is_err()
         {
             return None;
         }
-        let membership_matches =
-            |membership: &openraft::Membership<NodeId, openraft::EmptyNode>| {
-                membership
-                    .voter_ids()
-                    .map(BrokerId::from)
-                    .collect::<BTreeSet<_>>()
-                    == self.members
-            };
         match &rpc {
             Rpc::Append(request) if request.entries.iter().any(|entry| {
-                matches!(&entry.payload, openraft::EntryPayload::Membership(membership) if !membership_matches(membership))
-            }) => return None,
-            Rpc::Snapshot(request) if !membership_matches(request.meta.last_membership.membership()) => return None,
+                matches!(&entry.payload, openraft::EntryPayload::Membership(membership) if !self.members.explain(membership))
+            }) => {
+                note!(Refused, Step::Broker, "a cluster member sent a membership that differs from the configured one", entries = request.entries.len());
+                return None;
+            }
+            Rpc::Snapshot(request) if !self.members.explain(request.meta.last_membership.membership()) => {
+                note!(Refused, Step::Broker, "a cluster member sent a snapshot whose membership differs from the configured one", offset = request.offset);
+                return None;
+            }
             _ => {}
         }
         match rpc {
-            Rpc::Append(request) => Some(Answer::Appended(self.raft.append_entries(request).await)),
+            Rpc::Append(request) => {
+                if request.entries.len() > MAX_APPEND_ENTRIES / 2
+                    && rtk_env::failpoint!("raft.large_append").is_err()
+                {
+                    return None;
+                }
+                Some(Answer::Appended(self.raft.append_entries(request).await))
+            }
             Rpc::Vote(request) => Some(Answer::Voted(self.raft.vote(request).await)),
             Rpc::Snapshot(request) => {
                 let end = request.offset.checked_add(request.data.len() as u64)?;
@@ -482,7 +702,22 @@ impl RaftNetwork<TypeConfig> for Network {
         AppendEntriesResponse<NodeId>,
         RPCError<NodeId, openraft::EmptyNode, RaftError<NodeId>>,
     > {
-        match self.call(Rpc::Append(rpc), options).await {
+        // OpenRaft cancels the whole call after one heartbeat even during
+        // catch-up. Before then ask it to retry a smaller prefix of the
+        // same range. Only a positive reply can advance replication.
+        let count = rpc.entries.len();
+        let soft = options.soft_ttl();
+        let call = self.call(Rpc::Append(rpc), options);
+        let reply = if count > 1 {
+            tokio::time::timeout(soft, call).await.map_err(|_| {
+                RPCError::PayloadTooLarge(openraft::error::PayloadTooLarge::new_entries_hint(
+                    (count / 2) as u64,
+                ))
+            })?
+        } else {
+            call.await
+        };
+        match reply {
             Some(Answer::Appended(result)) => {
                 result.map_err(|error| RPCError::RemoteError(RemoteError::new(self.target, error)))
             }

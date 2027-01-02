@@ -60,6 +60,7 @@ impl Custody {
             mode: BudgetMode::Partitioned,
             count: Some(LIMIT),
             carry: None,
+            grown: None,
             slices: vec![SliceGrant {
                 id: slices[0],
                 custodian: owners[0],
@@ -91,7 +92,7 @@ impl Custody {
     }
 }
 
-impl World {
+impl<B: PrimaryFixture> World<B> {
     pub(super) fn issue_handle(&mut self, actor: usize) -> Result<(), Error> {
         let c = &mut self.custody;
         if actor == 1 {
@@ -208,6 +209,7 @@ impl World {
             now: self.clock.now(),
             expires: Timestamp::from_millis(3_600_000),
             ext_key: key,
+            fence: None,
         };
         let c = &mut self.custody;
         let actor = c.actor;
@@ -243,7 +245,7 @@ impl World {
                 None if request.method == http::Method::GET
                     && request.path == "/v1/orders/ord-7" =>
                 {
-                    r#"{"id":"ord-7","status":"paid","total_cents":4200,"request_id":"fixture"}"#
+                    r#"{"id":"ord-7","status":"paid","total_cents":4200,"items":["sku-1"],"request_id":"fixture"}"#
                 }
                 Some(k)
                     if operation.effect == EffectClass::E2
@@ -275,7 +277,7 @@ impl World {
             if key.is_some() {
                 output == serde_json::json!({"applied":true})
             } else {
-                output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200})
+                output == serde_json::json!({"id":"ord-7","status":"paid","total_cents":4200,"items":["sku-1"]})
             },
         );
         self.capture_bytes("bound-http-projection", projection);

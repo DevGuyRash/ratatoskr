@@ -149,17 +149,17 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
 }
 
 async fn space_with_message(world: &World, text: &str) -> (SpaceId, MessageRef) {
-    space_with_message_of(world, SpaceTemplate::Team, text).await
+    space_with_message_of(world, world.pki.template(SpaceTemplate::Team), text).await
 }
 
 async fn space_with_message_of(
     world: &World,
-    template: SpaceTemplate,
+    template: rtk_policy::TemplateDocument,
     text: &str,
 ) -> (SpaceId, MessageRef) {
     let endpoint = &world.alice.endpoint;
     let space = endpoint
-        .create_space(world.pki.template(template), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     endpoint.publish_space(&world.client, space).await.unwrap();
@@ -409,7 +409,21 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     assert_eq!(again.link, prepared.link);
     assert_eq!(again.request, prepared.request);
 
+    assert!(
+        endpoint
+            .committed_link_declaration(prepared.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let created = world.client.create_link(prepared.link).await.unwrap();
+    let local = endpoint
+        .committed_link_declaration(prepared.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.link, prepared.link);
+    assert_eq!(local.expiry, created.summary.declaration.expiry);
     assert_eq!(created.summary.declaration.link, prepared.link);
     assert_eq!(created.summary.state, State::Live);
     assert!(created.summary.public_url.contains("/l/"));
@@ -490,6 +504,21 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     assert_eq!(inventory.exported.live.get("sealed link"), None);
     assert_eq!(inventory.exported.revoked.get("sealed link"), Some(&1));
     assert!(inventory.exported.render().contains("1 revoked link"));
+    let report = endpoint
+        .explain_metadata(rtk_explain::explain::Target::Disclosure(
+            created.summary.declaration.ledger,
+        ))
+        .await
+        .unwrap();
+    let Some(rtk_explain::explain::Item::Disclosure(detail)) = report.detail() else {
+        panic!("expected a disclosure")
+    };
+    assert!(detail.revoked_at.is_some());
+    #[cfg(feature = "surface")]
+    {
+        let read = serde_json::to_value(endpoint.message_view(message).await.unwrap()).unwrap();
+        assert!(read["disclosures"]["declared"][0]["revoked_at"].is_number());
+    }
     let info = world
         .client
         .link_get(space, prepared.link, world.origin())
@@ -529,8 +558,43 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     let content = world.open(&made, &boxed, None).await.unwrap();
     assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     assert_eq!(world.state(&made).await, State::Consumed);
+    let observations = async || {
+        world
+            .alice
+            .endpoint
+            .message_disclosures(made.message)
+            .await
+            .unwrap()
+    };
+    let answer = observations().await;
+    assert_eq!(answer.observed_by_broker.len(), 1);
+    assert!(answer.summary().contains("broker saw a redemption request"));
+    assert!(answer.summary().contains(&made.prepared.link.to_string()));
+    #[cfg(feature = "surface")]
+    {
+        let read = serde_json::to_value(
+            world
+                .alice
+                .endpoint
+                .message_view(made.message)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read["disclosures"]["observed_by_broker"][0]
+                .as_str()
+                .unwrap()
+                .contains("redemption")
+        );
+    }
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
+    assert_eq!(world.state(&made).await, State::Consumed);
+    assert_eq!(
+        observations().await.observed_by_broker,
+        answer.observed_by_broker
+    );
     shutdown(world).await;
 }
 
@@ -733,6 +797,22 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         .await;
         slot.into_inner().unwrap().unwrap()
     };
+    let preview = endpoint
+        .preflight_link_inputs(
+            space,
+            input.messages.clone(),
+            rtk_policy::LinkRequest {
+                level: LinkLevel::L1,
+                expiry: Some(input.expiry),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        preview.author_allows,
+        "one withheld message cannot veto the other"
+    );
     assert_eq!(prepared.declaration.skipped, vec![withheld]);
     let created = world.client.create_link(prepared.link).await.unwrap();
     let made = Made {
@@ -756,6 +836,45 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         "the snapshot says what it skipped"
     );
     assert_eq!(made.created.summary.declaration.skipped, vec![withheld]);
+    shutdown(world).await;
+}
+
+/// PC-60: a link would show such a message as often as somebody opens it. One that only ends at a
+/// time is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_message_whose_views_are_counted() {
+    use rtk_types::BurnTrigger::{AfterDuration, AfterNReads, ViewOnce};
+    let world = world().await;
+    let (space, _) = space_with_message(&world, "beside a counted one").await;
+    let endpoint = &world.alice.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let day = DurationMs::from_days(1);
+    for (trigger, refused) in [
+        (AfterDuration { after: day }, false),
+        (ViewOnce, true),
+        (AfterNReads { n: 2 }, true),
+    ] {
+        let text = rtk_proto::TextPayload {
+            text: "counted or not".into(),
+            supersedes: None,
+        };
+        let mut compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let sent = endpoint.send(compose).await.unwrap();
+        world.client.wait_accepted(sent, WAIT).await.unwrap();
+        let message = endpoint.sent_ref(sent).await.unwrap();
+        let input = view(space, vec![message], LinkLevel::L1, &world);
+        let prepared = endpoint.prepare_link(input, world.origin(), None).await;
+        assert_eq!(
+            prepared.err().map(|error| error.outcome()),
+            refused.then_some(Outcome::PolicyDenied),
+            "{trigger:?}"
+        );
+    }
     shutdown(world).await;
 }
 
@@ -787,6 +906,113 @@ async fn a_snapshot_takes_no_control() {
 /// The rights ceiling (§13.5): no link can grant `invite`, and every link expires within its
 /// level's maximum (§13.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_openpgp_certifier_is_required_on_an_existing_invitation() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (who, client) = {
+        let member = Member::enroll(&world.pki, 741, PrincipalKind::Human).await;
+        let client = session(&world, &member).await;
+        (member, client)
+    };
+    common::introduce(&world.alice, &who).await;
+    let endpoint = &world.alice.endpoint;
+    let mut policy = endpoint.managed_policy(space).await.unwrap().policy;
+    policy.admission_certifier =
+        Some(include_str!("../../rtk-identity/tests/fixtures/openpgp.asc").into());
+    let (outbox, next) = endpoint
+        .change_space_policy(
+            space,
+            endpoint.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(policy),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == next
+    })
+    .await;
+    let invitation = endpoint.invite(space, who.principal).await.unwrap();
+    assert!(
+        invitation
+            .statement
+            .policy
+            .policy
+            .admission_certifier
+            .is_some()
+    );
+    // The member has a valid device and KT evidence but no third-party certification.
+    let result = match who.endpoint.consider_invitation(invitation).await {
+        Ok(rtk_sdk::JoinDecision::Held { .. }) => {
+            who.endpoint
+                .accept_from_airlock(space, common::confirm_airlock(&who, space).await)
+                .await
+        }
+        answer => answer,
+    };
+    assert!(matches!(
+        result.unwrap_err().outcome(),
+        Outcome::NotAdmitted | Outcome::CapabilityAbsent
+    ));
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_can_disable_one_level_and_tighten_the_age_of_old_sources() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "earlier").await;
+    let endpoint = &world.alice.endpoint;
+    let latest_delivery = endpoint.now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut policy = endpoint.managed_policy(space).await.unwrap().policy;
+    policy.disabled_link_levels.insert(LinkLevel::L2);
+    let hour = DurationMs::from_hours(1);
+    let (outbox, next) = endpoint
+        .change_space_policy(
+            space,
+            endpoint.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(policy),
+                retention: Some(
+                    rtk_types::RetentionClass::new(DurationMs::ZERO, Some(hour)).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == next
+    })
+    .await;
+    let blocked = view(space, vec![message], LinkLevel::L2, &world);
+    assert_eq!(
+        endpoint
+            .prepare_link(
+                blocked,
+                world.origin(),
+                Some(zeroize::Zeroizing::new(b"factor".to_vec()))
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let allowed = view(space, vec![message], LinkLevel::L1, &world);
+    let planned = endpoint
+        .prepare_link(allowed, world.origin(), None)
+        .await
+        .unwrap();
+    assert!(planned.declaration.expiry <= latest_delivery.saturating_add(hour));
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_cannot_grant_a_ceiling_right_and_cannot_outlive_its_level() {
     let world = world().await;
     let (space, message) = space_with_message(&world, "x").await;
@@ -810,6 +1036,45 @@ async fn a_link_cannot_grant_a_ceiling_right_and_cannot_outlive_its_level() {
         "{:?}",
         error.outcome()
     );
+    shutdown(world).await;
+}
+
+/// A snapshot is not served past the end of a file one of its messages carries (§13.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_ends_with_the_first_file_it_names() {
+    let world = world().await;
+    let (space, _) = space_with_message(&world, "without a file").await;
+    let endpoint = &world.alice.endpoint;
+    let info = endpoint.space_info(space).await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "with a file for an hour".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let end = world.pki.now().saturating_add(DurationMs::from_hours(1));
+    let file = endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"numbers".to_vec()),
+            "numbers.txt".into(),
+            "text/plain".into(),
+            7,
+            &world.client,
+        )
+        .await
+        .unwrap();
+    compose.attachments.push(file.expire_at(end).unwrap());
+    let sent = endpoint.send(compose).await.unwrap();
+    world.client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = endpoint.sent_ref(sent).await.unwrap();
+    let input = view(space, vec![message], LinkLevel::L1, &world);
+    assert!(input.expiry > end);
+    let prepared = endpoint.prepare_link(input, world.origin(), None).await;
+    assert_eq!(prepared.unwrap().declaration.expiry, end);
     shutdown(world).await;
 }
 
@@ -949,6 +1214,7 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
         rights: Default::default(),
         paste: false,
         drop: Some(DropSpec {
+            offer: None,
             uses,
             secret_receiver: None,
         }),
@@ -1133,6 +1399,60 @@ async fn an_active_box_is_polled_even_after_thirty_two_unrelated_spaces() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_member_screens_the_drop_box_it_offered() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (agent, client) = second_member(&world, space, 837).await;
+    let mut input = drop_input(space, LinkLevel::L1, 2, &world);
+    let offer = agent
+        .endpoint
+        .offer_drop_box(
+            space,
+            world.alice.principal,
+            input.level,
+            input.expiry,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut changed = offer.clone();
+    changed.statement.receiver.principal = world.alice.principal;
+    input.drop.as_mut().unwrap().offer = Some(changed);
+    assert!(
+        world
+            .alice
+            .endpoint
+            .prepare_link(input.clone(), world.origin(), None)
+            .await
+            .is_err()
+    );
+    input.drop.as_mut().unwrap().offer = Some(offer);
+    let boxed = made_drop(&world, input, None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    assert_eq!(descriptor.receiver.principal, agent.principal);
+    let bearer = descriptor.credential.expose_for_redemption();
+    let deposit = descriptor.seal_external(b"screened by agent").unwrap();
+    let drive = async {
+        loop {
+            client.drive_deposits().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let reply = tokio::select! {
+        reply=world.post_only(boxed.link,Some(bearer.as_str()),deposit.ciphertext)=>reply,
+        ()=drive=>unreachable!(),
+    };
+    assert_eq!(reply.status, 200);
+    common::eventually(&world.alice.endpoint, || async {
+        world.externals(space).await == 1
+    })
+    .await;
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_drop_box_screens_a_strangers_deposit_into_the_room_as_external() {
     let world = world().await;
     let space = bare_space(&world).await;
@@ -1312,6 +1632,13 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
         bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
     })
     .await;
+    assert!(
+        bob.endpoint
+            .committed_link_declaration(boxed.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // A member who neither made the link nor holds its right cannot end it.
     assert_eq!(
         bob_client
@@ -1349,6 +1676,26 @@ async fn grant_l3(world: &World, space: SpaceId) {
         .await
         .unwrap();
     world.client.wait_accepted(update, WAIT).await.unwrap();
+}
+
+async fn confirm_gateway(world: &World, link: rtk_types::LinkId) {
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = world.client.create_link(link).await
+    else {
+        panic!("L3 creation must ask before disclosing");
+    };
+    let endpoint = &world.alice.endpoint;
+    let text = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        text.contains("https://gateway.example") && text.contains("Sources"),
+        "{text}"
+    );
+    assert!(endpoint.gateway_handoff(link).await.is_err());
+    let confirmation = common::confirmed(&world.alice, proposal).await;
+    let outbox = endpoint
+        .approve_with_ceremony(proposal, confirmation)
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
 }
 
 fn independent_gateway(principal: rtk_types::PrincipalId) -> rtk_sdk::links::NamedGateway {
@@ -1395,6 +1742,7 @@ async fn an_l3_link_is_created_for_its_gateway_to_import_and_ends_when_revoked()
     })
     .await;
     let prepared = prepared.into_inner().unwrap().unwrap();
+    confirm_gateway(&world, prepared.link).await;
     let created = world.client.create_link(prepared.link).await.unwrap();
     assert_eq!(created.summary.state, State::Live);
     let handoff = endpoint.gateway_handoff(prepared.link).await.unwrap();
@@ -1497,6 +1845,7 @@ async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its
     };
     let mut input = drop_input(space, LinkLevel::L1, 2, &world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses: 2,
         secret_receiver: Some(receiver),
     });
@@ -1669,6 +2018,7 @@ fn forged(
     )
     .unwrap();
     rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+        home: None,
         deposit,
         authorization,
         introduction: Default::default(),
@@ -1807,6 +2157,7 @@ async fn a_depositor_whose_introduction_proves_nothing_is_refused_for_good() {
     let key = rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY).unwrap();
     let authorization = deposit.authorize(&certificate, &key.unwrap()).unwrap();
     let body = rtk_codec::to_vec(&rtk_links::deposits::SecretDepositSubmission {
+        home: None,
         deposit,
         authorization,
         introduction: rtk_codec::to_vec(&card).unwrap().into(),
@@ -1898,7 +2249,7 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
     // A sealed space its creator may export from; a gateway the host runs may serve it once
     // the host already reads something of it.
     let (space, message) =
-        space_with_message_of(&world, SpaceTemplate::Paste, "through our own gateway").await;
+        space_with_message_of(&world, world.pki.unlisted(), "through our own gateway").await;
     let (bob, bob_client) = second_member(&world, space, 314).await;
     grant_l3(&world, space).await;
     // A gateway the host runs is a host-readable export, which the creator needs the right for.
@@ -1911,6 +2262,8 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
         "request:root",
         "space:admin",
         "link:create:L3",
+        "approval:sign",
+        "approval:verify",
     ];
     let update = world
         .alice
@@ -1956,6 +2309,7 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
     })
     .await;
     let link = prepared.into_inner().unwrap().unwrap().link;
+    confirm_gateway(&world, link).await;
     world.client.create_link(link).await.unwrap();
     common::eventually(&bob.endpoint, || async {
         counts_link(&bob.endpoint, space, link).await
@@ -1974,48 +2328,85 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
 /// box (§12.2), and no longer once he is taken out of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_lets_a_member_create_links() {
-    let world = world().await;
+    let mut world = world().await;
     let space = bare_space(&world).await;
     let (bob, bob_client) = second_member(&world, space, 316).await;
     let input = drop_input(space, LinkLevel::L1, 2, &world);
-    let prepare = || {
-        bob.endpoint
-            .prepare_link(input.clone(), world.origin(), None)
-    };
-    assert_eq!(
-        prepare().await.unwrap_err().outcome(),
-        Outcome::PolicyDenied
-    );
-    let write = async |expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
-        let id = world
-            .alice
-            .endpoint
-            .write_role(
-                space,
-                rtk_sdk::RoleWrite {
-                    role: "publishers".into(),
-                    expected: rtk_types::Generation(expected),
-                    rights: ["link:create:L1", "declassify", "request:root"]
-                        .into_iter()
-                        .map(|right| rtk_policy::Right::new(right).unwrap())
-                        .collect(),
-                    constraints: Default::default(),
-                    holders: holders.iter().copied().collect(),
-                    parents: Vec::new(),
-                    expires: None,
-                    reason: "they publish for us".into(),
-                    stop: Default::default(),
-                },
-                mutation,
-            )
-            .await
-            .unwrap();
-        world.client.wait_accepted(id, WAIT).await.unwrap()
-    };
-    write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    let refused = bob
+        .endpoint
+        .prepare_link(input.clone(), world.origin(), None);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let write =
+        async |world: &World, expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
+            let id = world
+                .alice
+                .endpoint
+                .write_role(
+                    space,
+                    rtk_sdk::RoleWrite {
+                        role: "publishers".into(),
+                        expected: rtk_types::Generation(expected),
+                        rights: ["link:create:L1", "declassify", "request:root"]
+                            .into_iter()
+                            .map(|right| rtk_policy::Right::new(right).unwrap())
+                            .collect(),
+                        constraints: Default::default(),
+                        holders: holders.iter().copied().collect(),
+                        parents: Vec::new(),
+                        expires: None,
+                        reason: "they publish for us".into(),
+                        stop: Default::default(),
+                    },
+                    mutation,
+                )
+                .await
+                .unwrap();
+            world.client.wait_accepted(id, WAIT).await.unwrap()
+        };
+    // Somebody else's link is not his to end.
+    let hers = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let refused = bob_client.revoke_link(space, hers.link).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotFound);
+
+    let given = write(&world, 0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    for reader in [&bob.endpoint, &world.alice.endpoint] {
+        common::eventually(reader, || async {
+            reader.space_info(space).await.unwrap().cursor >= given
+        })
+        .await;
+    }
+    // Whoever gave the role stopped before the broker was told, and has only just come back: he is
+    // told that this is what is missing, and nothing is made.
+    let early = bob
+        .endpoint
+        .prepare_link(input.clone(), world.origin(), None);
+    let early = early.await.unwrap();
+    world.client.stop().await.unwrap();
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let untold = bob_client
+        .create_link(early.link)
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(untold.outcome(), Outcome::PolicyInputStale);
+    assert!(matches!(untold, rtk_sdk::SdkError::LinkRightUntold));
+    let listed = world.client.link_inventory(space).await.unwrap();
+    assert!(listed.contains_key(&hers.link) && !listed.contains_key(&early.link));
+    // The next look of any administrator's session makes up for it, and the same request goes through.
+    common::eventually(&world.alice.endpoint, || async {
+        world.client.align_rights().await;
+        bob_client.create_link(early.link).await.is_ok()
+    })
+    .await;
     let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
+    assert_eq!(boxed.link, early.link);
     assert!(world.fetch(&boxed.url, false).await.is_ok());
-    let taken_back = write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    // The same right ends another member's link of that level (§13.8).
+    bob_client.revoke_link(space, hers.link).await.unwrap();
+    let listed = world.client.link_inventory(space).await.unwrap();
+    assert!(!listed.contains_key(&hers.link) && listed.contains_key(&boxed.link));
+    let taken_back = write(&world, 1, &[], rtk_sdk::RoleMutation::Edit).await;
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= taken_back
     })
@@ -2160,6 +2551,7 @@ async fn secret_box(world: &World, space: SpaceId, uses: u32) -> (Dropbox, age::
     let custodian = age::x25519::Identity::generate().to_public();
     let mut input = drop_input(space, LinkLevel::L1, uses, world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses,
         secret_receiver: Some(rtk_links::machine::DropReceiver {
             principal: world.alice.principal,
@@ -2529,6 +2921,7 @@ async fn a_removed_creator_gives_its_deposits_up() {
     let custodian = age::x25519::Identity::generate().to_public();
     let mut input = drop_input(space, LinkLevel::L1, 5, &world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses: 5,
         secret_receiver: Some(rtk_links::machine::DropReceiver {
             principal: bob.principal,
@@ -3950,7 +4343,7 @@ async fn waiting_for_a_first_policy_is_not_a_queued_handle() {
     let endpoint = &world.alice.endpoint;
     // A local space whose publication has not reached the broker.
     let space = endpoint
-        .create_space(world.pki.template(SpaceTemplate::Paste), SpaceKind::Group)
+        .create_space(world.pki.unlisted(), SpaceKind::Group)
         .await
         .unwrap();
     let result = tokio::time::timeout(
@@ -3972,7 +4365,7 @@ async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key
     for moment in 0..16 {
         let world = world().await;
         let endpoint = &world.alice.endpoint;
-        let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+        let space = bare_space_from(&world, world.pki.unlisted()).await;
         let mut changes = endpoint.changes();
         let upkeep = async {
             // Each step of the making changes something, and then something else falls in between.
@@ -4006,7 +4399,7 @@ async fn a_handle_made_during_the_upkeep_of_the_admission_key_names_the_only_key
 async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_and_never_a_box() {
     let world = world().await;
     // A handle exists only while its space is unlisted or listed (§13.9).
-    let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+    let space = bare_space_from(&world, world.pki.unlisted()).await;
     let endpoint = &world.alice.endpoint;
     // The first handle of a space publishes its admission key (§13.9); a second finds it.
     world.client.ensure_admission_key(space).await.unwrap();
@@ -4107,7 +4500,7 @@ async fn an_l0_handle_serves_instructions_and_the_admission_key_to_every_reader_
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_own_outcome() {
     let world = world().await;
-    let space = bare_space_of(&world, SpaceTemplate::Paste).await;
+    let space = bare_space_from(&world, world.pki.unlisted()).await;
     let endpoint = &world.alice.endpoint;
     let receiver = endpoint.publish_admission_receiver(space).await.unwrap();
     world.client.wait_accepted(receiver, WAIT).await.unwrap();
@@ -4128,6 +4521,7 @@ async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_ow
     let mut post_on_a_handle = handle_input(space, &world);
     post_on_a_handle.verb = rtk_links::LinkVerb::Post;
     post_on_a_handle.drop = Some(DropSpec {
+        offer: None,
         uses: 1,
         secret_receiver: None,
     });
@@ -4251,6 +4645,7 @@ mod shortener {
                 now: self.now,
                 expires,
                 ext_key: Some(permit.ext_key),
+                fence: Some(permit.claim_generation),
             };
             let Plan::Http(plan) = Adapter.plan(&input).map_err(|_| CallResult::NotSent)? else {
                 panic!("a closed HTTP plan");
@@ -4719,6 +5114,113 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
+    /// §13.5–§13.7. The first lookup goes through the shortener, and the
+    /// first post goes straight to the canonical box at the broker.
+    #[test]
+    fn a_new_member_posts_to_a_named_secret_box_through_its_short_name() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, first_deposit);
+    }
+
+    async fn first_deposit() {
+        let shop = Shop::start().await;
+        let world = &shop.world;
+        let (receiver, client) = second_member(world, shop.space, 843).await;
+        let key = age::x25519::Identity::generate();
+        let mut input = drop_input(shop.space, LinkLevel::L1, 2, world);
+        input.shortener = shop.input(LinkLevel::L1).shortener;
+        let offer = receiver
+            .endpoint
+            .offer_drop_box(
+                shop.space,
+                world.alice.principal,
+                input.level,
+                input.expiry,
+                2,
+                Some(key.to_public().to_string()),
+            )
+            .await
+            .unwrap();
+        input.drop.as_mut().unwrap().offer = Some(offer);
+        let created = shop.created(input).await;
+        let link = created.summary.declaration.link;
+        shop.fake.set_version("4.5.0");
+        let short = world
+            .client
+            .shorten_link(link, &shop.custody(false, false))
+            .await
+            .unwrap();
+        let share = rtk_sdk::links::short_share_url(
+            &short,
+            &LinkCredential::parse(&created.credential.unwrap()).unwrap(),
+        )
+        .unwrap();
+        let poster = Member::enroll(&world.pki, 844, PrincipalKind::Human).await;
+        common::introduce(&poster, &receiver).await;
+        common::introduce(&poster, &world.alice).await;
+        let posting = session(world, &poster).await;
+        common::join(&world.pki, &world.alice, &world.client, &poster, shop.space).await;
+        common::eventually(&poster.endpoint, || async {
+            poster
+                .endpoint
+                .space_inventories(shop.space)
+                .await
+                .unwrap()
+                .shorteners
+                .get(&link)
+                == Some(&shop.fake.url())
+        })
+        .await;
+        let network = loopback_network(
+            &world.ca,
+            world.pki.clock.clone(),
+            &[world.port, common::port_of(&shop.fake.url())],
+        );
+        assert!(
+            poster
+                .endpoint
+                .known_drop_box(link)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let info = poster
+            .endpoint
+            .open_drop_box(&share, None, &network)
+            .await
+            .unwrap();
+        assert_eq!(info.receiver.principal, receiver.principal);
+        assert!(info.receiver.secret);
+        assert_eq!(info.origin, world.origin());
+        let sealed = age::encrypt(&key.to_public(), b"first deposit").unwrap();
+        let deposit = poster.endpoint.post_deposit(link, sealed.clone(), &network);
+        let receive = async {
+            loop {
+                for item in client.secret_deposits().await.unwrap() {
+                    assert_eq!(item.task.deposit.ciphertext, sealed);
+                    assert_eq!(item.certificate.principal, poster.principal);
+                    client
+                        .take_secret_deposit(
+                            item,
+                            "token".into(),
+                            rtk_types::ProposalId::from_bytes([6; 16]),
+                        )
+                        .await
+                        .unwrap();
+                }
+                client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            result = deposit => assert_eq!(result.unwrap().statement.space, shop.space),
+            () = receive => unreachable!(),
+            () = tokio::time::sleep(WAIT) => panic!("deposit did not reach the named custodian"),
+        }
+        posting.stop().await.ok();
+        client.stop().await.ok();
+        shutdown(shop.world).await;
+    }
+
     #[test]
     fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
         rtk_testkit::shortener::run_shortener(rtk_env::STACK, revocation);
@@ -4736,6 +5238,19 @@ mod shortener {
             created.summary.declaration.shortener.as_deref(),
             Some(shop.fake.url().as_str())
         );
+        let inventory = alice
+            .space_inventories(created.summary.declaration.space)
+            .await
+            .unwrap();
+        let reduction = inventory
+            .combinations
+            .reductions
+            .iter()
+            .find(|r| r.id.as_str() == "LR-15")
+            .unwrap();
+        assert!(reduction.description.contains("shortener"));
+        assert!(!reduction.description.contains("consent"));
+        assert_eq!(inventory.shorteners.get(&link), Some(&shop.fake.url()));
         let line = created.summary.declaration.shortener_disclosure().unwrap();
         assert!(
             line.contains(&shop.fake.url()) && line.contains("click metadata"),
@@ -4781,6 +5296,13 @@ mod shortener {
         assert!(fragment.starts_with("v1."));
         // A holder opens the shortened URL natively: one GET to the shortener resolves it, the
         // fragment stays on the holder's device, and the broker serves the box.
+        let ports = [shop.world.port, common::port_of(&shop.fake.url())];
+        let network = loopback_network(&shop.world.ca, shop.world.pki.clock.clone(), &ports);
+        let opened = alice
+            .open_snapshot(&share, None, false, &network)
+            .await
+            .unwrap();
+        assert_eq!(opened.messages.len(), 1);
         let boxed = shop.open(&share).await.unwrap();
         assert!(boxed.starts_with(b"age-encryption.org"));
         // What the shortener holds is the long URL without a fragment, and the lifetime and
@@ -5061,5 +5583,248 @@ async fn a_reissued_principal_waits_even_under_an_open_admission_rule() {
     );
     alice.invite(space, member.principal).await.unwrap();
     client.close().await;
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_snapshot_ends_at_the_confirmed_limit_on_its_old_source() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "earlier").await;
+    let endpoint = &world.alice.endpoint;
+    let sent = endpoint.message_facts(message).await.unwrap().at;
+    let before = endpoint.space_info(space).await.unwrap().policy_generation;
+    let after = DurationMs::from_hours(1);
+    let trigger = rtk_types::BurnTrigger::AfterDuration { after };
+    let (id, generation) = endpoint
+        .change_space_policy(
+            space,
+            before,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([trigger]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == generation
+    })
+    .await;
+    assert_eq!(
+        endpoint
+            .message_facts(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers(),
+        &[trigger]
+    );
+    assert_eq!(
+        endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers
+            .triggers(),
+        &[trigger]
+    );
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .contains(&message)
+    );
+    let made = made_over(
+        &world,
+        space,
+        message,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    assert_eq!(made.prepared.declaration.expiry, sent.saturating_add(after));
+    shutdown(world).await;
+}
+
+/// §13.9. Exercise the generators together. A counter can be unique yet still
+/// predict the next name, so check variation across both halves of every kind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn identifiers_are_distinct_and_not_counters_across_kinds() {
+    use rtk_crypto::Rng;
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous = None;
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+    for _ in 0..8 {
+        let space = bare_space(&world).await;
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let locator = endpoint.create_space_locator(space).await.unwrap();
+        let key = rtk_sdk::parse_locator(&locator).unwrap().key_id;
+        let link = endpoint
+            .prepare_link(
+                drop_input(space, LinkLevel::L1, 1, &world),
+                world.origin(),
+                None,
+            )
+            .await
+            .unwrap()
+            .link;
+        let principal = endpoint
+            .issue_enrollment_ticket(
+                recipient.public_key(),
+                PrincipalKind::Agent,
+                rtk_types::KeyCustody::PrincipalHeld,
+                None,
+            )
+            .await
+            .unwrap()
+            .ticket
+            .principal
+            .unwrap();
+        let mut nonce = [0; 32];
+        (&mut rtk_crypto::OsRng as &mut dyn Rng).fill_bytes(&mut nonce);
+        let secret = rtk_proto::secret_handle_id(world.alice.principal, &nonce).unwrap();
+        let ids = [
+            *space.as_bytes(),
+            *thread.as_bytes(),
+            key.0,
+            *link.as_bytes(),
+            *principal.as_bytes(),
+            *secret.as_bytes(),
+        ];
+        for id in ids {
+            assert_ne!(id, [0; 16]);
+            assert!(seen.insert(id));
+        }
+        if let Some(last) = previous.replace(ids) {
+            for (a, b) in last.into_iter().zip(ids) {
+                assert_ne!(a[..8], b[..8]);
+                assert_ne!(a[8..], b[8..]);
+            }
+        }
+    }
+    shutdown(world).await;
+}
+
+/// §§6.9, 13.5, 13.8. One approval cannot disclose the handoff when
+/// two people must agree. The gateway posts to the receiver that offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_gateway_drop_waits_for_both_approvers() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let ep = &world.alice.endpoint;
+    let receiver = Member::enroll(&world.pki, 847, PrincipalKind::Human).await;
+    let client = session(&world, &receiver).await;
+    common::introduce(&world.alice, &receiver).await;
+    common::join(&world.pki, &world.alice, &world.client, &receiver, space).await;
+    grant_l3(&world, space).await;
+    let given = give_role(&world, space, &receiver, &["approval:sign"]).await;
+    align(&world, space, given).await;
+    let generation = ep.space_info(space).await.unwrap().policy_generation;
+    let (id, _) = ep
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                approval_threshold: Some(2),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    client.read_through(space, WAIT).await.unwrap();
+    let mut input = drop_input(space, LinkLevel::L3, 2, &world);
+    let offered = receiver
+        .endpoint
+        .offer_drop_box(
+            space,
+            world.alice.principal,
+            input.level,
+            input.expiry,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+    input.drop.as_mut().unwrap().offer = Some(offered);
+    let gateway = independent_gateway(receiver.principal);
+    let prepared = ep
+        .prepare_gateway_link(input, world.origin(), gateway)
+        .await
+        .unwrap();
+    let link = prepared.link;
+    confirm_gateway(&world, link).await;
+    let waiting = world.client.create_link(link).await.err().unwrap();
+    assert_eq!(waiting.outcome(), Outcome::DurablyQueued);
+    assert!(ep.gateway_handoff(link).await.is_err());
+    client.read_through(space, WAIT).await.unwrap();
+    let mut asks = receiver.endpoint.approval_asks(space).await.unwrap();
+    assert_eq!(asks.len(), 1);
+    let until = world.pki.now().saturating_add(DurationMs::from_mins(5));
+    let approval = receiver
+        .endpoint
+        .approve(
+            asks.remove(0).request,
+            rtk_proto::ApprovalDecision::Approve,
+            until,
+        )
+        .await;
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = approval else {
+        panic!("second human approval required")
+    };
+    let signed = common::confirmed(&receiver, proposal).await;
+    let id = receiver
+        .endpoint
+        .approve_with_ceremony(proposal, signed)
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
+    world.client.read_through(space, WAIT).await.unwrap();
+    let created = world.client.create_link(link).await.unwrap();
+    assert_eq!(created.summary.state, State::Live);
+    let handoff = ep.gateway_handoff(link).await.unwrap();
+    assert_eq!(handoff.creation.statement.record.declaration().link, link);
+    #[cfg(feature = "gateway")]
+    {
+        client.synchronize_evidence(space).await.unwrap();
+        let imported = client
+            .import_gateway_link(handoff.creation, handoff.authorization)
+            .await
+            .unwrap();
+        let d = imported.declaration();
+        let deposit = rtk_links::dropbox::Deposit::seal_external(d, b"via gateway").unwrap();
+        assert_eq!(deposit.receiver, receiver.principal);
+        let claim = rtk_links::gateway::PostRequest {
+            request: rtk_types::RequestId::from_bytes([42; 16]),
+            link,
+            space,
+            deposit_digest: deposit.digest().unwrap(),
+            expiry: d.expiry,
+            ip: rtk_links::machine::IpClass::Public,
+        };
+        let drive = async {
+            loop {
+                client.drive_deposits().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            permit = client.gateway_post(claim, deposit) => assert_eq!(permit.unwrap().statement.redemption,1),
+            () = drive => unreachable!(),
+            () = tokio::time::sleep(WAIT) => panic!("gateway post did not land"),
+        }
+        common::eventually(ep, || async { world.externals(space).await == 1 }).await;
+    }
+    client.stop().await.ok();
     shutdown(world).await;
 }

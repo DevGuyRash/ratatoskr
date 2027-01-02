@@ -81,6 +81,7 @@ pub(super) async fn dispatch(
                     recovery_code: None,
                     admission: None,
                     handover: None,
+                    handover_next: None,
                     note,
                 },
             )
@@ -119,9 +120,7 @@ pub(super) async fn dispatch(
             let (committed, spaces) =
                 crate::identity_authority::revoke(&runtime, &context.state_dir, input.device)
                     .await?;
-            let follows = (spaces > 0).then(|| {
-                format!("The device is removed from your identity and can no longer connect. It is still listed in {spaces} of your spaces, and this daemon goes on taking it out there by itself. Until then `rtk space get` names it under `leaving`.")
-            });
+            let follows = crate::identity_authority::still_leaving(&spaces);
             let left: Vec<_> = follows.into_iter().chain(left).collect();
             match left.as_slice() {
                 [] => crate::api::completed(operation, committed),
@@ -158,22 +157,7 @@ pub(super) async fn dispatch(
                         rtk_sdk::MonitorState::Contradicted => SelfMonitorState::Contradicted,
                     },
                     at: status.at,
-                    alerts: status
-                        .alerts
-                        .iter()
-                        .map(|alert| {
-                            Ok(rtk_api::dto::IdentityAlert {
-                                id: rtk_sdk::alert_id(alert).map_err(domain)?,
-                                device: match alert {
-                                    rtk_kt::MonitorAlert::UnexpectedDevice(device) => {
-                                        Some(device.device)
-                                    }
-                                    _ => None,
-                                },
-                                description: rtk_sdk::describe_alert(alert),
-                            })
-                        })
-                        .collect::<Result<_>>()?,
+                    alerts: alerts(&status)?,
                 },
             )
         }
@@ -216,6 +200,34 @@ pub(super) async fn dispatch(
         }
         _ => Err(Error::malformed("device operation mismatch")),
     }
+}
+
+/// What monitoring found under this principal's name and nobody here did or accepted.
+pub(super) fn alerts(
+    status: &rtk_sdk::TransparencyStatus,
+) -> Result<Vec<rtk_api::dto::IdentityAlert>> {
+    let found = status.alerts.iter().map(|alert| {
+        Ok(rtk_api::dto::IdentityAlert {
+            id: rtk_sdk::alert_id(alert).map_err(domain)?,
+            device: match alert {
+                rtk_kt::MonitorAlert::UnexpectedDevice(device) => Some(device.device),
+                _ => None,
+            },
+            description: rtk_sdk::describe_alert(alert),
+        })
+    });
+    let forks = status
+        .forks
+        .iter()
+        .filter(|fork| fork.selected.is_none())
+        .map(|fork| {
+            Ok(rtk_api::dto::IdentityAlert {
+                id: fork.id().map_err(domain)?,
+                device: None,
+                description: fork.description(),
+            })
+        });
+    found.chain(forks).collect()
 }
 
 fn view(

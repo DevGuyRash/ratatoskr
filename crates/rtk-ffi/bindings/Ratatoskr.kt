@@ -153,4 +153,3 @@ class Client private constructor(private var handle: Long) : AutoCloseable {
         handle = 0
     }
 }
-

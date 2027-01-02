@@ -6,7 +6,7 @@ use axum::Router;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, task::JoinSet};
+use tokio::task::JoinSet;
 use tokio_rustls::rustls;
 use tokio_util::sync::CancellationToken;
 
@@ -120,18 +120,30 @@ impl Callers {
 
 /// Serve `router` until `cancel`. `tls` gives the configuration each connection is accepted with.
 pub(crate) async fn serve(
-    listener: TcpListener,
+    listener: rtk_ipc::Listening,
     tls: impl Fn() -> Arc<rustls::ServerConfig>,
     router: Router,
     cancel: CancellationToken,
 ) -> Result<()> {
+    // Cover upgrades, framework rejections and unknown routes as well as successful replies.
+    let router = router.layer(axum::middleware::map_response(
+        |mut response: axum::response::Response| async move {
+            rtk_net::tls::insert_hsts(response.headers_mut());
+            response
+        },
+    ));
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Network,
+        "HTTPS listener applies strict transport security to every route"
+    );
     let mut tasks = JoinSet::new();
     let result = loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break Ok(()),
             Some(result) = tasks.join_next(), if !tasks.is_empty() => { if result.is_err() { break Err(Error::refused(Outcome::Failed, "HTTPS connection task")); } },
-            accepted = listener.accept(), if tasks.len() < CONNECTIONS => {
+            accepted = listener.socket.accept(), if tasks.len() < CONNECTIONS => {
                 let (stream, peer) = match accepted { Ok(value) => value, Err(error) => break Err(error.into()) };
                 let tls = tokio_rustls::TlsAcceptor::from(tls()); let router = router.clone().layer(axum::Extension(Caller(peer.ip()))); let cancel = cancel.clone();
                 tasks.spawn(async move {

@@ -9,7 +9,7 @@ use crate::{Custodian, Error, Result};
 use rtk_secrets::policy::Destination;
 use rtk_types::Outcome;
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 #[derive(Clone)]
@@ -142,7 +142,7 @@ fn proof(
         server_signature,
     ))
 }
-async fn message(connection: &mut rtk_net::Connection) -> Result<(u8, Zeroizing<Vec<u8>>)> {
+async fn message(connection: &mut (impl AsyncRead + Unpin)) -> Result<(u8, Zeroizing<Vec<u8>>)> {
     let tag = connection.read_u8().await.map_err(|_| auth_error())?;
     let len = connection.read_u32().await.map_err(|_| auth_error())? as usize;
     if !(4..=16384).contains(&len) {
@@ -156,7 +156,7 @@ async fn message(connection: &mut rtk_net::Connection) -> Result<(u8, Zeroizing<
     Ok((tag, body))
 }
 async fn auth_message(
-    connection: &mut rtk_net::Connection,
+    connection: &mut (impl AsyncRead + Unpin),
     expected: u32,
 ) -> Result<Zeroizing<Vec<u8>>> {
     let (tag, body) = message(connection).await?;
@@ -265,5 +265,39 @@ impl Custodian {
             }
         }
         Err(auth_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// §22.8: the server speaks before it has proved anything. A message is taken whole or
+        /// refused, and never beyond its limit.
+        #[test]
+        fn a_servers_message_is_taken_whole_or_refused(
+            tag in any::<u8>(),
+            length in prop_oneof![0_u32..64, 16_380_u32..16_390, any::<u32>()],
+            body in prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..64),
+                Just(vec![0; 16_390]),
+            ],
+        ) {
+            let sent = [&[tag][..], &length.to_be_bytes(), &body].concat();
+            let read = futures::executor::block_on(message(&mut &sent[..]));
+            let whole = (4..=16_384).contains(&length) && body.len() >= length as usize - 4;
+            prop_assert_eq!(read.is_ok(), whole);
+            if let Ok((read_tag, content)) = read {
+                prop_assert_eq!(read_tag, tag);
+                prop_assert_eq!(&content[..], &body[..length as usize - 4]);
+            }
+            let asked = futures::executor::block_on(auth_message(&mut &sent[..], 11));
+            prop_assert_eq!(
+                asked.is_ok(),
+                whole && tag == b'R' && length >= 8 && body[..4] == 11_u32.to_be_bytes()
+            );
+        }
     }
 }

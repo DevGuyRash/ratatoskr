@@ -28,6 +28,7 @@ impl ApiExecutor for Inbox {
             Request::InboxWatch(_) | Request::Inbox(_) => completed(
                 request.operation(),
                 InboxPage {
+                    admission_notice: None,
                     messages: Vec::new(),
                     next_cursor: Some(self.changes.borrow().to_string()),
                 },
@@ -371,8 +372,60 @@ async fn loopback_requires_token_numeric_host_and_exact_origin() {
             request.as_bytes(),
         )
         .await;
+        assert!(response.starts_with(b"HTTP/1.1 428"));
+        let ack = if origin.starts_with("https:") {
+            "host-trusting"
+        } else {
+            "local-bundle"
+        };
+        let notice = String::from_utf8(response).unwrap();
+        assert!(
+            notice.contains(ack) && notice.contains(&origin) && notice.contains("sealed content")
+        );
+        let request = request.replacen(
+            "Content-Type:",
+            &format!("RTK-Browser-Notice: {ack}\r\nContent-Type:"),
+            1,
+        );
+        let response = raw(
+            tokio::net::TcpStream::connect(address).await.unwrap(),
+            request.as_bytes(),
+        )
+        .await;
         assert!(response.starts_with(b"HTTP/1.1 200"));
+        // Without this a browser keeps the answer from the page.
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(head.contains(&format!("access-control-allow-origin: {origin}\r\n")));
     }
+    // What a browser asks before it sends the token: only a listed origin hears that it may.
+    for (origin, status) in [
+        ("https://hosted.example", "204"),
+        ("https://evil.example", "405"),
+    ] {
+        let request = format!(
+            "OPTIONS /v1/operations/inbox HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nConnection: close\r\n\r\n"
+        );
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let answer = String::from_utf8(raw(stream, request.as_bytes()).await)
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(
+            answer.starts_with(&format!("http/1.1 {status}")),
+            "{answer}"
+        );
+        let allowed = status == "204";
+        assert_eq!(answer.contains("access-control-allow-origin"), allowed);
+        assert_eq!(
+            answer
+                .contains("access-control-allow-headers: authorization, content-type, accept\r\n"),
+            allowed
+        );
+    }
+    assert_eq!(
+        inbox.callers.lock().unwrap().len(),
+        2,
+        "a question reaches no operation"
+    );
     {
         let callers = inbox.callers.lock().unwrap();
         assert_eq!(

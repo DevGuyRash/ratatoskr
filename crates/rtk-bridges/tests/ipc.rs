@@ -60,9 +60,12 @@ impl rtk_bridges::transport::BoundUseAuthorizer for Gate {
                 revoked: vec![],
                 revocation_as_of: Timestamp::from_millis(1000),
                 grant: None,
+                confirmed: None,
             },
             content: Some(request.encode().unwrap().into()),
             register: None,
+            attempt: None,
+            taken_in: None,
         })
     }
 }
@@ -105,7 +108,13 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
         // Connection authentication is fresh even when the queued event is older than five minutes.
         let now = Timestamp::from_millis(2_000_000);
         let server = async {
-            for event_index in 0..if platform == "slack" { 3 } else { 1 } {
+            for event_index in 0..if platform == "slack" {
+                3
+            } else if platform.starts_with("matrix") {
+                2
+            } else {
+                1
+            } {
                 let mut stream = listener
                     .accept()
                     .await
@@ -140,11 +149,19 @@ async fn authenticated_polling_maps_platform_users_files_commands_and_matrix_gat
                     );
                 }
                 let body = match platform {
+                    "matrix" | "matrix-encrypted" if event_index == 0 => {
+                        let next = if platform == "matrix" {
+                            "cursor-1"
+                        } else {
+                            "cursor-2"
+                        };
+                        serde_json::json!({"next_batch":next,"active":["room"],"invited":[]})
+                    }
                     "matrix-encrypted" => {
-                        serde_json::json!({"next_batch":"cursor-2","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"}]}}}}})
+                        serde_json::json!({"chunk":[{"type":"m.room.encrypted"}]})
                     }
                     "matrix" => {
-                        serde_json::json!({"next_batch":"cursor-1","rooms":{"join":{"room":{"timeline":{"events":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]}}}}})
+                        serde_json::json!({"chunk":[{"type":"m.room.encrypted"},{"type":"m.room.message","content":{"url":"https://evil.test/file"}},{"event_id":"event-1","type":"m.room.message","sender":"human","origin_server_ts":1000000,"content":{"msgtype":"m.file","body":"note.txt","url":"mxc://matrix.example/asset","info":{"mimetype":"text/plain"}}}]})
                     }
                     "telegram" => {
                         serde_json::json!({"ok":true,"result":[{"update_id":4,"message":{"chat":{"id":-7},"migrate_to_chat_id":-77}},{"update_id":5,"message":{"message_id":1,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-77},"text":"renumbered"}},{"update_id":6,"message":{"from":{"id":8},"document":{}}},{"update_id":7,"message":{"message_id":3,"date":1000,"from":{"id":8,"is_bot":false},"chat":{"id":-99},"document":{"file_id":"file-1","file_name":"note.txt","mime_type":"text/plain"}}}]})
@@ -309,7 +326,10 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         types::{KeyDetails, Password},
     };
     use rtk_bridges::{
-        email::BoundEmailSigner, ingest::Ingest, store::BridgeStore, transport::CustodianPlatform,
+        email::BoundEmailSigner,
+        ingest::Ingest,
+        store::BridgeStore,
+        transport::{CustodianPlatform, MailboxRead},
     };
     let pki = sdk::system_pki();
     let member = sdk::Member::enroll(&pki, 9301, rtk_proto::PrincipalKind::Human).await;
@@ -482,7 +502,7 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
         let blobs = sdk::blobs::Blobs::start(&pki).await;
         let mut receipt = None;
         for uid in 1..=5 {
-            let event = transport
+            let MailboxRead::Mail(event) = transport
                 .receive_mail(
                     SecretHandleId::from_bytes([9; 16]),
                     "INBOX".into(),
@@ -492,7 +512,9 @@ async fn signed_mail_replayed_under_a_new_uid_has_one_sdk_receipt() {
                 )
                 .await
                 .unwrap()
-                .unwrap();
+            else {
+                panic!("a mail");
+            };
             assert_eq!(event.uid, uid);
             if uid >= 3 {
                 if uid == 5 {
@@ -565,7 +587,7 @@ struct MailJournal<'a>(rtk_bridges::registration::EndpointPublisher<'a>);
 #[cfg(feature = "openpgp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
-    use rtk_bridges::{registration::*, store::BridgeStore};
+    use rtk_bridges::{registration::*, store::BridgeStore, transport::MailboxRead};
     let pki = sdk::system_pki();
     let member = sdk::Member::enroll(&pki, 9401, rtk_proto::PrincipalKind::Human).await;
     let broker = pki.sqlite_broker();
@@ -694,7 +716,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         ],
     )
     .await;
-    let event = transport
+    let MailboxRead::Mail(event) = transport
         .receive_mail(
             SecretHandleId::from_bytes([9; 16]),
             "INBOX".into(),
@@ -704,7 +726,9 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("a mail");
+    };
     let event_id = "42/1".to_owned();
     assert_eq!(
         wrong_ingest
@@ -728,7 +752,7 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
             .unwrap()
             .is_none()
     );
-    let event = transport
+    let MailboxRead::Mail(event) = transport
         .receive_mail(
             SecretHandleId::from_bytes([9; 16]),
             "INBOX".into(),
@@ -738,7 +762,9 @@ async fn mail_blob_failure_seals_the_text_and_an_attachment_refusal() {
         )
         .await
         .unwrap()
-        .unwrap();
+    else {
+        panic!("a mail");
+    };
     let id = ingest
         .accept_mail(
             &member.endpoint,
@@ -783,9 +809,6 @@ impl rtk_sdk::BlobTransport for UnavailableMailBlobs {
         Err(Outcome::TargetUnavailable.into())
     }
     async fn get(&self, _: SpaceId, _: [u8; 32], _: u32) -> rtk_sdk::Result<Vec<u8>> {
-        Err(Outcome::TargetUnavailable.into())
-    }
-    async fn delete(&self, _: SpaceId, _: [u8; 32], _: MessageRef) -> rtk_sdk::Result<()> {
         Err(Outcome::TargetUnavailable.into())
     }
 }

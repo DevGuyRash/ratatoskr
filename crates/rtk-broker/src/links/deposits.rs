@@ -359,13 +359,52 @@ where
             deposits::LANDED => {
                 let q = super::verified::<DepositLanded>(request)?;
                 let store = self.member_store(shared, caller, q.space, &restore).await?;
+                // The receiver may have stopped after the old server sequenced
+                // the post. Only its actual entry inside that tenure can land.
+                let a = &q.annotation.statement;
+                let current = signer.key.verifying_key();
+                let sequencer = rtk_retention::integrity::annotation_key(
+                    a.seq,
+                    current,
+                    shared
+                        .audit
+                        .past
+                        .iter()
+                        .filter(|prior| {
+                            prior
+                                .authority
+                                .is_some_and(|head| head.scope == Scope::Space(q.space))
+                        })
+                        .map(|prior| (prior.through, prior.key)),
+                );
+                // Also where that server replaced its key. The entry below decides, not the key.
+                let sequencer = shared.journals.former.signer(sequencer, &q.annotation);
+                if sequencer != current {
+                    let row = shared
+                        .journals
+                        .primary
+                        .read_space_from(q.space, a.seq, 1)
+                        .await?
+                        .pop()
+                        .filter(|row| {
+                            row.space == q.space
+                                && row.seq == a.seq
+                                && row.generation == a.generation
+                        })
+                        .ok_or_else(BrokerError::not_found)?;
+                    let record = crate::wire::LogRecord::decode(&row.ciphertext)?;
+                    if record.digest()? != a.header_digest || record.accepted_at() != a.delivered_at
+                    {
+                        return Err(BrokerError::not_found());
+                    }
+                }
                 store
                     .land_deposit(
                         q.task,
                         &caller.certificate.statement,
                         &q.header,
                         q.annotation,
-                        signer,
+                        &sequencer,
                     )
                     .await
                     .map_err(refused)?;
@@ -440,7 +479,9 @@ where
             else {
                 return Ok(LinkAnswer::NotFound);
             };
-            let stands = depositor_stands(&shared, &submission.authorization).await?;
+            let stands =
+                depositor_stands(&shared, &submission.authorization, submission.home.as_ref())
+                    .await?;
             let posting = Posting {
                 deposit: submission.deposit,
                 authorization: Some(submission.authorization),
@@ -526,6 +567,7 @@ pub(super) fn told(answer: BrokerResult<LinkAnswer>) -> LinkAnswer {
 async fn depositor_stands<P, J>(
     shared: &Arc<Shared<P, J>>,
     authorization: &Signed<DepositorAuthorization>,
+    home: Option<&Signed<rtk_proto::endpoint_feeds::HomeCheck>>,
 ) -> BrokerResult<bool>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -534,6 +576,24 @@ where
     let DepositorAuthorization {
         depositor, device, ..
     } = authorization.statement;
+    if !shared.appointed.is_empty() {
+        let signed =
+            crate::succession::switch::listed(shared, home, shared.now()).is_some_and(|listed| {
+                let cert = &listed.certificate;
+                cert.principal == depositor
+                    && cert.device == device
+                    && authorization.verify(&cert.device_key).is_ok()
+            });
+        if !signed {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Broker,
+                "secret deposit lacks a current home directory signature",
+                principal = depositor
+            );
+        }
+        return Ok(signed && !shared.is_revoked(depositor, device).await?);
+    }
     crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let authorization = authorization.clone();

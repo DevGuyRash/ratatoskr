@@ -8,6 +8,8 @@ use common::*;
 mod gateway_use;
 #[path = "support/group.rs"]
 mod group;
+#[path = "support/issuer.rs"]
+mod issuer;
 #[path = "support/link_fixture.rs"]
 mod link_fixture;
 #[path = "support/remote.rs"]
@@ -621,6 +623,14 @@ async fn scenario(mut env: Env) {
         .signing_key(rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
+    // No role holds the right to make web links until it is given (§13.8).
+    let web = [rtk_policy::Right::new("link:create:L3").unwrap()];
+    let given = member
+        .endpoint
+        .extend_authority(&client, space, member.principal, web.into())
+        .await
+        .unwrap();
+    client.wait_accepted(given, WAIT).await.unwrap();
     let mut created_links = Vec::new();
     for (n, mode) in [
         (88, rtk_links::RetrievalMode::Repeatable),
@@ -769,8 +779,29 @@ async fn scenario(mut env: Env) {
         }],
         release_trust: None,
         examinations: Vec::new(),
+        oauth: None,
     };
     private(&path("bearer.token"), &bearer_token.0);
+    let issuer = issuer::start(
+        state.path(),
+        &origin,
+        vec![rtk_gateway::OAuthClient {
+            client: "connector".into(),
+            subject: None,
+            principal: rtk_types::PrincipalId::from_bytes([85; 16]),
+            space,
+            threads: vec![thread],
+            rights: vec![rtk_policy::Right::new("read").unwrap()],
+            assistant: None,
+            services: vec![rtk_sdk::services::api::dto::DelegateService {
+                name: "scripted connector".into(),
+                operator: "Example Connector".parse().unwrap(),
+                infrastructure: None,
+            }],
+        }],
+    )
+    .await;
+    config.oauth = Some(issuer.config.clone());
     let no_claim_token = member
         .endpoint
         .grant_capability(
@@ -969,6 +1000,8 @@ async fn scenario(mut env: Env) {
                 class: rtk_types::DelegateClass::Gd
             }
         ) && destination.display_name().contains("(GD)")
+            && (destination.display_name().contains("signs its requests")
+                || destination.display_name().contains("whoever holds it"))
     }));
     assert!(destinations.iter().any(|destination| {
         matches!(
@@ -1728,6 +1761,153 @@ async fn scenario(mut env: Env) {
     )
     .await;
     assert!(String::from_utf8_lossy(&prohibited.body).contains("unsupported-for-reach-class"));
+    // PRD §17.4: the contract a client reads here names what this gateway serves, links included,
+    // and nothing of a member's own daemon.
+    let contract = http(&network, format!("{origin}/openapi.json"), None, None, None).await;
+    let contract: serde_json::Value = serde_json::from_slice(&contract.body).unwrap();
+    let served: Vec<_> = contract["paths"].as_object().unwrap().keys().collect();
+    assert_eq!(
+        served,
+        [
+            "/l/{id}",
+            "/openapi.json",
+            "/v1/operations/claim",
+            "/v1/operations/inbox",
+            "/v1/operations/inbox.watch",
+            "/v1/operations/message.read",
+            "/v1/operations/message.send",
+            "/v1/operations/request.submit",
+            "/v1/operations/result",
+            "/v1/operations/secret.use",
+        ]
+    );
+    let deposit = &contract["paths"]["/l/{id}"]["post"];
+    assert_eq!(deposit["parameters"][0]["name"], "Idempotency-Key");
+    assert!(deposit["responses"]["202"].is_object());
+    // §4.8, §17.2: a connector that signs in with OAuth uses the same address. It learns there which
+    // issuer to ask, and what its token names only takes away from what its delegate may do.
+    let named = async |token: Option<&str>, body: serde_json::Value| {
+        let authorization = token.map(|token| format!("Bearer {token}"));
+        http(
+            &network,
+            format!("{origin}/mcp"),
+            Some(body),
+            authorization.as_deref(),
+            None,
+        )
+        .await
+    };
+    let list = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
+    let challenged = |reply: &rtk_net::HttpResponse| {
+        reply.headers["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    for (token, status) in [
+        (None, 401),
+        (Some("unknown.token"), 401),
+        (Some("stranger.token"), 401),
+        (Some("elsewhere.token"), 401),
+        (Some("nothing.token"), 403),
+    ] {
+        let refused = named(token, list.clone()).await;
+        assert_eq!(refused.status, status, "{token:?}");
+        let challenge = challenged(&refused);
+        assert!(
+            challenge.contains(&format!(
+                "resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
+            )),
+            "{challenge}"
+        );
+        assert_eq!(challenge.contains("insufficient_scope"), status == 403);
+    }
+    for path in ["", "/mcp"] {
+        let metadata = http(
+            &network,
+            format!("{origin}/.well-known/oauth-protected-resource{path}"),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let metadata: serde_json::Value = serde_json::from_slice(&metadata.body).unwrap();
+        assert_eq!(metadata["resource"], format!("{origin}/mcp"));
+        assert_eq!(
+            metadata["authorization_servers"],
+            serde_json::json!(["https://issuer.invalid"])
+        );
+    }
+    let offered = tokio::time::timeout(WAIT, async {
+        loop {
+            let reply = named(Some("reader.token"), list.clone()).await;
+            // Its delegate is announced to the members first.
+            if reply.status != 503 {
+                assert_eq!(reply.status, 200);
+                break serde_json::from_slice::<serde_json::Value>(&reply.body).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the connector's delegate");
+    let mut offered: Vec<_> = offered["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    offered.sort_unstable();
+    assert_eq!(offered, ["inbox", "message_read"]);
+    let call = |name: &str, arguments: &serde_json::Value| {
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+    };
+    let read = named(Some("reader.token"), call("message_read", &read_args)).await;
+    let read: serde_json::Value = serde_json::from_slice(&read.body).unwrap();
+    assert_eq!(
+        read["result"]["structuredContent"]["reply"]["result"]["text"], "R1 source content",
+        "{read}"
+    );
+    let beyond = named(Some("reader.token"), call("claim", &serde_json::json!({}))).await;
+    assert_eq!(beyond.status, 403);
+    assert!(challenged(&beyond).contains("scope=\"claim\""));
+    // Whoever sends the wrong arguments learns which are wrong and what goes there, in both ways in.
+    let wrong = http(
+        &network,
+        format!("{origin}/v1/operations/message.read"),
+        Some(serde_json::json!({"message": "the last one"})),
+        Some(&bearer_header),
+        None,
+    )
+    .await;
+    assert_eq!(wrong.status, 400);
+    let wrong: serde_json::Value = serde_json::from_slice(&wrong.body).unwrap();
+    assert_eq!(wrong["outcome"], "malformed");
+    let wrong_tool = http(
+        &network,
+        format!("{origin}/mcp"),
+        Some(serde_json::json!({
+            "jsonrpc":"2.0", "id":2, "method":"tools/call",
+            "params":{"name":"message_read","arguments":{"message": "the last one"}}
+        })),
+        Some(&bearer_header),
+        None,
+    )
+    .await;
+    assert_eq!(wrong_tool.status, 200);
+    let wrong_tool: serde_json::Value = serde_json::from_slice(&wrong_tool.body).unwrap();
+    assert_eq!(wrong_tool["result"]["isError"], true);
+    let wrong_tool = &wrong_tool["result"]["structuredContent"]["reply"];
+    assert_eq!(wrong_tool["outcome"], "malformed");
+    for reason in [&wrong["reason"], &wrong_tool["reason"]] {
+        let reason = reason.as_str().unwrap();
+        assert!(
+            reason.contains("\"/message\"") && reason.contains("space, seq, header_digest"),
+            "{reason}"
+        );
+        assert!(!reason.contains("the last one"), "{reason}");
+    }
     let classification = http(
         &network,
         format!("{origin}/classification/muse"),
@@ -1738,6 +1918,7 @@ async fn scenario(mut env: Env) {
     .await;
     let classification: serde_json::Value = serde_json::from_slice(&classification.body).unwrap();
     assert_eq!(classification["display"]["reach"], "not yet examined");
+    assert_eq!(classification["delegates_permitted"], false);
     assert_eq!(classification["construction_floor"]["reach"], "R0");
     let read_tool = serde_json::json!({
         "jsonrpc":"2.0", "id":3, "method":"tools/call",

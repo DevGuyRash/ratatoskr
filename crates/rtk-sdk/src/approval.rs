@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 
 use rtk_delivery::{ApprovalBook, ApprovalCandidate, ApprovalContext};
 use rtk_proto::{
-    Approval, ApprovalDigest, ApprovalRequestPayload, Audience, CeremonyChannel,
-    CeremonyConfirmation, Proposal, Signed,
+    Approval, ApprovalDigest, ApprovalRequestPayload, Audience, CeremonyConfirmation, Proposal,
+    Signed,
 };
 use rtk_types::{
     ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, Seq,
@@ -272,6 +272,24 @@ pub(crate) fn record(
     if statement.space_id != space || statement.approver_principal != principal {
         return Ok(());
     }
+    let key = rtk_proto::tagged_digest("ratatoskr.approval.local", statement)?;
+    if let Some((at, signers)) =
+        tx.get::<(Timestamp, Vec<rtk_proto::ControllerKeyId>)>("controller-approved", &key)?
+    {
+        crate::diagnostics::record_action(
+            tx,
+            &rtk_explain::explain::ControllerAction {
+                at,
+                signers,
+                space,
+                sequence: message.seq,
+                action: rtk_explain::explain::ControllerUse::Approval {
+                    request: statement.request_id,
+                },
+            },
+        )?;
+        tx.delete("controller-approved", &key)?;
+    }
     tx.put(
         kind::APPROVAL,
         &approval_key(space, statement.request_id, message),
@@ -310,6 +328,116 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
     descriptor.approval_required
         || descriptor.ceremony_required
         || (record.policy.policy.approvals_on_e3 && descriptor.effect_class == EffectClass::E3)
+}
+
+/// An agent's first admission establishes management for the whole chain, including linked devices.
+pub(crate) fn managed(facts: &crate::PrincipalFacts) -> bool {
+    facts.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+        && facts.chain.first().is_some_and(|entry| {
+            matches!(
+                entry.certificate.statement.admitted_by,
+                rtk_proto::Admitter::OrgEnrollment(_)
+            )
+        })
+}
+
+pub(crate) fn controller_required(ctx: &Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
+    let descriptor = ctx.inner.registry.resolve(&request.op);
+    if !rtk_policy::ApprovalRequirement::high_risk_operation(&descriptor) {
+        return Ok(false);
+    }
+    let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+    Ok(managed(&facts))
+}
+
+/// How long a decision of this principal's controllers may take to come into force, and to be carried
+/// out then: one key's signature waits out the objection window of the principal's own credential,
+/// which its org may have made longer than the shipped one (§3.9, §12.9).
+pub(crate) fn settling_time(ctx: &Ctx<'_>) -> Result<rtk_types::DurationMs> {
+    let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+    Ok(facts
+        .credential
+        .statement
+        .objection_windows
+        .at(ctx.now)
+        .saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME))
+}
+
+/// Journal replay checks distinct current controller signatures, use threshold and vetoes.
+/// Never infer approval from the number of keys enrolled or the number of devices that answered.
+fn authorization(
+    ctx: &Ctx<'_>,
+    approval: &Approval,
+    at: Timestamp,
+) -> Result<Option<rtk_identity::StatementRecord>> {
+    let schema = ctx.inner.registry.resolve(&approval.op_id).args_schema_id;
+    let body = approval.controller_body(&schema)?;
+    Ok(
+        crate::identity_journal::applied(ctx, approval.approver_principal, |candidate| {
+            candidate == &body
+        })?
+        .into_iter().find(|entry| {
+            matches!(entry.state, rtk_identity::StatementState::Applied { at: effective } if effective <= at)
+        }),
+    )
+}
+
+/// A retry must send exactly what the controllers saw, including its original expiry and audience.
+pub(crate) fn pending_decision(
+    ctx: &Ctx<'_>,
+    current: &Approval,
+    audience: &Audience,
+) -> Result<Option<Approval>> {
+    let prefix = crate::request::key(current.space_id, current.request_id);
+    for (_, id) in ctx
+        .tx
+        .scan::<rtk_types::ProposalId>("proposal-request", &prefix)?
+    {
+        let Some(proposal) = ceremony::pending(ctx.tx, id)? else {
+            continue;
+        };
+        if proposal.expiry <= ctx.now || proposal.expiry > current.expiry {
+            continue;
+        }
+        let ceremony::TypedDecision::HumanApproval(decision) = ceremony::decision(&proposal)?
+        else {
+            continue;
+        };
+        let approval = decision.approval;
+        let mut expected = current.clone();
+        expected.not_before = approval.not_before;
+        expected.expiry = approval.expiry;
+        if approval != expected
+            || ctx
+                .tx
+                .get::<Audience>(PROPOSED_AUDIENCE, id.as_bytes())?
+                .as_ref()
+                != Some(audience)
+        {
+            continue;
+        }
+        let Some(entry) = authorization(ctx, &approval, ctx.now)? else {
+            return Err(SdkError::CeremonyRequired(id));
+        };
+        ctx.tx.put(
+            "controller-approved",
+            &rtk_proto::tagged_digest("ratatoskr.approval.local", &approval)?,
+            &(entry.sequenced_at, entry.verified_signers),
+        )?;
+        ctx.tx.delete(kind::PROPOSAL, id.as_bytes())?;
+        ctx.tx.delete(PROPOSED_AUDIENCE, id.as_bytes())?;
+        return Ok(Some(approval));
+    }
+    Ok(None)
+}
+
+/// A human with approval:sign may confirm their own gateway link unless the
+/// space requires independent E3 approval (§6.9, §13.5). No other operation changes.
+pub(crate) fn excluded_requester(
+    record: &SpaceRecord,
+    held: &RequestRecord,
+) -> Option<PrincipalId> {
+    (held.op != "link:create:L3" || record.policy.policy.approvals_on_e3).then_some(held.requester)
 }
 
 /// The approvers a space's policy names (§6.9): the members holding `approval:sign`, never one of
@@ -376,12 +504,16 @@ pub(crate) fn asks_for(
 
 /// Who is asked whether the request `asked` names may go ahead (§6.3, §6.9): whoever it was made to,
 /// whoever made it, and the approvers. Only the request this device validated says so, and only where
-/// it is the very thing asked about. What covers future messages is asked of the whole space.
+/// it is the very thing asked about. What covers future messages is asked of the whole space, and a
+/// request made with a secret only of those who can say yes to it.
 pub(crate) fn asked_of(
     ctx: &Ctx<'_>,
     space: SpaceId,
     asked: &ApprovalRequestPayload,
 ) -> Result<Audience> {
+    if let Some(told) = crate::bridge_approval::told(ctx, space, asked)? {
+        return Ok(Audience::Principals(told));
+    }
     if crate::bridge_approval::is_standing(asked) {
         return Ok(Audience::ThreadSubscribers);
     }
@@ -454,13 +586,16 @@ pub(crate) fn decided(
                 continue;
             };
             if ceremony_matches(
+                ctx,
                 &evidence,
                 &held.approval,
                 &devices,
                 &schema,
                 &request.args,
                 ctx.now,
-            )? {
+            )?
+            .is_some()
+            {
                 return Ok(true);
             }
         }
@@ -544,7 +679,7 @@ fn evaluate(
         schema: &descriptor.args_schema_id,
         scope: ceremony::operation_scope(op, args, held.message())?,
         request,
-        named: named_approvers(record, &[held.requester], ctx.now),
+        named: named_approvers(record, excluded_requester(record, held).as_slice(), ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: descriptor.ceremony_required,
         at: ctx.now,
@@ -560,10 +695,11 @@ fn evaluate(
 /// Whether the revocation feed vouches for an approver's standing now. An approver whose standing
 /// cannot be checked within the feed's freshness bound fails closed (§6.9 step 7).
 pub(crate) fn standing_fresh(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let bound = ctx.bounds()?.revocation_feed_freshness();
     let marks = facts::marks_in(ctx, space)?;
-    Ok(marks.revocation.is_some_and(|(_, at)| {
-        at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
-    }))
+    Ok(marks
+        .revocation
+        .is_some_and(|(_, at)| at.is_fresh(ctx.now, bound)))
 }
 
 /// What a decision is judged against: the exact operation, its arguments and scope, and who may
@@ -645,6 +781,9 @@ pub(crate) fn judge(
     stored: Vec<Held>,
 ) -> Result<BTreeSet<ApprovalDigest>> {
     let mut candidates = Vec::new();
+    let high_risk = rtk_policy::ApprovalRequirement::high_risk_operation(
+        &ctx.inner.registry.resolve(decision.op),
+    );
     for (approval, evidence) in stored {
         let Some(approver) = facts::load(ctx.tx, approval.principal)? else {
             continue;
@@ -658,28 +797,35 @@ pub(crate) fn judge(
         else {
             continue;
         };
+        if high_risk
+            && managed(&approver)
+            && authorization(ctx, &approval.approval.statement, decision.at)?.is_none()
+        {
+            continue;
+        }
         let human = approver.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-        let (ceremony_confirmed, separation) = match evidence {
+        let separated = match evidence {
             Some(evidence)
-                if (!decision.posture
-                    || crate::receive::verdict(ceremony::separated_device(
+                if !decision.posture
+                    || crate::receive::verdict(ceremony::separated_by(
                         ctx,
                         approval.principal,
-                        evidence.confirmation.statement.device,
-                    ))?
-                    .is_ok())
-                    && ceremony_matches(
-                        &evidence,
-                        &approval.approval,
-                        &devices,
-                        decision.schema,
-                        decision.args,
+                        &evidence.confirmation.statement,
                         decision.at,
-                    )? =>
+                    ))?
+                    .is_ok() =>
             {
-                (true, separation(&evidence))
+                ceremony_matches(
+                    ctx,
+                    &evidence,
+                    &approval.approval,
+                    &devices,
+                    decision.schema,
+                    decision.args,
+                    decision.at,
+                )?
             }
-            _ => (false, ControllerSeparation::Cc3),
+            _ => None,
         };
         candidates.push(ApprovalCandidate {
             approval: approval.approval,
@@ -687,8 +833,8 @@ pub(crate) fn judge(
             principal: approval.principal,
             bridge_asserted: false,
             standing_fresh: decision.standing_fresh,
-            ceremony_confirmed,
-            separation,
+            ceremony_confirmed: separated.is_some(),
+            separation: separated.unwrap_or(ControllerSeparation::Cc3),
             human,
         });
     }
@@ -712,32 +858,44 @@ pub(crate) fn judge(
 /// Whether ceremony evidence completes the human decision behind `approval`: the proposal is
 /// exactly that approval as a human-approval decision, and the confirmation meets the four
 /// completion conditions (a shell confirmation does not: F1 makes it `separation-required`).
+/// The class of the channel on which the person confirmed exactly `approval`, if they did so apart
+/// from their agents.
 fn ceremony_matches(
+    ctx: &Ctx<'_>,
     evidence: &CeremonyEvidence,
     approval: &Signed<Approval>,
     devices: &rtk_identity::DeviceSet,
     schema: &str,
     args: &[u8],
     now: Timestamp,
-) -> Result<bool> {
+) -> Result<Option<ControllerSeparation>> {
     // The proposal is this endpoint's own record, and decodes: what no longer does is a fault of
     // its storage, and is not a decision that differs from this approval.
     let Ok(proposal) =
         crate::receive::verdict(ceremony::restore_approval(&evidence.proposal, args))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    Ok(decides(&proposal, approval, schema).is_some()
-        && ceremony::complete(
-            &proposal,
-            &evidence.confirmation,
-            devices,
-            Separation::Required,
-            // The confirmation must have been given within the proposal's lifetime; evaluating
-            // it later is not a new confirmation.
-            evidence.confirmation.statement.confirmed_at.min(now),
-        )
-        .is_ok())
+    if decides(&proposal, approval, schema).is_none() {
+        return Ok(None);
+    }
+    // The confirmation must have been given within the proposal's lifetime; evaluating it later is
+    // not a new confirmation.
+    let in_time = evidence.confirmation.statement.confirmed_at.min(now);
+    let Ok(worth) = crate::receive::verdict(ceremony::worth(
+        ctx,
+        proposal.principal,
+        &evidence.confirmation.statement,
+        now,
+    ))?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        ceremony::complete_as(&proposal, &evidence.confirmation, devices, worth, in_time)
+            .is_ok()
+            .then_some(worth),
+    )
 }
 
 /// The scope `proposal` is about, if it is the human decision to give exactly `approval`.
@@ -755,19 +913,12 @@ fn decides(
         .then_some(decided.scope)
 }
 
-fn separation(evidence: &CeremonyEvidence) -> ControllerSeparation {
-    match evidence.confirmation.statement.channel {
-        CeremonyChannel::SeparateDevice => ControllerSeparation::Cc1,
-        CeremonyChannel::HardwareAuthenticator => ControllerSeparation::Cc2,
-        CeremonyChannel::SharedShell => ControllerSeparation::Cc3,
-    }
-}
-
 /// What the evidence another member sent beside `approval` shows to every member alike: that one of
 /// the approver's own `devices` confirmed exactly that decision in time, on which channel, and the
 /// scope the decision was about. `None` where it shows something else. Evidence that does not decode
 /// is an error of whoever sent it.
 pub(crate) fn confirmed_by(
+    ctx: &Ctx<'_>,
     evidence: &CeremonyEvidence,
     approval: &Signed<Approval>,
     devices: &rtk_identity::DeviceSet,
@@ -787,9 +938,15 @@ pub(crate) fn confirmed_by(
         .filter(|device| device.is_active())
         .is_some_and(|device| evidence.confirmation.verify(&device.current_key()).is_ok());
     let in_time = confirmed.confirmed_at.min(now);
+    let Ok(worth) =
+        crate::receive::verdict(ceremony::worth(ctx, proposal.principal, confirmed, now))?
+    else {
+        return Ok(None);
+    };
     let holds = signed
-        && ceremony::confirmed_in_form(&proposal, confirmed, Separation::Required, in_time).is_ok();
-    Ok(holds.then(|| (separation(evidence), scope)))
+        && ceremony::confirmed_in_form(&proposal, confirmed, worth, Separation::Required, in_time)
+            .is_ok();
+    Ok(holds.then_some((worth, scope)))
 }
 
 /// Mark approvals consumed: at the attempt's acknowledged journal append, or at an E1 commit.

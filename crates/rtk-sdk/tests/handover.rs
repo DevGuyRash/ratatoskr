@@ -415,7 +415,7 @@ async fn dispatch_consent_refusal_is_not_a_fenced_decline() {
     assert!(
         w.alice
             .endpoint
-            .inbox_entry(state.message)
+            .inbox_entry(state.message.unwrap())
             .await
             .unwrap()
             .is_none()
@@ -774,6 +774,13 @@ async fn queued_cancel(action: WorkerAction) {
             bob.endpoint.space_info(space).await.unwrap().cursor >= seq
         })
         .await;
+        let matches = bob
+            .endpoint
+            .search(space, "finishing".into(), 10)
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].seq, seq);
         assert!(stored().await && worker.body(target).await.is_ok());
     }
     if forced {

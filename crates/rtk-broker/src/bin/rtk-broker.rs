@@ -8,12 +8,15 @@
 //! rtk-broker --mirror-status <owner> <config.toml>
 //! rtk-broker --export-mirror <owner> <new-file> <config.toml>
 //! rtk-broker --export-journal-key <state-dir> <new-file>
+//! rtk-broker --move-journals <new-config.toml> <config.toml>
+//! rtk-broker --version
 //! ```
 //!
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
 //! then fails closed over any journal that cannot prove its completeness. `--export-journal-key`
 //! writes the key of a single broker's object-store journals to a private file, for the cluster it
-//! becomes.
+//! becomes. `--move-journals` copies both journals of a stopped server into the independent stores
+//! that a second configuration names, which the server is started with afterwards.
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
@@ -29,7 +32,9 @@ fn usage() -> ExitCode {
          rtk-broker --import-journals <file> <config.toml>\n       \
          rtk-broker --mirror-status <owner> <config.toml>\n       \
          rtk-broker --export-mirror <owner> <new-file> <config.toml>\n       \
-         rtk-broker --export-journal-key <state-dir> <new-file>"
+         rtk-broker --export-journal-key <state-dir> <new-file>\n       \
+         rtk-broker --move-journals <new-config.toml> <config.toml>\n       \
+         rtk-broker --version"
     );
     ExitCode::from(2)
 }
@@ -59,6 +64,16 @@ fn serve() -> ExitCode {
     if args.next_if(|arg| arg == "--export-journal-key").is_some() {
         return export_journal_key(args);
     }
+    if args.next_if(|arg| arg == "--version").is_some() {
+        if args.next().is_some() {
+            return usage();
+        }
+        println!(
+            "{}",
+            rtk_env::build_description("rtk-broker", env!("CARGO_PKG_VERSION"))
+        );
+        return ExitCode::SUCCESS;
+    }
     let action = args.next_if(|arg| {
         matches!(
             arg.to_str(),
@@ -68,6 +83,7 @@ fn serve() -> ExitCode {
                     | "--import-journals"
                     | "--mirror-status"
                     | "--export-mirror"
+                    | "--move-journals"
             )
         )
     });
@@ -123,6 +139,22 @@ fn serve() -> ExitCode {
                 return match mirror::continue_log(&config,origin).await {
                     Ok(())=> {println!("Signed journal succession. Set the new origin and fresh retained heads path before starting."); ExitCode::SUCCESS}
                     Err(e)=>{eprintln!("rtk-broker: {e}");ExitCode::FAILURE}
+                };
+            }
+            if action == "--move-journals" {
+                let moved = match rtk_broker::BrokerConfig::load(input.as_ref()) {
+                    Ok(new) => rtk_broker::move_journals(&config, &new).await,
+                    Err(error) => Err(error),
+                };
+                return match moved {
+                    Ok([authority, evidence]) => {
+                        println!("Copied and read back: authority={authority} evidence={evidence}. Start every broker of this database with the new journals from now on, and make a new backup.");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("rtk-broker: nothing uses the new journals yet: {error} ({})", error.outcome());
+                        ExitCode::FAILURE
+                    }
                 };
             }
             let result = match (action.to_str(), input.to_str(), operands.get(1)) {
@@ -190,6 +222,10 @@ fn serve() -> ExitCode {
         let stopped = tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             result = rtk_broker::parent_closed(), if parent_stdin => result,
+            () = broker.stood_down() => {
+                eprintln!("rtk-broker: {}", rtk_broker::STOOD_DOWN);
+                Err(std::io::Error::other(rtk_broker::STOOD_DOWN))
+            }
         };
         broker.shutdown().await;
         if stopped.is_err() {

@@ -357,18 +357,14 @@ fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Del
         budget: crate::receive::verdict(crate::budget::check(
             ctx,
             &record,
-            &held.header.statement,
+            &held.header,
+            &held.annotation,
+            held.deadline,
         ))?,
-        consent: crate::receive::dispatch_consent(
-            ctx,
-            &record,
-            held.requester,
-            &held.header.statement,
-            &held.op,
-        )?
-        .is_allow()
-        .then_some(())
-        .ok_or(Outcome::DeclinedByExecutor),
+        consent: held
+            .dispatch_allowed(ctx, &record)?
+            .then_some(())
+            .ok_or(Outcome::DeclinedByExecutor),
     })
 }
 pub(crate) fn enqueue(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {
@@ -429,7 +425,7 @@ pub(crate) fn flush_closures(ctx: &mut Ctx<'_>) -> Result<()> {
         {
             return ctx.tx.delete("handling-close-pending", key);
         }
-        let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
+        let Some(claim) = held.claim.filter(|claim| claim.is_own(ctx)) else {
             return Ok(());
         };
         crate::request_lifecycle::queue(
@@ -512,6 +508,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let held = crate::request::require(ctx.tx, space, request)?;
+            crate::safety::require_current(ctx, &held)?;
             // Of what burned that is said, however old it is.
             let begun = begin(ctx, held.message())?;
             if crate::dispatch::is_agent(ctx)? {
@@ -538,9 +535,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.claim.is_none_or(|claim| {
-                claim.device != ctx.inner.device
-                    || claim.generation != generation
-                    || claim.expires() <= ctx.now
+                !claim.is_own(ctx) || claim.generation != generation || claim.expires() <= ctx.now
             }) {
                 return Err(Outcome::Fenced.into());
             }

@@ -42,6 +42,7 @@ pub(super) fn run(
     policy.relay = Some(RelayPolicy {
         targets: vec![target.clone()],
         maximum_depth: 1,
+        approvers: Default::default(),
     });
     let source = &policy.budget.slices[0];
     let cell = SigningKey::generate(rng, KeyClass::Session);
@@ -125,6 +126,7 @@ pub(super) fn run(
         revocation_as_of: now,
         grant: None,
         veiled_cell_available: true,
+        surface_reviewed: false,
         count_slice: source.id,
         register: None,
         count_epoch: 0,
@@ -135,7 +137,16 @@ pub(super) fn run(
     let mut ledger = LeakageLedger::new(policy.lineage, 128, 80, None)?;
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
-    initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+    for _ in 0..100 {
+        initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+        if initial.remaining_count(Some(source.custodian)) != Some(1)
+            || !initial
+                .rate_refusals(&policy, source.custodian, now)
+                .is_empty()
+        {
+            return Err(Error::Refused(Outcome::SecretBudgetExhausted));
+        }
+    }
     super::spending::run(
         results.entry("H-SEC-5").or_default(),
         rng,
@@ -294,11 +305,13 @@ pub(super) fn run(
         mode: BudgetMode::Partitioned,
         count: Some(1),
         carry: None,
+        grown: None,
         slices: vec![grant.clone()],
     };
     let input = RelayContext {
         observed_capabilities: &policy.evidence,
         leakage: LeakTransfer {
+            lineage: child.lineage,
             source: source.id,
             owner: source.custodian,
             child: grant.id,
@@ -406,6 +419,7 @@ pub(super) fn run(
         register: Some(&conflict),
         grant: alternate.budget.slices[0].clone(),
         leakage: LeakTransfer {
+            lineage: child.lineage,
             child: alternate.budget.slices[0].id,
             ..input.leakage
         },
@@ -445,6 +459,7 @@ pub(super) fn run(
         source_custodian: other,
         source_slice: other_slice,
         leakage: LeakTransfer {
+            lineage: child.lineage,
             source: other_slice,
             owner: other,
             ..alternate_input.leakage

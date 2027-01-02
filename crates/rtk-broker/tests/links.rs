@@ -18,6 +18,63 @@ use rtk_proto::{Scope, Signed};
 use rtk_store::JournalStore;
 use rtk_types::{Generation, LinkId, Outcome};
 
+/// A member whose client asks no endpoint of its own whether it may: the broker makes no link of a
+/// level that the member holds no right for (§12.2, §13.8).
+async fn unentitled(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (owner_id, member_id) = (env.org.identity(), env.org.identity());
+    let offers: Vec<rtk_types::CapabilityId> = vec!["link.l1".parse().unwrap()];
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let space = create_space(&mut owner).await;
+    common::add_members(&mut owner, space, 0, &[&member_id]).await;
+    let mut member = Client::connect_offering(broker.addr, &env.ca, &member_id, &offers).await;
+    let stores = Stores::main(&env);
+    let (level, mode) = (LinkLevel::L1, RetrievalMode::Repeatable);
+    let made = match env.backend {
+        Backend::Sqlite => {
+            let evidence = rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+            evidence
+                .advance_generation(Scope::Space(space), Generation(1), broker.id)
+                .await
+                .unwrap();
+            make(&evidence, space, &member_id, broker.id, level, mode, true).await
+        }
+        Backend::Postgres => {
+            let pg = env.pg.as_ref().unwrap();
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 8))
+                    .await
+                    .unwrap();
+            let evidence = rtk_store_pg::PostgresJournalStore::from_pool(
+                pg.pool(&stores.evidence, 8),
+                &primary,
+            )
+            .await
+            .unwrap();
+            evidence
+                .advance_generation(Scope::Space(space), Generation(1), broker.id)
+                .await
+                .unwrap();
+            make(&evidence, space, &member_id, broker.id, level, mode, true).await
+        }
+    };
+    let creation = rtk_codec::to_vec(&made.creation).unwrap();
+    let refused = call::<LinkId>(&mut member, level, endpoint::CREATE, creation.clone()).await;
+    assert_eq!(refused.unwrap_err(), Outcome::PolicyDenied);
+
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner_id.principal);
+    policy.generation = Generation(2);
+    let right = rtk_policy::Right::new("link:create:L1").unwrap();
+    policy.roles.get_mut("member").unwrap().insert(right);
+    let change = rtk_broker::wire::PolicyChange { space, policy };
+    assert!(!owner.call(&change).await.is::<rtk_proto::Refused>());
+    let created = call::<LinkId>(&mut member, level, endpoint::CREATE, creation).await;
+    assert_eq!(created.unwrap(), made.declaration.link);
+    owner.close().await;
+    member.close().await;
+    broker.stop().await;
+}
+
 async fn lifecycle(env: Env) {
     let broker = env.start(Start::default()).await;
     let identity = env.org.identity();
@@ -514,7 +571,9 @@ async fn lifecycle(env: Env) {
     broker.stop().await;
     env.before_first_audit();
 
-    let broker = env.start(Start::default()).await;
+    let mut restart = Start::default();
+    restart.rates.link_fetches.count = 4;
+    let broker = env.start(restart).await;
     let replay = broker.audited(space).await;
     for made in [&repeatable, &once, &live] {
         for kind in [AuditKind::LinkCreated, AuditKind::Declassified] {
@@ -545,11 +604,36 @@ async fn lifecycle(env: Env) {
             .await;
         assert_eq!(reply.status, 404, "ended links stay ended after a restart");
     }
+    let limited = https
+        .request("GET", &url(live.declaration.link), Vec::new(), &[])
+        .await;
+    assert_eq!(limited.status, 429);
+    assert_eq!(limited.headers["referrer-policy"], "no-referrer");
+    assert_eq!(limited.headers["x-robots-tag"], "noindex");
+    let mut other = Https::new(broker.addr, &env.ca);
+    other.local_address = Some([127, 0, 0, 2].into());
+    // One successful read before the three ended links, then three from a new address.
+    for _ in 0..3 {
+        assert_eq!(
+            other
+                .request("GET", &url(live.declaration.link), Vec::new(), &[])
+                .await
+                .status,
+            200
+        );
+    }
+    let exhausted = other
+        .request("GET", &url(live.declaration.link), Vec::new(), &[])
+        .await;
+    assert_eq!(exhausted.status, 404);
+    assert_eq!(exhausted.headers["referrer-policy"], "no-referrer");
+    assert_eq!(exhausted.headers["x-robots-tag"], "noindex");
     broker.stop().await;
 }
 
 on_both! {
     ordinary_links_are_created_served_redeemed_listed_revoked_and_invalidated => lifecycle;
+    a_member_without_the_right_makes_no_link_at_the_broker => unentitled;
 }
 
 /// Fill the inventory projection in one transaction. Duplicating a valid

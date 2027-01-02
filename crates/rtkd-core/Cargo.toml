@@ -12,10 +12,11 @@ publish.workspace = true
 default = []
 # What only a test may assume of its fixtures; no program is built with it.
 test-support = []
+test-clock = ["rtk-sdk/test-clock"]
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
 # Telephones in calls: the voice bridge, which needs both a bridge and call media (§6.14, §17.6).
 voice = ["notify", "calls", "rtk-bridges/voice", "dep:tokio-tungstenite"]
-openpgp = ["rtk-authority/openpgp"]
+openpgp = ["rtk-authority/openpgp", "rtk-sdk/openpgp"]
 smime = ["rtk-authority/smime", "rtk-sdk/smime"]
 opaque = ["rtk-authority/opaque"]
 wasmtime = ["rtk-wasm/wasmtime"]
@@ -40,7 +41,8 @@ notify = [
 ]
 egress-proxy = ["rtk-custodian/egress-proxy"]
 adapter-aws = ["rtk-custodian/adapter-aws"]
-adapter-cloud = ["rtk-custodian/adapter-cloud"]
+# A token is issued by a use of a held key, which the daemon makes as `notify` does (§7.11).
+adapter-cloud = ["rtk-custodian/adapter-cloud", "notify"]
 adapter-crypto = ["rtk-custodian/adapter-crypto"]
 adapter-decrypt = ["rtk-custodian/adapter-decrypt"]
 adapter-git = ["rtk-custodian/adapter-git"]
@@ -51,6 +53,7 @@ remote-custodian = ["rtk-custodian/remote-custodian"]
 # T-CELL veiled cells on Linux KVM hosts (§7.11); `rtk-cell-init` ships beside `rtkd`.
 cell-hypervisor = ["rtk-custodian/cell-hypervisor"]
 adapter-ssh = ["rtk-custodian/adapter-ssh"]
+adapter-pkcs11 = ["rtk-custodian/adapter-pkcs11"]
 adapter-postgres = ["rtk-custodian/adapter-postgres"]
 adapter-llm = ["rtk-custodian/adapter-llm"]
 adapter-reference = ["rtk-custodian/adapter-reference"]
@@ -116,9 +119,12 @@ url.workspace = true
 mdns-sd = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "process", "signal"] }
+# The terminal of a tier C agent (PRD §17.1).
+rtk-adapters = { workspace = true, features = ["pty"] }
+nix = { workspace = true, features = ["fs", "process", "resource", "signal"] }
 
 [target.'cfg(windows)'.dependencies]
+win-custody.workspace = true
 windows-permissions.workspace = true
 windows-registry.workspace = true
 windows-service.workspace = true
@@ -129,13 +135,15 @@ capsicum.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
+nix = { workspace = true, features = ["mount", "sched", "term"] }
 landlock.workspace = true
 seccompiler.workspace = true
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "thread"] }
 
 [dev-dependencies]
-rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
+matrix-sdk-crypto.workspace = true
+ruma.workspace = true
+rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian", "test-support"] }
 rtk-net.workspace = true
 proptest.workspace = true
 rand_chacha.workspace = true

@@ -22,9 +22,18 @@ async fn space_with(
     client: &BrokerClient,
     members: &[&Member],
 ) -> SpaceId {
+    space_of(pki.template(SpaceTemplate::Team), owner, client, members).await
+}
+
+async fn space_of(
+    template: rtk_policy::TemplateDocument,
+    owner: &Member,
+    client: &BrokerClient,
+    members: &[&Member],
+) -> SpaceId {
     let space = owner
         .endpoint
-        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
     for member in members {
@@ -356,6 +365,32 @@ async fn a_gift_from_outside_is_accepted_only_under_its_alias() {
     users.connected(WAIT).await.unwrap();
     let space = common::direct_space(&pki, &creator, &creators, &user).await;
     let offered = secret(&creator, 9, 2, MraClass::Mra1);
+    let refusal = Answer {
+        sender: creator.principal,
+        secret: rtk_proto::tagged_digest("ratatoskr.secret.offered", &offered).unwrap(),
+        refusal: Some(Outcome::Malformed),
+        acceptance: None,
+    };
+    let control = Payload::Control(ControlPayload::Domain {
+        name: "rtk.secret.offer-answer/2".into(),
+        body: rtk_codec::to_vec(&refusal).unwrap(),
+    });
+    let thread = user.endpoint.space_info(space).await.unwrap().main_thread;
+    let id = user
+        .endpoint
+        .send(rtk_sdk::Compose::new(space, thread, control))
+        .await
+        .unwrap();
+    let seq = users.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&creator.endpoint, || async {
+        creator.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let answer = ask(&creators, space, &user, offered.clone(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(answer.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+
     let scope = |generation| rtk_proto::secret_scope(offered.handle, Generation(generation));
     let alias = scope(2).unwrap();
     for (named, refusal) in [
@@ -492,6 +527,7 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         statement_key: agent.endpoint.device_key(),
         earlier: Vec::new(),
         conformance: [5; 32],
+        apart: None,
     };
     let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Custodian(
         Signed::sign(stated, &device_key).unwrap(),
@@ -591,6 +627,50 @@ async fn a_recipients_custodian_comes_from_its_fresh_key_transparency_entry() {
         EnforcementClass::X2,
         "what the device's declaration says"
     );
+    // Where the space takes S2 secrets for confined members only (§6.15), nothing is sealed to a
+    // device that says it is not, or not any more.
+    let mut strict = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Team);
+    strict.policy.min_s2_enforcement = Some(EnforcementClass::X2);
+    let strict = strict.sign(&pki.release).unwrap();
+    let strict = space_of(strict, &creator, &creators, &[&agent]).await;
+    for (generation, enforcement, custodian, expected) in [
+        (
+            3,
+            EnforcementClass::X2,
+            CustodianClass::Sc3,
+            Err(Outcome::UnsupportedForRecipient),
+        ),
+        (
+            4,
+            EnforcementClass::X2,
+            CustodianClass::Sc2,
+            Ok(agent.device),
+        ),
+        (
+            5,
+            EnforcementClass::X1,
+            CustodianClass::Sc2,
+            Err(Outcome::UnsupportedForRecipient),
+        ),
+    ] {
+        let declared = pki.posture(&agent.endpoint, generation, enforcement).await;
+        let mut declared = declared.statement;
+        declared.declaration.custodian = custodian;
+        let declared = Signed::sign(declared, &pki.root).unwrap();
+        creator.endpoint.record_posture(declared).await.unwrap();
+        let found = creator
+            .endpoint
+            .secret_recipient(strict, agent.principal, None)
+            .await;
+        assert_eq!(
+            found
+                .map(|found| found.device)
+                .map_err(|error| error.outcome()),
+            expected,
+            "{enforcement:?} {custodian:?}"
+        );
+        assert!(recipient(agent.principal).await.is_ok(), "elsewhere");
+    }
     clock.advance(defaults::KT_MAX_STALENESS.saturating_add(DurationMs::from_mins(1)));
     assert_eq!(
         recipient(agent.principal).await,
@@ -624,4 +704,126 @@ async fn an_answer_counts_at_once_though_the_askers_clock_is_behind() {
     }
     creators.close().await;
     agents.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_secret_use_and_the_operator_containment_list_must_allow_the_offer() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7301, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 7302, PrincipalKind::Agent).await;
+    introduce(&creator, &agent).await;
+    let a = common::consent::online(&broker, &creator).await;
+    let b = common::consent::online(&broker, &agent).await;
+    let space = space_with(&pki, &creator, &a, &[&agent]).await;
+    let contained = secret(&creator, 21, 1, MraClass::Mra4);
+    let refused = ask(&a, space, &agent, contained, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    let mut next = common::consent::manifest(&agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let subject = serde_json::from_value(serde_json::json!({
+        "secret": { "principal": creator.principal, "class": "MRA-3", "sealed": true }
+    }))
+    .unwrap();
+    next.rules.push(common::consent::rule(
+        subject,
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Secret {
+            principal: Some(creator.principal),
+            sealed: Some(true),
+            relay: Some(true),
+            class: None,
+            name: Some("deploy".to_owned()),
+        },
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    agent.endpoint.narrow_consent(next).await.unwrap();
+    let mut relay = secret(&creator, 24, 1, MraClass::Mra1);
+    relay.transfer = Some(rtk_types::RequestId::from_bytes([24; 16]));
+    let refused = ask(&a, space, &agent, relay, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    let bound = secret(&creator, 22, 1, MraClass::Mra1);
+    assert!(
+        ask(&a, space, &agent, bound, WAIT)
+            .await
+            .unwrap()
+            .acceptance
+            .is_some()
+    );
+    let mut mixed = secret(&creator, 23, 1, MraClass::Mra1);
+    mixed
+        .uses
+        .push(("publish".into(), UseClass::Mediated(MraClass::Mra3)));
+    let refused = ask(&a, space, &agent, mixed, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_ask_waits_for_the_controller() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7441, PrincipalKind::Human).await;
+    let rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Ask,
+        None,
+        rtk_proto::ConsentScope::Global,
+        Some(pki.now().saturating_add(DurationMs::from_days(2))),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    let recipient = Member::enroll_with_rule(&pki, 7442, PrincipalKind::Human, rule).await;
+    introduce(&creator, &recipient).await;
+    let a = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(recipient.endpoint.clone(), broker.connector());
+    for client in [&a, &b] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = space_with(&pki, &creator, &a, &[&recipient]).await;
+    let offer = secret(&creator, 8, 1, MraClass::Mra1);
+    assert_eq!(
+        ask(&a, space, &recipient, offer.clone(), SILENCE).await,
+        Err(Outcome::PolicyInputStale)
+    );
+    let held = recipient.endpoint.airlock().await.unwrap();
+    assert_eq!(held.len(), 1);
+    let proposal = held[0].proposal;
+    let statement = rtk_proto::ControllerStatement {
+        principal: recipient.principal,
+        body: rtk_proto::ControllerStatementBody::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Allow,
+        },
+        signed_at: recipient.endpoint.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(recipient.principal)],
+    )
+    .unwrap();
+    recipient
+        .endpoint
+        .apply_controller_statement(signed)
+        .await
+        .unwrap();
+    let accepted = ask(&a, space, &recipient, offer.clone(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(accepted.acceptance.unwrap().statement.handle, offer.handle);
+    assert!(recipient.endpoint.airlock().await.unwrap().is_empty());
+    a.close().await;
+    b.close().await;
 }

@@ -108,6 +108,7 @@ pub fn starter(credential: &str) {
 }
 
 pub fn waking(report: &mut Report) {
+    installed_journey::configure_consent(Service::Endpoint, "initial_direct_introductions = true");
     let (alice, bob) = (Minted::new(), Minted::new());
     let configuration = result(rtk(
         OPERATOR,
@@ -279,4 +280,114 @@ printf '%s' "$ref" > acknowledged
     completed("the wake is taken once nothing interrupts it");
     assert!(read("briefing").contains("  | one more thing\n"));
     report.step("an agent ends with the operator's session or with the service, and its wake is tried again when both are there");
+    administered(report, &alice, &bob, &space);
+}
+
+/// The installed keeper calls this program inside the sandbox.
+pub fn confined_agent() {
+    let briefing = std::io::read_to_string(std::io::stdin()).unwrap();
+    assert_eq!(std::env::current_dir().unwrap(), Path::new("/workspace"));
+    assert_eq!(std::env::var("HOME").unwrap(), "/workspace");
+    for private in ["/home/operator", "/etc/ratatoskr", "/var/lib/rtk-endpoint"] {
+        assert!(!Path::new(private).exists());
+    }
+    let status = must(Command::new("rtk").args(["--json", "daemon", "status"]));
+    let classes = result(serde_json::from_str(&status).unwrap())["classes"].clone();
+    assert_eq!(classes["custodian"], "SC-2", "{classes}");
+    fs::write("briefing", briefing).unwrap();
+}
+
+/// The same agent, this time with a program selected by the administrator.
+fn administered(report: &mut Report, alice: &Minted, bob: &Minted, space: &Value) {
+    let workspace = Path::new("/srv/agent");
+    fs::create_dir_all(workspace).unwrap();
+    chown(workspace, Some(uid(&Service::Endpoint.user())), None).unwrap();
+    fs::set_permissions(workspace, fs::Permissions::from_mode(0o700)).unwrap();
+    let overrides = Path::new("/etc/systemd/system/rtkd-run.service.d");
+    fs::create_dir_all(overrides).unwrap();
+    fs::write(
+        overrides.join("workspace.conf"),
+        "[Service]\nReadWritePaths=/srv/agent\n",
+    )
+    .unwrap();
+    systemctl(&["daemon-reload"]);
+    fs::create_dir_all("/usr/local/bin").unwrap();
+    std::os::unix::fs::symlink(program("rtk"), "/usr/local/bin/rtk").unwrap();
+    let list = Service::Endpoint.configured("agents", "toml");
+    let entry = format!(
+        "[agents.\"{}\"]\ncommand = [{:?}, \"confined-agent\"]\nworkspace = {workspace:?}\n",
+        bob.principal(),
+        program("program"),
+    );
+    let restart = || {
+        systemctl(&["restart", "rtkd-run.service"]);
+        earns_sc2("endpoint");
+    };
+    let unavailable = |reason: &str| {
+        eventually(reason, || {
+            let view = shown(bob);
+            view["unavailable"]["reason"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason))
+                .then_some(())
+                .ok_or_else(|| view.to_string())
+        });
+    };
+    fs::write(&list, &entry).unwrap();
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o666)).unwrap();
+    restart();
+    unavailable("root alone");
+    fs::set_permissions(&list, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&list, format!("{entry}confined = false\n")).unwrap();
+    restart();
+    unavailable("needs an absolute command, confinement");
+    fs::write(&list, &entry).unwrap();
+    restart();
+    unavailable("listed in both");
+    let session_runs = || fs::read_to_string("/home/operator/agent/runs").unwrap();
+    let before = session_runs();
+    alice.wake(space, bob, "administrator launch");
+    eventually("the disputed wake waits", || {
+        let inbox = bob.ask(&["inbox"]).to_string();
+        inbox
+            .contains("administrator launch")
+            .then_some(())
+            .ok_or(inbox)
+    });
+    unavailable("listed in both");
+    assert!(!workspace.join("briefing").exists());
+    fs::remove_file("/home/operator/.config/ratatoskr/agents.toml").unwrap();
+    in_session(&["stop", STARTER_UNIT]);
+    // Restart clears the observation of the unconfined inbox call above.
+    restart();
+    eventually("the installation alone can now start it", || {
+        let view = shown(bob);
+        (view["enforcement"] == "X2" && view["activation"]["last"]["detail"] == "completed")
+            .then_some(())
+            .ok_or_else(|| view.to_string())
+    });
+    assert_eq!(session_runs(), before);
+    let briefing = fs::read_to_string(workspace.join("briefing")).unwrap();
+    assert!(briefing.contains("  | administrator launch\n"));
+    let standing = |confined: bool| {
+        let args = json!({"space": space}).to_string();
+        eventually("the sender sees the installed agent's class", || {
+            let view = result(alice.ask(&["space", "get", "--args", &args]));
+            view["member_classes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["principal"] == bob.principal())
+                .and_then(|row| row["declared_enforcement"].as_str())
+                .filter(|class| (*class == "X2") == confined)
+                .map(|_| ())
+                .ok_or_else(|| view.to_string())
+        });
+    };
+    standing(true);
+    result(bob.ask(&["daemon", "status"]));
+    standing(false);
+    fs::remove_file(&list).unwrap();
+    unavailable("agents-endpoint.toml changed");
+    report.step("the administrator's agent runs confined without a session, a duplicate listing blocks it, and independent use withdraws X2");
 }

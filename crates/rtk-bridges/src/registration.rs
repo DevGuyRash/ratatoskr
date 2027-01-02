@@ -15,8 +15,13 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+/// Where the store counts possible duplicates of a registration's deliveries, with the last requests
+/// counted.
+pub(crate) const DUPLICATES: &str = "possible-duplicates";
+const COUNTED: usize = 16;
+
 /// The control name a notify registration's sequenced declaration carries.
-pub const DECLARATION: &str = "rtk-bridges.registration";
+pub use rtk_sdk::NOTIFY_CONTROL as DECLARATION;
 /// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
 // Every member's endpoint renders an attachment's approval and reads its announcement, so both are
 // the SDK's.
@@ -57,6 +62,17 @@ pub enum Mode {
     RelaySealed,
 }
 impl Mode {
+    pub(crate) fn summary_interval(&self) -> Option<rtk_types::DurationMs> {
+        match self {
+            Self::Notify {
+                choice: DigestChoice::Summary,
+                cadence,
+                ..
+            } if *cadence != Cadence::Immediate => Some(cadence.interval()),
+            _ => None,
+        }
+    }
+
     pub fn wire(&self) -> BridgeMode {
         match self {
             Self::Notify { .. } => BridgeMode::Notify,
@@ -102,6 +118,31 @@ pub fn attachment_of(
     rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
+    /// The conversations it mirrors, the one of the space's main thread first. A Discord server is
+    /// divided into channels, so an operator may name several there, separated by commas; each of
+    /// the others is a thread of the space (PRD §17.6).
+    pub(crate) fn channels(&self) -> impl Iterator<Item = &str> {
+        let several = self.platform == Platform::Discord;
+        self.target.split(move |c| several && c == ',')
+    }
+    /// Where what is said in the main thread is posted.
+    pub(crate) fn place(&self) -> &str {
+        self.channels().next().unwrap_or(&self.target)
+    }
+    fn check_target(&self) -> Result<()> {
+        check_id(&self.target)?;
+        let mut named = std::collections::BTreeSet::new();
+        if self
+            .channels()
+            .any(|channel| channel.is_empty() || !named.insert(channel))
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
+    pub fn matrix_relay(&self) -> bool {
+        self.platform == Platform::Matrix && matches!(self.mode, Mode::RelaySealed)
+    }
     pub fn approval_text(&self) -> String {
         match self.mode {
             Mode::Notify { .. } => format!(
@@ -109,6 +150,9 @@ impl Config {
                 self.platform.display_name()
             ),
             Mode::Mirror => format!("{}: {MIRROR_APPROVAL}", self.platform.display_name()),
+            Mode::RelaySealed if self.matrix_relay() => {
+                rtk_labels::guarantees::MATRIX_RELAY_LABEL.into()
+            }
             Mode::RelaySealed => format!(
                 "{} Visible to mail providers: {}.",
                 RELAY_LABEL, UNPROTECTED_FIELDS
@@ -116,13 +160,18 @@ impl Config {
         }
     }
 }
-/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP mail to the key the
-/// recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the email
-/// bridge and the OpenPGP feature. Elsewhere its exact refusal is `capability-absent` (§22.8), at
-/// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
-/// send. S/MIME is not built.
+/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP or S/MIME mail to
+/// the key the recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the
+/// email bridge and one of the two features. An encrypted Matrix room needs a separate independent
+/// review of its composition besides. Elsewhere the exact refusal is `capability-absent` (§22.3,
+/// §22.8), at the ceremony and again at the attachment, so no destination grows for a bridge that
+/// cannot send.
 pub fn relay_sealed_built(platform: Platform) -> bool {
-    cfg!(feature = "openpgp") && platform == Platform::Email
+    #[cfg(feature = "matrix")]
+    if platform == Platform::Matrix {
+        return rtk_custodian::adapter::platform::matrix_reviewed();
+    }
+    cfg!(any(feature = "openpgp", feature = "smime")) && platform == Platform::Email
 }
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
 pub struct RegistrationChecks {
@@ -142,7 +191,6 @@ struct Stored {
 }
 #[derive(Clone)]
 pub struct Registration {
-    trace: Option<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) config: Config,
     pub(crate) store: BridgeStore,
     lock: Arc<RwLock<bool>>,
@@ -219,45 +267,37 @@ impl Registration {
         journal: &impl RegistrationJournal,
         now: Timestamp,
     ) -> Result<Self> {
-        checks.authority.map_err(Error)?;
-        checks.space_policy.map_err(Error)?;
-        check_id(&config.namespace)?;
-        check_id(&config.target)?;
-        check_id(&config.destination_name)?;
-        if config.expires <= now {
-            return Err(Outcome::PolicyInputStale.into());
-        }
         let notify = matches!(config.mode, Mode::Notify { .. });
-        if checks.caller != config.registrant {
-            return Err(Outcome::PolicyDenied.into());
+        crate::trace::Gate::Declare {
+            authority: checks.authority,
+            policy: checks.space_policy,
+            target: check_id(&config.namespace)
+                .and_then(|()| config.check_target())
+                .and_then(|()| check_id(&config.destination_name))
+                .map_err(|e| e.0),
+            expires: config.expires,
+            same_caller: checks.caller == config.registrant,
+            notify,
+            approval: checks.approval,
+            wording: !notify
+                && checks.approved_text.as_deref() == Some(config.approval_text().as_str()),
+            locked: checks.locked,
+            public_repository: config.platform == Platform::Github && !checks.private_repository,
+            qualified: milestones.has(
+                config.platform,
+                if notify {
+                    Stage::NotifyEgress
+                } else {
+                    Stage::IngestMirror
+                },
+            ),
+            available: !matches!(config.mode, Mode::RelaySealed)
+                || relay_sealed_built(config.platform),
         }
-        if !notify {
-            checks.approval.map_err(Error)?;
-            if checks.approved_text.as_deref() != Some(config.approval_text().as_str()) {
-                return Err(Outcome::CeremonyRequired.into());
-            }
-            if checks.locked || (config.platform == Platform::Github && !checks.private_repository)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-        }
-        if !milestones.has(
-            config.platform,
-            if notify {
-                Stage::NotifyEgress
-            } else {
-                Stage::IngestMirror
-            },
-        ) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(config.platform) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
+        .check(&store, now)?;
         let lock = store.gate(config.id, false)?;
         let ingest = store.ingest_gate(config.id)?;
         let reg = Self {
-            trace: None,
             config,
             store,
             lock,
@@ -318,9 +358,6 @@ impl Registration {
             BridgeMode::RelaySealed => Mode::RelaySealed,
             BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
         };
-        if declared != platform.name() || declaration.expires <= now {
-            return Err(Outcome::PolicyDenied.into());
-        }
         let config = Config {
             id: declaration.registration,
             generation: declaration.generation,
@@ -336,20 +373,22 @@ impl Registration {
             placement: declaration.destination.placement.clone(),
             expires: declaration.expires,
         };
-        platform.require(config.credential)?;
-        check_id(&config.namespace)?;
-        check_id(&config.target)?;
-        if declaration.approval_text != config.approval_text()
-            || declaration.destination != Self::destination_of(&config)?
-        {
-            return Err(Outcome::PolicyDenied.into());
+        crate::trace::Gate::Adopt {
+            platform: declared == platform.name(),
+            expires: declaration.expires,
+            target: platform
+                .require(config.credential)
+                .and_then(|_| check_id(&config.namespace))
+                .and_then(|()| config.check_target())
+                .map_err(|e| e.0),
+            wording: declaration.approval_text == config.approval_text(),
+            destination: Self::destination_of(&config)
+                .map(|d| declaration.destination == d)
+                .map_err(|e| e.0),
+            qualified: milestones.has(platform, Stage::IngestMirror),
+            available: !matches!(config.mode, Mode::RelaySealed) || relay_sealed_built(platform),
         }
-        if !milestones.has(platform, Stage::IngestMirror) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(platform) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
+        .check(&store, now)?;
         Self::persisted(config, store).await
     }
     /// A bridged pair's registration (PRD §6.11): made by the bridge itself when the pair space
@@ -364,7 +403,7 @@ impl Registration {
         }
         config.platform.require(config.credential)?;
         check_id(&config.namespace)?;
-        check_id(&config.target)?;
+        config.check_target()?;
         store
             .put(key("pair-registration", &config.id)?, true)
             .await?;
@@ -400,9 +439,16 @@ impl Registration {
             .await?
             .unwrap_or(false))
     }
+    /// The registration `config` that a space may have been told of before it was kept here, so that
+    /// it can be removed.
+    pub async fn resume(config: Config, store: BridgeStore) -> Result<Self> {
+        if !matches!(config.mode, Mode::Notify { .. }) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Self::persisted(config, store).await
+    }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {
-            trace: None,
             lock: store.gate(config.id, false)?,
             ingest: store.ingest_gate(config.id)?,
             config,
@@ -436,7 +482,6 @@ impl Registration {
         let lock = store.gate(s.config.id, s.removed)?;
         let ingest = store.ingest_gate(s.config.id)?;
         Ok(Self {
-            trace: None,
             config: s.config,
             store,
             lock,
@@ -445,12 +490,21 @@ impl Registration {
     }
     /// Record admission facts without platform credentials or destination names.
     pub fn with_trace(mut self, sink: Arc<dyn rtk_env::TraceSink>) -> Self {
-        self.trace = Some(sink);
+        self.store = self.store.with_trace(sink);
         self
     }
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Storage errors never authorize destruction of a device.
+    pub(crate) async fn ended(&self, now: Timestamp) -> Result<bool> {
+        let stored: Stored = self
+            .store
+            .get(self.key()?)
+            .await?
+            .ok_or(Error(Outcome::NotFound))?;
+        Ok(stored.removed || now >= stored.config.expires)
     }
     /// Whether the registration may act now: not removed, not revoked, not expired.
     pub async fn is_live(&self, now: Timestamp) -> bool {
@@ -560,6 +614,36 @@ impl Registration {
     ) -> Result<()> {
         self.store.put(key(name, &self.config.id)?, value).await
     }
+    /// Count how often the delivery `request` carried may have reached the platform more than once
+    /// (PRD §10.2, §10.6), before anything else says that it is over. Counted once for each request.
+    pub(crate) async fn count_duplicates(
+        &self,
+        runner: &rtk_sdk::EffectRunner,
+        carrier: SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Result<()> {
+        let more = runner
+            .duplicates(carrier, request)
+            .await
+            .map_err(crate::error::mapped)?;
+        if more == 0 {
+            return Ok(());
+        }
+        let row = key(DUPLICATES, &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let (total, mut counted): (u64, Vec<rtk_types::RequestId>) =
+                    crate::store::get(tx, &row)?.unwrap_or_default();
+                if counted.contains(&request) {
+                    return Ok(());
+                }
+                // One flight of each part is open at a time, so only the last ones can come back.
+                counted.push(request);
+                counted.drain(..counted.len().saturating_sub(COUNTED));
+                crate::store::put(tx, &row, &(total.saturating_add(more), counted))
+            })
+            .await
+    }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {
         Ok(self
@@ -606,6 +690,7 @@ impl Registration {
                     "new-member",
                     "request",
                     "decision-pending",
+                    "secret",
                     "digest",
                 ]
                 .into_iter()
@@ -668,7 +753,7 @@ impl Registration {
             .ok_or(Error(Outcome::NotFound))?;
         let same = stored.config == self.config;
         let live = live(removed, stored.removed, same, self.config.expires, now);
-        if let Some(sink) = &self.trace {
+        if let Some(sink) = &self.store.trace {
             sink.record(rtk_env::TraceRecord::new(
                 "runtime.bridge.live",
                 rtk_codec::to_vec(&(removed, stored.removed, same, self.config.expires))

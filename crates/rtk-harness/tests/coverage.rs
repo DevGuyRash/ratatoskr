@@ -10,8 +10,17 @@ use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn signed_requirements_cover_each_pair_without_granting_implementation_status() {
     let (report, postgres) = support::run([1; 32], 17).unwrap();
-    // 44 classes, excluding six same-capability SC pairs and three other same-axis pairs.
-    assert_eq!(report.manifest.pairs.len(), 44 * 43 / 2 - 9);
+    // Exclude six same-capability SC pairs, three platform pairs and three other same-axis pairs.
+    assert_eq!(report.manifest.pairs.len(), 79 * 78 / 2 - 12);
+    for class in ["chat", "email", "phone"] {
+        assert!(report.manifest.pairs.iter().any(|pair| {
+            pair.first.as_str() == "bridge.platforms/1"
+                && pair.first_class == class
+                && pair.second.as_str() == "consent.bridge-opt-in"
+                && pair.second_class == "stale"
+                && pair.covered
+        }));
+    }
     assert!(report.manifest.pairs.iter().any(|p| {
         p.first.as_str() == "ceremony.cli"
             && p.second.as_str() == "identity.device-code"

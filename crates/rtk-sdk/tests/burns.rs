@@ -566,6 +566,95 @@ fn within_a_minute(mut compose: Compose) -> Compose {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_register_projection_neither_spends_nor_repeats_a_counted_view() {
+    let p = Pair::new(Arc::new(SystemClock), 7511).await;
+    let mut compose = write(p.space, p.thread, b"limited");
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let message = p.alice_sends(compose).await;
+    let bob = &p.bob.endpoint;
+    assert_eq!(
+        bob.register(p.space, "status".into())
+            .await
+            .err()
+            .map(|e| e.outcome()),
+        Some(Outcome::NotVisible)
+    );
+    let refs = bob
+        .register_history_refs(p.space, "status".into(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(refs, [message]);
+    assert!(matches!(
+        bob.visible_message(message).await,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::NotVisible))
+    ));
+    assert!(matches!(
+        bob.dispatch(message).await.unwrap().message_value.payload(),
+        rtk_proto::DispatchPayload::Content(Payload::State(write)) if write.value == b"limited"
+    ));
+    assert!(bob.dispatch(message).await.is_err());
+    assert!(bob.visible_message(message).await.is_err());
+    assert_eq!(
+        p.alice
+            .endpoint
+            .register(p.space, "status".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"limited"
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_register_write_expires_before_its_first_counted_view() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let p = Pair::within(clock.clone(), 7513, true).await;
+    let rule = p
+        .alice
+        .endpoint
+        .coordinate(
+            p.space,
+            rtk_delivery::CoordinationCommand::RegisterHistory {
+                register: "status".into(),
+                history: rtk_delivery::RegisterHistory::LatestOnly(BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(10),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    p.a.wait_accepted(rule, WAIT).await.unwrap();
+    let mut compose = write(p.space, p.thread, b"unopened");
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let old = p.alice_sends(compose).await;
+    let current = p.alice_sends(write(p.space, p.thread, b"current")).await;
+    clock.advance(DurationMs::from_secs(11));
+    let bob = &p.bob.endpoint;
+    assert_eq!(
+        bob.dispatch(old).await.unwrap_err().outcome(),
+        Outcome::BurnedBeforeDelivery
+    );
+    assert_eq!(status(&p.bob, old).await, HistoryStatus::Burned);
+    assert_eq!(
+        bob.register(p.space, "status".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .seq,
+        current.seq
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_burned_register_write_falls_back_and_no_copy_of_it_is_left() {
     let p = Pair::new(Arc::new(SystemClock), 501).await;
     let green = p.alice_sends(write(p.space, p.thread, b"green")).await;
@@ -650,8 +739,53 @@ async fn incident_floor_refuses_an_explicit_burn_and_both_members_keep_sending()
         client.wait_accepted(sent, WAIT).await.unwrap();
         held(recipient, sender.endpoint.sent_ref(sent).await.unwrap()).await;
     }
+    let mut kept = text(space, info.main_thread, "kept under the floor");
+    kept.burn = Some(HeaderBurnClass {
+        hide_until_floor: true,
+        ..Default::default()
+    });
+    let id = alice.endpoint.send(kept).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let kept = alice.endpoint.sent_ref(id).await.unwrap();
+    held(&bob, kept).await;
+    let floor = bob.endpoint.burn_own_copy(kept).await.unwrap().unwrap();
+    assert_eq!(bob.endpoint.erasure(kept).await.unwrap(), Erasure::Held);
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .signed_receipts(kept)
+            .await
+            .unwrap()
+            .iter()
+            .any(|signed| {
+                signed
+                    .verify(&bob.endpoint.device_key())
+                    .is_ok_and(|r| r.hidden_until() == Some(floor))
+            })
+    })
+    .await;
+    assert!(
+        alice
+            .endpoint
+            .receipts(kept)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.claims_deletion())
+    );
     // Incident's floor is exactly 30 days (§6.15), inclusive at the boundary (§8.3).
     clock.advance(DurationMs::from_days(30));
+    bob.endpoint.burn_own_copy(kept).await.unwrap();
+    let claims = bob.endpoint.signed_receipts(kept).await.unwrap();
+    assert!(
+        claims
+            .iter()
+            .any(|r| r.statement.hidden_until() == Some(floor))
+    );
+    assert!(claims.iter().any(|r| {
+        r.verify(&bob.endpoint.device_key())
+            .is_ok_and(|r| r.claims_deletion())
+    }));
     assert!(alice.endpoint.request_burn(target).await.is_ok());
     a.close().await;
     b.close().await;
@@ -877,6 +1011,7 @@ async fn never_held_quote_burn(native: Option<bool>) {
                 space,
                 Ok(rtk_broker::burn_feed::Page {
                     query: rtk_broker::burn_feed::Query {
+                        witnessed: None,
                         space,
                         after: 0,
                         nonce: [0; 32],
@@ -888,6 +1023,7 @@ async fn never_held_quote_burn(native: Option<bool>) {
                                 prev_hash: entry.prev_hash(),
                                 notice: Some(notice),
                                 proof: None,
+                                compacted: None,
                             },
                             &pki.broker,
                         )
@@ -963,6 +1099,12 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
     let exported = p
         .alice_sends(within_a_minute(text(p.space, p.thread, "export me soon")))
         .await;
+    let (_, staged) = p
+        .bob
+        .endpoint
+        .stage_bundle_files(p.space, Seq(exported.seq.0 - 1), 1 << 24, 10_000, false)
+        .await
+        .unwrap();
     let locator = p.bob.endpoint.create_locator(located).await.unwrap();
     assert!(p.bob.endpoint.body(read).await.is_ok());
     assert_eq!(
@@ -977,6 +1119,16 @@ async fn an_elapsed_trigger_burns_the_copy_at_every_content_boundary() {
     );
 
     clock.advance(DurationMs::from_mins(2));
+    // No other read or export has burned the staged message yet.
+    assert_eq!(
+        p.bob
+            .endpoint
+            .publish_bundles(vec![staged])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::BundleStale
+    );
     // Reading the body: refused, and the copy is burned for good.
     assert_eq!(
         p.bob.endpoint.body(read).await.unwrap_err().outcome(),

@@ -6,19 +6,222 @@
 mod common;
 
 use common::*;
+use rtk_broker::SpacePolicy;
 use rtk_broker::endpoint_feeds::{FeedCursor, FeedSnapshot, RevokedSecret};
-use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
+use rtk_broker::wire::{AuthorityAck, BurnSubmit, PolicyChange, RevokeSubmit, SecretRevocationAck};
+use rtk_proto::custody::{CustodyMember, GrantAnchor};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
 };
-use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
+use rtk_types::{Generation, Kind, MessageRef, OpClass, Outcome, SecretHandleId, Seq, SpaceId};
 
 on_both! {
     both_feeds_require_the_roster_identity_and_allow_rotation => roster_identity;
     a_feed_checks_both_the_principal_and_its_device => same_number;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
     a_burn_crossing_a_key_change_goes_by_the_journal_clock => across_rotation;
+    a_custodians_page_names_every_control_after_the_signed_grants => controls;
     a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+/// Publish the space's policy with grants signed by `signer`, as of `through`.
+async fn anchor(
+    client: &mut Client,
+    signer: &Identity,
+    space: SpaceId,
+    held: &mut SpacePolicy,
+    through: u64,
+) -> Result<(), Outcome> {
+    let mut policy = held.clone();
+    policy.generation = held.generation.next().unwrap();
+    policy.custody = Some(
+        Signed::sign(
+            GrantAnchor {
+                space,
+                through: Seq(through),
+                grants: [through as u8; 32],
+                issuer: signer.device,
+            },
+            &signer.key,
+        )
+        .unwrap(),
+    );
+    let change = PolicyChange {
+        space,
+        policy: policy.clone(),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&change).await)?;
+    *held = policy;
+    Ok(())
+}
+
+async fn control(client: &mut Client, space: SpaceId, held: &SpacePolicy) -> SendAccepted {
+    let spec = Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Control,
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let sent = message(&client.id, space, 0, &spec, b"sealed");
+    open_or_refusal(&client.call(&sent).await).unwrap()
+}
+
+/// §7.11 step 3. The broker cannot read what a control says. A custodian learns from it which ones
+/// there are, so that nobody on the way can leave out a stop.
+async fn controls(env: Env) {
+    let _others = PAUSES.read().await;
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut client).await;
+    let mut held = SpacePolicy::new_private(owner.principal);
+    // Behind the grants, and from the first one on.
+    let (everything, first_on) = (Some(Seq(u64::MAX)), Some(Seq(0)));
+    let page = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap();
+    assert_eq!(page.custody, None, "nobody signed any grants");
+
+    let before = control(&mut client, space, &held).await;
+    let through = before.annotation.statement.seq.0;
+    // The grants are the publisher's own word, and none about what is still to come.
+    let stranger = env.org.identity();
+    for (signer, through) in [(&stranger, through), (&owner, through + 100)] {
+        assert!(
+            anchor(&mut client, signer, space, &mut held, through)
+                .await
+                .is_err()
+        );
+    }
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let first = control(&mut client, space, &held).await;
+    let spec = Spec {
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let text = message(&client.id, space, 0, &spec, b"no control");
+    open_or_refusal::<SendAccepted>(&client.call(&text).await).unwrap();
+    // This control goes through the authority journal, between two ordinary controls.
+    let change = Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Control,
+        claim: Some((rtk_proto::StateChange::AuthorityChange, Generation(0))),
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let sent = message(&owner, space, 0, &change, b"sealed authority");
+    let second: SendAccepted = open_or_refusal(&client.call(&sent).await).unwrap();
+    drop(client);
+    broker.stop().await;
+
+    // Another primary over the same store lists the same ones.
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let third = control(&mut client, space, &held).await;
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap()
+        .custody
+        .unwrap();
+    assert_eq!(Some(&head.anchor), held.custody.as_ref());
+    assert_eq!(
+        head.members.get(&owner.device),
+        Some(&CustodyMember {
+            principal: owner.principal,
+            key: owner.key.verifying_key(),
+            since: head.members[&owner.device].since,
+        })
+    );
+    let digest = |accepted: &SendAccepted| {
+        let annotation = &accepted.annotation.statement;
+        (annotation.seq, annotation.header_digest)
+    };
+    let listed: Vec<_> = head
+        .controls
+        .iter()
+        .map(|mark| {
+            assert_eq!(mark.sender, owner.principal);
+            (mark.seq, mark.header.digest().unwrap())
+        })
+        .collect();
+    assert_eq!(listed, [&first, &second, &third].map(digest));
+
+    // Newer grants take in what came before them.
+    let through = second.annotation.statement.seq.0;
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], everything)
+        .await
+        .unwrap()
+        .custody
+        .unwrap();
+    assert_eq!(
+        head.controls.iter().map(|c| c.seq).collect::<Vec<_>>(),
+        [third.annotation.statement.seq]
+    );
+    // More than a page holds, and nobody signs new grants: the rest follows.
+    for _ in 0..256 {
+        control(&mut client, space, &held).await;
+    }
+    let mut after = everything;
+    let mut behind = Vec::new();
+    for more in [true, false] {
+        let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
+            .await
+            .unwrap()
+            .custody
+            .unwrap();
+        assert_eq!(head.more, more);
+        after = Some(head.through);
+        behind.extend(head.controls.into_iter().map(|c| c.seq));
+    }
+    assert_eq!(behind.len(), 1 + 256);
+    assert_eq!(behind[0], third.annotation.statement.seq);
+    assert!(behind.is_sorted());
+    // Whoever read all of it is told nothing twice.
+    let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
+        .await
+        .unwrap()
+        .custody
+        .unwrap();
+    assert!(head.controls.is_empty() && !head.more);
+    assert_eq!(Some(head.through), after);
+    // Once grants take them in, whoever saw none of them is told all, a page at a time.
+    let last = control(&mut client, space, &held).await;
+    let through = last.annotation.statement.seq.0;
+    anchor(&mut client, &owner, space, &mut held, through)
+        .await
+        .unwrap();
+    let mut after = first_on;
+    let mut told = Vec::new();
+    for more in [true, false] {
+        let head = feeds_with(&mut client, &broker.key, &[space], &[], after)
+            .await
+            .unwrap()
+            .custody
+            .unwrap();
+        assert_eq!(head.more, more);
+        assert_eq!(Some(head.through), head.controls.last().map(|c| c.seq));
+        after = Some(head.through);
+        told.extend(head.controls.into_iter().map(|c| c.seq));
+    }
+    assert_eq!(told.len(), 4 + 256 + 1);
+    assert_eq!(told[0], before.annotation.statement.seq);
+    assert!(told.is_sorted());
+    // A position that is no control's would skip some.
+    let between = feeds_with(
+        &mut client,
+        &broker.key,
+        &[space],
+        &[],
+        Some(Seq(second.annotation.statement.seq.0 - 1)),
+    )
+    .await;
+    assert!(matches!(between, Err(Outcome::PolicyDenied)));
+    broker.stop().await;
 }
 
 async fn same_number(env: Env) {
@@ -36,6 +239,31 @@ async fn same_number(env: Env) {
     let mut member = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut member).await;
     let mut stranger = Client::connect(broker.addr, &env.ca, &other).await;
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(owner.principal),
+            kt_entry_of(owner.principal, &owner.credential, &[&owner.certificate]),
+        )
+        .await;
+    let page = feeds(&mut member, &broker.key, &[], &[]).await.unwrap();
+    let proof = page.home.unwrap();
+    let checked = proof.verify(&broker.key).unwrap();
+    assert_eq!(
+        checked.listed(checked.at).unwrap().certificate,
+        owner.certificate.statement
+    );
+    assert!(
+        checked
+            .listed(
+                checked
+                    .at
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            )
+            .is_none()
+    );
+    let other_page = feeds(&mut stranger, &broker.key, &[], &[]).await.unwrap();
+    assert!(other_page.home.unwrap().statement.directory.is_none());
     assert_eq!(
         feeds(&mut stranger, &broker.key, &[space], &[]).await.err(),
         Some(Outcome::NotFound)
@@ -43,6 +271,62 @@ async fn same_number(env: Env) {
     feeds(&mut member, &broker.key, &[space], &[])
         .await
         .unwrap();
+    let add = commit(&owner, space, 0, Generation(1), &[&other], &[]);
+    open_or_refusal::<SendAccepted>(&member.call(&add).await).unwrap();
+    for client in [&mut member, &mut stranger] {
+        feeds(client, &broker.key, &[space], &[]).await.unwrap();
+        resume(client, space, 0).await;
+    }
+    // The common fixture normally assumes globally distinct device numbers.
+    // Begin the second person's independent chain at genesis.
+    let prior = sender_head(space, &owner);
+    rewind_sender(space, &other, None);
+    let reply = send_text(&mut stranger, space, 1, b"second principal").await;
+    rewind_sender(space, &owner, prior);
+    let answer = send_text(&mut member, space, 1, b"first principal").await;
+    assert_eq!(
+        answer.annotation.statement.seq.0,
+        reply.annotation.statement.seq.0 + 1
+    );
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    open_or_refusal::<AuthorityAck>(&stranger.call(&burn(&other, space, &reply)).await).unwrap();
+    let read = ReportsRead { space, taken: 0 };
+    let page: KeptReports = open_or_refusal(&stranger.call(&read).await).unwrap();
+    assert!(
+        page.reports
+            .iter()
+            .any(|report| matches!(report, Report::Receipt(signed)
+        if signed.verify(&broker.key).unwrap().subject() ==
+            &rtk_proto::ReceiptSubject::Message(reply.annotation.statement.message_ref())))
+    );
+    let page: KeptReports = open_or_refusal(&member.call(&read).await).unwrap();
+    assert!(page.reports.is_empty());
+
+    // Each principal must approve the deletion independently, even with the same device number.
+    use rtk_broker::compact::{COMPACT, Open, Submit};
+    let ask =
+        async |client: &mut Client, who: &Identity, signed: Option<rtk_proto::CompactSigner>| {
+            let submit = Signed::sign(Submit { space, signed }, &who.key).unwrap();
+            let frame = client.corr_frame(Frame {
+                cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                op: COMPACT.into(),
+                corr: 0,
+                body: rtk_codec::to_vec(&submit).unwrap(),
+            });
+            open_or_refusal::<Open>(&client.call_frame(frame).await).unwrap()
+        };
+    let open = ask(&mut member, &owner, None).await;
+    assert_eq!(open.missing, 2);
+    let proposal = open.proposal.unwrap();
+    let sign = |who: &Identity, from| rtk_proto::CompactSigner {
+        certificate: who.certificate.clone(),
+        statement: Signed::sign(proposal.statement(from, who.device).unwrap(), &who.key).unwrap(),
+    };
+    let first = ask(&mut member, &owner, Some(sign(&owner, Seq(0)))).await;
+    assert_eq!(first.missing, 1);
+    assert!(!ask(&mut stranger, &other, None).await.answered);
+    let last = ask(&mut stranger, &other, Some(sign(&other, Seq(1)))).await;
+    assert_eq!(last.missing, 0);
     broker.stop().await;
 }
 
@@ -116,6 +400,7 @@ fn space_cursor(snapshot: &FeedSnapshot, space: SpaceId) -> FeedCursor {
 
 async fn burn_page(client: &mut Client, space: SpaceId) -> Frame {
     let query = rtk_broker::burn_feed::Query {
+        witnessed: None,
         space,
         after: 0,
         nonce: [random16(), random16()].concat().try_into().unwrap(),

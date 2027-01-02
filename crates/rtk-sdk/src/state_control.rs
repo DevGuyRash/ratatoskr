@@ -67,17 +67,7 @@ fn is_named(name: &str) -> bool {
 }
 /// Whether the control `name` may change what a member may do in the space or whom it may let in, and
 /// with it whether a commit counts.
-pub(crate) fn changes_authority(name: &str) -> bool {
-    [
-        crate::authority::CONTROL,
-        crate::governance::ROLE_CONTROL,
-        crate::governance::GRANT_CONTROL,
-        crate::governance::GRANT_REVOKE_CONTROL,
-        crate::space_management::CONTROL,
-        crate::permission::ENDED_CONTROL,
-    ]
-    .contains(&name)
-}
+pub(crate) use rtk_proto::custody::changes_authority;
 /// Whether `payload` may take something from somebody: a right, a permission, or work that was going
 /// on. The key that a member's grants are signed with, and a request to leave, count as that: whoever
 /// lacks the one takes a later stop for void, and whoever lacks the other the commit that follows it.
@@ -110,12 +100,16 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
         .contains(&name.as_str())
         || name == crate::derivation::WIDENING_CONTROL
             && crate::derivation::widening_takes_away(body)
+        || name == crate::coordination::CONTROL && crate::coordination::takes_away(body)
         || is_call_control(name) && call_takes_away(body)
 }
 /// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes
 /// something away. Members hand each other copies of nothing else.
 pub(crate) fn leaves_behind(payload: &Payload) -> bool {
-    of(payload).is_some() || takes_away(payload)
+    of(payload).is_some()
+        || takes_away(payload)
+        || matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+            if name == crate::request_lifecycle::CONTROL || name == crate::acceptance::CONTROL)
 }
 /// Whether every member has to be able to read `payload` for as long as the space keeps anything: what
 /// [`leaves_behind`], and what an Add is checked against.
@@ -158,11 +152,29 @@ fn is_call_control(_: &str) -> bool {
     false
 }
 
-/// The name and body of the state control `payload` is, if it is one.
+/// The name and body of the state control `payload` is, if it is one. What a change of authority says
+/// to the custodians in front of its body is compared before it applies ([`crate::custody_evidence::check`]).
 pub(crate) fn of(payload: &Payload) -> Option<(&str, &[u8])> {
     match payload {
         Payload::Control(ControlPayload::Domain { name, body }) if is_named(name) => {
-            Some((name, body))
+            let own = match rtk_proto::custody::Shift::split(body) {
+                Ok((_, own)) if changes_authority(name) => own,
+                // One that is malformed is no body either, and is refused as that.
+                _ => body,
+            };
+            Some((name, own))
+        }
+        _ => None,
+    }
+}
+
+/// What the change of authority `payload` says to the custodians. `None` for anything else.
+fn says(payload: &Payload) -> Option<Option<rtk_proto::custody::Shift>> {
+    match payload {
+        Payload::Control(ControlPayload::Domain { name, body }) if changes_authority(name) => {
+            // One that is malformed is refused as a body.
+            let (shift, _) = rtk_proto::custody::Shift::split(body).ok()?;
+            Some(shift)
         }
         _ => None,
     }
@@ -175,16 +187,36 @@ pub(crate) struct Author {
     key: VerifyingKey,
 }
 impl Author {
-    pub(crate) fn of(roster: &[DeviceCertificate], device: DeviceId) -> Result<Self> {
+    /// The member `principal` with its `device`.
+    pub(crate) fn of(
+        roster: &[DeviceCertificate],
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<Self> {
         let member = roster
             .iter()
-            .find(|member| member.device == device)
+            .find(|member| (member.principal, member.device) == (principal, device))
             .ok_or(Outcome::NotAdmitted)?;
         Ok(Self {
-            principal: member.principal,
+            principal,
             device,
             key: member.device_key,
         })
+    }
+    /// The member that signed `header`. Two people can have the device number it names: then the key
+    /// says whose it is.
+    fn signed(roster: &[DeviceCertificate], header: &SignedHeader) -> Result<Self> {
+        let device = header.statement.sender_device;
+        let mut holders = roster.iter().filter(|member| member.device == device);
+        let only = holders.next().filter(|_| holders.next().is_none());
+        let member = only
+            .or_else(|| {
+                roster.iter().find(|member| {
+                    member.device == device && header.verify(&member.device_key).is_ok()
+                })
+            })
+            .ok_or(Outcome::NotAdmitted)?;
+        Self::of(roster, member.principal, device)
     }
 
     /// The key the device's leaf holds at that position.
@@ -225,11 +257,37 @@ pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> b
     }
 }
 
+/// The broker cannot distinguish a tightening inside a sealed document, so every
+/// version takes the journal path. Role edits have their own journaled marker for audit (§19).
+pub(crate) fn journaled(payload: &Payload) -> bool {
+    matches!(
+        of(payload),
+        Some((
+            crate::authority::CONTROL | crate::governance::GRANT_REVOKE_CONTROL,
+            _
+        ))
+    )
+}
+
+pub(crate) fn withdraws_approval(payload: &Payload) -> bool {
+    matches!(payload, Payload::Control(ControlPayload::Domain { name, .. })
+        if name == crate::approval::REVOKE_CONTROL)
+}
+
 /// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
 /// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
 /// one learns from its header that it lacks it.
 pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
-    takes_away(payload) && header.op_class != rtk_types::OpClass::Control
+    (takes_away(payload) && header.op_class != rtk_types::OpClass::Control)
+        || (header.claimed_state_change == Some(rtk_proto::StateChange::RevokeApproval)
+            && !withdraws_approval(payload))
+        || journaled(payload)
+            != (header.claimed_state_change == Some(rtk_proto::StateChange::AuthorityChange))
+}
+
+/// Role contents stay sealed. The broker sees the type of change for its audit (§9.3).
+pub(crate) fn role_change(payload: &Payload) -> bool {
+    of(payload).is_some_and(|(name, _)| name == crate::governance::ROLE_CONTROL)
 }
 
 /// Every member receives the control, for as long as the space keeps anything, and it says nothing
@@ -245,6 +303,8 @@ pub(crate) fn check_form(
         return Err(Outcome::PolicyDenied.into());
     }
     if names_its_end(header)
+        || role_change(&body.payload)
+            != (header.claimed_state_change == Some(rtk_proto::StateChange::RoleChange))
         || hides_what_it_takes(header, &body.payload)
         || body.payload.kind() != header.kind
         || body.reply_to.is_some()
@@ -274,7 +334,7 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
-    let author = Author::of(&roster, header.statement.sender_device)?;
+    let author = Author::signed(&roster, header)?;
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
     // newcomer holds, or halt the space, with a digest nobody can check.
@@ -289,7 +349,8 @@ pub(crate) fn apply(
             return crate::newcomer::receive_anchor(ctx, space, &author, bytes);
         }
         crate::newcomer::REQUEST_CONTROL => {
-            return crate::newcomer::receive_request(ctx, space, author.device);
+            let slot = crate::chain::slot(ctx.tx, space, author.principal, author.device)?;
+            return crate::newcomer::receive_request(ctx, space, slot);
         }
         crate::permission::ENDED_CONTROL => {
             return crate::permission::apply_ended(ctx, space, &author, bytes);
@@ -319,7 +380,19 @@ pub(crate) fn apply(
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
         crate::permission::follow(ctx, space)?;
     }
+    crate::succession::proof::keep(ctx, name, annotation, header, body)?;
     let before = crate::newcomer::state_size(ctx, space)?;
+    let place = (seq, author.device);
+    let gave = match says(&body.payload) {
+        Some(says) => Some(crate::custody_evidence::check(
+            ctx,
+            space,
+            (name, bytes),
+            says.as_ref(),
+            place,
+        )?),
+        None => None,
+    };
     let effect = match name {
         crate::andon::ANDON_CONTROL | crate::andon::LEGACY_ANDON_CONTROL => {
             let message = annotation.statement.message_ref();
@@ -378,10 +451,17 @@ pub(crate) fn apply(
             let device = header.statement.sender_device;
             let said = crate::governance::Said::Decision;
             crate::governance::consent_said(ctx.tx, message, author.principal, device, said)?;
-            Effect::Bounded
+            if name == crate::derivation::WIDENING_CONTROL {
+                Effect::Added
+            } else {
+                Effect::Bounded
+            }
         }
         _ => return Err(Outcome::Malformed.into()),
     };
+    if let Some(gave) = gave {
+        crate::custody_evidence::note(ctx, space, place, gave)?;
+    }
     if changes_rights {
         // A change that waited for its commit on an earlier generation waits in vain now.
         crate::space_management::drop_abandoned(ctx, space, &roster)?;
@@ -395,6 +475,21 @@ pub(crate) fn apply(
     }
     if matches!(effect, Effect::Added) {
         let after = crate::newcomer::state_size(ctx, space)?;
+        if changes_rights
+            && (after > before || after > MAX_STATE)
+            && crate::missed::uncertain_size(ctx.tx, space, seq)?
+        {
+            ctx.unjudged.set(true);
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "missing state could change whether this right fits",
+                space,
+                seq,
+                before,
+                after
+            );
+        }
         if after > MAX_STATE && after > before {
             return Err(Outcome::Overloaded.into());
         }

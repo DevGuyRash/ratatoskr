@@ -5,11 +5,12 @@
 //! primary, and compares the projections field by field (`rtk_secrets::twin::TwinGate`).
 //! Before either request it reserves the worst declared identifier capacity and the one-bit
 //! mismatch alarm against both lineages. A field reaches the agent only when it matched byte for
-//! byte (or conforms to a declared identifier scheme); a mismatch re-issues the pair once; a
+//! byte (or conforms to a declared identifier scheme). An answer to only one of the two that the
+//! adapter refuses is a mismatch too. A mismatch re-issues the pair once; a
 //! persistent mismatch quarantines the operation for this secret (it falls to MRA-3), charges
 //! one bit to each lineage, records `orp-reflection-suspected`, raises adapter review and tells
 //! the creator to rotate at the source.
-use crate::adapter::{FieldRuleSpec, OperationManifest};
+use crate::adapter::{FieldRuleSpec, FieldType, IdentifierSpec, OperationManifest, ParamMap};
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::scrub::Scrubber;
@@ -19,6 +20,7 @@ use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
 use rtk_secrets::machine::AdmittedUse;
+use rtk_secrets::policy::Parameter;
 use rtk_secrets::twin::{
     CollisionBound, FieldRule, IdentifierScheme, ProjectionSchema, TwinCharge, TwinDecision,
     TwinGate, TwinMetadata,
@@ -52,10 +54,30 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
                 scheme,
                 capacity_bits,
             } => FieldRule::Identifier {
-                scheme: match scheme {
-                    "uuid-v4" => IdentifierScheme::UuidV4,
-                    "recomputed" => IdentifierScheme::Recomputed,
-                    _ => IdentifierScheme::MonotonicInteger { maximum: u64::MAX },
+                scheme: match (scheme, field.ty) {
+                    (IdentifierSpec::UuidV4, _) => IdentifierScheme::UuidV4,
+                    (IdentifierSpec::Recomputed { .. }, _) => IdentifierScheme::Recomputed,
+                    (IdentifierSpec::MonotonicInteger, FieldType::Integer { max, .. }) => {
+                        IdentifierScheme::MonotonicInteger {
+                            maximum: u64::try_from(max).unwrap_or(0),
+                        }
+                    }
+                    (IdentifierSpec::Timestamp, FieldType::Integer { min, max }) => {
+                        IdentifierScheme::Timestamp {
+                            minimum: u64::try_from(min).unwrap_or(0),
+                            maximum: u64::try_from(max).unwrap_or(0),
+                        }
+                    }
+                    (IdentifierSpec::Enumeration, FieldType::Enum(values)) => {
+                        IdentifierScheme::Enumeration(
+                            values
+                                .iter()
+                                .map(|value| value.as_bytes().to_vec())
+                                .collect(),
+                        )
+                    }
+                    // `build.rs` refuses every other pair. Nothing conforms to an empty set.
+                    _ => IdentifierScheme::Enumeration(Default::default()),
                 },
                 capacity: Charge::bits(capacity_bits)?,
             },
@@ -66,6 +88,28 @@ pub(crate) fn projection_schema(op: &OperationManifest) -> Result<ProjectionSche
         fields,
         max_field_bytes: 64 * 1024,
     })
+}
+
+/// What each identifier that repeats a part of the request has to be, from the request itself.
+fn recomputed(op: &OperationManifest, params: &ParamMap) -> BTreeMap<String, Vec<u8>> {
+    op.projection
+        .iter()
+        .filter_map(|field| {
+            let FieldRuleSpec::Identifier {
+                scheme: IdentifierSpec::Recomputed { from },
+                ..
+            } = field.rule
+            else {
+                return None;
+            };
+            let value = match params.get(from)? {
+                Parameter::Text(text) => text.clone(),
+                Parameter::Integer(number) => number.to_string(),
+                Parameter::Boolean(flag) => flag.to_string(),
+            };
+            Some((field.name.to_owned(), value.into_bytes()))
+        })
+        .collect()
 }
 
 /// Arm twin gating for a primary's MRA-2 operation (refused with `twin-not-distinct` or
@@ -218,6 +262,10 @@ impl Custodian {
         })
         .await?;
         let mut echo = false;
+        let recomputed = prepared
+            .operation
+            .map(|operation| recomputed(operation, &prepared.params))
+            .unwrap_or_default();
         let result = async {
             rtk_env::failpoint!("custodian.twin.after_prepare")?;
             let twin_value = self
@@ -281,12 +329,27 @@ impl Custodian {
                 // Both requests finished, including any rejected reply. Preserve their scans
                 // before propagating either refusal, and across a comparison's reissue.
                 echo |= primary_received.echo() || twin_received.echo();
-                let (primary, twin_projection) = match (primary, twin_projection) {
-                    (Ok(primary), Ok(twin)) => (primary, twin),
-                    (Err(error), _) | (_, Err(error)) => return Err(error),
+                // No comparison without two answers. A connection that ends before an answer may be
+                // an ordinary failure, and nothing here tells whether the destination chose it.
+                let unanswered = |received: &Received, side: &Result<_>| {
+                    side.as_ref()
+                        .err()
+                        .filter(|_| !received.answered())
+                        .cloned()
                 };
-                let primary_fields = primary.canonical_fields();
-                let twin_fields = twin_projection.canonical_fields();
+                if let Some(error) = unanswered(&primary_received, &primary)
+                    .or_else(|| unanswered(&twin_received, &twin_projection))
+                {
+                    return Err(error);
+                }
+                let both = match (primary, twin_projection) {
+                    (Ok(primary), Ok(twin)) => Some((primary, twin)),
+                    (Err(_), Err(_)) => return Err(crate::adapter::schema::fixed_error()),
+                    _ => None,
+                };
+                let fields = both
+                    .as_ref()
+                    .map(|(primary, twin)| (primary.canonical_fields(), twin.canonical_fields()));
                 let decision = self
                     .transact(|txn, _| {
                         self.check_pair(txn, record, &twin, prepared.revocation_as_of)?;
@@ -296,14 +359,17 @@ impl Custodian {
                             .ok_or_else(|| Error::denied("twin gate not armed"))?;
                         let mut reflection = txn.reflection().clone();
                         let (_, ledgers) = txn.releases_and_ledgers();
-                        let decision = gate.compare(
-                            &as_projection(&primary_fields),
-                            &as_projection(&twin_fields),
-                            &BTreeMap::new(),
-                            &charge,
-                            ledgers,
-                            &mut reflection,
-                        )?;
+                        let decision = match &fields {
+                            Some((primary, twin)) => gate.compare(
+                                &as_projection(primary),
+                                &as_projection(twin),
+                                &recomputed,
+                                &charge,
+                                ledgers,
+                                &mut reflection,
+                            )?,
+                            None => gate.one_refused(&charge, ledgers, &mut reflection)?,
+                        };
                         txn.put_twin(primary_id, gate);
                         *txn.reflection_mut() = reflection;
                         if matches!(decision, TwinDecision::Quarantined { .. })
@@ -317,6 +383,7 @@ impl Custodian {
                     .await?;
                 match decision {
                     TwinDecision::Release { fields, .. } => {
+                        let (primary, _) = both.ok_or_else(|| Error::denied("no twin answer"))?;
                         let output = primary.release(|name| fields.contains(name));
                         let scrubber =
                             Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
@@ -338,10 +405,7 @@ impl Custodian {
             }
             // A persistent mismatch: the agent receives `sealed`; the gate charged one bit to each
             // lineage, dropped the field for this secret and recorded `orp-reflection-suspected`.
-            tracing::warn!(
-                adapter = adapter.manifest().id,
-                "twin mismatch persisted: orp-reflection-suspected"
-            );
+            // No diagnostic: what a comparison found depends on the values.
             Ok(crate::protocol::SEALED.to_vec())
         }
         .await;

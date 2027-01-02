@@ -40,6 +40,14 @@ pub struct EffectCall {
 pub enum EffectAnswer {
     Executed(GatewayExecution),
     Refused(Outcome),
+    /// What a gated use returned, as JSON, without the credential (§7.11).
+    Used(#[serde(with = "erased_bytes")] Zeroizing<Vec<u8>>),
+}
+/// One use of a credential a guest asked for. The supervisor asks its custodian's gate.
+#[derive(Serialize, Deserialize)]
+pub struct SecretCall {
+    pub context: EffectContext,
+    pub secret: SecretRequest,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +109,11 @@ pub enum Response {
     Effect {
         request: RequestId,
         call: EffectCall,
+    },
+    /// As [`Response::Effect`], for a credential's use.
+    SecretUse {
+        request: RequestId,
+        call: SecretCall,
     },
     Completed(InvocationResult),
     Swapped(SwapReport),
@@ -268,7 +281,8 @@ pub async fn run_host_loop(
                             if tasks.get(&request).is_some_and(|task| !task.is_finished()) =>
                         {
                             match effects.deliver(request) {
-                                Some(call) => Response::Effect { request, call },
+                                Some(Asked::Network(call)) => Response::Effect { request, call },
+                                Some(Asked::Secret(call)) => Response::SecretUse { request, call },
                                 None => Response::Pending(request),
                             }
                         }
@@ -373,8 +387,13 @@ async fn compile(
 #[derive(Clone, Default)]
 struct Effects(std::sync::Arc<std::sync::Mutex<BTreeMap<RequestId, Waiting>>>);
 #[cfg(any(unix, windows))]
+enum Asked {
+    Network(EffectCall),
+    Secret(SecretCall),
+}
+#[cfg(any(unix, windows))]
 struct Waiting {
-    call: Option<EffectCall>,
+    call: Option<Asked>,
     reply: Option<tokio::sync::oneshot::Sender<EffectAnswer>>,
 }
 #[cfg(any(unix, windows))]
@@ -383,7 +402,7 @@ impl Effects {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     /// The call a running invocation is waiting on, handed over once.
-    fn deliver(&self, request: RequestId) -> Option<EffectCall> {
+    fn deliver(&self, request: RequestId) -> Option<Asked> {
         self.map().get_mut(&request)?.call.take()
     }
     fn answer(&self, request: RequestId, answer: EffectAnswer) -> Result<()> {
@@ -399,6 +418,24 @@ impl Effects {
     fn forget(&self, request: RequestId) {
         self.map().remove(&request);
     }
+    /// Hand `call` to the supervisor and wait for its answer.
+    async fn ask(&self, request: RequestId, call: Asked) -> Result<EffectAnswer> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        {
+            let mut waiting = self.map();
+            if waiting.contains_key(&request) {
+                return Err(Error::Refused(Outcome::PolicyDenied));
+            }
+            waiting.insert(
+                request,
+                Waiting {
+                    call: Some(call),
+                    reply: Some(reply),
+                },
+            );
+        }
+        answer.await.map_err(|_| Error::Cancelled)
+    }
 }
 #[cfg(any(unix, windows))]
 struct SupervisorGateway(Effects);
@@ -411,34 +448,41 @@ impl HostGateway for SupervisorGateway {
     ) -> Option<HostFuture<'a, GatewayExecution>> {
         Some(Box::pin(async move {
             let EffectRequest::Network(network) = request else {
-                // A credential is used through the gate, never handed to an extension (§16.1).
+                // A credential's use goes through `gate` (§16.1).
                 return Err(Error::Refused(Outcome::CapabilityAbsent));
             };
             // The call travels in one frame to the supervisor.
             if network.body.len() + network.destination.len() > rtk_ipc::MAX_FRAME_SIZE / 2 {
                 return Err(Error::Invalid(Invalid::Limits));
             }
-            let (reply, answer) = tokio::sync::oneshot::channel();
-            {
-                let mut waiting = self.0.map();
-                if waiting.contains_key(&context.scope.request) {
-                    return Err(Error::Refused(Outcome::PolicyDenied));
-                }
-                waiting.insert(
-                    context.scope.request,
-                    Waiting {
-                        call: Some(EffectCall {
-                            context: context.clone(),
-                            network: network.clone(),
-                        }),
-                        reply: Some(reply),
-                    },
-                );
+            let call = Asked::Network(EffectCall {
+                context: context.clone(),
+                network: network.clone(),
+            });
+            match self.0.ask(context.scope.request, call).await? {
+                EffectAnswer::Executed(execution) => Ok(execution),
+                EffectAnswer::Refused(outcome) => Err(Error::Refused(outcome)),
+                EffectAnswer::Used(_) => Err(Error::Invalid(Invalid::Wire)),
             }
-            match answer.await {
-                Ok(EffectAnswer::Executed(execution)) => Ok(execution),
-                Ok(EffectAnswer::Refused(outcome)) => Err(Error::Refused(outcome)),
-                Err(_) => Err(Error::Cancelled),
+        }))
+    }
+    fn gate<'a>(
+        &'a self,
+        context: &'a EffectContext,
+        request: &'a SecretRequest,
+    ) -> Option<HostFuture<'a, Zeroizing<Vec<u8>>>> {
+        Some(Box::pin(async move {
+            if request.parameters.len() > rtk_ipc::MAX_FRAME_SIZE / 2 {
+                return Err(Error::Invalid(Invalid::Limits));
+            }
+            let call = Asked::Secret(SecretCall {
+                context: context.clone(),
+                secret: request.clone(),
+            });
+            match self.0.ask(context.scope.request, call).await? {
+                EffectAnswer::Used(output) => Ok(output),
+                EffectAnswer::Refused(outcome) => Err(Error::Refused(outcome)),
+                EffectAnswer::Executed(_) => Err(Error::Invalid(Invalid::Wire)),
             }
         }))
     }

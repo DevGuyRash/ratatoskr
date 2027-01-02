@@ -111,8 +111,8 @@ async fn single_server_gives_each_test_its_own_database() {
         .get(0);
     assert_eq!(checksums, "on");
     for (setting, want) in [
-        ("fsync", "off"),
-        ("full_page_writes", "off"),
+        ("fsync", "on"),
+        ("full_page_writes", "on"),
         ("synchronous_commit", "off"),
     ] {
         let value: String = client
@@ -125,12 +125,11 @@ async fn single_server_gives_each_test_its_own_database() {
 }
 
 #[tokio::test]
-async fn acknowledged_wal_survives_a_process_crash_without_fsync() {
+async fn acknowledged_wal_survives_a_process_crash() {
     let mut pg = cluster!(PgCluster::start());
     let db = pg.create_database().await;
     let client = pg.connect(&db).await;
-    // Like rtk-store-pg, require WAL to leave PostgreSQL's userspace buffers before ack.
-    // fsync protects against OS/power failure; the OS page cache survives a process crash.
+    // Like rtk-store-pg, wait for the WAL flush before acknowledgment.
     client
         .batch_execute(
             "SET synchronous_commit = on; CREATE TABLE t (v int); INSERT INTO t VALUES (7)",
@@ -276,8 +275,8 @@ async fn commits_wait_for_a_synchronous_standby() {
     for name in ["primary", "s1", "s2"] {
         let node = pg.node(name).connect(&db).await;
         for (setting, want) in [
-            ("fsync", "off"),
-            ("full_page_writes", "off"),
+            ("fsync", "on"),
+            ("full_page_writes", "on"),
             ("synchronous_commit", "on"),
         ] {
             let value: String = node

@@ -1,11 +1,11 @@
 //! A pinned credential destination for the real §7.11 routing scenario. It records only
-//! authorization counts, never request credentials, bodies, headers or log captures.
+//! authorization counts, limits and opaque usage references, never request credentials, bodies or log captures.
 use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
     extract::{Path, State},
     http::{HeaderMap, Method, StatusCode, Uri, header::CONTENT_TYPE},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use std::sync::{
     Arc,
@@ -24,8 +24,9 @@ struct ApiState {
     /// The idempotency key the credential was issued under.
     issued_under: std::sync::Mutex<Option<String>>,
     revoked: AtomicUsize,
-    /// The `max_tokens` of every chat completion asked for, in order.
+    /// The `max_completion_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
+    usage_reference: std::sync::Mutex<Option<[u8; 32]>>,
     /// While set, an accepted chat completion's answer waits until the test releases it.
     hold: std::sync::atomic::AtomicBool,
     accepted: tokio::sync::Notify,
@@ -37,6 +38,8 @@ struct ApiState {
 pub const AUTHORIZATION_CODE: &str = "e2e-authorization-code";
 /// The client the code was issued to.
 pub const OAUTH_CLIENT: &str = "ratatoskr-e2e";
+/// The account whose signed assertions the token endpoint answers.
+pub const ASSERTING_ACCOUNT: &str = "robot@e2e.example";
 pub struct CredentialApi {
     server: HttpsServer,
     state: Arc<ApiState>,
@@ -61,6 +64,7 @@ impl CredentialApi {
             issued_under: std::sync::Mutex::new(None),
             revoked: AtomicUsize::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
+            usage_reference: std::sync::Mutex::new(None),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
             disconnected: tokio::sync::Notify::new(),
@@ -70,11 +74,14 @@ impl CredentialApi {
             .route("/resource", get(resource))
             .route("/resource/workload/{sample}", get(measured_resource))
             .route("/resource/echo", get(echo))
+            .route("/resource/login", get(login).post(form_login))
             .route("/resource/named", get(named))
             .route("/resource/reflect", get(reflect))
             .route("/examplebucket/{key}", get(s3_object))
+            .route("/examplebucket", put(s3_object))
             .route("/v1/orders", post(create_order))
             .route("/v1/orders/{order}", get(get_order))
+            .route("/v1/enabled", put(set_enabled))
             .route("/oauth/token", post(token))
             .route("/oauth/settle", post(settle))
             .route("/v1/chat/completions", post(chat_completion))
@@ -107,13 +114,21 @@ impl CredentialApi {
     pub fn refused(&self) -> usize {
         self.state.refused.load(Ordering::SeqCst)
     }
-    /// The output limit (`max_tokens`) of every chat completion the provider was asked for.
+    /// The output limit (`max_completion_tokens`) of every chat completion the provider was asked for.
     pub fn completions(&self) -> Vec<u64> {
         self.state
             .completions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+    /// The opaque billing reference sent with the last completion.
+    pub fn usage_reference(&self) -> Option<[u8; 32]> {
+        *self
+            .state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// Hold the answer of the next accepted chat completion or workflow cancellation: the provider has done the work,
     /// and the caller hears of it only after [`Self::release_completion`].
@@ -149,20 +164,29 @@ impl CredentialApi {
 
 /// Prompt tokens every chat completion reports.
 pub const PROMPT_TOKENS: u64 = 12;
-/// Completion tokens a chat completion reports, at most its `max_tokens`.
+/// Completion tokens a chat completion reports, at most its `max_completion_tokens`.
 pub const COMPLETION_TOKENS: u64 = 5;
 
-/// An OpenAI-style chat completion for the expected bearer key, non-streaming, with usage.
+/// An OpenAI-style completion, optionally suspended between a delta and final usage.
 async fn chat_completion(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
     body: String,
-) -> Json {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let answer = acme(&state, &headers, || {
-        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
-        let Some(limit) = request["max_tokens"].as_u64() else {
+        let Some(limit) = request["max_completion_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
         };
+        *state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+            .get("x-rtk-usage-reference")
+            .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+            .and_then(|v| v.try_into().ok());
         state
             .completions
             .lock()
@@ -174,17 +198,47 @@ async fn chat_completion(
         });
         (StatusCode::OK, body.to_string())
     });
-    hold_answer(&state, answer).await
+    if answer.0 == StatusCode::OK && request["stream"] == true {
+        if request["stream_options"]["include_usage"] != true {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let output = request["max_completion_tokens"]
+            .as_u64()
+            .unwrap()
+            .min(COMPLETION_TOKENS);
+        let first = futures::stream::once(async {
+            Ok::<_, std::convert::Infallible>(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_owned(),
+            )
+        });
+        let last = futures::stream::once(async move {
+            wait_for_completion(&state).await;
+            let counts = serde_json::json!({"choices":[], "usage":{"prompt_tokens":PROMPT_TOKENS,"completion_tokens":output}});
+            Ok::<_, std::convert::Infallible>(format!("data: {counts}\n\ndata: [DONE]\n\n"))
+        });
+        return (
+            [(CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(first.chain(last)),
+        )
+            .into_response();
+    }
+    if answer.0.is_success() {
+        wait_for_completion(&state).await;
+    }
+    answer.into_response()
 }
 
 async fn cancel_run(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     let answer = acme(&state, &headers, || (StatusCode::ACCEPTED, "{}".into()));
-    hold_answer(&state, answer).await
+    if answer.0.is_success() {
+        wait_for_completion(&state).await;
+    }
+    answer
 }
 
-async fn hold_answer(state: &ApiState, answer: Json) -> Json {
+async fn wait_for_completion(state: &ApiState) {
     let release = state.release.notified();
-    if answer.0.is_success() && state.hold.load(Ordering::SeqCst) {
+    if state.hold.load(Ordering::SeqCst) {
         struct Waiting<'a>(Option<&'a tokio::sync::Notify>);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -198,17 +252,40 @@ async fn hold_answer(state: &ApiState, answer: Json) -> Json {
         release.await;
         waiting.0 = None;
     }
-    answer
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
-/// for the expected value as a bearer access token; every other request is `invalid_grant`.
+/// for the expected value as a bearer access token. An assertion of [`ASSERTING_ACCOUNT`] (RFC 7523
+/// §2.1) is answered with that value too, and further ones with the additional values in order.
+/// Every other request is `invalid_grant`.
 async fn token(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: String) -> Json {
     let json = [(CONTENT_TYPE, "application/json")];
     let fields: std::collections::BTreeMap<&str, &str> = body
         .split('&')
         .filter_map(|field| field.split_once('='))
         .collect();
+    if fields.get("grant_type") == Some(&"urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer") {
+        let issued_for = fields
+            .get("assertion")
+            .and_then(|assertion| assertion.split('.').nth(1))
+            .and_then(|claims| {
+                data_encoding::BASE64URL_NOPAD
+                    .decode(claims.as_bytes())
+                    .ok()
+            })
+            .and_then(|claims| serde_json::from_slice::<serde_json::Value>(&claims).ok());
+        if issued_for.is_some_and(|claims| claims["iss"] == ASSERTING_ACCOUNT)
+            && let Some(value) = std::iter::once(&state.expected)
+                .chain(state.workload.iter().map(|(value, _)| value))
+                .nth(state.redeemed.fetch_add(1, Ordering::SeqCst))
+                .and_then(|value| std::str::from_utf8(value).ok())
+        {
+            let body = serde_json::json!({
+                "access_token": value, "token_type": "Bearer", "expires_in": 3599
+            });
+            return (StatusCode::OK, json, body.to_string());
+        }
+    }
     let valid = fields.get("grant_type") == Some(&"authorization_code")
         && fields.get("code") == Some(&AUTHORIZATION_CODE)
         && fields.get("client_id") == Some(&OAUTH_CLIENT);
@@ -329,7 +406,7 @@ fn sized(mut body: String, sample: &str) -> String {
 fn order_body(order: &str) -> String {
     sized(
         serde_json::json!({
-            "id": order, "status": "paid", "total_cents": 4200, "request_id": "r1"
+            "id": order, "status": "paid", "total_cents": 4200, "items": ["sku-1"], "request_id": "r1"
         })
         .to_string(),
         order,
@@ -369,6 +446,11 @@ impl PublicReference {
     pub fn origin(&self) -> String {
         self.0.base_url()
     }
+}
+async fn set_enabled(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
+    acme(&state, &headers, || {
+        (StatusCode::OK, r#"{"applied":true}"#.to_owned())
+    })
 }
 async fn create_order(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Json {
     acme(&state, &headers, || {
@@ -473,6 +555,34 @@ async fn echo(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> (Status
             state.refused.fetch_add(1, Ordering::SeqCst);
             (StatusCode::UNAUTHORIZED, b"credential-refused".to_vec())
         }
+    }
+}
+
+/// The expected value as the password of `me` under HTTP Basic (RFC 7617).
+async fn login(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> StatusCode {
+    let password = headers
+        .get("authorization")
+        .and_then(|header| header.as_bytes().strip_prefix(b"Basic "))
+        .and_then(|login| data_encoding::BASE64.decode(login).ok())
+        .and_then(|login| login.strip_prefix(b"me:").map(<[u8]>::to_vec));
+    logged_in(&state, password.as_deref())
+}
+
+/// The expected value as the field `password` of a form.
+async fn form_login(State(state): State<Arc<ApiState>>, body: axum::body::Bytes) -> StatusCode {
+    let password = url::form_urlencoded::parse(&body)
+        .find(|(field, _)| field == "password")
+        .map(|(_, password)| password.into_owned());
+    logged_in(&state, password.as_deref().map(str::as_bytes))
+}
+
+fn logged_in(state: &ApiState, password: Option<&[u8]>) -> StatusCode {
+    if password == Some(state.expected.as_slice()) {
+        state.authorized.fetch_add(1, Ordering::SeqCst);
+        StatusCode::OK
+    } else {
+        state.refused.fetch_add(1, Ordering::SeqCst);
+        StatusCode::UNAUTHORIZED
     }
 }
 

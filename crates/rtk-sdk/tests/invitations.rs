@@ -411,10 +411,22 @@ impl Team {
     }
     /// `device` of `who` takes the next place in the team's members, and the log names it.
     async fn logged(&mut self, who: usize, device: Member) -> usize {
-        let identity = |member: &Member| member.endpoint.clone();
         let mut devices = Vec::new();
-        for endpoint in [identity(&self.members[who]), identity(&device)] {
-            devices.push(endpoint.identity().await.unwrap().certificate.statement);
+        for member in self
+            .members
+            .iter()
+            .filter(|m| m.principal == self.members[who].principal)
+            .chain([&device])
+        {
+            devices.push(
+                member
+                    .endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .certificate
+                    .statement,
+            );
         }
         let credential = &device.facts.credential.statement;
         self.world
@@ -776,6 +788,52 @@ async fn a_refused_welcome_takes_the_device_out_again() {
     team.close().await;
 }
 
+/// §4.1. Carol's device has the number of Bob's, who is in the space. Her refusal is hers: it takes
+/// her device out again and leaves his.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_welcome_leaves_the_other_holder_of_the_number() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7391, 1).await;
+    team.world.pki.same_number = Some([66; 16]);
+    for seed in [7392, 7393] {
+        let (member, client) = enter(&team.world, seed).await;
+        team.members.push(member);
+        team.clients.push(client);
+    }
+    assert_eq!(team.members[BOB].device, team.members[CAROL].device);
+    team.let_bob_in().await;
+    team.until("Bob to join", async || team.is_in(BOB).await)
+        .await;
+
+    // A list of device numbers shows one for the two of them.
+    let inside = async || {
+        let info = team.members[ALICE].endpoint.space_info(team.space).await;
+        info.unwrap().members
+    };
+    let [alice, bob, carol] = [ALICE, BOB, CAROL].map(|who| team.members[who].principal);
+    team.invite(ALICE, CAROL).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(CAROL).await.unwrap();
+    team.until_alone(ALICE, async || inside().await.contains(&carol))
+        .await;
+    team.pass(ALICE).await.unwrap();
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.until("the removal", async || !inside().await.contains(&carol))
+        .await;
+    assert!(!team.is_in(CAROL).await);
+    assert_eq!(inside().await, [alice, bob].into());
+    let text = team.members[BOB].endpoint.space_info(team.space).await;
+    let text = team.members[BOB].endpoint.send_text(
+        team.space,
+        text.unwrap().main_thread,
+        "still here".into(),
+    );
+    let sent = team.clients[BOB].wait_accepted(text.await.unwrap(), sdk::WAIT);
+    sent.await.unwrap();
+    team.close().await;
+}
+
 /// The offer has expired locally, but the broker still has the signed answer about the Add.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_after_the_invitation_deadline_still_removes_the_device() {
@@ -1003,11 +1061,45 @@ async fn a_device_that_its_inviter_may_not_remove_is_shown_until_it_is_out() {
     assert_eq!(team.told(CAROL, BOB).await, told);
     let sees_bob = async || team.size(ALICE).await == 3;
     sdk::eventually(&team.members[ALICE].endpoint, sees_bob).await;
-    team.remove(ALICE, BOB).await;
+    let admin = &team.members[ALICE].endpoint;
+    sdk::eventually(admin, || async {
+        admin
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .member_classes
+            .iter()
+            .any(|m| {
+                m.principal == bob
+                    && m.join_notice
+                        .as_ref()
+                        .is_some_and(|notice| notice.contains("Not joined"))
+            })
+    })
+    .await;
+    assert!(
+        team.members[BOB]
+            .endpoint
+            .admission_notice(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("fresh invitation")
+    );
+    team.pass(ALICE).await.unwrap();
+
     let told = Some((declined, false));
     team.until("the end", async || team.told(CAROL, BOB).await == told)
         .await;
     assert_eq!(team.size(CAROL).await, 2);
+    assert!(
+        carol
+            .admission_notice(Some(team.space))
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(&format!("rtk invite {} {bob}", team.space))
+    );
     team.close().await;
 }
 
@@ -3261,6 +3353,37 @@ async fn an_answered_invitation_joins_by_bundle_without_a_side_channel() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refusing_a_bundled_welcome_keeps_the_request_for_removal() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7835, 2).await;
+    team.let_bob_in().await;
+    let alice = &team.members[ALICE].endpoint;
+    let bob = &team.members[BOB].endpoint;
+    let files = alice
+        .export_bundle_with_options(
+            team.space,
+            rtk_types::Seq(0),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    team.answer(BOB, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    let report = bob.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(
+        report.items[0].outcome,
+        Some(Outcome::DeclinedByRecipientPolicy)
+    );
+    assert!(!team.is_in(BOB).await);
+    bob.drive_pending_joins(&team.clients[BOB]).await.unwrap();
+    team.until_alone(ALICE, async || team.size(ALICE).await == 1)
+        .await;
+    team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_introduces_members_whose_cards_did_not_fit_the_network_welcome() {
     let _serial = FAILPOINTS.lock().await;
     let mut team = Team::new(7841, 6).await;
@@ -3510,7 +3633,8 @@ async fn conversations_crossed_proposals_respect_new() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     let _serial = FAILPOINTS.lock().await;
-    let mut team = Team::new(18031, 2).await;
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let mut team = Team::new_on(clock.clone(), 18031, 2).await;
     team.space = team.propose(ALICE, BOB, false).await;
     team.pass(ALICE).await.unwrap();
     team.pass(BOB).await.unwrap();
@@ -3538,6 +3662,31 @@ async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     })
     .await;
     team.say(laptop, &[ALICE, BOB]).await;
+    // Only the higher-numbered member takes passes after the next link.
+    let other = if team.members[BOB].device > team.members[laptop].device {
+        BOB
+    } else {
+        laptop
+    };
+    let third = team.link(BOB, 18034).await;
+    team.answer(third, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.consult_log().await;
+    team.pass(other).await.unwrap();
+    team.pass(third).await.unwrap();
+    assert!(!team.is_asked(third).await);
+    clock.advance(DurationMs::from_secs(61));
+    team.pass(other).await.unwrap();
+    team.until_alone(third, async || team.is_asked(third).await)
+        .await;
+    sdk::accept_from_airlock(&team.members[third], team.space).await;
+    team.pass(third).await.unwrap();
+    team.until_alone(other, async || team.size(other).await == 4)
+        .await;
+    team.pass(other).await.unwrap();
+    team.until_alone(third, async || team.is_in(third).await)
+        .await;
+    team.say(third, &[ALICE, other]).await;
     team.close().await;
 }
 

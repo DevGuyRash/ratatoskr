@@ -28,8 +28,13 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+mod agent_tickets;
+pub use agent_tickets::{
+    AgentFamilies, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+};
 mod controller;
 mod controller_recovery;
+pub mod controller_trace;
 mod core;
 mod enrollment;
 mod error;
@@ -47,6 +52,8 @@ mod org;
 mod pairing;
 mod recertification;
 mod recovery;
+mod recovery_role;
+pub use recovery_role::{RECOVERY_MANDATE, RecoveryAction, RecoveryMandate, RecoveryRoleUse};
 mod renewal;
 mod rotation;
 mod separation;
@@ -67,15 +74,16 @@ pub use controller::{
     RECOVERY_CONTROLLER_VETO, RecoveryControllerVeto, StatementEvaluation, StatementRisk,
     apply_controller_change, check_template_floor, controller_set_class, default_org_managed_set,
     effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
-    objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
-    valid_controller_signature_count, valid_controller_signers,
+    external_binding_is_live, objection_window_end, require_human_separation, revert_suspect_range,
+    statement_risk, valid_controller_signature_count, valid_controller_signers,
+    verify_listed_presence, verify_presence,
 };
 pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DEVICE_SET_RECOVERY_REMOVAL, DEVICE_SET_REMOVAL, Device,
     DeviceSet, DeviceSetEntry, DeviceSetEntryKind, DeviceSetRecoveryRemoval, DeviceSetRemoval,
     JournalPoint, Principal, RECOVERY_SIGNER_KEY_ROTATION, RecoveryBinding, RecoveryKeyRotation,
-    verify_custodian_key_certificate, verify_principal_credential,
+    RemovalGround, verify_custodian_key_certificate, verify_principal_credential,
 };
 pub use enrollment::{
     DEVICE_LINK_OFFER, DeviceAdmissionProof, DeviceLinkRequest, DeviceProof, ENROLLMENT_PROOF,
@@ -91,17 +99,19 @@ pub use error::{AdmissionCheck, IdentityError};
 pub use external::*;
 pub use fido_recovery::*;
 pub use handles::{
-    AttestationSignature, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION, ExternalRoleBinding,
-    Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus, IdentityAttestation,
-    RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator, normalize_handle,
+    AttestationSignature, Authorized, BindingState, DEVICE_ROLE_BINDING_AUTHORIZATION,
+    ExternalRoleBinding, Handle, HandleForward, HandleNamespace, HandleResolution, HandleStatus,
+    IdentityAttestation, RECOVERY_ROLE_BINDING_AUTHORIZATION, RenameEvent, RenameInitiator,
+    normalize_handle,
 };
 pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_consent};
 pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
-    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_recoveries,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecordedIdentity,
+    RecoveryAnnouncement, RecoveryContest, RecoveryRecord, RecoveryState, RevocationState,
+    SpentCode, StatementRecord, StatementState, replay_custody, replay_identity,
+    replay_observed_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use objections::{ContestedDevices, JournalIndex, Objections};
@@ -116,15 +126,16 @@ pub use recertification::{
     CarriedDecision, IdentitySequenced, recertified, same_statement as same_decision,
 };
 pub use recovery::{
-    BACKUP_KEY_BINDING, BackupKeyBinding, CodeChangeRequest, KeyAdmissionStatus, RecoveryAuthority,
-    RecoveryCode, RecoveryCodeStore, RecoveryDecision, RecoveryEvent, RecoveryEventKind,
-    RecoveryLossCase, RecoverySigner, RecoverySignerId, SafeRejoinDecision, SafeRejoinInput,
-    authorize_recovery, evaluate_recovery, member_visible_text_named,
-    recovery_device_replacement_event, recovery_event, safe_rejoin_decision,
+    BACKUP_KEY_BINDING, BackupKeyBinding, CONTROLLER_HANDOVER, CodeChangeRequest, ControllerGrant,
+    ControllerHandover, KeyAdmissionStatus, RecoveryAuthority, RecoveryCode, RecoveryCodeStore,
+    RecoveryDecision, RecoveryEvent, RecoveryEventKind, RecoveryLossCase, RecoverySigner,
+    RecoverySignerId, SafeRejoinDecision, SafeRejoinInput, authorize_recovery, evaluate_recovery,
+    member_visible_text_named, recovery_device_replacement_event, recovery_event,
+    safe_rejoin_decision,
 };
 pub use renewal::{
     CREDENTIAL_LIFETIME, CredentialRenewal, RENEWAL_LEAD, overlong, renewal_due, renews, replaces,
-    to_renew,
+    to_renew, window_differs,
 };
 pub use rotation::{
     DEVICE_KEY_ROTATION, DeviceKeyRotation, KeyRole, MaterialKind, RevocationEffects,
@@ -132,10 +143,11 @@ pub use rotation::{
     revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use separation::{
-    CONTROLLER_HOLDING, ControllerHolding, CustodyBasis, CustodyRecords, DEVICE_CLASSES,
-    DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian, DeviceStanding, HostMark,
-    KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY, OrgControllerCustody,
-    OrgHolder, SignedOrgCustody, controller_custody, render_device_removal,
+    AGENTS_APART, AgentsApart, CONTROLLER_HOLDING, ControllerHolding, ControllerStatus,
+    CustodyBasis, CustodyRecords, DEVICE_CLASSES, DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses,
+    DeviceCustodian, DeviceStanding, HostMark, KeyCustodyClass, NAMED_DEVICE, NamedDevice,
+    ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SettledReveal, SignedOrgCustody,
+    controller_custody, render_device_removal,
 };
 pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;
@@ -167,6 +179,8 @@ mod invariants {
             crate::core::DEVICE_SET_RECOVERY_KEY_ROTATION,
             crate::core::RECOVERY_SIGNER_KEY_ROTATION,
             crate::recovery::BACKUP_KEY_BINDING,
+            crate::recovery::CONTROLLER_HANDOVER,
+            crate::recovery_role::RECOVERY_MANDATE,
             crate::enrollment::ENROLLMENT_PROOF,
             crate::enrollment::DEVICE_LINK_OFFER,
             crate::external::BINDING_REVOCATION,

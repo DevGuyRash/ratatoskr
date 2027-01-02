@@ -9,6 +9,7 @@ use rtk_api::dto::{
     BackupManageRequest, BackupManageView, BackupOmission, BackupOmittedView, BackupReadRequest,
     BackupRestoreRequest, BackupRestoreView, BackupSpaceView, BackupView, CompletedTransfer,
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::SpaceId;
 use std::time::Duration;
@@ -230,7 +231,12 @@ pub(super) async fn recipient(
     } else if let Ok(client) = endpoint.sequencer().await
         && let Err(error) = sdk.sync_identity(&client).await
     {
-        tracing::debug!(outcome = %error.outcome(), "the identity journal was not read");
+        note!(
+            Warn,
+            Step::Journal,
+            "the identity journal was not read before a backup; the codes known here count",
+            outcome = error.outcome()
+        );
     }
     if let Some(binding) = binding {
         let binding = binding
@@ -363,10 +369,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
         next: more
             .then(|| messages.last().map(|message| message.message))
             .flatten(),
-        messages: messages
-            .into_iter()
-            .map(|held| sdk.archived_view(held.into()).map_err(domain))
-            .collect::<Result<_>>()?,
+        messages: super::message::archived(sdk, messages).await?,
     })
 }
 
@@ -506,7 +509,7 @@ async fn manage(input: BackupManageRequest, context: &DispatchContext) -> Result
                     let status = remote::control(&endpoint, None).await?;
                     if status.present {
                         view.backups.push(authority_entry(status.generation));
-                        view.notices.push("Authority copy (960 KiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
+                        view.notices.push("Authority copy (15 MiB maximum including encryption). The host can test guesses offline. The expiry is inside the encrypted file.".into());
                     } else {
                         view.notices.push("No backup at the authority.".into());
                     }

@@ -334,14 +334,39 @@ pub fn verify_ceremony(
     context: &AdmissionContext,
     now: Timestamp,
 ) -> Result<VerifiedCeremony> {
+    verify_separated(proposal, confirmation, devices, context, now, false)
+}
+/// [`verify_ceremony`] for a caller that has the person's controllers and where their agents run:
+/// `touched` says that it verified the security key's own signature in the confirmation, and that
+/// no agent reaches the session it was given in (§25 B3).
+pub fn verify_separated(
+    proposal: &Proposal,
+    confirmation: Option<&Signed<CeremonyConfirmation>>,
+    devices: &DeviceSet,
+    context: &AdmissionContext,
+    now: Timestamp,
+    touched: bool,
+) -> Result<VerifiedCeremony> {
     let signed = confirmation.ok_or_else(|| Error::ceremony(proposal.id))?;
-    let certificate = devices
+    devices
         .device(signed.statement.device)
         .filter(|d| d.is_active())
         .ok_or_else(not_admitted)?;
-    let c = signed
-        .verify(&certificate.current_key())
-        .map_err(|_| not_admitted())?;
+    // A phone can rotate between comparing and sequencing, and its clock
+    // need not agree with the sequencer. The signed proposal, not that clock,
+    // fixes the decision. Removal still disqualifies the whole device.
+    let c = devices
+        .keys_of(signed.statement.device)
+        .find_map(|key| signed.verify(&key).ok())
+        .ok_or_else(|| {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Admission,
+                "no key held by the confirming device signed the admission",
+                device = signed.statement.device
+            );
+            not_admitted()
+        })?;
     let rendered = render_ceremony(context)?;
     if !matches!(
         proposal.class,
@@ -355,10 +380,11 @@ pub fn verify_ceremony(
         || c.confirmed_at < proposal.created_at
         || c.confirmed_at >= proposal.expiry
         || c.rendered != rtk_proto::rendered_digest(proposal, &rendered)?
-        || !matches!(
-            c.channel,
-            CeremonyChannel::SeparateDevice | CeremonyChannel::HardwareAuthenticator
-        )
+        || match c.channel {
+            CeremonyChannel::SeparateDevice => false,
+            CeremonyChannel::HardwareAuthenticator(_) => !touched,
+            CeremonyChannel::SharedShell => true,
+        }
     {
         return Err(not_admitted());
     }

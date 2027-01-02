@@ -1,5 +1,6 @@
 use super::message::queued;
 use super::*;
+use rtk_env::log::{Step, note};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -51,6 +52,10 @@ pub(super) async fn dispatch(
                 .map(|(principal, result)| rtk_api::dto::MentionReport {
                     principal,
                     outcome: result.outcome(),
+                    published_reason: match &result {
+                        rtk_sdk::MentionResult::Revealed { reason } => Some(reason.clone()),
+                        _ => None,
+                    },
                     offer: (result == rtk_sdk::MentionResult::ValidNotDelivered).then_some(
                         rtk_api::dto::SubscriptionRequest {
                             space: input.message.space,
@@ -92,6 +97,9 @@ pub(super) async fn dispatch(
                     rtk_api::dto::QuorumTarget::Message(message) => {
                         rtk_sdk::QuorumTarget::Message(message)
                     }
+                    rtk_api::dto::QuorumTarget::Children(request) => {
+                        rtk_sdk::QuorumTarget::Children(request)
+                    }
                     rtk_api::dto::QuorumTarget::Request(request) => {
                         rtk_sdk::QuorumTarget::Request(request)
                     }
@@ -106,7 +114,7 @@ pub(super) async fn dispatch(
             let record = if input.private {
                 endpoint.arrange_private_quorum(spec).await
             } else {
-                let client = runtime.sequencer().await?;
+                let client = runtime.sequencer_for(input.space).await?;
                 endpoint.arrange_quorum(&client, spec).await
             }
             .map_err(domain)?;
@@ -208,31 +216,9 @@ pub(super) async fn dispatch(
             let info = endpoint.space_info(input.space).await.map_err(domain)?;
             queued(
                 operation,
-                match input.notice.supersedes {
-                    Some(supersedes) => {
-                        endpoint
-                            .post_notice_superseding(
-                                input.space,
-                                info.main_thread,
-                                input.notice.text,
-                                input.notice.scope,
-                                input.notice.expiry,
-                                supersedes,
-                            )
-                            .await
-                    }
-                    None => {
-                        endpoint
-                            .post_notice(
-                                input.space,
-                                info.main_thread,
-                                input.notice.text,
-                                input.notice.scope,
-                                input.notice.expiry,
-                            )
-                            .await
-                    }
-                },
+                endpoint
+                    .post_notice_payload(input.space, info.main_thread, input.notice)
+                    .await,
                 &context,
             )
             .await
@@ -243,7 +229,9 @@ pub(super) async fn dispatch(
                 None => endpoint.spaces().await.map_err(domain)?,
             };
             let mut items = Vec::new();
+            let mut left_out = 0;
             for space in spaces {
+                left_out += endpoint.notices_left_out(space).await.map_err(domain)?;
                 for notice in endpoint.notices(space).await.map_err(domain)? {
                     match super::message::read_endpoint(endpoint, notice.message).await {
                         Ok(message) => items.push(message),
@@ -253,7 +241,17 @@ pub(super) async fn dispatch(
                 }
             }
             items.sort_by_key(|item| (item.at, item.message.space, item.message.seq));
-            crate::api::completed(operation, super::thread::page(items, &input)?)
+            let page = super::thread::page(items, &input)?;
+            if left_out > 0 {
+                return crate::api::done_but(
+                    operation,
+                    page,
+                    &format!(
+                        "Notices from before this device came that are in force and are not in this list: {left_out}. They quote what was said before, or have a file that ends by itself, so nobody could hand them over. Whoever posted one can post it again."
+                    ),
+                );
+            }
+            crate::api::completed(operation, page)
         }
         (OperationId::ReputationRespond, Request::ReputationRespond(input)) => {
             queued(
@@ -278,6 +276,9 @@ fn quorum_view(record: rtk_sdk::QuorumRecord) -> rtk_api::dto::QuorumView {
         target: match record.watch.target {
             rtk_sdk::QuorumTarget::Message(message) => rtk_api::dto::QuorumTarget::Message(message),
             rtk_sdk::QuorumTarget::Request(request) => rtk_api::dto::QuorumTarget::Request(request),
+            rtk_sdk::QuorumTarget::Children(request) => {
+                rtk_api::dto::QuorumTarget::Children(request)
+            }
         },
         required: record.watch.required,
         participants: record.watch.participants.into_iter().collect(),
@@ -364,7 +365,12 @@ async fn set_quiet_hours(
         }
         Err(error) => {
             endpoint.set_quiet_hours(hours).await.map_err(domain)?;
-            tracing::warn!(%error, "quiet hours not at the broker yet");
+            note!(
+                Warn,
+                Step::Policy,
+                "quiet hours are kept here and not at the broker yet",
+                outcome = error.outcome()
+            );
             return quiet_hours_view(operation, &runtime).await;
         }
     };
@@ -381,7 +387,12 @@ async fn set_quiet_hours(
             if endpoint.quiet_hours().await.map_err(domain)?.hours != hours {
                 return Err(domain(error));
             }
-            tracing::warn!(outcome = %error.outcome(), "quiet hours not at the broker yet");
+            note!(
+                Warn,
+                Step::Policy,
+                "quiet hours are kept here and not at the broker yet",
+                outcome = error.outcome()
+            );
         }
     }
     quiet_hours_view(operation, &runtime).await

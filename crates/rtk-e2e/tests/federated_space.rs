@@ -11,6 +11,8 @@ mod common;
 mod gifts;
 #[path = "../../rtk-sdk/tests/common/join_runtime.rs"]
 mod join_runtime;
+#[path = "federated_space/moved.rs"]
+mod moved;
 #[path = "federated_space/removals.rs"]
 mod removals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
@@ -1137,7 +1139,11 @@ async fn partner_bridge() {
         )),
         Default::default(),
     );
-    let served = bridge.serve_handoffs(space).await.unwrap();
+    let named = rtk_bridges::service::Served {
+        id: space,
+        creator: alice.member.principal,
+    };
+    let served = bridge.serve_handoffs(&named).await.unwrap();
     assert_eq!(served.answered, [registration]);
     assert!(!served.joined);
     let read = BridgeHandoffRead { space };
@@ -1160,7 +1166,7 @@ async fn partner_bridge() {
     submit.recipient = None;
     submit.welcome = Some(rtk_codec::to_vec(&welcome).unwrap());
     let _: Accepted = alice.client.request(&submit, sdk::WAIT).await.unwrap();
-    assert!(bridge.serve_handoffs(space).await.unwrap().joined);
+    assert!(bridge.serve_handoffs(&named).await.unwrap().joined);
     client.follow_partners().await.unwrap();
     client.flush();
     // Membership alone never activates a mirror. Sequence an approval without
@@ -1270,6 +1276,60 @@ async fn members_of_two_orgs_talk_at_one_broker() {
     let world = World::shared().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
+    let endpoint = &alice.member.endpoint;
+    assert_eq!(endpoint.people_behind_partners(space).await.unwrap(), 0);
+    world.close([alice, bob]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
+    logged();
+    let mut world = World::peered().await;
+    world.a_pki.same_number = Some([53; 16]);
+    world.b_pki.same_number = world.a_pki.same_number;
+    let (alice, bob, space) = together(&world, true).await;
+    assert_eq!(alice.member.device, bob.member.device);
+    assert_ne!(alice.member.principal, bob.member.principal);
+    assert_ne!(
+        alice.member.endpoint.device_key(),
+        bob.member.endpoint.device_key()
+    );
+    talk(&alice, &bob, space).await;
+    say(&alice.member, &alice.client, space, "still separate").await;
+    has(
+        &bob,
+        space,
+        &["from one org", "from the other", "still separate"],
+    )
+    .await;
+    let endpoint = &alice.member.endpoint;
+    let device = bob.member.device;
+    assert!(endpoint.remove_device(space, device).await.is_err());
+    let removal = endpoint
+        .remove_member_device(space, bob.member.principal, device)
+        .await
+        .unwrap();
+    alice
+        .client
+        .wait_accepted(removal, sdk::WAIT)
+        .await
+        .unwrap();
+    sdk::eventually(&bob.member.endpoint, || async {
+        bob.member
+            .endpoint
+            .space_info(space)
+            .await
+            .is_ok_and(|s| s.state == rtk_sdk::SpaceState::Removed)
+    })
+    .await;
+    say(
+        &alice.member,
+        &alice.client,
+        space,
+        "only the other leaf left",
+    )
+    .await;
+    assert_eq!(texts(&bob.member, space).await.len(), 3);
     world.close([alice, bob]).await;
 }
 
@@ -1279,6 +1339,11 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
+    // Bob would need his own operator to reach a replacement of this server. Both know that early.
+    let other = &bob.member.endpoint;
+    assert_eq!(other.people_behind_partners(space).await.unwrap(), 1);
+    let endpoint = &alice.member.endpoint;
+    assert_eq!(endpoint.people_behind_partners(space).await.unwrap(), 1);
     // What the sequencer says of revocations and burns there is as current as at home.
     bob.client.refresh_authority().await.unwrap();
     bob.client.follow_partners().await.unwrap();
@@ -1298,6 +1363,161 @@ async fn members_of_two_orgs_talk_across_two_brokers() {
     .unwrap();
     endpoint.withdraw_capability(withdrawal).await.unwrap();
     bob.client.retire_withdrawn_pings().await.unwrap();
+    world.close([alice, bob]).await;
+}
+
+/// A child sent through its author's home session follows a parent at home into
+/// the partner space. Its recipient has never been admitted to the parent space (§6.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_request_follows_a_parent_on_the_home_broker() {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    bob.client.refresh_authority().await.unwrap();
+    bob.client.follow_partners().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let submit = async |space, parent, offline: bool| {
+        let thread = endpoint.space_info(space).await.unwrap().main_thread;
+        let lifetime = rtk_types::DurationMs::from_mins(5);
+        let capability = endpoint
+            .request_capability(space, "send".into(), lifetime)
+            .await
+            .unwrap();
+        let (id, request) = endpoint
+            .request(rtk_sdk::RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: endpoint.now().saturating_add(lifetime),
+                parent,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: if offline {
+                    rtk_types::WakeLevel::Normal
+                } else {
+                    rtk_types::WakeLevel::None
+                },
+                wake_targets: if offline {
+                    [alice.member.principal].into()
+                } else {
+                    Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        if !offline {
+            bob.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        }
+        request
+    };
+    let parent = submit(home, None, false).await;
+    let limit = rtk_policy::Constraint::NoExternalEffects;
+    let restriction = endpoint
+        .add_request_constraints(home, parent, [limit.clone()].into())
+        .await
+        .unwrap();
+    bob.client
+        .wait_accepted(restriction, sdk::WAIT)
+        .await
+        .unwrap();
+    let child = submit(space, Some(parent), false).await;
+    let recipient = &alice.member.endpoint;
+    sdk::eventually(recipient, || async {
+        recipient
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(
+        recipient
+            .inherited_constraints(space, child)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&limit)
+    );
+    let message = recipient.request_trace_message(child).await.unwrap();
+    recipient
+        .authorize_tool(message, "send".into(), Vec::new())
+        .await
+        .unwrap();
+    let narrower = rtk_policy::Constraint::Operation("progress.send".into());
+    let change = endpoint
+        .add_request_constraints(home, parent, [narrower.clone()].into())
+        .await
+        .unwrap();
+    bob.client.wait_accepted(change, sdk::WAIT).await.unwrap();
+    sdk::eventually(recipient, || async {
+        recipient
+            .inherited_constraints(space, child)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&narrower)
+    })
+    .await;
+    assert!(
+        recipient
+            .authorize_tool(message, "send".into(), Vec::new())
+            .await
+            .is_err()
+    );
+    let cancel = endpoint
+        .safety_control(
+            home,
+            rtk_delivery::SafetyCommand::Cancel {
+                request: parent,
+                cleanup: vec![],
+                reason: "parent stopped".into(),
+            },
+        )
+        .await
+        .unwrap();
+    bob.client.wait_accepted(cancel, sdk::WAIT).await.unwrap();
+    sdk::eventually(recipient, || async {
+        recipient
+            .cancellation(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    let parent = submit(home, None, false).await;
+    let restriction = endpoint
+        .add_request_constraints(home, parent, [limit.clone()].into())
+        .await
+        .unwrap();
+    bob.client
+        .wait_accepted(restriction, sdk::WAIT)
+        .await
+        .unwrap();
+    bob.client.stop().await.unwrap();
+    let after = endpoint.space_info(space).await.unwrap().cursor;
+    let carried = submit(space, Some(parent), true).await;
+    carry_twice(&alice, &bob, space, after).await;
+    sdk::eventually(recipient, || async {
+        recipient
+            .request_snapshot(space, carried)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert!(
+        recipient
+            .inherited_constraints(space, carried)
+            .await
+            .unwrap()
+            .as_set()
+            .contains(&limit)
+    );
+    let reference = recipient.request_trace_message(carried).await.unwrap();
+    let trace = recipient.message_trace(reference).await.unwrap();
+    assert_eq!(trace.requested, rtk_types::WakeLevel::Normal);
+    assert_eq!(trace.granted, rtk_types::WakeLevel::None);
     world.close([alice, bob]).await;
 }
 
@@ -1619,17 +1839,23 @@ async fn own_space(world: &World, bob: &Seat) -> SpaceId {
     space
 }
 
-/// A's broker says that it saw a later state of Bob's device than he has. That may be so, or made up:
-/// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
-/// other, and his own count goes on where it was.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
+/// A number of a device's states that no device reaches.
+const MADE_UP: u64 = u64::MAX / 2;
+
+/// Bob's device starts again, and A's broker says that it saw a later state of it than he has.
+async fn starts_behind(world: &World, alice: &Seat, mut bob: Seat, space: SpaceId) -> Seat {
+    bob = behind_before_comparison(world, alice, bob, space).await;
+    bob.client.follow_partners().await.unwrap();
+    bob
+}
+
+async fn behind_before_comparison(
+    world: &World,
+    alice: &Seat,
+    mut bob: Seat,
+    space: SpaceId,
+) -> Seat {
     use rtk_crypto::KeyStore;
-    const MADE_UP: u64 = u64::MAX / 2;
-    logged();
-    let world = World::peered().await;
-    let (alice, mut bob, space) = together(&world, true).await;
-    let home = own_space(&world, &bob).await;
     let epoch = alice.member.endpoint.space_info(space).await.unwrap().epoch;
     bob.client.close().await;
 
@@ -1656,7 +1882,110 @@ async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
     bob.member.reopen(&world.b_pki).await;
     bob.client = client(&world.env, &world.b_pki, &bob.member, world.bobs().addr);
     bob.client.connected(sdk::WAIT).await.unwrap();
-    bob.client.follow_partners().await.unwrap();
+    bob
+}
+
+/// He comes back to that space while a round with A's broker is under way that had read its feeds
+/// before. They say nothing of the space, so the hold on effects there ends only once they were
+/// read again (§4.6 step 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
+    logged();
+    for pause in ["partner.feeds_received", "partner.feeds_read"] {
+        return_during_feed_refresh(pause, false).await;
+    }
+    return_during_feed_refresh("partner.feeds_received", true).await;
+}
+
+async fn return_during_feed_refresh(pause: &'static str, same_space: bool) {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let bob = if same_space {
+        // Hold the very first answer, when Bob still follows the old leaf.
+        // A concurrent round will compare, rejoin and return to this same ID.
+        behind_before_comparison(&world, &alice, bob, space).await
+    } else {
+        starts_behind(&world, &alice, bob, space).await
+    };
+    let endpoint = &bob.member.endpoint;
+
+    let (entered, there) = tokio::sync::oneshot::channel();
+    let (go, held) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once(pause, async move {
+        let _ = entered.send(());
+        let _ = held.await;
+    });
+    let mut early = Box::pin(bob.client.follow_partners());
+    tokio::select! {
+        done = &mut early => panic!("the round ended: {done:?}"),
+        entered = there => entered.unwrap(),
+    }
+    if same_space {
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        bob.client.follow_partners().await.unwrap();
+        assert_eq!(
+            endpoint.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Rejoining
+        );
+    }
+    let returns = async {
+        while endpoint.space_info(space).await.unwrap().state != rtk_sdk::SpaceState::Active {
+            let _ = bob.client.follow_partners().await;
+            let _ = alice
+                .member
+                .endpoint
+                .drive_readmissions(&alice.client)
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(sdk::WAIT * 6, returns).await.unwrap();
+    assert!(!endpoint.has_read_lately(space).await.unwrap());
+    if same_space {
+        let (asked, again) = tokio::sync::oneshot::channel();
+        rtk_env::failpoints::pause_once(pause, async move {
+            let _ = asked.send(());
+            std::future::pending::<()>().await;
+        });
+        go.send(()).unwrap();
+        tokio::select! {
+            done = &mut early => panic!("old feeds used without a fresh request: {done:?}"),
+            asked = again => asked.unwrap(),
+        }
+        assert!(!endpoint.has_read_lately(space).await.unwrap());
+        drop(early);
+    } else {
+        go.send(()).unwrap();
+        let _ = early.await;
+    }
+    // As his daemon does: only while something is due.
+    let rounds = async {
+        while endpoint.partners_due().await.unwrap() {
+            let _ = bob.client.follow_partners().await;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(sdk::WAIT, rounds).await.unwrap();
+    sdk::eventually(endpoint, || async {
+        endpoint.has_read_lately(space).await.unwrap()
+    })
+    .await;
+    world.close([alice, bob]).await;
+}
+
+/// A's broker says that it saw a later state of Bob's device than he has. That may be so, or made up:
+/// here it holds a number nobody sent honestly. He starts anew in the space it sequences, and in no
+/// other, and his own count goes on where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
+    logged();
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    let home = own_space(&world, &bob).await;
+    let bob = starts_behind(&world, &alice, bob, space).await;
     let endpoint = &bob.member.endpoint;
     let state = async |space| endpoint.space_info(space).await.unwrap().state;
     assert_eq!(state(space).await, rtk_sdk::SpaceState::Rejoining);
@@ -1997,9 +2326,9 @@ async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
     world.close([alice, bob]).await;
 }
 
-/// Alice's org lists two partners. Neither may know the other, so a space has people of one of them.
+/// Alice cannot infer that her two partners trust one another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_space_has_people_of_two_orgs_at_most() {
+async fn a_third_organization_waits_for_mutual_trust() {
     logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
@@ -2017,7 +2346,7 @@ async fn a_space_has_people_of_two_orgs_at_most() {
         .await
         .unwrap();
     let refused = endpoint.invite(space, carol.principal).await.unwrap_err();
-    assert_eq!(refused.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     talk(&alice, &bob, space).await;
     world.close([alice, bob]).await;
 }
@@ -2313,6 +2642,10 @@ async fn colleague_invitation() {
     let host = &alice.member.endpoint;
     let label = host.space_info(space).await.unwrap().label_text;
     assert!(label.contains("Member home broker"), "control: {label}");
+    assert!(
+        label.contains(rtk_sdk::PARTNER_EXPOSURE),
+        "the space itself says who sees what of it: {label}"
+    );
     let invitation = host.invite(space, dora.member.principal).await.unwrap();
     let endpoint = &dora.member.endpoint;
     let decision = endpoint.consider_invitation(invitation).await.unwrap();
@@ -2666,10 +2999,13 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
         generation: Generation(1),
         delivered_at: bob.member.endpoint.now(),
         wake_granted: rtk_types::WakeLevel::None,
+        wake_window: None,
         header_digest: notice.digest().unwrap(),
         epoch: 1,
         franking_tag: rtk_crypto::FrankingTag([0; 32]),
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
     };
     for (key, body) in [
@@ -2781,6 +3117,7 @@ async fn the_custodians_question_survives_the_home_relay_and_partner_restart() {
     let peer = world.a_pki.broker.verifying_key();
     let home = world.b_pki.broker.verifying_key();
     let mut query = FeedQuery {
+        control_after: None,
         nonce: [43; 32],
         device: bob.member.device,
         spaces: vec![space],
@@ -2837,6 +3174,7 @@ async fn an_incomplete_admission_receipt_is_replaced_before_the_custodian_needs_
     let principal = bob.member.principal;
     let feed = async |nonce| {
         let query = rtk_proto::endpoint_feeds::FeedQuery {
+            control_after: None,
             nonce: [nonce; 32],
             device: bob.member.device,
             spaces: vec![space],
@@ -2999,4 +3337,86 @@ async fn a_partners_forked_log_shuts_nobody_out_of_their_own_server() {
         rtk_sdk::SpaceState::Contradicted
     );
     world.close([alice, bob]).await;
+}
+
+/// §5.1, §18.1. A partner's disconnected device has no proxied session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_carries_a_partners_offline_text_to_its_sequencer() {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    bob.client.follow_partners().await.unwrap();
+    bob.client.stop().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let info = endpoint.space_info(space).await.unwrap();
+    let text = "carried across organizations";
+    endpoint
+        .send_text(space, info.main_thread, text.into())
+        .await
+        .unwrap();
+    carry_twice(&alice, &bob, space, info.cursor).await;
+    has(&alice, space, &[text]).await;
+
+    // The roster at A still lists the device. B removes it from its own log
+    // after the second file was sealed. Neither the file nor A can admit it.
+    endpoint
+        .send_text(space, info.main_thread, "left before removal".into())
+        .await
+        .unwrap();
+    let file = endpoint
+        .export_bundle(
+            space,
+            info.cursor,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let identity = endpoint.identity().await.unwrap();
+    world
+        .bobs()
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.member.principal),
+            rtk_kt::KtEntry {
+                principal: bob.member.principal,
+                devices: Vec::new(),
+                custodian_keys: Vec::new(),
+                controller_set: identity.credential.statement.controller_set.clone(),
+                credentials: vec![identity.credential.statement],
+                attributes: Vec::new(),
+            },
+        )
+        .await;
+    let report = alice.client.import_bundle(file).await.unwrap();
+    assert_eq!(
+        report.items.last().unwrap().outcome,
+        Some(Outcome::NotAdmitted),
+        "{report:?}"
+    );
+    world.close([alice, bob]).await;
+}
+
+async fn carry_twice(courier: &Seat, sender: &Seat, space: SpaceId, after: rtk_types::Seq) {
+    let files = sender
+        .member
+        .endpoint
+        .export_bundle(
+            space,
+            after,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    for _ in 0..2 {
+        let report = courier
+            .client
+            .import_bundle(files[0].clone())
+            .await
+            .unwrap();
+        assert_eq!(report.items.len(), 1, "{report:?}");
+        assert_eq!(report.items[0].outcome, None, "{report:?}");
+    }
 }

@@ -21,6 +21,22 @@ pub enum KindBasis {
     Corroborated,
     CreatorDeclared,
 }
+impl KindBasis {
+    pub fn observed(corroborated: bool) -> Self {
+        if corroborated {
+            Self::Corroborated
+        } else {
+            Self::CreatorDeclared
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Corroborated => "kind: corroborated",
+            Self::CreatorDeclared => "kind: creator-declared",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityEvidence {
@@ -40,11 +56,7 @@ impl CapabilityEvidence {
                 "declared kind contradicts recognizable format",
             ));
         }
-        Ok(if self.recognized_kind.is_some() {
-            KindBasis::Corroborated
-        } else {
-            KindBasis::CreatorDeclared
-        })
+        Ok(KindBasis::observed(self.recognized_kind.is_some()))
     }
     /// Merge independent observations from the custodian's reviewed adapter/issuer registry.
     /// An owner-signed declaration can add a floor, never suppress observed capability.
@@ -101,7 +113,7 @@ pub struct Conformance {
     pub key_build_binding: bool,
     pub attested_until: Option<Timestamp>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Custody {
     pub class: CustodianClass,
     pub basis: ClassBasis,
@@ -132,7 +144,7 @@ impl Conformance {
         Custody { class, basis }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct RecipientPath {
     pub mode: CarryMode,
     pub agent: bool,
@@ -179,7 +191,7 @@ pub fn check_recipient(evidence: &CapabilityEvidence, path: RecipientPath) -> Re
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CryptoOutput {
     PublicSignature,
     AttachedSignature,
@@ -190,7 +202,7 @@ pub enum CryptoOutput {
     LocalDevicePin,
     UnwrapPassphrase,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum OutputDisposition {
     ReturnPublic,
     AttachAtGate,
@@ -209,7 +221,7 @@ pub fn crypto_output(tier: crate::ledger::Tier, output: CryptoOutput) -> OutputD
         _ => OutputDisposition::AttachAtGate,
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecryptionFormat {
     Age,
     Hpke,
@@ -229,6 +241,36 @@ pub fn check_decryption(
             })
     {
         return Err(Outcome::DecryptFailed.into());
+    }
+    Ok(())
+}
+
+/// A recipient must qualify for every clause before the value is sealed or opened (§25 F2).
+pub fn check_s2(
+    policy: &crate::policy::UsePolicy,
+    evidence: &CapabilityEvidence,
+    agent: bool,
+    enforcement: EnforcementClass,
+    custody: Custody,
+) -> Result<()> {
+    use rtk_types::{MraClass, UseClass};
+    for clause in &policy.uses {
+        check_recipient(
+            evidence,
+            RecipientPath {
+                mode: if clause.class == UseClass::Mediated(MraClass::Mra4) {
+                    CarryMode::S2Contained
+                } else {
+                    CarryMode::S2Bound
+                },
+                agent,
+                enforcement,
+                custody,
+                veiled: clause.class == UseClass::Veiled,
+                signed_same_host_ack: policy.acknowledgments.same_host_custody,
+                require_attested: policy.require_attested,
+            },
+        )?;
     }
     Ok(())
 }

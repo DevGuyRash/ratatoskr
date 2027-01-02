@@ -88,7 +88,8 @@ async fn opened(
         },
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        bounds: Default::default(),
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await
@@ -166,6 +167,7 @@ impl Serving {
 /// Have the custodian with its state in `home` verify the feed of this deployment's broker.
 pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
     let broker = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://127.0.0.1:{}/v1/ws", world.port),
         ca: world.ca.cert_der().to_vec(),
         broker: world.pki.broker.verifying_key(),
@@ -179,6 +181,7 @@ pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
             generation: 0,
             signers: None,
         },
+        behind_proxy: false,
     };
     std::fs::write(
         home.join("remote-broker.rce"),
@@ -245,6 +248,7 @@ pub async fn networked_custodian(
         ],
         custodian_key: hex(&identity.custodian_key.to_bytes()),
         statement_key: hex(&identity.statement_key.to_bytes()),
+        bridge: false,
         ownership: Some(
             rtk_custodian::Ownership::sign(
                 rtk_custodian::Placement::at(
@@ -322,6 +326,17 @@ impl Party {
         state: tempfile::TempDir,
         peer: Option<CustodianPeer>,
     ) -> Self {
+        Self::keyed(pki, member, client, state, peer, None).await
+    }
+    /// The same, with the key store that the daemon signs what it takes in from outside with.
+    pub async fn keyed(
+        pki: &sdk::Pki,
+        member: sdk::Member,
+        client: Arc<BrokerClient>,
+        state: tempfile::TempDir,
+        peer: Option<CustodianPeer>,
+        keys: Option<Arc<rtk_crypto::FileKeyStore>>,
+    ) -> Self {
         client.flush();
         let daemon = Daemon::start_under(
             pki,
@@ -330,7 +345,7 @@ impl Party {
             state.path().to_owned(),
             false,
             peer,
-            None,
+            keys,
         )
         .await;
         let reception = tokio::spawn(daemon.context.clone().run_secret_reception());
@@ -504,8 +519,7 @@ pub async fn confer(owner: &Party, party: &Party, space: SpaceId, rights: &[&str
 
 /// The first controller key the test identities give `principal`.
 pub fn controller_key(principal: PrincipalId) -> rtk_crypto::SigningKey {
-    let mut rng = rtk_crypto::SeededRng::from_seed(rtk_crypto::sha256(principal.as_bytes()));
-    rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Controller)
+    sdk::controller_key(principal)
 }
 
 /// What a person's `rtk secret put` says of a credential for `recipients`, each with its uses.
@@ -574,6 +588,7 @@ pub async fn replace(
     match person
         .daemon
         .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
             source: Default::default(),
             metadata: serde_json::from_value(metadata).unwrap(),
             generate: None,
@@ -653,6 +668,16 @@ pub async fn confirm(
     phone: &sdk::Member,
     proposal: rtk_types::ProposalId,
 ) -> (SecretHandleId, Reply<Committed>) {
+    let controller = controller_key(person.member.principal);
+    confirm_with(person, phone, proposal, &[controller]).await
+}
+/// As [`confirm`], with these of the person's controllers at hand. The first grants the uses.
+pub async fn confirm_with(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: rtk_types::ProposalId,
+    controllers: &[rtk_crypto::SigningKey],
+) -> (SecretHandleId, Reply<Committed>) {
     let Reply::Completed { result } = person
         .daemon
         .call::<ops::ProposalGet>(&ProposalRequest { proposal })
@@ -662,10 +687,9 @@ pub async fn confirm(
         panic!("the activation proposal");
     };
     let proposal = result.proposal.decode().unwrap();
-    let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
     // Each recipient, and whoever the policy lets it be relayed to by name, needs the grant of
     // the person's controllers for a use that places the value in a tool (§25 D4).
-    let controller = controller_key(policy.creator);
     let relayed = policy.relay.iter().flat_map(|relay| &relay.targets);
     let grants: Vec<_> = policy
         .recipients
@@ -677,7 +701,7 @@ pub async fn confirm(
         }))
         .flat_map(|recipient| policy.uses.iter().map(move |clause| (recipient, clause)))
         .map(|(recipient, clause)| {
-            Signed::sign(
+            rtk_secrets::policy::SignedGrant::sign(
                 ControllerGrant {
                     kind: ControllerGrantKind::PassThrough,
                     creator: policy.creator,
@@ -689,10 +713,15 @@ pub async fn confirm(
                     expires: policy.expires,
                     acknowledgment: "acknowledged: reveal-equivalent".into(),
                 },
-                &controller,
+                &controllers[0],
             )
             .unwrap()
         })
+        .chain(ControllerGrant::top_up(&policy).iter().flat_map(|top_up| {
+            controllers.iter().map(|controller| {
+                rtk_secrets::policy::SignedGrant::sign(top_up.clone(), controller).unwrap()
+            })
+        }))
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
     if let Some(relay) = &policy.relay {
@@ -710,6 +739,22 @@ pub async fn confirm(
         // The person can compare each custodian key with what its machine shows (§7.11).
         assert!(shown.contains(&data_encoding::HEXLOWER.encode(&recipient.custodian.0)));
     }
+    let grants = grants
+        .iter()
+        .map(|grant| Rce::new(grant).unwrap())
+        .collect();
+    let confirmed = agreed(person, phone, &proposal, digest, grants).await;
+    (policy.handle, confirmed)
+}
+
+/// The person's yes to `proposal`, from their other device, as `person`'s daemon takes it.
+async fn agreed(
+    person: &Party,
+    phone: &sdk::Member,
+    proposal: &rtk_proto::Proposal,
+    rendered: rtk_proto::RenderedDigest,
+    secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
+) -> Reply<Committed> {
     let key = phone
         .keystore
         .signing_key(rtk_sdk::DEVICE_KEY)
@@ -720,7 +765,7 @@ pub async fn confirm(
             proposal: proposal.id,
             class: proposal.class,
             decision: CeremonyDecision::Confirm,
-            rendered: digest,
+            rendered,
             channel: CeremonyChannel::SeparateDevice,
             device: phone.device,
             confirmed_at: person.endpoint().now(),
@@ -728,19 +773,37 @@ pub async fn confirm(
         &key,
     )
     .unwrap();
-    let confirmed = person
+    person
         .daemon
         .call::<ops::Confirm>(&ConfirmRequest {
-            secret_grants: grants
-                .iter()
-                .map(|grant| Rce::new(grant).unwrap())
-                .collect(),
+            secret_grants,
             proposal: proposal.id,
             confirmation: Some(Rce::new(&confirmation).unwrap()),
         })
         .await
+        .reply
+}
+
+/// The person approves what `question` asks, on their other device.
+pub async fn approve(person: &Party, phone: &sdk::Member, question: MessageRef) {
+    let proposed = person
+        .daemon
+        .call::<ops::ApprovalPropose>(&MessageRequest { message: question })
+        .await
         .reply;
-    (policy.handle, confirmed)
+    let Reply::Completed { result } = proposed else {
+        panic!("{proposed:?}");
+    };
+    let proposal = result.proposal.decode().unwrap();
+    let rendered = person.endpoint().proposal(proposal.id).await.unwrap();
+    let answer = agreed(person, phone, &proposal, rendered.digest, Vec::new()).await;
+    assert!(
+        !matches!(
+            answer.outcome(),
+            Some(Outcome::PolicyDenied | Outcome::CeremonyRequired)
+        ),
+        "{answer:?}"
+    );
 }
 
 /// The one `secret` message `party` sees in `space`.
@@ -844,6 +907,8 @@ pub async fn destination(
     let provision = rtkd_core::custody::NetworkProvision {
         ca: ca.cert_der().to_vec(),
         postgres: None,
+        bounds: Default::default(),
+        ports: Vec::new(),
         destinations: vec![rtkd_core::custody::PinnedDestination {
             origin,
             addresses: vec![addr.ip()],

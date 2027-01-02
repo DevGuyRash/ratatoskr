@@ -3,9 +3,11 @@
 //! originating deployment can open the entries and recompute their plaintext hashes.
 use crate::{
     BrokerError, BrokerKeys, BrokerResult, WitnessedHeads,
+    partner_keys::Known,
     wire::{decode, encode},
 };
 use rtk_crypto::{AeadNonce, KeyClass, OsRng, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, EntryHash, JournalEntry, JournalHead, Scope, Signed, Statement};
 use rtk_types::{Outcome, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -30,6 +32,38 @@ impl Statement for Sealed {
         StatementClass::new("ratatoskr.broker.journal-mirror/1", KeyClass::Broker)
     }
 }
+/// One record as it is sent and kept: the signed entry, and what lies beside it at its owner. The
+/// signature leaves that out, so that the partner can drop it when the owner does (§8.6). The entry
+/// holds its digest.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Kept {
+    entry: Signed<Sealed>,
+    proof: Option<SealedProof>,
+    /// The earlier entries of this stream beside which nothing lies any more.
+    forget: Vec<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SealedProof {
+    nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    ciphertext: Vec<u8>,
+}
+/// A record as it was sent. One with nothing beside it is the signed entry alone.
+fn kept(bytes: &[u8]) -> BrokerResult<Kept> {
+    if let Ok(entry) = decode::<Signed<Sealed>>(bytes) {
+        return Ok(Kept {
+            entry,
+            proof: None,
+            forget: Vec::new(),
+        });
+    }
+    decode(bytes)
+}
+fn proof_context(head: JournalHead) -> BrokerResult<Vec<u8>> {
+    encode(&("ratatoskr.broker.mirrored-proof/1", head))
+}
 fn invalid() -> BrokerError {
     BrokerError::refused(Outcome::JournalUnavailable)
 }
@@ -41,6 +75,7 @@ pub(crate) fn seal(
     keys: &BrokerKeys,
     evidence: bool,
     entry: &JournalEntry,
+    proof: Option<Vec<u8>>,
 ) -> BrokerResult<Vec<u8>> {
     let head = entry.head();
     let previous = entry.prev_hash();
@@ -49,16 +84,39 @@ pub(crate) fn seal(
     let ciphertext = keys
         .mirror
         .seal(&nonce, &encode(&(evidence, head, previous))?, &plain)?;
-    encode(&Signed::sign(
-        Sealed {
-            evidence,
-            head,
-            previous,
-            nonce: nonce.0,
-            ciphertext,
-        },
-        keys.signing(),
-    )?)
+    let proof = proof
+        .map(|proof| -> BrokerResult<_> {
+            let nonce = AeadNonce::random(&mut OsRng);
+            Ok(SealedProof {
+                nonce: nonce.0,
+                ciphertext: keys.mirror.seal(
+                    &nonce,
+                    &proof_context(head)?,
+                    &Zeroizing::new(proof),
+                )?,
+            })
+        })
+        .transpose()?;
+    let forget = match evidence {
+        true => Vec::new(),
+        false => crate::compact::reduced_by(entry),
+    };
+    let sealed = Sealed {
+        evidence,
+        head,
+        previous,
+        nonce: nonce.0,
+        ciphertext,
+    };
+    let entry = Signed::sign(sealed, keys.signing())?;
+    if proof.is_none() && forget.is_empty() {
+        return encode(&entry);
+    }
+    encode(&Kept {
+        entry,
+        proof,
+        forget,
+    })
 }
 
 pub(crate) fn streams(heads: &WitnessedHeads) -> impl Iterator<Item = (bool, JournalHead)> + '_ {
@@ -66,15 +124,25 @@ pub(crate) fn streams(heads: &WitnessedHeads) -> impl Iterator<Item = (bool, Jou
         .into_iter()
         .flat_map(|(kind, list)| list.iter().map(move |w| (kind, w.journal_head)))
 }
+fn signed_by<'a, T: Statement>(
+    keys: &[VerifyingKey],
+    signed: &'a Signed<T>,
+) -> BrokerResult<&'a T> {
+    keys.iter()
+        .find_map(|key| signed.verify(key).ok())
+        .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))
+}
+/// The entry `bytes` holds, if it goes on from `before` toward `end`. The owner signed it with one
+/// of `keys`: the chain ends in a witnessed head, so that says when it was made, not the signature.
 fn follows(
-    key: &VerifyingKey,
+    keys: &[VerifyingKey],
     evidence: bool,
     before: JournalHead,
     end: JournalHead,
     bytes: &[u8],
 ) -> BrokerResult<Sealed> {
-    let signed: Signed<Sealed> = decode(bytes)?;
-    let item = signed.verify(key)?;
+    let signed = kept(bytes)?.entry;
+    let item = signed_by(keys, &signed)?;
     let next = item.head;
     if item.evidence != evidence
         || next.scope != end.scope
@@ -91,6 +159,8 @@ fn follows(
     Ok(signed.statement)
 }
 
+/// Below the state directory: the copies kept for partners, and the changes of their keys.
+pub(crate) const DIRECTORY: &str = "peer-heads";
 pub(crate) fn path(directory: &Path, id: BrokerId) -> PathBuf {
     directory.join(format!(
         "{}.rce",
@@ -109,7 +179,7 @@ fn database(file: &Path) -> BrokerResult<Connection> {
     let db = Connection::open(file.with_extension("db")).map_err(storage)?;
     db.execute_batch(
         "PRAGMA page_size=4096; PRAGMA max_page_count=262144;
-        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
+        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS entries(stream BLOB NOT NULL, pos INTEGER NOT NULL,
         sealed BLOB NOT NULL, PRIMARY KEY(stream,pos)) WITHOUT ROWID;",
     )
@@ -157,10 +227,8 @@ pub fn export(config: &crate::BrokerConfig, name: &str, target: &Path) -> Broker
 /// The signature and chain check for the operator of the holding broker.
 pub fn status(config: &crate::BrokerConfig, name: &str) -> BrokerResult<Report> {
     let key = pinned(config, name)?;
-    let file = path(
-        &config.state.dir.join("peer-heads"),
-        BrokerId::from_key(&key),
-    );
+    let directory = config.state.dir.join(DIRECTORY);
+    let file = path(&directory, Known::read(&directory)?.name(&key));
     if !file
         .with_extension("complete")
         .try_exists()
@@ -232,11 +300,17 @@ fn walk(
     mut visit: impl FnMut(&[u8]) -> BrokerResult<()>,
 ) -> BrokerResult<Report> {
     use rtk_env::Clock;
-    let file = path(&state.join("peer-heads"), BrokerId::from_key(key));
+    let directory = state.join(DIRECTORY);
+    let known = Known::read(&directory)?;
+    let keys = known.line(*key);
+    let file = path(&directory, known.name(key));
     let heads = read_heads(&file.with_extension("complete"))?;
     heads.check_extension(None, rtk_env::SystemClock.now())?;
     let latest = read_heads(&file)?;
-    latest.check_after_succession(&heads, rtk_env::SystemClock.now())?;
+    if !known.log_leads(&heads.log_key, &latest.log_key) || heads.policy != latest.policy {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    latest.check_positions(Some(&heads), rtk_env::SystemClock.now())?;
     visit(&encode(&latest)?)?;
     visit(&encode(&heads)?)?;
     let reader = Reader::open(&file)?;
@@ -245,7 +319,7 @@ fn walk(
         let mut before = JournalHead::genesis(end.scope);
         for pos in 1..=end.position {
             let bytes = reader.read(evidence, end.scope, pos)?;
-            before = follows(key, evidence, before, end, &bytes)?.head;
+            before = follows(&keys, evidence, before, end, &bytes)?.head;
             visit(&bytes)?;
         }
         if before.hash != end.hash {
@@ -276,9 +350,11 @@ pub enum Problem {
 /// verifies the entire copy against independently retained positions.
 pub fn progress(config: &crate::BrokerConfig) -> BrokerResult<Vec<String>> {
     let mut lines = Vec::new();
+    let directory = config.state.dir.join(DIRECTORY);
+    let known = Known::read(&directory)?;
     for peer in config.federation.iter().flat_map(|f| &f.peers) {
-        let id = BrokerId::from_key(&crate::launch::peer_key(&peer.key)?);
-        let file = path(&config.state.dir.join("peer-heads"), id).with_extension("progress");
+        let id = known.name(&crate::launch::peer_key(&peer.key)?);
+        let file = path(&directory, id).with_extension("progress");
         let state = std::fs::read_to_string(file).unwrap_or_else(|_| "no report yet".into());
         lines.push(format!(
             "Journal mirror {} (last report): {state}",
@@ -316,8 +392,27 @@ pub(crate) fn report(
     )
 }
 
+/// Check that `heads` go on from `old`, also where the owner replaced its log's key in between
+/// (`known`) or gave its journals a new origin after a restore (`steps`). Every set of positions
+/// verifies under its own origin, key and witnesses.
+fn check_onward(
+    known: &Known,
+    keys: &[VerifyingKey],
+    old: &WitnessedHeads,
+    heads: &WitnessedHeads,
+    steps: &[Signed<Succession>],
+    now: Timestamp,
+) -> BrokerResult<()> {
+    check_origin(known, keys, old, heads, steps)?;
+    if old.policy != heads.policy || !known.log_leads(&old.log_key, &heads.log_key) {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    heads.check_positions(Some(old), now)
+}
+
 fn check_origin(
-    key: &VerifyingKey,
+    known: &Known,
+    keys: &[VerifyingKey],
     old: &WitnessedHeads,
     heads: &WitnessedHeads,
     steps: &[Signed<Succession>],
@@ -327,8 +422,8 @@ fn check_origin(
     }
     let mut origin = &old.origin;
     for signed in steps {
-        let step = signed.verify(key)?;
-        if step.log_key != heads.log_key {
+        let step = signed_by(keys, signed)?;
+        if !known.log_leads(&step.log_key, &heads.log_key) {
             return Err(invalid());
         }
         if step.from == *origin {
@@ -346,18 +441,21 @@ pub(crate) struct Replica {
     stored: u64,
     target: u64,
     file: PathBuf,
-    key: VerifyingKey,
+    /// Every key the owner was known by.
+    keys: Vec<VerifyingKey>,
+    known: Known,
     // Each scope occurs once per kind in a verified checkpoint.
     pending: VecDeque<(bool, JournalHead, JournalHead)>,
 }
 impl Replica {
-    pub(crate) fn new(directory: &Path, key: VerifyingKey) -> Self {
+    pub(crate) fn new(directory: &Path, key: VerifyingKey, known: Known) -> Self {
         Self {
             digest: [0; 32],
             stored: 0,
             target: 0,
-            file: path(directory, BrokerId::from_key(&key)),
-            key,
+            file: path(directory, known.name(&key)),
+            keys: known.line(key),
+            known,
             pending: VecDeque::new(),
         }
     }
@@ -389,15 +487,11 @@ impl Replica {
         now: Timestamp,
     ) -> BrokerResult<()> {
         let prior = self.prior()?;
-        if let Some(old) = &prior
-            && heads.origin != old.origin
-        {
-            check_origin(&self.key, old, heads, steps)?;
-            heads.check_after_succession(old, now)?;
-        } else {
-            heads.check_extension(prior.as_ref(), now)?;
+        match &prior {
+            Some(old) => check_onward(&self.known, &self.keys, old, heads, steps, now)?,
+            None => heads.check_extension(None, now)?,
         }
-        let id = data_encoding::HEXLOWER.encode(BrokerId::from_key(&self.key).as_bytes());
+        let id = self.id()?;
         rtk_env::failpoint!(&format!("mirror.verified.{id}")).map_err(|_| invalid())?;
         let _writer = self.writer()?;
         if self.prior()? != prior {
@@ -421,8 +515,8 @@ impl Replica {
                 .optional()
                 .map_err(storage)?;
             let before = if let Some(bytes) = last {
-                let item: Signed<Sealed> = decode(&bytes)?;
-                let item = item.verify(&self.key)?;
+                let item = kept(&bytes)?.entry;
+                let item = signed_by(&self.keys, &item)?;
                 if item.evidence != kind
                     || item.head.scope != end.scope
                     || item.head.position > end.position
@@ -456,6 +550,15 @@ impl Replica {
         self.target = target;
         self.digest = rtk_crypto::sha256(&encode(heads)?);
         self.complete()
+    }
+    /// The owner's name here, for the failpoints of its copy.
+    fn id(&self) -> BrokerResult<String> {
+        let name = self
+            .keys
+            .first()
+            .map(BrokerId::from_key)
+            .ok_or_else(invalid)?;
+        Ok(data_encoding::HEXLOWER.encode(name.as_bytes()))
     }
     fn complete(&self) -> BrokerResult<()> {
         if self.pending.is_empty() {
@@ -501,7 +604,7 @@ impl Replica {
             }
             let bytes = rtk_codec::read_bytes(&mut input)?;
             let prior = next;
-            next = follows(&self.key, kind, prior, end, bytes)?.head;
+            next = follows(&self.keys, kind, prior, end, bytes)?.head;
             if tx
                 .execute(
                     "INSERT INTO entries VALUES(?,?,?) ON CONFLICT(stream,pos) DO NOTHING",
@@ -511,8 +614,23 @@ impl Replica {
                 == 0
             {
                 let existing = lookup(&tx, kind, next.scope, next.position)?;
-                if follows(&self.key, kind, prior, end, &existing)?.head != next {
+                if follows(&self.keys, kind, prior, end, &existing)?.head != next {
                     return Err(invalid());
+                }
+            }
+            // The owner's members need these proofs no more, so nobody keeps them (§8.6).
+            for position in kept(bytes)?.forget {
+                let mut old = kept(&lookup(&tx, kind, next.scope, position)?)?;
+                if old.proof.take().is_some() {
+                    tx.execute(
+                        "UPDATE entries SET sealed=? WHERE stream=? AND pos=?",
+                        params![
+                            encode(&old)?,
+                            encode(&(kind, next.scope))?,
+                            column(position)?
+                        ],
+                    )
+                    .map_err(storage)?;
                 }
             }
             count += 1;
@@ -643,8 +761,8 @@ fn opened(
     before: JournalHead,
     end: JournalHead,
     bytes: &[u8],
-) -> BrokerResult<JournalEntry> {
-    let item = follows(&keys.verifying_key(), kind, before, end, bytes)?;
+) -> BrokerResult<(JournalEntry, Option<Vec<u8>>)> {
+    let item = follows(&keys.own_line(), kind, before, end, bytes)?;
     let plain = keys.mirror.open(
         &AeadNonce(item.nonce),
         &encode(&(kind, item.head, item.previous))?,
@@ -655,7 +773,16 @@ fn opened(
     if entry.head() != item.head || entry.prev_hash() != item.previous {
         return Err(invalid());
     }
-    Ok(entry)
+    let proof = kept(bytes)?
+        .proof
+        .map(|proof| -> BrokerResult<_> {
+            let context = proof_context(entry.head())?;
+            let nonce = AeadNonce(proof.nonce);
+            let plain = keys.mirror.open(&nonce, &context, &proof.ciphertext)?;
+            Ok(plain.to_vec())
+        })
+        .transpose()?;
+    Ok((entry, proof))
 }
 
 /// Where a stopped copy obtains its sealed journals.
@@ -717,12 +844,10 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     })?;
     let pins = crate::launch::witnessing(&config.state_path(file))?;
     let expected = read_heads(&pins.retained_heads)?;
-    let seed =
-        crate::keys::read_seed(&config.state.dir.join("broker.seed")).map_err(|_| invalid())?;
-    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    let keys = own_keys(&config.state.dir)?;
     if pins.policy != expected.policy
         || pins.origin != expected.origin
-        || keys.transparency_key() != expected.log_key
+        || !keys.is_own_log(&expected.log_key)
         || streams(&expected).next().is_none()
     {
         return Err(invalid());
@@ -758,7 +883,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let latest: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
             let heads: WitnessedHeads = decode(&record(&mut input, MAX_HEADS)?)?;
             check_log("The exported file", &latest)?;
-            latest.check_after_succession(&heads, SystemClock.now())?;
+            keys.check_own_heads(&latest, &heads, SystemClock.now())?;
             if !same_positions(&heads, &latest) {
                 return Err(BrokerError::Config("the exported prefix is behind the partner's latest witnessed positions. Preserve this file and obtain the remaining entries".into()));
             }
@@ -779,7 +904,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             });
         }
     }
-    heads.check_extension(Some(&expected), SystemClock.now())?;
+    keys.check_own_heads(&heads, &expected, SystemClock.now())?;
     // A larger position alone proves no extension. Check each old anchor
     // against the decrypted entry at exactly that position in the returned chain.
     let mut anchors = std::collections::BTreeMap::new();
@@ -807,7 +932,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     if pending.try_exists().map_err(|_| invalid())? {
         let interrupted = read_heads(&pending)?;
         interrupted.check_extension(None, SystemClock.now())?;
-        heads.check_extension(Some(&interrupted), SystemClock.now())?;
+        keys.check_own_heads(&heads, &interrupted, SystemClock.now())?;
         include(&interrupted, None)?;
     }
     let dir = tempfile::tempdir_in(&config.state.dir).map_err(|_| invalid())?;
@@ -938,6 +1063,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
                 };
                 before = opened(&keys, kind, before, end, &bytes)
                     .map_err(|_| gap())?
+                    .0
                     .head();
                 staging
                     .execute(
@@ -967,8 +1093,8 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             if position == 0 {
                 return Ok(JournalHead::genesis(scope));
             }
-            let item: Signed<Sealed> = decode(&lookup(&staging, kind, scope, position)?)?;
-            Ok(item.verify(&keys.verifying_key())?.head)
+            let item = kept(&lookup(&staging, kind, scope, position)?)?.entry;
+            Ok(item.verify(&keys.own_signer(&item)?)?.head)
         };
         let actual = at(position)?;
         let end = positions.get(&(kind, scope)).ok_or_else(invalid)?;
@@ -1031,29 +1157,36 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let source = Reader(staging);
     match config.journal.targets()? {
         JournalTargets::ObjectStore(store) => {
-            let journals =
+            let [a, e] =
                 crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
-            restore(&keys, &heads, source, journals, &pending).await?;
+            restore(&keys, &heads, source, [a?, e?], &pending).await?;
         }
         JournalTargets::Separate {
             authority: JournalTarget::Sqlite { path: a },
             evidence: JournalTarget::Sqlite { path: e },
         } => {
-            let journals = crate::launch::sqlite_journals(config, a, e, None, &mut None).await?;
-            restore(&keys, &heads, source, journals, &pending).await?;
+            let [a, e] = crate::launch::sqlite_journals(config, a, e, None, &mut None).await?;
+            restore(&keys, &heads, source, [a?, e?], &pending).await?;
         }
         #[cfg(feature = "postgres")]
         JournalTargets::Separate {
             authority: a @ JournalTarget::Postgres { .. },
             evidence: e @ JournalTarget::Postgres { .. },
         } => {
-            let crate::config::StoreConfig::Postgres { conninfo, ca } = &config.store else {
+            let crate::config::StoreConfig::Postgres {
+                conninfo,
+                ca,
+                client,
+                ..
+            } = &config.store
+            else {
                 return Err(invalid());
             };
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let pool =
+                crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 16).await?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
-            let (a, e) = crate::launch::pg_journals(config, [a, e], &primary).await?;
-            restore(&keys, &heads, source, [a, e], &pending).await?;
+            let [a, e] = crate::launch::pg_journals(config, [a, e], &primary).await?;
+            restore(&keys, &heads, source, [a?, e?], &pending).await?;
         }
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     }
@@ -1100,9 +1233,8 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(advanced());
             }
             if current.position > 0 {
-                let item: Signed<Sealed> =
-                    decode(&source.read(kind, end.scope, current.position)?)?;
-                let expected = item.verify(&keys.verifying_key())?.head;
+                let item = kept(&source.read(kind, end.scope, current.position)?)?.entry;
+                let expected = item.verify(&keys.own_signer(&item)?)?.head;
                 if current.hash != expected.hash || current.generation < expected.generation {
                     return Err(advanced());
                 }
@@ -1114,9 +1246,8 @@ async fn restore<J: rtk_store::JournalStore>(
                 return Err(invalid());
             }
             if current.position < end.position {
-                let next: Signed<Sealed> =
-                    decode(&source.read(kind, end.scope, current.position + 1)?)?;
-                let generation = next.verify(&keys.verifying_key())?.head.generation;
+                let next = kept(&source.read(kind, end.scope, current.position + 1)?)?.entry;
+                let generation = next.verify(&keys.own_signer(&next)?)?.head.generation;
                 if current.generation > generation {
                     return Err(advanced());
                 }
@@ -1199,7 +1330,7 @@ async fn fill<J: rtk_store::JournalStore>(
     let mut current = db.head(end.scope).await?;
     while current.position < end.position {
         let next = current.position + 1;
-        let entry = opened(
+        let (entry, proof) = opened(
             keys,
             kind,
             current,
@@ -1211,6 +1342,14 @@ async fn fill<J: rtk_store::JournalStore>(
             db.advance_generation(end.scope, lease.generation, holder)
                 .await?;
             boundary("generation")?;
+        }
+        if let Some(proof) = proof
+            && let Some(name) = crate::compact::name_of(&entry)
+        {
+            if name.digest != rtk_crypto::sha256(&proof) {
+                return Err(invalid());
+            }
+            db.put_beside(end.scope, name, proof).await?;
         }
         let result = db
             .append_cas(
@@ -1285,8 +1424,7 @@ pub async fn continue_log(config: &crate::BrokerConfig, to: &str) -> BrokerResul
 /// Called under the stopped server's restore lock only after the ordinary restore
 /// checks succeed. Persist before switching origins, so a retry after a crash is safe.
 pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()> {
-    let seed = crate::keys::read_seed(&state.join("broker.seed")).map_err(|_| invalid())?;
-    let keys = BrokerKeys::from_seed(&seed, crate::KT_KEY_NAME)?;
+    let keys = own_keys(state)?;
     let mut history = steps(state)?;
     let step = Signed::sign(
         Succession {
@@ -1309,10 +1447,201 @@ pub fn record_succession(state: &Path, from: &str, to: &str) -> BrokerResult<()>
     crate::witnessing::persist(&state.join(STEPS), &encode(&history)?)
 }
 
+/// One change of the witnesses, or of the log they sign, as this server's operator made it (§7.6,
+/// §19). It is kept beside the heads and outside every backup, so that a backup from before it can
+/// follow to the heads that are signed today.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WitnessChange {
+    /// The log before. None before the first witnesses.
+    pub from: Option<String>,
+    pub to: crate::witnessing::JournalWitnessing,
+    /// The connection file from then on, which names the same witnesses to members.
+    pub connection: String,
+}
+impl Statement for WitnessChange {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.broker.witness-change/1", KeyClass::Broker)
+    }
+}
+/// The file of these changes, beside the heads.
+pub const CHANGES: &str = "witness-changes.rce";
+
+pub(crate) fn own_keys(state: &Path) -> BrokerResult<BrokerKeys> {
+    BrokerKeys::load(state, crate::KT_KEY_NAME).map_err(|_| invalid())
+}
+
+fn changes(beside: &Path) -> BrokerResult<Vec<Signed<WitnessChange>>> {
+    let path = beside.join(CHANGES);
+    if !path.try_exists().map_err(|_| invalid())? {
+        return Ok(Vec::new());
+    }
+    decode(&crate::launch::read(&path)?)
+}
+
+/// Sign `change` with the key of the server in `state` and keep it in `beside`. Call it before the
+/// change takes effect: one that never did leads nowhere, because no heads were signed for it.
+pub fn record_change(state: &Path, beside: &Path, change: WitnessChange) -> BrokerResult<()> {
+    let mut history = changes(beside)?;
+    if let Some(last) = history.last()
+        && encode(&last.statement)? == encode(&change)?
+    {
+        return Ok(());
+    }
+    history.push(Signed::sign(change, own_keys(state)?.signing())?);
+    crate::witnessing::persist(&beside.join(CHANGES), &encode(&history)?)
+}
+
+/// The last change that leads from the log `origin` to one whose heads lie in `beside`. Each was
+/// signed by the server in `state` itself, so whoever keeps the heads cannot name other witnesses.
+pub fn followed(
+    state: &Path,
+    beside: &Path,
+    origin: Option<&str>,
+) -> BrokerResult<Option<WitnessChange>> {
+    let history = changes(beside)?;
+    if history.is_empty() {
+        return Ok(None);
+    }
+    let key = own_keys(state)?.verifying_key();
+    let mut at = origin.map(str::to_owned);
+    let mut found = None;
+    let mut rest = history.as_slice();
+    // The last one of several from the same log: the others were given up before they began.
+    while let Some(next) = rest.iter().rposition(|step| step.statement.from == at) {
+        let change = rest[next].verify(&key)?;
+        let heads = change.to.retained_heads.file_name().unwrap_or_default();
+        if beside.join(heads).try_exists().map_err(|_| invalid())? {
+            found = Some(change.clone());
+        }
+        at = Some(change.to.origin.clone());
+        rest = &rest[next + 1..];
+    }
+    note!(
+        Info,
+        Step::Broker,
+        "followed the signed changes of the witnesses",
+        changes = history.len(),
+        followed = found.is_some()
+    );
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::federation::PeerMessage;
+
+    /// §8.6. The proof of a deletion lies at the partner until the owner's members agreed.
+    #[test]
+    fn a_partner_drops_the_proofs_that_the_owner_reduced() {
+        use rtk_proto::{AuthorityEvent, CompactTombstone, Compaction};
+        let owner = BrokerKeys::from_seed(&[23; 32], crate::KT_KEY_NAME).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let space = rtk_types::SpaceId::from_bytes([5; 16]);
+        let scope = Scope::Space(space);
+        let start = JournalHead::genesis(scope);
+        let after = |before: &JournalHead, key: u8, body: Vec<u8>| {
+            let key = rtk_proto::DedupKey([key; 32]);
+            JournalEntry::after(before, rtk_types::Generation(1), key, body).unwrap()
+        };
+        let burn = after(&start, 1, b"a burn, as the journal keeps it".to_vec());
+        let compaction = Compaction {
+            space,
+            through: rtk_types::Seq(9),
+            chain_heads: Vec::new(),
+            records: vec![CompactTombstone {
+                seq: rtk_types::Seq(3),
+                link: rtk_proto::ChainLink([4; 32]),
+            }],
+        };
+        let event = AuthorityEvent::TombstonesCompacted {
+            compaction: Box::new(compaction),
+            signers: Vec::new(),
+        };
+        let data = crate::journal::AuthorityData {
+            reduced: Some(vec![burn.position()]),
+            ..Default::default()
+        };
+        let agreed = after(
+            &burn.head(),
+            2,
+            crate::journal::authority_body(&event, data).unwrap(),
+        );
+        // One more is still to come, so the copy is not complete and needs no signed heads.
+        let end = after(&agreed.head(), 3, Vec::new()).head();
+        let mut replica = Replica::new(directory.path(), owner.verifying_key(), Known::default());
+        replica.pending.push_back((false, start, end));
+
+        let proof = b"who asked for the deletion, and the header".to_vec();
+        let sealed = seal(&owner, false, &burn, Some(proof.clone())).unwrap();
+        assert!(!sealed.windows(proof.len()).any(|at| at == proof));
+        let framed = |bytes: &[u8]| {
+            let mut framed = Vec::new();
+            rtk_codec::write_bytes(&mut framed, bytes);
+            framed
+        };
+        let held = |replica: &Replica| {
+            let db = database(&replica.file).unwrap();
+            let bytes = lookup(&db, false, scope, burn.position()).unwrap();
+            opened(&owner, false, start, end, &bytes).unwrap()
+        };
+        replica.keep(&framed(&sealed)).unwrap();
+        assert_eq!(held(&replica), (burn.clone(), Some(proof)));
+
+        let sealed = seal(&owner, false, &agreed, None).unwrap();
+        replica.keep(&framed(&sealed)).unwrap();
+        assert_eq!(held(&replica), (burn.clone(), None));
+    }
+
+    /// The copy goes on in the same file, and what the owner sealed before its change stays valid.
+    #[test]
+    fn a_copy_goes_on_after_its_owner_changed_its_keys() {
+        let (home, directory) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let load = || BrokerKeys::load_or_create(home.path(), crate::KT_KEY_NAME).unwrap();
+        let before = load();
+        let start = JournalHead::genesis(Scope::Deployment);
+        let after = |head: &JournalHead, key: u8| {
+            let key = rtk_proto::DedupKey([key; 32]);
+            JournalEntry::after(head, rtk_types::Generation(1), key, vec![key.0[0]]).unwrap()
+        };
+        let one = after(&start, 1);
+        let two = after(&one.head(), 2);
+        // One more is still to come, so the copy is not complete and needs no signed heads.
+        let end = after(&two.head(), 3).head();
+        let framed = |keys: &BrokerKeys, entry: &JournalEntry| {
+            let mut framed = Vec::new();
+            rtk_codec::write_bytes(&mut framed, &seal(keys, true, entry, None).unwrap());
+            framed
+        };
+        let pinned = before.verifying_key();
+        let mut replica = Replica::new(directory.path(), pinned, Known::default());
+        replica.pending.push_back((true, start, end));
+        replica.keep(&framed(&before, &one)).unwrap();
+
+        let cut = crate::cut::Cut::new(pinned, Vec::new());
+        let at = Timestamp::from_millis(1000);
+        let step = before.rotate(home.path(), None, None, &cut, at).unwrap();
+        let changed = load();
+        let file = home.path().join("server-keys.rce");
+        std::fs::write(&file, encode(&step).unwrap()).unwrap();
+        crate::partner_keys::install(directory.path(), [file]).unwrap();
+        let known = Known::read(directory.path()).unwrap();
+        // Also where the operator wrote the new key into the entry meanwhile.
+        for key in [pinned, changed.verifying_key()] {
+            let next = Replica::new(directory.path(), key, known.clone());
+            assert_eq!(next.file, replica.file);
+        }
+        let mut next = Replica::new(directory.path(), pinned, known.clone());
+        next.pending.push_back((true, one.head(), end));
+        next.keep(&framed(&changed, &two)).unwrap();
+        let db = database(&next.file).unwrap();
+        for (head, entry) in [(start, &one), (one.head(), &two)] {
+            let kept = lookup(&db, true, Scope::Deployment, entry.position()).unwrap();
+            assert_eq!(opened(&changed, true, head, end, &kept).unwrap().0, *entry);
+        }
+        assert!(known.log_leads(&before.transparency_key(), &changed.transparency_key()));
+        assert!(!known.log_leads(&changed.transparency_key(), &before.transparency_key()));
+    }
 
     #[test]
     fn sealed_entry_exposes_only_the_link_and_opens_only_for_the_origin() {
@@ -1327,9 +1656,9 @@ mod tests {
             body.to_vec(),
         )
         .unwrap();
-        let bytes = seal(&owner, true, &entry).unwrap();
+        let bytes = seal(&owner, true, &entry, None).unwrap();
         assert!(!bytes.windows(body.len()).any(|w| w == body));
-        let link = follows(&owner.verifying_key(), true, start, entry.head(), &bytes).unwrap();
+        let link = follows(&[owner.verifying_key()], true, start, entry.head(), &bytes).unwrap();
         let aad = encode(&(true, link.head, link.previous)).unwrap();
         assert!(
             partner
@@ -1337,10 +1666,10 @@ mod tests {
                 .open(&AeadNonce(link.nonce), &aad, &link.ciphertext)
                 .is_err()
         );
-        assert!(follows(&owner.verifying_key(), false, start, entry.head(), &bytes).is_err());
+        assert!(follows(&[owner.verifying_key()], false, start, entry.head(), &bytes).is_err());
         assert_eq!(
             opened(&owner, true, start, entry.head(), &bytes).unwrap(),
-            entry
+            (entry, None)
         );
     }
 

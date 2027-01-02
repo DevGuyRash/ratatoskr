@@ -54,6 +54,17 @@ pub struct Custody {
     _dir: tempfile::TempDir,
 }
 impl Custody {
+    #[allow(dead_code)]
+    pub fn matrix_records(&self) -> i64 {
+        rusqlite::Connection::open_with_flags(
+            self._dir.path().join("custodian.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row("SELECT count(*) FROM matrix_device", [], |row| row.get(0))
+        .unwrap()
+    }
+
     /// A custodian that may reach exactly `origins`, all on this host, under `ca`.
     pub async fn start(ca: &rtk_testkit::TestCa, origins: &[String]) -> Self {
         Self::claiming(CustodianClass::Sc2, ca, origins).await
@@ -125,10 +136,11 @@ impl Custody {
             },
             cells,
             rng: Box::new(OsRng),
-            gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            bounds: Default::default(),
             // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
             // shipped custodian lists no review: its creator accepts each use as
             // reveal-equivalent instead, as the webhook secrets here do.
+            designations: Default::default(),
             reviewed_adapters: ["bridge-platform"]
                 .map(rtk_custodian::adapter::review_identity)
                 .into(),
@@ -219,6 +231,7 @@ impl Custody {
             ],
             custodian_key: hex(&identity.custodian_key.to_bytes()),
             statement_key: hex(&identity.statement_key.to_bytes()),
+            bridge: false,
             ownership: Some(
                 rtk_custodian::Ownership::sign(
                     rtk_custodian::Placement::at(
@@ -277,6 +290,7 @@ impl Custody {
     ) -> SecretHandleId {
         let budget = BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::None,
             count: None,
             slices: vec![],
@@ -355,6 +369,7 @@ impl Custody {
             require_attested: false,
             q_l: None,
             carry_key: None,
+            leak_holders: None,
             revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
         };
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -528,7 +543,7 @@ fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
         .iter()
         .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
         .map(|clause| GrantFacts {
-            grant: Signed::sign(
+            grant: rtk_secrets::policy::SignedGrant::sign(
                 rtk_secrets::policy::ControllerGrant {
                     kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
                     creator: policy.creator,
@@ -543,7 +558,8 @@ fn pass_through(policy: &UsePolicy) -> Vec<GrantFacts> {
                 &controller,
             )
             .unwrap(),
-            key: controller.verifying_key(),
+            key: Some(controller.verifying_key()),
+            passkey: None,
             human: true,
             separation: rtk_types::ControllerSeparation::Cc1,
             user_verified: true,

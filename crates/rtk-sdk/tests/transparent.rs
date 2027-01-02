@@ -382,6 +382,45 @@ async fn members_say_in_the_clear_what_the_host_may_read_and_seal_the_rest() {
         .unwrap();
     b.wait_accepted(reaction, WAIT).await.unwrap();
 
+    let write = pair
+        .alice
+        .endpoint
+        .write_register(
+            pair.space,
+            pair.thread,
+            "private-plan".into(),
+            b"private-step".to_vec(),
+            None,
+        )
+        .await
+        .unwrap();
+    let seq = pair.a.wait_accepted(write, WAIT).await.unwrap();
+    pair.reaches(&pair.bob, seq).await;
+    let message = pair.alice.endpoint.sent_ref(write).await.unwrap();
+    let logged = pair.raw(message).await;
+    assert!(!holds(&logged.mls, "private-plan"));
+    assert!(!holds(&logged.mls, "private-step"));
+    assert!(
+        !pair
+            .bob
+            .endpoint
+            .history_entry(message)
+            .await
+            .unwrap()
+            .unwrap()
+            .host_readable
+    );
+    assert_eq!(
+        pair.bob
+            .endpoint
+            .register(pair.space, "private-plan".into())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+        b"private-step"
+    );
+
     // The space's own state and keys are no such thing.
     pair.alice
         .endpoint
@@ -393,7 +432,10 @@ async fn members_say_in_the_clear_what_the_host_may_read_and_seal_the_rest() {
     for item in pair.broker.log(pair.space).await {
         let kind = item.header.statement.kind.clone();
         let clear = ClearMessage::decode(&item.mls).is_ok();
-        assert_eq!(clear, !matches!(kind, Kind::Control | Kind::Checkpoint));
+        assert_eq!(
+            clear,
+            !matches!(kind, Kind::Control | Kind::Checkpoint | Kind::State)
+        );
         assert!(
             clear || !holds(&item.mls, "rtk-sdk."),
             "a control in the clear"
@@ -419,8 +461,32 @@ async fn whoever_joins_a_transparent_space_is_told_first() {
         .await
         .unwrap();
     let invitation = alice.endpoint.invite(team, bob.principal).await.unwrap();
-    let sealed = bob.endpoint.consider_invitation(invitation).await.unwrap();
+    let sealed = bob
+        .endpoint
+        .consider_invitation(invitation.clone())
+        .await
+        .unwrap();
     assert!(matches!(sealed, JoinDecision::Offer(_)), "{sealed:?}");
+    // The same invitation into a sealed space that outsiders could follow is refused (PC-71).
+    let mut followed = invitation.statement;
+    followed.policy.policy.forum_feeds = true;
+    followed.policy_statement = alice
+        .endpoint
+        .sign_policy_regardless(team, followed.policy.clone())
+        .await
+        .unwrap();
+    let followed = Signed::sign(followed, &device_key(&alice)).unwrap();
+    let refused = bob
+        .endpoint
+        .consider_invitation(followed)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.outcome(),
+        Outcome::ProhibitedCombination {
+            rule: "PC-71".parse().unwrap()
+        }
+    );
     let forum = alice
         .endpoint
         .create_space(pki.template(SpaceTemplate::Forum), SpaceKind::Group)

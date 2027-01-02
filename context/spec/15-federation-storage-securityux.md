@@ -24,7 +24,7 @@ This range defines how brokers federate by peering (cross-org trust through pinn
 | **Space policy: foreign-org delegation** | per foreign org root → delegated scopes | Source of the foreign role ceiling. |
 | **Revocation feed (per org)** | revocation events; max staleness | Revocations propagate through each org's KT and revocation feed, subject to a **maximum staleness**. |
 | **Route header** | path (list of brokers traversed), hop limit | Prevents routing loops. |
-| **Message ID** | unique ID per message | Every broker deduplicates by message ID. |
+| **Message ID** | unique ID per message | Every broker deduplicates delivery by message ID (§3 OP-FED-7). |
 | **Federation exposure disclosure** | in the space's configuration | When a space is federated, its configuration states the metadata exposure (§18.7). |
 | **Home broker of links / webhooks / bridges / consent filters** | the creator's or registrant's home broker | These objects are homed there; the sequencer sees their sealed control messages' headers. |
 
@@ -73,9 +73,9 @@ This range defines how brokers federate by peering (cross-org trust through pinn
 1. revocations, including secret revocations and external-key binding revocations;
 2. role downgrades;
 3. controller-set changes, and their vetoes;
-4. burns and the burn feed;
+4. burns, the burn feed and view claims for `view-once` and `after-n-reads` (§8.4), without file lists or view acknowledgments;
 5. device removals and custodian-key revocations;
-6. policy generations and consent generations;
+6. policy generations including holds and consent generations;
 7. visibility changes (listing and unlisting, §13.9);
 8. sequencer generations;
 9. KT heads;
@@ -96,7 +96,7 @@ Cross-ref (§10.3) attempt record broker-visible fields: `attempt_id`, `effect_i
 | Entity | Fields | Invariants |
 |---|---|---|
 | **Broker serving mode** | `serving` / `fail-closed` (+ evidence-gap marks) | Fail-closed until operator reconciles journals to completeness. |
-| **Restore report** | lists every request marked `outcome-unknown: evidence-gap`, and restore outcome | Produced by restore. |
+| **Restore report** | lists every request marked `outcome-unknown: evidence-gap`, restore outcome and aggregate file report (OP-RST-1) | Produced by restore. |
 | **Evidence-gap request mark** | request id, `outcome-unknown: evidence-gap`, effect class | E2 resolved by `ext_key` lookup; E3 to reconciler; never re-executed. |
 | **`broker-record-regressed` report** (endpoint side, §4.6) | broker, evidence (local state / hardware counter / other members' checkpoints) | While unresolved, endpoint takes no new E2/E3 work from that broker. |
 
@@ -106,7 +106,7 @@ Cross-ref (§10.3) attempt record broker-visible fields: `attempt_id`, `effect_i
 |---|---|
 | **Membership event types** | exactly four, each with its own wording: *new principal*; *new device (approved by D2)*; *recovered with recovery key*; *identity re-issued by ⟨org⟩, no continuity*. |
 | **Pre-send banner** | lists exactly what changed (membership, egress, bridge); for a bridge, asks whether the user's own messages may cross it (silence = no). |
-| **Confidentiality label view** | label, open paths, history line (§3.5); MLS roster with admission provenance and key custody; declared-destinations line with staleness, every bridge by mode and platform, every notify registration; exported-objects line (live and historical); operator statement in force (§3.8). |
+| **Confidentiality label view** | label, open paths, history line (§3.5); MLS roster with admission provenance and key custody; declared-destinations line with staleness, every bridge by mode and platform, every notify registration; exported-objects line (live and historical); file observations by role (§3.3); operator statement in force (§3.8). |
 | **Direct / bridged pair wording** | direct: "locked to you and Q" (lock enforced, §6.11); bridged pair: "bridged conversation with ⟨u⟩ through ⟨bridge⟩ on ⟨platform⟩; the bridge operator and ⟨platform⟩ read everything here", never "direct". |
 | **Visibility line** | Private; Unlisted (and who holds a handle or L0 link); Listed (the card exactly as the public sees it) (§13.9). |
 | **Disclosure ledger on a message** | links, webhooks, bridge posts, notify notices, projections, reports (§7.10), including possible exposures. |
@@ -163,7 +163,7 @@ Typed outcome strings that appear in this range or that this range's operations 
 **OP-FED-6 Handle org root compromise.** A compromised root requires **re-pinning out of band**. Until re-pinned, spaces with members from that org treat its admissions as `stale`.
 
 **OP-FED-7 Route message.** Each message's route header carries its path and a hop limit.
-- Every broker deduplicates by message ID (a duplicate is dropped, not re-delivered).
+- Every broker deduplicates delivery by message ID. Pass a resealed instruction through to the current sequencer despite an unchanged message ID. Deduplicate acceptance by scoped send identity.
 - [impl note] A message arriving at a broker already in its path, or with an exhausted hop limit, is not forwarded (loop prevention is the stated purpose).
 
 ### 3.SEQ Sequencing (§18.2–§18.5)
@@ -204,6 +204,7 @@ Typed outcome strings that appear in this range or that this range's operations 
 - Register values, including spend registers → recomputed from the new history (§6.13).
 - A secret use whose reservation fell after the anchor → reconciled like an E3 attempt.
 - E2 and E3 work → reconciled through the execution-evidence journal; for E3, journal entries made after the anchor become `outcome-unknown`.
+- Fence the former service for transfers, changes and removal. Seal only necessary live state to the validated successor generation, including access to chunks, retention duties and pending removals. Apply later restrictions first. Only anchored uses grant access. If the predecessor is gone or state or chunks are missing, withhold affected files, report loss and apply OP-RST-1. A returning predecessor verifies authority before acting and retires copies under declared terms. A hostile predecessor may keep copies. Require fresh uploads for drafts and member-card packages.
 
 **OP-SEQ-10 Detect equivocation.** Through checkpoints and witnessed comparison (§7.7) → space enters `contradicted` → members respond with succession (OP-SEQ-7). Also detects over-spend of a sequenced secret budget (§7.11: two winning reservations for the same slot).
 
@@ -231,13 +232,16 @@ Typed outcome strings that appear in this range or that this range's operations 
 
 **OP-RST-1 Restore broker.**
 1. Load the backup.
-2. Apply every entry of both journals after the backup's `applied_through`. Burns, revocations, controller-set changes, link, webhook, bridge, and notify removals, attempt records, outcomes, and approval consumptions are applied **before anything is served**.
-3. If **either** journal is unavailable, or a gap appears in its hash chain, or its head is behind the last witnessed (co-signed) head → start **fail-closed**: no dispatch, no admission, no new claims, serves no links, emits no webhooks, posts through no bridge, sends no notices, accepts no E2 or E3 attempt and no authority event. **Cursor reads are allowed.** Stays until an operator reconciles the journals to completeness.
+2. Apply every entry of both journals after the backup's `applied_through`. Burns, revocations, controller-set changes, link, webhook, bridge, and notify removals, attempt records, outcomes, and approval consumptions are applied **before anything is served**. Include policy, holds and view claims. Count all grants but close every open view, including those in the backup, before serving. Apply elapsed ends in order.
+3. If **either** journal is unavailable, or a gap appears in its hash chain, or its head is behind the last witnessed (co-signed) head → start **fail-closed**: no dispatch, no admission, no new claims, serves no links, emits no webhooks, posts through no bridge, sends no notices, accepts no E2 or E3 attempt and no authority event. **Cursor reads are allowed.** Stays until an operator reconciles the journals to completeness. File access, new uses and cleanup stay blocked.
 4. **Evidence gap.** If the execution-evidence journal cannot be shown complete up to the present → every E2 and E3 request that could have been claimed or attempted since the last witnessed journal head is marked **`outcome-unknown: evidence-gap`**. No executor re-executes any. E2 → outcome lookup by `ext_key` at the external system. E3 → reconciler. Restore report lists them.
 5. Endpoints finding the broker's record older than their own state or other members' checkpoints report `broker-record-regressed` and take no new E2/E3 work from that broker until resolved.
+6. Before serving, accepting references or removing files, reconcile every surviving store. Restore uses only from the message backup. Serve pre-restore files only through shown uses that survive replay. Withhold the rest from everyone including uploaders. Reject reuse, extension and redeclaration. Require fresh uploads, including for drafts and member-card packages.
+7. Preserve every withheld file (including drafts and files absent from the backup) and files whose shown uses have ended. Add the greatest *F* across all generations from backup through replay to the time the former broker was fenced, or restore start if unfenced. Keep bytes through that date even without *C* and regardless of draft or card expiry. Honor longer obligations and all potentially covering holds. Then release under §7.9 once all uses end.
+8. Report the gap, withheld count, deferred cleanup date (or open hold, updated on release) and any missing protected data, without listing files. Files used only by lost messages are lost at the broker. Drafts may be lost too and unreadable bytes may remain longer.
 - Outcomes: `serving`; `fail-closed` (with reason: journal unavailable / hash-chain gap / head behind witnessed head, per journal); evidence-gap set; restore report.
 
-**OP-RST-2 Operator reconcile journals.** Brings journals to completeness → broker resumes; reconciler resolves each evidence-gap request.
+**OP-RST-2 Operator reconcile journals.** Brings journals to completeness → complete OP-RST-1 before resuming; reconciler resolves each evidence-gap request.
 
 **OP-RST-3 Reconciler resolve** (cross-ref §10.2): record `confirmed-done`, `confirmed-not-done`, or `abandoned`. (`confirmed-not-done` increments `attempt_epoch` for deliberate re-run, §10.3.)
 
@@ -251,7 +255,7 @@ Each is available as a typed result through the **CLI and the local API**; any s
 |---|---|---|
 | UX-1 | Classify membership event | one of four event types with own wording (§2.6). |
 | UX-2 | Pre-send growth check | pre-send rule (§4.3, §7.5); under `hold` send pauses until user confirms in a ceremony; banner lists exactly what changed; bridge: asks whether user's own messages may cross; silence = no (§12.9). |
-| UX-3 | Who can see this message | confidentiality label + open paths + history line; MLS roster with admission provenance and key custody; declared-destinations line with staleness, every bridge by mode and platform, every notify registration; exported-objects line (live and historical); operator statement in force. |
+| UX-3 | Who can see this message | confidentiality label + open paths + history line; MLS roster with admission provenance and key custody; declared-destinations line with staleness, every bridge by mode and platform, every notify registration; exported-objects line (live and historical); file observations by role (§3.3); operator statement in force. |
 | UX-4 | Is this really two-person | direct: "locked to you and Q" (enforced, §6.11); bridged pair: "bridged conversation with ⟨u⟩ through ⟨bridge⟩ on ⟨platform⟩; the bridge operator and ⟨platform⟩ read everything here"; never "direct". |
 | UX-5 | Who could find this space or me | visibility line: Private / Unlisted (+ who holds a handle or L0 link) / Listed (card exactly as public sees it). |
 | UX-6 | Has this message left the group | disclosure ledger on the message: links, webhooks, bridge posts, notify notices, projections, reports, including possible exposures. |
@@ -353,10 +357,10 @@ Decision classes that need a ceremony (exhaustive):
 
 ```
 loading-backup -> applying-journals -> check
-check: both journals available AND hash chains unbroken AND heads >= last witnessed heads -> serving
+check: both journals available AND hash chains unbroken AND heads >= last witnessed heads -> reconcile files (OP-RST-1) -> serving
 check: authority journal incomplete -> fail-closed
 check: evidence journal incomplete -> fail-closed (step 3 text) + evidence-gap marks (step 4)
-fail-closed -> (operator reconciles journals to completeness) -> serving (resumed); reconciler resolves each evidence-gap request
+fail-closed -> (operator reconciles journals to completeness) -> reconcile files (OP-RST-1) -> serving (resumed); reconciler resolves each evidence-gap request
 ```
 Fail-closed allows cursor reads only.
 
@@ -409,7 +413,7 @@ Fail-closed allows cursor reads only.
 | Independent store (object store option, cross-ref C3) | retention lock ≥ *B* + 7 days, compliance-mode; durable in a second failure domain before ack; linearizable CAS on per-scope head {position, generation} | put-if-absent alone does not qualify | Appendix C3 |
 | Independent store default (cross-ref C3) | PG deployments: second PG cluster same layout, sharing no hosts, storage, credentials, etcd or backup repository; SQLite deployments that configure one: object store | | Appendix C3 |
 | Backup retention *B* | declared by operator | none (disclosure accuracy only) | §19, §3.9 |
-| Backup disclosure wording | "broker backups may retain ciphertext for up to *B* days after deletion" | | §19, §8.10 |
+| Backup disclosure wording | "broker backups may retain ciphertext and file associations for up to *B* days after removal" | | §19, §8.10 |
 | Ceremony time limit | none shorter than the decision's own expiry | | §20.1 |
 | First-device enrollment and device linking | under one minute for a human | | §20.1 |
 | Controller-set objection window (controller panel) | 72 h | ≥ 24 h | §3.9 |
@@ -433,11 +437,11 @@ Fail-closed allows cursor reads only.
 - INV-FED-9: An org root rotates only with a signature from the old root plus a threshold of the org's signers.
 - INV-FED-10: A compromised root requires out-of-band re-pinning; until then, spaces with members from that org treat its admissions as `stale`.
 - INV-FED-11: Each message's route header carries its path and a hop limit; routing loops MUST NOT occur.
-- INV-FED-12: Every broker deduplicates by message ID.
+- INV-FED-12: Every broker deduplicates delivery by message ID while allowing resealed submissions through.
 - INV-FED-13: Every broker on a route, and the sequencer, publishes an operator statement (§3.8), and the space's label links to all of them.
 - INV-FED-14: Links, webhooks, bridges, and consent filters are homed on the creator's or registrant's home broker.
 - INV-FED-15: When a space is federated, its configuration states the metadata exposure (each member's home broker, every forwarding broker, sequencer sees whole-space metadata).
-- INV-FED-16: Every broker on a route sees the header metadata of the traffic it handles; that includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space.** The exposure disclosure (INV-FED-15) and the label's operator-statement links (INV-FED-13) MUST cover all of them.
+- INV-FED-16: Every broker on a route sees the header metadata of the traffic it handles; that includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space.** The exposure disclosure (INV-FED-15) and the label's operator-statement links (INV-FED-13) MUST cover all of them. All hops see file presence. Only the designated sequencer reads submitted groupings. Transfer and combined observations follow §3.3.
 
 ### Sequencing (§18.2–§18.5)
 - INV-SEQ-1: Each space has exactly one designated sequencer holding a lease at generation *g*.
@@ -483,8 +487,9 @@ Fail-closed allows cursor reads only.
 - INV-STO-14: An asynchronous-only replication configuration is labeled "acknowledged writes may be lost on failover" and MUST NOT claim E1 for that deployment (an acknowledged write lost in an asynchronous failover would break E1).
 - INV-STO-15: The independent store is never the same database as the primary store or its backups; it is a separately operated PostgreSQL cluster with synchronous quorum commit, or an append-only object store with retention locking and conditional writes.
 - INV-STO-16: Encryption at rest for broker storage covers metadata on either backend through volume or storage-layer encryption. PostgreSQL provides no encryption of its own data files, so the operator statement names what is used (§3.8). Sealed content is already ciphertext.
-- INV-STO-17: Backup retention is bounded and declared (*B* days), and the envelope disclosure states "broker backups may retain ciphertext for up to *B* days after deletion".
-- INV-STO-18: Expiry deletes data from broker storage and compliant endpoints (§8).
+- INV-STO-17: Backup retention is bounded and declared (*B* days), and the envelope disclosure states "broker backups may retain ciphertext and file associations for up to *B* days after removal".
+- INV-STO-18: Expiry ends access. Apply §§7.9, 8 and OP-RST-1 before removal. No additional recoverable use record.
+- INV-STO-19: Under the same fence all processes MUST serialize chunk grants, changes to uses, burns, holds, expiry, succession and retirement against current committed state. Block stale reads and removal during unapplied decisions. Preserve chunks and pending removals across failover. Only the retired instance may be removed, even after retries. Never reuse a retired reference.
 
 ### Journals and commit protocol (§19)
 - INV-JNL-1: Both journals live outside the backup set and are restored under the same rule. (Why journals and not a high-water mark: a high-water mark only records that events happened; it does not hold what is needed to rebuild current policy, or to know what has already been done in the world. A restore design that relies on high-water marks alone does not conform.)
@@ -510,7 +515,7 @@ Fail-closed allows cursor reads only.
 ### Restoration (§19)
 - INV-RST-1: Restore applies every entry of both journals after the backup's `applied_through` before anything is served (burns, revocations, controller-set changes, link/webhook/bridge/notify removals, attempt records, outcomes, approval consumptions).
 - INV-RST-2: If either journal is unavailable, has a hash-chain gap, or has a head behind the last witnessed head, the broker starts fail-closed: no dispatch, no admission, no new claims, no links served, no webhooks emitted, no bridge posts, no notices, no E2/E3 attempt accepted, no authority event accepted.
-- INV-RST-3: In fail-closed mode, cursor reads are allowed.
+- INV-RST-3: In fail-closed mode, cursor reads are allowed. This grants no file access.
 - INV-RST-4: Fail-closed persists until an operator reconciles the journals to completeness.
 - INV-RST-5: If the execution-evidence journal cannot be shown complete up to the present, every E2 and E3 request that could have been claimed or attempted since the last witnessed journal head is marked `outcome-unknown: evidence-gap`.
 - INV-RST-6: No executor re-executes any evidence-gap request; E2 resolves by outcome lookup by `ext_key`; E3 goes to the reconciler.
@@ -591,7 +596,7 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 - **AT-FED-7 Root rotation.** When org A rotates its root with old-root signature + threshold of signers, Then peers accept it; When either is missing, Then peers reject the rotation.
 - **AT-FED-8 Compromised root.** Given org B's root flagged compromised, Then spaces with org-B members show org-B admissions as `stale` until an out-of-band re-pin, after which they return to normal.
 - **AT-FED-9 Routing loop.** Given three brokers configured in a cycle, When a message is forwarded, Then the hop limit/path stops it, and each broker delivers it at most once (dedup by message ID); a replayed message ID is dropped.
-- **AT-FED-10 Exposure disclosure.** Given a federated space, When a member queries the space configuration/label, Then it states federation exposure and links to the operator statement of the sequencer and every broker on its routes.
+- **AT-FED-10 Exposure disclosure.** Given a federated space, When a member queries the space configuration/label, Then it states federation exposure and links to the operator statement of the sequencer and every broker on its routes. Check §3.3 at each hop, including a resealed retry and a rejected declaration.
 - **AT-FED-11 Homing.** When a member creates a link, webhook, bridge, or consent filter in a federated space, Then the object is homed on that member's home broker, and the sequencer sees only the sealed control message headers.
 
 ### Sequencing within a cluster
@@ -604,6 +609,7 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 - **AT-SEQ-7 Minority partition stops (harness + real Raft).** Given a 3-node broker cluster, When one node is partitioned while it is leader/holder, Then it cannot renew and stops sequencing; the majority side acquires a new lease (*g+1*) and continues within the lease timeout; no item with the old generation is accepted after endpoints see *g+1*.
 - **AT-SEQ-8 Lower generation rejected.** Given an endpoint that has accepted generation 7, When it receives an item with generation 6, Then it rejects it.
 - **AT-SEQ-9 Async replication label (real PG).** Given PostgreSQL configured with only asynchronous standbys, Then the deployment's label states "acknowledged writes may be lost on failover" and no E1 claim is presented; with synchronous quorum standbys, Then acknowledgments wait for standby durability and a primary kill loses no acknowledged write (W7).
+- **AT-SEQ-10 Files on two PostgreSQL brokers.** Race duplicate holders accepting reuse and retiring the same file. Verify one serialized outcome and no stale grants after burn. Depose a worker between retirement and deletion. Retry cleanup after failover and verify the replacement upload survives.
 
 ### Succession across federation
 - **AT-SUC-1 Valid succession.** Given a federated space with 5 admins, *k*=3, eligible brokers {B1, B2}, When 3 admins sign a succession statement (B2, *g+1*, anchor = verified checkpoint), Then endpoints switch to B2 and reject B1's subsequent items.
@@ -616,6 +622,7 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 - **AT-SUC-8 Register recompute.** Given a register and a spend register written after the anchor, Then their values are recomputed from the new history; a secret-use reservation after the anchor is reconciled like an E3 attempt (outcome-unknown if attempted).
 - **AT-SUC-9 E3 after anchor.** Given an E3 attempt journaled after the anchor with no outcome, Then after succession it is `outcome-unknown` and appears in the reconciliation inbox; it is not re-executed.
 - **AT-SUC-10 E2 after anchor.** Given an E2 attempt after the anchor, Then it is reconciled via the evidence journal and outcome lookup by `ext_key`, with no duplicate at a conforming external system.
+- **AT-SUC-11 Files.** Transfer live state to a validated successor. An anchored use survives, a later burn still restricts access and a discarded post-anchor use grants none. Check the predecessor is fenced. Repeat without the predecessor and verify withholding and loss disclosure. Verify drafts and card packages require fresh uploads.
 
 ### Byzantine detection
 - **AT-BYZ-1 Equivocation detected.** Given a sequencer that shows two members different items at the same position, When members exchange checkpoints / witnessed comparison, Then the space enters `contradicted`, sending stops, automation pauses, evidence preserved, owner and operator alerted; members initiate succession.
@@ -638,7 +645,7 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 ### Broker restoration
 - **AT-RST-1 Restore with intact journals revives nothing revoked.** Given a backup taken before: a revocation, a link revocation, a secret revocation, a webhook removal, a bridge detachment, a notify removal, a controller key replacement, and a burn; When the broker restores from that backup with both journals intact, Then all of those are applied before serving; the revoked link is not served, the removed webhook emits nothing, the bridge posts nothing, the old controller key is rejected, burned ciphertext is not served.
 - **AT-RST-2 E3 never twice (canonical, §21.3).** Given an E3 attempt that took effect after the backup, When restored with the evidence journal intact, Then the attempt is recovered and not re-executed; When restored with the evidence journal lost, Then the request is `outcome-unknown: evidence-gap`, appears in the restore report and reconciliation inbox, and is not re-executed.
-- **AT-RST-3 Authority journal unavailable → fail-closed.** Given the authority journal unreachable at restore, Then the broker does no dispatch, no admission, no new claims, serves no links, emits no webhooks, posts through no bridge, sends no notices, accepts no E2/E3 attempt and no authority event; cursor reads succeed.
+- **AT-RST-3 Authority journal unavailable → fail-closed.** Given the authority journal unreachable at restore, Then the broker does no dispatch, no admission, no new claims, serves no links, emits no webhooks, posts through no bridge, sends no notices, accepts no E2/E3 attempt and no authority event; cursor reads succeed. Cursor access allows neither file access nor deletion.
 - **AT-RST-4 Hash-chain gap → fail-closed.** Given a journal with a missing/corrupted entry, Then the broker starts fail-closed.
 - **AT-RST-5 Head behind witnessed head → fail-closed.** Given a journal whose head is behind the last witness-co-signed head, Then the broker starts fail-closed.
 - **AT-RST-6 Evidence journal incomplete.** Given the execution-evidence journal cannot be shown complete, Then every E2/E3 request claimable/attempted since the last witnessed head is marked `outcome-unknown: evidence-gap`; E2 resolve by `ext_key` lookup with no duplicate; E3 go to the reconciler; new E2/E3 attempts are refused.
@@ -646,12 +653,16 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 - **AT-RST-8 Endpoint detects regressed broker.** Given an endpoint whose state (or other members' checkpoints) is newer than the restored broker's record, Then it reports `broker-record-regressed` and takes no new E2/E3 work from that broker until resolved.
 - **AT-RST-9 No committed revocation lost, no uncommitted applied (W5).** Under fault injection at every commit-protocol step, Then no committed revocation is lost and no uncommitted one is applied.
 - **AT-RST-10 Broker restore does not restore endpoints.** Then endpoint state is untouched by broker restore (endpoint restore is a separate §4.6 path).
-- **AT-RST-11 Backup disclosure.** Then the envelope disclosure and operator statement state "broker backups may retain ciphertext for up to *B* days after deletion" and the storage encryption used.
+- **AT-RST-11 Backup disclosure.** Then the envelope disclosure and operator statement state "broker backups may retain ciphertext and file associations for up to *B* days after removal" and the storage encryption used.
+- **AT-RST-12 Acceptance and burn after backup.** On both backends back up a draft, accept a message using it and globally burn it before draft expiry. Restore with complete journals. Neither member nor uploader can read a chunk, reuse, extend or relabel it as cards. A fresh upload works. With the former broker fenced on day 3 and a floor *F* of 7 d, verify one withheld file, no list, cleanup due day 10, bytes intact until then and removed within 24 hours of release. Repeat with a covering hold through day 12 and verify deferred removal.
+  - Repeat with an upload absent from the backup but present in storage, then with an unused draft and a card package uploaded before day 0 and due to expire between days 3 and 10. Preserve all bytes through day 10 without serving them. Require fresh uploads.
+  - For a `view-once` message with a file, back up the accepted message, claim, then restore. Repeat in the order claim, backup, signed acknowledgment, restore. In both cases refuse the next chunk and a new claim to every device of that principal. For `after-n-reads` with n = 2, only a fresh second claim restores access. No third claim succeeds.
+- **AT-RST-13 Lost second use.** Back up a live use, accept another, then restore with no ceiling and a floor raised and then lowered after backup. Only the shown use works. End it before the restore start plus the peak floor (no prior fencing). Verify denial, preservation through that date and subsequent removal. Repeat with the shown use burned during the gap, a stale replica and another restore. No access returns.
 
 ### Security UX
 - **AT-UX-1 Four event types.** Given a principal added, a device added (approved by D2), a recovery-key recovery, and an org re-issue, Then the CLI/API return four distinct typed events with the four wordings.
 - **AT-UX-2 Pre-send hold.** Given a host-confidential space (`expansion: hold`), When a new member device or a bridge is added and the user sends, Then send pauses; the banner lists exactly what changed; for the bridge, user's messages do not cross unless they opt in (silence = no); after ceremony confirmation, send proceeds.
-- **AT-UX-3 Who can see.** Then the typed result includes label, open paths, history, roster with provenance and key custody, declared-destinations with staleness, bridges by mode and platform, notify registrations, exported-objects line live and historical, operator statement in force.
+- **AT-UX-3 Who can see.** Then the typed result includes label, open paths, history, roster with provenance and key custody, declared-destinations with staleness, bridges by mode and platform, notify registrations, exported-objects line live and historical, file observations by role, operator statement in force.
 - **AT-UX-4 Direct vs bridged pair wording.** Then a direct space shows "locked to you and Q"; a bridged pair space shows the bridged wording and never "direct"; attempting to add a third party to a direct space is refused (lock enforced).
 - **AT-UX-5 Handle panel wording.** For each use class (veiled, key-bound, twin-gated bearer read, other bearer, pass-through, key adapter, bare-bearer), Then the typed result carries exactly the normative wording, with ⟨Q_L⟩, p_f, ⟨objects⟩, ⟨principal⟩ filled from typed data.
 - **AT-UX-6 Contradicted pauses automation.** Given a space with running agent automation, When it becomes `contradicted` (or loses a label condition), Then automation pauses by default and sending stops; stale and missing are displayed distinctly from contradicted.
@@ -696,7 +707,7 @@ Tests are whole-path (broker + endpoints + storage + journals) unless stated. "H
 | Journal append CAS failure | `fenced`, or the deduplicated earlier result. |
 | Independent store unreachable | `journal-unavailable` (cross-ref §10.3, T33). |
 | Async-only PostgreSQL replication | Labeled "acknowledged writes may be lost on failover"; E1 not claimed. |
-| Restore with a journal unavailable, gapped, or behind witnessed head | Fail-closed: no dispatch, admission, new claims, links, webhooks, bridge posts, notices, E2/E3 attempts, authority events; cursor reads only. |
+| Restore with a journal unavailable, gapped, or behind witnessed head | Fail-closed: no dispatch, admission, new claims, links, webhooks, bridge posts, notices, E2/E3 attempts, authority events; cursor reads only, no file access or cleanup. |
 | Evidence journal incomplete | `outcome-unknown: evidence-gap`; no re-execution; new E2/E3 refused. |
 | Endpoint vs regressed broker | `broker-record-regressed`; no new E2/E3 work from that broker. |
 | Ceremony decision via non-conforming caller | `ceremony-required` with proposal ID. |

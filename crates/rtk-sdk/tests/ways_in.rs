@@ -749,6 +749,85 @@ async fn a_second_administrator_leaves_the_key_that_requests_are_sealed_to() {
     }
 }
 
+/// §13.9: whoever could decide a request leaves while a new administrator was not online yet. The
+/// key ends with that, and the next one goes to whoever is there. The new administrator is told of
+/// the request it cannot read, and gets it with the first key that it can read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_gets_the_requests_that_came_before() {
+    let asking = Asking::new(9871).await;
+    let (world, space) = (&asking.world, asking.space);
+    let (bob, bobs) = second_member(world, space, 9872).await;
+    let (dave, daves) = second_member(world, space, 9873).await;
+    for member in [&bob, &dave] {
+        let rights = [Right::new("invite").unwrap()].into();
+        let given = asking
+            .alice()
+            .extend_authority(&world.client, space, member.principal, rights)
+            .await
+            .unwrap();
+        asking.applied(given).await;
+    }
+    let named = async || {
+        let card = asking
+            .client
+            .space_join_key(&asking.carol.endpoint, space, None)
+            .await;
+        card.ok().map(|key| key.public)
+    };
+    let first = named().await.expect("the space can be asked");
+    // Bob gets the key. Dave's device takes no step yet, so his receiving key is known to nobody.
+    eventually(asking.alice(), || async {
+        let _ = bob.endpoint.maintain_admission_keys(&bobs).await;
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        named().await.is_some_and(|key| key != first)
+    })
+    .await;
+    let second = named().await.unwrap();
+    let request = asking.asked(1).await;
+    eventually(&dave.endpoint, || async {
+        let unread = dave.endpoint.unread_join_requests(Some(space)).await;
+        unread.unwrap().is_some()
+    })
+    .await;
+    let told = dave.endpoint.unread_join_requests(Some(space)).await;
+    let told = told.unwrap().unwrap();
+    assert!(told.contains("may still wait: 1."), "{told}");
+    assert_eq!(
+        dave.endpoint.admission_notice(Some(space)).await.unwrap(),
+        Some(told)
+    );
+    let listed = dave.endpoint.join_requests(space).await.unwrap();
+    assert!(listed.is_empty());
+
+    remove(&world.alice, &world.client, space, &bob).await;
+    eventually(asking.alice(), || async {
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        named().await.is_some_and(|key| key != second)
+    })
+    .await;
+    let still = dave.endpoint.unread_join_requests(Some(space)).await;
+    assert!(still.unwrap().is_some(), "only Alice can read it");
+
+    eventually(&dave.endpoint, || async {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        let _ = asking.alice().maintain_admission_keys(&world.client).await;
+        let listed = dave.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == request)
+    })
+    .await;
+    let read = dave.endpoint.join_request(request).await.unwrap();
+    assert_eq!(
+        (read.requester, read.note.as_str()),
+        (asking.carol.principal, "please")
+    );
+    let told = dave.endpoint.unread_join_requests(Some(space)).await;
+    assert_eq!(told.unwrap(), None);
+    for client in [bobs, daves] {
+        client.stop().await.ok();
+    }
+    asking.close().await;
+}
+
 /// Carol asked to come in, and was invited as well. The invitation is withdrawn; what she asked was
 /// decided by nobody yet, so it waits on, and can be approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -804,9 +883,47 @@ async fn a_member_without_the_right_ends_nobody_elses_invitation() {
 /// answered is in it (§7.7).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_survivor_comes_into_the_space_a_recovery_makes() {
+    recovered_group(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_survivor_confirms_the_exception_to_controller_separation() {
+    recovered_group(true).await;
+}
+
+async fn recovered_group(exception: bool) {
     let world = world().await;
-    let space = bare_space(&world).await;
     let alice = &world.alice.endpoint;
+    let space = if exception {
+        let team = world.pki.template(SpaceTemplate::Team);
+        let mut policy = team.policy.clone();
+        policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+        let space = alice
+            .create_named_space(
+                team,
+                rtk_sdk::SpaceKind::Group,
+                rtk_sdk::space_management::CreationOptions {
+                    name: "Recovering team".into(),
+                    policy: Some(policy),
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
+                    retention: None,
+                    group: Default::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+            )
+            .await
+            .unwrap();
+        alice.publish_space(&world.client, space).await.unwrap();
+        world.client.register_endpoint_state().await.unwrap();
+        world.client.flush();
+        space
+    } else {
+        bare_space(&world).await
+    };
     let (bob, bob_client) = second_member(&world, space, 312).await;
     let (carol, carol_client) = second_member(&world, space, 314).await;
     common::introduce(&bob, &carol).await;
@@ -847,6 +964,16 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
         .propose_reinitialization(space, None, vec![], team)
         .await
         .unwrap();
+    let warning = "without controller separation";
+    assert_eq!(
+        alice
+            .proposal(proposed.proposal)
+            .await
+            .unwrap()
+            .text
+            .contains(warning),
+        exception
+    );
     let confirmation = common::confirmed(&world.alice, proposed.proposal).await;
     alice
         .confirm_recovery(proposed.proposal, confirmation)
@@ -856,6 +983,17 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
         panic!("one invitation");
     };
     assert_eq!(*to, carol.principal);
+    let mut changed = invited.clone();
+    changed.plan.without_separation = !exception;
+    assert_eq!(
+        carol
+            .endpoint
+            .answer_reinitialization(changed)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let asked = carol
         .endpoint
         .answer_reinitialization(invited.clone())
@@ -863,6 +1001,16 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
     let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = asked else {
         panic!("Carol's human decides");
     };
+    assert_eq!(
+        carol
+            .endpoint
+            .proposal(proposal)
+            .await
+            .unwrap()
+            .text
+            .contains(warning),
+        exception
+    );
     let confirmation = common::confirmed(&carol, proposal).await;
     let endpoint = &carol.endpoint;
     endpoint
@@ -883,6 +1031,7 @@ async fn every_survivor_comes_into_the_space_a_recovery_makes() {
     endpoint.join_reinitialized(welcome).await.unwrap();
     for member in [alice, endpoint] {
         let info = member.space_info(destination).await.unwrap();
+        assert_eq!(info.label_text.contains(warning), exception);
         assert_eq!(
             info.members,
             [world.alice.principal, carol.principal].into()
@@ -959,4 +1108,91 @@ async fn removing_a_holder_suspends_intake_before_any_maintenance() {
     .await;
     client.stop().await.ok();
     asking.close().await;
+}
+
+/// Two administrators can both queue a revision against the same generation.
+/// The sequencer orders their sealed controls. Each member compares the base
+/// again before installing the whole signed policy. A stale control consumes
+/// its log position but fails its author's outbox entry, so the author cannot
+/// mistake transport acceptance for a successful change or publish a mixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_policy_edit_cannot_overwrite_or_mix_with_a_concurrent_revision() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let (bob, client) = second_member(&world, space, 9831).await;
+    common::confirm_growth(&world.alice, space).await;
+    give_role(&world, space, &bob, &["space:admin"]).await;
+    eventually(&bob.endpoint, || async {
+        let held = rights_of(&bob.endpoint, space, bob.principal).await.rights;
+        held.unwrap().contains(&Right::new("space:admin").unwrap())
+    })
+    .await;
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    assert_eq!(
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        base
+    );
+    let revision = |description: &str, operation: &str| PolicyChange {
+        card: Some(rtk_sdk::CardEdit {
+            description: Some(description.into()),
+            accepted_operations: Some(vec![operation.into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Pin the order without sleeps. Bob has signed his change, but his
+    // transport cannot take it until the other revision is published.
+    client.close().await;
+    let (stale, _) = bob
+        .endpoint
+        .change_space_policy(space, base, revision("draft", "edit"))
+        .await
+        .unwrap();
+    let (winner, generation) = alice
+        .change_space_policy(space, base, revision("published", "read"))
+        .await
+        .unwrap();
+    world.client.wait_accepted(winner, WAIT).await.unwrap();
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .change_space_policy(space, base, revision("old", "write"))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+
+    let client = connect(&world, &bob);
+    client.connected(WAIT).await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(stale, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    // Both have crossed the losing entry before inspecting either policy.
+    let after = bob.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= after
+    })
+    .await;
+    for member in [alice, &bob.endpoint] {
+        let policy = member.managed_policy(space).await.unwrap();
+        assert_eq!(policy.generation, generation);
+        assert_eq!(policy.card.description, "published");
+        assert_eq!(policy.card.accepted_operations, ["read"]);
+    }
+    client.close().await;
+    shutdown(world).await;
 }

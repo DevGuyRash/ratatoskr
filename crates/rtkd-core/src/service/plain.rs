@@ -158,18 +158,12 @@ pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Re
     directory(Path::new(LOGS), 0o755, root)?;
     for service in services {
         let custodian =
-            manager::create_account(service.custody_account(), &service.custody_root())?;
+            manager::create_account(&service.custody_account(), &service.custody_root())?;
         directory(&service.custody_root(), 0o700, custodian)?;
         directory(&runtime.join(service.custody_account()), 0o711, custodian)?;
         let user = manager::create_account(&service.user(), &service.state())?;
         directory(&service.state(), 0o700, user)?;
         directory(&runtime.join(service.user()), 0o711, user)?;
-        directory(&service.custodian_state(), 0o700, custodian)?;
-        directory(
-            &runtime.join(service.custody_account()).join(service.name()),
-            0o711,
-            custodian,
-        )?;
         create_log(&service.label(), user)?;
         create_log(&service.custodian_label(), custodian)?;
     }
@@ -184,7 +178,7 @@ pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Re
 /// Make the directory `path` with this mode and owner. Its parent may belong to a service, which
 /// must not have root change something else, so only what was opened is changed, and only if it was
 /// root's or the owner's.
-fn directory(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> Result<()> {
+pub(super) fn directory(path: &Path, mode: u32, (uid, gid): (u32, u32)) -> Result<()> {
     let made = match fs::create_dir(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
@@ -231,7 +225,7 @@ fn jobs(service: Service) -> [(String, String, &'static [&'static str]); 2] {
         (service.label(), service.user(), service.credentials()),
         (
             service.custodian_label(),
-            service.custody_account().to_owned(),
+            service.custody_account(),
             &["link"],
         ),
     ]
@@ -297,13 +291,23 @@ pub(super) fn take_back(_root: &Path, service: Service) -> Result<()> {
             remove(&directory.join(name))?;
         }
         remove_if_empty(&directory)?;
-        remove(&log(&label))?;
+        remove_log(&label)?;
     }
     Ok(())
 }
 
+/// Delete the log of `label`, and the one before it that FreeBSD keeps.
+fn remove_log(label: &str) -> Result<()> {
+    let log = log(label);
+    let mut before = log.clone().into_os_string();
+    before.push(".0");
+    remove(Path::new(&before))?;
+    remove(&log)
+}
+
 pub(super) fn clear(_root: &Path) -> Result<()> {
-    remove(&log(manager::LAUNCHER))?;
+    remove_log(manager::LAUNCHER)?;
+    remove_log(manager::STARTER)?;
     remove_tree(&Path::new(RUNTIME).join("rtk-launcher"))?;
     for directory in [HANDED, RUNTIME, LOGS] {
         remove_if_empty(Path::new(directory))?;

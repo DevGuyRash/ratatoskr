@@ -249,7 +249,12 @@ async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
     assert_eq!(
         alice
             .endpoint
-            .monitor_transparency(conflict, vec![], alice.facts.kt[0].lookup.clone(), vec![])
+            .monitor_transparency(
+                conflict.clone(),
+                vec![],
+                alice.facts.kt[0].lookup.clone(),
+                vec![]
+            )
             .await
             .unwrap()
             .state,
@@ -265,6 +270,60 @@ async fn authenticated_log_forks_stop_the_common_effect_and_secret_gate() {
             .outcome(),
         Outcome::PolicyDenied
     );
+    let proof = &alice.facts.kt[0];
+    let status = alice.endpoint.transparency_status().await.unwrap();
+    let fork = &status.forks[0];
+    for head in [proof.checkpoint.head(), conflict.head()] {
+        assert!(
+            fork.description()
+                .contains(&data_encoding::HEXLOWER.encode(&head.root))
+        );
+    }
+    assert!(fork.selected.is_none());
+    // The broker's own copy of a co-signed head is insufficient.
+    let poll = async |votes| {
+        alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                vec![],
+                proof.lookup.clone(),
+                votes,
+            )
+            .await
+    };
+    assert!(poll(Vec::new()).await.is_err());
+    assert_eq!(
+        alice.endpoint.transparency_status().await.unwrap().state,
+        MonitorState::Contradicted
+    );
+    let fresh = poll(direct(&proof.checkpoint)).await.unwrap();
+    assert_eq!(fresh.state, MonitorState::Fresh);
+    assert_eq!(
+        fresh.forks[0].selected.as_ref(),
+        Some(proof.checkpoint.head())
+    );
+    // Evidence still stops this space. New spaces use the witnessed history.
+    assert!(
+        alice
+            .endpoint
+            .secret_gate_state(space, "send".into())
+            .await
+            .is_err()
+    );
+    let new_space = alice
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            rtk_sdk::SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .secret_gate_state(new_space, "send".into())
+        .await
+        .unwrap();
 }
 #[tokio::test]
 async fn a_conflicting_direct_observation_contradicts_even_without_a_witness_quorum() {
@@ -932,4 +991,68 @@ async fn monitor_during_append(before_proof: bool) {
         () = serve => panic!("log stopped"),
         () = check => {}
     }
+}
+
+#[tokio::test]
+async fn a_contact_with_no_shared_space_gets_the_signed_renewal() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Request,
+        body::{Bytes, Incoming},
+        service::service_fn,
+    };
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(Arc::new(clock.clone()));
+    let alice = Member::enroll(&pki, 19601, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 19602, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    clock.advance(DurationMs::from_days(31));
+    let renewed = rtk_identity::CredentialRenewal::sign(
+        &bob.facts.credential.statement,
+        pki.authority_cert.renewed(&pki.root, pki.now()).unwrap(),
+        &pki.authority,
+        DurationMs::from_hours(48),
+        pki.now(),
+    )
+    .unwrap();
+    assert!(bob.endpoint.take_renewal(renewed.clone()).await.unwrap());
+    let entry = bob.endpoint.kt_entry(None, 0).await.unwrap().unwrap();
+    pki.kt_entry(entry);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ca = rtk_testkit::TestCa::new();
+    let source = rtk_sdk::KtSource {
+        network: common::loopback_network(&ca, Arc::new(SystemClock), &[port]),
+        broker: format!("https://127.0.0.1:{port}"),
+    };
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let answer = pki.kt_answers();
+    let service = service_fn(|request: Request<Incoming>| async {
+        let (parts, body) = request.into_parts();
+        let (status, bytes) = answer(parts.uri.path(), &body.collect().await.unwrap().to_bytes());
+        Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(status)
+                .body(Full::new(Bytes::from(bytes)))
+                .unwrap(),
+        )
+    });
+    let serve = async {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = tls.accept(tcp).await.unwrap();
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        }
+    };
+    tokio::select! {
+        () = serve => unreachable!(),
+        result = alice.endpoint.keep_member_lookups(&source,&[]) => result.unwrap(),
+    }
+    let known = alice.endpoint.identity_facts(bob.principal).await.unwrap();
+    assert_eq!(known.credential, renewed.credential);
+    assert_eq!(known.authority, renewed.authority);
 }

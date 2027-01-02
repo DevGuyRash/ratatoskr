@@ -17,10 +17,15 @@ use crate::config::{Rate, RateLimits};
 pub(crate) enum Subject {
     /// An identity.
     Principal(PrincipalId),
+    /// A proved session.
+    Session(rtk_proto::SessionId),
     /// An org.
     Org(OrgId),
     /// An unauthenticated caller (by network address).
     Address(std::net::IpAddr),
+    /// A shared serving budget across addresses and transports (§13.8).
+    #[cfg(feature = "gateway-links")]
+    Link(rtk_types::LinkId),
     /// A device.
     Device(crate::DeviceAddress),
     /// Whoever adds principals that did not sign for it.
@@ -104,6 +109,41 @@ impl RateLimiter {
         true
     }
 
+    /// Reserve before looking up a cursor. A cancelled request keeps its
+    /// charge, otherwise disconnecting could defeat the account limit.
+    pub(crate) fn reserve_cursor(
+        &self,
+        session: &crate::session::Session,
+        rates: &RateLimits,
+        now: Timestamp,
+    ) -> Option<impl FnOnce() + '_> {
+        let principal = Subject::Principal(session.caller.principal);
+        let connection = Subject::Session(session.id);
+        let share = |rate| rates.identity_share(session.caller.probationary, rate);
+        let checks = [
+            (principal, share(rates.refused_cursors)),
+            (connection, share(rates.refused_cursors_per_session)),
+        ];
+        let category = "refused-cursors";
+        self.allow(category, &checks, now).then_some(())?;
+        Some(move || {
+            let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+            for (subject, _) in checks {
+                let key = (category, subject);
+                // A late successful reply cannot refund a newer window.
+                if let Some(window) = windows.get_mut(&key)
+                    && window.started <= now
+                    && now < window.ends
+                {
+                    window.count -= 1;
+                    if window.count == 0 {
+                        windows.remove(&key);
+                    }
+                }
+            }
+        })
+    }
+
     /// Reserve one consent attempt and return the prior count atomically across all spaces.
     pub(crate) fn consent_usage(
         &self,
@@ -183,6 +223,17 @@ impl RateLimiter {
 }
 
 impl RateLimits {
+    fn identity_share(&self, probationary: bool, rate: Rate) -> Rate {
+        if probationary {
+            Rate {
+                count: rate.count / self.probationary_divisor.max(1),
+                ..rate
+            }
+        } else {
+            rate
+        }
+    }
+
     /// What one event of `subject`, which belongs to `org`, is counted against: its own share of
     /// `rate`, smaller on probation, and its org's.
     pub(crate) fn shares(
@@ -192,14 +243,7 @@ impl RateLimits {
         probationary: bool,
         rate: Rate,
     ) -> [(Subject, Rate); 2] {
-        let identity = if probationary {
-            Rate {
-                count: rate.count / self.probationary_divisor.max(1),
-                per_ms: rate.per_ms,
-            }
-        } else {
-            rate
-        };
+        let identity = self.identity_share(probationary, rate);
         let org_rate = Rate {
             count: rate.count.saturating_mul(self.org_multiplier.max(1)),
             per_ms: rate.per_ms,

@@ -120,6 +120,16 @@ pub(crate) fn record(
     Ok(())
 }
 
+pub(crate) fn registration(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<RegistrationId>> {
+    Ok(tx
+        .get::<OutboundEvent>(IDENTITY, &crate::request::key(space, request))?
+        .map(|event| event.registration))
+}
+
 pub(crate) fn effect_id(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,

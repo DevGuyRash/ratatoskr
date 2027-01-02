@@ -61,74 +61,17 @@ impl Room {
 /// The largest file read from [`Kept`].
 const MAX_FILE: u64 = 1024 * 1024;
 
-/// The custodian's own directory, held open where the system's calls take an open one. Then the
-/// names used in it need no path, and nobody can put another directory in its place.
-pub(super) struct Kept {
-    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    directory: std::os::fd::OwnedFd,
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    directory: std::path::PathBuf,
-}
+/// The custodian's own directory, open from the start. So nobody can put another one in its place,
+/// and a process that gave up every path still has it.
+pub(crate) struct Kept(rtk_crypto::private_fs::Directory);
 
-#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 impl Kept {
     pub fn open(directory: &Path) -> Result<Self> {
-        use rustix::fs::{CWD, Mode, OFlags, openat};
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        Ok(Self {
-            directory: openat(CWD, directory, flags, Mode::empty())
-                .map_err(std::io::Error::from)?,
-        })
-    }
-    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
-        use rustix::fs::{Mode, OFlags, openat};
-        use std::io::Read;
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = match openat(&self.directory, name, flags, Mode::empty()) {
-            Ok(file) => std::fs::File::from(file),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(std::io::Error::from(error).into()),
-        };
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(Error::malformed("custodian file"));
-        }
-        Ok(Some(bytes))
-    }
-    /// Replace the file `name` whole or not at all. One caller at a time.
-    pub fn replace(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
-        use std::io::Write;
-        let written = format!(".{name}.new");
-        let replacing = || -> std::io::Result<()> {
-            // One that an ended process left.
-            match unlinkat(&self.directory, &written, AtFlags::empty()) {
-                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                Err(error) => return Err(error.into()),
-            }
-            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
-            let mode = Mode::RUSR | Mode::WUSR;
-            let mut file = std::fs::File::from(openat(&self.directory, &written, flags, mode)?);
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            renameat(&self.directory, &written, &self.directory, name)?;
-            Ok(fsync(&self.directory)?)
-        };
-        Ok(replacing()?)
-    }
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-impl Kept {
-    pub fn open(directory: &Path) -> Result<Self> {
-        Ok(Self {
-            directory: directory.to_owned(),
-        })
+        Ok(Self(rtk_crypto::private_fs::Directory::open(directory)?))
     }
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
         use std::io::Read;
-        let file = match std::fs::File::open(self.directory.join(name)) {
+        let file = match self.0.read(name) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -140,16 +83,9 @@ impl Kept {
         }
         Ok(Some(bytes))
     }
-    /// Replace the file `name` whole or not at all. One caller at a time.
+    /// Replace the file `name` whole or not at all.
     pub fn replace(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        use std::io::Write;
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.write_all(bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(self.directory.join(name))
-            .map_err(|error| error.error)?;
-        rtk_crypto::private_fs::sync_directory(&self.directory)?;
-        Ok(())
+        Ok(self.0.replace(name, bytes).map_err(|(error, _)| error)?)
     }
 }
 
@@ -162,11 +98,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let kept = Kept::open(directory.path()).unwrap();
         assert!(kept.read("pin").unwrap().is_none());
-        std::fs::write(directory.path().join(".pin.new"), "cut off").unwrap();
+        std::fs::write(directory.path().join("pin.1.tmp"), "cut off").unwrap();
         kept.replace("pin", b"one").unwrap();
         kept.replace("pin", b"two").unwrap();
         assert_eq!(kept.read("pin").unwrap().unwrap(), b"two");
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        #[cfg(unix)]
         {
             // It is the directory that was opened, whatever has its name since.
             let moved = directory.path().with_extension("moved");

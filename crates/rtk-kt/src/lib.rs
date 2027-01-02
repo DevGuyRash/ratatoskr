@@ -61,8 +61,8 @@ pub use operator::{
 };
 pub use policy::{
     FreshHead, KT_EVIDENCE_STATUS, KtFreshness, StaleReason, WitnessList,
-    accept_witness_list_rotation, evaluate_freshness, evaluate_observed_freshness,
-    sign_witness_list,
+    accept_witness_list_rotation, evaluate_freshness, evaluate_from_held,
+    evaluate_observed_freshness, sign_witness_list,
 };
 pub use pool::{CuratedPoolMember, WitnessPool, sign_pool_curation};
 pub use relay::{
@@ -70,8 +70,8 @@ pub use relay::{
     RelaySource, select_relay, sign_relay_list,
 };
 pub use release::{
-    DowngradeStatement, ReleaseArtifact, ReleaseEvidence, ReleaseLogLeaf, ReleaseSignature,
-    ReleaseSignerSet, ReleaseUpdate, TestedListing, sign_downgrade, sign_release,
+    DowngradeStatement, ListingStatement, ReleaseArtifact, ReleaseEvidence, ReleaseLogLeaf,
+    ReleaseSignature, ReleaseSignerSet, ReleaseUpdate, TestedListing, sign_downgrade, sign_release,
     sign_release_signer_rotation, sign_tested_listing, verify_release_update,
 };
 pub use storage::{LogStore, MemoryStore, SqliteStore, StoredHead, WitnessStore};

@@ -568,7 +568,10 @@ impl OrderedReceipts {
                 };
                 let annotation = rtk_proto::Signed::sign(
                     rtk_proto::DeliveryAnnotation {
+                        wake_window: None,
                         readmitted: None,
+                        proven_parent: None,
+                        request_hop_limit: None,
                         claim_exhausted: false,
                         space,
                         seq,
@@ -669,6 +672,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         bob.call::<ops::SpaceRemove>(&RemoveRequest {
             space: space.space,
             principal: alice.runtime.principal(),
+            since: None,
             device: None,
         })
         .await,
@@ -682,6 +686,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         Outcome::PolicyDenied,
     );
     let envelope = EnvelopeRequest {
+        existing_messages: None,
         space: space.space,
         if_generation: Generation(1),
         retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7)))
@@ -831,6 +836,15 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
+    let view = complete(bob.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let pending = serde_json::to_value(&view).unwrap();
+    let pending = &pending["pending_leaves"][0];
+    assert_eq!(
+        pending["principal"],
+        serde_json::json!(bob.runtime.principal())
+    );
+    assert_eq!(pending["overdue"], false);
+    assert!(!pending["due_at"].is_null());
     refuse(
         bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
             space,
@@ -867,6 +881,19 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
             .contains(&bob.runtime.principal())
     );
     assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    let explained = complete(
+        bob.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Consent(bob.runtime.principal()),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(
+        explained.detail.unwrap()["consent"]["non_waivable"]
+            .as_str()
+            .unwrap()
+            .contains("already removed")
+    );
     alice.close().await;
     bob.close().await;
 }
@@ -1093,6 +1120,26 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     let manifest = a.projection_manifest(copied).await.unwrap();
     assert_eq!(manifest.statement.selection.sources, vec![reference]);
     assert!(!manifest.statement.declassified);
+    let recorded = a.disclosures(source, None, 10).await.unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].intent.statement.path,
+        rtk_proto::DisclosurePath::Projection
+    );
+    assert_eq!(
+        recorded[0].intent.statement.object,
+        rtk_proto::DisclosedObject::Message(reference)
+    );
+    let inventory = complete(
+        alice
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: source })
+            .await,
+    );
+    assert!(
+        inventory
+            .declared_destinations
+            .contains(&format!("projection to {}", fork.space))
+    );
     let rtk_proto::Payload::External(value) = a.body(copied).await.unwrap().payload else {
         panic!("derived copy");
     };
@@ -1111,6 +1158,7 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .unwrap(),
         frontend: Some(rtkd_core::frontend::FrontendClass::HostTrusting),
         administrator: false,
+        person: false,
     };
     let locator = a
         .create_locator_artifact(rtk_proto::LocatorTarget {
@@ -1187,10 +1235,32 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .await,
         Outcome::PolicyDenied,
     );
-    let rights = ["read", "send", "project", "declassify"]
+    let rights: std::collections::BTreeSet<_> = ["read", "send", "project", "declassify"]
         .into_iter()
         .map(|right| rtk_policy::Right::new(right).unwrap())
         .collect();
+    // A grant alone is insufficient when this device cannot meet the source floor.
+    let mut restricted = rtk_sdk::AuthorityRules {
+        rights: Some(rights.clone()),
+        ..Default::default()
+    };
+    restricted.minimums.require(
+        rtk_policy::Right::new("declassify").unwrap(),
+        rtk_types::EnforcementClass::X2,
+    );
+    a.publish_authority(source, alice.runtime.principal(), restricted)
+        .await
+        .unwrap();
+    receipts.drain(a, None).await;
+    refuse(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create: create.clone(),
+                sources: vec![reference],
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
     a.publish_authority(
         source,
         alice.runtime.principal(),
@@ -1265,13 +1335,14 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .statement
             .declassified
     );
-    assert_eq!(a.disclosures(source, None, 10).await.unwrap().len(), 1);
+    assert_eq!(a.disclosures(source, None, 10).await.unwrap().len(), 2);
     alice.close().await;
     bob.close().await;
 }
 
 pub(crate) fn support_create() -> SpaceCreateRequest {
     SpaceCreateRequest {
+        external_rejoin: false,
         name: "notes".into(),
         template: "template.solo".parse().unwrap(),
         confidentiality: rtk_types::Confidentiality::Sealed,

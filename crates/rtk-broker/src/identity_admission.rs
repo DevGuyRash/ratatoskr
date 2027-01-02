@@ -55,8 +55,8 @@ pub(crate) const QUESTIONS: usize = 8;
 /// How long a home's answer holds.
 const ANSWER_HOLDS: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What the homes of devices answered about them, asked before a space's actor has the request that is
-/// judged by it.
+/// What the homes of devices answered about them, asked outside the space actor after
+/// its local admission checks (§18.1).
 pub(crate) struct Vouched {
     answers: BrokerResult<Vec<Signed<ValidatedAdmission>>>,
     at: tokio::time::Instant,
@@ -163,6 +163,13 @@ where
     crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let signing = shared.keys.signing().clone();
+    // The device may know the asking server by a key it replaced since.
+    let asking = shared
+        .federation
+        .as_ref()
+        .map_or_else(Vec::new, |federation| federation.peer_line(peer));
+    let names =
+        move |id: &BrokerId| *id == peer || asking.iter().any(|key| BrokerId::from_key(key) == *id);
     crate::space::run_compute(shared, move || {
         let value = permission.verify(&certificate.statement.device_key)?;
         let device = &certificate.statement;
@@ -175,7 +182,7 @@ where
             .ok_or_else(BrokerError::not_found)?;
         if value.principal != device.principal
             || value.device != device.device
-            || value.sequencer != peer
+            || !names(&value.sequencer)
             || value.expires <= now
             || !entry.devices.contains(device)
             || entry.credentials.iter().any(|credential| {
@@ -204,16 +211,26 @@ where
     .await
 }
 
-/// Verify the immutable evidence with the home key and the authenticated asking peer's key.
-/// Expiry is checked at admission, never at the later read of a real membership.
+/// Verify the immutable evidence with the home's keys and the authenticated asking peer's keys.
+/// Either server may have replaced the key it signed with since. What a thief of such a key adds
+/// reaches nobody: the asking server proves its present key on its link. Expiry is checked at admission, never at the later read of a real membership.
 pub(crate) fn permits(
     receipt: &Signed<AdmissionReceipt>,
-    home: &rtk_crypto::VerifyingKey,
-    peer: &rtk_crypto::VerifyingKey,
+    home: &[rtk_crypto::VerifyingKey],
+    peer: &[rtk_crypto::VerifyingKey],
     principal: PrincipalId,
     space: SpaceId,
 ) -> BrokerResult<()> {
-    rtk_proto::admission::verified(receipt, home, peer, principal, space)?
+    let signer = |keys: &[rtk_crypto::VerifyingKey], signs: &dyn Fn(&_) -> bool| {
+        keys.iter()
+            .copied()
+            .find(signs)
+            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))
+    };
+    let peer = signer(peer, &|key| receipt.verify(key).is_ok())?;
+    let validation = &receipt.statement.validation;
+    let home = signer(home, &|key| validation.verify(key).is_ok())?;
+    rtk_proto::admission::verified(receipt, &home, &peer, principal, space)?
         .map(|_| ())
         .ok_or_else(BrokerError::not_found)
 }

@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS sdk_records(
     secret BLOB,
     PRIMARY KEY(kind, key)
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS request_origins ON sdk_records(substr(key,17)) WHERE kind='request';
 ";
 
 /// Decoding limits for the endpoint's own records: large, but bounded.
@@ -220,10 +221,20 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
     Ok(from_store(bytes)?)
 }
 
+static DECODED: OnceLock<fn(&'static str)> = OnceLock::new();
+
+/// For a test that bounds work (§15.3): `decoded` hears the type of each record read from a store
+/// of this process. Nothing of it is logged.
+pub fn watch_decodes(decoded: fn(&'static str)) {
+    let _ = DECODED.set(decoded);
+}
+
 fn from_store<T: Serialize + DeserializeOwned>(
     bytes: &[u8],
 ) -> std::result::Result<T, rtk_codec::Error> {
-    tracing::trace!(target: "rtk_sdk::decode", record_type = std::any::type_name::<T>(), "decode record");
+    if let Some(decoded) = DECODED.get() {
+        decoded(std::any::type_name::<T>());
+    }
     rtk_codec::from_slice_with_limits(bytes, STORED)
 }
 
@@ -354,11 +365,6 @@ impl Db {
             // Derived label inputs are disposable across builds; never migrate a cache layout.
             tx.delete_prefix(LABEL_INPUT_CACHE, &[])?;
             tx.delete_prefix(kind::DEVICE_PRINCIPAL, &[])?;
-            // Before the first device commits, only the layout marker may exist.
-            // Even the completion marker of a migration would prevent creation.
-            if tx.exists(kind::SINGLETON, crate::endpoint::LOCAL)? {
-                crate::burn::discard_timed_evidence(tx)?;
-            }
             Ok(())
         })?;
         Ok(db)
@@ -368,12 +374,12 @@ impl Db {
     /// state included. A storage `outcome-unknown` may have committed; checkpoint-pending proves
     /// it did. Callers reload durable state and retry only through their idempotency contract.
     pub(crate) fn txn<T>(&self, apply: impl FnOnce(&Tx<'_>) -> Result<T>) -> Result<T> {
-        self.transaction(false, apply)
+        self.transaction(None, apply)
     }
 
     pub(crate) fn transaction<T>(
         &self,
-        preview: bool,
+        preview: Option<crate::endpoint::Preview>,
         apply: impl FnOnce(&Tx<'_>) -> Result<T>,
     ) -> Result<T> {
         // EndpointStore truncates the WAL after committing. SQLite serializes writes but
@@ -385,7 +391,7 @@ impl Db {
             match apply(&Tx {
                 tx,
                 lookup: &lookup,
-                looking: preview,
+                looking: preview.is_some(),
                 replay_checks: Default::default(),
             }) {
                 Ok(value) => Ok(value),
@@ -395,7 +401,9 @@ impl Db {
                 }
             }
         };
-        let result = if preview {
+        let result = if matches!(preview, Some(crate::endpoint::Preview::Evidence)) {
+            self.store.simulate(run)
+        } else if preview.is_some() {
             self.store.inspect(run)
         } else {
             self.store.with_txn(run)
@@ -611,6 +619,10 @@ impl Tx<'_> {
                 | "label-operator-parties"
                 | "standing-plaintext-path"
                 | "label-member-embedded"
+                | "label-successor-origin"
+                | crate::sequencer::ELSEWHERE
+                | crate::succession::MOVES
+                | crate::succession::fresh::ACTIVE
         ) || (kind == kind::SINGLETON
             && matches!(key, b"identity" | b"marks" | b"ceremony-client-release"));
         if relevant {
@@ -716,7 +728,17 @@ impl Tx<'_> {
         kind: &str,
         prefix: &[u8],
     ) -> Result<Option<(Vec<u8>, T)>> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = match upper_bound(prefix) {
+        self.last_before(kind, prefix, upper_bound(prefix).as_deref())
+    }
+
+    /// The last record in the half-open key range, with an optional exclusive end.
+    pub(crate) fn last_before<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, T)>> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = match end {
             Some(upper) => self.tx.query_row(
                 "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
                  ORDER BY key DESC LIMIT 1",
@@ -807,6 +829,29 @@ mod tests {
             assert_eq!(read("first", b"a")?, Some(17));
             tx.raw().execute_batch("ROLLBACK TO edit; RELEASE edit")?;
             assert_eq!(read("first", b"a")?, Some(7));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// Who runs the server of a space decides who counts as its host (§3.4), so a label computed
+    /// before the space moved is not reused after it (§18.4).
+    #[test]
+    fn a_label_is_computed_anew_once_the_space_has_another_server() {
+        let db = Db::new(EndpointStore::in_memory().unwrap(), [23; 32]).unwrap();
+        db.txn(|tx| {
+            for kind in [
+                "label-successor-origin",
+                crate::sequencer::ELSEWHERE,
+                crate::succession::MOVES,
+                crate::succession::fresh::ACTIVE,
+            ] {
+                tx.put(LABEL_INPUT_CACHE, b"space", &1_u64)?;
+                tx.put("unrelated", b"space", &2_u64)?;
+                assert!(tx.exists(LABEL_INPUT_CACHE, b"space")?);
+                tx.put(kind, b"space", &2_u64)?;
+                assert!(!tx.exists(LABEL_INPUT_CACHE, b"space")?, "{kind}");
+            }
             Ok(())
         })
         .unwrap();

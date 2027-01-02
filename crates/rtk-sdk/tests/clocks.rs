@@ -35,6 +35,9 @@ struct Room {
 
 impl Room {
     async fn open(seed: u64) -> Self {
+        Self::with_bob(seed, PrincipalKind::Human).await
+    }
+    async fn with_bob(seed: u64, kind: PrincipalKind) -> Self {
         let theirs = OffClock::default();
         let mut pki = Pki::new(Arc::new(theirs.clone()));
         let broker = pki.sqlite_broker();
@@ -42,7 +45,7 @@ impl Room {
         let carol = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
         let his = OffClock::default();
         let right = std::mem::replace(&mut pki.clock, Arc::new(his.clone()));
-        let bob = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 2, kind).await;
         pki.clock = right;
         introduce(&alice, &bob).await;
         introduce(&alice, &carol).await;
@@ -243,6 +246,7 @@ async fn the_number_and_not_the_date_says_which_decision_is_newer() {
         value,
         bridge_attachments: Default::default(),
         published_at: room.pki.now().saturating_add(ahead),
+        bridge_threads: Default::default(),
     };
     let name = "rtk-sdk.derivative-consent";
     let far = decision(1, DerivativeValue::Deny, SIX);
@@ -279,6 +283,7 @@ async fn disclosures_and_links_are_booked_by_everybody_though_their_authors_cloc
         let at = room.pki.now().saturating_add(ahead);
         let ledger = rtk_proto::LedgerId::from_bytes([n; 16]);
         let intent = room.signs(rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: ledger,
             attempt_id: rtk_types::AttemptId::from_bytes([n; 16]),
             space: room.space,
@@ -489,6 +494,16 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
     assert_eq!(begun.unwrap_err().outcome(), Outcome::PolicyDenied);
     let used = bob.authorize_tool(message, "send".into(), Vec::new()).await;
     assert_eq!(used.unwrap_err().outcome(), Outcome::PolicyDenied);
+    for member in [&room.alice, &room.carol] {
+        let request = member
+            .endpoint
+            .request_snapshot(room.space, request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.message, Some(message));
+        assert!(member.endpoint.body(message).await.is_err());
+    }
     // Under one that lasts long enough he begins his own work at the first try.
     let bob = (&room.bob, &room.clients[1]);
     let (_, request) = room.asks_under(bob, DurationMs::from_mins(5)).await;
@@ -502,7 +517,8 @@ async fn a_right_that_had_ended_when_the_server_took_the_request_starts_no_work(
 /// export and its destination deadline are exercised in derivations.rs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
-    let room = Room::open(9_891).await;
+    let room = Room::with_bob(9_891, PrincipalKind::Agent).await;
+    common::declare_summarizer(&room.alice, &room.clients[0], room.space, &room.bob).await;
     let (bob, client) = (&room.bob.endpoint, &room.clients[1]);
     let thread = bob.space_info(room.space).await.unwrap().main_thread;
     let lasts = DurationMs::from_mins(10);
@@ -591,6 +607,7 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
         client.wait_accepted(sent, WAIT).await.unwrap();
         let sources = vec![bob.sent_ref(sent).await.unwrap()];
         let copy = bob.export_system(rtk_sdk::ExportSelection {
+            separate_export: false,
             sources,
             destination: to,
             thread: here,
@@ -599,6 +616,37 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
             projection: false,
         });
         copy.await.map(drop).unwrap();
+    }
+    room.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_projection_allows_in_space_quotes_but_keeps_a_deny() {
+    let room = Room::open(9_891).await;
+    assert_eq!(room.quoted().await, Ok(()));
+    for (cg, value) in [
+        (1, DerivativeValue::WithinSpace),
+        (2, DerivativeValue::Deny),
+    ] {
+        let stale = rtk_policy::ConsentProjection {
+            principal: room.bob.principal,
+            space: room.space,
+            cg,
+            value,
+            bridge_attachments: Default::default(),
+            bridge_threads: Default::default(),
+            published_at: rtk_types::Timestamp::UNIX_EPOCH,
+        };
+        room.says("rtk-sdk.derivative-consent", &stale)
+            .await
+            .unwrap();
+        assert_eq!(room.decided().await, [None; 3]);
+        let expected = if cg == 1 {
+            Ok(())
+        } else {
+            Err(Outcome::QuoteDeniedByAuthor)
+        };
+        assert_eq!(room.quoted().await, expected);
     }
     room.close().await;
 }

@@ -90,8 +90,6 @@ pub struct CreationAuthority {
     pub ceiling_at: Option<Timestamp>,
     pub locked: bool,
     pub gateway_accepted: bool,
-    /// Space-policy approval requirement for L3 creation (§13.8).
-    pub approval_required: bool,
     /// Verified approval over the exact immutable scope. The runner consumes it atomically
     /// at the creation commit; prepare/preflight never consumes an approval.
     pub approved_scope: Option<[u8; 32]>,
@@ -160,11 +158,40 @@ impl Declaration {
         audience(self.level, self.verb, self.approve_on_redeem)
     }
     pub fn shortener_disclosure(&self) -> Option<String> {
-        self.shortener
-            .as_ref()
-            .map(|origin| format!("shortener {origin} sees click metadata."))
+        self.shortener.as_deref().map(shortener_notice)
+    }
+
+    /// The limits of sharing and of the broker's observations (§7.2, §13.4–8).
+    pub fn sharing_notice(&self) -> String {
+        let mut text = self.audience().to_owned();
+        if let Some(receiver) = &self.receiver {
+            text.push_str(&format!(
+                ". Deposits go to {} for screening",
+                receiver.principal
+            ));
+        }
+        if matches!(self.level, LinkLevel::L1 | LinkLevel::L2) {
+            text.push_str(". Only age protects the exported box. The source space's MLS profile ends at export. Use a native client or local decryptor. In a browser the host's scripts can read the fragment key.");
+        }
+        if self.level == LinkLevel::L2 {
+            text.push_str(" With the full URL the holder can unwrap the outer layer and guess the passphrase offline. ");
+            text.push_str(rtk_crypto::WEAK_PASSPHRASE_WARNING);
+            text.push_str(" Use a generated passphrase and share it separately.");
+        }
+        if let Some(short) = self.shortener_disclosure() {
+            text.push(' ');
+            text.push_str(&short);
+        }
+        text.push_str(" A fetch does not prove opening or decryption. Expiry and revocation cannot recall acquired copies or keys. A QR code shares the whole link. A mirror bridge or host-readable chat exposes the link to its operator.");
+        text
     }
 }
+pub fn shortener_notice(origin: &str) -> String {
+    format!(
+        "shortener {origin} sees click metadata. Other implementations of the shortener interface are unlisted and for personal use only. It can redirect a browser to a page that reads the fragment key."
+    )
+}
+
 pub(crate) fn audience(level: LinkLevel, verb: LinkVerb, approve_on_redeem: bool) -> &'static str {
     match (verb, approve_on_redeem) {
         (LinkVerb::JoinGuest, true) => {
@@ -223,6 +250,7 @@ impl CreationPlan {
             &attempt.effect_id,
         )?);
         let intent = rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: d.ledger,
             attempt_id: attempt.attempt_id,
             space: d.space,
@@ -327,6 +355,51 @@ pub fn prepare_with_defaults(
     registry: &OperationRegistry,
     settings: &OperationalDefaults,
 ) -> Result<CreationPlan> {
+    resolve(spec, authority, now, registry, settings)?
+        .authorize(authority.confirmed_scope, authority.approved_scope)
+}
+
+/// A proposed disclosure can be rendered and signed, but never activated (§6.9).
+pub struct CreationDraft(CreationPlan);
+
+impl CreationDraft {
+    pub fn declaration(&self) -> &Declaration {
+        self.0.declaration()
+    }
+
+    /// Only the execution driver supplies these verified decisions. They must cover
+    /// the exact same immutable scope and destination as this proposal.
+    pub fn authorize(
+        self,
+        confirmed_scope: Option<[u8; 32]>,
+        approved_scope: Option<[u8; 32]>,
+    ) -> Result<CreationPlan> {
+        let declaration = &self.0.declaration;
+        let operation = &self.0.operation;
+        let scope_digest = declaration.confirmation_scope()?;
+        if operation.ceremony_required && confirmed_scope != Some(scope_digest) {
+            let mut id = [0; 16];
+            id.copy_from_slice(&scope_digest[..16]);
+            return Err(Error {
+                confirmation_scope: Some(scope_digest),
+                ..Error::ceremony(ProposalId::from_bytes(id))
+            });
+        }
+        let scope_digest = declaration.scope.digest()?;
+        if operation.approval_required && approved_scope != Some(scope_digest) {
+            return Err(Error::denied());
+        }
+        Ok(self.0)
+    }
+}
+
+pub fn resolve(
+    spec: CreateSpec,
+    authority: &CreationAuthority,
+    now: Timestamp,
+    registry: &OperationRegistry,
+    settings: &OperationalDefaults,
+) -> Result<CreationDraft> {
     settings
         .validate()
         .map_err(|o| Error::new(o, "operational settings"))?;
@@ -335,10 +408,9 @@ pub fn prepare_with_defaults(
         return Err(Error::denied());
     }
     let mut operation = registry.resolve(&name);
-    // The core descriptors describe approval-capable operations. §13.8 makes this
-    // gate conditional on the space's L3 policy, not on every L1/L2 disclosure.
-    operation.approval_required = spec.level == LinkLevel::L3 && authority.approval_required;
-    operation.ceremony_required &= operation.approval_required;
+    // §6.9 requires a human for every gateway. Space policy chooses who and how many.
+    operation.approval_required = spec.level == LinkLevel::L3;
+    operation.ceremony_required = operation.approval_required;
     let disclosure = spec.level != LinkLevel::L0 && spec.verb == LinkVerb::View;
     // Effective, scope-filtered rights must name the actual operation. A right for an
     // unrelated narrower namespace cannot satisfy the unqualified required right.
@@ -374,13 +446,9 @@ pub fn prepare_with_defaults(
     if spec.sources.len() > 100_000 || spec.uses == Some(0) {
         return Err(Error::malformed());
     }
-    let mode = spec.mode.unwrap_or(
-        if ticket || (spec.level == LinkLevel::L3 && spec.verb == LinkVerb::View) {
-            RetrievalMode::Once
-        } else {
-            RetrievalMode::Repeatable
-        },
-    );
+    let mode = spec
+        .mode
+        .unwrap_or_else(|| default_mode(spec.level, spec.verb));
     // A ticket admits once unless its creator says how many it admits (§13.6: `once` is the
     // default). Each redemption is one `POST` either way.
     if (ticket && mode != RetrievalMode::Once && spec.uses.is_none())
@@ -468,6 +536,12 @@ pub fn prepare_with_defaults(
         }
         scope.push((source.message.seq, source.message.header_digest));
     }
+    if spec.level == LinkLevel::L3
+        && spec.verb == LinkVerb::View
+        && scope.len() > MAX_GATEWAY_SOURCES
+    {
+        return Err(Error::malformed());
+    }
     if expiry <= now {
         return Err(Error::new(Outcome::TargetBurned, "source lifetime ended"));
     }
@@ -547,25 +621,40 @@ pub fn prepare_with_defaults(
         serving_only: earliest.is_some(),
         admission_key: spec.admission_key,
     };
-    let scope_digest = declaration.confirmation_scope()?;
-    if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
-        let mut id = [0; 16];
-        id.copy_from_slice(&scope_digest[..16]);
-        return Err(Error {
-            confirmation_scope: Some(scope_digest),
-            ..Error::ceremony(ProposalId::from_bytes(id))
-        });
-    }
-    let scope_digest = declaration.scope.digest()?;
-    if operation.approval_required && authority.approved_scope != Some(scope_digest) {
-        return Err(Error::denied());
-    }
-    Ok(CreationPlan {
+    Ok(CreationDraft(CreationPlan {
         decision,
         operation,
         declaration,
-    })
+    }))
 }
+/// The immutable selection that a gateway can check in one read (§13.8).
+pub const MAX_GATEWAY_SOURCES: usize = 64;
+
+/// Retrieval defaults apply before validating a caller's quota (§13.6).
+pub fn default_mode(level: LinkLevel, verb: LinkVerb) -> RetrievalMode {
+    if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+        || (level == LinkLevel::L3 && verb == LinkVerb::View)
+    {
+        RetrievalMode::Once
+    } else {
+        RetrievalMode::Repeatable
+    }
+}
+
+/// Resolve an omitted lifetime against the deployment's C1 values.
+pub fn default_lifetime(
+    level: LinkLevel,
+    verb: LinkVerb,
+    settings: &OperationalDefaults,
+) -> DurationMs {
+    lifetime(
+        level,
+        matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll),
+        settings,
+    )
+    .1
+}
+
 fn lifetime(level: LinkLevel, ticket: bool, settings: &OperationalDefaults) -> (Param, DurationMs) {
     if ticket {
         return (Param::TicketLifetime, settings.ticket_lifetime);
@@ -842,6 +931,11 @@ impl LinkRecord {
         if self.declaration.level == LinkLevel::L0 {
             return Err(Error::hidden());
         }
+        self.record_use(ip)
+    }
+
+    /// Apply an already authorized use, including on journal replay.
+    pub(crate) fn record_use(&mut self, ip: IpClass) -> Result<()> {
         self.redemptions = self.redemptions.checked_add(1).ok_or_else(Error::denied)?;
         let count = self.ips.entry(ip).or_default();
         *count = count.saturating_add(1);

@@ -361,8 +361,8 @@ async fn a_closed_space_deletes(backend: Backend) {
     broker.stop().await;
 }
 
-/// A message sent after the backup and deleted again: the journal accounts for every position, as
-/// long as the space does without the commit that otherwise follows a deletion. The
+/// A message sent after the backup and deleted again: the journal accounts for every position, that
+/// of the key change which follows a deletion included. The
 /// device that has the notice of the deletion meets the same one again, the one that was away has
 /// nothing to report, and the conversation goes on.
 async fn a_deletion_accounts_for_the_loss(backend: Backend) {
@@ -370,16 +370,6 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
         return;
     };
     let (owner, guest) = (&world.owner, &world.guest);
-    let without_commit = PolicyChange {
-        retention_options: Some(RetentionOptions {
-            allowed_triggers: Default::default(),
-            compact_tombstones: false,
-            force_mls_update: false,
-            reporting: true,
-        }),
-        ..Default::default()
-    };
-    world.owner_changes(&author, without_commit).await;
     let kept = world.owner_said(&author, "stays").await;
     holds(guest, kept).await;
     reader.close().await;
@@ -390,10 +380,12 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
     let broker = world.runs(&Stores::main(&world.env)).await;
     let author = world.returns(owner).await;
     let deleted = world.owner_said(&author, "sent and deleted").await;
+    let epoch = owner.endpoint.space_info(world.space).await.unwrap().epoch;
     world.owner_deletes(&author, deleted).await;
-    // The device has the notice too, which stands behind the message.
+    // The device has the notice too, which stands behind the message, and changed the keys.
     sdk::eventually(&owner.endpoint, || async {
-        owner.endpoint.space_info(world.space).await.unwrap().cursor > deleted.seq
+        let now = owner.endpoint.space_info(world.space).await.unwrap();
+        now.cursor > deleted.seq && now.epoch > epoch
     })
     .await;
     author.close().await;
@@ -754,6 +746,97 @@ async fn decisions_come_back_as_they_were_with_a_secret_last_postgres() {
     decisions_come_back_as_they_were(Backend::Postgres, true).await;
 }
 
+/// PRD §4.6, §19: a device that came back from a backup of its own meets a server that did too. Its
+/// request to be let back in would take the position of a message that the others hold, so it waits
+/// until the record is whole, learns that by itself, and is let in then.
+async fn a_returning_device_waits_for_the_record(backend: Backend) {
+    let Some((mut world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let space = world.space;
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+
+    let complete = Stores::main(&world.env);
+    let broker = world.runs(&complete).await;
+    let author = world.returns(&world.owner).await;
+    let reader = world.returns(&world.guest).await;
+    let kept = world.owner_said(&author, "after the backup").await;
+    holds(&world.guest, kept).await;
+    reader.synchronize_burns().await.unwrap();
+    let snapshot = world.guest.snapshot();
+    let last = world
+        .says(&world.guest, space, "newer than the device")
+        .await;
+    reader.wait_accepted(last, WAIT).await.unwrap();
+    author.flush();
+    reader.close().await;
+    author.close().await;
+    world.guest.restore(&world.pki, &snapshot).await;
+    // It learns here that it was restored, and nobody answers it.
+    let reader = world.connects(&world.guest).await;
+    sdk::eventually(&world.guest.endpoint, || async {
+        world.guest.endpoint.space_info(space).await.unwrap().state
+            == rtk_sdk::SpaceState::Rejoining
+    })
+    .await;
+    reader.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    let reader = world.connects(&world.guest).await;
+    for _ in 0..2 {
+        world.guest.endpoint.drive_rejoin(&reader).await.unwrap();
+    }
+    let trouble = world.trouble(&world.guest).await;
+    assert!(
+        trouble
+            .regressions
+            .iter()
+            .any(|(loss, _)| loss.space == Some(space) && loss.held > loss.broker),
+        "{trouble:?}"
+    );
+    let author = world.returns(&world.owner).await;
+    sdk::eventually(&world.owner.endpoint, || async {
+        !world.trouble(&world.owner).await.regressions.is_empty()
+    })
+    .await;
+    let trouble = world.trouble(&world.owner).await;
+    assert!(
+        trouble.contradiction.is_none(),
+        "nothing took the position of a message the owner holds: {trouble:?}"
+    );
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&complete).await;
+    let author = world.returns(&world.owner).await;
+    let reader = world.connects(&world.guest).await;
+    sdk::eventually(&world.guest.endpoint, || async {
+        let _ = world.guest.endpoint.drive_rejoin(&reader).await;
+        let _ = world.owner.endpoint.drive_readmissions(&author).await;
+        world.guest.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Active
+    })
+    .await;
+    let trouble = world.trouble(&world.guest).await;
+    assert!(trouble.regressions.is_empty(), "{trouble:?}");
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_device_waits_for_the_record_sqlite() {
+    a_returning_device_waits_for_the_record(Backend::Sqlite).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_device_waits_for_the_record_postgres() {
+    a_returning_device_waits_for_the_record(Backend::Postgres).await;
+}
+
 async fn read_credit(backend: Backend) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::now()));
     let Some((world, broker, [author, reader])) =
@@ -877,4 +960,390 @@ async fn accepting_a_report_keeps_the_surviving_prefix_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accepting_a_report_keeps_the_surviving_prefix_postgres() {
     accepted_report(Backend::Postgres).await;
+}
+
+/// A sealed role restriction behind a lost message leaves a restore gap, never a
+/// space closure. Reopening the same primary must still be able to load it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journaled_role_edit_after_a_gap_survives_two_restarts() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let role = |expected, holders| rtk_sdk::RoleWrite {
+        role: "helpers".into(),
+        expected: rtk_types::Generation(expected),
+        rights: [rtk_policy::Right::new("burn").unwrap()].into(),
+        constraints: Default::default(),
+        holders,
+        parents: Vec::new(),
+        expires: None,
+        reason: "change helpers".into(),
+        stop: Default::default(),
+    };
+    let create = owner
+        .write_role(
+            space,
+            role(0, [world.guest.principal].into()),
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    author.wait_accepted(create, WAIT).await.unwrap();
+    sdk::eventually(owner, || async {
+        owner.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.returns(&world.owner).await;
+    let lost = world.owner_said(&author, "after backup").await;
+    let edit = owner
+        .write_role(
+            space,
+            role(1, Default::default()),
+            rtk_sdk::RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    let changed = author.wait_accepted(edit, WAIT).await.unwrap();
+    assert!(changed > lost.seq);
+    author.close().await;
+    broker.stop().await;
+    for _ in 0..2 {
+        let restored = world.runs(&older).await;
+        assert_eq!(restored.report.closed_spaces, [(space, lost.seq)]);
+        restored.stop().await;
+    }
+}
+
+/// PRD §7.9: a server starts under a new sequencer generation, and the key that a device keeps for
+/// files names the one before. A file message sealed until then still goes out, and a file in a
+/// message from before is still read, although nothing else was said in the space since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_are_sent_and_read_after_the_server_started_again() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let guest = &world.guest.endpoint;
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let upload = async |bytes: [u8; 16]| {
+        owner
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(bytes.to_vec()),
+                "notes.bin".into(),
+                "application/octet-stream".into(),
+                4096,
+                &author,
+            )
+            .await
+            .unwrap()
+    };
+    let with_files = |text: &str, files| {
+        let text = rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.attachments = files;
+        compose
+    };
+    let files = vec![upload([1; 16]).await, upload([2; 16]).await];
+    let sent = owner.send(with_files("two files", files)).await.unwrap();
+    author.wait_accepted(sent, WAIT).await.unwrap();
+    let message = owner.sent_ref(sent).await.unwrap();
+    holds(&world.guest, message).await;
+    let first = guest.read_attachment(message, 0, 4096, &reader).await;
+    assert_eq!(first.unwrap().as_slice(), [1; 16]);
+    // Uploaded to the server that stops, and handed over to the one that starts.
+    let waiting = with_files("one more", vec![upload([3; 16]).await]);
+    reader.close().await;
+    author.close().await;
+    let waiting = owner.send(waiting).await.unwrap();
+    broker.stop().await;
+
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let reader = world.connects(&world.guest).await;
+    let second = guest.read_attachment(message, 1, 4096, &reader).await;
+    assert_eq!(second.unwrap().as_slice(), [2; 16]);
+    let author = world.connects(&world.owner).await;
+    author.wait_accepted(waiting, WAIT).await.unwrap();
+    let message = owner.sent_ref(waiting).await.unwrap();
+    holds(&world.guest, message).await;
+    let third = guest.read_attachment(message, 0, 4096, &reader).await;
+    assert_eq!(third.unwrap().as_slice(), [3; 16]);
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+}
+
+/// PRD §§7.6, 19. The messages come back from a backup made before the server replaced its keys,
+/// beside the present journals. The server completes them from records that two keys signed, and a
+/// device expelled since then stays out. With the private keys of that backup it doesn't start.
+async fn a_backup_from_before_a_key_change_comes_back(backend: Backend) {
+    let Some((world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let (env, space) = (&world.env, world.space);
+    let listen = broker.addr;
+    let expelled = env.org.identity();
+    let mut entry = common::kt_entry_of(
+        expelled.principal,
+        &expelled.credential,
+        &[&expelled.certificate],
+    );
+    let mut operator = common::Client::connect(listen, &env.ca, &env.org.identity()).await;
+    let first = publish(env, &mut operator, entry.clone(), None).await;
+    common::Client::connect(listen, &env.ca, &expelled)
+        .await
+        .close()
+        .await;
+    operator.close().await;
+    let before = world.owner_said(&author, "under the first key").await;
+    holds(&world.guest, before).await;
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+    let older = common::older_primary(env).await;
+
+    // The launcher reads its keys from the directory that the server in this process only used.
+    let main = Stores::main(env);
+    let state = env.path(&main.state);
+    common::private_file(&state.join("broker.seed"), &env.seed);
+    rtk_broker::place::claim(&state, &state.canonicalize().unwrap()).unwrap();
+    let configure = |stores: &Stores| {
+        let trust = world.options.trust.as_ref().unwrap();
+        let anchors: Vec<_> = trust.iter().collect();
+        let file = common::write_config_for(env, &state, stores, &anchors, "");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let anywhere = "listen = \"127.0.0.1:0\"";
+        assert_eq!(text.matches(anywhere).count(), 1);
+        let here = format!("listen = \"{listen}\"");
+        std::fs::write(&file, text.replace(anywhere, &here)).unwrap();
+        file
+    };
+    let config = configure(&main);
+    let change = {
+        let config = rtk_broker::BrokerConfig::load(&config).unwrap();
+        let held = rtk_broker::place::hold(&state).unwrap().unwrap();
+        rtk_broker::change_keys(&config, None, &held, |_| Ok(()))
+            .await
+            .unwrap()
+    };
+    let old = change.verify().unwrap().previous;
+
+    let changed = common::Process::spawn(&config, None, false).await;
+    assert_eq!(changed.mode, "Serving");
+    let mut operator = common::Client::connect(listen, &env.ca, &env.org.identity()).await;
+    entry.devices.clear();
+    publish(env, &mut operator, entry, Some(first.entry)).await;
+    operator.close().await;
+    changed.stop().await;
+
+    let config = configure(&older);
+    let restored = common::Process::spawn(&config, None, true).await;
+    assert_eq!(restored.mode, "Serving");
+    assert_eq!(
+        common::Client::establish(listen, &env.ca, &expelled, common::Binding::Exporter)
+            .await
+            .err(),
+        Some(rtk_types::Outcome::NotAdmitted)
+    );
+    // Their log names independent witnesses, so their operators hand these members the change.
+    for member in [&world.owner, &world.guest] {
+        let line = rtk_broker::KeyLine::new(vec![change.clone()]);
+        let present = member.endpoint.take_server_changes(old, line).await;
+        assert_eq!(present.unwrap(), change.verify().unwrap().broker);
+    }
+    let author = world.returns(&world.owner).await;
+    let reader = world.returns(&world.guest).await;
+    let after = world.owner_said(&author, "after the restore").await;
+    holds(&world.guest, after).await;
+    let answer = world.says(&world.guest, space, "an answer").await;
+    reader.wait_accepted(answer, WAIT).await.unwrap();
+    reader.close().await;
+    author.close().await;
+    restored.stop().await;
+
+    let present = std::fs::read(state.join("broker.seed")).unwrap();
+    common::private_file(&state.join("broker.seed"), &env.seed);
+    let program = rtk_testkit::bin_path("rtk-broker", "rtk-broker");
+    let started = tokio::process::Command::new(program)
+        .arg(&config)
+        .kill_on_drop(true)
+        .output();
+    let refused = tokio::time::timeout(WAIT, started).await.unwrap().unwrap();
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("fenced"), "{said}");
+    common::private_file(&state.join("broker.seed"), &present);
+    let again = common::Process::spawn(&config, None, false).await;
+    assert_eq!(again.mode, "Serving");
+    again.stop().await;
+}
+
+/// The organization's identity authority publishes `entry`.
+async fn publish(
+    env: &Env,
+    client: &mut common::Client,
+    entry: rtk_kt::KtEntry,
+    previous: Option<[u8; 32]>,
+) -> rtk_broker::wire::KtPublished {
+    let publication = env.org.sign_kt(rtk_broker::wire::KtPublication {
+        org: env.org.id,
+        entry,
+        previous,
+        journal: 0,
+        issued_at: common::now(),
+    });
+    let reply = client
+        .call(&rtk_broker::wire::KtPublish { publication })
+        .await;
+    common::open_or_refusal(&reply).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_a_key_change_comes_back_sqlite() {
+    a_backup_from_before_a_key_change_comes_back(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_a_key_change_comes_back_postgres() {
+    a_backup_from_before_a_key_change_comes_back(Backend::Postgres).await;
+}
+
+/// PRD §5.1: files wait on this device while the server is away. A message that went out without
+/// them, or one that never went out, would both be seen by the other member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_queued_while_the_server_was_away_arrive_with_their_message() {
+    let (world, broker, [author, reader]) = World::new(Backend::Sqlite).await.unwrap();
+    let space = world.space;
+    let owner = &world.owner.endpoint;
+    let thread = owner.space_info(space).await.unwrap().main_thread;
+    let compose = |text: &str| {
+        let text = rtk_proto::TextPayload {
+            text: text.into(),
+            supersedes: None,
+        };
+        Compose::new(space, thread, rtk_proto::Payload::Text(text))
+    };
+    reader.close().await;
+    broker.stop().await;
+    // More than one chunk, and more than one file.
+    let contents = [vec![7; 150_000], vec![8; 16]];
+    let mut with_files = compose("two files");
+    for bytes in &contents {
+        let file = owner
+            .prepare_or_queue_attachment(
+                space,
+                std::io::Cursor::new(bytes.clone()),
+                "notes.bin".into(),
+                "application/octet-stream".into(),
+                1 << 20,
+                Some(&author),
+            )
+            .await
+            .unwrap();
+        with_files.attachments.push(file);
+    }
+    author.close().await;
+    let sent = owner.send(with_files).await.unwrap();
+    let after = owner.send(compose("after them")).await.unwrap();
+    // They wait for the upload, not only for the server.
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.connects(&world.owner).await;
+    assert!(matches!(
+        owner.outbox_status(sent).await.unwrap(),
+        OutboxStatus::Queued
+    ));
+    author.upload_unsent_files().await.unwrap();
+    author.wait_accepted(sent, WAIT).await.unwrap();
+    author.wait_accepted(after, WAIT).await.unwrap();
+    let message = owner.sent_ref(sent).await.unwrap();
+    let reader = world.connects(&world.guest).await;
+    holds(&world.guest, message).await;
+    for (index, bytes) in contents.iter().enumerate() {
+        let read = world
+            .guest
+            .endpoint
+            .read_attachment(message, index, 1 << 20, &reader)
+            .await;
+        assert_eq!(read.unwrap().as_slice(), bytes.as_slice());
+    }
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+}
+
+/// §19. No authority change reveals the lost text. A member brings back
+/// just the server's signature. The protection must survive that session.
+async fn a_member_proves_a_lost_suffix(backend: Backend, signed_length: bool) {
+    let Some((world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let space = world.space;
+    author.close().await;
+    reader.close().await;
+    broker.stop().await;
+    let older = common::older_primary(&world.env).await;
+    let original = Stores::main(&world.env);
+    let broker = world.runs(&original).await;
+    let author = world.returns(&world.owner).await;
+    let message = world.owner_said(&author, "kept on the device").await;
+    if signed_length {
+        author.synchronize_burns().await.unwrap();
+    }
+    author.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    assert!(broker.report.closed_spaces.is_empty());
+    let author = world.returns(&world.owner).await;
+    let view = world.owner.endpoint.message_view(message).await.unwrap();
+    assert_eq!(view.text.as_deref(), Some("kept on the device"));
+    assert!(
+        view.disclosures
+            .unwrap()
+            .limits
+            .iter()
+            .any(|line| line.contains("restored server no longer holds"))
+    );
+    author.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&older).await;
+    assert_eq!(broker.report.closed_spaces, [(space, message.seq)]);
+    let reader = world.returns(&world.guest).await;
+    assert!(
+        world
+            .trouble(&world.guest)
+            .await
+            .regressions
+            .iter()
+            .any(|(loss, _)| loss.space == Some(space))
+    );
+    assert!(
+        world
+            .guest
+            .endpoint
+            .history_entry(message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    reader.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_returns_a_delivery_after_sqlite_restore() {
+    a_member_proves_a_lost_suffix(Backend::Sqlite, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_returns_a_signed_length_after_postgres_restore() {
+    a_member_proves_a_lost_suffix(Backend::Postgres, true).await;
 }

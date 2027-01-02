@@ -219,7 +219,7 @@ fn every_label_reduction_is_named_and_never_raises_a_label() {
         "LR-09" => gateway_custodian: true, "LR-10" => mirror_or_relay_bridge: true,
         "LR-11" => bridged_pair: true, "LR-12" => notify_registration: true,
         "LR-13" => contained_secret_use: true, "LR-14" => host_terminated_ingest: true,
-        "LR-15" => shortener_or_broker_consent: true, "LR-16" => opaque_backup: true,
+        "LR-15" => shortener_attached: true, "LR-16" => opaque_backup: true,
         "LR-17" => speaking_visible: true, "LR-18" => embedded_sequencer_without_witnesses: true,
         "LR-19" => s2_recipient_unsupported: true, "LR-20" => one_key_controller: true,
         "LR-21" => external_role_stale: true, "LR-22" => async_replication_only: true,
@@ -538,4 +538,30 @@ fn pc10_zero_retention_floor_is_not_a_conflict() {
             .iter()
             .all(|violation| violation.id.as_str() != "PC-10")
     );
+}
+
+#[test]
+fn controller_separation_is_independent_of_secret_custody() {
+    for (cc3, sc3) in [(true, false), (false, true), (true, true)] {
+        let facts = ConfigFacts {
+            controller_unseparated: cc3,
+            s2_recipient_unsupported: sc3,
+            s2_delivery: true,
+            ..neutral()
+        };
+        let report = validate(&facts);
+        assert_eq!(
+            report.prohibited.iter().any(|v| v.id.as_str() == "PC-41"),
+            sc3
+        );
+        let reason = &report
+            .reductions
+            .iter()
+            .find(|r| r.id.as_str() == "LR-19")
+            .unwrap()
+            .description;
+        assert_eq!(reason.contains("CC-3"), cc3);
+        assert_eq!(reason.contains("SC-3"), sc3);
+        assert_eq!(reason.contains("S2"), sc3);
+    }
 }

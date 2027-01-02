@@ -382,7 +382,7 @@ Growth events: new member; **new device for an existing principal (always its ow
 | 5 | `discarded` | device key revoked or suspected compromised | `readmission` (device admission §4.3 again) |
 | 6 | `discarded` | key not revoked and not suspected | reuse device certificate |
 | 7 | → | — | `rejoining`: each space with a fresh leaf + new HPKE keys; Remove(old)+Add(new) by an `invite` holder, or external commit where policy allows for verified devices of same principal |
-| 8 | `rejoining` | — | `resyncing`: fetch execution-evidence journal, local attempt log, burn feed, revocation feed; **no new E2/E3 attempt, no secret use** |
+| 8 | `rejoining` | — | `resyncing`: fetch execution-evidence journal, local attempt log, policy, burn feed, revocation feed; **no new E2/E3 attempt, no file access or secret use** |
 | 9 | `resyncing` | journal complete for every request this endpoint touched, no evidence gap | mark E3 attempts with no outcome `outcome-unknown`; E2 attempts looked up by key → `resumed` |
 | 10 | `resyncing` | journal incomplete / evidence gap | mark every affected E3 request `outcome-unknown` with `evidence-gap` (`outcome-unknown: evidence-gap`), hand to reconciler → `resumed` |
 | 11 | `resumed` | — | accept the content gap |
@@ -584,7 +584,7 @@ A configuration outside a bound makes the dependent guarantee **unavailable**; i
 96. A restored endpoint rejoins every space with a new leaf node and new HPKE keys (Remove(old)+Add(new) by an `invite` holder, or an external commit where the space policy allows external joins by verified devices of the same principal).
 97. A restored endpoint starts no new E2 or E3 attempt until per-request outcomes and attempt records are restored from the broker's execution-evidence journal and the surviving local attempt log.
 98. Any E3 attempt with no recorded outcome in either source, and any request whose evidence has a gap, becomes `outcome-unknown`.
-99. Burn state and secret revocations are resynchronized from their feeds before any quoted excerpt is shown or any secret is used.
+99. Burn state, policy and secret revocations are resynchronized from their feeds before any quoted excerpt is shown, any file opened or any secret is used.
 100. Content sent between the backup and the present is unavailable unless re-shared or held by the user's backup.
 100a. Restoring a **broker** is a separate procedure (§19), never this endpoint safe-rejoin procedure.
 
@@ -761,7 +761,7 @@ Tests are written as whole-path scenarios against a real broker (embedded or sta
 - **T-SR-5 revoked key on restore.** Given a restored endpoint whose device key is revoked or suspected compromised, Then it must run device admission again before rejoining.
 - **T-SR-6 E3 without outcome.** Given an E3 attempt recorded locally but with no outcome in either source, Then it becomes `outcome-unknown` and is never re-executed.
 - **T-SR-7 evidence gap.** Given the journal cannot be shown complete, Then every affected E3 request becomes `outcome-unknown: evidence-gap` and goes to the reconciler; E2 attempts are resolved by lookup by key.
-- **T-SR-8 burn/revocation resync.** Given a burn and a secret revocation occurred while the endpoint was restored, Then no quoted excerpt of the burned message is shown and no revoked secret is used before resync completes.
+- **T-SR-8 burn/revocation resync.** Given a burn and a secret revocation occurred while the endpoint was restored, Then no quoted excerpt of the burned message is shown and no revoked secret is used before resync completes. Restored files remain withheld until burn and policy resync and the burned file stays inaccessible.
 
 ### 7.7 Revocation
 

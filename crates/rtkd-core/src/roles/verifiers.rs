@@ -181,8 +181,9 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
         conformance: custody::user_install(SystemClock.now(), [0; 32]),
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(rtk_crypto::OsRng),
-        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
-        reviewed_adapters: Default::default(),
+        bounds: Default::default(),
+        designations: rtk_custodian::Designations::load(&dir).map_err(domain)?,
+        reviewed_adapters: rtk_custodian::adapter::review::Reviews::load(&dir).map_err(domain)?,
     })
     .await
     .map_err(domain)
@@ -367,7 +368,7 @@ impl Progress {
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("authority/verifier/service.db")).map_err(storage)?;
-    db.execute_batch("PRAGMA synchronous=FULL;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
         CREATE TABLE IF NOT EXISTS transitions (phase BLOB PRIMARY KEY, evidence BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS service (id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, progress BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS releases (id BLOB PRIMARY KEY, commitment BLOB NOT NULL, redeemed INTEGER NOT NULL);").map_err(storage)?;
@@ -614,7 +615,7 @@ async fn post_vote(
 pub async fn serve(state: &Path) -> Result<()> {
     let member = Member::load(state)?;
     let tls = member.service.listener.tls()?;
-    let listener = tokio::net::TcpListener::bind(member.service.listener.listen).await?;
+    let listener = rtk_ipc::listen(member.service.listener.listen).await?;
     let server = Server {
         custodian: member.service.custodian,
         member: Arc::new(Mutex::new(member)),

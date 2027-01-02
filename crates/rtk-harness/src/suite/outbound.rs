@@ -137,7 +137,7 @@ pub(super) fn run(
                 label.is_some_and(|(label, text)| {
                     label == ConfidentialityLabel::Sealed
                         && text.contains("team/visitor")
-                        && text.contains("bridge operator and slack read everything here")
+                        && text.contains("bridge operator and Slack read everything here")
                         && !text.contains("direct")
                 }),
             ),
@@ -326,6 +326,7 @@ pub(super) fn run(
         )?;
         let disclosure = Signed::sign(
             DisclosureIntent {
+                webhook: None,
                 ledger_id: ledger,
                 attempt_id: attempt,
                 space: space(),
@@ -642,6 +643,7 @@ fn projections(
     let registration = rtk_types::RegistrationId::from_bytes([0; 16]);
     let platform = Kind::Bridge {
         platform: "chat".into(),
+        thread: None,
     };
     let policy = DerivativePolicy {
         cross_post: DerivativeValue::Allow,
@@ -678,6 +680,7 @@ fn projections(
             value: DerivativeValue::Allow,
             bridge_attachments: BTreeSet::new(),
             published_at: now,
+            bridge_threads: Default::default(),
         };
         if n != 3 {
             projections.accept(projection.clone())?;
@@ -716,6 +719,7 @@ fn projections(
                     now,
                     Kind::Bridge {
                         platform: "other".into(),
+                        thread: None,
                     },
                     Some(registration),
                 )? == Decision::Withheld,
@@ -730,6 +734,7 @@ fn projections(
         value: DerivativeValue::Allow,
         bridge_attachments: [registration].into(),
         published_at: now,
+        bridge_threads: Default::default(),
     })?;
     let limit = freshness_limit(rtk_types::Param::ConsentFreshness)?;
     let beyond = limit.saturating_add(DurationMs::from_millis(1));

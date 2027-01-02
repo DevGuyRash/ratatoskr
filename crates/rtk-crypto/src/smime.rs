@@ -26,6 +26,7 @@ use webpki::aws_lc_rs as algorithms;
 use x509_cert::{
     Certificate,
     ext::pkix::{ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectKeyIdentifier},
+    spki::SubjectPublicKeyInfoOwned,
 };
 
 use crate::{CryptoError, StatementClass, signed_bytes};
@@ -37,20 +38,20 @@ const MAX_DEPTH: usize = 32;
 /// Smallest RSA modulus accepted, in bits: the one OpenPGP signing keys answer to.
 const MIN_RSA_BITS: usize = 3072;
 
-const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
+pub(crate) const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
 const ID_SIGNED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.2");
 const CONTENT_TYPE: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.3");
 const MESSAGE_DIGEST: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.4");
 const SIGNING_TIME: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.9.5");
-const SHA_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
+pub(crate) const SHA_256: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.1");
 const SHA_384: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.2");
 const SHA_512: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.2.3");
-const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-const EC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+pub(crate) const RSA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+pub(crate) const EC: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
-const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
-const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
-const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
+pub(crate) const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+pub(crate) const P384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+pub(crate) const P521: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.35");
 const EMAIL_PROTECTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.4");
 const ANY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37.0");
 
@@ -103,11 +104,6 @@ pub fn verify_smime_detached(
         .find(|certificate| names(&signer.sid, certificate))
         .ok_or(CryptoError::VerificationFailed)?;
     let validity = &certificate.tbs_certificate.validity;
-    let at = |time: &x509_cert::time::Time| {
-        u64::try_from(time.to_unix_duration().as_millis())
-            .map(Timestamp::from_millis)
-            .map_err(|_| CryptoError::Malformed)
-    };
     let not_after = at(&validity.not_after)?;
     if now < at(&validity.not_before)? || now > not_after || !signs_mail(certificate)? {
         return Err(CryptoError::VerificationFailed);
@@ -168,6 +164,13 @@ pub fn verify_smime_statement<T: Serialize + ?Sized>(
     }
 }
 
+/// The time a certificate or a signature names.
+pub(crate) fn at(time: &x509_cert::time::Time) -> Result<Timestamp, CryptoError> {
+    u64::try_from(time.to_unix_duration().as_millis())
+        .map(Timestamp::from_millis)
+        .map_err(|_| CryptoError::Malformed)
+}
+
 fn names(sid: &SignerIdentifier, certificate: &Certificate) -> bool {
     let tbs = &certificate.tbs_certificate;
     match sid {
@@ -182,19 +185,30 @@ fn names(sid: &SignerIdentifier, certificate: &Certificate) -> bool {
 
 /// A certificate that limits its key says so for signing and for mail (RFC 8551 §4.4).
 fn signs_mail(certificate: &Certificate) -> Result<bool, CryptoError> {
+    let signs = [KeyUsages::DigitalSignature, KeyUsages::NonRepudiation];
+    serves_mail(certificate, &signs)
+}
+
+/// Whether `certificate` lets its key be used for mail, and for one of `uses`. One that states no
+/// limit lets it be used for anything.
+pub(crate) fn serves_mail(
+    certificate: &Certificate,
+    uses: &[KeyUsages],
+) -> Result<bool, CryptoError> {
     let tbs = &certificate.tbs_certificate;
     let usage = tbs.get::<KeyUsage>().map_err(|_| CryptoError::Malformed)?;
     let extended = tbs
         .get::<ExtendedKeyUsage>()
         .map_err(|_| CryptoError::Malformed)?;
-    Ok(usage.is_none_or(|(_, usage)| {
-        usage.0.contains(KeyUsages::DigitalSignature) || usage.0.contains(KeyUsages::NonRepudiation)
-    }) && extended.is_none_or(|(_, extended)| {
-        extended
-            .0
-            .iter()
-            .any(|purpose| *purpose == EMAIL_PROTECTION || *purpose == ANY_USAGE)
-    }))
+    Ok(
+        usage.is_none_or(|(_, usage)| uses.iter().any(|one| usage.0.contains(*one)))
+            && extended.is_none_or(|(_, extended)| {
+                extended
+                    .0
+                    .iter()
+                    .any(|purpose| *purpose == EMAIL_PROTECTION || *purpose == ANY_USAGE)
+            }),
+    )
 }
 
 /// The bytes the signature covers: the signed attributes, once they are found to name this
@@ -254,23 +268,7 @@ fn algorithm(
     let refused = Err(CryptoError::UnsupportedAlgorithm);
     match key.algorithm.oid {
         RSA => {
-            #[derive(der::Sequence)]
-            struct Key<'a> {
-                modulus: der::asn1::UintRef<'a>,
-                exponent: der::asn1::UintRef<'a>,
-            }
-            let raw = key
-                .subject_public_key
-                .as_bytes()
-                .ok_or(CryptoError::Malformed)?;
-            let parsed = Key::from_der(raw).map_err(|_| CryptoError::Malformed)?;
-            let modulus = parsed.modulus.as_bytes();
-            let bits = modulus.len() * 8
-                - modulus
-                    .first()
-                    .map_or(0, |byte| byte.leading_zeros() as usize);
-            if bits < MIN_RSA_BITS
-                || parsed.exponent.as_bytes().is_empty()
+            if !large_enough(key)?
                 || !(declared == RSA.to_string()
                     || consistent(
                         "1.2.840.113549.1.1.11",
@@ -295,13 +293,7 @@ fn algorithm(
             ) {
                 return refused;
             }
-            let curve: ObjectIdentifier = key
-                .algorithm
-                .parameters
-                .as_ref()
-                .and_then(|parameters| parameters.decode_as().ok())
-                .ok_or(CryptoError::Malformed)?;
-            match (curve, digest) {
+            match (curve(key)?, digest) {
                 (P256, SHA_256) => Ok(algorithms::ECDSA_P256_SHA256),
                 (P256, SHA_384) => Ok(algorithms::ECDSA_P256_SHA384),
                 (P256, SHA_512) => Ok(algorithms::ECDSA_P256_SHA512),
@@ -318,6 +310,33 @@ fn algorithm(
         ED25519 if declared == ED25519.to_string() => Ok(algorithms::ED25519),
         _ => refused,
     }
+}
+
+/// Whether an RSA key has the smallest modulus accepted here.
+pub(crate) fn large_enough(key: &SubjectPublicKeyInfoOwned) -> Result<bool, CryptoError> {
+    #[derive(der::Sequence)]
+    struct Key<'a> {
+        modulus: der::asn1::UintRef<'a>,
+        exponent: der::asn1::UintRef<'a>,
+    }
+    let raw = key
+        .subject_public_key
+        .as_bytes()
+        .ok_or(CryptoError::Malformed)?;
+    let parsed = Key::from_der(raw).map_err(|_| CryptoError::Malformed)?;
+    let modulus = parsed.modulus.as_bytes();
+    let unused = modulus
+        .first()
+        .map_or(0, |byte| byte.leading_zeros() as usize);
+    Ok(modulus.len() * 8 - unused >= MIN_RSA_BITS && !parsed.exponent.as_bytes().is_empty())
+}
+/// The named curve of an EC key.
+pub(crate) fn curve(key: &SubjectPublicKeyInfoOwned) -> Result<ObjectIdentifier, CryptoError> {
+    key.algorithm
+        .parameters
+        .as_ref()
+        .and_then(|parameters| parameters.decode_as().ok())
+        .ok_or(CryptoError::Malformed)
 }
 
 /// `input` with every length definite and minimal and every string in one piece. Mail clients

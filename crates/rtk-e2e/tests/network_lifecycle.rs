@@ -546,7 +546,9 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         assert_eq!(result.response.status, status);
     }
     let root = fetch_inputs::signer(91, rtk_crypto::KeyClass::OrgRoot);
-    let provision = rtkd_core::endpoint::RemoteBrokerProvision { endpoint: format!("wss://{address}/v1/ws"), ca: pki.root.to_vec(), broker: keys.verifying_key(), anchor: serde_json::from_value(serde_json::json!({"org":rtk_types::OrgId::from_bytes([3;16]),"root":root.verifying_key(),"authorities":[],"namespace":null,"probationary":false})).unwrap(),addresses:vec!["127.0.0.1".parse().unwrap()] };
+    let provision = rtkd_core::endpoint::RemoteBrokerProvision { server_rotations: Vec::new(), endpoint: format!("wss://{address}/v1/ws"), ca: pki.root.to_vec(), broker: keys.verifying_key(), anchor: serde_json::from_value(serde_json::json!({"org":rtk_types::OrgId::from_bytes([3;16]),"root":root.verifying_key(),"authorities":[],"namespace":null,"probationary":false})).unwrap(),addresses:vec!["127.0.0.1".parse().unwrap()],
+behind_proxy: false,
+};
     std::fs::write(
         client_state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&provision).unwrap(),
@@ -577,11 +579,13 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
     );
 
     daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{address}/v1/ws"),
         ca: pki.root.to_vec(),
         broker: keys.verifying_key(),
         anchor: bootstrap.anchor,
         addresses: vec![address.ip()],
+        behind_proxy: false,
     });
     daemon.restart().await;
     support::completed(
@@ -655,7 +659,8 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
             ),
             Limits::default(),
             |notice| {
-                assert_eq!(notice.text(), "The host sees the fetch IP.");
+                assert!(notice.text().starts_with("The host sees the fetch IP."));
+                assert!(notice.text().contains("user-set"));
                 notices += 1;
                 Ok(notice.displayed())
             },
@@ -664,6 +669,49 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         .unwrap();
     assert_eq!(notices, 1);
     assert_eq!(result.protection, rtk_net::fetch::FetchProtection::UserSet);
+    // §25 A4: each card says how the directory was read, also where the relay was entered by hand.
+    for arguments in [
+        vec![
+            "enroll",
+            "--args",
+            r#"{"new_device":false,"principal":null,"display_name":"Relay reader","org":null}"#,
+        ],
+        vec![
+            "directory",
+            "list",
+            "--args",
+            r#"{"card":{"name":"Relay reader","description":"relay-listing"}}"#,
+        ],
+    ] {
+        let (status, reply) = daemon.cli(&arguments, None).await;
+        assert!(status.success(), "{arguments:?}: {reply}");
+    }
+    let mut listed = search.clone();
+    listed.query = "relay-listing".into();
+    let found = support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(
+        found.items[0].fetch_protection,
+        "enforced-conditional on the relay and the broker not colluding"
+    );
+    std::fs::write(
+        daemon.state.path().join("public-fetch.rce"),
+        rtk_codec::to_vec(&settings).unwrap(),
+    )
+    .unwrap();
+    let response = daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await;
+    assert!(matches!(
+        response.reply,
+        rtk_api::dto::Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            reason: Some(reason),
+            ..
+        } if reason == rtk_net::fetch::USER_SET_DISCLOSURE
+    ));
+    listed.direct_fetch_disclosed = true;
+    let found = support::completed(daemon.call::<rtk_api::ops::DirectorySearch>(&listed).await);
+    assert_eq!(found.items.len(), 1);
+    assert_eq!(found.items[0].fetch_protection, "user-set");
     for body in captured.lock().unwrap().iter() {
         for private in [
             b"private-query-marker".as_slice(),

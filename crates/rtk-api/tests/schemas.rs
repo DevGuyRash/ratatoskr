@@ -31,6 +31,33 @@ fn openapi_and_mcp_golden() {
 }
 
 #[test]
+fn recovery_reports_an_incomplete_spend_register() {
+    let spec = ops::SpaceRecover::spec();
+    let response = json!({"operation": "space.recover", "schema": spec.schema_id(), "reply": {
+        "status": "reported", "outcome": "secret-budget-unreachable", "result": null,
+        "proposal_id": null, "retry_after": null, "reason": null
+    }});
+    assert!(spec.allows(&Outcome::SecretBudgetUnreachable));
+    spec.validate_response(&serde_json::to_vec(&response).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn carried_secret_answers_preserve_source_and_policy_refusals() {
+    let spec = ops::SecurityAnswer::spec();
+    for outcome in [
+        Outcome::TargetBurned,
+        Outcome::BurnedBeforeDelivery,
+        Outcome::UnsupportedForRecipient,
+        Outcome::SecretUseDenied { reason: None },
+    ] {
+        let reply = ops::SecurityAnswer::response(Reply::refused(outcome).unwrap()).unwrap();
+        spec.validate_response(&serde_json::to_vec(&reply).unwrap())
+            .unwrap();
+    }
+}
+
+#[test]
 fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
     // PRD §6.6, §8.8 and §14.3: a source read/burn refusal must survive API encoding.
     for id in [
@@ -40,10 +67,11 @@ fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
         "summarize",
         "message.lineage",
         "budget.apply",
+        "request.submit",
     ] {
         let spec = rtk_api::operation(id).unwrap();
-        let outcomes = if id == "budget.apply" {
-            vec![Outcome::TargetBurned]
+        let outcomes = if id == "request.submit" {
+            vec![Outcome::TargetMismatch]
         } else {
             vec![
                 Outcome::TargetBurned,
@@ -77,17 +105,14 @@ fn every_operation_has_the_same_http_mcp_and_json_contract() {
         api["paths"].as_object().unwrap().len(),
         operations().len() + 1
     );
-    assert_eq!(tools.len() + 1, operations().len());
-    assert!(rtk_api::operation_for_tool("rehearse").is_err());
+    assert_eq!(tools.len(), operations().len());
     let mut names = BTreeSet::new();
     for spec in operations() {
-        if spec.id != rtk_api::OperationId::Rehearse {
-            let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
-            assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
-            assert!(names.insert(tool.name.clone()));
-            assert_eq!(tool.input_schema, spec.request_schema());
-            jsonschema::validator_for(&tool.input_schema).unwrap();
-        }
+        let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
+        assert_eq!(rtk_api::operation_for_tool(&tool.name).unwrap().id, spec.id);
+        assert!(names.insert(tool.name.clone()));
+        assert_eq!(tool.input_schema, spec.request_schema());
+        jsonschema::validator_for(&tool.input_schema).unwrap();
         let route = &api["paths"][spec.path()]["post"];
         assert_eq!(route["operationId"], spec.id.as_str());
         assert_eq!(route["x-rtk-json-capability"], json!(spec.schema_id()));
@@ -327,6 +352,31 @@ fn openapi_is_valid_against_the_official_31_document_schema() {
 mod corpus;
 
 #[test]
+fn an_unsigned_key_binding_survives_forwarding_without_evidence() {
+    let fixture: KeyBindRequest =
+        serde_json::from_value(corpus::requests().remove("key.bind").unwrap()).unwrap();
+    let statement = fixture.statement.decode().unwrap().statement;
+    let asked = json!({"statement":{"principal":statement.principal, "body":statement.body}});
+    let spec = ops::KeyBind::spec();
+    let schema = jsonschema::validator_for(&spec.request_schema()).unwrap();
+    assert!(schema.is_valid(&asked));
+    let request = spec
+        .decode_request(&serde_json::to_vec(&asked).unwrap())
+        .unwrap();
+    let args = request.arguments_json().unwrap();
+    let forwarded: Value = serde_json::from_slice(&args).unwrap();
+    assert!(forwarded.get("evidence").is_none());
+    assert!(schema.is_valid(&forwarded));
+    assert_eq!(spec.decode_request(&args).unwrap(), request);
+    let mut invalid = asked;
+    invalid["evidence"] = json!("");
+    assert!(
+        spec.decode_request(&serde_json::to_vec(&invalid).unwrap())
+            .is_err()
+    );
+}
+
+#[test]
 fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
     let fixtures = corpus::requests();
     let api = openapi();
@@ -340,15 +390,13 @@ fn independent_request_corpus_agrees_with_serde_http_and_mcp() {
         let envelope = serde_json::to_vec(&request).unwrap();
         assert_eq!(rtk_api::Request::from_json(&envelope).unwrap(), request);
         let canonical: Value = serde_json::from_slice(&request.arguments_json().unwrap()).unwrap();
-        if spec.id != rtk_api::OperationId::Rehearse {
-            let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
-            assert!(
-                jsonschema::validator_for(&tool.input_schema)
-                    .unwrap()
-                    .is_valid(&canonical),
-                "MCP {id}: {canonical}"
-            );
-        }
+        let tool = tools.iter().find(|t| t.name == spec.mcp_name()).unwrap();
+        assert!(
+            jsonschema::validator_for(&tool.input_schema)
+                .unwrap()
+                .is_valid(&canonical),
+            "MCP {id}: {canonical}"
+        );
         let mut http = api["paths"][spec.path()]["post"]["requestBody"]["content"]["application/json"]["schema"].clone();
         http["components"] = api["components"].clone();
         assert!(
@@ -464,6 +512,13 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
                 .unwrap();
         let mut value = corpus::responses().remove("evidence").unwrap();
         value["reply"]["result"]["manifest"]["results"] = json!([record]);
+        value["reply"]["result"]["manifest"]["cosignatures"] = json!([vec![7u8; 64]]);
+        let mut short = value.clone();
+        short["reply"]["result"]["manifest"]["cosignatures"] = json!([vec![7u8; 63]]);
+        assert!(
+            spec.validate_response(&serde_json::to_vec(&short).unwrap())
+                .is_err()
+        );
         value["reply"]["result"]["extension_runtimes"] = json!([{
             "capability":"extension.endpoint", "runtime":"wasmtime", "evidence":"unproven in this build"
         }]);
@@ -471,6 +526,7 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
             .unwrap();
         for validator in &validators {
             assert!(validator.is_valid(&value), "{:?}", run.kind);
+            assert!(!validator.is_valid(&short));
         }
         value["reply"]["result"]["manifest"]["results"][0]["run"]
             .as_object_mut()
@@ -497,6 +553,13 @@ fn compact_per_operation_schema_digests() {
     let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
         (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
     }).collect();
+    let expected: Value =
+        serde_json::from_str(include_str!("golden/operation-digests.json")).unwrap();
+    for (id, actual) in &rows {
+        if expected[*id] != *actual {
+            eprintln!("digest {id} {actual}");
+        }
+    }
     golden("operation-digests.json", &rows);
 }
 

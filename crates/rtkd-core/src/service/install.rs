@@ -24,8 +24,16 @@
 //! | 4. `Undo` written, receipt still the old one | nothing changed; whole copies | the receipt equals the one `Undo` names: it is given up, the old services start |
 //! | 5. receipt `Installing` | old and new files mixed; no service starts ([`Installation::for_service`](super::Installation::for_service)) | go back |
 //! | 6. receipt `Complete`, no service has served | the new version; it may have migrated a store | go back |
-//! | 7. a service has served | the new version, in use: going back would undo what others saw | the new version stays, `Undo` is given up |
+//! | 7. a service has served | the new version, in use: going back would undo what others saw | that service keeps the new version; one that has not served goes back by itself |
 //! | 8. `Undo` deleted | the new version; spare copies | as 2 |
+//!
+//! Each service has its own directory below the installed program, with a link to that and what else
+//! its version consists of, its own units, accounts and stores. So where some have served and others
+//! have not, those others alone go back, and stay at the version before until the next run.
+//!
+//! An upgrade is made by the program that is being installed, once the running one has checked its
+//! release ([`SystemInstaller::hand_over`]): only that knows the units, accounts and directories of
+//! its version. It lies beside the installed one until it is done, and finishes what was cut off.
 //!
 //! Whether a service has served is its own word, written before it acts for anyone
 //! ([`Installation::mark_serving`](super::Installation::mark_serving)), so a restart of the machine
@@ -45,12 +53,11 @@
 //! same accounts, seeds and stores. If a service of it served although another did not start, it
 //! stays installed, and the next run is an upgrade.
 use super::{
-    CONFIGURATION, CUSTODIAN_USER, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
-    custody_root,
+    CONFIGURATION, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
     installation::{
-        CONFORMANCE, CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE,
-        Receipt, cell_init, check_path, credential_file, executable, hex, operator_file,
-        read_receipt, read_root_owned, served, within,
+        CREDENTIALS, MAX_EXECUTABLE, MAX_FILE, OPERATOR, Progress, RECEIPT, RELEASE, Receipt,
+        administrates, check_path, credential_file, executable, hex, installer, operator_file,
+        person_file, read_receipt, read_root_owned, served, within,
     },
     manager,
 };
@@ -74,8 +81,14 @@ use super::GatewayRelease;
 pub struct SystemInstaller {
     /// `/` installs and starts; another root prepares an offline image and starts nothing.
     pub root: PathBuf,
+    /// Make the image of services that each run in a container of their own ([`super::container`]):
+    /// below another `root`, without a service manager's definitions and without any seed.
+    pub container: bool,
     /// The existing account that operates the services through their local APIs.
     pub operator: Option<String>,
+    /// The person's own account, where their agents run under the operator's (§12.9 CC-2). The
+    /// operator's own name takes one back.
+    pub person: Option<String>,
     /// The `rtkd` to install, and the release record (`ReleaseRecord`) of its exact bytes. Both are
     /// left out to keep the installed one.
     pub executable: Option<PathBuf>,
@@ -98,6 +111,9 @@ pub struct SystemInstaller {
     pub networks: BTreeMap<Service, PathBuf>,
     /// A service's remote broker and its pinned trust (`RemoteBrokerProvision`).
     pub brokers: BTreeMap<Service, PathBuf>,
+    /// The directory in which a service was paired with a custodian on another machine. An empty
+    /// one gives the service its own custodian back.
+    pub remote_custodians: BTreeMap<Service, PathBuf>,
     /// The key-transparency log a service's remote broker hosts (`KtTrust`). Without it a service
     /// believes only the log it makes for itself, and can be introduced to nobody there.
     pub kt_trust: BTreeMap<Service, PathBuf>,
@@ -110,8 +126,11 @@ pub struct SystemInstaller {
 
 /// A file to put in place, by absolute path.
 struct Put {
-    bytes: Vec<u8>,
+    /// What to write there. Without it the file is a link to the installed program.
+    bytes: Option<Vec<u8>>,
     mode: u32,
+    /// The one service it is for.
+    service: Option<Service>,
 }
 
 fn privilege(root: &Path) -> Result<()> {
@@ -186,6 +205,21 @@ pub(super) fn replace(path: &Path, bytes: &[u8], mode: u32, owner: u32) -> Resul
     Ok(())
 }
 
+/// Make `path` a link to the installed program: a crash leaves the old file or the new one.
+fn link_program(root: &Path, path: &Path) -> Result<()> {
+    let path = within(root, path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::malformed("install file parent"))?;
+    mkdir(parent, 0o755)?;
+    let next = parent.join(".rtkd-install-link");
+    remove(&next)?;
+    fs::hard_link(within(root, &executable()), &next)?;
+    fs::rename(&next, &path)?;
+    rtk_crypto::private_fs::sync_directory(parent)?;
+    Ok(())
+}
+
 pub(super) fn remove(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
@@ -225,6 +259,34 @@ fn operator_account(root: &Path, name: &str) -> Result<u32> {
     }
 }
 
+/// The person's own account, which the agents under `operator` must not reach.
+fn person_account(root: &Path, person: &str, operator: &str) -> Result<u32> {
+    let uid = operator_account(root, person)?;
+    if person.starts_with("rtk-") {
+        return Err(Error::denied("a service identity is nobody's own account"));
+    }
+    if root == Path::new("/")
+        && let Some(group) = administrates(operator)?
+    {
+        return Err(Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!(
+                "the operator account {operator} belongs to the group {group}, so the agents under it could take over any other account of this computer: take it out of that group first"
+            ),
+        });
+    }
+    Ok(uid)
+}
+
+/// The person's account in an installation that is put back.
+fn person_of(root: &Path, receipt: &Receipt) -> Result<Option<u32>> {
+    receipt
+        .person
+        .as_deref()
+        .map(|person| operator_account(root, person))
+        .transpose()
+}
+
 /// Bytes the administrator named, from a source only read, never trusted for its location.
 fn source(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let file = fs::File::open(path)?;
@@ -254,6 +316,7 @@ fn configured(path: &Path) -> bool {
             "kt-trust-",
             "partner-orgs-",
             "backup-key-",
+            "remote-custodian-",
         ]
         .iter()
         .any(|kind| {
@@ -290,8 +353,17 @@ impl SystemInstaller {
             }
         };
         let digest = rtk_crypto::sha256(&binary);
-        let mut put = |path: PathBuf, bytes: Vec<u8>, mode: u32| {
-            files.insert(path, Put { bytes, mode });
+        let mut put_for = |service: Option<Service>, path: PathBuf, bytes: Vec<u8>| {
+            let mode = mode(&path);
+            let bytes = Some(bytes);
+            files.insert(
+                path,
+                Put {
+                    bytes,
+                    mode,
+                    service,
+                },
+            );
         };
         let held = |path: &Path| -> Result<Option<Vec<u8>>> {
             if old.is_none_or(|old| !old.files.contains_key(path)) {
@@ -319,7 +391,7 @@ impl SystemInstaller {
                         "the release signers, log, downgrade rule or pinned trust do not allow this executable",
                     )
                 })?;
-                put(RELEASE.into(), bytes, 0o644);
+                put_for(None, RELEASE.into(), bytes);
             }
             None => {
                 if !channel.has_trusted(trust).map_err(|error| {
@@ -336,23 +408,24 @@ impl SystemInstaller {
                     ));
                 }
                 if let Some(bytes) = held(Path::new(RELEASE))? {
-                    put(RELEASE.into(), bytes, 0o644);
+                    put_for(None, RELEASE.into(), bytes);
                 }
             }
         }
-        put(executable(), binary, 0o755);
-        put(
+        put_for(None, executable(), binary);
+        put_for(
+            None,
             Service::Endpoint.configured("release-history", "rce"),
             super::release_history(channel)?,
-            0o644,
         );
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
+        let construction = Receipt::construction(self.container);
         let covers = |bytes: &[u8]| -> Result<ConformanceRecord> {
             let record: ConformanceRecord = decoded(bytes)?;
             record
-                .check(super::CONSTRUCTION, digest, &signers)
+                .check(construction, digest, &signers)
                 .map_err(|_| {
                     Error::refused(
                         Outcome::SignatureInvalid,
@@ -367,19 +440,34 @@ impl SystemInstaller {
                 let bytes = source(path, MAX_FILE)?;
                 Some((covers(&bytes)?, bytes))
             }
+            // One service may be at the version before; whichever has this build has its record.
             None => {
-                held(Path::new(CONFORMANCE))?.and_then(|bytes| Some((covers(&bytes).ok()?, bytes)))
+                let mut found = None;
+                for service in services {
+                    if let Some(bytes) = held(&service.conformance())?
+                        && let Ok(record) = covers(&bytes)
+                    {
+                        found = Some((record, bytes));
+                    }
+                }
+                found
             }
         };
-        let init = match &self.cell_init {
-            Some(path) => Some(source(path, MAX_EXECUTABLE)?),
-            None => held(&cell_init())?,
-        };
-        let init = init.filter(|bytes| {
+        let named = |bytes: &Vec<u8>| {
             conformance.as_ref().is_some_and(|(record, _)| {
                 record.conformance.cell_init == Some(rtk_crypto::sha256(bytes))
             })
-        });
+        };
+        let init = match &self.cell_init {
+            Some(path) => Some(source(path, MAX_EXECUTABLE)?).filter(named),
+            None => {
+                let mut found = None;
+                for service in services {
+                    found = held(&service.cell_init())?.filter(named).or(found);
+                }
+                found
+            }
+        };
         if self.cell_init.is_some() && init.is_none() {
             return Err(Error::refused(
                 Outcome::SignatureInvalid,
@@ -387,14 +475,18 @@ impl SystemInstaller {
             ));
         }
         let cells = init.is_some();
-        if let Some(bytes) = init {
-            put(cell_init(), bytes, 0o755);
-        }
-        match conformance {
-            Some((_, bytes)) => put(CONFORMANCE.into(), bytes, 0o644),
-            None => eprintln!(
+        if conformance.is_none() {
+            eprintln!(
                 "rtkd: no conformance record covers this build, so do not count the keys as separated from the operator's agents: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
-            ),
+            );
+        }
+        for service in services {
+            if let Some(bytes) = &init {
+                put_for(Some(*service), service.cell_init(), bytes.clone());
+            }
+            if let Some((_, bytes)) = &conformance {
+                put_for(Some(*service), service.conformance(), bytes.clone());
+            }
         }
         let image = match &self.agent_image {
             Some(_) if !cfg!(target_os = "macos") => {
@@ -405,7 +497,7 @@ impl SystemInstaller {
         };
         let launcher = image.is_some() || cfg!(target_os = "freebsd");
         if let Some(bytes) = image {
-            put(super::agent_image(), bytes, 0o644);
+            put_for(None, super::agent_image(), bytes);
         }
         if services.contains(&Service::Gateway) {
             let program = super::gateway_program();
@@ -442,8 +534,8 @@ impl SystemInstaller {
                 };
                 (keep(&program)?, keep(&record)?)
             };
-            put(program, binary, 0o755);
-            put(record, proof, 0o644);
+            put_for(Some(Service::Gateway), program, binary);
+            put_for(Some(Service::Gateway), record, proof);
         }
         for (platform, path) in &self.bridges {
             let bytes = source(path, MAX_FILE)?;
@@ -454,31 +546,35 @@ impl SystemInstaller {
                 std::str::from_utf8(&bytes)
                     .map_err(|_| Error::malformed("bridge configuration"))?,
             )?;
-            put(
-                Service::Bridge(*platform).configured("bridge", "toml"),
-                bytes,
-                0o644,
-            );
+            let service = Service::Bridge(*platform);
+            put_for(Some(service), service.configured("bridge", "toml"), bytes);
         }
         for (service, path) in &self.networks {
             let bytes = source(path, MAX_FILE)?;
             crate::custody::decode_network_provision(&bytes)?;
-            put(service.configured("network", "rce"), bytes, 0o644);
+            put_for(Some(*service), service.configured("network", "rce"), bytes);
         }
         let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
-            let bytes = source(path, MAX_FILE)?;
-            crate::endpoint::decode_remote_provision(&bytes)?;
+            let (bytes, log) = super::given_broker(
+                source(path, MAX_FILE)?,
+                *service,
+                self.kt_trust.contains_key(service),
+                held,
+            )?;
+            if let Some(log) = log {
+                put_for(Some(*service), service.configured("kt-trust", "rce"), log);
+            }
             if self.partner_orgs.contains_key(service) {
                 anchors.insert(*service, bytes.clone());
             }
-            put(service.configured("broker", "rce"), bytes, 0o644);
+            put_for(Some(*service), service.configured("broker", "rce"), bytes);
         }
         for (service, path) in &self.kt_trust {
             let bytes = source(path, MAX_FILE)?;
             crate::decode_trust_bundle(&bytes)
                 .map_err(|outcome| Error::refused(outcome, "key-transparency trust"))?;
-            put(service.configured("kt-trust", "rce"), bytes, 0o644);
+            put_for(Some(*service), service.configured("kt-trust", "rce"), bytes);
         }
         for (service, path) in &self.partner_orgs {
             let bytes = source(path, MAX_FILE)?;
@@ -488,14 +584,27 @@ impl SystemInstaller {
             };
             let previous = held(&service.configured("partner-orgs", "rce"))?;
             crate::partners::check_service(broker.as_deref(), &bytes, previous.as_deref())?;
-            put(service.configured("partner-orgs", "rce"), bytes, 0o644);
+            put_for(
+                Some(*service),
+                service.configured("partner-orgs", "rce"),
+                bytes,
+            );
+        }
+        for (service, directory) in &self.remote_custodians {
+            // Its seed is there: a service has to stand before it is paired with another machine.
+            let seed = held_seed(root, *service)?;
+            put_for(
+                Some(*service),
+                service.configured(super::elsewhere::KIND, "rce"),
+                super::elsewhere::given(*service, directory, &seed)?,
+            );
         }
         for (service, path) in &self.backup_keys {
             let bytes = source(path, MAX_FILE)?;
-            put(
+            put_for(
+                Some(*service),
                 service.configured("backup-key", "rce"),
                 super::given_backup_key(&bytes)?,
-                0o644,
             );
         }
         let generated = SystemInstall::native(&SystemInstallRequest {
@@ -506,9 +615,22 @@ impl SystemInstaller {
             operator: operator.to_owned(),
         })?;
         for file in generated.files {
+            // An image has no service manager, only accounts.
+            if self.container && file.relative_path.starts_with("systemd") {
+                continue;
+            }
             let path = Path::new(manager::DEFINITIONS).join(file.relative_path);
-            let mode = mode(&path);
-            put(path, file.text.into_bytes(), mode);
+            put_for(file.service, path, file.text.into_bytes());
+        }
+        for service in services {
+            files.insert(
+                service.program(),
+                Put {
+                    bytes: None,
+                    mode: 0o755,
+                    service: Some(*service),
+                },
+            );
         }
         Ok(files)
     }
@@ -517,8 +639,31 @@ impl SystemInstaller {
     pub fn apply(&self) -> Result<()> {
         let root = self.root.as_path();
         privilege(root)?;
-        let _lock = lock(root)?;
+        if self.container {
+            #[cfg(target_os = "linux")]
+            super::container::check_image(root)?;
+            #[cfg(not(target_os = "linux"))]
+            return Err(Error::absent("container images hold Linux"));
+        }
+        let lock = lock(root)?;
+        // An image can be another machine's, whose program does not run here. Settling an earlier
+        // run may delete the file this program runs from, so it is read first.
+        let live = root == Path::new("/");
+        let running = if live {
+            let program = fs::File::open(crate::process::program()?)?;
+            Some(crate::process::file_digest(program)?)
+        } else {
+            None
+        };
         let mut old = read_receipt(root)?;
+        if old
+            .as_ref()
+            .is_some_and(|old| old.container != self.container)
+        {
+            return Err(Error::denied(
+                "an installation stays what it is: an image is made with --container each time, and nothing else is",
+            ));
+        }
         if old
             .as_ref()
             .is_some_and(|old| old.progress == Progress::Removing)
@@ -531,6 +676,11 @@ impl SystemInstaller {
             eprintln!("rtkd: an earlier upgrade was cut off; settling that first");
             settle(root)?;
             old = read_receipt(root)?;
+        }
+        if let Some(receipt) = &mut old
+            && !receipt.removing.is_empty()
+        {
+            finish_removing(root, receipt)?;
         }
         let (mut channel, trust) =
             self.channel(old.is_none(), self.release_trust.as_deref(), "")?;
@@ -545,6 +695,20 @@ impl SystemInstaller {
             ));
         }
         let operator_uid = operator_account(root, &operator)?;
+        let person = self
+            .person
+            .clone()
+            .or_else(|| old.as_ref().and_then(|old| old.person.clone()))
+            .filter(|person| *person != operator);
+        if self.container && person.is_some() {
+            return Err(Error::absent(
+                "a separate person account requires a system install outside a container",
+            ));
+        }
+        let person_uid = person
+            .as_deref()
+            .map(|person| person_account(root, person, &operator))
+            .transpose()?;
         let known = match &old {
             Some(old) => old.services()?,
             None => BTreeSet::new(),
@@ -566,6 +730,7 @@ impl SystemInstaller {
             .chain(self.kt_trust.keys())
             .chain(self.partner_orgs.keys())
             .chain(self.backup_keys.keys())
+            .chain(self.remote_custodians.keys())
             .any(|service| !services.contains(service))
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
@@ -585,12 +750,50 @@ impl SystemInstaller {
         let signers = channel.signers().map_err(|error| {
             Error::refused(rtk_types::HasOutcome::outcome(&error), "release signers")
         })?;
+        let program = plan
+            .get(&executable())
+            .and_then(|put| put.bytes.as_ref())
+            .ok_or_else(|| Error::malformed("installed executable"))?;
+        let digest = rtk_crypto::sha256(program);
+        if running.is_some_and(|running| running != digest) {
+            drop(channel);
+            return hand_over(root, program, digest, lock);
+        }
+        #[cfg(target_os = "macos")]
+        let plan = {
+            // The program that runs is the accepted one, so what it carries is too.
+            let mut plan = plan;
+            for &service in &services {
+                for (name, bytes) in super::app_sandbox::starters(service)? {
+                    plan.insert(
+                        service.directory().join(name),
+                        Put {
+                            bytes: Some(bytes.to_vec()),
+                            mode: 0o755,
+                            service: Some(service),
+                        },
+                    );
+                }
+            }
+            plan
+        };
         let mut receipt = Receipt::new(operator, signers);
+        receipt.container = self.container;
+        receipt.person = person;
         receipt.services = services.iter().map(|service| service.name()).collect();
+        for service in &services {
+            let owned = receipt.owned.entry(service.name()).or_default();
+            owned
+                .accounts
+                .extend(accounts(*service).map(|(account, _)| account));
+        }
         for (path, put) in &plan {
-            receipt
-                .files
-                .insert(path.clone(), hex(rtk_crypto::sha256(&put.bytes)));
+            let digest = put.bytes.as_ref().map_or(digest, |b| rtk_crypto::sha256(b));
+            receipt.files.insert(path.clone(), hex(digest));
+            if let Some(service) = put.service {
+                let owned = receipt.owned.entry(service.name()).or_default();
+                owned.files.insert(path.clone());
+            }
         }
         if let Some(old) = &old {
             // Attempts that were cut off add up: any of them may have left its bytes at a path.
@@ -603,15 +806,25 @@ impl SystemInstaller {
                     .insert(digest.clone());
                 if configured(path) && !receipt.files.contains_key(path) {
                     receipt.files.insert(path.clone(), digest.clone());
+                    for (service, had) in &old.owned {
+                        if had.files.contains(path) {
+                            let owned = receipt.owned.entry(service.clone()).or_default();
+                            owned.files.insert(path.clone());
+                        }
+                    }
                 }
             }
+            for (service, had) in &old.owned {
+                let owned = receipt.owned.entry(service.clone()).or_default();
+                owned.accounts.extend(had.accounts.iter().cloned());
+            }
         }
-        self.check_conflicts(&known, &services, &receipt, old.as_ref())?;
+        self.check_conflicts(&services, &receipt, old.as_ref())?;
 
-        let live = root == Path::new("/");
         let upgrade = old
             .as_ref()
-            .filter(|old| old.progress == Progress::Complete);
+            // An image that cannot be made is not made: the one before it is whole, and holds no store.
+            .filter(|old| old.progress == Progress::Complete && !self.container);
         if let Some(old) = upgrade
             && let Err(error) = prepare(root, old, &known)
         {
@@ -632,7 +845,7 @@ impl SystemInstaller {
         };
         let applied = write_receipt(root, &receipt)
             .and_then(|()| point("install.receipt_written"))
-            .and_then(|()| self.put_in_place(&plan, &receipt, &services, operator_uid))
+            .and_then(|()| self.put_in_place(&plan, &receipt, &services, operator_uid, person_uid))
             .and_then(|()| {
                 receipt.progress = Progress::Complete;
                 receipt.previous = BTreeMap::new();
@@ -657,7 +870,8 @@ impl SystemInstaller {
         if upgrade.is_none() {
             // Once a service of a first installation served, there is something to keep: it stays
             // installed, and the next run is an upgrade that saves it.
-            if receipt.progress != Progress::Complete || !served(root, &services, &receipt.attempt)
+            if receipt.progress != Progress::Complete
+                || served(root, &services, &receipt.attempt).is_empty()
             {
                 if live {
                     manager::halt(root, &services);
@@ -668,15 +882,24 @@ impl SystemInstaller {
             return Err(error);
         }
         eprintln!("rtkd: the upgrade failed ({error})");
-        Err(Error::refused(
+        Err(Error::Explained {
             outcome,
-            match settle(root)? {
-                Settled::Back => "the upgrade failed; the previous version is installed again",
+            reason: match settle(root)? {
+                Settled::Back => {
+                    "the upgrade failed; the previous version is installed again".into()
+                }
                 Settled::Kept => {
-                    "the new version is installed; a service of it did not start, and the previous version cannot be put back once another served"
+                    "the new version is installed and every service of it began to serve, so the previous version is not put back; look at the services that do not run now".into()
+                }
+                Settled::Apart(back) => {
+                    let names: Vec<String> = back.iter().map(|service| service.name()).collect();
+                    format!(
+                        "the new version is installed, but not for {}: what did not start with it runs the previous version again, with its data as it was, or is not there if this run was to add it. The next run of the installer tries again",
+                        names.join(", ")
+                    )
                 }
             },
-        ))
+        })
     }
 
     /// The release channel this installation pinned, or the one this first run pins (§7.8), and the
@@ -723,28 +946,23 @@ impl SystemInstaller {
     /// must not delete what it did not create, and an edited file is the administrator's.
     fn check_conflicts(
         &self,
-        known: &BTreeSet<Service>,
         services: &BTreeSet<Service>,
         receipt: &Receipt,
         old: Option<&Receipt>,
     ) -> Result<()> {
         let root = self.root.as_path();
-        let mut new: Vec<(String, PathBuf)> = services
-            .difference(known)
-            .map(|service| (service.user(), service.state()))
-            .collect();
-        if services.contains(&Service::Gateway) && !known.contains(&Service::Gateway) {
-            new.push((
-                Service::Gateway.custody_account().into(),
-                Service::Gateway.custody_root(),
-            ));
-        }
-        if old.is_none() {
-            new.push((CUSTODIAN_USER.into(), custody_root()));
-        }
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        for service in services.difference(known) {
-            manager::check_new_service(*service)?;
+        let mut new = Vec::new();
+        for service in services {
+            let had = old.and_then(|old| old.owned.get(&service.name()));
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+            if had.is_none() {
+                manager::check_new_service(*service)?;
+            }
+            new.extend(
+                accounts(*service)
+                    .into_iter()
+                    .filter(|(account, _)| had.is_none_or(|had| !had.accounts.contains(account))),
+            );
         }
         for (user, state) in new {
             #[cfg(any(target_os = "macos", target_os = "freebsd"))]
@@ -789,10 +1007,16 @@ impl SystemInstaller {
         receipt: &Receipt,
         services: &BTreeSet<Service>,
         operator: u32,
+        person: Option<u32>,
     ) -> Result<()> {
         let root = self.root.as_path();
         for (path, put) in plan {
-            replace(&within(root, path), &put.bytes, put.mode, 0)?;
+            if let Some(bytes) = &put.bytes {
+                replace(&within(root, path), bytes, put.mode, 0)?;
+            }
+        }
+        for (path, _) in plan.iter().filter(|(_, put)| put.bytes.is_none()) {
+            link_program(root, path)?;
         }
         for path in receipt.previous.keys() {
             if !receipt.files.contains_key(path) {
@@ -803,10 +1027,74 @@ impl SystemInstaller {
             Error::refused(Outcome::Failed, "installation interrupted after its files")
         })?;
         manager::prepare_accounts(root, services)?;
-        credentials(root, services, operator)?;
+        #[cfg(target_os = "macos")]
+        for &service in services {
+            super::app_sandbox::prepare(service)?;
+        }
+        if self.container {
+            #[cfg(target_os = "linux")]
+            super::container::leave_unnamed(root)?;
+            // Whoever has the image must not have the seeds: each start makes its own once.
+            return Ok(());
+        }
+        credentials(root, services, operator, person)?;
         manager::reload(root)?;
         manager::enable(root, services)
     }
+}
+
+/// The accounts of `service` and its custodian, each with its private directory.
+pub(super) fn accounts(service: Service) -> [(String, PathBuf); 2] {
+    [
+        (service.user(), service.state()),
+        (service.custody_account(), service.custody_root()),
+    ]
+}
+
+/// Let the program that is to be installed, whose release was accepted as `digest`, do this run with
+/// the same arguments. It checks everything again, from root's own copy of it.
+fn hand_over(root: &Path, program: &[u8], digest: [u8; 32], held: fs::File) -> Result<()> {
+    use std::io::BufRead;
+    let path = within(root, &installer());
+    replace(&path, program, 0o755, 0)?;
+    drop(held);
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Process,
+        "the program that is to be installed goes on with the installation"
+    );
+    let ran = std::process::Command::new(&path)
+        .args(std::env::args_os().skip(1))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            // Its last line is what this run ends with; the rest is for whoever watches.
+            let mut last = String::new();
+            for line in std::io::BufReader::new(child.stderr.take().expect("piped")).lines() {
+                if !last.is_empty() {
+                    eprintln!("{last}");
+                }
+                last = line?;
+            }
+            Ok((child.wait()?, last))
+        });
+    // Until an upgrade is settled that program is the one to settle it.
+    if let Ok(_lock) = lock(root)
+        && undo(root)?.is_none()
+    {
+        remove(&path)?;
+        if read_receipt(root)?.is_none() {
+            let _ = fs::remove_dir(within(root, Path::new(PREFIX)));
+        }
+    }
+    let (status, last) = ran?;
+    super::handed_back(status, &last, || {
+        Ok(read_receipt(root)?.is_some_and(|receipt| {
+            receipt.progress == Progress::Complete
+                && receipt.files.get(&executable()) == Some(&hex(digest))
+        }))
+    })
 }
 
 /// The way back from an upgrade, on disk while there is one.
@@ -834,6 +1122,8 @@ fn undo(root: &Path) -> Result<Option<Undo>> {
 /// Delete [`Undo`], and only then what it would have gone back to.
 fn give_up_undo(root: &Path) -> Result<()> {
     remove(&undo_path(root))?;
+    // Nothing is left for it to finish. It may be the program that runs now, whose file can go too.
+    remove(&within(root, &installer()))?;
     rtk_crypto::private_fs::sync_directory(within(root, Path::new(STATE)))?;
     rtk_env::failpoint!("install.undo_given_up")
         .map_err(|_| Error::refused(Outcome::Failed, "installation interrupted at its end"))?;
@@ -865,11 +1155,13 @@ fn prepare(root: &Path, old: &Receipt, services: &BTreeSet<Service>) -> Result<(
 enum Settled {
     /// The one before it, whole.
     Back,
-    /// The new one, because it served.
+    /// The new one, because every service of it served.
     Kept,
+    /// The new one, but for these services, which never served with it.
+    Apart(BTreeSet<Service>),
 }
 
-/// Bring an upgrade that did not finish to one of its two ends (see the tables above).
+/// Bring an upgrade that did not finish to one of its ends (see the tables above).
 fn settle(root: &Path) -> Result<Settled> {
     let live = root == Path::new("/");
     let undo = undo(root)?.ok_or_else(|| Error::malformed("no unfinished upgrade"))?;
@@ -883,31 +1175,81 @@ fn settle(root: &Path) -> Result<Settled> {
         }
         return Ok(Settled::Back);
     }
-    let kept =
-        || current.progress == Progress::Complete && served(root, &services, &current.attempt);
-    if kept() {
-        give_up_undo(root)?;
-        return Ok(Settled::Kept);
-    }
-    if live {
+    let whole = |stay: &BTreeSet<Service>| {
+        current.progress == Progress::Complete && stay.len() == services.len()
+    };
+    let mut stay = served(root, &services, &current.attempt);
+    if live && !whole(&stay) {
         // One that is just starting may serve until it is stopped.
         manager::stop(root, &services)?;
-        if kept() {
+        stay = served(root, &services, &current.attempt);
+        if whole(&stay) {
             give_up_undo(root)?;
             manager::start(root, &services)?;
             return Ok(Settled::Kept);
         }
     }
-    eprintln!("rtkd: putting the previous version back");
-    go_back(root, &current, &undo.old)?;
-    Ok(Settled::Back)
+    if whole(&stay) {
+        give_up_undo(root)?;
+        return Ok(Settled::Kept);
+    }
+    let back: BTreeSet<Service> = services.difference(&stay).copied().collect();
+    go_back(root, &current, &undo.old, &back)?;
+    if stay.is_empty() {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Process,
+            "no service of the new version served; the previous version is installed again"
+        );
+        return Ok(Settled::Back);
+    }
+    rtk_env::log::note!(
+        Warn,
+        rtk_env::log::Step::Process,
+        "services that never served with the new version are at the previous one again",
+        count = back.len()
+    );
+    Ok(Settled::Apart(back))
 }
 
-/// Put `old` back in place of `failed`, whose services are stopped and never served.
-fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
+/// What the installation is once `back`, the services of `failed` that never served, are as `old`
+/// had them. With none left that served, that is `old` itself.
+fn without(failed: &Receipt, old: &Receipt, back: &BTreeSet<Service>) -> Result<Receipt> {
+    if failed.services()?.is_subset(back) {
+        return Ok(old.clone());
+    }
+    let mut kept = failed.clone();
+    kept.progress = Progress::Complete;
+    kept.previous = BTreeMap::new();
+    for service in back {
+        kept.forget(*service);
+        let name = service.name();
+        if !old.services.contains(&name) {
+            continue;
+        }
+        for path in old.files_of(*service) {
+            if let Some(digest) = old.files.get(&path) {
+                kept.files.insert(path, digest.clone());
+            }
+        }
+        if let Some(owned) = old.owned.get(&name) {
+            kept.owned.insert(name.clone(), owned.clone());
+        }
+        kept.services.insert(name);
+    }
+    Ok(kept)
+}
+
+/// Put what `old` had for the services `back` in place of what `failed` has for them. They are
+/// stopped and never served. When no service of `failed` did, all of `old` comes back.
+fn go_back(root: &Path, failed: &Receipt, old: &Receipt, back: &BTreeSet<Service>) -> Result<()> {
     let live = root == Path::new("/");
-    let services = failed.services()?;
-    let kept = old.services()?;
+    let end = without(failed, old, back)?;
+    let whole = end == *old;
+    eprintln!(
+        "rtkd: putting the previous version back{}",
+        if whole { "" } else { " for what did not start" }
+    );
     let mut going = failed.clone();
     going.progress = Progress::Installing;
     for (path, digest) in &old.files {
@@ -924,39 +1266,75 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
             .map_err(|_| Error::refused(Outcome::Failed, "going back was interrupted"))
     };
     point("install.going_back")?;
-    let added: BTreeSet<_> = services.difference(&kept).copied().collect();
+    let kept = end.services()?;
+    let added: BTreeSet<_> = back.difference(&kept).copied().collect();
+    let returning: BTreeSet<_> = back.intersection(&kept).copied().collect();
     if !added.is_empty() {
         let _ = manager::disable(root, &added);
     }
     for path in failed.files.keys() {
-        if !old.files.contains_key(path) {
+        if !end.files.contains_key(path) {
             remove(&within(root, path))?;
         }
     }
-    for path in old.files.keys().filter(|path| **path != executable()) {
-        match read_root_owned(&saved_file(root, path), MAX_EXECUTABLE) {
-            Ok(bytes) => replace(&within(root, path), &bytes, mode(path), 0)?,
-            // It was missing before the upgrade too.
-            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+    let own: BTreeSet<PathBuf> = returning
+        .iter()
+        .flat_map(|service| old.files_of(*service))
+        .collect();
+    let restored = || {
+        old.files
+            .iter()
+            .filter(|(path, _)| whole || own.contains(*path))
+    };
+    for (path, _) in restored() {
+        let target = within(root, path);
+        let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        if path.starts_with(PREFIX) {
+            match fs::rename(beside(root, path), &target) {
+                // It was missing before the upgrade too, or is back already.
+                Err(e) if missing(&e) => {}
+                renamed => {
+                    renamed?;
+                    // On the disk before anything says that the previous version is back: `/opt`
+                    // may be a file system of its own.
+                    sync_parent(&target)?;
+                }
+            }
+            continue;
+        }
+        match read_root_owned(&saved_file(root, path), MAX_FILE) {
+            Ok(bytes) => replace(&target, &bytes, mode(path), 0)?,
+            Err(Error::Io(e)) if missing(&e) => {}
             Err(e) => return Err(e),
         }
     }
-    match fs::rename(previous(root), within(root, &executable())) {
-        // It was missing before the upgrade too, or is back already.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        renamed => renamed?,
-    }
-    // On the disk before anything says that the previous version is back: `/opt` may be a file
-    // system of its own.
-    rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
     point("install.files_back")?;
-    restore_state(root, &kept)?;
-    credentials(root, &kept, operator_account(root, &old.operator)?)?;
+    restore_state(root, &returning)?;
+    credentials(
+        root,
+        &kept,
+        operator_account(root, &end.operator)?,
+        person_of(root, &end)?,
+    )?;
     manager::reload(root)?;
     for service in &added {
-        remove_service(root, *service)?;
+        remove_service(root, failed, *service)?;
+        let _ = fs::remove_dir(within(root, &service.directory()));
     }
-    for (path, digest) in &old.files {
+    for service in &returning {
+        // Accounts that only the new version has.
+        let of = |receipt: &Receipt| {
+            receipt
+                .owned
+                .get(&service.name())
+                .map(|owned| owned.accounts.clone())
+                .unwrap_or_default()
+        };
+        for account in of(failed).difference(&of(old)) {
+            remove_account(root, account)?;
+        }
+    }
+    for (path, digest) in restored() {
         match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
             Ok(bytes) if hex(rtk_crypto::sha256(&bytes)) != *digest => {
                 return Err(Error::denied(
@@ -968,7 +1346,7 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
         }
     }
     point("install.stores_back")?;
-    write_receipt(root, old)?;
+    write_receipt(root, &end)?;
     point("install.old_receipt")?;
     give_up_undo(root)?;
     if live {
@@ -977,8 +1355,32 @@ fn go_back(root: &Path, failed: &Receipt, old: &Receipt) -> Result<()> {
     Ok(())
 }
 
-fn previous(root: &Path) -> PathBuf {
-    within(root, &super::installation::previous())
+/// Where a file below [`PREFIX`] is kept beside itself, as a link, while an upgrade can go back.
+fn beside(root: &Path, path: &Path) -> PathBuf {
+    let mut name = within(root, path).into_os_string();
+    name.push(PREVIOUS);
+    name.into()
+}
+const PREVIOUS: &str = ".previous";
+
+/// Delete what [`beside`] kept, of whatever version it was.
+fn forget_beside(root: &Path) -> Result<()> {
+    let prefix = within(root, Path::new(PREFIX));
+    let mut directories = vec![prefix.clone()];
+    directories.extend(Service::all().map(|service| within(root, &service.directory())));
+    for directory in directories {
+        let entries = match fs::read_dir(&directory) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            entries => entries?,
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with(PREVIOUS) {
+                remove(&entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where the services' stores are kept while an upgrade can still go back.
@@ -998,17 +1400,16 @@ fn forget(root: &Path) -> Result<()> {
             "an unfinished upgrade still needs what was saved",
         ));
     }
-    remove(&previous(root))?;
+    forget_beside(root)?;
     remove_tree(&within(root, &Path::new(STATE).join("files")))?;
     remove_tree(&saved_state(root))
 }
 
 fn mode(path: &Path) -> u32 {
-    if path == executable()
-        || path == cell_init()
-        || path == super::gateway_program()
-        || cfg!(target_os = "freebsd") && path.starts_with(manager::DEFINITIONS)
-    {
+    let program = path.starts_with(PREFIX)
+        && *path != super::agent_image()
+        && path.extension().is_none_or(|extension| extension != "rce");
+    if program || cfg!(target_os = "freebsd") && path.starts_with("/usr/local/etc/rc.d") {
         0o755
     } else {
         0o644
@@ -1063,9 +1464,7 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
             }
             renamed => {
                 renamed?;
-                if let Some(parent) = state.parent() {
-                    rtk_crypto::private_fs::sync_directory(parent)?;
-                }
+                sync_parent(&state)?;
             }
         }
     }
@@ -1073,7 +1472,14 @@ fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
 }
 
 /// The operator's credential for each service, readable by that account alone.
-fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Result<()> {
+/// The one for the person's account is the same: whom the service hears is what the kernel says of
+/// the caller.
+pub(super) fn credentials(
+    root: &Path,
+    services: &BTreeSet<Service>,
+    operator: u32,
+    person: Option<u32>,
+) -> Result<()> {
     mkdir(&within(root, Path::new(CREDENTIALS)), 0o700)?;
     mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
     for service in services {
@@ -1083,41 +1489,50 @@ fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Resu
         }
         let api = seed(root, *service, "api")?;
         let (_, token) = crate::api::bootstrap_token(api)?;
+        let authorization = token.authorization_header();
         replace(
             &within(root, &operator_file(*service)),
-            token.authorization_header().as_str().as_bytes(),
+            authorization.as_str().as_bytes(),
             0o600,
             operator,
         )?;
+        let theirs = within(root, &person_file(*service));
+        match person {
+            Some(person) => replace(&theirs, authorization.as_str().as_bytes(), 0o600, person)?,
+            None => remove(&theirs)?,
+        }
     }
     manager::hand_over(root, services)
 }
 
-/// Keep what an upgrade replaces: the executable beside itself, the small files with the
-/// installer's own state. A file that is missing has nothing to keep; this run puts it back.
+/// Keep what an upgrade replaces: programs beside themselves, the small files with the installer's
+/// own state. A file that is missing has nothing to keep; this run puts it back.
 fn save(root: &Path, old: &Receipt) -> Result<()> {
     forget(root)?;
     for path in old.files.keys() {
         let target = within(root, path);
-        if *path == executable() {
-            match fs::hard_link(&target, previous(root)) {
+        if path.starts_with(PREFIX) {
+            match fs::hard_link(&target, beside(root, path)) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                linked => linked?,
+                linked => {
+                    linked?;
+                    sync_parent(&target)?;
+                }
             }
-            rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
             continue;
         }
-        let limit = if [cell_init(), super::gateway_program(), super::agent_image()].contains(path)
-        {
-            MAX_EXECUTABLE
-        } else {
-            MAX_FILE
-        };
-        match read_root_owned(&target, limit) {
+        match read_root_owned(&target, MAX_FILE) {
             Ok(bytes) => replace(&saved_file(root, path), &bytes, 0o600, 0)?,
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        rtk_crypto::private_fs::sync_directory(parent)?;
     }
     Ok(())
 }
@@ -1147,17 +1562,34 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
     Ok(seed)
 }
 
+/// The seed that `service` shares with its custodian, which an earlier run made.
+fn held_seed(root: &Path, service: Service) -> Result<Zeroizing<[u8; 32]>> {
+    let path = within(root, &credential_file(service, "link"));
+    match read_root_owned(&path, 32).map(Zeroizing::new) {
+        Ok(held) => Ok(Zeroizing::new(
+            <[u8; 32]>::try_from(held.as_slice())
+                .map_err(|_| Error::malformed("installed service credential"))?,
+        )),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(super::not_installed_yet())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Delete one service's accounts and state, after its units stopped.
-fn remove_service(root: &Path, service: Service) -> Result<()> {
-    remove_tree(&within(root, &service.custodian_state()))?;
-    remove_account(root, &service.user(), &service.state())?;
-    if service == Service::Gateway {
-        remove_account(root, service.custody_account(), &service.custody_root())?;
+fn remove_service(root: &Path, receipt: &Receipt, service: Service) -> Result<()> {
+    if let Some(owned) = receipt.owned.get(&service.name()) {
+        for account in &owned.accounts {
+            remove_account(root, account)?;
+        }
     }
     manager::take_back(root, service)?;
     for name in service.credentials() {
         remove(&within(root, &credential_file(service, name)))?;
     }
+    remove(&within(root, &service.configured("import-device", "rce")))?;
+    remove(&within(root, &person_file(service)))?;
     remove(&within(root, &operator_file(service)))
 }
 
@@ -1169,9 +1601,9 @@ pub(super) fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
-/// Delete `user` with its private `state` and its sockets.
-fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
-    let state = within(root, state);
+/// Delete `user` with its private state and its sockets.
+fn remove_account(root: &Path, user: &str) -> Result<()> {
+    let state = within(root, &Path::new("/var/lib").join(user));
     check_path(
         state
             .parent()
@@ -1182,16 +1614,13 @@ fn remove_account(root: &Path, user: &str, state: &Path) -> Result<()> {
     manager::delete_account(root, user)
 }
 
-/// Remove the installation at `root`: its services, their state and keys, their accounts and
-/// every file it put in place. A file another hand changed stops the removal before it starts.
-/// An interrupted removal is finished by running it again.
-pub fn uninstall(root: &Path) -> Result<()> {
-    privilege(root)?;
-    let _lock = lock(root)?;
-    let receipt =
-        read_receipt(root)?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
-    let services = receipt.services()?;
-    for path in receipt.files.keys().chain(receipt.previous.keys()) {
+/// Refuse to remove `paths` where another hand changed one of them.
+fn unchanged<'a>(
+    root: &Path,
+    receipt: &Receipt,
+    paths: impl Iterator<Item = &'a PathBuf>,
+) -> Result<()> {
+    for path in paths {
         let digest = match read_root_owned(&within(root, path), MAX_EXECUTABLE) {
             Ok(bytes) => hex(rtk_crypto::sha256(&bytes)),
             // An interrupted install or removal.
@@ -1204,6 +1633,107 @@ pub fn uninstall(root: &Path) -> Result<()> {
             ));
         }
     }
+    Ok(())
+}
+
+/// Remove `services` with their state, keys and accounts. Every other service goes on, with all it
+/// has. An interrupted removal is finished by the next run of the installer, whatever it is for.
+pub fn remove_services(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
+    privilege(root)?;
+    let _lock = lock(root)?;
+    if undo(root)?.is_some() {
+        eprintln!("rtkd: an earlier upgrade was cut off; settling that first");
+        settle(root)?;
+    }
+    let mut receipt =
+        read_receipt(root)?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
+    if receipt.progress != Progress::Complete {
+        return Err(Error::denied(
+            "a run of the installer was cut off; finish that one, or uninstall",
+        ));
+    }
+    if services.contains(&Service::Endpoint) {
+        return Err(Error::denied(
+            "the other services need the endpoint; --uninstall removes everything",
+        ));
+    }
+    if !services.is_subset(&receipt.services()?) {
+        return Err(Error::refused(Outcome::NotFound, "installed service"));
+    }
+    let files: BTreeSet<PathBuf> = services.iter().flat_map(|s| receipt.files_of(*s)).collect();
+    unchanged(root, &receipt, files.iter())?;
+    receipt.removing.extend(services.iter().map(|s| s.name()));
+    write_receipt(root, &receipt)?;
+    finish_removing(root, &mut receipt)
+}
+
+/// Do what the receipt says is being removed. From when it says so no such service starts.
+fn finish_removing(root: &Path, receipt: &mut Receipt) -> Result<()> {
+    let point = |name: &str| {
+        rtk_env::failpoint!(name)
+            .map_err(|_| Error::refused(Outcome::Failed, "a removal was interrupted"))
+    };
+    let going: BTreeSet<Service> = receipt
+        .removing
+        .iter()
+        .map(|name| Service::parse(name))
+        .collect::<Result<_>>()?;
+    point("remove.recorded")?;
+    manager::retire(root, &going)?;
+    for service in &going {
+        remove_service(root, receipt, *service)?;
+        point("remove.stores_gone")?;
+        for path in receipt.files_of(*service) {
+            remove(&within(root, &path))?;
+        }
+        let _ = fs::remove_dir(within(root, &service.directory()));
+        if *service == Service::Gateway {
+            // Another gateway pins its own releases.
+            for name in [
+                "release-trust.rce",
+                "release.db",
+                "release.db-wal",
+                "release.db-shm",
+            ] {
+                remove(&within(
+                    root,
+                    &Path::new(STATE).join(format!("gateway-{name}")),
+                ))?;
+            }
+        }
+    }
+    manager::reload(root)?;
+    point("remove.files_gone")?;
+    for service in &going {
+        receipt.forget(*service);
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Process,
+            "removed an installed service with its keys; the others go on"
+        );
+    }
+    write_receipt(root, receipt)?;
+    // Some systems stop what the services share with them.
+    if root == Path::new("/") && receipt.progress == Progress::Complete {
+        manager::start(root, &receipt.services()?)?;
+    }
+    Ok(())
+}
+
+/// Remove the installation at `root`: its services, their state and keys, their accounts and
+/// every file it put in place. A file another hand changed stops the removal before it starts.
+/// An interrupted removal is finished by running it again.
+pub fn uninstall(root: &Path) -> Result<()> {
+    privilege(root)?;
+    let _lock = lock(root)?;
+    let receipt =
+        read_receipt(root)?.ok_or_else(|| Error::refused(Outcome::NotFound, "installation"))?;
+    let services = receipt.services()?;
+    unchanged(
+        root,
+        &receipt,
+        receipt.files.keys().chain(receipt.previous.keys()),
+    )?;
     let mut removing = receipt.clone();
     removing.progress = Progress::Removing;
     write_receipt(root, &removing)?;
@@ -1213,14 +1743,17 @@ pub fn uninstall(root: &Path) -> Result<()> {
         manager::stop_starter(operator)?;
     }
     for service in &services {
-        remove_service(root, *service)?;
+        remove_service(root, &receipt, *service)?;
     }
-    remove_account(root, CUSTODIAN_USER, &custody_root())?;
     manager::clear(root)?;
     for path in receipt.files.keys().chain(receipt.previous.keys()) {
         remove(&within(root, path))?;
     }
-    remove(&previous(root))?;
+    forget_beside(root)?;
+    remove(&within(root, &installer()))?;
+    for service in &services {
+        let _ = fs::remove_dir(within(root, &service.directory()));
+    }
     let prefix = within(root, Path::new(PREFIX));
     if prefix.exists() {
         // Only what this installation put there was removed.

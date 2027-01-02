@@ -45,8 +45,12 @@
     "operation": "andon",
     "reply": {
       "result": {
-        "generation": 3,
-        "seq": 7
+        "scopes": [
+          "space",
+          {
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
       },
       "status": "completed"
     },
@@ -1284,6 +1288,7 @@
             "infrastructure": "Example Cloud"
           }
         ],
+        "trust_floor": "external",
         "untrusted_note": "Please admit me",
         "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
       },
@@ -1319,6 +1324,7 @@
                 "infrastructure": "Example Cloud"
               }
             ],
+            "trust_floor": "external",
             "untrusted_note": "Please admit me",
             "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
@@ -1338,6 +1344,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -1411,6 +1418,7 @@
         "items": [
           {
             "name": "Builders",
+            "fetch_protection": "user-set",
             "principal": null,
             "declared_disclosure": null,
             "declared_wake_tier": null,
@@ -1456,6 +1464,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -7724,9 +7733,8 @@
           "creation_path": "generate",
           "echo_records": [
             {
-              "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-              "seq": 7,
-              "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+              "at": 1700000000000,
+              "attempt": null
             }
           ],
           "handle": "BwJpZCFzZWNyZXQ6YWVhcWNhaWJhZWFxY2FpYmFlYXFjYWliYWUEa2luZAV0b2tlbgR1c2VzAQMEbmFtZRVib3VuZDpodHRwOmdldC1yZWNvcmQFY2xhc3MFTVJBLTELZW5mb3JjZW1lbnQCWDEGZXhwaXJ5iCcGbGFiZWxzAAxkaXNwbGF5X25hbWUHc2VydmljZRBidWRnZXRfcmVtYWluaW5nAQU=",
@@ -8365,6 +8373,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8382,6 +8392,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8401,6 +8413,8 @@
             "mode": "repeatable",
             "public_url": "https://broker.example/link",
             "revoked": false,
+            "sharing_notice": "A fetch does not prove opening or decryption.",
+            "skipped": 0,
             "verb": "view"
           }
         ],
@@ -8456,7 +8470,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
@@ -8519,7 +8534,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
@@ -8862,7 +8878,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/12"
+    "schema": "cli.json.message.send/13"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
@@ -9084,6 +9100,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -9095,7 +9113,10 @@
     "reply": {
       "result": {
         "advisory": true,
-        "aggregate_rate": 2,
+        "aggregate_rate": {
+          "per": 3600000,
+          "uses": 2
+        },
         "approval_required": true,
         "burn_conflicts": [
           "burn-conflicts-retention-floor"
@@ -9110,6 +9131,7 @@
         "label_history": [
           {
             "label": "sealed",
+            "profile": "standard",
             "reasons": [
               "created"
             ],
@@ -9160,7 +9182,7 @@
         "template_policy": {
           "agents_only": false,
           "andon_pre_wired": false,
-          "anycast": false,
+          "anycast": true,
           "approvals_on_e3": false,
           "community_reporting": false,
           "confidentiality": "sealed",
@@ -9525,6 +9547,7 @@
           "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
           "expires": 5000,
           "host_operated": false,
+          "onward_policy": "no onward disclosure",
           "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
           "retention": 86400000
         },
@@ -9533,6 +9556,7 @@
             "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "expires": 5000,
             "host_operated": false,
+            "onward_policy": "no onward disclosure",
             "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "retention": 86400000
           }
@@ -9923,6 +9947,9 @@
         "enforcement": "X1",
         "exit": 0,
         "output": "",
+        "refusals": [
+          "secret-use-denied"
+        ],
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
@@ -10072,6 +10099,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10111,6 +10139,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10150,6 +10179,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10259,6 +10289,7 @@
             "label": "sealed",
             "name": "team",
             "policy_generation": 3,
+            "profile": "standard",
             "required_capabilities": [
               "template.team"
             ],
@@ -10318,7 +10349,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.recover/1"
+    "schema": "cli.json.space.recover/2"
   },
   "space.recovery": {
     "operation": "space.recovery",
@@ -10353,6 +10384,11 @@
             "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         ],
+        "lost_files": {
+          "guidance": "Where a file does not open, ask whoever shared it to share it again.",
+          "missing": 1,
+          "withheld": 2
+        },
         "recovered_from": {
           "agreed": 6,
           "carried": [
@@ -10385,6 +10421,20 @@
     },
     "schema": "cli.json.space.remove/4"
   },
+  "space.succession": {
+    "operation": "space.succession",
+    "reply": {
+      "result": {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current": "0000000000000000000000000000000000000000000000000000000000000000",
+        "successors": [],
+        "vote": null,
+        "guidance": "Ask the creator to name a replacement."
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.succession/1"
+  },
   "space.update": {
     "operation": "space.update",
     "reply": {
@@ -10394,6 +10444,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10486,22 +10537,29 @@
     },
     "schema": "cli.json.state.watch/3"
   },
+  "state.result": {
+    "operation": "state.result",
+    "reply": {
+      "result": {
+        "generation": 1,
+        "seq": 7
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.state.result/1"
+  },
   "state.write": {
     "operation": "state.write",
     "reply": {
+      "outcome": "durably-queued",
+      "proposal_id": null,
+      "reason": "Pass reply.result to rtk state result --args on this endpoint. Poll while durably-queued.",
       "result": {
-        "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "register": "plan",
-        "seq": 7,
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "value": {
-          "form": "unvalidated",
-          "value": {
-            "owner": "alice"
-          }
-        }
+        "entry": "00000000000000000000000000000000",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
-      "status": "completed"
+      "retry_after": null,
+      "status": "reported"
     },
     "schema": "cli.json.state.write/3"
   },
@@ -10565,6 +10623,7 @@
         "label": "sealed",
         "name": "team",
         "policy_generation": 3,
+        "profile": "standard",
         "required_capabilities": [
           "template.team"
         ],
@@ -10602,7 +10661,10 @@
         "confidentiality": "sealed",
         "description": "Team",
         "discoverability": "private",
-        "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+        "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAEJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+        "publisher": {
+          "by": "program"
+        },
         "id": "template.team",
         "required_capabilities": []
       },
@@ -10619,7 +10681,10 @@
             "confidentiality": "sealed",
             "description": "Team",
             "discoverability": "private",
-            "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAAJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+            "document": "BQZwb2xpY3kZBWZsb29yAwZyaWdodHMNBWFkbWl0DWJyaWRnZTphdHRhY2gKZGVjbGFzc2lmeQZpbnZpdGUObGluazpjcmVhdGU6TDEObGluazpjcmVhdGU6TDIObGluazpjcmVhdGU6TDMLcm9sZTpjcmVhdGUJcm9sZTplZGl0DHNlY3JldDpzaGFyZQtzcGFjZTphZG1pbgVzcGVuZBB3ZWJob29rOnJlZ2lzdGVyDm1heF9zZXBhcmF0aW9uBENDLTITbWluX2NvbnRyb2xsZXJfa2V5cwIHYW55Y2FzdAEJam9pbl9tb2RlC2ludml0ZS1vbmx5CW1pbl9sYWJlbBFob3N0LWNvbmZpZGVudGlhbAptb2RlcmF0aW9uAAthZ2VudHNfb25seQALZm9ydW1fZmVlZHMADGZvcnVtX3NlYXJjaAAMaGlzdG9yeV9ub25lAQxzd2FybV9idWRnZXQADmV4cGFuc2lvbl9ob2xkAQ5ub3RpZnlfYWxsb3dlZAEPYW5kb25fcHJlX3dpcmVkAA9hcHByb3ZhbHNfb25fZTMAD2NvbmZpZGVudGlhbGl0eQZzZWFsZWQPZGlzY292ZXJhYmlsaXR5B3ByaXZhdGUPcHVibGlzaGVyc19vbmx5ABBpbmNpZGVudF9hdWRpdG9yABJtaW5fczJfZW5mb3JjZW1lbnQAE2NvbW11bml0eV9yZXBvcnRpbmcAFmZvcnVtX3JlYWN0aW9uX3JhbmtpbmcAGXByb2JhdGlvbmFyeV9tZW1iZXJfbGltaXQAG2NvbnRhaW5lZF9zZWNyZXRfbmFtZWRfb25seQAbcmVzcG9uZF9vbmx5X3doZW5fYWRkcmVzc2VkAB1pbmNpZGVudF9yZXRlbnRpb25fZmxvb3JfZGF5cwAIdGVtcGxhdGUEdGVhbQljdXN0b21faWQACXB1Ymxpc2hlcgdSZWxlYXNlCXNpZ25hdHVyZQA=",
+            "publisher": {
+              "by": "program"
+            },
             "id": "template.team",
             "required_capabilities": []
           }
@@ -10702,6 +10767,7 @@
           "label": "sealed",
           "name": "team",
           "policy_generation": 3,
+          "profile": "standard",
           "required_capabilities": [
             "template.team"
           ],
@@ -11289,6 +11355,15 @@
             "scope": "space",
             "pause_dispatch": true,
             "stop_execution": false
+          }
+        ],
+        "joined_later": [
+          {
+            "role": "reviewers",
+            "control": "stop-execution",
+            "principals": [
+              "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            ]
           }
         ]
       },

@@ -20,12 +20,8 @@ pub(super) fn repo(s: &str) -> Result<String> {
     }
     Ok(format!("{}/{}", fields[0], fields[1]))
 }
-/// Access tokens minted for a platform whose credential only asks for them (a Teams client secret,
-/// a GitHub App's key), by the digest of the exchange that minted them. They live in custodian
-/// memory only, are never returned, and are dropped before they expire, when the platform refuses
-/// one, and when a platform credential is retired.
-type CachedToken = std::sync::Arc<tokio::sync::Mutex<Option<(Zeroizing<String>, Timestamp)>>>;
-pub(super) type Tokens = BTreeMap<[u8; 32], CachedToken>;
+/// The longest a Microsoft Entra access token lives (`docs/notes/cloud-token-issuers.md`).
+const TEAMS_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(28 * 60);
 
 /// The app ID and connector service path of a Teams account (`<app id>/teams`).
 fn teams_account(account: &str) -> Result<(&str, &str)> {
@@ -130,6 +126,20 @@ pub(super) fn object(status: u16, body: &[u8]) -> Result<Value> {
     }
     serde_json::from_slice(body).map_err(|_| fixed_error())
 }
+/// Escape control tokens before applying Slack's truncation threshold. Upload
+/// links are already URLs and must not be escaped a second time.
+pub fn slack_text<'a>(text: &str, links: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut rendered = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    for link in links {
+        rendered.push('\n');
+        rendered.push_str(link);
+    }
+    (rendered.chars().count() <= 40_000).then_some(rendered)
+}
+
 fn slack_response(body: &[u8]) -> Result<()> {
     let json: Value =
         serde_json::from_slice(body).map_err(|_| Error::unknown("unreadable Slack response"))?;
@@ -261,15 +271,27 @@ impl Custodian {
             && matches!(plan.request, Request::Download { .. })
             && rtk_net::Destination::parse(&plan.gateway)
                 .is_ok_and(|media| media.origin() == request.destination.origin());
-        let auth = if plan.platform == "twilio" {
-            let mut login = Zeroizing::new(plan.account.as_bytes().to_vec());
+        let auth = if plan.platform == "twilio" || twilio_voice(plan) {
+            let account = if twilio_voice(plan) {
+                voice_account(plan)?.0
+            } else {
+                plan.account.as_str()
+            };
+            let mut login = Zeroizing::new(account.as_bytes().to_vec());
             login.push(b':');
             login.extend(value.expose());
             Zeroizing::new(format!("Basic {}", data_encoding::BASE64.encode(&login)))
         } else if plan.platform == "teams" {
             // Every call of every platform would hold this exchange in full.
-            let exchange = self.teams_token(plan, value, received);
-            let token = Box::pin(self.minted(plan, dest, value, exchange)).await?;
+            let asked = SendProgress::default();
+            let exchange = self.teams_token(plan, value, received, asked.clone());
+            let kind = minted::Kind {
+                issuer: plan.gateway.clone(),
+                name: "connector-token",
+                longest: TEAMS_TOKEN,
+                ends_at: None,
+            };
+            let token = Box::pin(self.minted(plan, dest, value, kind, asked, exchange)).await?;
             Zeroizing::new(format!("Bearer {}", *token))
         } else {
             let token = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
@@ -303,7 +325,7 @@ impl Custodian {
             request_bytes: MAX_DOCUMENT,
             // A sync also carries what other servers put into their invitations.
             response_bytes: if plan.platform == "matrix"
-                && matches!(plan.request, Request::Poll { .. })
+                && path.starts_with("/_matrix/client/v3/sync?")
             {
                 super::matrix::MAX_SYNC
             } else {
@@ -380,55 +402,14 @@ impl Custodian {
         }
         Ok((status, response.body))
     }
-    /// The access token that `exchange` yields for this credential toward `dest`, with how long it
-    /// may be used. It is reused for that long.
-    pub(super) async fn minted(
-        &self,
-        plan: &PlatformPlan,
-        dest: &Destination,
-        value: &SecretValue,
-        exchange: impl Future<Output = Result<(Zeroizing<String>, rtk_types::DurationMs)>>,
-    ) -> Result<Zeroizing<String>> {
-        let mut identity = Zeroizing::new(rtk_codec::to_vec(&(
-            dest,
-            &plan.platform,
-            &plan.account,
-            &plan.gateway,
-            plan.gateway_pin,
-        ))?);
-        identity.extend_from_slice(value.expose());
-        let key = rtk_crypto::sha256(&identity);
-        // Only wait for the same credential. Retirement can detach the
-        // whole cache while a mint is in flight, without repopulating it.
-        let slot = {
-            let mut tokens = self.inner.platform_sessions.1.lock().await;
-            let now = self.now();
-            tokens.retain(|_, slot| {
-                std::sync::Arc::strong_count(slot) > 1
-                    || slot
-                        .try_lock()
-                        .is_ok_and(|entry| entry.as_ref().is_some_and(|(_, until)| now < *until))
-            });
-            tokens.entry(key).or_default().clone()
-        };
-        let mut cached = slot.lock().await;
-        let now = self.now();
-        if let Some((token, until)) = cached.as_ref()
-            && now < *until
-        {
-            return Ok(token.clone());
-        }
-        let (token, lifetime) = exchange.await?;
-        *cached = Some((token.clone(), now.saturating_add(lifetime)));
-        Ok(token)
-    }
     /// The bot's connector access token: the client secret exchanged at the creator-pinned
-    /// token endpoint (OAuth 2.0 client credentials), usable until shortly before it expires.
+    /// token endpoint (OAuth 2.0 client credentials), and how long it lives.
     async fn teams_token(
         &self,
         plan: &PlatformPlan,
         value: &SecretValue,
         received: &crate::usepath::Received,
+        asked: SendProgress,
     ) -> Result<(Zeroizing<String>, rtk_types::DurationMs)> {
         let (app, _) = teams_account(&plan.account)?;
         let secret = std::str::from_utf8(value.expose()).map_err(|_| outside())?;
@@ -458,7 +439,7 @@ impl Custodian {
         // Whatever goes wrong here, nothing has been sent to the connector.
         let unsent = |outcome: Outcome| Error::new(outcome, crate::net::NOT_SENT);
         let response = network
-            .send(request, Limits::default(), SendProgress::default())
+            .send(request, Limits::default(), asked)
             .await
             .map_err(|e| unsent(rtk_types::HasOutcome::outcome(&e)))?;
         received.keep_reply(&response.headers, &response.body);
@@ -488,9 +469,7 @@ impl Custodian {
         {
             return Err(unsent(Outcome::TargetUnavailable));
         }
-        let lifetime =
-            rtk_types::DurationMs::from_secs(granted.expires_in.min(86_400).saturating_sub(300));
-        Ok((token, lifetime))
+        Ok((token, rtk_types::DurationMs::from_secs(granted.expires_in)))
     }
     pub(super) async fn platform_transfer(
         &self,
@@ -549,9 +528,7 @@ impl Custodian {
             .await;
         }
         // A Matrix user ID begins with `@`; every other address there is a room.
-        if let Request::Post { target, .. }
-        | Request::Upload { target, .. }
-        | Request::Delete { target, .. } = &plan.request
+        if let Request::Post { target, .. } | Request::Upload { target, .. } = &plan.request
             && plan.platform == "matrix"
             && target.starts_with('@')
         {
@@ -571,6 +548,42 @@ impl Custodian {
             .await;
         }
         match &plan.request {
+            Request::Phone(command) if twilio_voice(plan) => {
+                let (path, body) = twilio_call(plan, command)?;
+                if matches!(command, PhoneCommand::Reject { .. }) {
+                    // The provider signs no timestamp. A replay cannot ring the
+                    // person back after the incoming leg has ended.
+                    let (code, body) = self
+                        .platform_http(
+                            plan,
+                            dest,
+                            value,
+                            received,
+                            "GET",
+                            &path,
+                            "application/json",
+                            vec![],
+                        )
+                        .await?;
+                    let call = object(code, &body)?;
+                    if call["direction"] != "inbound"
+                        || !matches!(call["status"].as_str(), Some("in-progress" | "ringing"))
+                    {
+                        return Err(outside());
+                    }
+                }
+                self.platform_http(
+                    plan,
+                    dest,
+                    value,
+                    received,
+                    "POST",
+                    &path,
+                    "application/x-www-form-urlencoded",
+                    body,
+                )
+                .await
+            }
             Request::Phone(command) => {
                 let (path, body) = phone(plan, command)?;
                 self.platform_http(
@@ -672,11 +685,28 @@ impl Custodian {
                 self.telegram_updates(plan, dest, value, received, cursor.as_deref())
                     .await
             }
-            Request::Messages { room, from, to } => {
-                self.matrix_messages(plan, dest, value, received, room, from, to)
+            Request::Messages {
+                room,
+                from,
+                to,
+                invited,
+            } => {
+                self.matrix_messages(plan, dest, value, received, room, from, to, *invited)
                     .await
             }
             Request::Delete { target, post } => {
+                let (target, post) = if plan.platform == "matrix" {
+                    let (room, events) = post.split_once(' ').ok_or_else(outside)?;
+                    if room.is_empty()
+                        || events.is_empty()
+                        || (!target.starts_with('@') && room != target)
+                    {
+                        return Err(outside());
+                    }
+                    (room, events)
+                } else {
+                    (target.as_str(), post.as_str())
+                };
                 self.delete_parts(plan, dest, value, received, target, post)
                     .await
             }
@@ -696,6 +726,55 @@ impl Custodian {
                     vec![],
                 )
                 .await
+            }
+            // https://docs.github.com/en/rest/repos/repos#get-a-repository (read 30 Dec 2026). A
+            // token needs the permission "metadata" for it; one without it is refused, and then
+            // nothing is posted.
+            Request::Repository => {
+                let path = format!("/repos/{}", repo(&plan.account)?);
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &path,
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                let private = object(status, &body)?
+                    .get("private")
+                    .and_then(Value::as_bool)
+                    .ok_or_else(fixed_error)?;
+                Ok((
+                    status,
+                    Zeroizing::new(json_bytes(&json!({"private": private}))?),
+                ))
+            }
+            Request::Channel { channel } => {
+                let (status, body) = self
+                    .platform_http(
+                        plan,
+                        dest,
+                        value,
+                        received,
+                        "GET",
+                        &format!("/api/v10/channels/{}", segment(channel)),
+                        "application/json",
+                        vec![],
+                    )
+                    .await?;
+                if status != 200 {
+                    return Ok((status, Zeroizing::new(json_bytes(&json!({}))?)));
+                }
+                let whole = object(status, &body)?;
+                let told: serde_json::Map<_, _> = ["name", "type", "parent_id"]
+                    .into_iter()
+                    .filter_map(|name| Some((name.to_owned(), whole.get(name)?.clone())))
+                    .collect();
+                Ok((status, Zeroizing::new(json_bytes(&told.into())?)))
             }
             Request::Download { url } => {
                 let Destination::Origin { origin, .. } = dest else {
@@ -740,7 +819,7 @@ impl Custodian {
             }
             Request::Upload { target, file } => {
                 let uploaded = self
-                    .upload_file(plan, dest, value, received, target, file)
+                    .upload_file(plan, dest, value, received, target, None, file)
                     .await?;
                 Ok((200, Zeroizing::new(json_bytes(&uploaded)?)))
             }
@@ -748,7 +827,12 @@ impl Custodian {
                 target,
                 text,
                 files,
+                thread,
             } => {
+                if thread.is_some() && plan.platform != "slack" {
+                    return Err(outside());
+                }
+                let thread = thread.as_deref();
                 if plan.platform == "matrix" {
                     return self
                         .matrix_post(plan, dest, value, received, target, text, files)
@@ -789,7 +873,7 @@ impl Custodian {
                     // Any failed later step follows a potentially visible upload. E3 owns the
                     // ambiguity; this adapter never retries a partial multi-call publication.
                     uploads.push(
-                        self.upload_file(plan, dest, value, received, target, file)
+                        self.upload_file(plan, dest, value, received, target, thread, file)
                             .await
                             .map_err(|_| Error::unknown("platform transfer incomplete"))?,
                     );
@@ -797,21 +881,25 @@ impl Custodian {
                 let mut text = text.clone();
                 let (path, body, content_type) = match plan.platform.as_str() {
                     "slack" => {
-                        // Platform control tokens must remain literal mirrored prose.
-                        text = text
-                            .replace('&', "&amp;")
-                            .replace('<', "&lt;")
-                            .replace('>', "&gt;");
-                        for uploaded in &uploads {
-                            if let Some(url) = uploaded.get("url").and_then(Value::as_str) {
-                                text.push_str(&format!("\n{url}"));
+                        let links = uploads
+                            .iter()
+                            .filter_map(|file| file.get("url").and_then(Value::as_str));
+                        text = slack_text(&text, links).ok_or_else(|| {
+                            if uploads.is_empty() {
+                                outside()
+                            } else {
+                                Error::unknown(
+                                    "Slack text with uploaded links exceeds the message limit",
+                                )
                             }
+                        })?;
+                        let mut post = json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false});
+                        if let Some(thread) = thread {
+                            post["thread_ts"] = thread.into();
                         }
                         (
                             "/api/chat.postMessage".into(),
-                            json_bytes(
-                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false}),
-                            )?,
+                            json_bytes(&post)?,
                             "application/json",
                         )
                     }
@@ -845,6 +933,7 @@ impl Custodian {
                         json_bytes(&json!({"type":"message","text":text,"attachments":uploads}))?,
                         "application/json",
                     ),
+                    "voice" => voice_notice(plan, target, &text)?,
                     "sms" => {
                         let urls = uploads
                             .iter()
@@ -1053,6 +1142,7 @@ impl Custodian {
         }
         Ok((status, body))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn upload_file(
         &self,
         plan: &PlatformPlan,
@@ -1060,10 +1150,13 @@ impl Custodian {
         value: &SecretValue,
         received: &crate::usepath::Received,
         target: &str,
+        thread: Option<&str>,
         file: &File,
     ) -> Result<Value> {
         match plan.platform.as_str() {
             "matrix" => {
+                self.matrix_require_plaintext(plan, dest, value, received, target)
+                    .await?;
                 let (status, body) = self
                     .matrix_upload(plan, dest, value, received, file)
                     .await?;
@@ -1137,9 +1230,11 @@ impl Custodian {
                     return Err(Error::unknown("file upload ambiguous"));
                 }
                 let id = field(&metadata, "/file_id")?;
-                let payload = json_bytes(
-                    &json!({"files":[{"id":id,"title":file.name}],"channel_id":target}),
-                )?;
+                let mut share = json!({"files":[{"id":id,"title":file.name}],"channel_id":target});
+                if let Some(thread) = thread {
+                    share["thread_ts"] = thread.into();
+                }
+                let payload = json_bytes(&share)?;
                 let (status, body) = self
                     .platform_http(
                         plan,
@@ -1292,6 +1387,111 @@ fn addressed(plan: &PlatformPlan, conversation: String) -> Result<PlatformPlan> 
     Ok(opened)
 }
 
+fn twilio_voice(plan: &PlatformPlan) -> bool {
+    plan.platform == "voice" && plan.account.starts_with("AC")
+}
+
+fn voice_account(plan: &PlatformPlan) -> Result<(&str, &str)> {
+    let (account, number) = plan.account.split_once('/').ok_or_else(outside)?;
+    if twilio_voice(plan)
+        && (account.len() != 34 || !account[2..].bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(outside());
+    }
+    Ok((account, number))
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// A voice notice only reaches this branch through the validated closed schema.
+fn voice_notice(
+    plan: &PlatformPlan,
+    to: &str,
+    notice: &str,
+) -> Result<(String, Vec<u8>, &'static str)> {
+    let digits = to.strip_prefix('+').ok_or_else(outside)?;
+    if !(7..=15).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(outside());
+    }
+    let (account, from) = voice_account(plan)?;
+    let spoken = rtk_links::notify::spoken(notice.as_bytes()).map_err(|_| outside())?;
+    let instructions = format!("<Response><Say>{}</Say><Hangup/></Response>", xml(&spoken));
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Bridge,
+        "sending a fixed-schema spoken notice",
+        twilio = twilio_voice(plan)
+    );
+    if twilio_voice(plan) {
+        let mut form = url::form_urlencoded::Serializer::new(String::new());
+        form.append_pair("To", to)
+            .append_pair("From", from)
+            .append_pair("Twiml", &instructions);
+        Ok((
+            format!("/2010-04-01/Accounts/{account}/Calls.json"),
+            form.finish().into_bytes(),
+            "application/x-www-form-urlencoded",
+        ))
+    } else {
+        Ok((
+            format!("/v2/texml/calls/{}", segment(account)),
+            json_bytes(&json!({"From":from,"To":to,"Texml":instructions}))?,
+            "application/json",
+        ))
+    }
+}
+
+/// Twilio Call Resource and bidirectional Media Streams (§17.6, §25 E3).
+fn twilio_call(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Vec<u8>)> {
+    let (account, from) = voice_account(plan)?;
+    let base = format!("/2010-04-01/Accounts/{account}/Calls");
+    let mut form = url::form_urlencoded::Serializer::new(String::new());
+    let connect = |url: &str, say: &str| {
+        let callback = plan.gateway.strip_prefix("https://").ok_or_else(outside)?;
+        let prefix = format!("wss://{}/media/", callback.trim_end_matches('/'));
+        if !url
+            .strip_prefix(&prefix)
+            .is_some_and(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(outside());
+        }
+        Ok(format!(
+            "<Response>{say}<Connect><Stream url=\"{}\"/></Connect></Response>",
+            xml(url)
+        ))
+    };
+    let path = match command {
+        PhoneCommand::Dial { to, stream_url } => {
+            form.append_pair("To", to)
+                .append_pair("From", from)
+                .append_pair("StatusCallback", &plan.gateway)
+                .append_pair("Timeout", "30")
+                .append_pair("TimeLimit", &LONGEST_CALL_SECS.to_string())
+                .append_pair("Twiml", &connect(stream_url, "")?);
+            format!("{base}.json")
+        }
+        PhoneCommand::Speak { call, text, resume } => {
+            let say = format!("<Say>{}</Say>", xml(text));
+            form.append_pair(
+                "Twiml",
+                &connect(resume.as_deref().ok_or_else(outside)?, &say)?,
+            );
+            format!("{base}/{}.json", segment(call))
+        }
+        PhoneCommand::Reject { call } | PhoneCommand::Hangup { call } => {
+            form.append_pair("Status", "completed");
+            format!("{base}/{}.json", segment(call))
+        }
+    };
+    Ok((path, form.finish().into_bytes()))
+}
+
 /// The voice of [`PhoneCommand::Speak`]: the provider's own, so that no other speech service takes
 /// part in a call.
 const VOICE: &str = "Telnyx.KokoroTTS.af";
@@ -1329,7 +1529,7 @@ fn phone(plan: &PlatformPlan, command: &PhoneCommand) -> Result<(String, Value)>
                 }),
             )
         }
-        PhoneCommand::Speak { call, text } => (
+        PhoneCommand::Speak { call, text, .. } => (
             action(call, "speak"),
             json!({"payload": text, "payload_type": "text", "voice": VOICE, "language": "en-US",
                    "command_id": command_id}),
@@ -1399,4 +1599,44 @@ pub(super) fn effect_id(plan: &PlatformPlan) -> Result<String> {
             .ok_or(Error::from(Outcome::JournalUnavailable))?
             .0,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// §22.8: what a platform answers is untrusted. Only a true `ok` is Slack's consent, and
+        /// only a file under the bridge's own directory can be named again.
+        #[test]
+        fn a_platforms_answer_never_panics_or_names_a_foreign_file(
+            ok in prop_oneof![
+                Just(json!(true)), Just(json!(false)), Just(json!("true")), Just(json!(1)),
+            ],
+            id in prop_oneof![
+                any::<i64>().prop_map(|id| json!(id)),
+                ".{0,32}".prop_map(|id| json!(id)),
+                Just(json!(null)),
+            ],
+            part in prop_oneof![
+                ".{0,64}",
+                "\\.ratatoskr/attachments/[a-z./%@-]{0,32}@[0-9a-f]{0,8}",
+            ],
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let reply = json_bytes(&json!({"ok": ok, "id": id, "error": part})).unwrap();
+            prop_assert_eq!(slack_response(&reply).is_ok(), ok == json!(true));
+            for body in [&reply, &raw] {
+                let _ = slack_response(body);
+                let _ = object(200, body).map(|value| field(&value, "/id"));
+                let _ = whole(body, std::slice::from_ref(&part));
+                let _ = file_parts(body, "/id", &[json!({"id": part})], |file| field(file, "/id"));
+            }
+            if let Ok((path, blob)) = kept_file(&part) {
+                prop_assert!(path.starts_with(KEPT_FILES) && !path.contains("/../"));
+                prop_assert!(!path.ends_with("/..") && !blob.is_empty());
+            }
+        }
+    }
 }

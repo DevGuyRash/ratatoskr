@@ -41,10 +41,23 @@ where
             return Err(BrokerError::not_found());
         }
         let facts = facts(shared, declaration).await?;
-        let reservation = store
+        let mut reservation = store
             .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
             .await
             .map_err(refused)?;
+        // Revocation can precede removal from the roster. A recorded reply still
+        // wins, even after revocation, and only its original holder can fetch it.
+        if declaration.verb == LinkVerb::Enroll
+            && matches!(
+                reservation.answer,
+                rtk_links::tickets::TicketAnswer::Consumed { reply: None }
+            )
+            && shared
+                .is_revoked(declaration.creator, declaration.device)
+                .await?
+        {
+            reservation.answer = rtk_links::tickets::TicketAnswer::OutcomeUnknown;
+        }
         if declaration.verb == LinkVerb::JoinGuest {
             // A prior reservation may have answered without a new store commit.
             rtk_links::serving::begin_effect();
@@ -77,7 +90,52 @@ where
         restore: &rtk_store::RestoreDecision,
         signer: &BrokerSigner<'_>,
     ) -> BrokerResult<Vec<u8>> {
-        let submission = verified::<TicketSubmission>(request)?;
+        use rtk_links::tickets::{RELAY, TicketKey, TicketRelay};
+        let remote = request.frame.op == RELAY;
+        let submission = if remote {
+            let relay = verified::<TicketRelay>(request)?;
+            if relay.route.broker != signer.id {
+                return Err(BrokerError::not_found());
+            }
+            let secret = self.ticket_key.clone();
+            if relay.sealed.is_none() {
+                if !shared.limiter.allow_identity(
+                    "links.ticket-key",
+                    &request.caller,
+                    shared.rates.link_fetches,
+                    &shared.rates,
+                    shared.now(),
+                ) {
+                    return Err(BrokerError::not_found());
+                }
+                let key = shared.keys.signing().clone();
+                let answer = signer
+                    .compute
+                    .submit(move || {
+                        rtk_proto::Signed::sign(
+                            TicketKey {
+                                route: relay.route,
+                                key: secret.public_key(),
+                            },
+                            &key,
+                        )
+                    })?
+                    .await??;
+                return Ok(rtk_codec::to_vec(&answer)?);
+            }
+            // A restart between the two messages retires the key. The
+            // redeemer will fetch another one for the same reservation.
+            signer
+                .compute
+                .submit(move || relay.open(&secret))?
+                .await?
+                .map_err(|_| BrokerError::not_found())?
+        } else {
+            verified::<TicketSubmission>(request)?
+        };
+        if submission.partner.is_some() {
+            return Err(BrokerError::not_found());
+        }
         let redemption = &submission.redemption.statement;
         let caller = &request.caller;
         if redemption.principal != caller.principal
@@ -93,6 +151,9 @@ where
         {
             return Err(BrokerError::not_found());
         }
+        if !super::permit_fetch(shared, redemption.link) {
+            return Err(BrokerError::not_found());
+        }
         let space = self.space_of(shared, redemption.link).await?;
         self.warm(shared, space).await?;
         let store = super::store(shared, space, restore)?;
@@ -100,7 +161,7 @@ where
             .inspect(redemption.link)
             .await
             .map_err(|error| BrokerError::from_outcome(&error))?;
-        if submission.partner.is_some() && row.declaration().verb != LinkVerb::JoinGuest {
+        if remote && row.declaration().verb != LinkVerb::JoinGuest {
             return Err(BrokerError::not_found());
         }
         self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)

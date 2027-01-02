@@ -41,14 +41,33 @@ pub struct OrgSigners {
     pub keys: Vec<VerifyingKey>,
     /// How many of them a rotation needs.
     pub threshold: u8,
+    /// Commitment to the quorum that authorized the last change of signer set.
+    /// A broker pinned ahead can authenticate a transition in reverse (§18.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<[u8; 32]>,
 }
 
 impl OrgSigners {
     /// A set of distinct keys whose threshold it can meet, of at most 32.
     pub fn new(keys: Vec<VerifyingKey>, threshold: u8) -> Result<Self, IdentityError> {
-        let set = Self { keys, threshold };
+        let set = Self {
+            keys,
+            threshold,
+            previous: None,
+        };
         set.check()?;
         Ok(set)
+    }
+
+    /// Pin the predecessor whenever the signers themselves change.
+    pub fn after(mut self, present: &Self) -> Result<Self, IdentityError> {
+        if self.keys == present.keys && self.threshold == present.threshold {
+            return Ok(present.clone());
+        }
+        let bytes = rtk_codec::to_vec(&("ratatoskr.identity.previous-signers", present))
+            .map_err(|_| IdentityError::Invalid("organization signers"))?;
+        self.previous = Some(rtk_crypto::sha256(&bytes));
+        Ok(self)
     }
 
     /// Whether the set can stand beside `root`. The root is no signer of its own rotation: whoever
@@ -252,6 +271,7 @@ impl OrgRoot {
     pub fn before(&self, rotation: &SignedOrgRootRotation) -> Self {
         Self {
             key: rotation.rotation.old_root,
+            signers: Some(rotation.rotation.agreed_by.clone()),
             generation: rotation.rotation.generation.saturating_sub(1),
             identity_authorities: BTreeMap::new(),
             ..self.clone()
@@ -294,7 +314,7 @@ impl OrgRoot {
         now: Timestamp,
     ) -> Result<(), IdentityError> {
         let rotation = &signed.rotation;
-        if self.compromised
+        if self.statement_is_suspect(rotation.issued_at)
             || rotation.org != self.org
             || rotation.old_root != self.key
             || rotation.new_root == self.key
@@ -306,6 +326,10 @@ impl OrgRoot {
         rotation.check()?;
         signed.verify(self)?;
         let mut next = self.clone();
+        // A late reader may have heard the retired key declare itself
+        // compromised first. Its suspect interval belongs to that key alone.
+        next.compromised = false;
+        next.compromised_since = None;
         next.key = rotation.new_root;
         next.generation = rotation.generation;
         next.signers = Some(rotation.signers.clone());
@@ -328,8 +352,30 @@ impl OrgRoot {
         rotation.org == self.org
             && rotation.new_root == self.key
             && rotation.generation == self.generation
+            && self.signers.as_ref() == Some(&rotation.signers)
             && rotation.check().is_ok()
             && signed.complete().is_ok()
+    }
+
+    /// Both statements are authentic, but the declared interval covers
+    /// this successor. Keep the current pin and explain the conflict (§18.6).
+    pub fn covered_rotation(
+        &self,
+        statement: &OrgRootStatement,
+        now: Timestamp,
+    ) -> Option<(Timestamp, u64, Timestamp)> {
+        let OrgRootStatement::Rotation { rotation } = statement else {
+            return None;
+        };
+        let since = self.compromised_since?;
+        let step = &rotation.rotation;
+        if step.issued_at < since {
+            return None;
+        }
+        let mut healthy = self.clone().for_history();
+        healthy.compromised_since = None;
+        healthy.apply_rotation(rotation, now).ok()?;
+        Some((since, step.generation, step.issued_at))
     }
 
     /// Apply a relayed statement; `true` when it changed this root. A rotation already applied,
@@ -423,7 +469,10 @@ impl OrgRootRotation {
         self.signers.check_beside(&self.new_root)?;
         self.agreed_by.check_beside(&self.old_root)?;
         // An org's first root replaced none.
-        if self.generation == 0 || self.authorities.len() > 32 {
+        if self.generation == 0
+            || self.authorities.len() > 32
+            || self.signers.clone().after(&self.agreed_by)? != self.signers
+        {
             return Err(IdentityError::PolicyDenied);
         }
         Ok(())

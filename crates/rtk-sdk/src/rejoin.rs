@@ -1,7 +1,7 @@
 //! Recovery and safe rejoin (§4.6, §19): the startup check compares the database's monotonic
 //! state generation with the key store's counter (the hardware counter where one exists); a
 //! restored database discards and zeroizes all MLS state, rejoins every space with a fresh
-//! leaf (Remove(old) + Add(new) by an `invite` holder), and starts no E2/E3 attempt until its
+//! leaf (by an inviter or an opted-in external commit), and starts no E2/E3 attempt until its
 //! journals and feeds are resynchronized. The decision is `rtk-identity`'s
 //! [`safe_rejoin_decision`](rtk_identity::safe_rejoin_decision).
 
@@ -56,6 +56,25 @@ pub(crate) fn rejoin_state(tx: &Tx<'_>) -> Result<RejoinState> {
 /// Present from the return of a space of the own broker until the feeds are read again: what was read
 /// before it says nothing of that space, so it does not end the hold on E2/E3 work (§4.6 step 5).
 const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
+/// The same for one space that a partner's broker sequences and that is held ([`PARTNER_HELD`]).
+const PARTNER_FEEDS_OWED: &str = "partner-space-feeds-owed";
+
+// The same space IDs and feed cursors can survive replacement of a leaf.
+// Count both Welcome and external readmissions in the accepting transaction.
+const READMISSIONS: &str = "feed-readmissions";
+
+fn feed_key(tx: &Tx<'_>, partner: Option<&Partner>) -> Result<Vec<u8>> {
+    partner.map_or_else(
+        || Ok(Vec::new()),
+        |partner| crate::sequencer::kept_under(tx, partner),
+    )
+}
+
+pub(crate) fn readmissions(tx: &Tx<'_>, partner: Option<&Partner>) -> Result<u64> {
+    Ok(tx
+        .get(READMISSIONS, &feed_key(tx, partner)?)?
+        .unwrap_or_default())
+}
 
 /// Record, with the Welcome's acceptance, that a rejoining space was readmitted. Its request is
 /// spent: a later restore asks again with a fresh KeyPackage. Under a hold, the feeds and every
@@ -64,7 +83,18 @@ const FEEDS_OWED: &[u8] = b"rejoin-feeds-owed";
 pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(FLOW, space.as_bytes())?;
     tx.delete(READMITTERS, space.as_bytes())?;
-    if !rejoin_state(tx)?.resync_pending || crate::sequencer::partner(tx, space)?.is_some() {
+    let partner = crate::sequencer::partner(tx, space)?;
+    let next = readmissions(tx, partner.as_ref())?
+        .checked_add(1)
+        .ok_or(Outcome::PolicyInputStale)?;
+    tx.put(READMISSIONS, &feed_key(tx, partner.as_ref())?, &next)?;
+    if partner.is_some() {
+        if tx.exists(PARTNER_HELD, space.as_bytes())? {
+            tx.put(PARTNER_FEEDS_OWED, space.as_bytes(), &())?;
+        }
+        return Ok(());
+    }
+    if !rejoin_state(tx)?.resync_pending {
         return Ok(());
     }
     for space in resynced(tx)? {
@@ -73,10 +103,17 @@ pub(crate) fn readmitted(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.put(kind::SINGLETON, FEEDS_OWED, &())
 }
 
-/// The own broker answered for both its feeds in every space there is now. Heads that come without the
-/// question, as over the local API, do not say which spaces they cover, and settle nothing.
-pub(crate) fn feeds_read(tx: &Tx<'_>) -> Result<()> {
-    tx.delete(kind::SINGLETON, FEEDS_OWED)
+/// A broker, the own one or a `partner`'s, answered for both its feeds in `spaces`, which are all it
+/// sequences now. Heads that come without the question, as over the local API, do not say which
+/// spaces they cover, and settle nothing.
+pub(crate) fn feeds_read(tx: &Tx<'_>, partner: Option<&Partner>, spaces: &[SpaceId]) -> Result<()> {
+    if partner.is_none() {
+        return tx.delete(kind::SINGLETON, FEEDS_OWED);
+    }
+    for space in spaces {
+        tx.delete(PARTNER_FEEDS_OWED, space.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Whether nobody is left to commit this device's fresh leaf: the restored state knows no other
@@ -128,6 +165,16 @@ const PARTNER_HELD: &str = "partner-space-resync";
 /// Whether effects in `space` wait for a resynchronization (§4.6 step 5).
 pub(crate) fn resync_held(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(rejoin_state(tx)?.resync_pending || tx.exists(PARTNER_HELD, space.as_bytes())?)
+}
+
+/// A normal restart also marks device-wide work pending. Distinguish
+/// actual lost state for scoped recovery that starts no E2/E3 action.
+pub(crate) fn restore_unresolved(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    let state = rejoin_state(tx)?;
+    Ok(tx.exists(PARTNER_HELD, space.as_bytes())?
+        || (state.resync_pending
+            && state.detected_at.is_some()
+            && !tx.exists(kind::SINGLETON, LOGS_RESTORED)?))
 }
 
 /// The spaces that `partner` sequences which are held, or to which this device has to be admitted
@@ -182,6 +229,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
+            && crate::succession::current(tx, record.space)?.is_none()
             && crate::sequencer::partner(tx, record.space)?.is_none()
             && !crate::native_broker::is_unpublished(tx, record.space)?
         {
@@ -197,6 +245,37 @@ pub(crate) fn resync_due(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
     Ok(rejoin_state(ctx.tx)?.resync_pending && !rejoining(ctx)?)
 }
 
+const SUSPECT: &[u8] = b"suspect-device-key";
+
+impl Endpoint {
+    /// Report a suspected device key offline (§4.6). Stop this installation first.
+    /// Retire this copy before it can present the certificate, even if both counters
+    /// were rolled back together. Revoke other copies separately from a trusted device.
+    pub fn suspect_device(store: rtk_store::EndpointStore, keystore: &dyn KeyStore) -> Result<()> {
+        let key = keystore
+            .signing_key(crate::keys::DEVICE_KEY)?
+            .ok_or(Outcome::NotFound)?;
+        let db = crate::store::Db::new(store, key.verifying_key().to_bytes())?;
+        db.txn(|tx| {
+            if !tx.exists(kind::SINGLETON, IDENTITY)? {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            if !tx.exists(kind::SINGLETON, SUSPECT)? {
+                discard_restored_state(tx)?;
+                tx.put(kind::SINGLETON, SUSPECT, &true)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn require_unsuspected(tx: &Tx<'_>) -> Result<()> {
+    if tx.exists(kind::SINGLETON, SUSPECT)? {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
 /// The startup check (spec 02 §4.5).
 pub(crate) fn startup(
     tx: &Tx<'_>,
@@ -204,6 +283,7 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
+    require_unsuspected(tx)?;
     if tx.get::<bool>(kind::SINGLETON, crate::endpoint::DUPLICATE)? == Some(true) {
         return Err(Outcome::DeviceDuplicate.into());
     }
@@ -306,11 +386,10 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
     views_unknown(tx, None)?;
+    crate::link_enroll::restored(tx, None)?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
-    for org in crate::partner::orgs(tx)? {
-        facts::forget_partner_marks(tx, org)?;
-    }
+    facts::forget_partner_marks(tx, None)?;
     hold_partners(tx, true)?;
     tx.delete_prefix(kind::SEQ_GENERATION, &[])?;
     facts::resume_burn_feeds(tx)?;
@@ -340,13 +419,14 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         crate::endpoint::with_mls(ctx, |p, _| Ok(rtk_mls::Group::from_space(space).retire(p)?))?;
         crate::evidence::resume_in(ctx.tx, space)?;
         views_unknown(ctx.tx, Some(space))?;
+        crate::link_enroll::restored(ctx.tx, Some(space))?;
         ctx.tx.delete(FLOW, space.as_bytes())?;
         ctx.tx.delete(READMITTERS, space.as_bytes())?;
         crate::permission::forget_in(ctx.tx, space)?;
         ctx.tx.put(PARTNER_HELD, space.as_bytes(), &true)?;
         rejoin_anew(ctx.tx, record)?;
     }
-    facts::forget_partner_marks(ctx.tx, partner.org)
+    facts::forget_partner_marks(ctx.tx, Some(partner))
 }
 
 /// A restored copy cannot know whether a per-principal (view-once, after-n-reads) message was
@@ -373,8 +453,169 @@ fn views_unknown(tx: &Tx<'_>, only: Option<SpaceId>) -> Result<()> {
     Ok(())
 }
 
+const PUBLISH_GROUP: &str = "publish-rejoin-point";
+const PUBLIC_GROUP: &str = "external-rejoin-group-info";
+
+/// Only a public signed checkpoint survives a restore. Save it atomically with the epoch.
+pub(crate) fn checkpoint(ctx: &mut crate::endpoint::Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !space::load(ctx.tx, space)?.group.external_rejoin {
+        ctx.tx.delete(PUBLISH_GROUP, space.as_bytes())?;
+        return ctx.tx.delete(PUBLIC_GROUP, space.as_bytes());
+    }
+    let keys = ctx.inner.keys();
+    let point = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).rejoin_point(p, keys.mls(), v)?)
+    })?;
+    ctx.tx.put(
+        PUBLISH_GROUP,
+        space.as_bytes(),
+        &(space, point.statement.epoch),
+    )?;
+    ctx.tx.put(PUBLIC_GROUP, space.as_bytes(), &point)
+}
+
+pub(crate) fn external_pending(record: &space::SpaceRecord) -> bool {
+    record.state == SpaceState::Rejoining
+        && record.group.external_rejoin
+        && record.pending_commit.is_some()
+}
+
+pub(crate) fn publication(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    route: &crate::succession::Route,
+) -> Result<Option<(SpaceId, u64, rtk_proto::Frame)>> {
+    use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
+    for (_, (space, epoch)) in ctx.tx.scan::<(SpaceId, u64)>(PUBLISH_GROUP, &[])? {
+        if !route.serves(space) || space::load(ctx.tx, space)?.state != SpaceState::Active {
+            continue;
+        }
+        let point = ctx
+            .tx
+            .require(PUBLIC_GROUP, space.as_bytes(), "public rejoin checkpoint")?;
+        let cap = rtk_proto::caps::SIGNATURE_BINDING
+            .parse()
+            .map_err(|_| SdkError::Invalid("capability"))?;
+        let frame = crate::client::domain_frame(
+            ctx,
+            cap,
+            REJOIN_POINT.into(),
+            RejoinQuery {
+                space,
+                point: Some(point),
+            },
+        )?;
+        return Ok(Some((space, epoch, frame)));
+    }
+    Ok(None)
+}
+
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
+    if tx.get(PUBLISH_GROUP, space.as_bytes())? == Some((space, epoch)) {
+        tx.delete(PUBLISH_GROUP, space.as_bytes())?;
+    }
+    Ok(())
+}
+
+type LatestPoint = (u64, Option<Signed<rtk_proto::RejoinPoint>>);
+
+fn try_external(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    latest: LatestPoint,
+) -> Result<bool> {
+    let mut record = space::load(ctx.tx, space)?;
+    if external_pending(&record) {
+        return Ok(true);
+    }
+    if record.state != SpaceState::Rejoining || !record.group.external_rejoin {
+        return Ok(false);
+    }
+    let local = ctx
+        .tx
+        .get::<Signed<rtk_mls::RejoinPoint>>(PUBLIC_GROUP, space.as_bytes())?;
+    let (epoch, peer) = latest;
+    if crate::verification::last_epoch(ctx.tx, space)?.is_some_and(|(held, _)| epoch < held) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let Some(current) = local
+        .as_ref()
+        .filter(|p| p.statement.epoch == epoch)
+        .or_else(|| peer.as_ref().filter(|p| p.statement.epoch == epoch))
+    else {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "current signed rejoin checkpoint unavailable",
+            space,
+            epoch
+        );
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    let reporter = &current.statement.certificate;
+    let identity = ctx.identity()?;
+    let witness = if let Some(local) = &local {
+        let held = local.verify(&identity.certificate.statement.device_key)?;
+        if held.space != space || held.epoch > epoch {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        held.members
+            .iter()
+            .find(|m| m == &reporter)
+            .ok_or(Outcome::NotAdmitted)?
+    } else if record.acknowledged_devices.contains(&reporter.device)
+        || reporter == &identity.certificate.statement
+    {
+        // A pre-checkpoint snapshot still has authenticated membership. MLS
+        // checks the certificate against the local device history as well.
+        reporter
+    } else {
+        return Err(Outcome::NotAdmitted.into());
+    };
+    if !current
+        .statement
+        .members
+        .contains(&identity.certificate.statement)
+    {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    require_unsuspected(ctx.tx)?;
+    let header = outbox::commit_header(ctx, &mut record)?;
+    let keys = ctx.inner.keys();
+    let wire = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).external_rejoin_from(
+            p,
+            keys.mls(),
+            witness,
+            current,
+            &header,
+            &record.group,
+            v,
+        )?)
+    })?;
+    let id = outbox::queue_commit(ctx, space, header, wire, space::CommitPurpose::Update)?;
+    if current
+        .statement
+        .members
+        .iter()
+        .any(|m| !record.acknowledged_devices.contains(&m.device))
+    {
+        record.membership_generation = record.membership_generation.saturating_add(1);
+    }
+    record.pending_commit = Some(id);
+    space::store(ctx.tx, &record)?;
+    ctx.tx.delete(PUBLISH_GROUP, space.as_bytes())?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Admission,
+        "queued external replacement of this device leaf",
+        space
+    );
+    Ok(true)
+}
+
 /// The space waits for a fresh leaf, and nothing sealed under the old state is sent.
 fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
+    tx.delete(PUBLISH_GROUP, record.space.as_bytes())?;
     if record.state == SpaceState::Active {
         record.state = SpaceState::Rejoining;
     }
@@ -399,6 +640,13 @@ fn rejoin_anew(tx: &Tx<'_>, mut record: space::SpaceRecord) -> Result<()> {
 /// A restored device's request to be admitted again with a fresh leaf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RejoinRequest {
+    /// An incomplete original handoff is being replaced. This hint can
+    /// defer a reply but confers no right to enter the space.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing: Option<rtk_types::Seq>,
+    /// Proof for a named certifier requirement (§4.11).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certification: Option<String>,
     /// The space.
     pub space: SpaceId,
     /// The fresh KeyPackage.
@@ -421,6 +669,10 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            missing: compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
+            certification: compat::Newer<Option<String>>,
             space: SpaceId,
             #[serde(with = "serde_bytes")]
             key_package: Vec<u8>,
@@ -432,6 +684,8 @@ impl<'de> Deserialize<'de> for RejoinRequest {
         }
         let f: Fields = compat::fields(deserializer)?;
         Ok(Self {
+            missing: f.missing.0,
+            certification: f.certification.0,
             space: f.space,
             key_package: f.key_package,
             consent: f.consent,
@@ -479,11 +733,8 @@ impl Endpoint {
                 head.is_some_and(|(_, at)| at.is_fresh(ctx.now, bound))
             };
             if ctx.tx.exists(kind::SINGLETON, FEEDS_OWED)?
-                || !fresh(
-                    marks.revocation,
-                    rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-                )
-                || !fresh(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+                || !fresh(marks.revocation, ctx.bounds()?.revocation_feed_freshness())
+                || !fresh(marks.burn, ctx.bounds()?.burn_sync_max_staleness())
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
@@ -568,6 +819,7 @@ impl Endpoint {
             )?;
             let permission = Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
+                    home: crate::secret_gate::directory(ctx)?.map(Box::new),
                     principal: cert.principal,
                     org: identity.credential.statement.org,
                     device: cert.device,
@@ -579,6 +831,8 @@ impl Endpoint {
                 ctx.inner.keys().signing(),
             )?;
             Ok(RejoinRequest {
+                missing: crate::missed::inherited_gap(ctx.tx, space)?,
+                certification: crate::identity_bindings::certification(ctx, &record.policy.policy)?,
                 permission: Some(permission),
                 space,
                 key_package,
@@ -699,15 +953,18 @@ fn readmitter(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
-/// Whether `device` is still a member of `space` in this endpoint's view, and one that may stay: whoever
+/// Whether `of` is still a member of `space` in this endpoint's view, and one that may stay: whoever
 /// has to leave gets no fresh leaf.
 fn may_return(
     ctx: &mut crate::endpoint::Ctx<'_>,
     space: SpaceId,
-    device: rtk_types::DeviceId,
+    of: (PrincipalId, rtk_types::DeviceId),
 ) -> Result<bool> {
     let roster = space::roster(ctx, space)?;
-    let Some(member) = roster.iter().find(|member| member.device == device) else {
+    let Some(member) = roster
+        .iter()
+        .find(|member| (member.principal, member.device) == of)
+    else {
         return Ok(false);
     };
     let leaves = crate::receive::verdict(crate::departure::reason(ctx, space, member))?;
@@ -755,7 +1012,7 @@ pub(crate) fn receive_rejoin_notice(
         return Err(Outcome::PolicyDenied.into());
     }
     rejoin.consent.verify(&key)?;
-    if !may_return(ctx, space, certificate.device)? {
+    if !may_return(ctx, space, (requester, certificate.device))? {
         return Err(Outcome::NotAdmitted.into());
     }
     let at = readmit_key(space, request);
@@ -816,7 +1073,8 @@ impl Endpoint {
             .run(|ctx| {
                 let mut owed = Vec::new();
                 for record in space::all(ctx.tx)? {
-                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                    if record.state != SpaceState::Removed
+                        && crate::missed::evidence_owed(ctx.tx, record.space)?
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
                         owed.push(record.space);
@@ -854,12 +1112,16 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<()> {
         // A device that stopped because it missed a control is not held, and comes back all the same.
-        let (held, owed, away) = self
+        let (held, owed, away, unfed) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
                     crate::missed::evidence_owed(ctx.tx, space)?,
                     asks(ctx, &space::load(ctx.tx, space)?)?,
+                    match ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())? {
+                        true => crate::sequencer::partner(ctx.tx, space)?,
+                        false => None,
+                    },
                 ))
             })
             .await?;
@@ -869,12 +1131,18 @@ impl Endpoint {
         if !held && !owed {
             return Ok(());
         }
+        // It came back after this round had read the partner's feeds.
+        if unfed.is_some() {
+            crate::secret_gate::read_feeds_of(self, client, unfed).await?;
+        }
         client.synchronize_evidence(space).await?;
         if !held {
             return Ok(());
         }
         self.run(move |ctx| {
-            if crate::burn_sync::unread(ctx.tx, space)? {
+            if ctx.tx.exists(PARTNER_FEEDS_OWED, space.as_bytes())?
+                || crate::burn_sync::unread(ctx.tx, space)?
+            {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {
@@ -907,6 +1175,7 @@ impl Endpoint {
                 crate::contradiction::settled(ctx.tx, space)?;
             }
             record.state = SpaceState::Removed;
+            crate::contradiction::loss_over(ctx, space)?;
             crate::removal::forget(ctx.tx, space)?;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
@@ -918,6 +1187,34 @@ impl Endpoint {
     }
 
     async fn rejoin_space(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<()> {
+        let (pending, fetch) = self
+            .run(move |ctx| {
+                let record = space::load(ctx.tx, space)?;
+                Ok((
+                    external_pending(&record),
+                    record.state == SpaceState::Rejoining && record.group.external_rejoin,
+                ))
+            })
+            .await?;
+        if pending {
+            return Ok(());
+        }
+        if fetch {
+            use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
+            let cap = rtk_proto::caps::SIGNATURE_BINDING
+                .parse()
+                .map_err(|_| SdkError::Invalid("capability"))?;
+            let reply = client
+                .domain_request(cap, REJOIN_POINT.into(), RejoinQuery { space, point: None })
+                .await?;
+            let latest: LatestPoint = rtk_codec::from_slice(&reply.body)?;
+            if self
+                .run_changed(move |ctx| try_external(ctx, space, latest))
+                .await?
+            {
+                return Ok(());
+            }
+        }
         // A request that lapsed unanswered counts against its readmitter: the next request asks
         // the next one.
         let (flow, lapsed, late) = self
@@ -939,6 +1236,14 @@ impl Endpoint {
                 .await
                 .is_ok_and(|answered| answered)
         {
+            return Ok(());
+        }
+        // The request takes a position in the log. While the broker's record is short, other members
+        // may hold something else there, and the space would stop at them (§4.6, §19).
+        if !self.compared(client, space).await? {
+            if let Some(flow) = flow.filter(|flow| flow.sent) {
+                self.answered(client, space, flow.request).await?;
+            }
             return Ok(());
         }
         let flow = match flow {
@@ -999,6 +1304,33 @@ impl Endpoint {
         }
         self.answered(client, space, flow.request).await?;
         Ok(())
+    }
+
+    /// Whether the broker's record of `space` reaches as far as this device knows that it went. Asked
+    /// each time, so that a device that waits also learns when the record is whole again.
+    async fn compared(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<bool> {
+        let signed = match client.synchronize_space_burns(space).await {
+            Ok(signed) => signed,
+            // A member removed this device meanwhile, so the broker tells it nothing about the
+            // space. It took that removal into the record it has now.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::NotFound | Outcome::NotAdmitted | Outcome::PolicyDenied
+                ) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => {
+                // Only a loss that is known makes it wait for an answer.
+                let lost = self
+                    .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
+                    .await?;
+                return if lost { Err(error) } else { Ok(true) };
+            }
+        };
+        self.run_changed(move |ctx| crate::contradiction::compared(ctx, space, signed))
+            .await
     }
 
     /// Join through the Welcome that answers `request`, if there is one. One that comes before this
@@ -1091,6 +1423,7 @@ impl Endpoint {
     ) -> Result<()> {
         let space = readmission.rejoin.space;
         let device = readmission.rejoin.certificate.statement.device;
+        let returning = (readmission.rejoin.certificate.statement.principal, device);
         let expiry = readmission.rejoin.consent.statement.expiry;
         // A commit the sequencer refused is retried from the step it belongs to, at a later
         // pass; one that is only slow to arrive is awaited again at the next pass.
@@ -1111,7 +1444,9 @@ impl Endpoint {
                 // has to leave, and is no member to readmit.
                 ReadmitPhase::Commit
                     if self.now() >= expiry
-                        || !self.run(move |ctx| may_return(ctx, space, device)).await? =>
+                        || !self
+                            .run(move |ctx| may_return(ctx, space, returning))
+                            .await? =>
                 {
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))

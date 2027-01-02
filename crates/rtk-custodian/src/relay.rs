@@ -115,7 +115,7 @@ impl Custodian {
     fn decide_relay(
         &self,
         record: &HandleRecord,
-        ledger: Option<&LeakageLedger>,
+        state: &crate::state::State,
         call: &RelayCall,
         child: &UsePolicy,
         child_leak: SliceId,
@@ -127,6 +127,13 @@ impl Custodian {
         self.check_feed(record, self.now())?;
         // What the policy, and so every reader of the relay certificate, calls this custodian.
         let me = self.inner.keys.named_in(&record.bundle.policy);
+        self.admit_caller(
+            record,
+            crate::evidence::Needed::Share,
+            call.caller,
+            &call.facts,
+            self.now(),
+        )?;
         if record.revoked || record.envelope.is_none() {
             return Err(Error::denied("expired, revoked or burned handle"));
         }
@@ -154,10 +161,25 @@ impl Custodian {
             .iter()
             .find(|s| s.custodian == me)
             .map_or(SliceId([0; 16]), |s| s.id);
-        let mut ledger = ledger
+        let mut ledger = state
+            .registry
+            .ledgers()
+            .get(&record.lineage)
             .cloned()
             .ok_or_else(|| Error::denied("lineage ledger missing"))?;
-        let observed = self.observed_capabilities(parent);
+        self.inner
+            .designations
+            .require_signed_version(state, child)?;
+        if !record
+            .bundle
+            .policy
+            .relay
+            .as_ref()
+            .is_some_and(|relay| relay.approved(call.approved_by))
+        {
+            return Err(Error::denied("nobody the policy names approved this relay"));
+        }
+        let observed = self.held_capabilities(state, record);
         let winner = match &record.spend {
             Some(log) => log.winner(&child.digest()?),
             None => None,
@@ -173,52 +195,53 @@ impl Custodian {
         // budget, never copied.
         let bits = ledger.slice_cap(record.leak_slice).unwrap_or(0) / 2;
         let mut state = record.state.clone();
-        let decision = state.relay(
-            &verified,
-            child,
-            &RelayContext {
-                observed_capabilities: &observed,
-                leakage: LeakTransfer {
-                    source: record.leak_slice,
-                    owner: self.inner.keys.ledger_owner(),
-                    child: child_leak,
-                    bits,
-                },
-                role_membership_verified: call.role_membership_verified,
-                target: &call.request.to,
-                share_authorized: call.facts.authority_allowed
-                    && call.facts.approvals_satisfied
-                    && call.facts.andon_clear,
-                consent: call.consent,
-                source_custodian: me,
-                source_slice,
-                grant: SliceGrant {
-                    id: child_slice,
-                    custodian: call.request.recipient.custodian_key.into(),
-                    size: u64::from(call.request.uses.unwrap_or(0)),
-                },
-                register: winner,
-                revocation_as_of: call.facts.revocation_as_of,
-                path: RecipientPath {
-                    mode: CarryMode::S2Bound,
-                    agent: call.recipient_is_agent,
-                    enforcement: call.recipient_enforcement,
-                    custody: Custody {
-                        class: call.recipient_custody,
-                        basis: if call.recipient_attested {
-                            ClassBasis::Attested
-                        } else {
-                            ClassBasis::Declared
-                        },
-                    },
-                    veiled: false,
-                    signed_same_host_ack: false,
-                    require_attested: false,
-                },
+        let context = RelayContext {
+            observed_capabilities: &observed,
+            leakage: LeakTransfer {
+                lineage: record.lineage,
+                source: record.leak_slice,
+                owner: self.inner.keys.ledger_owner(),
+                child: child_leak,
+                bits,
             },
-            &mut ledger,
-            now,
-        )?;
+            role_membership_verified: call.role_membership_verified,
+            target: &call.request.to,
+            share_authorized: true,
+            consent: call.consent,
+            source_custodian: me,
+            source_slice,
+            grant: SliceGrant {
+                id: child_slice,
+                custodian: call.request.recipient.custodian_key.into(),
+                size: u64::from(call.request.uses.unwrap_or(0)),
+            },
+            register: winner,
+            revocation_as_of: call.facts.revocation_as_of,
+            path: RecipientPath {
+                mode: CarryMode::S2Bound,
+                agent: call.recipient_is_agent,
+                enforcement: call.recipient_enforcement,
+                custody: Custody {
+                    class: call.recipient_custody,
+                    basis: if call.recipient_attested {
+                        ClassBasis::Attested
+                    } else {
+                        ClassBasis::Declared
+                    },
+                },
+                veiled: false,
+                signed_same_host_ack: false,
+                require_attested: false,
+            },
+        };
+        #[cfg(feature = "test-support")]
+        let asked = self.asked(|| {
+            rtk_secrets::trace::Input::of_relay(&state, &verified, child, &context, &ledger)
+        });
+        let decision = state.relay(&verified, child, &context, &mut ledger, now);
+        #[cfg(feature = "test-support")]
+        self.answered(asked, &decision, &state, Some(&ledger), now)?;
+        let decision = decision?;
         Ok(Decided {
             state,
             ledger,
@@ -248,8 +271,7 @@ impl Custodian {
                 if policy.budget.mode != BudgetMode::Sequenced {
                     return Err(Error::policy("a relay reserves only a sequenced budget"));
                 }
-                let ledger = state.registry.ledgers().get(&record.lineage);
-                match self.decide_relay(record, ledger, call, &child, leak, now) {
+                match self.decide_relay(record, state, call, &child, leak, now) {
                     Ok(_) => Ok(None),
                     Err(error) if error.outcome == Outcome::SecretBudgetUnreachable => {
                         let uses = u64::from(call.request.uses.unwrap_or(0));
@@ -278,7 +300,6 @@ impl Custodian {
         items: &[ReserveProofItem],
     ) -> Result<ReserveProgress> {
         let now = self.now();
-        let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
             self.check_feed(&record, self.now())?;
@@ -290,8 +311,7 @@ impl Custodian {
             {
                 return Err(Error::denied("expired, revoked or burned handle"));
             }
-            let me = self.inner.keys.named_in(policy);
-            if record.advance_register(me, own, terminal, items)? {
+            if self.advance_register(&mut record, terminal, items)? {
                 txn.put_handle(handle, record.clone());
             }
             Ok(crate::usepath::reserve_progress(&record, &child))
@@ -325,6 +345,9 @@ impl Custodian {
                     if saved.binding != binding || saved.intent != call.intent {
                         return Err(Error::policy("relay request changed"));
                     }
+                    self.inner
+                        .designations
+                        .require_signed_version(&durable.state, &narrowing)?;
                     let payload = saved
                         .payload
                         .clone()
@@ -342,14 +365,8 @@ impl Custodian {
                     return Ok((payload, *transferred, entry));
                 }
                 let record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
-                let decided = self.decide_relay(
-                    &record,
-                    txn.registry().ledgers().get(&record.lineage),
-                    &call,
-                    &narrowing,
-                    leak,
-                    now,
-                )?;
+                let decided =
+                    self.decide_relay(&record, &durable.state, &call, &narrowing, leak, now)?;
                 let child = decided.child;
                 let parent = &record.bundle;
                 let certificate = Signed::sign(
@@ -423,10 +440,14 @@ impl Custodian {
                             .collect(),
                         (child.budget.mode != BudgetMode::None).then_some(decided.transferred),
                         child.expires,
-                        vec![
-                            rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
-                            crate::ingest::creation_label(record.origin, record.importer),
-                        ],
+                        self.published_labels(
+                            &durable.state,
+                            &bundle,
+                            record.version,
+                            record.origin,
+                            record.importer,
+                            rtk_secrets::custody::KindBasis::observed(record.recognized),
+                        ),
                     ),
                     envelopes: vec![envelope],
                     policy: bundle.encode()?,

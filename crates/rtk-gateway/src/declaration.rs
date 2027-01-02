@@ -45,7 +45,7 @@ impl Declaration {
         let declaration = signed
             .verify(operator_key)
             .map_err(|_| Error::new(Outcome::SignatureInvalid, "operator declaration signature"))?;
-        if declaration.device != device || declaration.at > now {
+        if declaration.device != device || declaration.at.is_ahead_of(now) {
             return Err(Error::new(
                 Outcome::PolicyDenied,
                 "invalid operator-and-infrastructure declaration",

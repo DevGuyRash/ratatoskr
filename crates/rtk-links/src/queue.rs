@@ -622,7 +622,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             }
             return Ok(DepositResult::Redeemed {
                 redemption: redeemed.redemption,
-                receipt: redeemed.receipt,
+                receipt: Box::new(redeemed.receipt),
             });
         }
         let now = self.clock.now();
@@ -683,7 +683,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(DepositResult::Redeemed {
             redemption,
-            receipt,
+            receipt: Box::new(receipt),
         })
     }
 
@@ -695,14 +695,14 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         receiver: &DeviceCertificate,
         header: &SignedHeader,
         annotation: SignedAnnotation,
-        broker: &BrokerSigner<'_>,
+        sequencer: &rtk_crypto::VerifyingKey,
     ) -> Result<()> {
         let mut tx = self.current().await?;
         let mut redeemed = load_redeemed(&mut tx, id)
             .await?
             .ok_or_else(Error::hidden)?;
         let h = header.verify(&receiver.device_key)?;
-        let a = annotation.verify(&broker.key.verifying_key())?;
+        let a = annotation.verify(sequencer)?;
         if redeemed.receiver != receiver.principal
             || h.sender_device != receiver.device
             || h.space != self.space

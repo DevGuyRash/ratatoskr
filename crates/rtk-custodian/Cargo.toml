@@ -15,7 +15,7 @@ default = []
 # live in `adapters/http/`.
 adapter-http = []
 egress-proxy = ["adapter-http", "dep:rcgen", "dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:bytes", "dep:rustls", "dep:tokio-rustls", "dep:url"]
-remote-custodian = ["dep:rustls", "dep:tokio-rustls"]
+remote-custodian = ["dep:rustls", "dep:tokio-rustls", "dep:nix", "dep:tempfile"]
 adapter-cloud = ["adapter-http", "dep:rustls"]
 adapter-aws = ["adapter-http", "dep:url", "rtk-net/sigv4"]
 adapter-llm = ["adapter-http"]
@@ -24,6 +24,8 @@ adapter-registry = ["adapter-http"]
 # CI runners, GitHub Actions first (§25 E1 queue 7).
 adapter-ci = ["adapter-http"]
 adapter-ssh = ["dep:russh"]
+# A PIN for a smartcard or an HSM beside the custodian, through OpenSC.
+adapter-pkcs11 = ["dep:ssh-key", "dep:nix", "dep:tempfile"]
 adapter-postgres = ["dep:pbkdf2", "dep:sha2", "dep:stringprep", "dep:subtle"]
 adapter-platform = ["dep:url"]
 adapter-platform-email = ["adapter-platform"]
@@ -32,10 +34,10 @@ adapter-platform-github = ["adapter-platform", "dep:rustls"]
 adapter-platform-discord = ["adapter-platform"]
 adapter-platform-sms = ["adapter-platform"]
 adapter-platform-teams = ["adapter-platform"]
-adapter-platform-matrix = ["adapter-platform"]
+adapter-platform-matrix = ["adapter-platform", "dep:matrix-sdk-crypto", "dep:matrix-sdk-common", "dep:async-trait", "dep:ruma"]
 adapter-platform-telegram = ["adapter-platform"]
 adapter-platform-twilio = ["adapter-platform", "dep:hmac", "dep:sha1"]
-adapter-platform-voice = ["adapter-platform"]
+adapter-platform-voice = ["adapter-platform-twilio"]
 # Appendix G's worked-example adapter (`acme-http`) and its reflecting variant, for the
 # canonical scenario, the rehearsal harness and this crate's tests. Never enabled in rtkd.
 adapter-reference = ["adapter-http"]
@@ -60,9 +62,10 @@ cell-hypervisor = ["dep:nix", "dep:tempfile"]
 futures = { workspace = true, features = ["std", "async-await"] }
 rtk-types.workspace = true
 rtk-identity.workspace = true
+rtk-broker.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true
-rtk-crypto.workspace = true
+rtk-crypto = { workspace = true, features = ["sshsig"] }
 rtk-proto.workspace = true
 rtk-policy.workspace = true
 rtk-secrets.workspace = true
@@ -80,8 +83,13 @@ tracing.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
 rusqlite.workspace = true
+matrix-sdk-crypto = { workspace = true, optional = true }
+matrix-sdk-common = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+ruma = { workspace = true, optional = true }
 http.workspace = true
 data-encoding.workspace = true
+aws-lc-rs.workspace = true
 ed25519-dalek.workspace = true
 url = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
@@ -115,6 +123,9 @@ toml.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+matrix-sdk-crypto = { workspace = true, features = ["testing"] }
+matrix-sdk-test.workspace = true
+assert_matches.workspace = true
 rcgen.workspace = true
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true
@@ -136,7 +147,7 @@ required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "http_use"
-required-features = ["adapter-reference"]
+required-features = ["adapter-reference", "test-support"]
 
 [[test]]
 name = "crypto"
@@ -160,7 +171,15 @@ required-features = ["test-support"]
 
 [[test]]
 name = "ci"
-required-features = ["adapter-ci"]
+required-features = ["adapter-ci", "test-support"]
+
+[[test]]
+name = "shared_shlink"
+required-features = ["adapter-http", "test-support"]
+
+[[test]]
+name = "platform"
+required-features = ["test-support"]
 
 [[test]]
 name = "postgres"
@@ -176,7 +195,7 @@ required-features = ["cell-hypervisor"]
 
 [[test]]
 name = "pass2"
-required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto"]
+required-features = ["adapter-aws", "adapter-llm", "adapter-git", "adapter-registry", "egress-proxy", "remote-custodian", "adapter-reference", "adapter-crypto", "test-support"]
 
 [lints]
 workspace = true

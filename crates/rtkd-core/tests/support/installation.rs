@@ -9,19 +9,24 @@ use release_records::Desk;
 use rtk_env::Clock;
 use rtk_sdk::installation::BuildConformance;
 use rtk_types::{HasOutcome, Outcome};
-use rtkd_core::service::{CONSTRUCTION, SystemInstaller, uninstall};
+use rtkd_core::service::{CONSTRUCTION, Service, SystemInstaller, remove_services, uninstall};
 use std::{
     os::unix::{
         fs::{MetadataExt, PermissionsExt},
         process::CommandExt,
     },
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
 pub fn dispatch(args: &[String]) -> bool {
     if args.first().is_some_and(|arg| arg == "installation-apply") {
         named(&args[1]).apply().unwrap();
+        return true;
+    }
+    if args.first().is_some_and(|arg| arg == "installation-remove") {
+        let service = Service::parse(&args[1]).unwrap();
+        remove_services(Path::new("/image"), &[service].into()).unwrap();
         return true;
     }
     if args
@@ -87,6 +92,7 @@ pub fn dispatch(args: &[String]) -> bool {
     nix::unistd::chroot(root).unwrap();
     std::env::set_current_dir("/").unwrap();
     image();
+    container_image();
     true
 }
 
@@ -97,7 +103,9 @@ fn named(name: &str) -> SystemInstaller {
     let at = |suffix: &str| Path::new(RELEASE).join(format!("{name}{suffix}"));
     SystemInstaller {
         root: "/image".into(),
+        container: false,
         operator: Some("owner".into()),
+        person: None,
         executable: Some(at("")),
         release: Some(at(".release")),
         conformance: Some(at(".conformance")),
@@ -108,6 +116,7 @@ fn named(name: &str) -> SystemInstaller {
         bridges: Default::default(),
         networks: Default::default(),
         brokers: Default::default(),
+        remote_custodians: Default::default(),
         kt_trust: Default::default(),
         partner_orgs: Default::default(),
         backup_keys: Default::default(),
@@ -133,6 +142,76 @@ fn released(desk: &Desk, name: &str, version: u64, from: Option<u64>) -> SystemI
         .unwrap();
     put(".conformance", rtk_codec::to_vec(&conformance).unwrap());
     named(name)
+}
+
+/// §17.5 "Containers": an image holds the programs, the accounts and the records, and no seed and no
+/// unit. The next image is made from it, and only as an image.
+fn container_image() {
+    let image = Path::new("/container");
+    let at = |path: &str| image.join(path);
+    std::fs::create_dir_all(at("etc")).unwrap();
+    let desk = Desk::open(Path::new("/container-desk")).unwrap();
+    let trust = rtk_codec::to_vec(&desk.trust().unwrap()).unwrap();
+    std::fs::write(Path::new(RELEASE).join("release-trust.rce"), trust).unwrap();
+    let made = |name: &str, version, construction: &str| {
+        let mut installer = released(&desk, name, version, None);
+        let record = desk
+            .conformance(BuildConformance {
+                sha256: rtk_crypto::sha256(name.as_bytes()),
+                constructions: [construction.to_owned()].into(),
+                cell_init: None,
+                proof: [1; 32],
+                issued_at: rtk_env::SystemClock.now(),
+            })
+            .unwrap();
+        let path = installer.conformance.as_ref().unwrap();
+        std::fs::write(path, rtk_codec::to_vec(&record).unwrap()).unwrap();
+        installer.root = image.to_owned();
+        installer.container = true;
+        installer
+    };
+    let own = rtk_labels::platform::LINUX_CONTAINER;
+    let first = made("contained-one", 1, own);
+    let outcome = |result: rtkd_core::Result<()>| result.unwrap_err().outcome();
+    assert_eq!(outcome(first.apply()), Outcome::NotFound, "no base image");
+    let accounts = "root:x:0:0::/:/usr/bin/bash\nowner:x:1000:1000::/:/usr/bin/bash\n";
+    std::fs::write(at("etc/passwd"), accounts).unwrap();
+    std::fs::write(at("etc/group"), "owner:x:1000:\n").unwrap();
+    // A base that was once started has a name, which everybody with the image would share.
+    std::fs::write(at("etc/machine-id"), "0123\n").unwrap();
+    let mut live = first.clone();
+    live.root = "/".into();
+    assert_eq!(outcome(live.apply()), Outcome::Malformed);
+    // What was proved of systemd's services says nothing about containers.
+    let other = made("contained-one", 1, CONSTRUCTION);
+    assert_eq!(outcome(other.apply()), Outcome::SignatureInvalid);
+
+    made("contained-one", 1, own).apply().unwrap();
+    let mut next = made("contained-two", 2, own);
+    next.release_trust = None;
+    next.apply().unwrap();
+    let program = std::fs::read(at("opt/ratatoskr/rtkd")).unwrap();
+    assert_eq!(program, b"contained-two");
+    let accounts = std::fs::read_to_string(at("etc/passwd")).unwrap();
+    for name in ["rtk-custodian-endpoint:", "rtk-endpoint:"] {
+        assert!(accounts.lines().any(|line| line.starts_with(name)));
+    }
+    assert!(at("opt/ratatoskr/endpoint/conformance.rce").is_file());
+    assert_eq!(
+        std::fs::read(at("opt/ratatoskr/endpoint/rtkd")).unwrap(),
+        program
+    );
+    for absent in [
+        "etc/ratatoskr/credentials",
+        "etc/ratatoskr/operator",
+        "etc/systemd",
+    ] {
+        assert!(!at(absent).exists(), "{absent}");
+    }
+    let named = std::fs::read_link(at("etc/machine-id")).unwrap();
+    assert_eq!(named, Path::new("/etc/ratatoskr/administered/machine-id"));
+    next.container = false;
+    assert_eq!(outcome(next.apply()), Outcome::PolicyDenied);
 }
 
 fn image() {
@@ -183,19 +262,23 @@ fn image() {
     for (operator, outcome) in [
         (None, Outcome::Malformed),
         (Some("nobody-here"), Outcome::NotFound),
-        (Some("rtk-custodian"), Outcome::PolicyDenied),
+        (Some("rtk-custodian-endpoint"), Outcome::PolicyDenied),
         (Some("root"), Outcome::PolicyDenied),
     ] {
         let mut installer = first.clone();
         installer.operator = operator.map(str::to_owned);
         refused(installer.apply(), outcome);
     }
+    // A service is paired with a custodian on another machine once it stands, not before.
+    let mut early = first.clone();
+    early.remote_custodians = [(Service::Endpoint, PathBuf::new())].into();
+    refused(early.apply(), Outcome::NotFound);
     assert!(!at("etc/ratatoskr").exists() && !at("opt").exists());
     // An account of that name that the installer did not make is never adopted.
     let accounts = std::fs::read(at("etc/passwd")).unwrap();
     std::fs::write(
         at("etc/passwd"),
-        "owner:x:1000:1000::/:/usr/bin/bash\nrtk-custodian:x:7:7::/:/usr/bin/bash\n",
+        "owner:x:1000:1000::/:/usr/bin/bash\nrtk-custodian-endpoint:x:7:7::/:/usr/bin/bash\n",
     )
     .unwrap();
     refused(first.apply(), Outcome::PolicyDenied);
@@ -211,13 +294,17 @@ fn image() {
         let line = passwd.lines().find(|line| line.starts_with(user)).unwrap();
         line.split(':').nth(2).unwrap().parse().unwrap()
     };
-    assert_ne!(uid("rtk-custodian:"), uid("rtk-endpoint:"));
-    assert_eq!(
-        owner("var/lib/rtk-custodian"),
-        (uid("rtk-custodian:"), 0o700)
-    );
+    assert_ne!(uid("rtk-custodian-endpoint:"), uid("rtk-endpoint:"));
     assert_eq!(owner("var/lib/rtk-installer"), (0, 0o700));
     assert_eq!(owner("opt/ratatoskr/rtkd"), (0, 0o755));
+    assert_eq!(owner("opt/ratatoskr/endpoint"), (0, 0o755));
+    // The service runs a name of its own for the one installed program.
+    let inode = |path: &str| std::fs::metadata(at(path)).unwrap().ino();
+    assert_eq!(
+        inode("opt/ratatoskr/endpoint/rtkd"),
+        inode("opt/ratatoskr/rtkd")
+    );
+    assert_eq!(owner("opt/ratatoskr/endpoint/conformance.rce"), (0, 0o644));
     assert_eq!(owner("etc/ratatoskr/install.json"), (0, 0o644));
     assert_eq!(owner("etc/ratatoskr/credentials"), (0, 0o700));
     assert_eq!(owner("etc/ratatoskr/credentials/endpoint.link"), (0, 0o600));
@@ -230,6 +317,16 @@ fn image() {
             .symlink_metadata()
             .is_ok()
     );
+
+    // Which custodian on another machine a service uses is kept like its other configuration, and
+    // an upgrade that does not name it leaves it.
+    let mut chosen = first.clone();
+    chosen.remote_custodians = [(Service::Endpoint, PathBuf::new())].into();
+    chosen.apply().unwrap();
+    let kept = "etc/ratatoskr/remote-custodian-endpoint.rce";
+    assert_eq!(owner(kept), (0, 0o644));
+    first.apply().unwrap();
+    assert_eq!(owner(kept), (0, 0o644));
 
     // Another account can hold a lock on whatever it can open, and that is nothing of the
     // installer's (finding 5).
@@ -303,7 +400,7 @@ fn image() {
     kept.operator = Some("successor".into());
     kept.apply().unwrap();
     assert_eq!(std::fs::read(at("opt/ratatoskr/rtkd")).unwrap(), b"second");
-    assert!(at("etc/ratatoskr/conformance.rce").exists());
+    assert!(at("opt/ratatoskr/endpoint/conformance.rce").exists());
     assert_eq!(
         owner("etc/ratatoskr/operator/endpoint.authorization"),
         (1001, 0o600)
@@ -312,7 +409,7 @@ fn image() {
     let mut third = released(&desk, "third", 5, None);
     third.conformance = None;
     third.apply().unwrap();
-    assert!(!at("etc/ratatoskr/conformance.rce").exists());
+    assert!(!at("opt/ratatoskr/endpoint/conformance.rce").exists());
 
     // An installed file that is missing is put back; one that was changed is the
     // administrator's, and nothing overwrites it.
@@ -420,12 +517,8 @@ fn image() {
             .parse::<u32>()
             .unwrap()
     };
-    assert_ne!(id("rtk-gateway:"), id("rtk-gateway-custodian:"));
-    assert_ne!(id("rtk-custodian:"), id("rtk-gateway-custodian:"));
-    assert_eq!(
-        owner("var/lib/rtk-gateway-custodian"),
-        (id("rtk-gateway-custodian:"), 0o700)
-    );
+    assert_ne!(id("rtk-gateway:"), id("rtk-custodian-gateway:"));
+    assert_ne!(id("rtk-custodian-endpoint:"), id("rtk-custodian-gateway:"));
     assert_eq!(owner("etc/ratatoskr/credentials/gateway.link"), (0, 0o600));
     assert_eq!(owner("opt/ratatoskr/rtk-gateway"), (0, 0o755));
     let next = released(&gateway, "gateway-two", 2, None);
@@ -445,15 +538,17 @@ fn image() {
     assert_eq!(owner("opt/ratatoskr/rtk-gateway"), (0, 0o755));
 
     swapped_configuration(&kept, &at("etc/ratatoskr/bridge-bridge-slack.toml"));
+    one_service_removed(&kept, &failing);
 
     uninstall(image).unwrap();
     for path in [
         "opt/ratatoskr",
         "etc/ratatoskr",
-        "var/lib/rtk-custodian",
+        "var/lib/rtk-custodian-endpoint",
         "var/lib/rtk-gateway",
-        "var/lib/rtk-gateway-custodian",
+        "var/lib/rtk-custodian-gateway",
         "var/lib/rtk-installer",
+        "etc/sysusers.d/ratatoskr-endpoint.conf",
         "etc/systemd/system/rtkd-run.service",
         "etc/systemd/system/multi-user.target.wants/rtkd-run.service",
     ] {
@@ -474,9 +569,9 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
     let at = |path: &str| Path::new("/image").join(path);
     let stores = [
         "var/lib/rtk-endpoint/keys",
-        "var/lib/rtk-custodian/endpoint/secrets",
+        "var/lib/rtk-custodian-endpoint/secrets",
         "var/lib/rtk-gateway/keys",
-        "var/lib/rtk-gateway-custodian/gateway/secrets",
+        "var/lib/rtk-custodian-gateway/secrets",
     ];
     let write = |text: &str| {
         for store in stores {
@@ -501,7 +596,16 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
         ["state", "files", "undo.json"]
             .iter()
             .any(|name| at("var/lib/rtk-installer").join(name).exists())
-            || at("opt/ratatoskr/rtkd.previous").exists()
+            || ["", "endpoint/", "gateway/"]
+                .iter()
+                .any(|service| at(&format!("opt/ratatoskr/{service}rtkd.previous")).exists())
+    };
+    let runs = |service: &str| {
+        std::fs::read_to_string(at(&format!("opt/ratatoskr/{service}/rtkd"))).unwrap()
+    };
+    let serve = |service: &str| {
+        let attempt = receipt()["attempt"].as_str().unwrap().to_owned();
+        std::fs::write(at(&format!("var/lib/rtk-{service}/served")), attempt).unwrap();
     };
     let mut version = 6;
     let mut next = || {
@@ -558,25 +662,85 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
             }
             kept.apply().unwrap();
             assert_eq!(installed(), before, "{when}");
+            for service in ["endpoint", "gateway"] {
+                assert_eq!(runs(service), before, "{service}: {when}");
+            }
             assert!(!spare(), "{when}");
             hold("before", &when);
             assert_eq!(receipt()["progress"], "complete", "{when}");
         }
     }
 
-    // A service of the new version served before the run was cut off: what it did stays done.
+    // Every service of the new version served before the run was cut off: what they did stays done.
     for point in ["install.complete", "install.started"] {
         write("before");
         let new = next();
         failing(&new, &format!("{point}=crash"));
         write("used");
-        let attempt = receipt()["attempt"].as_str().unwrap().to_owned();
-        std::fs::write(at("var/lib/rtk-endpoint/served"), attempt).unwrap();
+        serve("endpoint");
+        serve("gateway");
         kept.apply().unwrap();
         assert_eq!(installed(), new, "{point}");
         hold("used", point);
         assert!(!spare(), "{point}");
     }
+
+    // One served and the other did not. What the first did stays done; the other is at the version
+    // before, with the stores it had there, and stays there until a run brings it along. The way
+    // back can be cut off as well.
+    for (serving, waiting) in [("endpoint", "gateway"), ("gateway", "endpoint")] {
+        for again in std::iter::once(None).chain(all.iter().map(Some)) {
+            let when = format!("{serving} served, then {again:?}");
+            // `kept` names no build, so it installs the one that is there for every service.
+            kept.apply().unwrap();
+            let before = installed();
+            write("before");
+            let new = next();
+            failing(&new, "install.started=crash");
+            write("migrated");
+            serve(serving);
+            let attempt = receipt()["attempt"].clone();
+            if let Some(again) = again {
+                failing(&next(), &format!("{again}=crash"));
+            }
+            // This settles the upgrade and is refused before it installs anything itself.
+            let mut refused = kept.clone();
+            refused.executable = Some("/release/nothing-here".into());
+            assert!(refused.apply().is_err(), "{when}");
+            assert_eq!(installed(), new, "{when}");
+            assert_eq!(runs(serving), new, "{when}");
+            assert_eq!(runs(waiting), before, "{when}");
+            assert!(!spare(), "{when}");
+            for store in stores {
+                let text = if store.contains(serving) {
+                    "migrated"
+                } else {
+                    "before"
+                };
+                assert_eq!(
+                    std::fs::read_to_string(at(store)).unwrap(),
+                    format!("{text} {store}"),
+                    "{when}"
+                );
+            }
+            let settled = receipt();
+            assert_eq!(settled["progress"], "complete", "{when}");
+            // The one that serves is not asked to begin again.
+            assert_eq!(settled["attempt"], attempt, "{when}");
+            let digest = |text: &str| {
+                let digest = rtk_crypto::sha256(text.as_bytes());
+                digest.map(|byte| format!("{byte:02x}")).concat()
+            };
+            for (service, version) in [(serving, &new), (waiting, &before)] {
+                let path = format!("/opt/ratatoskr/{service}/rtkd");
+                assert_eq!(settled["files"][&path], digest(version), "{when}");
+            }
+        }
+    }
+    kept.apply().unwrap();
+    assert_eq!(runs("endpoint"), installed());
+    assert_eq!(runs("gateway"), installed());
+    write("used");
 
     // And an upgrade nothing interrupts keeps them.
     let new = next();
@@ -584,6 +748,102 @@ fn interrupted_upgrade(desk: &Desk, kept: &SystemInstaller, failing: &dyn Fn(&st
     assert_eq!(installed(), new);
     hold("used", "an upgrade");
     assert!(!spare());
+}
+
+/// One service goes, with its accounts, keys and files, also when its removal is cut off, and
+/// nothing of another changes.
+fn one_service_removed(kept: &SystemInstaller, failing: &dyn Fn(&str, &str)) {
+    let image = Path::new("/image");
+    let at = |path: &str| image.join(path);
+    let receipt = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(at("etc/ratatoskr/install.json")).unwrap()).unwrap()
+    };
+    let gateway = Service::parse("gateway").unwrap();
+    for (services, outcome) in [
+        ([Service::Endpoint], Outcome::PolicyDenied),
+        ([Service::parse("bridge-email").unwrap()], Outcome::NotFound),
+    ] {
+        let refused = remove_services(image, &services.into()).unwrap_err();
+        assert_eq!(refused.outcome(), outcome);
+    }
+    // An edit of the administrator's is not deleted with the service.
+    let unit = at("etc/systemd/system/rtkd-gateway.service");
+    let text = std::fs::read(&unit).unwrap();
+    std::fs::write(&unit, "edited").unwrap();
+    let refused = remove_services(image, &[gateway].into()).unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    std::fs::write(&unit, text).unwrap();
+
+    let before = receipt();
+    let others: Vec<_> = before["files"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| !path.contains("gateway"))
+        .map(|(path, digest)| (path.clone(), digest.clone()))
+        .collect();
+    let keys = std::fs::read(at("var/lib/rtk-endpoint/keys")).unwrap();
+    let link = std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap();
+    for point in ["recorded", "stores_gone", "files_gone"] {
+        let status = Command::new("/proc/self/exe")
+            .args(["installation-remove", "gateway"])
+            .env("RTK_FAILPOINTS", format!("remove.{point}=crash"))
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        // While it is recorded as going it is not installed any more for whoever asks.
+        assert_eq!(receipt()["removing"][0], "gateway", "{point}");
+        if point != "files_gone" {
+            // Whatever run comes next finishes it first.
+            failing("nothing-here", "remove.files_gone=crash");
+        }
+        kept.apply().unwrap();
+        assert_eq!(
+            receipt()["removing"].as_array().unwrap().len(),
+            0,
+            "{point}"
+        );
+        let passwd = std::fs::read_to_string(at("etc/passwd")).unwrap();
+        assert!(!passwd.contains("gateway"), "{passwd}");
+        assert!(passwd.contains("rtk-custodian-endpoint:"), "{passwd}");
+        for gone in [
+            "opt/ratatoskr/gateway",
+            "opt/ratatoskr/rtk-gateway",
+            "var/lib/rtk-gateway",
+            "var/lib/rtk-custodian-gateway",
+            "var/lib/rtk-installer/gateway-release.db",
+            "etc/ratatoskr/credentials/gateway.link",
+            "etc/ratatoskr/operator/gateway.authorization",
+            "etc/sysusers.d/ratatoskr-gateway.conf",
+            "etc/systemd/system/rtkd-gateway.service",
+            "etc/systemd/system/multi-user.target.wants/rtkd-gateway.service",
+        ] {
+            assert!(at(gone).symlink_metadata().is_err(), "{gone} is left");
+        }
+        let after = receipt();
+        for (path, digest) in &others {
+            assert_eq!(&after["files"][path], digest, "{path}");
+            assert!(at(&path[1..]).exists(), "{path}");
+        }
+        assert_eq!(
+            std::fs::read(at("var/lib/rtk-endpoint/keys")).unwrap(),
+            keys
+        );
+        assert_eq!(
+            std::fs::read(at("etc/ratatoskr/credentials/endpoint.link")).unwrap(),
+            link
+        );
+        // It can come again, with accounts and a link of its own.
+        let mut again = kept.clone();
+        again.gateway = Some(rtkd_core::service::GatewayRelease {
+            executable: Path::new(RELEASE).join("gateway-two"),
+            release: Path::new(RELEASE).join("gateway-two.release"),
+            trust: Some(Path::new(RELEASE).join("gateway-trust")),
+        });
+        again.apply().unwrap();
+        assert!(at("etc/ratatoskr/credentials/gateway.link").exists());
+    }
 }
 
 /// Another account swaps what a named configuration path leads to while the installer runs:

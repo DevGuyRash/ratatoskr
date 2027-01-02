@@ -33,12 +33,21 @@ pub struct DeliveryAnnotation {
     pub delivered_at: Timestamp,
     /// The wake level the broker granted; never higher than requested is the endpoint's rule.
     pub wake_granted: WakeLevel,
+    /// The sender budget interval charged for this grant (§11.3). Required for a nonzero grant. A join carries its own proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_window: Option<(Timestamp, DurationMs)>,
     /// The header this annotation belongs to, so it cannot be moved to another message.
     pub header_digest: HeaderDigest,
     /// This signed decline exhausted the coordinator's eligible pool (§6.6).
     /// Readers need not have learned the same revocations as the sequencer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_exhausted: bool,
+    /// Effective space and server ceiling at sequencing for a request (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hop_limit: Option<u32>,
+    /// Ancestry verified by this sequencer against a foreign receipt (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven_parent: Option<(crate::AncestryDigest, u32)>,
     /// The MLS epoch of the message, part of the franking context (§9.4).
     pub epoch: u64,
     /// The device whose leaf this commit replaced on its request (§4.6 step 4).
@@ -50,6 +59,13 @@ pub struct DeliveryAnnotation {
 }
 
 impl DeliveryAnnotation {
+    /// A foreign receipt never establishes an edge to a namesake in this space (§6.4).
+    pub fn local_parent(&self, header: &crate::PublicHeader) -> Option<rtk_types::RequestId> {
+        header
+            .parent_request
+            .filter(|_| self.proven_parent.is_none())
+    }
+
     /// The `{space, seq, header_digest}` reference to the annotated message (§6.7).
     pub fn message_ref(&self) -> MessageRef {
         MessageRef {
@@ -70,6 +86,8 @@ impl DeliveryAnnotation {
             && self.epoch == other.epoch
             && self.readmitted == other.readmitted
             && self.claim_exhausted == other.claim_exhausted
+            && self.request_hop_limit == other.request_hop_limit
+            && self.proven_parent == other.proven_parent
     }
 }
 
@@ -82,6 +100,8 @@ impl Statement for DeliveryAnnotation {
 /// Broker evidence that this message joined a recipient's existing wake (§11.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeJoin {
+    /// A budgeted join reserves room for a late briefing (§11.5).
+    pub wake_window: Option<(Timestamp, DurationMs)>,
     /// The exact delivery this decision concerns.
     pub message: MessageRef,
     /// The principal whose briefing covers it.

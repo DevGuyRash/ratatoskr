@@ -53,6 +53,10 @@ impl RawDevice {
             .unwrap();
         let credential = Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,
@@ -61,6 +65,7 @@ impl RawDevice {
                 org: pki.org,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
                 expiry: now.saturating_add(DurationMs::from_days(30)),
             },
@@ -172,6 +177,7 @@ impl RawDevice {
         let permission = invitation.statement.sequencer.map(|sequencer| {
             self.signer
                 .sign_statement(rtk_broker::identity_admission::JournalPermission {
+                    home: None,
                     principal: self.certificate.statement.principal,
                     org: self.facts.credential.statement.org,
                     device: self.certificate.statement.device,
@@ -183,6 +189,7 @@ impl RawDevice {
                 .unwrap()
         });
         JoinOffer {
+            certification: None,
             egress: None,
             permission,
             invitation,
@@ -224,10 +231,11 @@ impl RawDevice {
         let (bucket, padded) = body.to_plaintext(&[]).unwrap();
         header.size_bucket = bucket;
         header.prev_link = self.chain_link;
+        let opening = body.encode().unwrap();
         header.content_commitment = rtk_crypto::commit(
             &body.franking_key,
             &header.commitment_input().unwrap(),
-            &body.encode().unwrap(),
+            &opening,
         );
         let signed: SignedHeader = self.signer.sign_statement(header).unwrap();
         self.chain_position += 1;
@@ -239,7 +247,9 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -286,7 +296,9 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -308,7 +320,9 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,

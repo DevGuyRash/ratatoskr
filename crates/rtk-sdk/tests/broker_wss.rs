@@ -166,6 +166,16 @@ async fn start_broker(
     ca: &TestCa,
     keys: BrokerKeys,
 ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+    let tls = Arc::new(ca.issue_localhost().server_config());
+    builder(pki, dir, tls, keys).start().await.unwrap()
+}
+
+fn builder(
+    pki: &common::Pki,
+    dir: &tempfile::TempDir,
+    tls: Arc<rustls::ServerConfig>,
+    keys: BrokerKeys,
+) -> BrokerBuilder<SqlitePrimaryStore, SqliteJournalStore> {
     let leases = Leases::single(keys.broker_id());
     BrokerBuilder::new(
         SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
@@ -174,7 +184,7 @@ async fn start_broker(
         keys,
         leases,
         pki.clock.clone(),
-        Arc::new(ca.issue_localhost().server_config()),
+        tls,
         "127.0.0.1:0".parse().unwrap(),
         rtk_broker::operator_statement(&OperatorConfig {
             independence: Default::default(),
@@ -209,9 +219,86 @@ async fn start_broker(
         generation: 0,
         signers: None,
     }])
-    .start()
-    .await
-    .unwrap()
+}
+
+/// PRD §4.9: behind a reverse proxy that ends TLS, a native client proves its device key without an
+/// exporter once its provisioning says so. One that was told nothing signs the proxy's exporter,
+/// and the broker refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_client_connects_through_a_proxy_that_ends_tls() {
+    use rtk_sdk::BrokerClient;
+    use rtk_types::HasOutcome;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 193, PrincipalKind::Human).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (outside, inside) = (TestCa::new(), TestCa::new());
+    let own = inside.issue_localhost();
+    let identity =
+        rtk_net::tls::TlsIdentity::from_pem(own.cert_pem().as_bytes(), own.key_pem().as_bytes())
+            .unwrap();
+    // The broker takes the proxy's client certificate and nobody else's.
+    let clients = rtk_net::tls::TrustRoots::Private(vec![inside.cert_der()]);
+    let tls = rtk_net::tls::server_config(&identity, Some(clients), pki.clock.clone()).unwrap();
+    let keys = BrokerKeys::from_seed(&[18; 32], "sdk-proxied").unwrap();
+    let broker = builder(&pki, &dir, tls, keys)
+        .behind_proxy(true)
+        .start()
+        .await
+        .unwrap();
+    publish_device(&broker, &alice, pki.now()).await;
+    let port = proxy(&outside, &inside, broker.local_addr()).await;
+    let connector = || {
+        WssConnector::new(
+            loopback_network(&outside, pki.clock.clone(), &[port]),
+            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+            Limits::default(),
+        )
+    };
+    let untold = BrokerClient::start(alice.endpoint.clone(), connector());
+    assert_eq!(
+        untold.connected(WAIT).await.unwrap_err().outcome(),
+        Outcome::SignatureInvalid
+    );
+    untold.close().await;
+    let told = BrokerClient::start(alice.endpoint.clone(), connector().behind_proxy(true));
+    told.connected(WAIT).await.unwrap();
+    told.close().await;
+    broker.shutdown().await;
+}
+
+/// End TLS for members with a certificate of `outside`, and pass everything on to `broker` over a
+/// connection of its own that shows a client certificate of `inside`.
+async fn proxy(outside: &TestCa, inside: &TestCa, broker: std::net::SocketAddr) -> u16 {
+    let acceptor =
+        tokio_rustls::TlsAcceptor::from(Arc::new(outside.issue_localhost().server_config()));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(inside.cert_der()).unwrap();
+    let shown = inside.issue_client("proxy");
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(shown.chain(), shown.key_der())
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((member, _)) = listener.accept().await {
+            let (acceptor, connector) = (acceptor.clone(), connector.clone());
+            tokio::spawn(async move {
+                let mut member = acceptor.accept(member).await.ok()?;
+                let tcp = tokio::net::TcpStream::connect(broker).await.ok()?;
+                let name = rustls::pki_types::ServerName::from(broker.ip());
+                let mut inner = connector.connect(name, tcp).await.ok()?;
+                tokio::io::copy_bidirectional(&mut member, &mut inner)
+                    .await
+                    .ok()
+            });
+        }
+    });
+    port
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -249,6 +336,10 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            agent_of: None,
+            may_add_agents: false,
+            recovery_receipts: Vec::new(),
+            external_roles: Vec::new(),
             enrollment_passkey: None,
             reissued: false,
             home_nonce: None,
@@ -257,6 +348,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
             org: pki.org,
             handle: None,
             controller_set: None,
+            objection_windows: Default::default(),
             issued_at: pki.now(),
             expiry: pki.now().saturating_add(DurationMs::from_days(1)),
         },
@@ -497,7 +589,8 @@ async fn duplicate_live_devices_stop_both_clients_and_remain_held_offline() {
 struct SharedView {
     _dir: tempfile::TempDir,
     broker: rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore>,
-    _alice: Member,
+    alice: Member,
+    id: rtk_sdk::OutboxId,
     bob: Member,
     phone: Member,
     clients: [rtk_sdk::BrokerClient; 3],
@@ -599,6 +692,8 @@ async fn shared_view(trigger: rtk_types::BurnTrigger) -> SharedView {
             supersedes: None,
         }),
     );
+    compose.wake = rtk_types::WakeLevel::Normal;
+    compose.wake_targets = [bob.principal].into();
     compose.burn = Some(rtk_proto::HeaderBurnClass {
         triggers: BurnClass::new([trigger]),
         hide_until_floor: false,
@@ -616,7 +711,8 @@ async fn shared_view(trigger: rtk_types::BurnTrigger) -> SharedView {
     SharedView {
         _dir: dir,
         broker,
-        _alice: alice,
+        alice,
+        id,
         bob,
         phone,
         clients: [a, b, c],
@@ -686,4 +782,123 @@ async fn a_view_on_another_device_leaves_this_one_the_rest() {
         client.close().await;
     }
     shared.broker.shutdown().await;
+}
+
+/// The check before a shared claim rehearses the gates inside a rolled back savepoint.
+/// Only the real dispatch consumes this wake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_shared_view_rehearsal_is_not_a_payment() {
+    let shared = shared_view(rtk_types::BurnTrigger::ViewOnce).await;
+    shared.clients[1].claim_view(shared.message).await.unwrap();
+    let shown = shared.bob.endpoint.dispatch(shared.message).await.unwrap();
+    assert_eq!(shown.level, rtk_types::WakeLevel::Normal);
+    for client in shared.clients {
+        client.close().await;
+    }
+    shared.broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regression_a_second_device_cannot_hide_a_wake() {
+    use rtk_types::WakeLevel;
+    let shared = shared_view(rtk_types::BurnTrigger::ViewOnce).await;
+    let sender = &shared.alice.endpoint;
+    // Adding the phone pauses automation on the first device until it has
+    // acknowledged the change, independently of the wake decision.
+    let space = shared.message.space;
+    let bob = &shared.bob.endpoint;
+    if bob
+        .membership_changes(space)
+        .await
+        .unwrap()
+        .proposal
+        .is_some()
+    {
+        common::confirm_growth(&shared.bob, space).await;
+    } else {
+        bob.acknowledge_membership(space, None).await.unwrap();
+    }
+    shared.phone.endpoint.set_wake_ceiling(WakeLevel::None);
+    assert!(
+        shared
+            .phone
+            .endpoint
+            .take_wakes(1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    common::eventually(sender, || async {
+        sender
+            .receipts(shared.message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.reduced_wake() == Some(WakeLevel::None))
+    })
+    .await;
+    let wakes = bob.take_wakes(1).await.unwrap();
+    assert_eq!(wakes.len(), 1);
+    shared.clients[1].flush();
+    common::eventually(sender, || async {
+        sender.wake_granted(shared.id).await.unwrap() == WakeLevel::Normal
+    })
+    .await;
+    assert_eq!(
+        sender.wake_outcome(shared.id).await.unwrap(),
+        Some(Outcome::WakeDowngraded {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
+    );
+    for client in shared.clients {
+        client.close().await;
+    }
+    shared.broker.shutdown().await;
+}
+
+/// PRD §4.9: the clients of a server that runs beside them pin its TLS key and the one that comes
+/// after it, so the first can be replaced without any of them being told, and no third passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_of_the_local_broker_follow_it_to_its_next_tls_key() {
+    let pki = common::system_pki();
+    let dir = tempfile::tempdir().unwrap();
+    let port = rtk_testkit::free_port();
+    let anchor = TrustAnchor {
+        org: pki.org,
+        root: pki.root.verifying_key(),
+        authorities: vec![pki.authority_cert.clone()],
+        namespace: None,
+        probationary: false,
+        generation: 0,
+        signers: None,
+    };
+    let start = async || {
+        rtk_sdk::local_broker::prepare(dir.path(), anchor.clone(), port).unwrap();
+        let config = rtk_broker::BrokerConfig::load(&dir.path().join("broker.toml")).unwrap();
+        rtk_broker::launch(&config, false).await.unwrap()
+    };
+    let certificate = || std::fs::read(dir.path().join("tls.der")).unwrap();
+
+    let broker = start().await;
+    let mut client = rtk_sdk::local_broker::connector(dir.path(), port, pki.clock.clone()).unwrap();
+    client.connect().await.unwrap();
+    broker.shutdown().await;
+    let first = certificate();
+
+    std::fs::remove_file(dir.path().join("tls-key.pem")).unwrap();
+    let broker = start().await;
+    assert_ne!(certificate(), first, "the retired key is not served again");
+    client
+        .connect()
+        .await
+        .expect("a client from before accepts the key that follows");
+    broker.shutdown().await;
+
+    std::fs::remove_file(dir.path().join("tls-key.pem")).unwrap();
+    let broker = start().await;
+    assert!(
+        client.connect().await.is_err(),
+        "a key it never heard of is not accepted"
+    );
+    broker.shutdown().await;
 }

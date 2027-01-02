@@ -46,15 +46,24 @@ const RECIPIENT: &str = "first-device-recovery";
 /// Enroll this computer as a person's first device. Read the invitation file only
 /// if enrollment still needs it. An installed device can finish transcription offline.
 pub async fn enroll_from_file(state: &Path, invitation: &Path) -> Result<()> {
-    first(state, Some(invitation), None).await
+    enroll(state, Some(invitation), None, None).await
 }
 
 /// Enroll through the organization's own sign-in, optionally started by a daemon.
 pub async fn org_sign_in(state: &Path, handover: Option<&Path>) -> Result<()> {
-    first(state, None, handover).await
+    enroll(state, None, handover, None).await
 }
 
-async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>) -> Result<()> {
+/// Enroll with an optional identity-only external attestation on this device.
+pub async fn enroll(
+    state: &Path,
+    invitation: Option<&Path>,
+    handover: Option<&Path>,
+    attest: Option<&Path>,
+) -> Result<()> {
+    let agent = attest
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
     #[cfg(feature = "test-support")]
     let runtime = if std::env::var_os("RTK_E2E_LATE_ENROLLMENT").is_some() {
         use rtk_env::{Clock, ManualClock, SystemClock};
@@ -73,6 +82,15 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
     #[cfg(not(feature = "test-support"))]
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
+    // No daemon ran here yet that would have given the endpoint its deployment's bounds (§3.9).
+    let settings = state.join("daemon.toml");
+    if settings.try_exists()? {
+        let settings = crate::config::DaemonConfig::load(settings)?;
+        endpoint
+            .configure_security_bounds(settings.security_bounds()?)
+            .await
+            .map_err(domain)?;
+    }
     let keys = runtime.identity_keys()?;
     crate::identity::install_webauthn(
         endpoint,
@@ -83,7 +101,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
     match endpoint.identity().await {
         Ok(_) => {
             let recipient = held.ok_or_else(|| Error::denied("this device is already enrolled"))?;
-            return show_code(&runtime, &recipient, state, &mut input).await;
+            return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
         }
         Err(error) if error.outcome() == Outcome::NotAdmitted => {}
         Err(error) => return Err(domain(error)),
@@ -127,7 +145,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
             ));
         }
         if invited.resumed(&runtime).await? {
-            return show_code(&runtime, &recipient, state, &mut input).await;
+            return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
         }
         // The SDK returns an earlier presentation even after expiry. Only
         // the issuer can tell whether that presentation reached it in time.
@@ -142,7 +160,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
                     }) if resuming => continue,
                     result => result?,
                 }
-                return show_code(&runtime, &recipient, state, &mut input).await;
+                return show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await;
             }
             Err(rtk_sdk::SdkError::Identity(rtk_identity::IdentityError::TicketNotUsable))
                 if resuming =>
@@ -212,7 +230,7 @@ async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>)
     };
     println!("Asking the organization to admit you…");
     invited.admit(&runtime, *presentation).await?;
-    show_code(&runtime, &recipient, state, &mut input).await
+    show_code(&runtime, &recipient, state, &mut input, agent.as_ref()).await
 }
 
 /// Keep the recipient until the person acknowledges the sheet.
@@ -221,9 +239,9 @@ async fn show_code(
     recipient: &CodeRecipient,
     state: &Path,
     input: &mut DeviceInput,
+    agent: Option<&crate::external_signing::Agent>,
 ) -> Result<()> {
     let endpoint = runtime.endpoint();
-    let identity = endpoint.identity().await.map_err(domain)?;
     if endpoint
         .recovery_code_recorded()
         .await
@@ -237,6 +255,32 @@ async fn show_code(
     } else {
         crate::roles::enrollment::require_registration(runtime).await?;
     }
+    if let Some(agent) = agent
+        && let Err(error) = agent.enroll(runtime, input).await
+    {
+        eprintln!(
+            "Enrollment has completed but the external binding was not confirmed. Check key list before retrying with device sign. Continue to save your recovery code."
+        );
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Admission,
+            "enrolled device could not confirm its external identity statement",
+            outcome = error.outcome()
+        );
+        show_recovery_sheet(runtime, recipient, state, input).await?;
+        return Err(error);
+    }
+    show_recovery_sheet(runtime, recipient, state, input).await
+}
+
+async fn show_recovery_sheet(
+    runtime: &EndpointRuntime,
+    recipient: &CodeRecipient,
+    state: &Path,
+    input: &mut DeviceInput,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let identity = endpoint.identity().await.map_err(domain)?;
     let sealed = endpoint
         .first_device_recovery_code()
         .await
@@ -387,6 +431,7 @@ async fn answered(
                 return Err(Error::denied("an organization's ticket is for an agent"));
             }
             Ok(None) => {}
+            Err(error @ rtk_sdk::SdkError::EnrollmentUnresolved) => return Err(domain(error)),
             Err(error) => match HasOutcome::outcome(&error) {
                 Outcome::NotFound => {
                     return Err(Error::refused(
@@ -506,7 +551,7 @@ async fn authenticate(
     let mut servers = tokio::task::JoinSet::new();
     for listener in listeners {
         let router = router.clone();
-        servers.spawn(async move { axum::serve(listener, router).await });
+        servers.spawn(async move { serve_page(listener, router).await });
     }
     let answer = tokio::select! {
         _ = servers.join_next() => {
@@ -529,11 +574,15 @@ async fn authenticate(
     }
 }
 
+async fn serve_page(listener: rtk_ipc::Listening, router: Router) -> std::io::Result<()> {
+    axum::serve(listener.socket, router).await
+}
+
 /// Listen on every loopback address a browser may try for `localhost`, so that no other account of
 /// this computer receives the page's address on the one left out.
-async fn listen() -> std::io::Result<Vec<tokio::net::TcpListener>> {
-    let first = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, PORT)).await?;
-    match tokio::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, PORT)).await {
+async fn listen() -> std::io::Result<Vec<rtk_ipc::Listening>> {
+    let first = rtk_ipc::listen((std::net::Ipv4Addr::LOCALHOST, PORT).into()).await?;
+    match rtk_ipc::listen((std::net::Ipv6Addr::LOCALHOST, PORT).into()).await {
         Ok(second) => Ok(vec![first, second]),
         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(error),
         // This computer has no IPv6.

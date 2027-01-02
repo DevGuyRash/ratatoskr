@@ -141,7 +141,7 @@ fn check(ctx: &Ctx<'_>, space: SpaceId, found: FoundPost) -> Result<Option<Post>
     }
     let clear = ClearMessage::decode(&post.mls)?;
     let body = clear.body(header)?;
-    let mut author = facts::principal_of(ctx.tx, statement.sender_device)?;
+    let mut author = facts::sender(ctx.tx, header)?;
     if author.is_some() {
         // The device may have rotated its key since, and this endpoint may not know (§4.5).
         let signer = crate::evidence::historical_signer(ctx, statement.sender_device, header);

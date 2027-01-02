@@ -78,7 +78,7 @@ async fn with_clock<C: rtk_env::Clock + Clone + 'static>(seed: u64, clock: C) ->
     let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Agent).await;
     let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
     let dave = Member::enroll(&pki, seed + 3, PrincipalKind::Human).await;
-    let robot = Member::enroll(&pki, seed + 4, PrincipalKind::Agent).await;
+    let robot = Member::enroll_org_managed(&pki, seed + 4).await;
     let all = [&alice, &bob, &carol, &dave, &robot];
     for (n, member) in all.iter().enumerate() {
         for other in &all[n + 1..] {
@@ -148,7 +148,7 @@ async fn with_clock<C: rtk_env::Clock + Clone + 'static>(seed: u64, clock: C) ->
         let held = w.alice.endpoint.authority_view(space, member.principal);
         let mut held: BTreeSet<Right> = held.await.unwrap().rights.into_iter().collect();
         assert!(held.remove(&Right::new("approval:sign").unwrap()));
-        held.extend(rights(&[PAYOUT_E2, DEPLOY_E2]));
+        held.extend(rights(&[PAYOUT_E2, DEPLOY_E2, common::NOTIFY_E3]));
         w.rule(member, held, Vec::new()).await;
     }
     w.settle_growth().await;
@@ -221,7 +221,11 @@ impl<C> World<C> {
             op: op.into(),
             args,
             capability: capability.await.unwrap(),
-            deadline: alice.now().saturating_add(hour),
+            deadline: alice.now().saturating_add(if op == common::NOTIFY_E3 {
+                DurationMs::from_days(4)
+            } else {
+                hour
+            }),
             parent: None,
             audience: only(to),
             wake: WakeLevel::None,
@@ -320,7 +324,13 @@ impl<C> World<C> {
                 Payload::Approval(_) => "answer",
                 Payload::Control(ControlPayload::Domain { name, .. }) => match name.as_str() {
                     "rtk-sdk.ceremony" => "proof",
-                    "rtk-sdk.approval-revoke" => "revocation",
+                    "rtk-sdk.approval-revoke" => {
+                        assert_eq!(
+                            item.header.statement.claimed_state_change,
+                            Some(rtk_proto::StateChange::RevokeApproval)
+                        );
+                        "revocation"
+                    }
                     _ => continue,
                 },
                 _ => continue,
@@ -605,6 +615,7 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
         let source = w.a.wait_accepted(source, WAIT).await.unwrap();
         w.through(source).await;
         let plan = ExportSelection {
+            separate_export: false,
             sources: vec![w.at(source).await],
             destination,
             thread: bob.space_info(destination).await.unwrap().main_thread,
@@ -1225,5 +1236,170 @@ async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expi
     // `propose` lets an answer stand for twenty minutes, and the requests for an hour.
     w.clock.advance(DurationMs::from_mins(21));
     assert_eq!(shown(&w.carol, w.space).await, [second]);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_e3_approval_waits_for_controllers() {
+    let w = world(8681).await;
+    w.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    w.asks(
+        id(8),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&1u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let agent = &w.robot.endpoint;
+    let question = agent.approval_request(w.space, id(8)).await.unwrap();
+    // Shorter than the objection window: the endpoint adds the time that one key waits.
+    let until = agent.now().saturating_add(DurationMs::from_mins(10));
+    let approve = async || {
+        agent
+            .approve(question.clone(), ApprovalDecision::Approve, until)
+            .await
+    };
+    let Err(SdkError::CeremonyRequired(proposal)) = approve().await else {
+        panic!("controller approval required")
+    };
+    let shown = agent.proposal(proposal).await.unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&shown.proposal).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    let statement = rtk_proto::ControllerStatement {
+        principal: w.robot.principal,
+        body: value.approval.controller_body(&value.schema).unwrap(),
+        signed_at: agent.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(w.robot.principal)],
+    )
+    .unwrap();
+    assert!(matches!(
+        agent
+            .submit_controller_statement(&w.r, signed)
+            .await
+            .unwrap(),
+        rtk_sdk::ControllerWrite::Pending(_)
+    ));
+    agent.sync_identity(&w.r).await.unwrap();
+    assert!(matches!(approve().await,Err(SdkError::CeremonyRequired(id)) if id==proposal));
+    assert!(w.said(&w.robot).await.is_empty());
+    w.clock.advance(DurationMs::from_hours(73));
+    agent.apply_feeds(w.pki.feeds(2)).await.unwrap();
+    // Elapsed local time proves no negative. The signed terminal page does.
+    assert!(matches!(approve().await,Err(SdkError::CeremonyRequired(id)) if id==proposal));
+    agent.sync_identity(&w.r).await.unwrap();
+    let sent = approve().await.unwrap();
+    w.r.wait_accepted(sent, WAIT).await.unwrap();
+    assert_eq!(w.said(&w.robot).await.len(), 1);
+    w.close().await;
+}
+
+#[cfg(feature = "surface")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_decide_sends_the_exact_two_key_decision() {
+    let w = world(8680).await;
+    w.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    w.asks(
+        id(8),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&1u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let asked = w.bob_asks(id(8)).await;
+    let input = rtk_api::dto::ApprovalDecisionRequest {
+        message: w.at(asked).await,
+        decision: rtk_api::dto::ApprovalDecisionView::Approve,
+    };
+    let agent = &w.robot.endpoint;
+    let Err(SdkError::CeremonyRequired(proposal_id)) = agent.decide_approval(input.clone()).await
+    else {
+        panic!("an agent device alone cannot approve an E3 operation");
+    };
+    let shown = agent.proposal(proposal_id).await.unwrap();
+    assert!(shown.text.contains(common::NOTIFY_E3));
+    assert!(shown.proposal.expiry > agent.now().saturating_add(DurationMs::from_hours(72)));
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&shown.proposal).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    assert!(w.said(&w.robot).await.is_empty());
+    let controllers = common::controller_keys(w.robot.principal);
+    let statement = rtk_proto::ControllerStatement {
+        principal: w.robot.principal,
+        body: value.approval.controller_body(&value.schema).unwrap(),
+        signed_at: agent.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&controllers[0], &controllers[1]],
+    )
+    .unwrap();
+    assert!(matches!(
+        agent
+            .submit_controller_statement(&w.r, signed)
+            .await
+            .unwrap(),
+        rtk_sdk::ControllerWrite::Applied
+    ));
+    agent.sync_identity(&w.r).await.unwrap();
+    let sent = agent.decide_approval(input).await.unwrap();
+    let seq = w.r.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let answer = w.bob.endpoint.body(w.at(seq).await).await.unwrap();
+    assert!(
+        matches!(answer.payload, Payload::Approval(signed) if signed.statement == value.approval)
+    );
+    let trace = agent
+        .explain_metadata(rtk_explain::explain::Target::Controller(w.robot.principal))
+        .await
+        .unwrap();
+    let detail = serde_json::to_value(trace.detail()).unwrap();
+    let actions = detail["controller"]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0]["signers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        actions[0]["action"]["approval"]["request"],
+        serde_json::json!(value.approval.request_id)
+    );
+    assert_eq!(actions[0]["sequence"], serde_json::json!(seq));
+    // Whoever carries it out reads the controllers' decision in the agent's journal itself.
+    w.bob.endpoint.sync_member_identities(&w.b).await.unwrap();
+    done(w.runs(id(8), &w.system).await);
+
+    // A changed program sends what the controllers were asked, signed by the agent's device alone.
+    w.asks(
+        id(9),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&2u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let question = agent.approval_request(w.space, id(9)).await.unwrap();
+    let proposal = propose(&w.robot, question).await.unwrap();
+    let held = agent.proposal(proposal).await.unwrap().proposal;
+    let rtk_sdk::TypedDecision::HumanApproval(alone) = rtk_sdk::proposal_decision(&held).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    let key = rtk_crypto::KeyStore::signing_key(&*w.robot.keystore, rtk_sdk::DEVICE_KEY);
+    let alone = rtk_proto::Signed::sign(alone.approval, &key.unwrap().unwrap()).unwrap();
+    let mut compose = Compose::new(w.space, w.thread, Payload::Approval(alone));
+    compose.audience = only(&[&w.alice, &w.bob]);
+    let sent = agent.send(compose).await.unwrap();
+    let sent = w.r.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(sent).await;
+    w.bob.endpoint.sync_member_identities(&w.b).await.unwrap();
+    let refused = w.runs(id(9), &w.system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(w.fake.counts().performed, 1);
     w.close().await;
 }

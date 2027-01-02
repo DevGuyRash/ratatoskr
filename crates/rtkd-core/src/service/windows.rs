@@ -7,6 +7,8 @@
 //! can open, under that account's data protection, and its one pipe admits only its client.
 use super::{CONSTRUCTION, Service, windows_acl as acl};
 use crate::{Error, Result, process::file_digest};
+use rtk_crypto::private_fs::{canonical, in_container};
+use rtk_env::log::{Step, note};
 use rtk_kt::ReleaseSignerSet;
 use rtk_sdk::installation::ConformanceRecord;
 use rtk_types::Outcome;
@@ -32,7 +34,7 @@ use windows_service::{
 };
 use zeroize::Zeroizing;
 
-const RECEIPT_VERSION: u32 = 1;
+const RECEIPT_VERSION: u32 = 2;
 /// The largest executable an installation takes.
 pub(super) const MAX_EXECUTABLE: u64 = 2 * 1024 * 1024 * 1024;
 /// The largest configuration file or record.
@@ -93,8 +95,9 @@ pub(super) fn receipt() -> PathBuf {
 pub(super) fn release() -> PathBuf {
     data().join("release.rce")
 }
-pub(super) fn conformance() -> PathBuf {
-    data().join("conformance.rce")
+/// The program that is being installed, while it installs itself.
+pub(super) fn installer_program() -> PathBuf {
+    prefix().join("rtkd.installer.exe")
 }
 pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     data()
@@ -106,9 +109,12 @@ pub(super) fn operator_file(service: Service) -> PathBuf {
         .join("operator")
         .join(format!("{}.authorization", service.name()))
 }
-/// The administrators' own installer, once something is installed.
+/// The administrators' own installer, once something is installed: while an upgrade is not finished
+/// the one that began it.
 pub fn own_installer() -> Option<PathBuf> {
-    Some(executable()).filter(|path| path.exists())
+    [installer_program(), executable()]
+        .into_iter()
+        .find(|path| path.exists())
 }
 
 /// The directory of the Windows service `name`: its account's to use, and the administrators'.
@@ -135,9 +141,20 @@ pub(super) fn service_account(name: &str) -> Result<String> {
 }
 
 impl Service {
+    /// What only this service runs: the program its Windows services name and the record of what the
+    /// build earns, so that one service can stay at the version before or be removed alone.
+    pub fn directory(self) -> PathBuf {
+        prefix().join(self.name())
+    }
+    pub fn program(self) -> PathBuf {
+        self.directory().join("rtkd.exe")
+    }
+    pub(super) fn conformance(self) -> PathBuf {
+        self.directory().join("conformance.rce")
+    }
     /// The Windows service that is this service's custodian, and its account's name.
     pub fn custodian_user(self) -> String {
-        format!("{}-{}", super::CUSTODIAN_USER, self.name())
+        self.custody_account()
     }
     /// The service's private state. Its own first start makes it, so that it is its account's.
     pub fn state(self) -> PathBuf {
@@ -168,15 +185,9 @@ impl Service {
     pub fn custodian_socket(self) -> PathBuf {
         self.custody_root().join("run").join("control.sock")
     }
-    /// Every service an installation can have.
-    fn all() -> impl Iterator<Item = Self> {
-        [Self::Endpoint, Self::Gateway]
-            .into_iter()
-            .chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
-    }
     /// The service whose private state `directory` is.
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
-        let same = |state: PathBuf| state.canonicalize().is_ok_and(|state| state == directory);
+        let same = |state: PathBuf| canonical(state).is_ok_and(|state| state == directory);
         Self::all().find(|service| same(service.state()) || same(service.custodian_state()))
     }
     /// Its file of the administrator's configuration.
@@ -194,6 +205,26 @@ pub(super) enum Progress {
     Complete,
     /// The installation is being removed.
     Removing,
+}
+
+/// A Windows service of this installation: an installed service, or its custodian.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Unit {
+    pub name: String,
+    pub description: String,
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub needs: Option<String>,
+}
+
+/// What one service alone has: files the installer put in place for it, and its Windows services
+/// as they were registered, the custodian first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Owned {
+    pub files: BTreeSet<PathBuf>,
+    pub units: Vec<Unit>,
 }
 
 /// What the installer recorded: the administrators', readable by everyone, and without a secret.
@@ -215,6 +246,10 @@ pub(super) struct Receipt {
     /// While installing: every digest an earlier version, or an attempt that was cut off, may have
     /// left at a path.
     pub previous: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// Which of the files, and which Windows services, belong to one of the services alone.
+    pub owned: BTreeMap<String, Owned>,
+    /// Services that are being removed while the others go on.
+    pub removing: BTreeSet<String>,
     /// The run that made this installation ([`Installation::mark_serving`]).
     pub attempt: String,
 }
@@ -230,6 +265,8 @@ impl Receipt {
             release_signers,
             files: BTreeMap::new(),
             previous: BTreeMap::new(),
+            owned: BTreeMap::new(),
+            removing: BTreeSet::new(),
             attempt: format!(
                 "{:016x}",
                 rand_core::RngCore::next_u64(&mut rand_core::OsRng)
@@ -249,6 +286,35 @@ impl Receipt {
             .iter()
             .map(|name| Service::parse(name))
             .collect()
+    }
+    /// The files that are `service`'s alone.
+    pub fn files_of(&self, service: Service) -> BTreeSet<PathBuf> {
+        self.owned
+            .get(&service.name())
+            .map(|owned| owned.files.clone())
+            .unwrap_or_default()
+    }
+    /// Take `service` out of the record, with what is its alone.
+    pub fn forget(&mut self, service: Service) {
+        let name = service.name();
+        for path in self.files_of(service) {
+            self.files.remove(&path);
+            self.previous.remove(&path);
+        }
+        self.owned.remove(&name);
+        self.services.remove(&name);
+        self.removing.remove(&name);
+    }
+    /// What concerns `service`: all but what other services have alone. While that stays the same
+    /// another one may come, go or change.
+    pub fn concerning(&self, service: Option<Service>) -> Result<Self> {
+        let mut record = self.clone();
+        for other in self.services()? {
+            if Some(other) != service {
+                record.forget(other);
+            }
+        }
+        Ok(record)
     }
 }
 
@@ -283,14 +349,15 @@ fn served_mark(service: Service) -> PathBuf {
     service_directory(&service.user()).join("served")
 }
 
-/// Whether one of `services` began to act for someone under `attempt`.
-pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> bool {
-    services.iter().any(|service| {
+/// Those of `services` that began to act for someone under `attempt`.
+pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> BTreeSet<Service> {
+    let serves = |service: &Service| {
         let mut mark = String::new();
         File::open(served_mark(*service))
             .and_then(|file| file.take(64).read_to_string(&mut mark))
             .is_ok_and(|_| mark == attempt)
-    })
+    };
+    services.iter().copied().filter(serves).collect()
 }
 
 /// What identifies an unchanged file without reading it again: only an administrator could change
@@ -300,6 +367,8 @@ type Stamp = (u64, u64, u64);
 /// The installation this process belongs to.
 pub struct Installation {
     receipt: Receipt,
+    /// The service this process is, or whose custodian it is.
+    service: Option<Service>,
     operator: u32,
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
@@ -308,11 +377,19 @@ pub struct Installation {
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
     pub fn load() -> Result<Self> {
+        Self::read(None)
+    }
+    fn read(service: Option<Service>) -> Result<Self> {
         let receipt = read_receipt()?
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "no system installation"))?;
+        for installed in receipt.services()? {
+            for unit in [installed.user(), installed.custodian_user()] {
+                rtk_ipc::contained(&service_account(&unit)?, &unit, &service_directory(&unit));
+            }
+        }
         let build = receipt
             .files
-            .get(&executable())
+            .get(&service.map_or_else(executable, Service::program))
             .and_then(|digest| data_encoding::HEXLOWER.decode(digest.as_bytes()).ok())
             .and_then(|digest| digest.try_into().ok())
             .ok_or_else(|| Error::malformed("installation receipt executable"))?;
@@ -321,14 +398,34 @@ impl Installation {
             operator: rtk_ipc::account_id(&receipt.operator)?,
             build,
             receipt,
+            service,
             checked: Mutex::default(),
         })
     }
-    /// [`Self::load`] for a service that is about to start: nothing starts while a run of the
+    pub fn construction(&self) -> &'static str {
+        CONSTRUCTION
+    }
+    pub fn in_container(&self) -> bool {
+        false
+    }
+    /// [`Self::load`] for a process that uses the installation without being one of its services.
+    pub fn whole() -> Result<Self> {
+        Self::read(None)?.finished()
+    }
+    /// [`Self::load`] for `service` or its custodian, which is about to start: nothing starts while a run of the
     /// installer is not finished, because files and stores may belong to different versions.
-    pub fn for_service() -> Result<Self> {
-        let installation = Self::load()?;
-        if installation.receipt.progress != Progress::Complete {
+    pub fn for_service(service: Service) -> Result<Self> {
+        let installation = Self::read(Some(service))?.finished()?;
+        if installation.receipt.removing.contains(&service.name()) {
+            return Err(Error::refused(
+                Outcome::TargetUnavailable,
+                "this service is being removed; run the installer again as an administrator to finish that",
+            ));
+        }
+        Ok(installation)
+    }
+    fn finished(self) -> Result<Self> {
+        if self.receipt.progress != Progress::Complete {
             eprintln!(
                 "rtkd: an installation or upgrade was cut off, and nothing starts until it is settled; run `rtkd install --system` again as an administrator"
             );
@@ -337,7 +434,7 @@ impl Installation {
                 "a run of the installer was cut off; run it again as an administrator",
             ));
         }
-        Ok(installation)
+        Ok(self)
     }
     /// Record that this installation begins to act for someone. From here on an upgrade cannot be
     /// taken back.
@@ -352,6 +449,14 @@ impl Installation {
     /// The account whose processes may use the services' local APIs.
     pub fn operator_uid(&self) -> u32 {
         self.operator
+    }
+    /// No installation keeps an account apart for the person here yet, so a security key never
+    /// counts as apart from the agents.
+    pub fn person_uid(&self) -> Option<u32> {
+        None
+    }
+    pub(crate) fn agents_apart(&self) -> bool {
+        false
     }
     /// Whether `uid` is an account of this installation's services and custodians.
     pub(crate) fn is_service(&self, uid: u32) -> bool {
@@ -405,13 +510,13 @@ impl Installation {
         }
         Ok(path)
     }
-    /// SHA-256 of the installed executable.
+    /// SHA-256 of the program this service runs, or of the installed executable.
     pub fn build(&self) -> [u8; 32] {
         self.build
     }
 
-    /// Whether the installation is whole: the receipt is the one this process started under and
-    /// records a finished installation, the operator's programs cannot make themselves
+    /// Whether the installation is whole: what the receipt says of this service is what it started
+    /// under and records a finished installation, the operator's programs cannot make themselves
     /// administrators, and every listed file is present, unchanged and only the administrators'
     /// to change. Any defect is `capability-absent`: the construction is not there.
     pub fn verify(&self) -> Result<()> {
@@ -421,7 +526,8 @@ impl Installation {
                 damaged("the installation receipt cannot be read or is not the administrators'")
             })?
             .ok_or_else(|| damaged("the installation receipt is missing"))?;
-        if current != self.receipt {
+        let own = self.receipt.concerning(self.service)?;
+        if current.concerning(self.service)? != own {
             return Err(damaged(
                 "the installation changed since this service started; restart it",
             ));
@@ -434,7 +540,7 @@ impl Installation {
             return Err(damaged(super::windows_install::ADMINISTERING_OPERATOR));
         }
         let mut checked = self.checked.lock().unwrap_or_else(PoisonError::into_inner);
-        for (path, digest) in &self.receipt.files {
+        for (path, digest) in &own.files {
             let file = acl::open_administered(path).map_err(|_| {
                 damaged("an installed file is missing or another account can change it")
             })?;
@@ -457,8 +563,12 @@ impl Installation {
 
     /// Whether this process runs the installed executable, which only administrators can replace.
     pub fn verify_self(&self) -> Result<()> {
-        let own = crate::process::program()?.canonicalize()?;
-        if own != executable().canonicalize()? || file_digest(File::open(own)?)? != self.build {
+        if self.service.is_some() && !in_container() {
+            return Err(Error::absent("the service requires an AppContainer token"));
+        }
+        let own = canonical(crate::process::program()?)?;
+        let installed = self.service.map_or_else(executable, Service::program);
+        if own != canonical(installed)? || file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",
             ));
@@ -469,14 +579,21 @@ impl Installation {
     /// The release signers' record that the harness proved this construction with exactly the
     /// installed build (§25 F2).
     pub fn conformance(&self) -> Result<ConformanceRecord> {
-        let record: ConformanceRecord = acl::read_administered(&conformance(), MAX_FILE)
+        let service = self
+            .service
+            .ok_or_else(|| Error::absent("only an installed service has a class"))?;
+        let record: ConformanceRecord = acl::read_administered(&service.conformance(), MAX_FILE)
             .ok()
             .and_then(|bytes| rtk_codec::from_slice(&bytes).ok())
             .ok_or_else(|| {
                 Error::absent("no release-signed conformance record for this build is installed")
             })?;
         record
-            .check(CONSTRUCTION, self.build, &self.receipt.release_signers)
+            .check(
+                self.construction(),
+                self.build,
+                &self.receipt.release_signers,
+            )
             .map_err(|_| {
                 Error::absent("the installed conformance record does not cover this build")
             })?;
@@ -496,7 +613,7 @@ impl Access {
     /// Read the operator's credential for `service`. Only the installed operator account, or an
     /// administrator, can.
     pub fn load(service: Service) -> Result<Self> {
-        let installation = Installation::for_service()?;
+        let installation = Installation::whole()?;
         let mut authorization = Zeroizing::new(String::new());
         File::open(operator_file(service))?
             .take(4096)
@@ -555,21 +672,19 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
 
 /// The administrator's configuration of `kind` for `service`, if there is one.
 pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
-    optional(acl::read_administered(
-        &service.configured(kind, "rce"),
-        MAX_FILE,
-    ))
+    record_file(&service.configured(kind, "rce"))
+}
+/// What an administrator wrote at `path`, if anything.
+pub(super) fn record_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    optional(acl::read_administered(path, MAX_FILE))
 }
 
 /// The installed service whose state is `state` and whose remote broker the administrator set:
 /// [`adopt`] writes that over the service's own at every start.
 pub fn administered(state: &Path) -> Result<Option<Service>> {
-    let state = state.canonicalize()?;
+    let state = canonical(state)?;
     for service in Service::all() {
-        if service
-            .state()
-            .canonicalize()
-            .is_ok_and(|held| held == state)
+        if canonical(service.state()).is_ok_and(|held| held == state)
             && service.configured("broker", "rce").try_exists()?
         {
             return Ok(Some(service));
@@ -648,6 +763,9 @@ fn service_main(_: Vec<OsString>) {
         let _ = SERVING.set(service);
     }
     report(ServiceState::StartPending, 0);
+    // The administrator reads why a service does not run here: its own state is closed to them.
+    let log = service_directory(&work.name).join("service.log");
+    let _ = crate::kept_small::add(&log, &"started");
     let ended = std::thread::Builder::new()
         .stack_size(rtk_env::STACK)
         .spawn(work.body)
@@ -657,7 +775,7 @@ fn service_main(_: Vec<OsString>) {
                 .unwrap_or_else(|_| Err(Error::refused(Outcome::Failed, "service thread")))
         });
     if let Err(error) = &ended {
-        tracing::error!(target: "rtk_service", %error, "the service ended");
+        let _ = crate::kept_small::add(&log, error);
     }
     // One that ends without being told to is started again, also after a clean end: a service ends
     // to serve an identity it was just given (§4.2).
@@ -673,6 +791,36 @@ fn service_main(_: Vec<OsString>) {
 /// Run `body` as the installed Windows service `name`, which is `service` or its custodian, until
 /// the service manager stops it.
 pub fn run_as_service(
+    name: String,
+    service: Option<Service>,
+    body: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    if let Some(role) = service {
+        if in_container() {
+            if service_account(&name)? != rtk_ipc::current_account()? {
+                return Err(Error::denied("wrong account for the contained service"));
+            }
+            let _ = SERVING.set(role);
+            std::thread::Builder::new()
+                .name("service-stop".into())
+                .spawn(|| {
+                    let _ = std::io::stdin().read_exact(&mut [0]);
+                    STOP.cancel();
+                })?;
+            let result = body();
+            if let Err(error) = &result {
+                let _ =
+                    crate::kept_small::add(&service_directory(&name).join("service.log"), error);
+            }
+            return result;
+        }
+        let unit = name.clone();
+        return dispatch(name, service, move || supervise(&unit, role));
+    }
+    dispatch(name, service, body)
+}
+
+fn dispatch(
     name: String,
     service: Option<Service>,
     body: impl FnOnce() -> Result<()> + Send + 'static,
@@ -698,7 +846,14 @@ pub async fn stop_requested() {
 /// Tell the service manager that this service serves: one that depends on it then starts, and an
 /// installer learns that it works.
 pub fn notify_ready() -> Result<()> {
-    report(ServiceState::Running, 0);
+    if in_container() {
+        use std::io::Write;
+        let mut output = std::io::stdout().lock();
+        output.write_all(READY)?;
+        output.flush()?;
+    } else {
+        report(ServiceState::Running, 0);
+    }
     Ok(())
 }
 
@@ -714,4 +869,156 @@ pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {
     let mut seed = Zeroizing::new([0; 32]);
     File::open(credential_file(*service, name))?.read_exact(&mut *seed)?;
     Ok(seed)
+}
+
+const READY: &[u8] = b"rtkd ready\n";
+const CLIENT: &str = "internetClient";
+const PRIVATE: &str = "privateNetworkClientServer";
+const SERVER: &str = "internetClientServer";
+
+/// Only the virtual account can create and remove its per-user profile. Keep durable
+/// state outside it. A crash can leave a profile, which the next start reopens.
+fn supervise(unit: &str, service: Service) -> Result<()> {
+    use win_custody::AppContainerProfile;
+    let directory = service_directory(unit);
+    rtk_crypto::log::init(rtk_env::log::Program::Daemon, Some(directory.clone()));
+    let account = rtk_ipc::current_account()?;
+    if account != service_account(unit)? {
+        return Err(Error::denied(
+            "the service needs its dedicated virtual account",
+        ));
+    }
+    let custodian = unit == service.custodian_user();
+    let capabilities: &[&str] = if custodian {
+        &[CLIENT, PRIVATE]
+    } else {
+        &[CLIENT, PRIVATE, SERVER]
+    };
+    let profile = AppContainerProfile::create_or_open_with_capabilities(
+        unit,
+        unit,
+        "Ratatoskr installed service",
+        capabilities,
+    )
+    .inspect_err(|error| {
+        note!(
+            Refused,
+            Step::Process,
+            "Windows refused the service AppContainer profile",
+            os_error = error.raw_os_error().unwrap_or_default()
+        );
+    })?;
+    let result = (|| {
+        if profile.sid_string()? != rtk_ipc::container_sid(unit) {
+            return Err(Error::absent("unexpected AppContainer profile SID"));
+        }
+        rtk_ipc::contained(&account, unit, &directory);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let path = directory.join("door.sock");
+            let door = rtk_ipc::PeerListener::bind(&path, rtk_ipc::current_user_id()).await?;
+            tokio::select! {
+                result = child_service(&profile, &path, custodian) => result,
+                () = rtk_ipc::door::serve(door) => Err(Error::absent("service loopback pipe stopped")),
+            }
+        })
+    })();
+    if let Err(error) = profile.delete() {
+        note!(
+            Warn,
+            Step::Process,
+            "Windows could not remove the stopped service profile",
+            os_error = error.raw_os_error().unwrap_or_default()
+        );
+        let _ = crate::kept_small::add(
+            &directory.join("service.log"),
+            &"AppContainer profile cleanup failed",
+        );
+        return result.and(Err(error.into()));
+    }
+    result
+}
+
+/// The child's stdout carries readiness and its stdin stays open until stop. The job
+/// owns every descendant even if startup fails or the service manager kills this process.
+async fn child_service(
+    profile: &win_custody::AppContainerProfile,
+    path: &Path,
+    custodian: bool,
+) -> Result<()> {
+    use win_custody::{Job, JobLimits, Launch, anonymous_pipe};
+    let job = Job::create(&JobLimits::new().kill_on_close(true))?;
+    let (input, lifetime) = anonymous_pipe()?;
+    let (ready, output) = anonymous_pipe()?;
+    let child = Launch::new(crate::process::program()?)
+        .args(std::env::args_os().skip(1))
+        .app_container(profile)
+        .env(rtk_ipc::door::DOOR, path)
+        .stdin(&input)
+        .stdout(&output)
+        .spawn_in_job(&job)?;
+    drop((input, output));
+    if !child.is_app_container()?
+        || !child.has_capability(CLIENT)?
+        || !child.has_capability(PRIVATE)?
+        || child.has_capability(SERVER)? == custodian
+    {
+        note!(
+            Refused,
+            Step::Process,
+            "service token does not match the required AppContainer and network capabilities",
+            custodian
+        );
+        return Err(Error::absent(
+            "Windows did not supply the service AppContainer and capabilities",
+        ));
+    }
+    note!(
+        Info,
+        Step::Process,
+        "service AppContainer token and network capabilities verified",
+        custodian
+    );
+    let (signal, mut received) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("service-ready".into())
+        .spawn(move || {
+            let mut bytes = [0; READY.len()];
+            let mut pipe = File::from(ready);
+            if pipe.read_exact(&mut bytes).is_ok() && bytes == READY {
+                let _ = signal.send(());
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+        })?;
+    let mut running = false;
+    let mut stop = Some(lifetime);
+    let mut deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        tokio::select! {
+            result = &mut received, if !running => {
+                result.map_err(|_| Error::absent("the contained service failed before readiness"))?;
+                running = true;
+                if stop.is_some() {
+                    report(ServiceState::Running, 0);
+                }
+            }
+            () = STOP.cancelled(), if stop.is_some() => {
+                drop(stop.take());
+                deadline = tokio::time::Instant::now() + PATIENCE;
+            }
+            () = tokio::time::sleep_until(deadline), if !running || stop.is_none() => {
+                return Err(Error::absent("the contained service timed out starting or stopping"));
+            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {
+                if let Some(code) = child.exit_code()? {
+                    if code == 0 && running {
+                        return Ok(());
+                    }
+                    return Err(Error::absent("the contained service exited unsuccessfully"));
+                }
+            }
+        }
+    }
 }

@@ -30,6 +30,8 @@ pub type Secret = Zeroizing<Vec<u8>>;
 /// never from the channel that carried it.
 #[derive(Serialize, Deserialize)]
 pub enum AuthorityRequest {
+    /// A member reporting a stopped space to the operator (§7.7).
+    Contradiction(Box<Signed<rtk_sdk::ContradictionNotice>>),
     Status,
     /// Create the service-held approval key an org-managed agent's controller set needs, bound
     /// to the human operator accountable for it.
@@ -73,6 +75,7 @@ pub enum AuthorityRequest {
     /// A principal's first device names the recovery signer it made (§4.6).
     BindRecoverySigner(Signed<rtk_identity::RecoveryBinding>),
     Revoke(Signed<OperatorCommand<Revoke>>),
+    EndProbation(Signed<OperatorCommand<rtk_authority::EndProbation>>),
     /// A configured broker reads authority events and public notifications from a cursor.
     Feed(Signed<AuthorityFeedRequest>),
     Lookup(rtk_kt::LookupIdentifier),
@@ -152,6 +155,9 @@ pub enum AuthorityResponse {
     },
     ApprovalKey(rtk_crypto::VerifyingKey),
     Controllers(Box<rtk_proto::ControllerSet>),
+    AgentTicket(
+        Box<std::result::Result<rtk_identity::TicketGrant, rtk_identity::AgentTicketRefusal>>,
+    ),
     Ticket(Box<EnrollmentTicket>),
     HumanInvitation(Box<EnrollmentTicket>, rtk_crypto::X25519Public),
     Members(rtk_authority::MemberPage),
@@ -189,9 +195,12 @@ pub enum AuthorityResponse {
         entry: Box<rtk_kt::KtEntry>,
         recoveries: Vec<rtk_identity::IdentityRecord>,
     },
+    ProbationEnded(Box<Signed<rtk_identity::PrincipalStatus>>),
     /// For the broker: how far a principal's journal was read here, and what follows from it.
     Followed {
         through: u64,
+        /// The latest word on its probation (§13.3).
+        status: Option<Box<Signed<rtk_identity::PrincipalStatus>>>,
         news: Option<Box<super::enrollment::JournalNews>>,
     },
     /// For the broker: the answer rests on the journal of this principal, which was not read here to
@@ -211,6 +220,13 @@ pub enum AuthorityResponse {
     ExternalStatus(Box<ExternalStatus>),
     KeyBindings(Vec<rtk_authority::MonitoredBinding>),
     BackupStatus(rtk_authority::BackupStatus),
+    BackupPart {
+        principal: PrincipalId,
+        total: u32,
+        digest: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
     OpaqueMessage {
         login: Option<super::opaque::OpaqueLoginId>,
         #[serde(with = "serde_bytes")]
@@ -423,15 +439,15 @@ mod tests {
     use rtk_crypto::SigningKey;
 
     #[test]
-    fn a_backup_of_the_declared_limit_travels_in_one_frame_in_both_directions() {
+    fn a_backup_part_travels_in_one_frame_in_both_directions() {
         use rtk_authority::{
-            MAX_ENCRYPTED_BACKUP, OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistrationUpload,
+            BACKUP_PART, OPAQUE_HOST_PATH, OpaquePurpose, OpaqueRegistrationUpload,
         };
         use rtk_crypto::{KeyClass, SeededRng};
         use rtk_types::DeviceId;
         let key = SigningKey::generate(&mut SeededRng::from_u64(1), KeyClass::Device);
         let principal = PrincipalId::from_bytes([1; 16]);
-        let backup = vec![0xA5; MAX_ENCRYPTED_BACKUP];
+        let backup = vec![0xA5; BACKUP_PART];
         // The worst case: the largest backup beside the largest private upload.
         let secret = vec![1; MAX_SECRET];
         let upload = Signed::sign(

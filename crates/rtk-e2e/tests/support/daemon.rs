@@ -24,6 +24,13 @@ async fn cli_local_api_and_mcp_share_live_status_and_refusals() {
     let mut input = process.stdin.take().unwrap();
     let mut output = BufReader::new(process.stdout.take().unwrap());
     let mut transcript = Vec::new();
+    // A template snapshot depends on the resolved policy, so separate calls can
+    // compare the entire report, including its digest, without freezing a clock.
+    let preview = json!({"cached_only":true,"action":{"operation":"space.create","arguments":{
+        "name":"preview only", "template":"template.solo", "confidentiality":"sealed",
+        "discoverability":"private", "required_capabilities":[], "policy":null,
+        "retention":null, "witnesses":null, "kt_max_staleness":null
+    }}});
     for (id, method, params) in [
         (1, "initialize", json!({})),
         (
@@ -32,6 +39,11 @@ async fn cli_local_api_and_mcp_share_live_status_and_refusals() {
             json!({"name":rtk_api::OperationId::DaemonStatus.spec().mcp_name(),"arguments":{}}),
         ),
         (3, "tools/call", json!({"name":"pair","arguments":{}})),
+        (
+            4,
+            "tools/call",
+            json!({"name":rtk_api::OperationId::Preflight.spec().mcp_name(),"arguments":preview}),
+        ),
     ] {
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         input
@@ -60,12 +72,31 @@ async fn cli_local_api_and_mcp_share_live_status_and_refusals() {
             .unwrap();
             if id == 2 {
                 assert_eq!(response, expected);
+            } else if id == 4 {
+                let (status, cli) = daemon
+                    .cli(&["preflight", "--args", &preview.to_string()], None)
+                    .await;
+                assert!(status.success(), "{cli}");
+                assert_eq!(response, cli);
+                let typed: Response<PreflightResult> = serde_json::from_value(response).unwrap();
+                let report = completed(typed);
+                assert!(report.advisory && report.cached_only);
+                assert_ne!(report.snapshot.0, [0; 32]);
+                assert_eq!(report.space_creation.unwrap().name, "preview only");
             } else {
                 let (status, cli) = daemon.cli(&["pair"], None).await;
                 assert!(!status.success());
                 assert_eq!(response, cli);
                 assert_eq!(cli["reply"]["outcome"], "capability-absent");
                 assert_eq!(cli["reply"]["reason"], "no-vetting-record:cpace");
+                completed(
+                    daemon
+                        .call::<ops::Up>(&UpRequest {
+                            broker: None,
+                            display_name: None,
+                        })
+                        .await,
+                );
             }
         }
     }
@@ -279,11 +310,13 @@ async fn canonical(backend: super::common::Backend) {
         (&human, &bootstraps[2]),
     ] {
         daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: env.ca.cert_der().to_vec(),
             broker: broker_key,
             anchor: bootstrap.anchor.clone(),
             addresses: vec![address.ip()],
+            behind_proxy: false,
         });
     }
     a.restart().await;
@@ -329,6 +362,7 @@ async fn canonical(backend: super::common::Backend) {
     assert_eq!(up_results.len(), 3);
     let space = completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "template.solo".into(),
             template: "template.solo".parse().unwrap(),
             confidentiality: rtk_types::Confidentiality::Sealed,
@@ -513,6 +547,8 @@ async fn request_lifecycle(
     let submitted = completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread,

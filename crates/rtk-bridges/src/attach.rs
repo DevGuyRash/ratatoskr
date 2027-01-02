@@ -16,6 +16,7 @@ use crate::registration::{
 };
 use crate::store::{BridgeStore, key};
 use crate::{Error, Platform, Result};
+use rtk_env::log::{Step, note};
 use rtk_labels::inventory::Placement;
 use rtk_proto::{AuthorityEvent, BridgeMode, ControlPayload, RegistrationKind};
 use rtk_types::{
@@ -44,7 +45,7 @@ pub struct AttachPlan {
     /// The upper bound on how many messages the attachment carries.
     pub reach_bound: u64,
     pub expires: Timestamp,
-    /// For relay-sealed mail, the attacher's armored OpenPGP certificate. It reaches the bridge
+    /// For relay-sealed mail, the attacher's armored OpenPGP or PEM S/MIME certificate. It reaches the bridge
     /// only in the sealed announcement, never the public declaration, and the bridge trusts it
     /// only as far as the attacher's live mail-encryption binding names it (PRD §4.11, §17.6).
     pub relay_certificate: Option<String>,
@@ -203,7 +204,11 @@ pub(crate) async fn require_mode(endpoint: &rtk_sdk::Endpoint, mode: BridgeMode)
 async fn guards(
     endpoint: &rtk_sdk::Endpoint,
     plan: &AttachPlan,
-    #[cfg_attr(not(feature = "openpgp"), allow(unused_variables))] kt: Option<&rtk_sdk::KtSource>,
+    #[cfg_attr(
+        not(any(feature = "openpgp", feature = "smime")),
+        allow(unused_variables)
+    )]
+    kt: Option<&rtk_sdk::KtSource>,
 ) -> Result<(Config, RegistrationChecks)> {
     require_mode(endpoint, plan.mode).await?;
     // The stance is the platform's declared E3 class, not a choice (PRD §17.6).
@@ -217,8 +222,8 @@ async fn guards(
     }
     // Relay-sealed mail goes to the attacher's own bound key: the certificate must be the one
     // the attacher's live mail-encryption binding names, now (PRD §4.11, §17.6).
-    #[cfg(feature = "openpgp")]
-    if plan.mode == BridgeMode::RelaySealed {
+    #[cfg(any(feature = "openpgp", feature = "smime"))]
+    if plan.platform == crate::Platform::Email && plan.mode == BridgeMode::RelaySealed {
         let certificate = plan
             .relay_certificate
             .as_deref()
@@ -247,6 +252,11 @@ async fn guards(
     let identity = endpoint.identity().await.map_err(mapped)?;
     let me = identity.certificate.statement.principal;
     let info = endpoint.space_info(plan.space).await.map_err(mapped)?;
+    let platform = plan.platform.name();
+    let unaware = endpoint.members_without_platform(plan.space, platform);
+    if !unaware.await.map_err(mapped)?.is_empty() {
+        return Err(Outcome::UnsupportedForRecipient.into());
+    }
     let rights = endpoint
         .authority_view(plan.space, me)
         .await
@@ -258,7 +268,7 @@ async fn guards(
     let checks = RegistrationChecks {
         caller: me,
         authority: endpoint
-            .require_fresh_authority()
+            .require_fresh_authority_in(plan.space)
             .await
             .map_err(|error| rtk_types::HasOutcome::outcome(&error)),
         // `bridge:attach` does not exist in a direct, solo or bridged-pair space.
@@ -575,9 +585,24 @@ pub async fn admit_offers(
             Ok(true) => admitted.push(registration),
             Ok(false) => {}
             Err(error) if !crate::bridge::transient(&error.0) => {
-                tracing::debug!(outcome = %error.0, "bridge offer refused");
+                note!(
+                    Refused,
+                    Step::Bridge,
+                    "bridge offer does not answer this attachment",
+                    space,
+                    registration,
+                    outcome = error.0
+                );
             }
             Err(error) => {
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "bridge offer waits for the next pass",
+                    space,
+                    registration,
+                    outcome = error.0
+                );
                 waits.get_or_insert(error);
             }
         }
@@ -685,7 +710,14 @@ async fn tell_unreadable(held: &Registration, bytes: &[u8]) -> Result<()> {
     }
     held.put(UNREADABLE, digest).await?;
     let (space, registration) = (held.config().space, held.config().id);
-    tracing::warn!(target: "rtk_service", %space, %registration, "the answer of the bridge cannot be read here, as when its service or this daemon runs an older version. Update both, then attach the bridge again");
+    note!(
+        Refused,
+        Step::Bridge,
+        "the answer of the bridge cannot be read here, as when its service or this daemon runs an older version; update both, then attach the bridge again",
+        space,
+        registration,
+        outcome = Outcome::Malformed
+    );
     Ok(())
 }
 

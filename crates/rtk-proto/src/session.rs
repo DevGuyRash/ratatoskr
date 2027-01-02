@@ -63,6 +63,10 @@ pub struct BrokerChallenge {
     pub selection: CapabilitySelection,
     /// When the challenge was issued.
     pub issued_at: Timestamp,
+    /// The signed changes of the broker's keys, for a device that still pins an older one (§7.6).
+    /// They prove themselves, so a device reads them before it can check this challenge.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub key_changes: Vec<u8>,
 }
 
 impl Statement for BrokerChallenge {
@@ -185,6 +189,9 @@ pub struct SessionReady {
     pub session: SessionId,
     /// When it must be re-established.
     pub expires: Timestamp,
+    /// The principal is on probation (§13.3): it may do less until its organization ends that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub probationary: bool,
 }
 
 /// A position to resume a space from: everything after `after`.
@@ -202,6 +209,11 @@ pub struct Cursor {
 pub struct SessionResume {
     /// One cursor per space.
     pub cursors: Vec<Cursor>,
+}
+
+impl SessionResume {
+    /// Maximum number of distinct spaces in one resume request.
+    pub const MAX_CURSORS: usize = 1_024;
 }
 
 /// Close the session, with the typed reason when there is one.

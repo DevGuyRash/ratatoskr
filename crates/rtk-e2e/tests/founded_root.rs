@@ -149,11 +149,13 @@ impl Member {
             (
                 "remote-broker.rce",
                 rtk_codec::to_vec(&rtkd_core::endpoint::RemoteBrokerProvision {
+                    server_rotations: Vec::new(),
                     endpoint: endpoint.clone(),
                     ca: std::fs::read(broker.join("tls.der")).unwrap(),
                     broker: rtk_sdk::local_broker::key(&broker).unwrap(),
                     anchor: operator.public_bootstrap().anchor,
                     addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+                    behind_proxy: false,
                 }),
             ),
             (
@@ -167,6 +169,11 @@ impl Member {
     }
 
     async fn enroll_at(operator: &Daemon, state: tempfile::TempDir, endpoint: String) -> Self {
+        std::fs::write(
+            state.path().join("daemon.toml"),
+            "[consent]\ninitial_direct_introductions = true\n",
+        )
+        .unwrap();
         let mut daemon = Daemon::resume(state).await;
         let ticket = done(operator, &["enroll", "--issue-ticket"]).await;
         let presented = done(&daemon, &["enroll", "--ticket", text(&ticket["handoff"])]).await;
@@ -550,6 +557,114 @@ async fn the_founder_needs_the_pinned_signers_to_rotate() {
     drop(founder);
 }
 
+/// The offline signer only sees public trust. Installation and startup need
+/// neither the retired nor the new root key (§4.1, §18.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_rotation_and_partner_list_survive_removing_both_keys() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    drop(operator.process.take());
+    std::fs::write(
+        operator.state.path().join("daemon.toml"),
+        "[bounds]\ncontroller-objection-window=\"96h\"\n",
+    )
+    .unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let binary = operator.executable().to_owned();
+    let state = operator.state.path().to_str().unwrap().to_owned();
+    drop(operator.process.take());
+    let media = tempfile::tempdir().unwrap();
+    let old = media.path().join("old");
+    let next = media.path().join("new");
+    let list = media.path().join("list");
+    let run = |args: &[&str], input: Option<&Value>| {
+        step(
+            &binary,
+            args,
+            input.map(Value::to_string).as_deref(),
+            true,
+            None,
+        )
+        .unwrap()
+    };
+    run(
+        &[
+            "renew",
+            "--state-dir",
+            &state,
+            "--key-dir",
+            old.to_str().unwrap(),
+        ],
+        None,
+    );
+    let signers = Signers::certify(&binary, &state);
+    let trust = run(&["export", "--state-dir", &state], None);
+    let encoded = data_encoding::BASE64
+        .decode(text(&trust[0]["trust"]).as_bytes())
+        .unwrap();
+    let exported: rtkd_core::org_root::OrgTrust = rtk_codec::from_slice(&encoded).unwrap();
+    assert_eq!(
+        exported.configuration.bounds.controller_objection_window(),
+        rtk_types::DurationMs::from_hours(96)
+    );
+    run(
+        &[
+            "partners",
+            "--key-dir",
+            old.to_str().unwrap(),
+            "--out",
+            list.to_str().unwrap(),
+        ],
+        Some(&trust[0]),
+    );
+    rtkd_core::partners::install(operator.state.path(), &list).unwrap();
+    let mut rotation = run(
+        &[
+            "rotate",
+            "--key-dir",
+            old.to_str().unwrap(),
+            "--new-key-dir",
+            next.to_str().unwrap(),
+        ],
+        Some(&trust[0]),
+    );
+    for signer in &signers.keys[..2] {
+        rotation = run(
+            &["sign", "--key-dir", signer.path().to_str().unwrap()],
+            Some(&rotation[0]),
+        );
+    }
+    drop(media);
+    let receipt = run(&["install", "--state-dir", &state], Some(&rotation[0]));
+    assert_eq!(receipt[0]["generation"], 1);
+    operator.restart().await;
+    attach_own(&operator).await;
+    assert_eq!(operator.public_bootstrap().anchor.generation, 1);
+    assert_eq!(
+        done(&operator, &["org-root", "get"]).await["signer_threshold"],
+        2
+    );
+    drop(operator.process.take());
+    let recovery = tempfile::tempdir().unwrap();
+    let replace = run(
+        &[
+            "replace",
+            "--state-dir",
+            &state,
+            "--new-key-dir",
+            recovery.path().to_str().unwrap(),
+        ],
+        None,
+    );
+    drop(recovery);
+    let resumed = run(&["replace", "--state-dir", &state, "--resume"], None);
+    assert_eq!(resumed[0]["pin"], replace.last().unwrap()["pin"]);
+    operator.restart().await;
+    attach_own(&operator).await;
+    assert_eq!(operator.public_bootstrap().anchor.generation, 2);
+}
+
 /// The shipped broker with independent primary and journal stores. Bootstrap
 /// the founder only once. Every restart has to read the same journals.
 struct Site {
@@ -594,11 +709,13 @@ impl Site {
             .insert("member_operated_log".into(), true.into());
         std::fs::write(&config, toml::to_string(&settings).unwrap()).unwrap();
         operator.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             broker: key,
             anchor: bootstrap.anchor,
             ca: env.ca.cert_der().to_vec(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         });
         std::fs::write(
             operator.state.path().join("kt-trust.rce"),
@@ -975,6 +1092,149 @@ async fn signed_destination_list_is_installed_on_start_and_cannot_roll_back() {
     assert_eq!(error.outcome(), Outcome::PolicyInputStale);
 }
 
+/// PRD §7.5 "Locally enforced", §12.6, through the shipped programs: the organization's
+/// administrator signs what the device of a confined agent declares, the room reads that it is
+/// enforced, and it stops reading so when the agent's confinement ends.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_organization_signs_what_the_device_of_a_confined_agent_declares() {
+    use rtk_api::dto::{DeclarationStatus, SpaceInventoryResult, SpaceRequest};
+    async fn inventory(daemon: &Daemon, space: rtk_types::SpaceId) -> SpaceInventoryResult {
+        let request = SpaceRequest { space };
+        completed(daemon.call::<ops::SpaceInventory>(&request).await)
+    }
+    fn read(inventory: &SpaceInventoryResult) -> (Option<&str>, Option<&str>) {
+        let [
+            DeclarationStatus {
+                assurance,
+                org_signature,
+                ..
+            },
+        ] = &inventory.declarations[..]
+        else {
+            panic!("one device: {:?}", inventory.declarations);
+        };
+        (assurance.as_deref(), org_signature.as_deref())
+    }
+    // The device journals its class once a minute, and its declaration of posture follows.
+    async fn until(
+        daemon: &Daemon,
+        space: rtk_types::SpaceId,
+        expected: (Option<&str>, Option<&str>),
+    ) -> SpaceInventoryResult {
+        tokio::time::timeout(Duration::from_secs(300), async {
+            loop {
+                let now = inventory(daemon, space).await;
+                if read(&now) == expected {
+                    return now;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the room never read {expected:?}"))
+    }
+    const ENFORCED: (Option<&str>, Option<&str>) = (Some("locally-enforced"), Some("counts"));
+
+    let mut operator = Daemon::start().await;
+    attach_own(&operator).await;
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_owned();
+    let workspace = tempfile::tempdir().unwrap();
+    let before = std::fs::read_to_string(state.join("daemon.toml")).unwrap_or_default();
+    let configure = |confined: bool| {
+        let agent = format!(
+            "{before}\n[agent]\nwake_tier = \"D\"\nwake = \"normal\"\ncommand = [\"/bin/cat\"]\nworkspace = {:?}\nconfined = {confined}\n",
+            workspace.path()
+        );
+        std::fs::write(state.join("daemon.toml"), agent).unwrap();
+    };
+    let created = done(
+        &operator,
+        &[
+            "space",
+            "create",
+            "--name",
+            "signed",
+            "--template",
+            "team",
+            "--without-separation",
+        ],
+    )
+    .await;
+    let space_text = text(&created["space"]).to_owned();
+    let space: rtk_types::SpaceId = space_text.parse().unwrap();
+    let declare = ["egress", "declare", "--space", &space_text];
+    done(&operator, &[&declare[..], &["--model", "none"]].concat()).await;
+    let first = inventory(&operator, space).await;
+    assert_eq!(read(&first), (Some("declared"), None));
+    let declaration = serde_json::to_value(&first.egress_declarations[0].declaration).unwrap();
+
+    drop(operator.process.take());
+    configure(true);
+    let signed = state.join("signed-declarations.json");
+    let signed = signed.to_str().unwrap();
+    let state_text = state.to_str().unwrap();
+    let args = ["declaration", "--state-dir", state_text, "--out", signed];
+    let printed = step(
+        &rtkd,
+        &[&args[..], &[text(&declaration)]].concat(),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+    let shown = text(&printed[0]["rendered"]);
+    assert!(shown.contains(&space_text), "{shown}");
+    assert!(shown.contains(rtk_env::log::NOTICE), "{shown}");
+
+    operator.restart().await;
+    attach_own(&operator).await;
+    done(&operator, &[&declare[..], &["--signed", signed]].concat()).await;
+    let enforced = until(&operator, space, ENFORCED).await;
+    assert!(
+        enforced
+            .declared_destinations
+            .contains("; locally-enforced."),
+        "{}",
+        enforced.declared_destinations
+    );
+
+    // A member's new destination is not what was signed, and the same signature cannot carry it.
+    let elsewhere = [&declare[..], &["--model", "Example AI"]].concat();
+    let refused = reply(&operator, &[&elsewhere[..], &["--signed", signed]].concat()).await;
+    assert!(refused.to_string().contains("policy-denied"), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("the device declares something else than what was signed"),
+        "{refused}"
+    );
+    done(&operator, &elsewhere).await;
+    let other = inventory(&operator, space).await;
+    assert_eq!(read(&other), (Some("declared"), Some("other-content")));
+    // Back to what was signed, the device takes the signature along by itself.
+    done(&operator, &[&declare[..], &["--model", "none"]].concat()).await;
+    assert_eq!(read(&inventory(&operator, space).await), ENFORCED);
+
+    drop(operator.process.take());
+    configure(false);
+    operator.restart().await;
+    attach_own(&operator).await;
+    let ended = until(&operator, space, (Some("declared"), Some("unconfined"))).await;
+    assert!(
+        ended.declared_destinations.contains(
+            "signature does not count: the device's agents are not known to run confined"
+        ),
+        "{}",
+        ended.declared_destinations
+    );
+    // The signature still covers the content, so it is taken, and the reply says what is missing.
+    let taken = done(&operator, &[&declare[..], &["--signed", signed]].concat()).await;
+    let next = text(&taken["next_step"]);
+    assert!(next.contains("does not count yet"), "{next}");
+}
+
 /// PRD §4.1. The operator takes the root away and later uses it to replace the online key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_founder_keeps_serving_and_changes_authority() {
@@ -1043,4 +1303,46 @@ async fn offline_founder_keeps_serving_and_changes_authority() {
             .iter()
             .any(|notice| !notice.lapsed && notice.remedy.contains("rtkd org-root renew"))
     );
+}
+
+/// The offline operator publishes, and a running endpoint reads and applies
+/// the template using the public CLI (§6.15).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_confirms_the_template_before_anyone_can_apply_it() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let binary = operator.executable().to_owned();
+    let state = operator.state.path().to_owned();
+    drop(operator.process.take());
+    let out = state.join("templates.rce");
+    let args = [
+        "templates",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+    ];
+    let name = "template.notes";
+    let mut policy = rtk_policy::SpaceTemplate::Solo.policy();
+    policy.webhooks_allowed = false;
+    let list = json!([{"publish": {"id": name, "base": "solo", "policy": policy}}]).to_string();
+    assert!(step(&binary, &args, Some(&list), false, None).is_err());
+    assert!(!out.exists());
+    let printed = step(&binary, &args, Some(&list), true, None).unwrap();
+    assert_eq!(printed[0]["templates"], 1);
+    operator.restart().await;
+    attach_own(&operator).await;
+    let get = json!({"template":name}).to_string();
+    let view = done(&operator, &["template", "get", "--args", &get]).await;
+    assert!(text(&view["description"]).contains(text(&printed[0]["organization"])));
+    let create = json!({"create": {
+        "name":"Private notes", "template":name,
+        "confidentiality":"sealed", "discoverability":"private", "required_capabilities":[]
+    }})
+    .to_string();
+    let made = done(&operator, &["template", "apply", "--args", &create]).await;
+    assert_eq!(made["template_policy"]["webhooks_allowed"], false);
+    let read = json!({"space":made["space"]}).to_string();
+    let held = done(&operator, &["space", "get", "--args", &read]).await;
+    assert_eq!(held["template_policy"]["webhooks_allowed"], false);
 }

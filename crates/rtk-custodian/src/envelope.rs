@@ -11,9 +11,14 @@ use crate::value::SecretValue;
 use rtk_crypto::X25519Public;
 use rtk_proto::{CustodianRecipient, SecretEnvelope, Signed};
 use rtk_secrets::policy::{RelayCertificate, UsePolicy};
-use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind, SpaceId};
+use rtk_types::{DeviceId, Generation, Outcome, SecretHandleId, SecretKind, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+/// As V3, with what an issuer said of the value before the value itself: when it ends (eight
+/// bytes, 0 if the issuer names no end), and the key it is bound to (its length in two bytes, 0 for
+/// none, then PKCS#8). A custodian that does not know this form cannot open it, so it never sends
+/// the token without its proof.
+const ENVELOPE_INFO_V4: &[u8] = b"ratatoskr.secret.envelope/v4";
 const ENVELOPE_INFO_V3: &[u8] = b"ratatoskr.secret.envelope/v3";
 const ENVELOPE_INFO: &[u8] = b"ratatoskr.secret.envelope/v1";
 const ENVELOPE_INFO_V2: &[u8] = b"ratatoskr.secret.envelope/v2";
@@ -43,7 +48,7 @@ pub struct PolicyBundle {
     pub activation: Option<Signed<rtk_proto::CeremonyConfirmation>>,
     /// The creator controllers' pass-through grants, each to one named recipient.
     #[serde(default)]
-    pub grants: Vec<Signed<rtk_secrets::policy::ControllerGrant>>,
+    pub grants: Vec<rtk_secrets::policy::SignedGrant>,
 }
 
 /// The relaying custodian's signed statement of the leakage bits it transferred to a child
@@ -151,16 +156,34 @@ fn seal_scoped(
     // Carry the source's conservative H inside the authenticated envelope. Receipt
     // or relay can lower it, never replace a creator's lower declaration with a
     // higher estimate. This buffer, including its value bytes, is always zeroizing.
-    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(20 + value.expose().len()));
+    let proof_key = value.proof_key().map(crate::dpop::ProofKey::expose);
+    let mut plain = zeroize::Zeroizing::new(Vec::with_capacity(
+        30 + proof_key.map_or(0, <[u8]>::len) + value.expose().len(),
+    ));
+    let issued = proof_key.is_some() || value.issuer_expires().is_some();
     // The space selects the revocation journal. Authenticate it before
     // accepting any assertion by the carrier about which feed to follow.
     let info = if let Some(space) = space {
         plain.extend_from_slice(space.as_bytes());
-        ENVELOPE_INFO_V3
+        if issued {
+            ENVELOPE_INFO_V4
+        } else {
+            ENVELOPE_INFO_V3
+        }
+    } else if issued {
+        return Err(Error::failed("an issued token is sealed for its space"));
     } else {
         ENVELOPE_INFO_V2
     };
     plain.extend_from_slice(&value.entropy().unwrap_or(0).to_be_bytes());
+    if issued {
+        let ends = value.issuer_expires().map_or(0, Timestamp::as_millis);
+        plain.extend_from_slice(&ends.to_be_bytes());
+        let key = proof_key.unwrap_or_default();
+        let length = u16::try_from(key.len()).map_err(|_| Error::failed("proof key length"))?;
+        plain.extend_from_slice(&length.to_be_bytes());
+        plain.extend_from_slice(key);
+    }
     plain.extend_from_slice(value.expose());
     Ok(SecretEnvelope {
         device: recipient.device,
@@ -213,12 +236,12 @@ pub(crate) fn open_scoped(
         ));
     }
     let aad = binding(policy, envelope.custodian_key, envelope.device)?;
-    for info in [ENVELOPE_INFO_V3, ENVELOPE_INFO_V2] {
+    for info in [ENVELOPE_INFO_V3, ENVELOPE_INFO_V4, ENVELOPE_INFO_V2] {
         let Ok(plain) = rtk_crypto::hpke_open(recipient.hpke(), info, &aad, &envelope.envelope)
         else {
             continue;
         };
-        let (space, plain) = if info == ENVELOPE_INFO_V3 {
+        let (space, plain) = if info != ENVELOPE_INFO_V2 {
             let (id, rest) = plain
                 .split_first_chunk::<16>()
                 .ok_or_else(|| Error::from(Outcome::DecryptFailed))?;
@@ -229,10 +252,28 @@ pub(crate) fn open_scoped(
         let (entropy, value) = plain
             .split_first_chunk::<4>()
             .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
+        let (ends, proof_key, value) = if info == ENVELOPE_INFO_V4 {
+            let (ends, (key, value)) = value
+                .split_first_chunk::<8>()
+                .and_then(|(ends, rest)| {
+                    let (length, rest) = rest.split_first_chunk::<2>()?;
+                    let length = usize::from(u16::from_be_bytes(*length));
+                    Some((u64::from_be_bytes(*ends), rest.split_at_checked(length)?))
+                })
+                .ok_or_else(|| Error::new(Outcome::DecryptFailed, "invalid envelope metadata"))?;
+            let key = (!key.is_empty())
+                .then(|| crate::dpop::ProofKey::from_pkcs8(zeroize::Zeroizing::new(key.to_vec())));
+            let ends = (ends != 0).then(|| Timestamp::from_millis(ends));
+            (ends, key, value)
+        } else {
+            (None, None, value)
+        };
         return Ok((
             space,
             SecretValue::new(zeroize::Zeroizing::new(value.to_vec()))
-                .with_entropy(u32::from_be_bytes(*entropy)),
+                .with_entropy(u32::from_be_bytes(*entropy))
+                .with_proof_key(proof_key)
+                .with_issuer_expires(ends),
         ));
     }
     // Historical envelopes remain readable; without source evidence a new

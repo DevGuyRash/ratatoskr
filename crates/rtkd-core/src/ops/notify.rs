@@ -37,6 +37,9 @@ pub(super) fn notify_platform(platform: rtk_api::dto::Platform) -> Option<&'stat
     #[cfg(feature = "notify")]
     {
         let platform = enabled::platform(platform);
+        if !platform.compiled() {
+            return None;
+        }
         milestones()
             .ok()?
             .has(platform, rtk_bridges::platform::Stage::NotifyEgress)
@@ -172,6 +175,13 @@ pub(crate) mod enabled {
         pub(crate) owner: PrincipalId,
         pub(crate) view: NotifyView,
         pub(crate) removed: bool,
+        /// Not every space has it yet. Kept from before the first space is told, so that whatever an
+        /// interruption leaves declared can still be listed and removed (PRD §17.6, §19).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub(crate) unfinished: bool,
+        /// What each space is told, as long as `unfinished`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub(crate) configs: Vec<Config>,
     }
     pub(crate) fn platform(platform: Platform) -> rtk_bridges::Platform {
         match platform {
@@ -241,16 +251,17 @@ pub(crate) mod enabled {
         let mut delivered = Vec::new();
         for destination in &view.destinations {
             let status = async {
-                let registration =
-                    Registration::open(store(context, destination.space).ok()?, view.registration)
-                        .await
-                        .ok()?;
+                let store = store(context, destination.space).ok()?;
+                let registration = Registration::open(store.clone(), view.registration)
+                    .await
+                    .ok()?;
                 let history = registration.delivered_notices().await.ok()?;
                 delivered.extend_from_slice(&history);
                 let retry = registration.retry().await.ok()?;
                 Some(serde_json::json!({
                     "space": destination.space,
                     "delivered": history,
+                    "possible_duplicates": store.possible_duplicates(view.registration).await.ok()?,
                     "pending": registration.pending().await.ok()?.len(),
                     "in_flight": registration.flight().await.ok()?.is_some(),
                     "failures": retry.failures,
@@ -274,8 +285,7 @@ pub(crate) mod enabled {
             .into_iter()
             .find(|record| record.owner == runtime.principal() && record.view.registration == id)
             .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-        let client = runtime.sequencer().await?;
-        let removed = is_removed(&client, &record).await?;
+        let removed = is_removed(&runtime, &record).await?;
         Ok((record.view, removed))
     }
 
@@ -297,12 +307,13 @@ pub(crate) mod enabled {
         Ok(status.removed)
     }
 
-    async fn is_removed(client: &rtk_sdk::BrokerClient, record: &Record) -> Result<bool> {
+    async fn is_removed(runtime: &EndpointRuntime, record: &Record) -> Result<bool> {
         if record.removed {
             return Ok(true);
         }
         for destination in &record.view.destinations {
-            if removed_in_space(client, destination.space, record.view.registration).await? {
+            let client = runtime.sequencer_for(destination.space).await?;
+            if removed_in_space(&client, destination.space, record.view.registration).await? {
                 return Ok(true);
             }
         }
@@ -412,56 +423,9 @@ pub(crate) mod enabled {
                         record.view.registration == input.registration && record.owner == owner
                     })
                     .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
-                let record = &records[index];
-                let client = runtime.sequencer().await?;
-                let mut committed = None;
-                for destination in &record.view.destinations {
-                    let space_store = store(&context, destination.space)?;
-                    let registration = Registration::open(space_store.clone(), input.registration)
-                        .await
-                        .map_err(domain)?;
-                    let journal = rtk_bridges::registration::NotifyJournal::new(
-                        endpoint,
-                        &client,
-                        destination.space,
-                        input.registration,
-                    );
-                    registration.remove(&journal).await.map_err(domain)?;
-                    // The journal already received the committed head under the registration lock.
-                    committed = journal.into_removal();
-                    if record.removed {
-                        continue;
-                    }
-                    if still_declared(
-                        &records,
-                        &registration,
-                        &space_store,
-                        &client,
-                        endpoint.now(),
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    let id = endpoint
-                        .publish_notify_destination(
-                            destination.space,
-                            registration.destination().map_err(domain)?,
-                            true,
-                        )
-                        .await
-                        .map_err(domain)?;
-                    client
-                        .wait_accepted(id, std::time::Duration::from_secs(30))
-                        .await
-                        .map_err(domain)?;
-                }
-                let committed = committed.ok_or_else(|| Error::malformed("notify destinations"))?;
-                records[index].removed = true;
-                save(&context, &records).await?;
-                context
-                    .changes
-                    .send_modify(|value| *value = value.wrapping_add(1));
+                let committed = withdraw(&context, endpoint, &runtime, &mut records, index).await?;
+                let committed = committed
+                    .ok_or_else(|| Error::refused(Outcome::NotFound, "notify registration"))?;
                 crate::api::completed(
                     operation,
                     rtk_api::dto::Committed {
@@ -473,6 +437,109 @@ pub(crate) mod enabled {
             _ => Err(Error::malformed("notify operation mismatch")),
         }
     }
+    /// End the registration at `index` in every space it was told to, and say so in the list.
+    async fn withdraw(
+        context: &DispatchContext,
+        endpoint: &rtk_sdk::Endpoint,
+        runtime: &EndpointRuntime,
+        records: &mut [Record],
+        index: usize,
+    ) -> Result<Option<rtk_broker::wire::NotifyRemoved>> {
+        let record = &records[index];
+        let id = record.view.registration;
+        let mut committed = None;
+        for destination in &record.view.destinations {
+            let client = runtime.sequencer_for(destination.space).await?;
+            let space_store = store(context, destination.space)?;
+            let registration = match Registration::open(space_store.clone(), id).await {
+                Ok(registration) => registration,
+                // Interrupted between telling this space and keeping it here.
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    let Some(config) = record
+                        .configs
+                        .iter()
+                        .find(|config| config.space == destination.space)
+                    else {
+                        return Err(domain(error));
+                    };
+                    Registration::resume(config.clone(), space_store.clone())
+                        .await
+                        .map_err(domain)?
+                }
+                Err(error) => return Err(domain(error)),
+            };
+            let journal = rtk_bridges::registration::NotifyJournal::new(
+                endpoint,
+                &client,
+                destination.space,
+                id,
+            );
+            match registration.remove(&journal).await {
+                Ok(_) => {}
+                // The broker never heard of it, so this space was never told.
+                Err(error) if record.unfinished && error.outcome() == Outcome::NotFound => {
+                    continue;
+                }
+                Err(error) => return Err(domain(error)),
+            }
+            // The journal already received the committed head under the registration lock.
+            committed = journal.into_removal().or(committed);
+            if record.removed {
+                continue;
+            }
+            let info = endpoint
+                .space_info(destination.space)
+                .await
+                .map_err(domain)?;
+            let ended = endpoint
+                .send(rtk_sdk::Compose::new(
+                    destination.space,
+                    info.main_thread,
+                    rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                        name: rtk_sdk::NOTIFY_CONTROL.into(),
+                        body: rtk_codec::to_vec(&id)
+                            .map_err(|_| Error::malformed("notify removal"))?,
+                    }),
+                ))
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(ended, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+            if still_declared(
+                records,
+                &registration,
+                &space_store,
+                &client,
+                endpoint.now(),
+            )
+            .await?
+            {
+                continue;
+            }
+            let outbox = endpoint
+                .publish_notify_destination(
+                    destination.space,
+                    registration.destination().map_err(domain)?,
+                    true,
+                )
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(outbox, std::time::Duration::from_secs(30))
+                .await
+                .map_err(domain)?;
+        }
+        records[index].removed = true;
+        records[index].unfinished = false;
+        records[index].configs.clear();
+        save(context, records).await?;
+        context
+            .changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+        Ok(committed)
+    }
     async fn add(
         operation: OperationId,
         input: NotifyAddRequest,
@@ -482,7 +549,9 @@ pub(crate) mod enabled {
         runtime: &EndpointRuntime,
     ) -> Result<Value> {
         let platform = platform(input.platform);
-        if !milestones()?.has(platform, rtk_bridges::platform::Stage::NotifyEgress) {
+        if !platform.compiled()
+            || !milestones()?.has(platform, rtk_bridges::platform::Stage::NotifyEgress)
+        {
             return crate::api::reported(
                 operation,
                 Outcome::CapabilityAbsent,
@@ -494,6 +563,11 @@ pub(crate) mod enabled {
         for destination in &input.destinations {
             endpoint
                 .check_notify_registration(destination.space, platform.name().into())
+                .await
+                .map_err(domain)?;
+            // Nothing of this kind begins on an authority that may be out of date (PRD §5.1).
+            endpoint
+                .require_fresh_authority_in(destination.space)
                 .await
                 .map_err(domain)?;
             // The space is told of the registration by a message, which waits like any other until
@@ -529,14 +603,10 @@ pub(crate) mod enabled {
         let mut bytes = [0u8; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
         let id = RegistrationId::from_bytes(bytes);
-        let client = runtime.sequencer().await?;
         let identity = endpoint.identity().await.map_err(domain)?;
+        let mut configs = Vec::new();
         for destination in &input.destinations {
-            let info = endpoint
-                .space_info(destination.space)
-                .await
-                .map_err(domain)?;
-            let config = Config {
+            configs.push(Config {
                 id,
                 generation: Generation(1),
                 space: destination.space,
@@ -578,32 +648,7 @@ pub(crate) mod enabled {
                 target: input.target.clone(),
                 placement: rtk_labels::inventory::Placement::EndpointLocal,
                 expires: identity.credential.statement.expiry,
-            };
-            let registration = Registration::create(
-                config,
-                RegistrationChecks {
-                    caller: owner,
-                    authority: Ok(()),
-                    space_policy: Ok(()),
-                    approval: Ok(()),
-                    approved_text: None,
-                    locked: !matches!(info.kind, rtk_sdk::SpaceKind::Group),
-                    private_repository: false,
-                },
-                &milestones()?,
-                store(context, destination.space)?,
-                &rtk_bridges::registration::NotifyJournal::new(
-                    endpoint,
-                    &client,
-                    destination.space,
-                    id,
-                ),
-                rtk_env::SystemClock.now(),
-            )
-            .await
-            .map_err(domain)?;
-            // Notices are of what happens from now on, not of what the space said before.
-            registration.set_cursor(info.cursor).await.map_err(domain)?;
+            });
         }
         let view = NotifyView {
             registration: id,
@@ -618,12 +663,66 @@ pub(crate) mod enabled {
             owner,
             view: view.clone(),
             removed: false,
+            unfinished: true,
+            configs: configs.clone(),
         });
+        let index = records.len() - 1;
+        save(context, &records).await?;
+        if let Err(error) = tell(context, endpoint, runtime, owner, configs).await {
+            // Undone where it can be. Where not, it stays on the list and `remove` ends it.
+            let undone = withdraw(context, endpoint, runtime, &mut records, index).await;
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Bridge,
+                "a notify registration did not reach every space",
+                registration = id,
+                outcome = error.outcome(),
+                undone = undone.is_ok()
+            );
+            return Err(error);
+        }
+        records[index].unfinished = false;
+        records[index].configs.clear();
         save(context, &records).await?;
         context
             .changes
             .send_modify(|value| *value = value.wrapping_add(1));
         crate::api::completed(operation, view)
+    }
+    /// Declare the registration to each of its spaces.
+    async fn tell(
+        context: &DispatchContext,
+        endpoint: &rtk_sdk::Endpoint,
+        runtime: &EndpointRuntime,
+        owner: PrincipalId,
+        configs: Vec<Config>,
+    ) -> Result<()> {
+        for config in configs {
+            let (space, id) = (config.space, config.id);
+            let client = runtime.sequencer_for(space).await?;
+            let info = endpoint.space_info(space).await.map_err(domain)?;
+            let registration = Registration::create(
+                config,
+                RegistrationChecks {
+                    caller: owner,
+                    authority: Ok(()),
+                    space_policy: Ok(()),
+                    approval: Ok(()),
+                    approved_text: None,
+                    locked: !matches!(info.kind, rtk_sdk::SpaceKind::Group),
+                    private_repository: false,
+                },
+                &milestones()?,
+                store(context, space)?.for_endpoint(endpoint),
+                &rtk_bridges::registration::NotifyJournal::new(endpoint, &client, space, id),
+                rtk_env::SystemClock.now(),
+            )
+            .await
+            .map_err(domain)?;
+            // Notices are of what happens from now on, not of what the space said before.
+            registration.set_cursor(info.cursor).await.map_err(domain)?;
+        }
+        Ok(())
     }
     async fn list(
         operation: OperationId,
@@ -648,11 +747,45 @@ pub(crate) mod enabled {
             }) {
                 continue;
             }
-            let client = runtime.sequencer().await?;
-            if !is_removed(&client, &record).await? {
+            if !is_removed(runtime, &record).await? {
                 items.push(record.view);
             }
         }
         crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+}
+
+#[cfg(all(test, feature = "notify"))]
+mod tests {
+    use super::enabled::Record;
+    use rtk_api::dto::{DigestCadence, NotifyView, Platform};
+    use rtk_types::{PrincipalId, RegistrationId};
+
+    /// The index of a build that kept a registration only once every space had it.
+    #[test]
+    fn a_registration_kept_by_an_earlier_build_is_read() {
+        #[derive(serde::Serialize)]
+        struct Earlier {
+            owner: PrincipalId,
+            view: NotifyView,
+            removed: bool,
+        }
+        let earlier = Earlier {
+            owner: PrincipalId::from_bytes([7; 16]),
+            view: NotifyView {
+                registration: RegistrationId::from_bytes([8; 16]),
+                platform: Platform::Email,
+                destinations: Vec::new(),
+                mentions: true,
+                replies: false,
+                sender_alias: false,
+                cadence: DigestCadence::Immediate,
+            },
+            removed: false,
+        };
+        let bytes = rtk_codec::to_vec(&[&earlier]).unwrap();
+        let read: Vec<Record> = rtk_codec::from_slice(&bytes).unwrap();
+        assert!(!read[0].unfinished && read[0].configs.is_empty());
+        assert_eq!(rtk_codec::to_vec(&read).unwrap(), bytes);
     }
 }

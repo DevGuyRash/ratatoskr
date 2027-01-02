@@ -16,8 +16,10 @@
 //! ([`crate::identity_recovery::with_waiting`]).
 
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     DeviceSetChange, IdentityEvent, IdentityRecord, JournaledIdentity, RecoveryBinding,
+    history::IgnoredRecovery,
 };
 use rtk_kt::MonitorAlert;
 use rtk_proto::Signed;
@@ -161,8 +163,8 @@ pub(crate) struct InForce {
     pub binding: Option<Signed<RecoveryBinding>>,
     /// Whether the journal names another one ([`contradicted`]).
     pub contradicted: bool,
-    /// Explanation shared by all ignored recoveries in this derivation.
-    pub why_none: &'static str,
+    /// Why every recovery in this derivation is ignored where there is no code.
+    pub why_none: Why,
 }
 
 /// The first code that counts for the principal of `held`, by `journal` as far as it was read in
@@ -182,17 +184,13 @@ pub(crate) fn in_force(
         report_foreign(ctx, held, journal, &journaled)?;
     }
     let why_none = if journal.last().is_some_and(|last| last.position > through) {
-        "its journal is not read as far as this yet"
+        Why::Unread
     } else {
         match journaled {
-            FirstCode::Unnamed => {
-                "this device was told of no recovery code of it, and its journal names none"
-            }
-            FirstCode::Unread => "its journal is not read as far as its recovery code yet",
-            FirstCode::Late => {
-                "its first recovery code was journaled after a further device, so it does not count"
-            }
-            FirstCode::Counts(_) => "its first recovery code was read after this",
+            FirstCode::Unnamed => Why::NoCode,
+            FirstCode::Unread => Why::CodeUnread,
+            FirstCode::Late => Why::CodeLate,
+            FirstCode::Counts(_) => Why::CodeAfter,
         }
     };
     let contradicted = journaled == FirstCode::Unread;
@@ -286,7 +284,12 @@ fn queue(ctx: &Ctx<'_>) -> Result<()> {
         principal,
         ctx.inner.device,
         || {
-            tracing::warn!(target: "rtk_sdk", %principal, "the first recovery code of this identity was never journaled, and it has a further device since: whoever met it before the code was made will ignore a recovery with it");
+            note!(
+                Warn,
+                Step::Admission,
+                "the first recovery code of this identity was never journaled, and it has a further device since: whoever met it before the code was made will ignore a recovery with it",
+                principal
+            );
         },
         "never journaled",
     )
@@ -304,22 +307,73 @@ pub(crate) fn foreign(ctx: &Ctx<'_>) -> Result<Option<MonitorAlert>> {
     }))
 }
 
+/// Why a journaled recovery counts for nothing here.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Why {
+    /// The journal is not read as far as the recovery.
+    Unread,
+    /// The journal is not read as far as the first code.
+    CodeUnread,
+    NoCode,
+    CodeLate,
+    CodeAfter,
+    Checked(IgnoredRecovery),
+}
+
 /// A recovery of `principal` on `device` counts for nothing here: say why, once for each reason.
 pub(crate) fn ignored(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
     device: DeviceId,
-    why: &str,
+    why: Why,
 ) -> Result<()> {
-    say_once(
-        ctx,
-        principal,
-        device,
-        || {
-            tracing::warn!(target: "rtk_sdk", %principal, %device, why, "a recovery of an identity is ignored");
-        },
-        why,
-    )
+    macro_rules! say {
+        ($why:literal) => {
+            note!(Refused, Step::Admission, $why, principal, device)
+        };
+    }
+    let say = || match why {
+        Why::Unread => {
+            say!("a recovery of an identity is ignored: its journal is not read as far as this yet")
+        }
+        Why::CodeUnread => say!(
+            "a recovery of an identity is ignored: its journal is not read as far as its recovery code yet"
+        ),
+        Why::NoCode => say!(
+            "a recovery of an identity is ignored: this device was told of no recovery code of it, and its journal names none"
+        ),
+        Why::CodeLate => say!(
+            "a recovery of an identity is ignored: its first recovery code was journaled after a further device, so it does not count"
+        ),
+        Why::CodeAfter => say!(
+            "a recovery of an identity is ignored: its first recovery code was read after this"
+        ),
+        Why::Checked(IgnoredRecovery::NoCode) => {
+            say!("a recovery of an identity is ignored: it has no recovery code")
+        }
+        Why::Checked(IgnoredRecovery::Unfitting) => {
+            say!("a recovery of an identity is ignored: what it announces does not fit together")
+        }
+        Why::Checked(IgnoredRecovery::KnownDevice) => {
+            say!("a recovery of an identity is ignored: the identity has that device already")
+        }
+        Why::Checked(IgnoredRecovery::UsedKey) => say!(
+            "a recovery of an identity is ignored: the identity has used that device key already"
+        ),
+        Why::Checked(IgnoredRecovery::OtherCode) => say!(
+            "a recovery of an identity is ignored: its journal names another first recovery code than this device was told"
+        ),
+        Why::Checked(IgnoredRecovery::CodeEnded) => say!(
+            "a recovery of an identity is ignored: the device that decides ended the recovery code"
+        ),
+        Why::Checked(IgnoredRecovery::Unchecked) => say!(
+            "a recovery of an identity is ignored: it does not check against the recovery code in force"
+        ),
+        Why::Checked(IgnoredRecovery::TooOften) => {
+            say!("a recovery of an identity is ignored: the identity was recovered too often")
+        }
+    };
+    say_once(ctx, principal, device, say, &format!("{why:?}"))
 }
 
 fn say_once(

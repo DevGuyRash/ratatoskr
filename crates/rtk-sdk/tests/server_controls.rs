@@ -320,7 +320,19 @@ async fn a_raised_floor_that_names_a_ceiling_holds_nothing() {
 /// not a whole ceiling after it was made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_is_made_of_a_message_ends_with_it() {
-    let pair = Pair::new(15_031).await;
+    let world = world::broker_world(
+        rtk_proto::PrincipalKind::Agent,
+        rtk_types::KeyCustody::PrincipalHeld,
+    )
+    .await;
+    let pair = Pair::of(world, 15_031).await;
+    common::declare_summarizer(
+        &pair.world.alice,
+        &pair.world.client,
+        pair.space,
+        &pair.world.alice,
+    )
+    .await;
     let alice = &pair.world.alice.endpoint;
     let text = pair.says("source").await;
     let consent = alice
@@ -559,5 +571,126 @@ async fn a_text_answers_for_the_sources_its_sender_took_it_from() {
     }
 
     c.close().await;
+    pair.close().await;
+}
+
+/// Alice's text was taken before the ceiling came, so the server ends it a whole ceiling after it was
+/// made. Its source is over sooner, and with it goes the text, at everybody who holds it, whether or
+/// not they still held the source. A reply that quotes the source stays without the excerpt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_sent_before_the_ceiling_ends_with_its_source() {
+    let (clock, pair) = clocked(15_121).await;
+    let source = pair.says("the source").await;
+    pair.caught_up().await;
+    pair.bob.endpoint.burn_local(source).await.unwrap();
+    clock.advance(DurationMs::from_mins(6));
+    let of = async |text: &str, source| {
+        let mut made = pair.compose(words(text)).await;
+        made.derived_from.insert(source);
+        pair.sent(made).await
+    };
+    let made = of("made of the source", source).await;
+    let again = of("made of what was made", made).await;
+    let mut quote = pair.compose(words("as was said")).await;
+    let excerpt = rtk_proto::Excerpt::Text("the source".into());
+    quote.reply_to = Some(source);
+    quote.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let quote = pair.sent(quote).await;
+    pair.caught_up().await;
+    let ceiling = ending(DurationMs::from_mins(10));
+    pair.changes(ceiling).await;
+    for member in pair.members() {
+        assert_ne!(standing(member, made).await, HistoryStatus::Burned);
+    }
+
+    clock.advance(DurationMs::from_mins(5));
+    let kept = of("made later", quote).await;
+    pair.caught_up().await;
+    for member in pair.members() {
+        for ended in [made, again] {
+            let read = member.endpoint.body(ended).await.unwrap_err();
+            assert_eq!(read.outcome(), Outcome::TargetBurned);
+            assert_eq!(standing(member, ended).await, HistoryStatus::Burned);
+        }
+        assert!(!on_disk(member, "made of the source"));
+        assert!(!on_disk(member, "made of what was made"));
+        for left in [quote, kept] {
+            assert_ne!(standing(member, left).await, HistoryStatus::Burned);
+        }
+    }
+    pair.close().await;
+}
+
+/// An administrator burns a message for everybody. What was made of it goes too, and nobody has to open
+/// it for that. What was made of another one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_was_sent_goes_when_its_source_is_burned() {
+    let pair = Pair::new(15_131).await;
+    let (burned, kept) = (pair.says("burned").await, pair.says("kept").await);
+    let mut made = Vec::new();
+    for source in [burned, kept] {
+        let mut compose = pair.compose(words("made of it")).await;
+        compose.derived_from.insert(source);
+        made.push(pair.sent(compose).await);
+    }
+    pair.caught_up().await;
+    let request = pair.world.alice.endpoint.request_burn(burned).await;
+    pair.world.client.burn(request.unwrap()).await.unwrap();
+    for member in pair.members() {
+        common::eventually(&member.endpoint, || async {
+            standing(member, made[0]).await == HistoryStatus::Burned
+        })
+        .await;
+        assert_ne!(standing(member, made[1]).await, HistoryStatus::Burned);
+    }
+    pair.close().await;
+}
+
+/// A header claims a higher floor over a body that no member accepts. The server cannot see that and
+/// holds burns back, until an administrator's device has compared what the server keeps with what the
+/// members hold. The floor is gone then, also after the server started again, and no rule changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claimed_floor_that_no_member_accepts_ends_at_the_server() {
+    let mut pair = Pair::new(15_141).await;
+    let message = pair.says("short").await;
+    let raise = StateChange::RaiseRetentionFloor(FLOOR);
+    let control = pair.control("rtk-sdk.space-policy", vec![0], raise).await;
+    let claim = pair.sent(control).await;
+    pair.caught_up().await;
+    let burn = async |pair: &Pair| {
+        let request = pair.world.alice.endpoint.request_burn(message).await;
+        let burned = pair.world.client.burn(request.unwrap()).await;
+        burned.map(drop).map_err(|error| error.outcome())
+    };
+    let held = Err(Outcome::BurnConflictsRetentionFloor);
+    assert_eq!(burn(&pair).await, held);
+    for member in pair.members() {
+        assert!(matches!(
+            standing(member, claim).await,
+            HistoryStatus::Denied(_)
+        ));
+    }
+    // Bob administers nothing, so what his device says changes nothing.
+    let bob = &pair.bob.endpoint;
+    assert_eq!(bob.publish_finished_changes(&pair.b).await.unwrap(), 0);
+    assert_eq!(burn(&pair).await, held);
+
+    let alice = &pair.world.alice.endpoint;
+    common::eventually(alice, || async {
+        let left = alice.publish_finished_changes(&pair.world.client).await;
+        left.unwrap() == 0 && burn(&pair).await.is_ok()
+    })
+    .await;
+    pair.restart().await;
+    let later = pair.says("later").await;
+    let request = pair.world.alice.endpoint.request_burn(later).await;
+    pair.world.client.burn(request.unwrap()).await.unwrap();
+    for member in pair.members() {
+        let info = member.endpoint.space_info(pair.space).await.unwrap();
+        assert_eq!(info.policy_generation, Generation(1), "no rule changed");
+    }
     pair.close().await;
 }

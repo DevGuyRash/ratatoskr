@@ -11,6 +11,7 @@ use rtk_types::{ClientClass, ConfidentialityLabel};
 
 pub(crate) fn facts(
     ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
     policy: &SpacePolicy,
     history: &rtk_mls::HistoryPolicy,
@@ -81,19 +82,26 @@ pub(crate) fn facts(
         ..Default::default()
     };
     for member in &input.roster {
+        facts.contained_use_granted |= policy
+            .rules(member.certificate.principal)
+            .is_some_and(|rules| !rules.revoked && !rules.contained_secret_uses.is_empty());
         facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
-        if let Some(posture) =
-            crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
-        {
-            facts.s2_recipient_unsupported |=
+        if let Some(posture) = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (member.certificate.principal, member.certificate.device),
+            ctx.now,
+        )? {
+            facts.controller_unseparated |=
                 posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;
         }
     }
     for destination in &input.plaintext_services {
         match &destination.kind {
-            DestinationKind::Gateway | DestinationKind::Delegate { .. } => {
-                facts.l3_gateway_or_delegate = true
-            }
+            DestinationKind::Gateway
+            | DestinationKind::Delegate {
+                class: rtk_types::DelegateClass::Gd,
+            } => facts.l3_gateway_or_delegate = true,
 
             DestinationKind::Bridge {
                 mode: rtk_proto::BridgeMode::Mirror | rtk_proto::BridgeMode::RelaySealed,
@@ -105,10 +113,16 @@ pub(crate) fn facts(
             {
                 facts.host_terminated_ingest = true
             }
-            DestinationKind::Shortener => facts.shortener_or_broker_consent = true,
+            DestinationKind::Shortener => facts.shortener_attached = true,
+            DestinationKind::OpaqueServer => facts.opaque_backup = true,
             _ => {}
         }
     }
+    facts.shortener_attached |= ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+        .into_iter()
+        .any(|(_, path)| path.shortened && !path.revoked && ctx.now < path.expires);
     facts.gateway_custodian = declarations.iter().any(|d| {
         let declaration = d.declaration();
         let destinations = &declaration.destinations;
@@ -129,11 +143,36 @@ pub(crate) fn facts(
                         && v.placement == gateway.placement
                 })
                 && destinations.iter().any(|v| {
-                    matches!(v.kind, DestinationKind::Delegate { .. })
-                        && v.placement == gateway.placement
+                    matches!(
+                        v.kind,
+                        DestinationKind::Delegate {
+                            class: rtk_types::DelegateClass::Gd
+                        }
+                    ) && v.placement == gateway.placement
                 })
         })
     });
+    if !facts.witnesses_independent {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Policy,
+            "host confidentiality needs independent witnesses",
+            space,
+            observed = input.kt.independent_witnesses,
+            required = input.kt.required_witnesses
+        );
+    }
+    if facts.controller_unseparated || facts.s2_recipient_unsupported {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Policy,
+            "space reports members without controller or custody separation",
+            space,
+            cc3 = facts.controller_unseparated,
+            sc3 = facts.s2_recipient_unsupported
+        );
+    }
+    refresh(ctx, space, &mut facts)?;
     Ok(facts)
 }
 /// Only these predicates have all their inputs in the current space projection.
@@ -148,4 +187,33 @@ pub(crate) fn scope_to_space(report: &mut rtk_labels::CombinationReport) {
         })
         .map(|rule| rule.id.to_owned())
         .collect();
+}
+
+/// Inputs that can change independently of the sequenced space policy or MLS epoch.
+pub(crate) fn refresh(
+    ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
+    facts: &mut ConfigFacts,
+) -> Result<()> {
+    facts.broker_consent = crate::broker_consent::disclosed(ctx.tx)?;
+    let polling = ctx.bounds()?.external_key_status_polling();
+    facts.external_role_stale = crate::identity_bindings::live(ctx, ctx.principal()?)?
+        .iter()
+        .any(|binding| {
+            binding.revoked_at().is_none()
+                && binding.compromised_since().is_none()
+                && binding.validity_start() <= ctx.now
+                && ctx.now < binding.expiry()
+                && binding
+                    .status_high_water()
+                    .is_none_or(|at| !at.is_fresh(ctx.now, polling))
+        });
+    facts.async_replication_only = crate::sequencer::partner(ctx.tx, space)?.is_none()
+        && ctx
+            .inner
+            .async_only
+            .load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "calls")]
+    crate::calls::label_facts(ctx, space, facts)?;
+    Ok(())
 }

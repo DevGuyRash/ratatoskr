@@ -182,7 +182,12 @@ fn serialize_category<S: serde::Serializer>(
     v: &rtk_proto::AuthorityCategory,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    s.serialize_str(match v {
+    s.serialize_str(authority_category(*v))
+}
+
+/// Public, content-free name for the journal category (§19).
+pub fn authority_category(v: rtk_proto::AuthorityCategory) -> &'static str {
+    match v {
         rtk_proto::AuthorityCategory::Revocation => "revocation",
         rtk_proto::AuthorityCategory::RoleDowngrade => "role-downgrade",
         rtk_proto::AuthorityCategory::ControllerSet => "controller-set",
@@ -197,7 +202,7 @@ fn serialize_category<S: serde::Serializer>(
         rtk_proto::AuthorityCategory::RegistrationRemoval => "registration-removal",
         rtk_proto::AuthorityCategory::ConsentFilter => "consent-filter",
         rtk_proto::AuthorityCategory::RequestForceClose => "request-force-close",
-    })
+    }
 }
 impl AuthorityTrace {
     pub fn from_event(
@@ -412,15 +417,48 @@ pub struct DeviceReport {
     pub enforcement_scope: Option<&'static str>,
     pub id: DeviceId,
     pub principal: PrincipalId,
+    pub events: Vec<DeviceEvent>,
     pub revoked_at: Option<Timestamp>,
 }
+/// Only the matching device's verified receipt metadata, never the identity record.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceEvent {
+    pub position: u64,
+    pub at: Timestamp,
+    pub category: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ControllerKey {
     pub id: ControllerKeyId,
     pub separation: ControllerSeparation,
 }
+/// Local evidence of an action in a space (§4.11). No arguments, content or sealed values.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct ControllerAction {
+    pub signers: Vec<ControllerKeyId>,
+    pub space: SpaceId,
+    pub sequence: Seq,
+    pub at: Timestamp,
+    pub action: ControllerUse,
+}
+
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ControllerUse {
+    Approval {
+        request: RequestId,
+    },
+    Reveal {
+        handle: SecretHandleId,
+        generation: Generation,
+        device: DeviceId,
+    },
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ControllerReport {
+    pub actions: Vec<ControllerAction>,
     pub principal: PrincipalId,
     pub version: u64,
     pub keys: Vec<ControllerKey>,
@@ -460,6 +498,7 @@ impl ControllerReport {
             .ok_or(Error(Outcome::Malformed))?;
         Ok(Self {
             principal,
+            actions: Vec::new(),
             version: set.version(),
             keys: displayed,
             use_threshold: set.use_threshold(),
@@ -535,6 +574,7 @@ pub enum RegistrationState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CoarseIpClass {
+    Oblivious,
     Public,
     Private,
     Loopback,
@@ -714,7 +754,8 @@ pub struct SecretReport {
     pub echoes: Vec<EchoRecord>,
     /// The four claims stay separate; evidence gating is performed by rtk-labels.
     pub containment: rtk_labels::GuaranteeView,
-    pub opacity: rtk_labels::GuaranteeView,
+    /// One for each class the policy's uses have, in the order of the uses.
+    pub opacity: Vec<rtk_labels::GuaranteeView>,
     pub use_policy_and_pinning: rtk_labels::GuaranteeView,
     pub budget_guarantee: rtk_labels::GuaranteeView,
 }

@@ -461,6 +461,79 @@ fn policy_cannot_bypass_the_witness_floor_at_use_time() {
     );
 }
 
+/// A head kept from before the log changed its key still binds what the new key signs.
+#[test]
+fn a_kept_head_binds_the_log_across_a_change_of_its_key() {
+    let origin = "release.test/log";
+    let new = TransparencySigningKey::from_seed("release-log", NoteRole::Log, &[101; 32]).unwrap();
+    let mut tree = MemoryBackedTree::<Sha256, Vec<u8>>::new();
+    let mut head = |leaf: u8| {
+        tree.push(vec![leaf]);
+        let mut root = [0; 32];
+        root.copy_from_slice(tree.root().as_bytes());
+        let size = tree.len();
+        let proof = match size {
+            1 => Vec::new(),
+            _ => tree.prove_consistency(1).as_bytes().to_vec(),
+        };
+        let origin = origin.into();
+        (LogHead { origin, size, root }, proof)
+    };
+    let (first, _) = head(1);
+    let (second, proof) = head(2);
+    let witnessed = |head: LogHead, key: &TransparencySigningKey| {
+        let mut note = CheckpointNote::sign(head, key).unwrap();
+        for seed in 1..=2 {
+            let witness = witness_key(seed);
+            let signature = Cosignature::sign(&witness, &note, now())
+                .unwrap()
+                .to_note_signature(&witness.public_key());
+            note = note.with_signature(signature).unwrap();
+        }
+        note
+    };
+    let held = witnessed(first.clone(), &log_key());
+    let judge = |note: &CheckpointNote, proof: &[u8]| {
+        evaluate_from_held(
+            note,
+            Some(&held),
+            proof,
+            &witness_policy(),
+            None,
+            now(),
+            DurationMs::from_hours(1),
+            origin,
+            &new.public_key(),
+        )
+    };
+    let fresh = |judged| matches!(judged, Ok(KtFreshness::Fresh(_)));
+    assert!(fresh(judge(&witnessed(first.clone(), &new), &[])));
+    assert!(fresh(judge(&witnessed(second.clone(), &new), &proof)));
+    assert_eq!(
+        judge(&witnessed(second, &new), &[]),
+        Ok(KtFreshness::Stale {
+            reason: StaleReason::InvalidConsistencyProof
+        })
+    );
+    let other = LogHead {
+        root: [7; 32],
+        ..first.clone()
+    };
+    assert!(matches!(
+        judge(&witnessed(other, &new), &[]),
+        Ok(KtFreshness::Contradicted { .. })
+    ));
+    let empty = LogHead::empty(origin).unwrap();
+    assert_eq!(
+        judge(&witnessed(empty, &new), &[]),
+        Ok(KtFreshness::Stale {
+            reason: StaleReason::ReplayedHead
+        })
+    );
+    // The replaced key signs no new head.
+    assert!(judge(&witnessed(first, &log_key()), &[]).is_err());
+}
+
 /// §7.6: a log its own members operate has no independent witness. Its operator's cosignature dates
 /// a head, so an old one shown again goes stale, and counts for nothing else.
 #[test]
@@ -1413,8 +1486,8 @@ fn curation_preserves_witness_only_signatures_and_binds_a_verifier_key() {
 }
 
 #[test]
-fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
-    let mut pool = pool();
+fn pool_counts_only_signed_qualified_history() {
+    let pool = pool();
     assert_eq!(pool.eligible(now()).len(), 6);
     assert_eq!(
         pool.eligible(Timestamp::from_millis(
@@ -1431,16 +1504,6 @@ fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
     );
     assert_eq!(
         pool.policy(2, now(), record(1).independence)
-            .unwrap()
-            .count_independent(&note, now(), DurationMs::from_hours(1)),
-        1
-    );
-    assert!(pool.remove_equivocator("w1", &note, &note).is_err());
-    let (conflict, _) = logged(vec![2], "release.test/log", now(), &[1]);
-    pool.remove_equivocator("w1", &note, &conflict).unwrap();
-    assert_eq!(pool.eligible(now()).len(), 5);
-    assert_eq!(
-        pool.policy(2, now(), record(90).independence)
             .unwrap()
             .count_independent(&note, now(), DurationMs::from_hours(1)),
         1
@@ -1545,6 +1608,8 @@ fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArt
         checkpoint: rtk_proto::Signed::sign(
             rtk_proto::Checkpoint {
                 readmission: None,
+                burns: None,
+                later_holders: Vec::new(),
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 position: rtk_types::Seq(position),
                 chain_heads: vec![],
@@ -1656,7 +1721,10 @@ fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_tim
     use rtk_types::{Generation, HeaderDigest, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
@@ -1722,7 +1790,10 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_types::{Generation, HeaderDigest, ProposalId, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        wake_window: None,
         readmitted: None,
+        proven_parent: None,
+        request_hop_limit: None,
         claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
@@ -1755,6 +1826,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     );
     let mut again = left.statement.clone();
     again.wake_granted = WakeLevel::Normal;
+    again.wake_window = Some((now(), DurationMs::from_secs(60)));
     again.generation = Generation(4);
     let mut redated = again.clone();
     redated.delivered_at = now().saturating_add(DurationMs::from_mins(1));

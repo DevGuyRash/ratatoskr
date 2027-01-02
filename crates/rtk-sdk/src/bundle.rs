@@ -5,7 +5,10 @@
 //! item is recorded in a durable progress table in the same transaction that applies it, so a
 //! crash resumes without re-applying and a repeated import changes nothing.
 
+use rtk_broker::wire::NoticeDeliver;
 use rtk_crypto::{AeadKey, AeadNonce};
+use rtk_env::log::{Step, note};
+use rtk_identity::DeviceSetChange;
 use rtk_proto::{
     Bundle, BundleItem, Deliver, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
     MAX_BUNDLE_ITEMS, MAX_BUNDLE_LEN, UnverifiedBundle, split_export,
@@ -109,16 +112,24 @@ impl Progress {
     fn retained(&mut self, ctx: &Ctx<'_>, item: &BundleItem) -> Result<bool> {
         // A separately carried Welcome can arrive later. Retry through the
         // ordinary receive path, whose cursor excludes pre-admission history.
-        if matches!(item, BundleItem::Sequenced(_)) && self.outcome == Some(Outcome::NotAdmitted) {
+        if matches!(item, BundleItem::Sequenced(_) | BundleItem::BrokerNotice(_))
+            && self.outcome == Some(Outcome::NotAdmitted)
+        {
             return Ok(false);
         }
-        if let BundleItem::Sequenced(delivery) = item
-            && matches!(
-                self.outcome,
-                Some(Outcome::DependencyMissing | Outcome::BurnConflictsRetentionFloor)
-            )
-        {
-            let at = &delivery.annotation.statement;
+        if matches!(
+            self.outcome,
+            Some(Outcome::DependencyMissing | Outcome::BurnConflictsRetentionFloor)
+        ) {
+            let notice;
+            let at = match item {
+                BundleItem::Sequenced(delivery) => &delivery.annotation.statement,
+                BundleItem::BrokerNotice(bytes) => {
+                    notice = rtk_codec::from_slice::<NoticeDeliver>(bytes)?;
+                    &notice.annotation.statement
+                }
+                _ => return Ok(true),
+            };
             if let Some(record) = space::find(ctx.tx, at.space)?
                 && at.seq > record.cursor
             {
@@ -150,11 +161,7 @@ fn restricted(ctx: &Ctx<'_>, item: &BundleItem, freshness: Option<&Outcome>) -> 
             .is_some_and(|held| {
                 held.reference() == message && held.status == MessageStatus::HistoryOnly
             }),
-        Some(Outcome::OfflineStale) => {
-            dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-                entry.message == message && entry.state == InboxState::Held(Outcome::OfflineStale)
-            })
-        }
+        Some(Outcome::OfflineStale) => offline_stale(ctx.tx, message)?,
         _ => false,
     })
 }
@@ -173,7 +180,12 @@ pub(crate) fn zero_head() -> FeedHead {
 /// hash. A space's own journal is the same for all of its members, and holds every burn and every
 /// revocation that this feed brings about the space.
 fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
-    let marks = facts::marks_in(ctx, space)?;
+    // Compare the same log at both ends. Two home logs of equal size
+    // routinely have different roots, which would look like a fork.
+    let marks = match crate::sequencer::partner(ctx.tx, space)? {
+        Some(partner) => facts::partner_marks(ctx.tx, &partner)?,
+        None => facts::stored_marks(ctx.tx)?,
+    };
     let read = crate::secret_gate::space_feed_head(ctx, space)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
@@ -206,7 +218,7 @@ fn stamp(ctx: &Ctx<'_>, space: SpaceId) -> Result<FreshnessStamp> {
 // Bind the key to the signed header and leave the MLS ratchets untouched.
 fn frame_key(ctx: &mut Ctx<'_>, header: &rtk_proto::SignedHeader) -> Result<AeadKey> {
     let digest = header.digest()?;
-    let secret = crate::endpoint::with_mls(ctx, |p, v| {
+    let secret = crate::endpoint::with_space_mls(ctx, header.statement.space, |p, v| {
         Ok(
             rtk_mls::Group::from_space(header.statement.space).export_secret(
                 p,
@@ -280,6 +292,33 @@ fn export_items(
     include_outbox: bool,
 ) -> Result<Vec<BundleItem>> {
     let mut items = crate::contact::bundled_welcomes(ctx, space, after)?;
+    // A successor cannot sign for its predecessor. Supply the original
+    // server notices in sequence between messages (§18.4). Keep the older
+    // bundle vocabulary for spaces without a succession policy.
+    let notices = if space::load(ctx.tx, space)?.policy.succession.is_some() {
+        ctx.tx.scan_after::<NoticeDeliver>(
+            crate::native_broker::NOTICE,
+            space.as_bytes(),
+            Some(&crate::store::seq_key(space, after)),
+            usize::MAX,
+        )?
+    } else {
+        Vec::new()
+    };
+    let mut notices = notices.into_iter().peekable();
+    let mut before = |ctx: &Ctx<'_>, items: &mut Vec<BundleItem>, limit: Seq| -> Result<()> {
+        while let Some((key, notice)) =
+            notices.next_if(|(_, n)| n.annotation.statement.seq <= limit)
+        {
+            let at = &notice.annotation.statement;
+            if at.space != space || key != crate::store::seq_key(space, at.seq) {
+                return Err(crate::store::corrupt("bundle notice position"));
+            }
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            items.push(BundleItem::BrokerNotice(rtk_codec::to_vec(&notice)?));
+        }
+        Ok(())
+    };
     let held: Vec<(Vec<u8>, receive::MessageRecord)> =
         ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
     let record = space::load(ctx.tx, space)?;
@@ -287,6 +326,7 @@ fn export_items(
         if message.annotation.statement.seq <= after || message.annotation.statement.seq > through {
             continue;
         }
+        before(ctx, &mut items, message.annotation.statement.seq)?;
         // Refused items travel too (the importer validates every item itself). A burned
         // message, or one this endpoint held only as a header, travels as its authenticated
         // header alone. The receiver waits for server evidence before advancing past
@@ -335,6 +375,7 @@ fn export_items(
             items.push(BundleItem::Secret(secret));
         }
     }
+    before(ctx, &mut items, through)?;
     // Sends written while offline travel as outbound items addressed to the sequencer, each
     // signed whole by this device so that whoever carries the bundle can change none of it.
     let outbound = if include_outbox && crate::recovery_evidence::require_ready(ctx).is_ok() {
@@ -347,9 +388,20 @@ fn export_items(
         if !matches!(entry.state, EntryState::Prepared { .. }) {
             continue;
         }
+        let commit = purpose_of(&entry);
         let Some(message) = outbox::for_release(ctx, entry)? else {
             break;
         };
+        if let Some((id, purpose)) = commit {
+            // One that the sequencer would refuse holds up what was signed behind it, here as there.
+            let commit = crate::native_broker::membership_commit(ctx, id, purpose, message)?;
+            if receive::verdict(crate::native_broker::require_admitted(ctx, &commit))?.is_err() {
+                break;
+            }
+            let signed = rtk_proto::Signed::sign(commit, ctx.inner.keys().signing())?;
+            items.push(BundleItem::SignedCommit(rtk_codec::to_vec(&signed)?));
+            continue;
+        }
         // The broker must verify the original send after a connected member opens it.
         let mut signed = rtk_proto::Signed::sign(message, ctx.inner.keys().signing())?;
         let send = &mut signed.statement;
@@ -373,7 +425,8 @@ fn split(
         items,
         max_len
             .min(MAX_BUNDLE_LEN)
-            .min(usize::try_from(settings.bundle_max_size).unwrap_or(usize::MAX)),
+            .min(usize::try_from(settings.bundle_max_size).unwrap_or(usize::MAX))
+            .saturating_sub(exporter_proof(ctx)?.len()),
         max_items
             .min(MAX_BUNDLE_ITEMS)
             .min(usize::try_from(settings.bundle_max_items).unwrap_or(usize::MAX)),
@@ -385,22 +438,52 @@ fn split(
     Ok(groups)
 }
 
+type SignedCommit = rtk_proto::Signed<rtk_broker::wire::MembershipCommit>;
+
+/// What a commit entry does, and nothing of a message.
+fn purpose_of(entry: &outbox::OutboxEntry) -> Option<(outbox::OutboxId, space::CommitPurpose)> {
+    match &entry.kind {
+        outbox::EntryKind::Commit(purpose) => Some((entry.id, (**purpose).clone())),
+        outbox::EntryKind::Message => None,
+    }
+}
+
+/// A staged send: its signature, and the sealed file uses that the signature covers. They are sealed
+/// afresh on every release (§7.9), so a send released again is compared with those of the file.
+struct HandedSend {
+    id: outbox::OutboxId,
+    signature: rtk_crypto::Signature,
+    file_instruction: Option<rtk_proto::Signed<rtk_proto::files::FileInstruction>>,
+}
+
 /// What the files selected for private staging give out: outbound sends, and history with its
 /// content. The driver must publish all receipts together before giving out any transfer handles.
 #[derive(Default)]
 #[must_use]
 pub struct BundleHandoff {
-    sends: Vec<(outbox::OutboxId, rtk_crypto::Signature)>,
+    sends: Vec<HandedSend>,
     history: Vec<rtk_types::MessageRef>,
 }
 
 impl BundleHandoff {
-    fn record(&mut self, items: &[BundleItem]) {
+    fn record(&mut self, items: &[BundleItem]) -> Result<()> {
         for item in items {
             match item {
                 BundleItem::SignedOutbound(send) => {
                     let id = outbox::OutboxId(send.statement.header.statement.idempotency_key.0);
-                    self.sends.push((id, send.signature));
+                    self.sends.push(HandedSend {
+                        id,
+                        signature: send.signature,
+                        file_instruction: send.statement.file_instruction.clone(),
+                    });
+                }
+                BundleItem::SignedCommit(bytes) => {
+                    let commit: SignedCommit = rtk_codec::from_slice(bytes)?;
+                    self.sends.push(HandedSend {
+                        id: outbox::OutboxId(commit.statement.header.statement.idempotency_key.0),
+                        signature: commit.signature,
+                        file_instruction: None,
+                    });
                 }
                 BundleItem::Sequenced(held) if !held.mls.is_empty() => {
                     self.history.push(held.annotation.statement.message_ref());
@@ -408,6 +491,7 @@ impl BundleHandoff {
                 _ => {}
             }
         }
+        Ok(())
     }
 }
 
@@ -424,21 +508,46 @@ impl Endpoint {
         self.run(move |ctx| {
             for message in receipts.iter().flat_map(|receipt| &receipt.history) {
                 // A burn took its content, or that of what it quotes, from the record since.
-                receive::message(ctx.tx, message.space, message.seq)?
+                let held = receive::message(ctx.tx, message.space, message.seq)?
                     .filter(|held| held.reference() == *message && !held.mls.is_empty())
                     .ok_or(Outcome::BundleStale)?;
+                if held.has_content() && dispatch::retention_gate(ctx, *message)?.is_err() {
+                    note!(
+                        Refused,
+                        Step::Delivery,
+                        "history expired during bundle staging",
+                        space = message.space
+                    );
+                    return Err(Outcome::BundleStale.into());
+                }
             }
-            for (id, expected) in receipts.into_iter().flat_map(|receipt| receipt.sends) {
+            for staged in receipts.into_iter().flat_map(|receipt| receipt.sends) {
+                let id = staged.id;
                 let entry = outbox::load(ctx.tx, id)?.ok_or(Outcome::BundleStale)?;
                 if !matches!(entry.state, EntryState::Prepared { .. }) {
                     return Err(Outcome::BundleStale.into());
                 }
-                let send = outbox::for_release(ctx, entry)?.ok_or(Outcome::BundleStale)?;
-                let original = rtk_proto::Signed {
-                    statement: send,
-                    signature: expected,
+                let commit = purpose_of(&entry);
+                let mut send = outbox::for_release(ctx, entry)?.ok_or(Outcome::BundleStale)?;
+                let key = ctx.inner.keys().verifying_key();
+                let signature = staged.signature;
+                let same = if let Some((id, purpose)) = commit {
+                    let statement =
+                        crate::native_broker::membership_commit(ctx, id, purpose, send)?;
+                    let original = SignedCommit {
+                        statement,
+                        signature,
+                    };
+                    original.verify(&key).is_ok()
+                } else {
+                    send.file_instruction = staged.file_instruction;
+                    let original = rtk_proto::Signed {
+                        statement: send,
+                        signature,
+                    };
+                    original.verify(&key).is_ok()
                 };
-                if original.verify(&ctx.inner.keys().verifying_key()).is_err() {
+                if !same {
                     return Err(Outcome::BundleStale.into());
                 }
                 crate::transmission::exported(ctx.tx, id)?;
@@ -466,7 +575,7 @@ fn export(
         .into_iter()
         .zip(1..=count)
         .map(|(items, number)| {
-            receipt.record(&items);
+            receipt.record(&items)?;
             seal(ctx, space, stamp, number, count, items)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -490,7 +599,49 @@ fn seal(
         count,
         items,
     )?
+    .proving_exporter(exporter_proof(ctx)?)
     .encode()?)
+}
+
+/// How the exporting device came by the key that signed the file (§4.5). Whoever imports it may know
+/// the principal, and have heard neither of a device added since nor of a changed key.
+#[derive(Serialize, Deserialize)]
+struct ExporterProof {
+    /// The device's certificate for that key: a relay shows it to the sequencer.
+    certificate: DeviceProof,
+    changes: Vec<DeviceSetChange>,
+}
+
+type DeviceProof = rtk_proto::Signed<rtk_proto::DeviceCertificate>;
+
+/// The largest proof written or read. A device changes its key a few times a year.
+const MAX_PROOF_LEN: usize = 256 * 1024;
+
+/// Empty for a principal's first device with its first key, which everybody who knows them has.
+fn exporter_proof(ctx: &Ctx<'_>) -> Result<Vec<u8>> {
+    let identity = ctx.identity()?;
+    let principal = identity.certificate.statement.principal;
+    let Some(facts) = facts::load(ctx.tx, principal)? else {
+        return Ok(Vec::new());
+    };
+    let changes = crate::device_history::lineage(&facts, ctx.inner.device);
+    if changes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let proof = rtk_codec::to_vec(&ExporterProof {
+        certificate: identity.certificate,
+        changes,
+    })?;
+    if proof.len() > MAX_PROOF_LEN {
+        note!(
+            Warn,
+            Step::Delivery,
+            "the exporter's key history does not fit its file",
+            bytes = proof.len()
+        );
+        return Ok(Vec::new());
+    }
+    Ok(proof)
 }
 
 // The cursor retains positions and fingerprints only. Never cache ciphertext
@@ -518,12 +669,17 @@ fn position(item: &BundleItem) -> Result<Position> {
     })
 }
 
-// The signature commits to the entire original send and stays stable across
-// fresh transport nonces when the next QR page is requested.
+// The signed header commits to the content and to the files, and stays stable across fresh transport
+// nonces and freshly sealed file uses when the next QR page is requested. The signature of the whole
+// send covers those uses and does not.
 fn item_digest(item: &BundleItem) -> Result<[u8; 32]> {
     Ok(match item {
         BundleItem::SignedOutbound(send) => {
-            rtk_proto::tagged_digest("rtk-sdk.qr.send", &send.signature)?
+            let send = &send.statement;
+            rtk_proto::tagged_digest(
+                "rtk-sdk.qr.send",
+                &(&send.header, &send.audit, send.device_generation),
+            )?
         }
         _ => rtk_proto::tagged_digest("rtk-sdk.qr.item", item)?,
     })
@@ -625,7 +781,7 @@ pub(crate) fn qr_page(
                 .checked_add(u32::try_from(groups.len() - 1).map_err(|_| stale())?)
                 .ok_or_else(stale)?;
             let selected = groups.remove(0);
-            receipt.record(&selected);
+            receipt.record(&selected)?;
             page = Some(seal(
                 ctx,
                 space,
@@ -664,23 +820,91 @@ pub(crate) fn qr_page(
     Ok((page.ok_or_else(stale)?, cursor, receipt))
 }
 
-/// Verify the bundle and decide its freshness against this endpoint's marks.
-fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<(Bundle, [u8; 32], Option<Outcome>)> {
-    let unverified = UnverifiedBundle::decode(bytes)?;
-    let exporter = unverified.exporter();
-    let key = if exporter == ctx.inner.device {
-        ctx.inner.keys().verifying_key()
-    } else {
-        let principal = facts::principal_of(ctx.tx, exporter)?
-            .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-        facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, principal, exporter)?
+/// A verified bundle, its freshness against this endpoint's marks, and what its exporter shows the
+/// sequencer with what it sends.
+struct Opened {
+    bundle: Bundle,
+    id: [u8; 32],
+    freshness: Option<Outcome>,
+    certificate: Option<DeviceProof>,
+}
+
+/// The keys of `exporter` that this endpoint knows, after it heard what the file says of them. That is
+/// kept, as if a space had said it: it is signed by devices of the principal that are known here.
+fn exporter_keys(
+    ctx: &Ctx<'_>,
+    bundle: &UnverifiedBundle,
+) -> Result<(Vec<rtk_crypto::VerifyingKey>, Option<DeviceProof>)> {
+    let (exporter, proof) = (bundle.exporter(), bundle.exporter_proof());
+    // Another person's device can have this one's number.
+    let signer = facts::signer(ctx.tx, exporter, |key| bundle.is_signed_by(key))?;
+    if exporter == ctx.inner.device
+        && signer.is_none_or(|by| ctx.principal().is_ok_and(|me| me == by))
+    {
+        let identity = ctx.identity()?;
+        let keys = facts::device_keys_at(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            identity.certificate.statement.principal,
+            exporter,
+        );
+        // Before anything is held of its own principal, the device still has its key.
+        let keys =
+            receive::verdict(keys)?.unwrap_or_else(|_| vec![ctx.inner.keys().verifying_key()]);
+        return Ok((keys, Some(identity.certificate)));
+    }
+    let mut certificate = None;
+    if !proof.is_empty() {
+        if proof.len() > MAX_PROOF_LEN {
+            return Err(Outcome::Malformed.into());
+        }
+        let proof: ExporterProof = rtk_codec::from_slice(proof)?;
+        let named = &proof.certificate.statement;
+        if named.device != exporter {
+            return Err(Outcome::Malformed.into());
+        }
+        crate::device_history::hear_all(ctx, named.principal, proof.changes)?;
+        certificate = Some(proof.certificate);
+    }
+    let signer = match facts::signer(ctx.tx, exporter, |key| bundle.is_signed_by(key))? {
+        Some(signer) => Some(signer),
+        None => facts::principal_of(ctx.tx, exporter)?,
     };
-    let bundle = unverified.verify(&key)?;
+    let principal = signer.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let keys = facts::device_keys_at(ctx.tx, ctx.now, &ctx.inner.trust, principal, exporter)?;
+    let entry = facts::load(ctx.tx, principal)?
+        .and_then(|facts| facts.entry(exporter).map(|entry| entry.certificate.clone()));
+    let certificate = certificate
+        .filter(|shown| {
+            let named = &shown.statement;
+            named.principal == principal
+                && keys.contains(&named.device_key)
+                && shown.verify(&named.device_key).is_ok()
+        })
+        .or(entry);
+    Ok((keys, certificate))
+}
+
+/// Verify the bundle and decide its freshness against this endpoint's marks. A file can be older than
+/// the exporter's last key change, so any key it had while it was active will do.
+fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Opened> {
+    let unverified = UnverifiedBundle::decode(bytes)?;
+    let (keys, certificate) = exporter_keys(ctx, &unverified)?;
+    let key = (keys.iter())
+        .find(|key| unverified.is_signed_by(key))
+        .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
+    let bundle = unverified.verify(key)?;
     let id = rtk_proto::tagged_digest("rtk-sdk.bundle", bundle.manifest())?;
     let marks = high_water(ctx, bundle.manifest().space)?;
     let stamp = bundle.manifest().stamp;
     let freshness = BundleImport::freshness(&stamp, &marks)?;
-    Ok((bundle, id, freshness))
+    Ok(Opened {
+        bundle,
+        id,
+        freshness,
+        certificate,
+    })
 }
 
 fn apply_item(
@@ -694,6 +918,29 @@ fn apply_item(
 ) -> Result<Option<Outcome>> {
     let deliver = match item {
         BundleItem::Sequenced(deliver) => deliver.clone(),
+        BundleItem::BrokerNotice(bytes) => {
+            // A stale file can supply content as history, never authority.
+            if let Some(outcome) = freshness {
+                return Ok(Some(outcome.clone()));
+            }
+            let notice: NoticeDeliver = rtk_codec::from_slice(bytes)?;
+            if notice.annotation.statement.space != bundle_space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            if space::find(ctx.tx, bundle_space)?.is_none() {
+                return Ok(Some(Outcome::NotAdmitted));
+            }
+            crate::native_broker::verify_notice(ctx, &notice)?;
+            // A failed delivery must not leave a held item or burn index
+            // behind when the surrounding import records the refusal.
+            ctx.tx.raw().execute_batch("SAVEPOINT bundle_notice")?;
+            let taken = receive::take(ctx, receive::Sequenced::BrokerNotice(Box::new(notice)));
+            if taken.is_err() {
+                ctx.tx.raw().execute_batch("ROLLBACK TO bundle_notice")?;
+            }
+            ctx.tx.raw().execute_batch("RELEASE bundle_notice")?;
+            return Ok(matches!(taken?, receive::Taken::Held).then_some(Outcome::DependencyMissing));
+        }
         BundleItem::SealedWelcome {
             introduction,
             invitee,
@@ -714,8 +961,7 @@ fn apply_item(
                 ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
             }
             ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
-            result?;
-            return Ok(None);
+            return result;
         }
         BundleItem::Welcome {
             space,
@@ -731,6 +977,10 @@ fn apply_item(
                 .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
             if *invitee != ctx.inner.device || *space != bundle_space {
                 return Err(Outcome::NotAdmitted.into());
+            }
+            if space::rules_out(ctx, welcome)? {
+                crate::contact::refuse_welcome(ctx, welcome)?;
+                return Ok(Some(Outcome::DeclinedByRecipientPolicy));
             }
             crate::space::accept_welcome(ctx, welcome.clone())?;
             return Ok(None);
@@ -749,7 +999,9 @@ fn apply_item(
         }
         // These are carried for the sequencer and confer no authority at an endpoint.
         BundleItem::Outbound(_) => return Ok(Some(Outcome::SignatureInvalid)),
-        BundleItem::SignedOutbound(_) => return Ok(Some(Outcome::CapabilityAbsent)),
+        BundleItem::SignedOutbound(_) | BundleItem::SignedCommit(_) => {
+            return Ok(Some(Outcome::CapabilityAbsent));
+        }
     };
     let annotation = crate::sequencer::verify_item(ctx, &deliver.annotation)?.clone();
     if annotation.space != bundle_space {
@@ -875,29 +1127,34 @@ impl Endpoint {
         {
             return Err(Outcome::Overloaded.into());
         }
-        let (items, id, freshness, bundle_space, exporter) = self
+        let (items, id, freshness, bundle_space, certificate) = self
             .run(move |ctx| {
                 let settings = ctx.operational()?;
                 BundleImport::check_limits(&settings, bytes.len() as u64, 0)?;
-                let (bundle, id, freshness) = open(ctx, &bytes)?;
+                let Opened {
+                    bundle,
+                    id,
+                    freshness,
+                    certificate,
+                } = open(ctx, &bytes)?;
                 BundleImport::check_limits(
                     &settings,
                     bytes.len() as u64,
                     bundle.items().len() as u64,
                 )?;
-                let (space, exporter) = (bundle.manifest().space, bundle.manifest().exporter);
-                Ok((bundle.into_items(), id, freshness, space, exporter))
+                let space = bundle.manifest().space;
+                Ok((bundle.into_items(), id, freshness, space, certificate))
             })
             .await?;
         let mut report = Vec::with_capacity(items.len());
         let welcomes = std::sync::Arc::new(welcomes);
         for (index, item) in items.into_iter().enumerate() {
             if let Some(client) = client
-                && let BundleItem::SignedOutbound(message) = item
+                && let BundleItem::SignedOutbound(_) | BundleItem::SignedCommit(_) = &item
             {
                 let key = progress_key(&id, index);
                 let outcome = client
-                    .relay_send(key, bundle_space, exporter, message)
+                    .relay(key, bundle_space, certificate.clone(), item)
                     .await
                     .err()
                     .map(|e| e.outcome());
@@ -965,7 +1222,8 @@ impl Endpoint {
                     }
                     if matches!(
                         item,
-                        BundleItem::Welcome { .. }
+                        BundleItem::BrokerNotice(_)
+                            | BundleItem::Welcome { .. }
                             | BundleItem::SealedWelcome { .. }
                             | BundleItem::Secret(_)
                     ) && matches!(
@@ -998,23 +1256,55 @@ impl Endpoint {
     /// Release content imported `offline-stale` once every mark is synchronized.
     pub async fn release_offline_stale(&self) -> Result<usize> {
         self.run_changed(|ctx| {
-            let marks = facts::marks(ctx.tx)?;
-            if marks.revocation.is_none() || marks.burn.is_none() || marks.kt.is_none() {
-                return Err(SdkError::Outcome(Outcome::OfflineStale));
-            }
-            let entries: Vec<(Vec<u8>, dispatch::InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
-            let mut released = 0;
-            for (_, mut entry) in entries {
-                if entry.state == InboxState::Held(Outcome::OfflineStale) {
-                    entry.state = InboxState::InboxOnly;
-                    dispatch::store_entry(ctx.tx, &entry)?;
-                    released += 1;
-                }
+            let released = release_synchronized(ctx)?;
+            if released == 0 && ctx.tx.any_with_prefix(OFFLINE, &[])? {
+                return Err(Outcome::OfflineStale.into());
             }
             Ok(released)
         })
         .await
     }
+}
+
+// Some validated messages have no inbox row. Keep the warning on the message
+// and visit only these rows when the endpoint receives authoritative heads.
+pub(crate) const OFFLINE: &str = "offline-stale";
+
+pub(crate) fn offline_stale(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<bool> {
+    Ok(tx.get::<rtk_types::MessageRef>(
+        OFFLINE,
+        &crate::store::seq_key(message.space, message.seq),
+    )? == Some(message))
+}
+
+pub(crate) fn synchronized(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(FreshnessStamp::missing(&high_water(ctx, space)?).is_empty())
+}
+
+pub(crate) fn release_synchronized(ctx: &Ctx<'_>) -> Result<usize> {
+    let mut released = 0;
+    let mut last = None;
+    for (key, message) in ctx.tx.scan::<rtk_types::MessageRef>(OFFLINE, &[])? {
+        if last.is_none_or(|(space, _)| space != message.space) {
+            last = Some((message.space, synchronized(ctx, message.space)?));
+        }
+        if !matches!(last, Some((_, true))) {
+            continue;
+        }
+        if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)?
+            && entry.message == message
+            && entry.state == InboxState::Held(Outcome::OfflineStale)
+        {
+            entry.state = InboxState::InboxOnly;
+            dispatch::store_entry(ctx.tx, &entry)?;
+        }
+        ctx.tx.delete(OFFLINE, &key)?;
+        released += 1;
+    }
+    Ok(released)
 }
 
 impl Endpoint {
@@ -1047,9 +1337,8 @@ impl Endpoint {
     ) -> Result<(Vec<u8>, crate::Welcome)> {
         self.run(move |ctx| {
             let space = welcome.invitation.statement.space;
-            let principal = crate::facts::principal_of(ctx.tx, invitee_device)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if principal != welcome.invitation.statement.invitee {
+            let invitee = welcome.invitation.statement.invitee;
+            if !crate::facts::has_device(ctx.tx, invitee, invitee_device)? {
                 return Err(Outcome::NotAdmitted.into());
             }
             let binding = crate::identity_card::portable(ctx, welcome)?;
@@ -1066,6 +1355,7 @@ impl Endpoint {
                     mls: binding.welcome.clone(),
                 }],
             )?
+            .proving_exporter(exporter_proof(ctx)?)
             .encode()?;
             Ok((file, binding))
         })
@@ -1105,6 +1395,12 @@ impl Endpoint {
     }
 }
 
+/// What a courier gives the sequencer for the member that signed it.
+enum Relayed {
+    Send(rtk_broker::wire::RelayedSend),
+    Commit(rtk_broker::wire::RelayedCommit),
+}
+
 impl crate::BrokerClient {
     /// Import locally and carry the exporter's signed sends to the sequencer (§5.1).
     pub async fn import_bundle(&self, bytes: Vec<u8>) -> Result<BundleImport> {
@@ -1113,18 +1409,16 @@ impl crate::BrokerClient {
             .await
     }
 
-    async fn relay_send(
+    /// Bring what the exporter signed for the sequencer there, unless this bundle's import did before.
+    async fn relay(
         &self,
         key: Vec<u8>,
         space: SpaceId,
-        exporter: rtk_types::DeviceId,
-        mut message: rtk_proto::Signed<rtk_proto::SendMessage>,
+        certificate: Option<DeviceProof>,
+        item: BundleItem,
     ) -> Result<()> {
-        let header = &message.statement.header;
-        if header.statement.sender_device != exporter || header.statement.space != space {
-            return Err(Outcome::HeaderMismatch.into());
-        }
-        let digest = header.digest()?;
+        let certificate = certificate.ok_or(Outcome::NotAdmitted)?;
+        let exporter = certificate.statement.device;
         let progress = key.clone();
         let relayed = self
             .endpoint
@@ -1136,28 +1430,52 @@ impl crate::BrokerClient {
                 {
                     return Ok(None);
                 }
-                let principal =
-                    facts::principal_of(ctx.tx, exporter)?.ok_or(Outcome::NotAdmitted)?;
+                let principal = certificate.statement.principal;
                 let facts = facts::load(ctx.tx, principal)?.ok_or(Outcome::PolicyInputStale)?;
-                let certificate = facts
-                    .entry(exporter)
-                    .ok_or(Outcome::NotAdmitted)?
-                    .certificate
-                    .clone();
-                uncover(ctx, &message.statement.header, &mut message.statement.mls)?;
-                Ok(Some(rtk_broker::wire::RelayedSend {
-                    message,
-                    certificate,
-                    credential: facts.credential,
+                let credential = facts.credential;
+                Ok(Some(match item {
+                    BundleItem::SignedCommit(bytes) => {
+                        let relayed = rtk_broker::wire::RelayedCommit {
+                            commit: rtk_codec::from_slice(&bytes)?,
+                            certificate,
+                            credential,
+                        };
+                        let header = relayed.commit.statement.header.clone();
+                        (header, Relayed::Commit(relayed))
+                    }
+                    BundleItem::SignedOutbound(mut message) => {
+                        let header = message.statement.header.clone();
+                        uncover(ctx, &header, &mut message.statement.mls)?;
+                        let relayed = rtk_broker::wire::RelayedSend {
+                            message,
+                            certificate,
+                            credential,
+                        };
+                        (header, Relayed::Send(relayed))
+                    }
+                    _ => return Err(Outcome::Malformed.into()),
                 }))
             })
             .await?;
-        let Some(relayed) = relayed else {
+        let Some((header, relayed)) = relayed else {
             return Ok(());
         };
-        let accepted: rtk_proto::SendAccepted = self
-            .request(&relayed, std::time::Duration::from_secs(10))
-            .await?;
+        if header.statement.sender_device != exporter || header.statement.space != space {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let digest = header.digest()?;
+        note!(
+            Info,
+            Step::Delivery,
+            "something carried for another member goes to the sequencer",
+            space,
+            device = exporter
+        );
+        let limit = std::time::Duration::from_secs(10);
+        let accepted: rtk_proto::SendAccepted = match &relayed {
+            Relayed::Send(send) => self.request(send, limit).await?,
+            Relayed::Commit(commit) => self.request(commit, limit).await?,
+        };
         let broker = &self
             .endpoint
             .run(move |ctx| crate::sequencer::key(ctx, space))

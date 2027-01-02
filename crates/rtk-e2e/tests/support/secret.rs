@@ -57,9 +57,25 @@ impl Fixture {
     #[allow(dead_code)] // Only the programs about a second computer need it.
     pub async fn of_person(backend: Backend, canary: &Canary) -> Self {
         let canaries = [std::slice::from_ref(canary)];
+        let env = Self::env(backend).await;
         let mut fleet =
-            Self::fleet_of(&EnrollAs::Person, backend, &canaries, None, &[], None).await;
+            Self::fleet_of(&EnrollAs::Person, env, &canaries, None, &[], None, None).await;
         fleet.pop().unwrap()
+    }
+    async fn env(backend: Backend) -> Env {
+        Env::new(backend).await.expect("PostgreSQL is required")
+    }
+    /// The computers of several people on one broker, which `configure` finishes the configuration
+    /// of. It also serves `env.org`, whose identities a test plays itself.
+    #[allow(dead_code)] // Only the canonical scenario needs it.
+    pub async fn people(
+        env: Env,
+        canaries: &[&[Canary]],
+        features: &[&'static str],
+        configure: &(dyn Fn(&std::path::Path) + Sync),
+    ) -> Vec<Self> {
+        let who = EnrollAs::Person;
+        Self::fleet_of(&who, env, canaries, None, features, None, Some(configure)).await
     }
     /// A fixture whose daemon runs with failpoints until its first restart.
     pub async fn with_failpoints(
@@ -104,10 +120,11 @@ impl Fixture {
     ) -> Vec<Self> {
         Self::fleet_of(
             &EnrollAs::Agent,
-            backend,
+            Self::env(backend).await,
             canaries,
             failpoints,
             features,
+            None,
             None,
         )
         .await
@@ -116,11 +133,12 @@ impl Fixture {
     pub async fn with_verifiers(state: tempfile::TempDir, canary: &Canary) -> Self {
         Self::fleet_of(
             &EnrollAs::Agent,
-            Backend::Sqlite,
+            Self::env(Backend::Sqlite).await,
             &[std::slice::from_ref(canary)],
             None,
             &[],
             Some(state),
+            None,
         )
         .await
         .pop()
@@ -128,14 +146,19 @@ impl Fixture {
     }
     async fn fleet_of(
         who: &EnrollAs,
-        backend: Backend,
+        env: Env,
         canaries: &[&[Canary]],
         failpoints: Option<&str>,
         features: &[&'static str],
         mut first: Option<tempfile::TempDir>,
+        configure: Option<&(dyn Fn(&std::path::Path) + Sync)>,
     ) -> Vec<Self> {
-        let env = Env::new(backend).await.expect("PostgreSQL is required");
-        let broker_state = env.path("secret-broker");
+        let backend = env.backend;
+        let broker_state = env.path(if configure.is_some() {
+            "provisioned-broker"
+        } else {
+            "secret-broker"
+        });
         std::fs::create_dir_all(&broker_state).unwrap();
         let mut endpoints = Vec::new();
         let mut anchors = Vec::new();
@@ -179,13 +202,14 @@ impl Fixture {
         let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
             .unwrap()
             .verifying_key();
-        let config = write_config_for(
-            &env,
-            &broker_state,
-            &Stores::main(&env),
-            &anchors.iter().collect::<Vec<_>>(),
-            "",
-        );
+        let mut served: Vec<_> = anchors.iter().collect();
+        if configure.is_some() {
+            served.push(&env.org.anchor);
+        }
+        let config = write_config_for(&env, &broker_state, &Stores::main(&env), &served, "");
+        if let Some(configure) = configure {
+            configure(&config);
+        }
         // As `rtkd server` writes it. Without it nobody dates the log that is pinned below, and no
         // device counts as being in it.
         let text = std::fs::read_to_string(&config).unwrap();
@@ -223,11 +247,13 @@ impl Fixture {
             .await;
             let other = CredentialApi::start(&env.ca, canary.value()).await;
             let remote = rtkd_core::endpoint::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca: ca.clone(),
                 broker: broker_key,
                 anchor,
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             };
             std::fs::write(
                 state.path().join("remote-broker.rce"),
@@ -239,7 +265,11 @@ impl Fixture {
             std::fs::write(state.path().join("kt-trust.rce"), &log).unwrap();
             let postgres = if let Some(pg) = &env.pg {
                 let db = pg.cluster.create_database().await;
-                Some(pg.conninfo(&db))
+                Some(rtkd_core::custody::CustodianDatabase {
+                    connection: pg.conninfo(&db),
+                    ca: Some(pg.root.clone()),
+                    client: None,
+                })
             } else {
                 None
             };
@@ -251,6 +281,8 @@ impl Fixture {
                     spki: api.spki(),
                 }],
                 postgres,
+                bounds: Default::default(),
+                ports: Vec::new(),
             };
             std::fs::write(
                 state.path().join("custodian-network.rce"),
@@ -666,6 +698,25 @@ impl Fixture {
             .await;
         self.pending(status, response).await
     }
+    /// Ask for a token the fixture API issues with `key` (§7.11 "exchange"), usable for `minutes`,
+    /// through `rtk secret put`: nothing is uploaded.
+    #[allow(dead_code)] // Only the program about cloud keys builds the adapter.
+    pub async fn mint(&self, key: SecretHandleId, minutes: u64) -> serde_json::Value {
+        let metadata = self.metadata(0, |metadata| {
+            metadata["origin"] = "exchange".into();
+            metadata["policy"]["expiry"] = serde_json::json!(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(DurationMs::from_mins(minutes))
+            );
+        });
+        let request = serde_json::json!({"metadata": metadata, "mint": {"key": key}});
+        let (status, response) = self
+            .daemon
+            .cli(&["secret", "put", "--metadata", &request.to_string()], None)
+            .await;
+        assert!(!status.success(), "{response}");
+        response
+    }
     /// The proposal a put named.
     pub async fn proposal(
         &self,
@@ -831,20 +882,53 @@ impl Fixture {
         .await
         .unwrap()
     }
-    /// The pass-through grants the confirming device's controller signs for `proposal`.
-    pub fn grants(
-        &self,
-        proposal: &rtk_proto::Proposal,
-    ) -> Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>> {
+    /// The person decides `proposal`, which asks for something else than a secret, on their phone:
+    /// what it showed them, and their answer.
+    pub async fn decide(&self, proposal: &rtk_proto::Proposal) -> (String, ConfirmRequest) {
+        let mut command = self.phone.command(
+            &self.binary,
+            &[
+                "secret-confirm",
+                "--state-dir",
+                self.phone.state.to_str().unwrap(),
+            ],
+        );
+        let proposal = rtk_codec::to_vec(proposal).unwrap();
+        tokio::task::spawn_blocking(move || {
+            use std::io::BufRead as _;
+            let mut device = command
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = device.stdin.take().unwrap();
+            input
+                .write_all(&(proposal.len() as u32).to_be_bytes())
+                .unwrap();
+            input.write_all(&proposal).unwrap();
+            let mut lines = std::io::BufReader::new(device.stdout.take().unwrap()).lines();
+            let shown: serde_json::Value =
+                serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            writeln!(input, "CONFIRM {}", shown["code"].as_str().unwrap()).unwrap();
+            let answer = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert!(device.wait().unwrap().success());
+            (shown["rendered"].as_str().unwrap().to_owned(), answer)
+        })
+        .await
+        .unwrap()
+    }
+    /// The grants the confirming device's controller signs for the uses of `proposal`.
+    pub fn grants(&self, proposal: &rtk_proto::Proposal) -> Vec<rtk_secrets::policy::SignedGrant> {
         let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
         policy
             .uses
             .iter()
-            .filter(|clause| clause.class == UseClass::Mediated(MraClass::Mra4))
-            .map(|clause| {
-                rtk_proto::Signed::sign(
+            .filter_map(|clause| Some((clause, policy.needed_grant(clause)?)))
+            .map(|(clause, kind)| {
+                rtk_secrets::policy::SignedGrant::sign(
                     rtk_secrets::policy::ControllerGrant {
-                        kind: rtk_secrets::policy::ControllerGrantKind::PassThrough,
+                        acknowledgment: kind.acknowledgment().into(),
+                        kind,
                         creator: policy.creator,
                         handle: policy.handle,
                         generation: policy.generation,
@@ -852,7 +936,6 @@ impl Fixture {
                         destination: clause.destination.clone(),
                         use_name: clause.name.clone(),
                         expires: policy.expires,
-                        acknowledgment: "acknowledged: reveal-equivalent".into(),
                     },
                     &self.keys.controller,
                 )
@@ -871,7 +954,7 @@ impl Fixture {
         channel: rtk_proto::CeremonyChannel,
         decision: rtk_proto::CeremonyDecision,
         confirmed_at: Timestamp,
-        grants: &[rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>],
+        grants: &[rtk_secrets::policy::SignedGrant],
     ) -> ConfirmRequest {
         let confirmation = rtk_proto::Signed::sign(
             rtk_proto::CeremonyConfirmation {

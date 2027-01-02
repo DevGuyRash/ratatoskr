@@ -7,7 +7,7 @@ mod support;
 use rtk_api::{dto::*, ops};
 use rtk_labels::ux::*;
 use rtk_labels::{QuestionId, SecurityAnswer, TypedAnswer};
-use rtk_types::{DurationMs, RequestId, SpaceId, WakeLevel};
+use rtk_types::{DurationMs, Outcome, RequestId, SpaceId, WakeLevel};
 use support::{Daemon, completed};
 
 struct Asked {
@@ -22,7 +22,20 @@ impl Asked {
         let by_cli: SecurityAnswer =
             completed(serde_json::from_value(reply).expect("a typed answer"));
         let by_api = completed(self.daemon.call::<ops::SecurityAnswer>(&question).await);
-        assert_eq!(by_cli, by_api, "{arguments:?}");
+        match (by_cli.answer(), by_api.answer()) {
+            // The facts age between the two questions. What was seen, and when, stays.
+            (TypedAnswer::Guarantee(cli), TypedAnswer::Guarantee(api)) => {
+                let facts = |answer: &rtk_labels::ux::GuaranteeAnswer| {
+                    let mut lines = answer.guarantees.clone();
+                    for basis in lines.iter_mut().flat_map(|line| line.bases.values_mut()) {
+                        basis.age = None;
+                    }
+                    lines
+                };
+                assert_eq!(facts(cli), facts(api), "{arguments:?}");
+            }
+            _ => assert_eq!(by_cli, by_api, "{arguments:?}"),
+        }
         assert!(!by_api.text().is_empty());
         self.seen.push(by_api.question());
         by_api
@@ -112,16 +125,19 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .await,
     );
     let mut creation = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
         space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![shared, second],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(DurationMs::from_hours(2)),
+        expiry: Some(
+            rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_hours(2)),
+        ),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -135,7 +151,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     creation.messages.clear();
     creation.verb = rtk_policy::LinkVerb::Post;
     creation.uses = Some(3);
-    completed(daemon.call::<ops::LinkCreate>(&creation).await);
+    let inbound = completed(daemon.call::<ops::LinkCreate>(&creation).await).link;
     let devices = completed(
         daemon
             .call::<ops::DeviceList>(&PrincipalPageRequest {
@@ -181,11 +197,23 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             SecurityQuestion::Readers { space },
         )
         .await;
-    assert!(matches!(
-        readers.answer(),
-        TypedAnswer::Confidentiality(answer)
-            if answer.roster.len() == 1 && answer.roster[0].device == device
-    ));
+    let TypedAnswer::Confidentiality(answer) = readers.answer() else {
+        panic!("expected the space inventories");
+    };
+    assert_eq!(answer.roster.len(), 1);
+    assert_eq!(answer.roster[0].device, device);
+    for disclosure in [
+        "couriers see file presence",
+        "sequencer sees the ordered references",
+        "link files to senders, threads, audiences",
+        "readable backups can learn the associations",
+        "transfer operators see ciphertext references",
+        "proxies that terminate a transfer",
+        "A download does not establish a read",
+    ] {
+        assert!(answer.file_visibility.contains(disclosure));
+        assert!(readers.text().contains(disclosure));
+    }
 
     assert!(
         readers
@@ -294,7 +322,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let TypedAnswer::Link(answer) = panel.answer() else {
         panic!("UX-7")
     };
-    assert_eq!((answer.level.as_str(), answer.live), ("L1", true));
+    assert_eq!((answer.level.as_str(), answer.live), ("L1", Some(true)));
     assert!(!answer.host_proof_paths.is_empty());
 
     // The reference manifest (Appendix F3) says nothing about waking or requests, which the defaults
@@ -463,6 +491,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         asked
             .daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread: completed(
@@ -522,9 +552,91 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         "Pass-through uses are reveal-equivalent",
         "T-ROOT",
         "Sequencer equivocation (verified)",
+        "whether the header is truthful",
+        "whether a person, an operator or a model",
+        "compare sequence continuity and witnessed checkpoints",
+        "a final message withheld from every member",
+        "Maximum overshoot: no bound",
     ] {
         assert!(all.text().contains(line), "missing {line}");
     }
+    // PRD §3.2, §3.9: every condition names what was looked at here, or why nobody can look.
+    let TypedAnswer::Guarantee(answer) = all.answer() else {
+        panic!("a guarantee answer")
+    };
+    for line in &answer.guarantees {
+        for fact in [&line.scope, &line.issuer, &line.failure_mode] {
+            assert!(!fact.is_empty() && all.text().contains(fact), "{}", line.id);
+        }
+        for (name, holds) in &line.conditions {
+            let basis = &line.bases[name];
+            assert_ne!(basis.seen, "not observed here", "{}: {name}", line.id);
+            let hidden = rtk_labels::basis::UNOBSERVABLE
+                .iter()
+                .any(|(hidden, _)| hidden == name);
+            assert_eq!(!basis.observable, hidden, "{}: {name}", line.id);
+            assert!(!hidden || *holds != Some(true), "{}: {name}", line.id);
+            assert_eq!(basis.at.is_some(), basis.age.is_some(), "{name}");
+            if *holds == Some(true) {
+                assert!(basis.observable, "{}: {name}", line.id);
+            }
+        }
+        if line.in_force == Some(true) {
+            assert!(line.conditions.values().all(|holds| *holds == Some(true)));
+        }
+    }
+    // This daemon's own server keeps its journals beside its database, and says so itself: what
+    // rests on an independent journal is unavailable, by an observation with an age and a bound.
+    let journal = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let answer = completed(
+                asked
+                    .daemon
+                    .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                        space,
+                        guarantee: Some("authority-journal".into()),
+                    })
+                    .await,
+            );
+            let TypedAnswer::Guarantee(answer) = answer.answer() else {
+                panic!("a guarantee answer")
+            };
+            let line = answer.guarantees[0].clone();
+            if line.conditions[rtk_labels::basis::JOURNAL_DURABLE].is_some() {
+                break line;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the server's report about its journals is read");
+    assert_eq!(journal.in_force, Some(false));
+    assert_eq!(journal.issuer, "the independent authority journal");
+    assert_eq!(
+        journal.scope,
+        "authority events and primary-store application"
+    );
+    let basis = &journal.bases[rtk_labels::basis::JOURNAL_DURABLE];
+    let effects = completed(
+        asked
+            .daemon
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                space,
+                guarantee: Some("effects".into()),
+            })
+            .await,
+    );
+    let TypedAnswer::Guarantee(effects) = effects.answer() else {
+        panic!("a guarantee answer")
+    };
+    let effects = &effects.guarantees[0];
+    let retention = "bound:dedup-retention";
+    assert_eq!(effects.conditions[retention], Some(true));
+    assert!(effects.bases[retention].seen.contains("2592000000ms"));
+    assert!(effects.bases[retention].age.is_some());
+    assert!(basis.seen.contains("beside its database"), "{basis}");
+    assert!(basis.age.is_some() && basis.bound.is_some(), "{basis:?}");
+
     let guarantee = asked
         .ask(
             &[
@@ -542,8 +654,30 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         .await;
     assert!(matches!(
         guarantee.answer(),
-        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 1
+        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 3
     ));
+    for phrase in [
+        "enforced within compliant software",
+        "advisory",
+        "enforced-conditional",
+    ] {
+        assert!(guarantee.text().contains(phrase), "{}", guarantee.text());
+    }
+    let trace = completed(
+        asked
+            .daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(shared),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = trace.detail.unwrap().to_string();
+    assert!(
+        detail.contains("indistinguishable from ordinary delay"),
+        "{detail}"
+    );
+    assert!(detail.contains("does not show deletion"), "{detail}");
 
     // The custodian answers for a secret and the authority journal for a revocation: a handle
     // or an ID that names neither is an error, not an empty answer.
@@ -575,4 +709,86 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     asked.seen.sort();
     asked.seen.dedup();
     assert_eq!(asked.seen.len(), 16);
+
+    // A restart with an unreadable primary leaves the endpoint and its own
+    // committed declarations available. Nobody here knows if the link still works.
+    use std::os::unix::fs::PermissionsExt;
+    drop(asked.daemon.process.take());
+    let primary = asked.daemon.state.path().join("broker/primary.db");
+    std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o000)).unwrap();
+    asked.daemon.restart().await;
+    let offline = asked
+        .ask(
+            &["security", "link", &inbound.to_string()],
+            SecurityQuestion::Link { link: inbound },
+        )
+        .await;
+    std::fs::set_permissions(primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let TypedAnswer::Link(panel) = offline.answer() else {
+        panic!("UX-7 offline")
+    };
+    assert_eq!(panel.uses_allowed, Some(3));
+    assert_eq!(
+        (panel.live, panel.fetches, panel.redemptions),
+        (None, None, None)
+    );
+    assert!(offline.text().contains("may still be able to open"));
+    assert!(
+        offline
+            .not_established()
+            .iter()
+            .any(|line| line.contains("sequencer"))
+    );
+}
+
+fn refused_with(response: Response<RehearseResult>) -> Outcome {
+    match response.reply {
+        Reply::Reported { outcome, .. } => outcome,
+        Reply::Completed { result } => panic!("the rehearsal ran: {result:?}"),
+    }
+}
+
+/// PRD §2 P15, §17.2: what `rtk rehearse` does, a client of the local API can ask for as well.
+/// The daemon carries no scenario and runs the `rtk` of its package.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_of_the_local_api_rehearses_as_the_command_does() {
+    let mut daemon = Daemon::start().await;
+    let ask = |scenario: &str| RehearseRequest {
+        scenario: scenario.into(),
+        seed: 7,
+        runs: 2,
+        backend: RehearsalBackend::Sqlite,
+    };
+    // The test's own build of `rtkd` has no `rtk` beside it.
+    let refused = daemon.call::<ops::Rehearse>(&ask("H-RPL-12")).await;
+    assert_eq!(refused_with(refused), Outcome::TargetUnavailable);
+
+    let programs = tempfile::tempdir().unwrap();
+    daemon.restart_as_installed(programs.path()).await;
+    let by_api = completed(daemon.call::<ops::Rehearse>(&ask("H-RPL-12")).await);
+    assert!(by_api.passed);
+    let rows: Vec<_> = by_api
+        .scenarios
+        .iter()
+        .map(|row| (row.scenario.as_str(), row.seed, row.passed))
+        .collect();
+    assert_eq!(rows, [("H-RPL-12", 7, true), ("H-RPL-12", 8, true)]);
+    let command = [
+        "rehearse",
+        "--scenario",
+        "H-RPL-12",
+        "--seed",
+        "7",
+        "--seeds",
+        "2",
+    ];
+    let (status, reply) = daemon.cli(&command, None).await;
+    assert!(status.success(), "{reply}");
+    let by_cli: RehearseResult = completed(serde_json::from_value(reply).unwrap());
+    assert_eq!(by_cli, by_api);
+    // A name cannot carry another option to the program.
+    for scenario in ["H-NONE-1", "--help"] {
+        let refused = daemon.call::<ops::Rehearse>(&ask(scenario)).await;
+        assert_eq!(refused_with(refused), Outcome::NotFound, "{scenario}");
+    }
 }

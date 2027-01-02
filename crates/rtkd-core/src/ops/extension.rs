@@ -22,6 +22,10 @@ fn capability(input: &ExtensionCapability) -> Capability {
         ExtensionCapability::Network { origin } => Capability::Network {
             origin: origin.clone(),
         },
+        ExtensionCapability::SecretUse { handle, use_name } => Capability::SecretUse {
+            handle: *handle,
+            use_name: use_name.clone(),
+        },
     }
 }
 
@@ -64,7 +68,12 @@ async fn run(
     // Stopping one's own extension waits for nobody.
     if let Request::ExtRemove(input) = &request {
         let (instance, open_effects) = extensions
-            .remove(endpoint, runtime.sequencer(), input.space, &input.namespace)
+            .remove(
+                endpoint,
+                runtime.sequencer_for(input.space),
+                input.space,
+                &input.namespace,
+            )
             .await?;
         let warning = (!open_effects.is_empty()).then(|| {
             "Calls of this extension are still open: nobody knows whether they took effect. This device sends nothing more for them. Another device that has the extension installed is not told of the removal and may still finish them. To prevent that, remove it there too.".to_owned()
@@ -78,9 +87,9 @@ async fn run(
             },
         );
     }
-    let client = runtime.sequencer().await?;
     match request {
         Request::ExtAuthorize(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let allowed = extensions.conferrable_rights();
             if input.rights.is_empty()
                 || input.rights.len() > 64
@@ -112,6 +121,7 @@ async fn run(
             )
         }
         Request::ExtInstall(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let installed = extensions
                 .install(
                     endpoint,
@@ -124,8 +134,8 @@ async fn run(
             crate::api::completed(operation, installation(installed))
         }
         Request::ExtGrant(input) => {
-            let name = crate::extension::grant_name(&capability(&input.capability))
-                .ok_or_else(|| Error::absent("extension capability"))?;
+            let client = runtime.sequencer_for(input.space).await?;
+            let name = crate::extension::grant_name(&capability(&input.capability));
             let op = format!("ext:grant:{name}");
             let operation_name = input
                 .operation
@@ -147,10 +157,12 @@ async fn run(
             if input.expires_at <= now {
                 return Err(Error::refused(Outcome::TimedOut, "extension grant expiry"));
             }
-            let lifetime = input
-                .expires_at
-                .saturating_since(now)
-                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME);
+            let longest = endpoint
+                .security_bounds()
+                .await
+                .map_err(domain)?
+                .longest_token(true);
+            let lifetime = input.expires_at.saturating_since(now).min(longest);
             let intent = super::message::intent_digest(
                 operation,
                 &(input.space, input.thread, &op, &args, input.expires_at),
@@ -204,8 +216,11 @@ async fn run(
                 .ok_or_else(|| {
                     Error::refused(Outcome::OutcomeUnknown { reason: None }, "grant projection")
                 })?;
-            let disclosure = matches!(input.capability, ExtensionCapability::Network { .. })
-                .then(|| "While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned());
+            let disclosure = match &input.capability {
+                ExtensionCapability::Network { .. } => Some("While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned()),
+                ExtensionCapability::SecretUse { .. } => Some("The extension decides what this secret is used for within the named use and reads what the use returns. It never sees the secret itself. The grant counts only on your own devices and only while the secret's policy allows the use.".to_owned()),
+                _ => None,
+            };
             crate::api::completed(
                 operation,
                 dto::ExtensionGrantView {
@@ -215,8 +230,16 @@ async fn run(
             )
         }
         Request::ExtInvoke(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let invoked = extensions
-                .invoke(endpoint, &client, input.space, input.request, input.grants)
+                .invoke(
+                    &context,
+                    endpoint,
+                    &client,
+                    input.space,
+                    input.request,
+                    input.grants,
+                )
                 .await?;
             let module = |p: &rtk_wasm::Provenance| dto::ExtensionProvenance {
                 instance: p.instance,
@@ -246,6 +269,7 @@ async fn run(
             )
         }
         Request::ExtSwap(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let hash: [u8; 32] = input
                 .module_hash
                 .as_slice()

@@ -16,7 +16,7 @@ use rtk_types::{DurationMs, SpaceId, Timestamp};
 /// Alice's Welcome for Bob, whose device then goes away; Bob's clock.
 async fn welcomed(seed: u64) -> (Member, Member, Welcome, SpaceId, Arc<ManualClock>) {
     // In the past throughout: OpenMLS compares a KeyPackage's lifetime with the host's clock too.
-    let start = SystemClock.now().as_millis() - DurationMs::from_days(20).as_millis();
+    let start = SystemClock.now().as_millis() - DurationMs::from_days(32).as_millis();
     let clock = |at| Arc::new(ManualClock::new(Timestamp::from_millis(at)));
     let bobs = clock(start);
     let mut pki = Pki::new(clock(start));
@@ -46,9 +46,9 @@ async fn welcomed(seed: u64) -> (Member, Member, Welcome, SpaceId, Arc<ManualClo
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_welcome_read_within_two_weeks_still_opens() {
+async fn an_early_add_still_opens_near_the_end_of_the_welcome_window() {
     let (_alice, bob, welcome, space, clock) = welcomed(11_301).await;
-    clock.advance(DurationMs::from_days(14));
+    clock.advance(DurationMs::from_days(27));
     assert_eq!(bob.endpoint.erase_ended_key_packages().await.unwrap(), 0);
     assert_eq!(bob.endpoint.accept_welcome(welcome).await.unwrap(), space);
 }
@@ -56,7 +56,7 @@ async fn a_welcome_read_within_two_weeks_still_opens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_key_package_whose_welcome_never_came_opens_nothing_later() {
     let (_alice, bob, welcome, space, clock) = welcomed(11_311).await;
-    clock.advance(DurationMs::from_days(16));
+    clock.advance(DurationMs::from_days(30));
     assert_eq!(bob.endpoint.erase_ended_key_packages().await.unwrap(), 1);
     assert_eq!(bob.endpoint.erase_ended_key_packages().await.unwrap(), 0);
     bob.endpoint.accept_welcome(welcome).await.unwrap_err();

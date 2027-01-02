@@ -8,6 +8,7 @@
 //! list replaces the whole earlier one, so an empty one removes every partner.
 use crate::{Error, Result, org_root, secret_confirmation::DeviceInput};
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 pub use rtk_sdk::PARTNER_EXPOSURE;
 use rtk_sdk::{Endpoint, PartnerList, provision::Connection};
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 /// The installed list in a state directory.
 pub const FILE: &str = "partner-orgs.rce";
 /// The largest list read: what a system installation keeps of one file.
-const MAX_LIST: usize = 1024 * 1024;
+const MAX_LIST: usize = rtk_broker::config::MAX_PARTNER_LIST;
 /// How often a custodian looks whether its clock got to the date of the installed list.
 const CLOCK_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -25,22 +26,9 @@ fn domain(error: impl HasOutcome) -> Error {
     Error::refused(error.outcome(), "list of partner organizations")
 }
 
-/// Spaces with people of another server's organization (§18.1) are not offered yet: their journey
-/// from beginning to end has not passed (`docs/FOLLOWUPS.md`).
-pub(crate) fn offered() -> Result<()> {
-    #[cfg(feature = "test-support")]
-    if std::env::var_os("RTK_E2E_PARTNERS").is_some() {
-        return Ok(());
-    }
-    Err(Error::absent(
-        "sharing spaces with another organization's server is not in this version yet: its test from beginning to end has not passed",
-    ))
-}
-
 /// The list in `bytes`, whose parts hold together. Whether its signature counts is for an endpoint
 /// to say, which knows how the root of its org changed.
 pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
-    offered()?;
     let list: Signed<PartnerList> = rtk_codec::from_slice(bytes)
         .map_err(|_| Error::malformed("list of partner organizations"))?;
     list.statement.validate().map_err(domain)?;
@@ -104,7 +92,6 @@ pub(crate) async fn sign(
     files: &[PathBuf],
     out: &Path,
 ) -> Result<()> {
-    offered()?;
     let partners = files
         .iter()
         .map(|file| crate::connection::read(file))
@@ -191,7 +178,56 @@ fn line(partner: &Connection) -> Result<String> {
 pub fn install(state: &Path, file: &Path) -> Result<()> {
     let bytes = read(file)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "list of partner organizations"))?;
-    let list = decode(&bytes)?;
+    install_bytes(state, &bytes)
+}
+
+/// Fetch from the pinned broker, then follow the same replacement rules as a local file.
+pub async fn fetch(state: &Path) -> Result<()> {
+    let connection = crate::connection::pinned(state)?.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "connect this machine to its server first",
+        )
+    })?;
+    let list = PartnerList::fetch(&connection, std::sync::Arc::new(rtk_env::SystemClock))
+        .await
+        .map_err(domain)?;
+    install_bytes(state, &rtk_codec::to_vec(&list).map_err(domain)?)
+}
+
+/// Explicit opt-in to public distribution, separate from local installation.
+pub fn publish(layout: &crate::server::Layout) -> Result<()> {
+    layout.require_own_broker()?;
+    let operator = layout.operator();
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(operator.join("partner-orgs.lock"))?;
+    lock.lock()?;
+    let bytes = read(&operator.join(FILE))?.ok_or_else(|| {
+        Error::refused(
+            Outcome::NotFound,
+            "install the signed list for the operator first",
+        )
+    })?;
+    let public = rtk_broker::config::PUBLIC_PARTNERS;
+    let broker = layout.broker();
+    check_install(
+        &layout.read_connection()?.broker.anchor,
+        &decode(&bytes)?,
+        read(&broker.join(public))?.as_deref(),
+    )?;
+    crate::connection::replace(&broker, public, &bytes)?;
+    note!(
+        Info,
+        Step::Operator,
+        "published the signed list of partner connections for public download"
+    );
+    Ok(())
+}
+
+fn install_bytes(state: &Path, bytes: &[u8]) -> Result<()> {
+    let list = decode(bytes)?;
     let anchor = crate::endpoint::partner_anchor(state)?.ok_or_else(|| {
         Error::refused(
             Outcome::NotFound,
@@ -204,7 +240,7 @@ pub fn install(state: &Path, file: &Path) -> Result<()> {
         .open(state.join("partner-orgs.lock"))?;
     lock.lock()?;
     check_install(&anchor, &list, read(&state.join(FILE))?.as_deref())?;
-    crate::connection::replace(state, FILE, &bytes)
+    crate::connection::replace(state, FILE, bytes)
 }
 
 #[cfg(any(
@@ -253,13 +289,15 @@ fn check_install(
 
 /// The list installed in `state`. One that cannot be read trusts nobody and is told in the log: the
 /// daemon has the own organization's work to do without it.
-pub(crate) fn installed(state: &Path) -> Option<Signed<PartnerList>> {
-    readable(read(&state.join(FILE)).and_then(|bytes| bytes.map(|b| decode(&b)).transpose()))
+pub(crate) fn installed(state: &Path) -> Result<Option<Signed<PartnerList>>> {
+    read(&state.join(FILE))?
+        .map(|bytes| decode(&bytes))
+        .transpose()
 }
 
 pub(crate) fn readable(list: Result<Option<Signed<PartnerList>>>) -> Option<Signed<PartnerList>> {
     list.unwrap_or_else(|error| {
-        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again with `rtk install --partner-orgs`");
+        note!(Error, Step::Policy, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again", outcome = error.outcome());
         None
     })
 }
@@ -278,7 +316,7 @@ fn installed_now(state: &Path) -> Option<Signed<PartnerList>> {
         Ok(Some(service)) => return readable(crate::service::partner_list(service)),
         Err(error) => return readable(Err(error)),
     }
-    installed(state)
+    readable(installed(state))
 }
 
 /// The list an endpoint and the agents of its installation go by.
@@ -293,7 +331,7 @@ pub(crate) enum Listed {
 
 impl Listed {
     pub(crate) fn at_start(state: &Path, now: Timestamp) -> Self {
-        match installed(state) {
+        match readable(installed(state)) {
             Some(list) if list.statement.dated_ahead(now) => Self::Now(state.to_owned()),
             list => Self::AtStart(list),
         }
@@ -334,7 +372,12 @@ pub(crate) async fn trust(endpoint: &Endpoint, list: Option<Signed<PartnerList>>
         // The list was not judged at all, so an earlier one could still count.
         return Err(domain(error));
     }
-    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the installed list of partner organizations does not count: nobody of another organization is trusted");
+    note!(
+        Error,
+        Step::Policy,
+        "the installed list of partner organizations does not count: nobody of another organization is trusted",
+        outcome = error.outcome()
+    );
     Ok(())
 }
 
@@ -363,13 +406,20 @@ pub(crate) fn verify_custodian_list(
 
 /// Install the host's broker and the partner list signed under its
 /// independent root. The list is replaced only on a fresh start.
-pub fn pin_custodian(
+pub async fn pin_custodian(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
     list: Signed<PartnerList>,
 ) -> Result<()> {
     verify_custodian_list(home, &list)?;
     custodian.pin_feed(home.broker).map_err(domain)?;
+    // What was accepted from a partner's server under an earlier key goes on.
+    for partner in &list.statement.partners {
+        custodian
+            .follow_history(partner.broker.broker, &partner.broker.server_rotations)
+            .await
+            .map_err(domain)?;
+    }
     let pins = list
         .statement
         .partners
@@ -390,45 +440,59 @@ pub fn pin_custodian(
 /// does not count leaves it without partners, and the own organization's secrets are served all the
 /// same. While the list is dated ahead of this machine's clock, what is installed is read again until
 /// it can count, unless `stop` ends the custodian before.
-pub fn pin_at_start(
+pub async fn pin_at_start(
     custodian: &rtk_custodian::Custodian,
     home: &crate::endpoint::RemoteBrokerProvision,
-    installed: impl Fn() -> Option<Signed<PartnerList>> + Send + 'static,
+    installed: impl Fn() -> Result<Option<Signed<PartnerList>>> + Send + 'static,
     stop: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    // What is wrong with the custodian's own organization or broker still ends it.
     home.anchor.org_root().map_err(domain)?;
-    custodian.pin_feed(home.broker).map_err(domain)?;
-    let now = || rtk_env::Clock::now(&rtk_env::SystemClock);
-    let Some(list) = installed() else {
-        return Ok(());
-    };
-    let ahead = list.statement.dated_ahead(now());
-    let refused = |error: Error| {
-        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations does not count: this custodian serves nobody of another organization. Have the operator sign it again with `rtkd org-root partners`, install it and restart");
-    };
-    match pin_custodian(custodian, home, list) {
-        Ok(()) => return Ok(()),
-        Err(error) if error.outcome() == Outcome::PolicyInputStale && ahead => {}
-        Err(error) => {
-            refused(error);
-            return Ok(());
-        }
-    }
-    tracing::warn!(target: "rtk_service", "the installed list of partner organizations is dated ahead of this machine's clock: until the clock is right, this custodian serves nobody of another organization. If the clock is right, sign and install the list again");
+    custodian
+        .pin_feed_history(home.broker, &home.server_rotations)
+        .await
+        .map_err(domain)?;
     let (custodian, home) = (custodian.clone(), home.clone());
-    tokio::spawn(async move {
-        let list = tokio::select! {
-            () = stop.cancelled() => return,
-            list = once_dated(installed, now) => list,
-        };
-        match list.map(|list| pin_custodian(&custodian, &home, list)) {
-            None => {}
-            Some(Ok(())) => {
-                tracing::info!(target: "rtk_service", "the installed list of partner organizations counts now");
+    let check = async move |entry: Result<Option<Signed<PartnerList>>>| {
+        let mut ahead = false;
+        let result: Result<()> = async {
+            if let Some(list) = entry? {
+                ahead = list
+                    .statement
+                    .dated_ahead(rtk_env::Clock::now(&rtk_env::SystemClock));
+                pin_custodian(&custodian, &home, list).await?;
+                note!(
+                    Info,
+                    Step::Custodian,
+                    "custodian accepted the signed partner list under its own root"
+                );
             }
-            Some(Err(error)) => refused(error),
+            Ok(())
         }
-    });
+        .await;
+        let outcome = result.err().map(|error| error.outcome());
+        custodian.partner_refusal(outcome.clone());
+        if let Some(outcome) = outcome {
+            let retry = ahead && outcome == Outcome::PolicyInputStale;
+            note!(
+                Refused,
+                Step::Custodian,
+                "partner list did not pass the custodian's independent check",
+                outcome,
+                retry
+            );
+            return retry;
+        }
+        false
+    };
+    if check(installed()).await {
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    () = tokio::time::sleep(CLOCK_RETRY) => if !check(installed()).await { return; },
+                }
+            }
+        });
+    }
     Ok(())
 }

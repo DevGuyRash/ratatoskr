@@ -7,6 +7,7 @@
 use super::{Layout, upkeep::WITNESSED};
 use crate::{Error, Result, ops::domain};
 use rtk_broker::place::{self, Copied, Held, Move};
+use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -47,10 +48,16 @@ pub enum Standing {
 }
 
 /// Held by whatever runs or moves the server, so that neither happens twice at once.
-pub struct Lock(
-    #[allow(dead_code)] std::fs::File,
-    #[allow(dead_code)] Vec<Held>,
-);
+pub struct Lock(#[allow(dead_code)] std::fs::File, Vec<Held>);
+
+impl Lock {
+    /// The hold on the broker's directory, where the whole server was taken.
+    pub(super) fn broker(&self) -> Result<&Held> {
+        self.1
+            .first()
+            .ok_or_else(|| Error::refused(Outcome::PolicyDenied, RUNNING))
+    }
+}
 
 impl Layout {
     /// Take the server for this process, or say that something else has it. Its broker and its
@@ -67,7 +74,8 @@ impl Layout {
     }
 
     /// Take all of it, also from a broker or a daemon that somebody started by itself.
-    fn lock_whole(&self) -> Result<Lock> {
+    /// The broker's directory comes first ([`Lock::broker`]).
+    pub(super) fn lock_whole(&self) -> Result<Lock> {
         let mut lock = self.lock()?;
         for part in [self.broker(), self.operator()] {
             let held = place::hold(&part)?;
@@ -127,13 +135,23 @@ pub fn require_original(state: &Path) -> Result<bool> {
     match layout.standing()? {
         Standing::Whole => Ok(true),
         Standing::Moved(moved) => {
-            tracing::error!(to = %moved.to.display(), "this server was moved by a final backup");
+            note!(
+                Error,
+                Step::Policy,
+                "this server was moved by a final backup and does not start here",
+                development_detail = moved.to.display().to_string()
+            );
             refused(
                 "this server was moved by a final backup: its operator is where that was restored",
             )
         }
         Standing::Copy(why) => {
-            tracing::error!(%why, "this is a copy of a server's operator");
+            note!(
+                Error,
+                Step::Policy,
+                "this is a copy of a server's operator and does not start",
+                development_detail = why.to_string()
+            );
             refused(
                 "this is a copy of a server's operator, and a second one would act for the organization with what it knew when it was copied: run the server itself",
             )
@@ -157,7 +175,7 @@ pub fn hold_operator(state: &Path) -> Result<Option<Held>> {
 }
 
 /// What can still be done for a server that was closed because its disk or its machine changed.
-pub const WAY_BACK: &str = "If you changed the disk or the machine yourself, the old disk is still the server while it exists: put it back into its machine, start the server there, stop it, and move it with `rtkd server backup --final` and `rtkd server restore`. Without the old disk this stays closed: set up a new server and invite everybody again.";
+pub const WAY_BACK: &str = "If you changed the disk or the machine yourself, the old disk is still the server while it exists: put it back into its machine, start the server there, stop it, and move it with `rtkd server backup --final` and `rtkd server restore`. Without the old disk, `rtkd server resume --dir DIR --original-is-gone` says what may be missing and goes on once you accept that.";
 
 /// The same for a server whose journals are in an object store.
 pub const GOES_ON: &str = "If the original is gone for good, `rtkd server resume` makes this copy the server, once the journals in the object store show that nothing is missing.";
@@ -223,7 +241,12 @@ impl Drop for Working {
 }
 
 fn in_the_way(path: &Path) -> Error {
-    tracing::error!(path = %path.display(), "this is in the way and may hold something that is nowhere else");
+    note!(
+        Error,
+        Step::Storage,
+        "what lies in the way of a new directory may be nowhere else, so it stays",
+        development_detail = path.display().to_string()
+    );
     Error::refused(
         Outcome::PolicyDenied,
         "beside the new directory lies something of the same name with .partial after it, and this command did not make it: finish what began it, or move it away",
@@ -433,7 +456,12 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
         }
         Standing::Moved(moved) => return Err(moved_away(moved)),
         Standing::Copy(why) if last => {
-            tracing::error!(%why, "this is a copy of a server");
+            note!(
+                Error,
+                Step::Policy,
+                "a copy of a server cannot be moved as the whole one",
+                development_detail = why.to_string()
+            );
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "this is a copy of a server and may miss what happened since, so it cannot be moved as the whole one: `rtkd server check` says what it is",
@@ -460,7 +488,7 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
                 true => &[],
                 false => &[WITNESSED],
             };
-            copy_server(&layout.root, &staging.path, without)?;
+            copy_server(&layout.root, &staging.path, without, !last)?;
             rtk_env::failpoint!("server.backup.copied").map_err(domain)?;
         }
     }
@@ -486,7 +514,12 @@ pub fn back_up(layout: &Layout, target: &Path, last: bool) -> Result<()> {
 }
 
 fn moved_away(moved: &Move) -> Error {
-    tracing::error!(to = %moved.to.display(), "this server was moved");
+    note!(
+        Error,
+        Step::Policy,
+        "this server was moved by a final backup",
+        development_detail = moved.to.display().to_string()
+    );
     Error::refused(
         Outcome::PolicyDenied,
         "this server was moved by a final backup; run it where that was restored",
@@ -527,14 +560,17 @@ fn require_whole(layout: &Layout) -> Result<()> {
 }
 
 /// Copy a server or a backup, without what it says about its own making.
-fn copy_server(from: &Path, to: &Path, without: &[&str]) -> Result<()> {
-    copy(from, to, &|name| {
+fn copy_server(from: &Path, to: &Path, without: &[&str], backup: bool) -> Result<()> {
+    // The active rotation is needed across a final move. Keeping it in a
+    // routine backup would undo key retirement (§7.9).
+    let keys = backup.then(|| from.join("broker/blobs/keys"));
+    copy(from, to, keys.as_deref(), &|name| {
         matches!(name, FINAL | UNFINISHED) || name.starts_with(USED) || without.contains(&name)
     })
 }
 
 /// Copy what `from` holds, `without` some of its own entries.
-fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
+fn copy(from: &Path, to: &Path, omit: Option<&Path>, without: &dyn Fn(&str) -> bool) -> Result<()> {
     rtk_ipc::ensure_secure_socket_dir(to)?;
     let mut entries = std::fs::read_dir(from)?.collect::<std::io::Result<Vec<_>>>()?;
     let rank = |name: &str| match name {
@@ -551,8 +587,9 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
         let text = name.to_string_lossy();
         let kind = entry.file_type()?;
         let (source, target) = (entry.path(), to.join(&name));
-        // These describe a particular restore, never a later copy of the server.
-        if without(&text)
+        // The reports describe a particular restore, never a later copy of the server.
+        if omit == Some(source.as_path())
+            || without(&text)
             || (from.ends_with("broker")
                 && matches!(
                     &*text,
@@ -566,7 +603,7 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
             continue;
         }
         if kind.is_dir() {
-            copy(&source, &target, &|_| false)?;
+            copy(&source, &target, omit, &|_| false)?;
         } else if !kind.is_file()
             || ["-wal", "-shm", "-journal", ".init-lock"]
                 .iter()
@@ -591,7 +628,13 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
 /// One transaction's view of a database that may be in use.
 pub(super) fn copy_database(from: &Path, to: &Path) -> Result<()> {
     let failed = |error: rusqlite::Error| {
-        tracing::error!(%error, "a database could not be copied");
+        note!(
+            Error,
+            Step::Storage,
+            "a database could not be copied",
+            outcome = Outcome::Failed,
+            development_detail = rtk_env::log::causes(&error)
+        );
         Error::refused(Outcome::Failed, "database copy")
     };
     let path = to
@@ -673,7 +716,16 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
                     rtk_crypto::private_fs::sync_directory(&source.root)?;
                     Restored::Whole
                 } else if unused.try_exists()? {
-                    tracing::error!(?taking, "the backup cannot be marked as used");
+                    note!(
+                        Error,
+                        Step::Storage,
+                        "the backup cannot be marked as used",
+                        os_error = taking
+                            .as_ref()
+                            .err()
+                            .and_then(std::io::Error::raw_os_error)
+                            .unwrap_or_default()
+                    );
                     Restored::Unmarked
                 } else {
                     Restored::Copy
@@ -703,10 +755,11 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
 
 /// Copy a backup into `partial` and have its configuration name the directory it becomes.
 fn fill(source: &Layout, partial: &Path, layout: &Layout, witnessed: Option<&Path>) -> Result<()> {
-    copy_server(&source.root, partial, &[])?;
+    copy_server(&source.root, partial, &[], false)?;
     if let Some(witnessed) = witnessed {
-        copy(witnessed, &partial.join(WITNESSED), &|_| false)?;
+        copy(witnessed, &partial.join(WITNESSED), None, &|_| false)?;
     }
+    super::journals::follow_witnesses(&Layout::new(partial)?)?;
     let witnessing = partial.join("broker/witnessing.rce");
     if witnessing.try_exists()? {
         let mut value: rtk_broker::witnessing::JournalWitnessing =

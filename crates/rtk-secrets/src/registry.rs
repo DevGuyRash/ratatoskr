@@ -60,6 +60,10 @@ pub struct VersionRecord {
     pub active: bool,
     pub independent_replacement: bool,
 }
+fn n_try() -> u64 {
+    defaults::N_TRY
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LineageRegistry {
     fingerprints: BTreeMap<(Option<PrincipalId>, [u8; 32]), LineageId>,
@@ -72,6 +76,9 @@ pub struct LineageRegistry {
     epoch: Option<Epoch>,
     imports: u64,
     live_limit: u64,
+    /// The candidate comparisons that a lineage registered from now on allows in its lifetime.
+    #[serde(default = "n_try")]
+    n_try: u64,
     /// Handles this custodian created that were revoked or burned before it held them: their
     /// envelopes are never accepted here (§7.11 revoke and burn).
     #[serde(default)]
@@ -90,6 +97,7 @@ impl Default for LineageRegistry {
             epoch: None,
             imports: 0,
             live_limit: defaults::UNEVIDENCED_LIVE_VALUES_PER_SLOT,
+            n_try: n_try(),
             terminated: BTreeSet::new(),
         }
     }
@@ -163,6 +171,12 @@ impl LineageRegistry {
     pub fn version(&self, id: VersionId) -> Option<&VersionRecord> {
         self.versions.get(&id)
     }
+    /// Whether the issuer confirmed that a value `slot` had before is revoked.
+    pub fn issuer_confirmed(&self, slot: SecretHandleId) -> bool {
+        self.versions
+            .values()
+            .any(|v| v.slot == slot && v.death == Death::IssuerConfirmed)
+    }
     /// Receipt registers the actual value before a delivered envelope is usable.
     pub fn receipt_command(
         &self,
@@ -226,13 +240,32 @@ impl LineageRegistry {
         *self = next;
         Ok(lineage)
     }
-    pub fn set_import_limit(&mut self, n: u64) -> Result<()> {
-        Param::NImport.check(defaults::Value::Count(n))?;
-        if n > self.n_import {
-            return Err(Error::bound(Param::NImport));
+    /// Hold what is registered from now on to the deployment's bounds (§3.9). A lineage that allows more
+    /// candidate comparisons gets no more than these, and never more than it began with. The margin
+    /// decides how values are compared, so it stands from the first one on: another one is refused
+    /// where the register holds any.
+    pub fn hold_to(&mut self, bounds: &rtk_types::SecurityBounds) -> Result<()> {
+        let bounds = bounds.checked()?;
+        let margin = bounds.residual_security_margin();
+        if margin != self.margin && !(self.fingerprints.is_empty() && self.versions.is_empty()) {
+            return Err(Error::bound(Param::ResidualSecurityMargin));
         }
-        self.n_import = n;
+        self.margin = margin;
+        self.n_import = bounds.n_import();
+        self.n_try = bounds.n_try();
+        for ledger in self.ledgers.values_mut() {
+            ledger.set_candidate_limit(self.n_try.min(ledger.candidate_limit()))?;
+        }
         Ok(())
+    }
+    /// A ledger for `lineage` as this register makes one.
+    pub fn ledger(
+        &self,
+        lineage: LineageId,
+        entropy: u32,
+        q_l: Option<u32>,
+    ) -> Result<LeakageLedger> {
+        LeakageLedger::new(lineage, entropy, self.margin, q_l)?.with_candidate_limit(self.n_try)
     }
     pub fn registration_command(
         &self,
@@ -427,8 +460,7 @@ impl LineageRegistry {
             }
         }
         if fresh {
-            self.ledgers
-                .insert(lineage, LeakageLedger::new(lineage, h, self.margin, None)?);
+            self.ledgers.insert(lineage, self.ledger(lineage, h, None)?);
         } else {
             let ledger = self
                 .ledgers
@@ -598,6 +630,25 @@ impl LineageRegistry {
             r.active = false;
         }
         Ok(())
+    }
+    /// Whether an independent new value may join `slot`, asked before an issuer is: the creator saw
+    /// exactly this recovery sum, or the slot is below its limit of live values.
+    pub fn admits_replacement(
+        &self,
+        slot: SecretHandleId,
+        shown: Option<crate::registry::RecoveryDisclosure>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let recovery = self.recovery(slot, now);
+        match shown {
+            Some(shown) if shown != recovery.disclosure() => {
+                Err(rtk_types::Outcome::PolicyInputStale.into())
+            }
+            None if recovery.unevidenced_live_values as u64 >= self.live_limit => {
+                Err(Error::bound(Param::UnevidencedLiveValuesPerSlot))
+            }
+            _ => Ok(()),
+        }
     }
     pub fn recovery(&self, slot: SecretHandleId, now: Timestamp) -> Recovery {
         let mut terms: Vec<(VersionId, f64, Death)> = vec![];

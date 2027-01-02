@@ -1000,3 +1000,122 @@ async fn andon_controls_in_the_first_body_still_apply_in_sequence_order() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_copy_restrictions_reach_current_and_future_spaces() {
+    use common::consent::{as_it_reads, manifest, online, rule};
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentSubject, ControllerStatementBody};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 9181, PrincipalKind::Human).await;
+    let author = Member::enroll(&pki, 9182, PrincipalKind::Human).await;
+    introduce(&owner, &author).await;
+    let a = online(&broker, &owner).await;
+    let b = online(&broker, &author).await;
+    let create = async || {
+        let space = owner
+            .endpoint
+            .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+            .await
+            .unwrap();
+        join(&pki, &owner, &a, &author, space).await;
+        common::confirm_growth(&owner, space).await;
+        space
+    };
+    let first = create().await;
+    // A replacement, too, may add a private restriction. A peer must see it
+    // before the next narrowing and without seeing any contact rule.
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let mut replacement = manifest(&author).await;
+    replacement.base_version = Some(replacement.version);
+    replacement.version += 1;
+    let first_thread = author.endpoint.space_info(first).await.unwrap().main_thread;
+    let private = rtk_proto::ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Derivatives,
+        ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Thread(first, first_thread),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    replacement.rules.push(private.clone());
+    let replace = ControllerStatementBody::ConsentReplace(replacement);
+    common::consent::submits(&author, &b, common::consent::decided(&author, replace)).await;
+    eventually(&owner.endpoint, || async {
+        owner
+            .endpoint
+            .derivative_narrowing(first, author.principal)
+            .await
+            .unwrap()
+            .is_some_and(|p| p.statement.rules == [private.clone()])
+    })
+    .await;
+    let mut next = manifest(&author).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let deny = rule(
+        ConsentSubject::Anyone,
+        ConsentAction::Derivatives,
+        ConsentDecision::Deny,
+    );
+    next.rules.push(deny.clone());
+    let statement = as_it_reads(&author, ControllerStatementBody::ConsentNarrow(next));
+    author
+        .endpoint
+        .apply_controller_statement(statement)
+        .await
+        .unwrap();
+
+    for space in [first, create().await] {
+        let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = author
+            .endpoint
+            .send_text(space, thread, "private".into())
+            .await
+            .unwrap();
+        let seq = b.wait_accepted(id, WAIT).await.unwrap();
+        let source = author.endpoint.sent_ref(id).await.unwrap();
+        eventually(&owner.endpoint, || async {
+            owner.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let projection = owner
+            .endpoint
+            .derivative_narrowing(space, author.principal)
+            .await
+            .unwrap()
+            .expect("copy ban before content");
+        assert!(projection.statement.rules.contains(&deny));
+        assert!(
+            projection
+                .statement
+                .rules
+                .iter()
+                .all(|r| r.action() == ConsentAction::Derivatives)
+        );
+        let excerpt = rtk_proto::Excerpt::Text("private".into());
+        let mut reply = Compose::new(
+            space,
+            thread,
+            Payload::Text(rtk_proto::TextPayload {
+                text: "quoting".into(),
+                supersedes: None,
+            }),
+        );
+        reply.reply_to = Some(source);
+        reply.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        assert_eq!(
+            owner.endpoint.send(reply).await.unwrap_err().outcome(),
+            rtk_types::Outcome::DeclinedByRecipientPolicy
+        );
+    }
+    a.close().await;
+    b.close().await;
+}

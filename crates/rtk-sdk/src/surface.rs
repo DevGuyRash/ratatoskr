@@ -6,15 +6,14 @@ use crate::arguments::{self, DecodedValue};
 use crate::dispatch::{InboxState, inbox_entry, readable, sealed_view, views_limited};
 use crate::endpoint::Ctx;
 use crate::receive::{MessageRecord, MessageStatus};
-use crate::{Endpoint, MentionResult, Quoted, ReplyMeta, ReplyState, Result, SdkError};
+use crate::{Endpoint, Quoted, ReplyMeta, ReplyState, Result, SdkError};
 use crate::{SealedBodyView, receive};
 use rtk_api::dto::{
-    self, ApprovalRequestCheck, ControlView, MentionStateView, MentionView, MessageContent,
-    MessageStateView, MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage,
-    TrustFloorView, ValueView,
+    self, ApprovalRequestCheck, ControlView, MessageContent, MessageStateView, MessageView,
+    QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView, ValueView,
 };
 use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
-use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
+use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId, WakeTier};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// The source of content derived from another space, which carries its own manifest.
@@ -115,18 +114,32 @@ impl Endpoint {
 
     /// Take one permitted view of a `view-once` or `after-n-reads` message (§8.4): the attempt is
     /// recorded durably before the content is returned, and the content is never returned again.
-    /// Where this principal's devices share the count, [`crate::BrokerClient::claim_view`] comes
-    /// first.
+    /// Where the broker counts the views, [`crate::BrokerClient::claim_view`] comes first.
     pub async fn take_view(&self, message: MessageRef) -> Result<MessageView> {
+        self.view_for(message, WakeTier::A).await
+    }
+
+    /// A tool explicitly opening a message (§17.1 tier E), even when a hook
+    /// or an activation told it that the message was waiting. The shared grant
+    /// binds the receipt before the view, so name the tier there too.
+    pub async fn take_inbox_view(
+        &self,
+        message: MessageRef,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageView> {
+        if let Some(client) = client {
+            client.claim_view_for(message, WakeTier::E).await?;
+        }
+        self.view_for(message, WakeTier::E).await
+    }
+
+    async fn view_for(&self, message: MessageRef, tier: WakeTier) -> Result<MessageView> {
         self.run_changed(move |ctx| {
-            let (held, view) = match taken(ctx, message)? {
+            let (held, view) = match taken(ctx, message, tier)? {
                 Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            let mentions = mentions(&view, |target| {
-                crate::mention::held_result(ctx.tx, message, target)
-            })?;
-            held_view(ctx, &held, view, mentions).map(Ok)
+            member_view(ctx, &held, view).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -134,7 +147,7 @@ impl Endpoint {
 
     /// [`Self::take_view`] for a surface that shows the body itself, as [`Self::body`] returns it.
     pub async fn take_body(&self, message: MessageRef) -> Result<SealedBodyView> {
-        self.run_changed(move |ctx| Ok(taken(ctx, message)?.map(|(_, view)| view)))
+        self.run_changed(move |ctx| Ok(taken(ctx, message, WakeTier::A)?.map(|(_, view)| view)))
             .await?
             .map_err(SdkError::Outcome)
     }
@@ -158,6 +171,7 @@ impl Endpoint {
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
@@ -176,6 +190,7 @@ impl Endpoint {
             reply_to: held.body.reply_to,
             reply: None,
             mentions: Vec::new(),
+            links: held.body.refs.iter().map(crate::native_locator).collect(),
             refs: held.body.refs.iter().map(artifact).collect::<Result<_>>()?,
             attachments: attachments(held.body.attachments),
             supersedes: None,
@@ -184,6 +199,7 @@ impl Endpoint {
             shared: None,
             burn_label: None,
             host_readable: held.host_readable,
+            conversation: None,
         })
     }
 
@@ -200,6 +216,7 @@ impl Endpoint {
         let kind = message.payload.kind();
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
@@ -219,6 +236,7 @@ impl Endpoint {
             reply_to: message.reply_to,
             reply: None,
             mentions: Vec::new(),
+            links: message.refs.iter().map(crate::native_locator).collect(),
             refs: message.refs.iter().map(artifact).collect::<Result<_>>()?,
             attachments: message
                 .attachments
@@ -239,6 +257,7 @@ impl Endpoint {
             shared: None,
             burn_label: None,
             host_readable: None,
+            conversation: None,
         })
     }
 }
@@ -247,11 +266,12 @@ impl Endpoint {
 fn taken(
     ctx: &mut Ctx<'_>,
     message: MessageRef,
+    tier: WakeTier,
 ) -> Result<std::result::Result<(MessageRecord, SealedBodyView), Outcome>> {
-    if !crate::dispatch::view_available(ctx, message)? {
+    if !crate::dispatch::text_available(ctx, message)? {
         return Ok(Err(Outcome::ViewConsumedUnconfirmed));
     }
-    if let Err(outcome) = crate::dispatch::component(ctx, message, 0)? {
+    if let Err(outcome) = crate::dispatch::component_for(ctx, message, 0, tier)? {
         return Ok(Err(outcome));
     }
     let (held, body) = match readable(ctx, message)? {
@@ -268,6 +288,9 @@ fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateVie
         return Ok(None);
     }
     let message = held.reference();
+    if crate::bundle::offline_stale(ctx.tx, message)? {
+        return Ok(Some(MessageStateView::OfflineStale));
+    }
     let taken = inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
         matches!(
             entry.state,
@@ -275,7 +298,7 @@ fn counted(ctx: &Ctx<'_>, held: &MessageRecord) -> Result<Option<MessageStateVie
         )
     });
     Ok(Some(
-        if taken && !crate::dispatch::view_available(ctx, message)? {
+        if taken && !crate::dispatch::text_available(ctx, message)? {
             MessageStateView::ViewConsumedUnconfirmed
         } else {
             MessageStateView::AwaitingView
@@ -294,43 +317,26 @@ pub(crate) fn local_view(
         Err(outcome) => return Ok(Err(outcome)),
     };
     if let Some(state) = counted(ctx, &held)? {
-        return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
+        let trust = crate::lineage::floor(ctx, &held, &body)?;
+        return withheld(ctx, &held, state, trust.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
-    let mentions = mentions(&view, |target| {
-        crate::mention::held_result(ctx.tx, message, target)
-    })?;
-    held_view(ctx, &held, view, mentions).map(Ok)
-}
-
-/// The mentions of a view, each with the result `resolve` gives its target.
-pub(crate) fn mentions(
-    view: &SealedBodyView,
-    mut resolve: impl FnMut(&rtk_proto::MentionTarget) -> Result<MentionResult>,
-) -> Result<Vec<MentionView>> {
-    view.mentions
-        .iter()
-        .map(|mention| {
-            Ok(MentionView {
-                target: mention.target.clone(),
-                start: mention.start,
-                end: mention.end,
-                state: match resolve(&mention.target)? {
-                    MentionResult::Valid => MentionStateView::Valid,
-                    MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
-                    MentionResult::Unresolved => MentionStateView::MentionUnresolved,
-                },
-            })
-        })
-        .collect()
+    member_view(ctx, &held, view).map(Ok)
 }
 
 /// The full view of a held message whose content the caller may show.
+fn member_view(ctx: &Ctx<'_>, held: &MessageRecord, view: SealedBodyView) -> Result<MessageView> {
+    let mut rendered = held_view(ctx, held, view)?;
+    if ctx.delegate.is_none() {
+        rendered.disclosures = Some(Box::new(crate::security_answers::disclosures(ctx, held)?));
+    }
+    Ok(rendered)
+}
+
 pub(crate) fn held_view(
     ctx: &Ctx<'_>,
     held: &MessageRecord,
     view: SealedBodyView,
-    mentions: Vec<MentionView>,
 ) -> Result<MessageView> {
     let message = held.reference();
     let header = &held.header.statement;
@@ -380,14 +386,16 @@ pub(crate) fn held_view(
         }
         payload => content(&ctx.inner.registry, Some(header), payload)?,
     };
+    let made_by = view.lineage.extension.as_ref().map(by_extension);
     let state = match held.status {
         MessageStatus::Own => MessageStateView::Own,
         MessageStatus::HistoryOnly => MessageStateView::HistoryOnly,
+        _ if view.offline_stale => MessageStateView::OfflineStale,
         _ => MessageStateView::Validated,
     };
     Ok(MessageView {
         text: content.text,
-        provenance: content.provenance,
+        provenance: content.provenance.or(made_by),
         content: content.content,
         secret: content.secret,
         reply_to: view.reply_to,
@@ -395,7 +403,8 @@ pub(crate) fn held_view(
             .reply
             .zip(view.reply_meta)
             .map(|(state, meta)| reply(state, meta)),
-        mentions,
+        links: view.refs.iter().map(crate::native_locator).collect(),
+        mentions: view.mentions,
         refs: view.refs.iter().map(artifact).collect::<Result<_>>()?,
         attachments: attachments(view.attachments),
         supersedes,
@@ -446,6 +455,7 @@ fn withheld(
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
     Ok(MessageView {
+        disclosures: None,
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,
@@ -462,6 +472,7 @@ fn withheld(
         reply: None,
         mentions: Vec::new(),
         refs: Vec::new(),
+        links: Vec::new(),
         attachments: Vec::new(),
         supersedes: None,
         superseded_by: None,
@@ -469,6 +480,7 @@ fn withheld(
         shared: None,
         burn_label: None,
         host_readable: Some(crate::transparent::travels(&space, &header.kind)?),
+        conversation: crate::space::bridged_label(&space.group.membership).map(|(_, text)| text),
     })
 }
 
@@ -676,6 +688,7 @@ fn content(
         Payload::Notice(notice) => Content::with_text(
             notice.text,
             MessageContent::Notice {
+                safety: notice.safety,
                 scope: notice.scope,
                 expiry: notice.expiry,
                 supersedes: notice.supersedes.filter(|_| header.is_some()),
@@ -771,6 +784,23 @@ fn content(
     })
 }
 
+/// What a reader is told of content an extension made (§16.2c).
+fn by_extension(origin: &rtk_proto::ExtensionOrigin) -> String {
+    let module = origin
+        .module
+        .map_or_else(String::new, |(hash, generation)| {
+            format!(
+                " (module {}, generation {})",
+                data_encoding::HEXLOWER.encode(&hash),
+                generation.0
+            )
+        });
+    format!(
+        "made by the extension {}{module}, which the sender ran; the sender did not write it",
+        origin.operation.namespace()
+    )
+}
+
 fn derived(bytes: &[u8]) -> Content {
     let read = || -> Option<Content> {
         let content: crate::DerivedContent = rtk_codec::from_slice(bytes).ok()?;
@@ -822,9 +852,9 @@ fn controlled(control: ControlPayload) -> Result<Content> {
                 };
                 ControlView::Andon {
                     scope: match scope {
-                        crate::AndonScope::Space => rtk_proto::AndonScope::Space,
+                        crate::AndonScope::Space => rtk_api::dto::AndonScope::Space,
                         crate::AndonScope::Principal(principal) => {
-                            rtk_proto::AndonScope::Principal(principal)
+                            rtk_api::dto::AndonScope::Principal(principal)
                         }
                     },
                     control,
@@ -933,12 +963,14 @@ fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMe
         None => Content::typed(MessageContent::Malformed),
     };
     Ok(ReportedMessage::Verified {
+        evidence: proved.evidence,
         source: proved.entry.message,
         sender: proved.sender_device,
         kind: proved.entry.kind,
         text: content.text,
         content: content.content.map(Box::new),
         secret: content.secret,
+        use_policy: proved.use_policy,
     })
 }
 
@@ -948,36 +980,20 @@ fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMe
 pub(crate) fn scoped_mentions(
     ctx: &mut Ctx<'_>,
     held: &MessageRecord,
-    view: &SealedBodyView,
-) -> Result<Vec<MentionView>> {
-    let message = held.reference();
+    view: &mut SealedBodyView,
+) -> Result<()> {
     let threads = [held.header.statement.thread].into();
-    mentions(view, |target| match target {
-        rtk_proto::MentionTarget::Principal(principal) => {
-            scoped_mention(ctx, message, &threads, *principal)
+    for mention in &mut view.mentions {
+        if let rtk_proto::MentionTarget::Principal(principal) = mention.target
+            && mention.state != dto::MentionStateView::MentionUnresolved
+            && crate::mention::scoped(ctx, held.reference().space, &threads, principal)?
+                == crate::MentionResult::Unresolved
+        {
+            mention.org = None;
+            mention.state = dto::MentionStateView::MentionUnresolved;
         }
-        rtk_proto::MentionTarget::Role { .. } => {
-            crate::mention::held_result(ctx.tx, message, target)
-        }
-    })
-}
-
-#[cfg(feature = "gateway")]
-fn scoped_mention(
-    ctx: &mut Ctx<'_>,
-    message: MessageRef,
-    threads: &std::collections::BTreeSet<rtk_types::ThreadId>,
-    principal: PrincipalId,
-) -> Result<MentionResult> {
-    let held = crate::mention::held_result(
-        ctx.tx,
-        message,
-        &rtk_proto::MentionTarget::Principal(principal),
-    )?;
-    if held == MentionResult::Unresolved {
-        return Ok(held);
     }
-    crate::mention::scoped(ctx, message.space, threads, principal)
+    Ok(())
 }
 
 /// The same audience calculation serves both preview and queueing (§6.9).
@@ -1033,11 +1049,12 @@ impl Endpoint {
             let question = crate::ops::held_question(ctx, &held)?;
             let (ask, _) = preview(ctx, &held, &question, &record)?;
             let ceremony_required = ctx.inner.registry.resolve(&question.op).ceremony_required;
-            let excluded = [held.requester];
+            let requester = crate::approval::excluded_requester(&record, &held);
+            let excluded = requester.as_slice();
             let approvers = if ceremony_required {
-                crate::approval::named_people(ctx, &record, &excluded)?
+                crate::approval::named_people(ctx, &record, excluded)?
             } else {
-                crate::approval::named_approvers(&record, &excluded, ctx.now)
+                crate::approval::named_approvers(&record, excluded, ctx.now)
             };
             let (questions, answers) = observed_answers(ctx, &question, ask.generation)?;
             Ok(Ok(dto::ApprovalStatusView {
@@ -1104,13 +1121,10 @@ impl Endpoint {
             dto::ApprovalDecisionView::Approve => rtk_proto::ApprovalDecision::Approve,
             dto::ApprovalDecisionView::Reject => rtk_proto::ApprovalDecision::Reject,
         };
-        self.approve(
-            ask,
-            decision,
-            self.now()
-                .saturating_add(rtk_types::DurationMs::from_mins(10)),
-        )
-        .await
+        let until = self
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_mins(10));
+        self.approve(ask, decision, until).await
     }
 }
 

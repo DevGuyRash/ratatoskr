@@ -646,6 +646,42 @@ async fn a_faster_resume_does_not_shorten_an_overloaded_cursor_read() {
     client.close().await;
 }
 
+/// Count requests at the broker before a refusal can trigger individual retries.
+/// Reconnecting with one more space must leave the first full group intact in size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn initial_resume_splits_only_beyond_1024_spaces() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 7613, PrincipalKind::Human).await;
+    let mut spaces = BTreeSet::new();
+    for sizes in [&[1024][..], &[1024, 1][..]] {
+        while spaces.len() < sizes.iter().sum::<usize>() {
+            let space = member
+                .endpoint
+                .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+                .await
+                .unwrap();
+            assert!(spaces.insert(space));
+        }
+        let mut attempts = broker.overload_resume(DurationMs::from_millis(60_000));
+        let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let mut remaining = spaces.clone();
+        for &size in sizes {
+            let (_, group) = tokio::time::timeout(WAIT, attempts.recv())
+                .await
+                .expect("initial resume")
+                .unwrap();
+            assert_eq!(group.cursors.len(), size);
+            for cursor in group.cursors {
+                assert!(remaining.remove(&cursor.space));
+            }
+        }
+        assert!(remaining.is_empty());
+        client.close().await;
+    }
+}
+
 /// A refused read can be retried independently, but it cannot carry an
 /// early subscription past the delay on the original group (§15.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1341,6 +1377,20 @@ async fn another_notice_in_the_place_of_the_last_one_stops_only_that_space() {
     w.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unchanged_tail_does_not_hide_an_earlier_replacement() {
+    let mut w = TwoSpaces::new(7595).await;
+    let space = w.spaces[0];
+    let earlier = w.notices(settled(1)).await;
+    w.notices(settled(2)).await;
+    w.stop().await;
+    let replacement = w.broker.notice_at(space, earlier, settled(3), None);
+    w.broker.tell_instead(space, earlier, Some(replacement));
+    w.start();
+    w.only_the_first_stops().await;
+    w.stop().await;
+}
+
 /// PRD §7.7, §18.5: the broker comes back with the same item at the same position and another time
 /// for it. Members judge by that time, so it is another history, whether or not a loss was found.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1515,6 +1565,7 @@ async fn silent_report_reads_release_the_window_for_another_space() {
     assert!(broker.kept_reads(space).is_empty());
     broker.lose_reports(space, 7);
     broker.keep_denial(rtk_proto::Denial {
+        sealed_rule: None,
         message,
         outcome: Outcome::PolicyDenied,
     });
@@ -1587,4 +1638,90 @@ async fn a_silent_subscription_and_receipt_recover_on_the_same_session() {
     assert_eq!(*b.status().borrow(), session);
     a.close().await;
     b.close().await;
+}
+
+/// §15.1. Fill only the endpoint's pool after a real broker has answered hello.
+/// No proof may escape on the I/O task while the compute queue is full.
+#[tokio::test]
+async fn a_challenge_cannot_bypass_compute_backpressure() {
+    use rtk_proto::{Frame, FrameTransport, MemoryTransport, TransportError};
+    use std::num::NonZeroUsize;
+    use tokio::sync::oneshot;
+
+    struct Dial<C>(
+        C,
+        Arc<rtk_crypto::ComputePool>,
+        Option<oneshot::Sender<bool>>,
+    );
+    struct Probe {
+        wire: MemoryTransport,
+        pool: Arc<rtk_crypto::ComputePool>,
+        report: Option<oneshot::Sender<bool>>,
+        hold: Option<std::sync::mpsc::SyncSender<()>>,
+    }
+    impl<C: Connector<Transport = MemoryTransport>> Connector for Dial<C> {
+        type Transport = Probe;
+        async fn connect(&mut self) -> rtk_sdk::Result<(Probe, Option<[u8; 32]>)> {
+            let (wire, exporter) = self.0.connect().await?;
+            Ok((
+                Probe {
+                    wire,
+                    pool: self.1.clone(),
+                    report: self.2.take(),
+                    hold: None,
+                },
+                exporter,
+            ))
+        }
+    }
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            if let Some(report) = self.report.take() {
+                let _ = report.send(self.hold.is_some());
+            }
+        }
+    }
+    impl FrameTransport for Probe {
+        fn max_frame_len(&self) -> usize {
+            self.wire.max_frame_len()
+        }
+        async fn send(&mut self, frame: Frame) -> Result<(), TransportError> {
+            if self.hold.is_some() {
+                let _ = self.report.take().unwrap().send(false);
+                return Err(TransportError::Closed);
+            }
+            self.wire.send(frame).await
+        }
+        async fn recv(&mut self) -> Result<Frame, TransportError> {
+            let frame = self.wire.recv().await?;
+            if self.report.is_some() {
+                let (hold, release) = std::sync::mpsc::sync_channel(1);
+                let (started, ready) = oneshot::channel();
+                self.hold = Some(hold);
+                let _worker = self
+                    .pool
+                    .submit(move || {
+                        let _ = started.send(());
+                        let _ = release.recv_timeout(WAIT);
+                    })
+                    .unwrap();
+                ready.await.unwrap();
+                while self.pool.submit(|| ()).is_ok() {}
+            }
+            Ok(frame)
+        }
+    }
+    let mut pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    pki.pool = Arc::new(
+        rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(32).unwrap()).unwrap(),
+    );
+    let member = Member::enroll(&pki, 9185, PrincipalKind::Human).await;
+    let (report, observed) = oneshot::channel();
+    let dial = Dial(broker.connector(), pki.pool.clone(), Some(report));
+    let client = BrokerClient::start(member.endpoint.clone(), dial);
+    let withheld = tokio::time::timeout(WAIT, observed).await.unwrap().unwrap();
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    assert!(withheld);
 }

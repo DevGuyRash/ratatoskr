@@ -11,6 +11,7 @@ use rtk_custodian::{
     CellKind,
     protocol::{GateAnswer, GateCall, UseAnswer},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{UseEffect, UseRequest, UseResult};
 use rtk_secrets::{
     budget::BudgetMode,
@@ -85,12 +86,37 @@ impl Endpoint {
         let outside = || Outcome::SecretUseDenied {
             reason: Some(SecretUseDeniedReason::OutsideAdapter),
         };
-        let clause = delivery
+        let denied = async || {
+            if let Err(failure) = bound::record_denial(
+                self,
+                gate,
+                (delivery.space(), handle),
+                &input.use_name,
+                input.request,
+                Some(delegate),
+            )
+            .await
+            {
+                note!(
+                    Error,
+                    Step::Gateway,
+                    "a refused gateway use is missing from the record",
+                    space = delivery.space(),
+                    handle,
+                    request = input.request,
+                    outcome = failure.outcome()
+                );
+            }
+        };
+        let Some(clause) = delivery
             .policy
             .uses
             .iter()
             .find(|c| c.name == input.use_name)
-            .ok_or_else(outside)?;
+        else {
+            denied().await;
+            return Err(outside().into());
+        };
         let UseForm::Bound {
             adapter, operation, ..
         } = &clause.form
@@ -109,24 +135,32 @@ impl Endpoint {
         if bound::charges(manifest) {
             return Err(Outcome::BudgetDenied.into());
         }
-        let mut params =
-            rtk_custodian::adapter::typed_parameters(args.parameters).map_err(domain)?;
+        let mut params = match rtk_custodian::adapter::typed_parameters(args.parameters) {
+            Err(error) if matches!(error.outcome, Outcome::SecretUseDenied { .. }) => {
+                denied().await;
+                return Err(domain(error));
+            }
+            result => result.map_err(domain)?,
+        };
         let content = args
             .content_base64
             .map(|text| data_encoding::BASE64.decode(text.as_bytes()))
             .transpose()
             .map_err(|_| Outcome::Malformed)?;
-        if manifest.content_max.is_some() != content.is_some() {
+        bound::sign_content(&mut params, content.as_deref());
+        if manifest.content_max.is_some() != content.is_some()
+            || clause.validate_before_reservation(&params).is_err()
+        {
+            denied().await;
             return Err(outside().into());
         }
-        bound::sign_content(&mut params, content.as_deref());
         let arguments = rtk_codec::to_vec(&(handle, &input.use_name, &params))?;
         let deadline = input.deadline.min(gift.expires).min(scope.expires);
         let grant = delivery
             .grants
             .iter()
             .find(|grant| grant.grant.statement.use_name == clause.name);
-        if bound::needs_grant(clause, grant) {
+        if bound::needs_grant(&delivery.policy, clause, grant) {
             return Err(Outcome::SecretUseDenied { reason: None }.into());
         }
         self.require_secret_enforcement(space).await?;
@@ -224,7 +258,10 @@ impl Endpoint {
                     .and_then(|a| a.last().copied()),
             )
         } else {
-            let answer = system.perform(UseEffect::Internal).await?;
+            let answer = system
+                .perform(UseEffect::Internal)
+                .await
+                .map_err(|error| system.stopped(error))?;
             match answer.result {
                 UseResult::Done { output, .. } => (output.to_vec(), None),
                 UseResult::Refused(outcome) => return Err(outcome.into()),
@@ -249,11 +286,21 @@ impl Endpoint {
 impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
         let gift = self.delivery.gift;
+        super::tell_of_restore(self.endpoint, self.gate).await?;
         super::carry_standing(self.endpoint, self.gate, gift).await?;
-        super::carry_feed(self.gate, gift.handle, |query| {
-            self.broker.custodian_feed(query)
-        })
-        .await?;
+        let carry = || {
+            super::carry_feed(self.gate, gift.handle, |query| {
+                self.broker.custodian_feed(query)
+            })
+        };
+        if let Err(error) = carry().await {
+            if !super::may_have_moved(&error)
+                || !super::follow_space(self.endpoint, self.gate, gift.space).await?
+            {
+                return Err(error);
+            }
+            carry().await?;
+        }
         let now = self.endpoint.now();
         if self.deadline <= now {
             return Err(Outcome::TimedOut.into());
@@ -279,6 +326,10 @@ impl<G: Gate + Send> Use<'_, G> {
         let answer = self.invoke(effect, &key, attestation).await;
         let _ = self.gate.ask(GateCall::DestroyCell { cell }).await;
         let answer = answer?;
+        if answer.before_call {
+            // The custodian began nothing, whatever becomes of its record of the refusal.
+            self.attempted.store(false, Ordering::Release);
+        }
         if let Some(ledger) = &answer.ledger {
             let id = queue_ledger(self.endpoint, self.delivery.space(), ledger)
                 .await
@@ -329,6 +380,7 @@ impl<G: Gate + Send> Use<'_, G> {
             &issuer,
             key.verifying_key().to_bytes(),
             self.endpoint.now(),
+            self.endpoint.security_bounds().await?.longest_token(true),
         )?;
         let grant = self
             .delivery
@@ -336,6 +388,7 @@ impl<G: Gate + Send> Use<'_, G> {
             .iter()
             .find(|g| g.grant.statement.use_name == self.name)
             .cloned();
+        let attempt = self.endpoint.attempt_proof(&request).await?;
         let call = bound::signed_call(
             key,
             request,
@@ -345,6 +398,7 @@ impl<G: Gate + Send> Use<'_, G> {
             grant,
             token,
             self.content.clone(),
+            attempt,
         )?;
         if self.delivery.policy.budget.mode == BudgetMode::Sequenced {
             let answer = self
@@ -375,8 +429,24 @@ impl<G: Gate + Send> Use<'_, G> {
         match self.gate.ask(GateCall::Use(Box::new(call))).await {
             Ok(GateAnswer::Use(answer)) => Ok(answer),
             Ok(GateAnswer::Refused(outcome)) => Err(outcome.into()),
+            Err(error) if error.outcome() == Outcome::Overloaded => {
+                // No place in the queue to the custodian: the call never left this process.
+                self.attempted.store(false, Ordering::Release);
+                Err(error)
+            }
             _ => Err(unknown()),
         }
+    }
+
+    /// Why a use did not happen. A step before it may have ended unknown, such as the registration
+    /// of its cell. The use itself then certainly did not begin (P8).
+    fn stopped(&self, error: SdkError) -> SdkError {
+        if !self.attempted.load(Ordering::Acquire)
+            && matches!(error.outcome(), Outcome::OutcomeUnknown { .. })
+        {
+            return Outcome::TargetUnavailable.into();
+        }
+        error
     }
 }
 
@@ -389,6 +459,10 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
     }
     fn private(&self) -> bool {
         true
+    }
+    async fn uses(&self, _: Option<rtk_proto::LedgerId>, _: &str, _: &[u8]) -> Option<[u8; 32]> {
+        let parameters = rtk_codec::from_slice(&self.parameters).ok()?;
+        bound::uses(self.delivery.gift.handle, &self.name, &parameters)
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if op != "secret.use" || args != self.arguments || permit.request != self.request {
@@ -416,7 +490,7 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
                 }
                 UseResult::Refused(outcome) => outcome,
             },
-            Err(error) => error.outcome(),
+            Err(error) => self.stopped(error).outcome(),
         };
         match outcome {
             Outcome::OutcomeUnknown { .. } => CallResult::Ambiguous(response(Vec::new())),

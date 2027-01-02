@@ -7,6 +7,7 @@ mod bridge;
 mod controllers;
 mod exports;
 mod external_binding;
+pub(crate) mod files;
 mod links;
 mod membership;
 mod mls;
@@ -48,6 +49,7 @@ pub(crate) fn label_input(now: Timestamp) -> LabelInputs {
         member_embedded_sequencer: false,
         operator: OperatorStatementEffects::default(),
         violated_bounds: Default::default(),
+        profile: Default::default(),
     }
 }
 
@@ -95,7 +97,18 @@ fn refused<T, E: HasOutcome>(result: Result<T, E>, outcome: Outcome) -> bool {
     result.is_err_and(|e| e.outcome() == outcome)
 }
 
-pub(crate) fn run(seed: u64) -> Result<Results, Error> {
+/// The scenarios that the links, offline, recovery and webhook parts add checks to. These drive
+/// real services over loopback sockets, outside the deterministic domain (§15.4).
+pub(crate) fn served(id: &str) -> bool {
+    [
+        "H-ADV-4", "H-APR-4", "H-EFF-6", "H-LNK-1", "H-LNK-2", "H-LNK-3", "H-LNK-5", "H-LNK-6",
+        "H-LNK-7", "H-LNK-9", "H-OFF-1", "H-OFF-2", "H-OFF-4", "H-RACE-6", "H-RCH-1", "H-REST-1",
+        "H-REST-6", "H-REST-7", "H-RPL-15", "H-SEC-11",
+    ]
+    .contains(&id)
+}
+
+pub(crate) fn run(seed: u64, services: bool) -> Result<Results, Error> {
     let mut results = Results::new();
     let now = Timestamp::from_millis(1000 + seed % 1000);
     let mut rng = SeededRng::from_u64(seed);
@@ -310,6 +323,10 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             ),
         ],
     );
+    results
+        .entry("H-EFF-2")
+        .or_default()
+        .extend(files::file_scenario_on(seed, crate::canonical::sqlite()?)?);
     // Label inputs are the authenticated facts a driver must supply, not mocked decisions.
     let mut labels = label_input(now);
     let strong =
@@ -404,6 +421,9 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
         interrupt: false,
         multicast: false,
         targets: rtk_wake::WakeTargetScope::Any,
+        sender_limit: None,
+        sender_duration: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     };
@@ -537,6 +557,11 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
     approvals::run(&mut results, &mut rng, now)?;
     access::run(&mut results, &mut rng, now)?;
     surfaces::run(&mut results, &mut rng)?;
+    external_binding::run(&mut results, &mut rng)?;
+    // Last, so that leaving them out changes no draw of the parts above.
+    if !services {
+        return Ok(results);
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -572,7 +597,6 @@ pub(crate) fn run(seed: u64) -> Result<Results, Error> {
             recovery::storage(&mut results).await?;
             webhooks::run(&mut results, &mut rng, &device_key, now, &pool).await
         })?;
-    external_binding::run(&mut results, &mut rng)?;
     Ok(results)
 }
 

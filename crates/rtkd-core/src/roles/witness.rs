@@ -22,13 +22,14 @@ use std::{
     path::Path as FsPath,
     sync::{Arc, Mutex},
 };
-use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 const MAX_REGISTRATIONS: usize = 65_536;
 const SEED_KEY: &str = "rtkd.witness.c2sp-seed";
 const DECLARATION_KEY: &str = "rtkd.witness.declaration";
+const OPERATOR_KEY: &str = "rtkd.witness.operator";
+const STOPPED: &str = "stopped.json";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +180,105 @@ pub fn configure_witness(
     Ok(record)
 }
 
+/// A witness operator's statement and the key it is signed with (§25 A2).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WitnessStatement {
+    pub operator_statement: rtk_kt::SignedOperatorStatement,
+    pub operator_key: rtk_crypto::VerifyingKey,
+}
+
+/// Sign `statement` with this operator's own key, made on first use. It has to be about the
+/// witness configured in `state`.
+pub fn witness_statement(
+    state: &FsPath,
+    statement: rtk_kt::OperatorStatement,
+) -> Result<WitnessStatement> {
+    let directory = state.join("witness");
+    let configuration: WitnessConfiguration =
+        rtk_codec::from_slice(&std::fs::read(directory.join("configuration.rce"))?)
+            .map_err(|_| Error::malformed("witness configuration"))?;
+    if statement.operator != configuration.record.declared_operator
+        || statement.independence != configuration.record.independence
+        || !statement.roles.contains(&rtk_kt::OperatorRole::KtWitness)
+    {
+        return Err(Error::denied(
+            "the statement does not repeat the operator and independence of the declaration, or lacks the role `kt-witness`",
+        ));
+    }
+    let keys = crate::custody::key_store(&directory)?;
+    let key = match keys.signing_key(OPERATOR_KEY).map_err(domain)? {
+        Some(key) => key,
+        None => {
+            let key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Broker);
+            keys.put_signing_key(OPERATOR_KEY, &key).map_err(domain)?;
+            key
+        }
+    };
+    Ok(WitnessStatement {
+        operator_key: key.verifying_key(),
+        operator_statement: rtk_kt::sign_operator_statement(statement, &key).map_err(domain)?,
+    })
+}
+
+/// Why a witness signs nothing for a log any more. Everybody can read it at `policy`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoppedLog {
+    pub reason: String,
+    pub since: rtk_types::Timestamp,
+}
+
+/// Stop signing for the log `origin`, or resume when `reason` is absent. A running witness follows
+/// at its next request. The other logs go on (§7.6, §25 A2).
+pub fn stop_witnessing(
+    state: &FsPath,
+    origin: &str,
+    reason: Option<String>,
+    now: rtk_types::Timestamp,
+) -> Result<()> {
+    rtk_kt::LogHead::empty(origin).map_err(domain)?;
+    let directory = state.join("witness");
+    if !directory.join("configuration.rce").is_file() {
+        return Err(Error::refused(Outcome::NotFound, "a configured witness"));
+    }
+    let mut stopped = stopped(&directory)?;
+    match reason {
+        Some(reason) => {
+            if reason.trim().is_empty()
+                || reason.len() > 512
+                || reason.chars().any(char::is_control)
+            {
+                return Err(Error::malformed(
+                    "the reason is published: 1 to 512 characters",
+                ));
+            }
+            stopped.insert(origin.to_owned(), StoppedLog { reason, since: now });
+        }
+        None => {
+            stopped
+                .remove(origin)
+                .ok_or_else(|| Error::refused(Outcome::NotFound, "a stopped log of this name"))?;
+        }
+    }
+    let bytes = serde_json::to_vec(&stopped).map_err(|_| Error::malformed("stopped logs"))?;
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(directory.join(STOPPED)).map_err(|e| e.error)?;
+    rtk_crypto::private_fs::sync_directory(&directory)?;
+    Ok(())
+}
+
+fn stopped(directory: &FsPath) -> Result<BTreeMap<String, StoppedLog>> {
+    match std::fs::read(directory.join(STOPPED)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| Error::refused(Outcome::Failed, "the list of stopped witness logs")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Provision the encrypted witness key and return only its public C2SP key for the operator's
 /// signed WitnessRecord. The key namespace is disjoint from endpoint/custodian key namespaces.
 pub async fn witness_public_key(state: &FsPath, name: &str) -> Result<TransparencyPublicKey> {
@@ -194,10 +294,19 @@ pub async fn witness_public_key(state: &FsPath, name: &str) -> Result<Transparen
 }
 
 struct WitnessState {
+    directory: std::path::PathBuf,
     witness: Witness<SqliteStore>,
     registry: EndpointStore,
     registrations: BTreeMap<String, TransparencyPublicKey>,
     _keys: Arc<FileKeyStore>,
+}
+impl WitnessState {
+    /// Follow what the operator stopped or resumed. An unreadable list signs nothing.
+    fn follow_stops(&mut self) -> Result<BTreeMap<String, StoppedLog>> {
+        let stopped = stopped(&self.directory)?;
+        self.witness.set_stopped(stopped.keys().cloned().collect());
+        Ok(stopped)
+    }
 }
 #[derive(Clone)]
 struct Shared {
@@ -223,6 +332,7 @@ impl Shared {
                         "witness stopped",
                     ));
                 }
+                state.follow_stops()?;
                 Ok(state.witness.add_checkpoint(&request, now))
             })
             .map_err(domain)?
@@ -239,6 +349,7 @@ impl Shared {
             if state.registrations.len() >= MAX_REGISTRATIONS && !state.registrations.contains_key(&registration.origin) {
                 return Err(Error::refused(Outcome::Overloaded, "witness registration registry"));
             }
+            state.follow_stops()?;
             state.witness.register_deployment(&registration.origin, registration.key.clone(), now).map_err(domain)?;
             let encoded = rtk_codec::to_vec(&registration.key).map_err(domain)?;
             if let Err(error) = state.registry.with_txn(|tx| {
@@ -252,6 +363,19 @@ impl Shared {
             state.registrations.insert(registration.origin, registration.key);
             Ok(())
         }).map_err(domain)?.await.map_err(domain)?
+    }
+    async fn stopped(&self) -> Result<BTreeMap<String, StoppedLog>> {
+        let state = self.state.clone();
+        self.pool
+            .submit(move || {
+                state
+                    .lock()
+                    .map_err(|_| Error::refused(Outcome::Failed, "witness state lock"))?
+                    .follow_stops()
+            })
+            .map_err(domain)?
+            .await
+            .map_err(domain)?
     }
     async fn latest(&self, hash: Vec<u8>) -> Result<Vec<u8>> {
         let state = self.state.clone();
@@ -295,6 +419,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
     let setup_directory = directory.clone();
     let (configuration, state, tls, prefix) = pool
         .submit(move || -> Result<_> {
+            rtk_env::failpoint!("witness.before_configuration").map_err(domain)?;
             let path = setup_directory.join("configuration.rce");
             let metadata = std::fs::symlink_metadata(&path)?;
             if !metadata.is_file() || metadata.len() > 256 * 1024 {
@@ -423,6 +548,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
             Ok((
                 configuration,
                 WitnessState {
+                    directory: setup_directory.clone(),
                     witness,
                     registry,
                     registrations,
@@ -436,7 +562,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
         .await
         .map_err(domain)??;
     let tls = rtk_net::tls::server_config(&tls, None, clock.clone()).map_err(domain)?;
-    let listener = TcpListener::bind(configuration.listen).await?;
+    let listener = rtk_ipc::listen(configuration.listen).await?;
     let shared = Shared {
         state: Arc::new(Mutex::new(state)),
         pool,
@@ -478,10 +604,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
 }
 
 fn response(status: http::StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
-    let mut response =
-        (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response();
-    rtk_net::tls::insert_hsts(response.headers_mut());
-    response
+    (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response()
 }
 async fn add_checkpoint(
     State(shared): State<Shared>,
@@ -536,10 +659,91 @@ async fn latest(State(shared): State<Shared>, Path(origin): Path<String>) -> Res
         Err(_) => http::StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
-async fn policy() -> Response {
-    let policy = serde_json::json!({"registrations_per_day":UniformWitnessPolicy::default().registrations_per_day,"checkpoints_per_log_per_minute":UniformWitnessPolicy::default().checkpoints_per_log_per_minute,"retained_registrations":MAX_REGISTRATIONS,"refusal_policy":"malformed, unknown origin, log-key change, rate limit, capacity, inconsistency or unavailable durable storage"});
+async fn policy(State(shared): State<Shared>) -> Response {
+    let Ok(stopped) = shared.stopped().await else {
+        return http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // By the hash that `checkpoint` uses. The name of a private server is not this witness's to
+    // tell, and whoever watches that log knows it.
+    let stopped: Vec<_> = stopped
+        .into_iter()
+        .map(|(origin, stop)| {
+            serde_json::json!({
+                "log_sha256": data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())),
+                "reason": stop.reason,
+                "since": stop.since,
+            })
+        })
+        .collect();
+    let limits = UniformWitnessPolicy::default();
+    let policy = serde_json::json!({
+        "registrations_per_day": limits.registrations_per_day,
+        "checkpoints_per_log_per_minute": limits.checkpoints_per_log_per_minute,
+        "retained_registrations": MAX_REGISTRATIONS,
+        "refusal_policy": "malformed, unknown origin, log-key change, rate limit, capacity, inconsistency, unavailable durable storage or stopped by the operator for a published reason",
+        "stopped_logs": stopped,
+    });
     match serde_json::to_vec(&policy) {
         Ok(bytes) => response(http::StatusCode::OK, "application/json", bytes),
         Err(_) => http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+/// Change all registrations made under the outgoing key together. The
+/// witness's heads and consistency checks stay in place (§7.6).
+pub(crate) fn follow_server_keys(state: &FsPath, change: &rtk_broker::KeyChange) -> Result<()> {
+    let directory = state.join("witness");
+    let path = directory.join("configuration.rce");
+    if std::fs::symlink_metadata(&path)?.len() > 256 * 1024 {
+        return Err(Error::malformed("witness configuration file"));
+    }
+    let mut config: WitnessConfiguration =
+        rtk_codec::from_slice(&std::fs::read(path)?).map_err(domain)?;
+    config.record.verify_declaration().map_err(domain)?;
+    let (_hold, key) = signer(&directory, &config.record.name)?;
+    if key.public_key() != config.record.public_key || change.log.name() != rtk_broker::KT_KEY_NAME
+    {
+        return Err(Error::denied("witness or broker log key mismatch"));
+    }
+    let old = rtk_codec::to_vec(&change.previous_log).map_err(domain)?;
+    let new = rtk_codec::to_vec(&change.log).map_err(domain)?;
+    let registry = EndpointStore::open(directory.join("registrations.db")).map_err(domain)?;
+    let initial = config.initial_log.key == change.previous_log;
+    registry
+        .with_txn(|tx| {
+            tx.execute(
+                "UPDATE endpoint_kv SET value=?1 WHERE value=?2",
+                [new.as_slice(), old.as_slice()],
+            )
+            .map_err(sql)?;
+            let matched: bool = if initial {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM endpoint_kv WHERE key=?1 AND value=?2)",
+                    [config.initial_log.origin.as_bytes(), new.as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            } else {
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM endpoint_kv WHERE value=?1)",
+                    [new.as_slice()],
+                    |row| row.get(0),
+                )
+                .map_err(sql)
+            }?;
+            if !matched {
+                return Err(StoreError::Refused(Outcome::PolicyDenied));
+            }
+            Ok(())
+        })
+        .map_err(domain)?;
+    if initial {
+        config.initial_log.key = change.log.clone();
+        crate::connection::replace(
+            &directory,
+            "configuration.rce",
+            &rtk_codec::to_vec(&config).map_err(domain)?,
+        )?;
+    }
+    Ok(())
 }

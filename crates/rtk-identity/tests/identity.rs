@@ -83,6 +83,7 @@ fn device_set_requires_an_enrolled_admitter_and_records_the_signer() {
     );
 
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second_id,
         removed_at: Timestamp::from_millis(3),
@@ -129,6 +130,7 @@ fn recorded_device_certificate_remains_valid_after_its_admitter_is_removed() {
     )
     .unwrap();
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: first_id,
         removed_at: Timestamp::from_millis(3),
@@ -661,6 +663,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     };
     let offer = Signed::sign(
         LinkOffer {
+            client_class: ClientClass::Native,
             invitation: invitation.digest().unwrap(),
             device: new_device,
             device_key: new_key.verifying_key(),
@@ -671,6 +674,24 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
     .unwrap();
     verify_link_offer(&invitation, &offer, Timestamp::from_millis(1)).unwrap();
     assert!(verify_link_offer(&invitation, &offer, Timestamp::from_millis(3)).is_err());
+    let mut browser = offer.statement.clone();
+    browser.client_class = ClientClass::HostTrusting;
+    assert_ne!(
+        link_comparison(&invitation, &browser),
+        link_comparison(&invitation, &offer.statement)
+    );
+    let browser = Signed::sign(browser, &new_key).unwrap();
+    verify_link_offer(&invitation, &browser, Timestamp::from_millis(1)).unwrap();
+    assert!(
+        device_set
+            .admit_certificate(
+                issued.clone(),
+                &approving_key.verifying_key(),
+                &DeviceProof::link(&invitation, &browser),
+                Timestamp::from_millis(3)
+            )
+            .is_err()
+    );
     let evidence = DeviceProof::link(&invitation, &offer);
     let mut other = invitation.clone();
     other.nonce[0] += 1;
@@ -723,7 +744,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         confirmed.confirmation = Signed::sign(
             CeremonyConfirmation {
                 device,
-                channel,
+                channel: channel.clone(),
                 ..confirmation.statement.clone()
             },
             key,
@@ -850,6 +871,7 @@ fn one_key_controller_changes_use_sequencing_time_and_never_trust_signed_time() 
     let stranger = SigningKey::generate(&mut rng, KeyClass::Device);
     let stranger_veto = Signed::sign(
         DeviceControllerVeto {
+            signer: stranger.verifying_key(),
             principal,
             change: statement.digest().unwrap(),
         },
@@ -1335,6 +1357,28 @@ fn a_root_rotates_with_the_old_root_and_the_threshold_of_pinned_signers() {
     };
     set(&org.pinned()).unwrap();
     set(&root).unwrap();
+    for since in [9, 10, 11] {
+        let declaration = OrgRootStatement::Compromise(
+            Signed::sign(
+                RootCompromiseStatement {
+                    org: org.id,
+                    root: org.root.verifying_key(),
+                    compromised_since: Timestamp::from_millis(since),
+                },
+                &org.root,
+            )
+            .unwrap(),
+        );
+        let now = Timestamp::from_millis(12);
+        let mut returning = org.pinned();
+        returning.apply(&declaration, now).unwrap();
+        assert_eq!(returning.apply(&statement, now).is_ok(), since > 10);
+        assert_eq!(returning.is_compromised(), since <= 10);
+        let mut current = org.pinned();
+        current.apply(&statement, now).unwrap();
+        assert!(current.apply(&declaration, now).is_err());
+        assert_eq!(current, root);
+    }
     // Relayed again it changes nothing.
     assert!(!root.apply(&statement, Timestamp::from_millis(12)).unwrap());
     // A client that was offline until the new certificate lapsed still follows the root.
@@ -1502,6 +1546,10 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
+        recovery_receipts: Vec::new(),
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,
@@ -1510,6 +1558,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         org,
         handle: None,
         controller_set: None,
+        objection_windows: Default::default(),
         issued_at: Timestamp::from_millis(1),
         expiry: Timestamp::from_millis(1000),
     };
@@ -1585,6 +1634,7 @@ fn recovery_code_signs_admission_and_removal_statements() {
     )
     .unwrap();
     let removal = DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: recovered_device,
         removed_at: Timestamp::from_millis(11),
@@ -2404,6 +2454,7 @@ fn recovery_veto_survives_replay_after_the_window() {
     .unwrap();
     let veto = Signed::sign(
         DeviceControllerVeto {
+            signer: device_key.verifying_key(),
             principal,
             change: event.digest().unwrap(),
         },
@@ -2978,6 +3029,7 @@ fn a_removed_device_keeps_every_key_it_owned() {
         new.verifying_key()
     );
     let removal = DeviceSetRemoval {
+        ground: None,
         principal,
         device: second,
         removed_at: at(5),

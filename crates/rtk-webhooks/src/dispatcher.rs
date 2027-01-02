@@ -351,7 +351,7 @@ fn classification(registration: &Registration) -> Result<EffectClassification> {
             rtk_types::DurationMs::ZERO,
             false,
         ),
-        Stance::AtMostOnce => (
+        Stance::AtMostOnce | Stance::ShortWindow { .. } => (
             EffectClass::E3,
             E3Stance::AtMostOnce,
             rtk_types::DurationMs::ZERO,
@@ -491,11 +491,7 @@ impl Dispatcher {
             registration.operational_defaults(),
         )?;
         let reserved = if matches!(decision, AuthorizationDecision::Authorized) {
-            Some(self.workers.acquire(
-                registration.config().id,
-                registration.config().registrant,
-                now,
-            )?)
+            Some(self.workers.acquire_sink(registration.config(), now)?)
         } else {
             None
         };
@@ -827,6 +823,10 @@ impl Dispatcher {
         let device = executor.device;
         let generation = auth.checks.claim_generation;
         let ledger = job.event.ledger();
+        let webhook = Some(rtk_proto::WebhookEvidence {
+            payload_digest: job.event.digest(),
+            internal_exception: registration.internal_exception().is_some(),
+        });
         let message = job.event.message();
         let host_operated = auth.host_operated_sink;
         let space = registration.config().space;
@@ -857,6 +857,7 @@ impl Dispatcher {
                     (Some(ledger_id), Some(message)) => Some(
                         Signed::sign(
                             DisclosureIntent {
+                                webhook,
                                 ledger_id,
                                 attempt_id: id,
                                 space,
@@ -1028,11 +1029,9 @@ impl Dispatcher {
         let Stance::E2 { lookup_url, .. } = &registration.config().stance else {
             return Err(Error::policy("not an E2 registration"));
         };
-        let permit = self.workers.acquire(
-            registration.config().id,
-            registration.config().registrant,
-            self.clock.now(),
-        )?;
+        let permit = self
+            .workers
+            .acquire_sink(registration.config(), self.clock.now())?;
         let (result, response) =
             crate::send::lookup(&self.network, registration, lookup_url, job.event.id()).await?;
         if let Some(healthy) = crate::workers::sink_health(&response) {

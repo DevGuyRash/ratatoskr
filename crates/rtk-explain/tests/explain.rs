@@ -39,6 +39,7 @@ fn attempt() -> AttemptTrace {
 fn disclosure() -> DisclosureReport {
     DisclosureReport {
         intent: DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes([1; 16]),
             attempt_id: attempt().record.attempt_id,
             space: message().space,
@@ -143,7 +144,7 @@ fn secret() -> SecretReport {
             attempt: None,
         }],
         containment: guarantee("secrets-containment"),
-        opacity: guarantee("secrets-opacity-pass-through"),
+        opacity: vec![guarantee("secrets-opacity-pass-through")],
         use_policy_and_pinning: guarantee("secrets-use-policy-and-destination-pinning"),
         budget_guarantee: guarantee("secrets-budgets"),
     }
@@ -240,6 +241,7 @@ fn all_items() -> Vec<Item> {
         Item::Device(DeviceReport {
             declared: None,
             enforcement_scope: None,
+            events: vec![],
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,
@@ -699,6 +701,10 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,
@@ -707,6 +713,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
                 kind: PrincipalKind::Human,
                 handle: None,
                 controller_set: Some(set.clone()),
+                objection_windows: Default::default(),
                 issued_at: now(),
                 expiry,
             },

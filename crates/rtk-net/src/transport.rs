@@ -23,6 +23,18 @@ use tokio::{
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
+// The Windows programs supply the IPC adapter. Keep DNS, pinning, deadlines
+// and TLS here, including when connecting to an installed broker on this host.
+#[cfg(windows)]
+type LocalConnect = fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>>;
+#[cfg(windows)]
+static LOCAL_CONNECT: std::sync::OnceLock<LocalConnect> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn install_loopback_connector(connect: LocalConnect) {
+    let _ = LOCAL_CONNECT.set(connect);
+}
+
 /// One attempt's application-write progress. Keep a clone when cancelling a request:
 /// dropping a future does not undo an effect. Never reuse it for another attempt.
 #[derive(Clone, Default, Debug)]
@@ -215,6 +227,34 @@ impl Network {
         }
     }
 
+    /// Apply operator policy to an HTTPS emitter (§17.3). This narrows the
+    /// existing network. A listed origin never grants a private address.
+    pub fn with_sink_policy(
+        mut self,
+        allowed: &[String],
+        denied: &[String],
+        source: Option<IpAddr>,
+    ) -> Result<Self> {
+        if allowed.len() > 1024 || denied.len() > 1024 || !self.policy.allowed_origins.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidRequest));
+        }
+        for (names, set) in [
+            (allowed, &mut self.policy.allowed_origins),
+            (denied, &mut self.policy.denied_origins),
+        ] {
+            for name in names {
+                if Destination::parse(name)?.protocol() != Protocol::Https {
+                    return Err(Error::new(ErrorKind::OriginDenied));
+                }
+                set.insert(Origin::parse(name)?);
+            }
+        }
+        match source {
+            Some(address) => self.with_source_address(address),
+            None => Ok(self),
+        }
+    }
+
     /// Select the operator's identified local egress address (NP-7) for every
     /// outbound protocol. The OS chooses the ephemeral port. A bind failure or
     /// address-family mismatch fails closed; there is no default-route fallback.
@@ -231,6 +271,28 @@ impl Network {
     }
 
     async fn connect_tcp(&self, address: SocketAddr) -> std::result::Result<TcpStream, ErrorKind> {
+        #[cfg(windows)]
+        if address.ip().is_loopback() && rtk_crypto::private_fs::in_container() {
+            // Never silently lose a caller's source-address constraint.
+            if self.source_address.is_some() {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Connect,
+                    "a service loopback pipe cannot pin the source address",
+                    port = address.port()
+                );
+                return Err(ErrorKind::Connect);
+            }
+            let connect = LOCAL_CONNECT.get().ok_or(ErrorKind::Connect)?;
+            return connect(address).await.map_err(|_| {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Connect,
+                    "local destination unavailable through the service pipe"
+                );
+                ErrorKind::Connect
+            });
+        }
         self.dns
             .connect(address, self.source_address)
             .await

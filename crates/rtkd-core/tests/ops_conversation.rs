@@ -207,6 +207,7 @@ fn mention(role: &str, text: &str) -> RoleMention {
     };
     let start = text.find(&name).unwrap();
     RoleMention {
+        multicast: false,
         role: role.into(),
         start: start as u32,
         end: (start + name.len()) as u32,
@@ -236,11 +237,131 @@ async fn a_send_does_not_wait_for_a_server_that_is_away() {
     assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
-/// §6.8: a role mention addresses the holders of the role's current version; a holder that does
-/// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
-/// offer; the member sees the offer and settles it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
+async fn a_role_request_keeps_its_receipt_after_membership_changes() {
+    let p = Pair::new().await;
+    p.role(0, "reviewers", &[], vec![p.principal(1)]).await;
+    let mut input = RequestSubmitRequest {
+        budget_claim: None,
+        role: Some(RoleAddress {
+            name: "reviewers".into(),
+            multicast: false,
+        }),
+        targets: vec![],
+        space: p.space,
+        thread: p.main,
+        independently_reproducible_evidence: false,
+        request: RequestId::from_bytes([71; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text":"review"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: p.fixture.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Normal,
+        idempotency_key: RequestId::from_bytes([72; 16]),
+    };
+    let sent = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(sent.wake.as_ref().unwrap().granted, WakeLevel::Normal);
+    p.role(1, "reviewers", &[], vec![p.principal(0)]).await;
+    let replay = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(replay.wake, sent.wake);
+    let mut changed = input.clone();
+    changed.role.as_mut().unwrap().name = "another-role".into();
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
+    changed = input.clone();
+    changed.budget_claim = Some(RequestBudget {
+        ledger: "tokens".into(),
+        amount: 2,
+    });
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
+    input.role.as_mut().unwrap().multicast = true;
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&input).await),
+        Outcome::CasConflict
+    );
+}
+
+/// §6.8 and §12.9. Only a named target that chose disclosure explains a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_mention_refusal_can_explain_the_recipients_chosen_rule() {
+    let p = Pair::new().await;
+    let (alice, bob) = (p.principal(0), p.principal(1));
+    let endpoint = p.fixture.members[1].endpoint();
+    let mut manifest = endpoint
+        .consent_manifest(bob)
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    manifest.issued_at = endpoint.now();
+    manifest.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Principal(alice),
+            rtk_proto::ConsentAction::Mention,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Global,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    endpoint
+        .configure_consent(Some(manifest), None)
+        .await
+        .unwrap();
+    let mut named = p.message(p.main, "ask @member privately");
+    named.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob),
+        start: 4,
+        end: 11,
+    });
+    let message = p.send(&named).await;
+    let report = eventually(async || {
+        p.results(message)
+            .await
+            .into_iter()
+            .find(|r| r.outcome.is_some())
+    })
+    .await;
+    assert_eq!(report.principal, bob);
+    assert_eq!(report.outcome, Some(Outcome::NotNotifiedRecipientPolicy));
+    assert_eq!(
+        report.published_reason,
+        Some(format!("Mention denied for {alice} (global)"))
+    );
+    assert!(report.offer.is_none());
+    assert!(!p.mentioned(message).await);
+    let received = endpoint.body(message).await.unwrap();
+    assert_eq!(
+        received.mentions[0].state,
+        MentionStateView::MentionUnresolved
+    );
+    assert!(received.mentions[0].org.is_none());
+    p.role(0, "reviewers", &[], vec![bob]).await;
+    let mut role = p.message(p.main, "ask @reviewers privately");
+    role.role_mentions = vec![mention("reviewers", &role.text)];
+    let message = p.send(&role).await;
+    assert!(p.results(message).await.is_empty());
+    assert!(!p.mentioned(message).await);
+}
+
+/// §6.8: role flags are private. Explicit mentions can lead to a subscription offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn role_holders_stay_private_and_a_named_member_can_be_offered_the_thread() {
     let p = Pair::new().await;
     let (alice, bob) = (p.principal(0), p.principal(1));
     let thread = completed(
@@ -263,6 +384,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
 
     let mut first = p.message(p.main, "ask @reviewers about it");
     first.role_mentions = vec![mention("reviewers", &first.text)];
+    first.wake = WakeLevel::Normal;
     let preview = PreflightRequest {
         action: PreflightAction::Send(first.clone()),
         cached_only: true,
@@ -279,19 +401,20 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "reviewers", &[], vec![alice, bob]).await;
     let first = p.send(&first).await;
     assert!(p.mentioned(first).await);
-    assert_eq!(
-        p.results(first).await,
-        vec![MentionReport {
-            principal: bob,
-            outcome: None,
-            offer: None,
-        }],
-        "it reached the other holder of the role"
-    );
+    assert!(p.results(first).await.is_empty());
 
     let mut second = p.message(thread, "now @reviewers in the thread");
     second.role_mentions = vec![mention("reviewers", &second.text)];
     let second = p.send(&second).await;
+    assert!(p.results(second).await.is_empty());
+    assert!(!p.mentioned(second).await);
+    let mut named = p.message(thread, "ask @member");
+    named.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob),
+        start: 4,
+        end: 11,
+    });
+    let second = p.send(&named).await;
     let offer = SubscriptionRequest {
         space: p.space,
         thread,
@@ -302,10 +425,30 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
         vec![MentionReport {
             principal: bob,
             outcome: Some(Outcome::ValidNotDelivered),
+            published_reason: None,
             offer: Some(offer.clone()),
         }]
     );
     assert!(!p.mentioned(second).await);
+    // The mention result above means the unfollow reached Alice in log order.
+    // The broker also learned it, without learning which messages mention Bob.
+    let mut wake = p.message(thread, "an update for followers");
+    wake.wake = WakeLevel::Normal;
+    wake.wake_targets = vec![bob];
+    let MessageSendResult::Accepted(sent) =
+        completed(p.alice.call::<ops::MessageSend>(&wake).await)
+    else {
+        panic!("expected the sequenced wake decision")
+    };
+    assert_eq!(sent.granted, WakeLevel::None);
+    assert_eq!(
+        sent.wake_outcome,
+        Some(Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::RecipientPolicy)
+        })
+    );
+    // Unfollowing does not take away read access.
+    p.held(&p.bob, &wake.text).await;
     assert_eq!(
         outcome(p.alice.call::<ops::SubscriptionRequest>(&offer).await),
         Outcome::DurablyQueued
@@ -327,6 +470,25 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "announcer", &["mention:all"], vec![alice]).await;
     let group = p.send(&group).await;
     assert!(p.mentioned(group).await);
+    assert!(p.results(group).await.is_empty());
+    let mut all = p.message(p.main, "calling @reviewers");
+    all.role_mentions = vec![mention("reviewers", &all.text)];
+    all.role_mentions[0].multicast = true;
+    all.wake = WakeLevel::Normal;
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&all).await),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        }
+    );
+    p.role(
+        1,
+        "announcer",
+        &["mention:all", "wake:multicast"],
+        vec![alice],
+    )
+    .await;
+    assert!(p.mentioned(p.send(&all).await).await);
 }
 
 /// §6.10, §14.7: a notice is cancelled by its author or by `space:admin`, and by nobody else.
@@ -337,6 +499,7 @@ async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
     let notice = NoticeRequest {
         space: p.space,
         notice: rtk_proto::NoticePayload {
+            safety: true,
             text: "maintenance at noon".into(),
             scope: "space".into(),
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
@@ -345,12 +508,20 @@ async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
         },
     };
     assert_eq!(
+        outcome(p.bob.call::<ops::NoticePost>(&notice).await),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
         outcome(p.alice.call::<ops::NoticePost>(&notice).await),
         Outcome::DurablyQueued
     );
     let pins =
         async |member: &Api| completed(member.call::<ops::NoticeList>(&page(p.space)).await).items;
     let pinned = eventually(async || pins(&p.bob).await.into_iter().next()).await;
+    assert!(matches!(
+        pinned.content,
+        Some(MessageContent::Notice { safety: true, .. })
+    ));
     let cancel = MessageRequest {
         message: pinned.message,
     };
@@ -447,6 +618,7 @@ async fn only_the_named_writers_write_a_restricted_register() {
                 verified_within: None,
                 goes_public: false,
                 register_writers: Some([("plan".to_owned(), writers)].into()),
+                linked_ceiling: None,
             })
             .await
     };
@@ -627,6 +799,35 @@ async fn quiet_hours_hold_back_a_wake_at_the_broker() {
         outcome(p.alice.call::<ops::MessageSend>(&wake).await),
         Outcome::NotAdmitted
     );
+    // A preview can't know of hours Bob keeps to himself, and says so (§21.5). Once he shows that he
+    // has some now, it no longer promises the wake: what still gets through them stays with him.
+    let hidden = "quiet hours that recipients do not show";
+    let previewed = async || {
+        let action = PreflightAction::Send(MessageSendRequest {
+            wake: WakeLevel::Normal,
+            wake_targets: vec![bob],
+            ..p.message(p.main, "would this wake you?")
+        });
+        let preview = completed(
+            p.alice
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action,
+                    cached_only: true,
+                })
+                .await,
+        );
+        assert!(preview.unknown.iter().any(|item| item == hidden));
+        let row = preview.recipients.iter().find(|row| row.principal == bob);
+        let wake = row.unwrap().wake;
+        let said = format!("wake of {bob}, who shows quiet hours now");
+        (wake, preview.unknown.contains(&said))
+    };
+    let asleep = p.fixture.members[1].endpoint();
+    asleep.publish_contact_consent(p.space).await.unwrap();
+    eventually(async || (previewed().await == (Some(WakeLevel::Normal), false)).then_some(()))
+        .await;
+    asleep.declare_availability(true, true, None).await.unwrap();
+    eventually(async || (previewed().await == (None, true)).then_some(())).await;
     completed(p.bob.call::<ops::QuietHoursSet>(&request(None)).await);
     let woken = explained("awake?").await;
     assert_eq!((woken.granted, woken.outcome), (WakeLevel::Normal, None));

@@ -310,6 +310,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     let broker_key = key(8200, KeyClass::Broker);
     let permission = Signed::sign(
         rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: s.principal,
             org: s.org,
             device: s.device,
@@ -408,6 +409,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
         permissions: vec![
             Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
+                    home: None,
                     principal: s.principal,
                     org: s.org,
                     device: s.device,

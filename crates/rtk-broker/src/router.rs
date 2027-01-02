@@ -114,6 +114,8 @@ pub struct Followed {
     pub through: u64,
     /// What it says of the principal now, once it has read all of it and that was due.
     pub news: Option<News>,
+    /// Whether it is on probation (§13.3), by the authority's latest word.
+    pub status: Option<rtk_proto::Signed<crate::wire::PrincipalStatus>>,
 }
 
 /// What the authority says of a principal whose journal it read.
@@ -194,6 +196,7 @@ pub struct CommittedAuthority {
 /// The core authority events and the broker's certified enrollment status extension.
 #[derive(Clone, Debug)]
 pub enum AuthorityChange {
+    Renewal(rtk_identity::IdentityAuthorityKeyCertificate),
     Core(Box<rtk_proto::AuthorityEvent>),
     PrincipalStatus(rtk_proto::Signed<crate::wire::PrincipalStatus>),
 }
@@ -232,10 +235,22 @@ impl Authority {
         kind: RegistrationKind,
         registrant: rtk_types::PrincipalId,
     ) -> BrokerResult<AuthorityAck> {
+        self.declare_from(space, registration, kind, registrant, None)
+            .await
+    }
+    pub(crate) async fn declare_from(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+        kind: RegistrationKind,
+        registrant: rtk_types::PrincipalId,
+        device: Option<rtk_types::DeviceId>,
+    ) -> BrokerResult<AuthorityAck> {
         self.0
             .commit(
                 space,
                 rtk_proto::AuthorityEvent::RegistrationDeclared {
+                    device,
                     space,
                     registration,
                     kind,
@@ -249,6 +264,22 @@ impl Authority {
         space: SpaceId,
         registration: RegistrationId,
     ) -> BrokerResult<Option<(rtk_types::PrincipalId, RegistrationKind)>> {
+        Ok(self
+            .registration_binding(space, registration)
+            .await?
+            .map(|(owner, kind, _)| (owner, kind)))
+    }
+    async fn registration_binding(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> BrokerResult<
+        Option<(
+            rtk_types::PrincipalId,
+            RegistrationKind,
+            Option<rtk_types::DeviceId>,
+        )>,
+    > {
         self.0
             .state(
                 rtk_proto::Scope::Space(space),
@@ -329,6 +360,22 @@ impl Authority {
         space: SpaceId,
         registration: RegistrationId,
     ) -> BrokerResult<Option<RegistrationKind>> {
+        if let Some(kind) = self.explicit_removal(space, registration).await? {
+            return Ok(Some(kind));
+        }
+        if let Some((principal, RegistrationKind::Webhook, Some(device))) =
+            self.registration_binding(space, registration).await?
+            && self.webhook_revoked(principal, device).await?
+        {
+            return Ok(Some(RegistrationKind::Webhook));
+        }
+        Ok(None)
+    }
+    async fn explicit_removal(
+        &self,
+        space: SpaceId,
+        registration: RegistrationId,
+    ) -> BrokerResult<Option<RegistrationKind>> {
         self.0
             .state(
                 rtk_proto::Scope::Space(space),
@@ -337,6 +384,49 @@ impl Authority {
             .await?
             .map(|bytes| crate::wire::decode(&bytes))
             .transpose()
+    }
+    async fn webhook_revoked(
+        &self,
+        principal: rtk_types::PrincipalId,
+        device: rtk_types::DeviceId,
+    ) -> BrokerResult<bool> {
+        use rtk_proto::RevocationTarget;
+        Ok(self
+            .revoked(RevocationTarget::Device { principal, device })
+            .await?
+            || self.revoked(RevocationTarget::Principal(principal)).await?
+            || self
+                .0
+                .state(
+                    rtk_proto::Scope::Principal(principal),
+                    crate::journal::removed_device_key(device),
+                )
+                .await?
+                .is_some())
+    }
+    /// A revocation in the principal journal ends service immediately. Project it
+    /// into the space journal when a member reads the declarations, outside its actor.
+    pub(crate) async fn retire_revoked(&self, entries: &[CommittedAuthority]) -> BrokerResult<()> {
+        for entry in entries {
+            if let AuthorityChange::Core(event) = &entry.change
+                && let rtk_proto::AuthorityEvent::RegistrationDeclared {
+                    space,
+                    registration,
+                    kind: RegistrationKind::Webhook,
+                    registrant,
+                    device: Some(device),
+                } = event.as_ref()
+                && self
+                    .explicit_removal(*space, *registration)
+                    .await?
+                    .is_none()
+                && self.webhook_revoked(*registrant, *device).await?
+            {
+                self.remove_registration(*space, *registration, RegistrationKind::Webhook)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 

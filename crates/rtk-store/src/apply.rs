@@ -92,6 +92,19 @@ pub trait ApplyTxn: Send {
         &mut self,
         seq: rtk_types::Seq,
     ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
+    /// Put a smaller record of the same item in the place of a stored one (§8.6). An item that is
+    /// not there, or that burned, stays as it is.
+    fn replace_ciphertext(
+        &mut self,
+        seq: rtk_types::Seq,
+        item: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Remove only this recipient's queue entry on a local burn (§8.2).
+    fn clear_pointer(
+        &mut self,
+        recipient: rtk_types::DeviceId,
+        seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,
@@ -162,6 +175,30 @@ pub trait ApplyTxn: Send {
 
 pub trait JournalApplier: PrimaryStore {
     type ApplyTxn: ApplyTxn + 'static;
+    /// A visible pending row may be the local half of a commit whose synchronous
+    /// wait was interrupted. Make a new, fenced WAL write of that same decision
+    /// and wait for its durability before advancing either journal (§18.4, §19).
+    fn confirm_transfer(
+        &self,
+        space: rtk_types::SpaceId,
+        lease: SequencerLease,
+        decision: Vec<u8>,
+    ) -> impl Future<Output = StoreResult<()>> + Send {
+        async move {
+            let mut tx = self
+                .begin_apply(JournalKind::Authority, Scope::Space(space), Some(lease))
+                .await?;
+            tx.require_e1().await?;
+            let table = crate::StateTable::Registers;
+            let key = crate::pending_transfer();
+            if tx.get_sequenced(table, key).await?.as_ref() != Some(&decision) {
+                return Err(StoreError::Fenced);
+            }
+            tx.put_sequenced(table, key, decision).await?;
+            tx.commit().await
+        }
+    }
+
     /// §19. Lock the space first, then the deployment's evidence progress through
     /// commit. Read the completion key under that lock, before looking at claims.
     fn begin_gap_mark(
@@ -231,6 +268,9 @@ pub trait JournalApplier: PrimaryStore {
     }
 }
 
+/// How many journal entries one page of a replay has.
+const PAGE: usize = 128;
+
 /// Replays a bounded page at a time, checking the primary's recorded predecessor hash and the
 /// actual journal head. The transaction is rolled back if any suffix is missing or corrupt.
 pub(crate) async fn apply_to_head<T, J, F>(
@@ -260,7 +300,7 @@ where
         let entries = match &mut staged {
             Some(suffix) => suffix.next().await?,
             None => {
-                tx.journal_io(journal.read_from(head.scope, start.position + 1, 128))
+                tx.journal_io(journal.read_from(head.scope, start.position + 1, PAGE))
                     .await??
             }
         };
@@ -309,6 +349,41 @@ where
     let head = tx.journal_io(journal.head(scope)).await??;
     apply_to_head(&mut tx, journal, head, apply).await?;
     tx.commit().await
+}
+
+/// Replay the next page of `scope` and commit it: whether the primary has reached the journal's
+/// head. Somebody whose time is short keeps what each page brought. The primary was behind before
+/// and only is less so now; [`replay_journal`] is for whoever must not see a part.
+pub async fn replay_page<P, J, F>(
+    primary: &P,
+    journal: &J,
+    kind: JournalKind,
+    scope: Scope,
+    apply: &F,
+) -> StoreResult<bool>
+where
+    P: JournalApplier,
+    J: JournalStore,
+    F: for<'a> Fn(&'a mut P::ApplyTxn, &'a JournalEntry) -> ApplyFuture<'a> + Sync,
+{
+    let mut tx = primary.begin_apply(kind, scope, None).await?;
+    tx.release_writer().await?;
+    let head = tx.journal_io(journal.head(scope)).await??;
+    let end = tx.head().position.saturating_add(PAGE as u64);
+    let last = end >= head.position;
+    let through = if last {
+        head
+    } else {
+        tx.journal_io(journal.read_from(scope, end, 1))
+            .await??
+            .first()
+            .filter(|entry| entry.position() == end)
+            .ok_or_else(|| StoreError::Invalid("journal suffix missing".into()))?
+            .head()
+    };
+    apply_to_head(&mut tx, journal, through, apply).await?;
+    tx.commit().await?;
+    Ok(last)
 }
 
 /// Validate recorded primary state (read-only) under the fence, append durably, then apply the domain
@@ -512,7 +587,7 @@ async fn verify_evidence<T: ApplyTxn>(
         EvidenceEvent::Attempt(a) => (
             a.record().statement.request_id,
             a.record().statement.executor,
-            Some(a.record().statement.claim_generation),
+            (!a.standalone_disclosure()).then_some(a.record().statement.claim_generation),
         ),
         EvidenceEvent::Outcome(o) => (
             o.statement.request_id,
@@ -549,6 +624,7 @@ async fn verify_evidence<T: ApplyTxn>(
         }
         claim.executor_key
     } else {
+        // Standalone disclosures use the admitted device key too.
         // A reconciler holds no claim, and decides about a request nobody claimed too, or whose
         // claim a restore lost (§10.2, §19).
         let bytes = tx

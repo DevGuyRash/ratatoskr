@@ -32,24 +32,56 @@ impl Stream {
 #[derive(Clone)]
 pub struct AuditStore {
     db: EndpointStore,
+    pub(crate) past: std::sync::Arc<Vec<Tenure>>,
+}
+
+/// Immutable audit prefixes pinned by the sequenced transfer, one per former writer.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Tenure {
+    /// Last message position under this key in the appointed space.
+    pub through: rtk_types::Seq,
+    /// The authority journal may already contain a burn whose public
+    /// notice has not been assigned a message position yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<JournalHead>,
+    pub key: rtk_crypto::VerifyingKey,
+    pub heads: Vec<JournalHead>,
 }
 fn sql(error: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(error.to_string())
 }
-fn verified_head(
-    bytes: &[u8],
-    scope: Scope,
-    broker: &rtk_crypto::VerifyingKey,
-) -> Result<JournalHead, StoreError> {
-    let signed: Signed<AuditHead> = rtk_codec::from_slice(bytes).map_err(sql)?;
-    let claimed = signed.verify(broker).map_err(sql)?;
-    if claimed.broker != rtk_proto::BrokerId::from_key(broker) || claimed.head.scope != scope {
-        return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
-    }
-    Ok(claimed.head)
-}
-
 impl AuditStore {
+    fn signer<'a>(
+        &'a self,
+        scope: Scope,
+        position: u64,
+        latest: &'a rtk_crypto::VerifyingKey,
+    ) -> &'a rtk_crypto::VerifyingKey {
+        self.past
+            .iter()
+            .find(|prior| {
+                prior
+                    .heads
+                    .iter()
+                    .any(|h| h.scope == scope && position <= h.position)
+            })
+            .map_or(latest, |prior| &prior.key)
+    }
+    fn verified_head(
+        &self,
+        bytes: &[u8],
+        scope: Scope,
+        broker: &rtk_crypto::VerifyingKey,
+    ) -> Result<JournalHead, StoreError> {
+        let signed: Signed<AuditHead> = rtk_codec::from_slice(bytes).map_err(sql)?;
+        let broker = self.signer(scope, signed.statement.head.position, broker);
+        let claimed = signed.verify(broker).map_err(sql)?;
+        if claimed.broker != rtk_proto::BrokerId::from_key(broker) || claimed.head.scope != scope {
+            return Err(StoreError::Refused(rtk_types::Outcome::JournalUnavailable));
+        }
+        Ok(claimed.head)
+    }
+
     pub fn open(path: impl AsRef<std::path::Path>) -> BrokerResult<Self> {
         let db = EndpointStore::open(path)?;
         db.with_txn(|tx| {
@@ -64,7 +96,10 @@ impl AuditStore {
             Ok(())
         })?;
         db.with_txn(|tx| { tx.execute_batch("CREATE TABLE IF NOT EXISTS audit_heads(scope BLOB PRIMARY KEY, value BLOB NOT NULL); CREATE TABLE IF NOT EXISTS audit_records(scope BLOB NOT NULL, position INTEGER NOT NULL, source BLOB UNIQUE NOT NULL, record BLOB NOT NULL, PRIMARY KEY(scope,position));").map_err(sql)?; Ok(()) })?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            past: Default::default(),
+        })
     }
 
     fn collection_cursor(&self, scope: Scope, stream: Stream) -> BrokerResult<u64> {
@@ -106,13 +141,30 @@ impl AuditStore {
                 let record = records
                     .first()
                     .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
-                if record.verify(broker)?.entry.head() != *anchor {
+                if record
+                    .verify(self.signer(anchor.scope, anchor.position, broker))?
+                    .entry
+                    .head()
+                    != *anchor
+                {
                     return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
                 }
             }
         }
         Ok(())
     }
+    /// Whether the log has exactly this head, now or further back. Who signed it is checked with
+    /// the whole log.
+    pub(crate) fn holds(&self, head: &JournalHead) -> BrokerResult<bool> {
+        if head.position == 0 {
+            return Ok(true);
+        }
+        let records = self.read(head.scope, head.position, 1)?;
+        Ok(records
+            .first()
+            .is_some_and(|record| record.statement.entry.head() == *head))
+    }
+
     /// Retry sources are stable source journal/message identities, distinct from the audit
     /// chain's own dedup key. One source can never append twice after a lost acknowledgment.
     pub fn append(
@@ -164,7 +216,7 @@ impl AuditStore {
                             [&scope_bytes], |r| r.get(0),
                         ).optional().map_err(sql)?;
                         chain.insert(match prior {
-                            Some(bytes) => AuditLog::from_head(verified_head(&bytes, scope, &verifier)?),
+                            Some(bytes) => AuditLog::from_head(self.verified_head(&bytes, scope, &verifier)?),
                             None => AuditLog::new(scope),
                         })
                     }
@@ -212,7 +264,7 @@ impl AuditStore {
                 let bytes: Vec<u8> = row.get(1).map_err(sql)?;
                 heads.push(if let Some(broker) = broker {
                     let scope: Vec<u8> = row.get(0).map_err(sql)?;
-                    verified_head(&bytes, rtk_codec::from_slice(&scope).map_err(sql)?, broker)?
+                    self.verified_head(&bytes, rtk_codec::from_slice(&scope).map_err(sql)?, broker)?
                 } else {
                     rtk_codec::from_slice::<Signed<AuditHead>>(&bytes)
                         .map_err(sql)?
@@ -232,6 +284,9 @@ impl AuditStore {
         broker: &rtk_crypto::VerifyingKey,
         witnessed: &[JournalHead],
     ) -> BrokerResult<()> {
+        for prior in self.past.iter() {
+            self.verify_anchors(broker, &prior.heads)?;
+        }
         self.db.with_txn(|tx| {
             let mut query = tx
                 .prepare("SELECT scope,value FROM audit_heads ORDER BY scope")
@@ -242,7 +297,7 @@ impl AuditStore {
                 let scope_bytes: Vec<u8> = row.get(0).map_err(sql)?;
                 let scope: Scope = rtk_codec::from_slice(&scope_bytes).map_err(sql)?;
                 let bytes: Vec<u8> = row.get(1).map_err(sql)?;
-                let claimed = verified_head(&bytes, scope, broker)?;
+                let claimed = self.verified_head(&bytes, scope, broker)?;
                 let mut log = AuditLog::new(scope);
                 let anchors: Vec<_> = witnessed.iter().filter(|h| h.scope == scope).collect();
                 let mut matched = 0usize;
@@ -260,7 +315,7 @@ impl AuditStore {
                 while let Some(row) = records.next().map_err(sql)? {
                     let bytes: Vec<u8> = row.get(0).map_err(sql)?;
                     let record: Signed<AuditRecord> = rtk_codec::from_slice(&bytes).map_err(sql)?;
-                    log.apply(&record, broker)
+                    log.apply(&record, self.signer(scope,record.statement.entry.position(),broker))
                         .map_err(|e| StoreError::Refused(e.outcome()))?;
                     for anchor in &anchors {
                         if anchor.position == log.head().position {
@@ -416,6 +471,29 @@ fn observed(
     Ok(())
 }
 
+/// Live entries and burn proofs name the same signed statement. Collect it once.
+fn role_change(
+    header: &rtk_proto::SignedHeader,
+    target: rtk_types::MessageRef,
+    at: rtk_types::Timestamp,
+    generation: Generation,
+    events: &mut Vec<SourceEvent>,
+) -> BrokerResult<()> {
+    if header.statement.claimed_state_change == Some(rtk_proto::StateChange::RoleChange) {
+        events.push(SourceEvent {
+            source: rtk_proto::tagged_digest("ratatoskr.audit.role-change", &target)?,
+            event: AuditEvent {
+                kind: rtk_retention::audit::AuditKind::RoleChanged,
+                subject: rtk_retention::audit::AuditSubject::Message(target),
+                actor: Some(header.statement.sender_device),
+                at,
+            },
+            generation,
+        });
+    }
+    Ok(())
+}
+
 fn wake_denied(
     target: rtk_types::MessageRef,
     sender: rtk_types::DeviceId,
@@ -454,33 +532,84 @@ where
     .await
 }
 
+/// How far one scope was collected: the next journal entry, message and observation.
+type Collected = [u64; 3];
+
+/// Where this broker keeps [`Collected`] for `scope` in the primary, beside what it collects.
+fn collected_key(broker: rtk_proto::BrokerId, scope: Scope) -> BrokerResult<rtk_proto::DedupKey> {
+    Ok(crate::wire::state_key(
+        "audit-collected",
+        &crate::wire::encode(&(broker, scope))?,
+    ))
+}
+
+/// How far each of `heads`' scopes was collected, as the primary knows it. The audit database lies
+/// apart from the primary (§9.3) and can be further than one that was put back from a backup, and
+/// that one numbers new messages from where the backup ends. So a collection goes on from the
+/// earlier of the two. What it meets again has the source that it had.
+async fn collected<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    heads: &[JournalHead],
+) -> BrokerResult<std::collections::BTreeMap<Scope, Collected>>
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let mut found = std::collections::BTreeMap::new();
+    for batch in heads.chunks(1_000) {
+        let keys = batch
+            .iter()
+            .map(|head| collected_key(shared.keys.node_id(), head.scope))
+            .collect::<BrokerResult<Vec<_>>>()?;
+        let values = shared
+            .journals
+            .primary
+            .states(rtk_store::JournalKind::Authority, Scope::Deployment, &keys)
+            .await?;
+        for (head, value) in batch.iter().zip(values) {
+            if let Some(bytes) = value {
+                found.insert(head.scope, crate::wire::decode(&bytes)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Replayable source collector: journal/message identities survive restart, and a burn proof
 /// supplies the retained header if the ciphertext disappeared before the next collection.
 pub(crate) async fn collect<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
-) -> BrokerResult<()>
+) -> BrokerResult<Vec<JournalHead>>
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
     J: rtk_store::JournalStore + Clone + 'static,
 {
     use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
     // Shutdown can discard a page in preparation, but waits for a submitted commit.
-    for scope in shared.journals.authority.scopes().await? {
+    let heads = crate::witnessing::heads(shared, &shared.journals.authority).await?;
+    let known = collected(shared, &heads).await?;
+    for head in &heads {
+        let scope = head.scope;
         shared.check_running()?;
+        let before = known.get(&scope).copied().unwrap_or([1; 3]);
+        let mut reached = before;
         let audit = shared.audit.clone();
         let mut from = crate::space::run_compute(shared, move || {
             audit.collection_cursor(scope, Stream::Authority)
         })
-        .await?;
-        loop {
+        .await?
+        .min(before[0]);
+        // Stop at the captured head. An idle scope needs no second remote
+        // lookup, and an active one cannot keep extending the cycle.
+        while from <= head.position {
             shared.check_running()?;
             let entries = shared
                 .journals
                 .authority
-                .read_from(scope, from, 128)
+                .read_from(scope, from, (head.position - from + 1).min(128) as usize)
                 .await?;
             if entries.is_empty() {
-                break;
+                return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
             }
             let mut events = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -515,20 +644,50 @@ where
                     }
                     continue;
                 }
-                let Some((event, data)) = crate::journal::recorded_event(entry.body())? else {
+                if let Ok(record) =
+                    crate::wire::decode::<crate::wire::PrincipalStatusSubmit>(entry.body())
+                {
+                    let status = record.status.statement;
+                    events.push(SourceEvent {
+                        source: rtk_proto::tagged_digest(
+                            "ratatoskr.audit.probation",
+                            &(status.principal, status.org, status.version),
+                        )?,
+                        event: AuditEvent {
+                            kind: if status.probationary {
+                                K::ProbationStarted
+                            } else {
+                                K::ProbationEnded
+                            },
+                            subject: S::Principal(status.principal),
+                            actor: None,
+                            at: status.issued_at,
+                        },
+                        generation: entry.generation(),
+                    });
+                    continue;
+                }
+                let Some(mut said) = crate::journal::recorded_event(entry.body())? else {
                     continue;
                 };
+                shared
+                    .journals
+                    .prove(scope, std::slice::from_mut(&mut said))
+                    .await?;
+                let (event, data) = said;
                 let mut at = data
                     .burn_proof
                     .as_ref()
-                    .map_or(shared.now(), |proof| proof.0.statement.time);
+                    .map(|proof| proof.0.statement.time)
+                    .or(data.burned.map(|burned| burned.time))
+                    .unwrap_or_else(|| shared.now());
                 let (kind, subject) = match event {
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         if let Some(proof) = &data.burn_proof {
                             events.push(SourceEvent {
                                 source: rtk_proto::tagged_digest(
                                     "ratatoskr.audit.sent",
-                                    &(notice.space, notice.seq),
+                                    &proof.1.statement.message_ref(),
                                 )?,
                                 event: AuditEvent {
                                     kind: K::Sent,
@@ -540,6 +699,13 @@ where
                                 },
                                 generation: entry.generation(),
                             });
+                            role_change(
+                                &proof.0.statement.signed_header,
+                                proof.1.statement.message_ref(),
+                                proof.1.statement.delivered_at,
+                                entry.generation(),
+                                &mut events,
+                            )?;
                             if data
                                 .delivery
                                 .as_ref()
@@ -580,6 +746,20 @@ where
                         at = stamp;
                         (K::Recovery, S::Principal(principal))
                     }
+                    rtk_proto::AuthorityEvent::SealedAuthority { space, ref record } => {
+                        // The message (or its burn proof) supplies the role event
+                        // with its actor and position. Do not count it twice.
+                        let (_, said) = crate::closure::statement(record)?;
+                        if let crate::wire::LogRecord::Message(sent) = said
+                            && sent.header.statement.claimed_state_change
+                                == Some(rtk_proto::StateChange::RoleChange)
+                        {
+                            continue;
+                        }
+                        (K::PolicyChanged, S::Space(space))
+                    }
+                    // The commit itself, in the log.
+                    rtk_proto::AuthorityEvent::Membership { .. } => continue,
                     rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
                         (K::RoleChanged, S::Space(space))
                     }
@@ -663,13 +843,15 @@ where
             }
             commit_page(shared, scope, events, Stream::Authority, from).await?;
         }
+        reached[0] = from;
         if let Scope::Space(space) = scope {
             let audit = shared.audit.clone();
             let mut from = rtk_types::Seq(
                 crate::space::run_compute(shared, move || {
                     audit.collection_cursor(scope, Stream::Messages)
                 })
-                .await?,
+                .await?
+                .min(before[1]),
             );
             loop {
                 shared.check_running()?;
@@ -699,10 +881,7 @@ where
                             header_digest: message.digest()?,
                         };
                         events.push(SourceEvent {
-                            source: rtk_proto::tagged_digest(
-                                "ratatoskr.audit.sent",
-                                &(space, item.seq),
-                            )?,
+                            source: rtk_proto::tagged_digest("ratatoskr.audit.sent", &target)?,
                             event: AuditEvent {
                                 kind: K::Sent,
                                 subject: S::Message(target),
@@ -711,6 +890,15 @@ where
                             },
                             generation: item.generation,
                         });
+                        if let crate::wire::LogRecord::Message(sent) = &message {
+                            role_change(
+                                &sent.header,
+                                target,
+                                message.accepted_at(),
+                                item.generation,
+                                &mut events,
+                            )?;
+                        }
                         if message.wake_denied() {
                             events.push(wake_denied(
                                 target,
@@ -723,11 +911,13 @@ where
                 }
                 commit_page(shared, scope, events, Stream::Messages, from.0).await?;
             }
+            reached[1] = from.0;
             let audit = shared.audit.clone();
             let mut next = crate::space::run_compute(shared, move || {
                 audit.collection_cursor(scope, Stream::Observations)
             })
-            .await?;
+            .await?
+            .min(before[2]);
             loop {
                 let mut events = Vec::new();
                 for _ in 0..128 {
@@ -750,7 +940,22 @@ where
                 }
                 commit_page(shared, scope, events, Stream::Observations, next).await?;
             }
+            reached[2] = next;
+        }
+        if reached != before {
+            use rtk_store::ApplyTxn;
+            let mut tx = shared
+                .journals
+                .primary
+                .begin_apply(rtk_store::JournalKind::Authority, Scope::Deployment, None)
+                .await?;
+            tx.put(
+                collected_key(shared.keys.node_id(), scope)?,
+                crate::wire::encode(&reached)?,
+            )
+            .await?;
+            tx.commit().await?;
         }
     }
-    Ok(())
+    Ok(heads)
 }

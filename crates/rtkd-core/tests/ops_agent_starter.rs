@@ -95,7 +95,7 @@ impl World {
         let starter = Starter::bind(&socket, rtk_ipc::current_user_id())
             .await
             .unwrap();
-        let worker = AgentWorker::start(context.clone(), Host::Session(starter))
+        let worker = AgentWorker::start(context.clone(), Host::session(starter))
             .await
             .unwrap();
         Self {
@@ -142,6 +142,7 @@ impl World {
             executable,
             api: self.context.state_dir.join("api.sock"),
             service: 4242,
+            container: false,
         };
         let stream = rtk_ipc::connect_stream(&self.socket).await.unwrap();
         let credential = credential.to_owned();

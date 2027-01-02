@@ -22,11 +22,15 @@ pub mod http;
 pub mod llm;
 #[cfg(feature = "adapter-registry")]
 pub mod packages;
+#[cfg(feature = "adapter-pkcs11")]
+pub mod pkcs11;
 #[cfg(feature = "adapter-platform")]
 pub mod platform;
 #[cfg(feature = "adapter-postgres")]
 pub mod postgres;
+pub mod reflection;
 pub(crate) mod registry;
+pub mod review;
 pub mod schema;
 #[cfg(feature = "adapter-http")]
 pub mod shlink;
@@ -46,12 +50,12 @@ use rtk_secrets::policy::UseClause;
 use rtk_types::{PrincipalId, Timestamp};
 
 pub use registry::{
-    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, review_identity,
+    AdapterEvidence, AdapterStatus, QUEUE, built, observed_capabilities, protocols, review_identity,
 };
 pub use schema::{
     AdapterKind, AdapterManifest, AuthorityListing, Charset, CredentialPlacement, FieldRuleSpec,
-    FieldSpec, FieldType, HttpOperation, OperationManifest, ParamMap, ParamSpec, ParamType,
-    PredicateSpec, ProjectedValue, Projection, ReviewState,
+    FieldSpec, FieldType, HttpOperation, IdentifierSpec, OperationManifest, ParamMap, ParamSpec,
+    ParamType, PredicateSpec, ProjectedValue, Projection, ReviewState, use_digest,
 };
 
 /// A JWT over `header` and `claims`, signed with RS256: how an adapter proves to a provider that it
@@ -132,6 +136,8 @@ pub struct PlanInput<'a> {
     pub expires: Timestamp,
     /// The external idempotency key of a journaled E2/E3 use.
     pub ext_key: Option<ExtKey>,
+    /// The generation of the claim such a use is made under.
+    pub fence: Option<rtk_types::Generation>,
 }
 
 /// An HTTP request built entirely by an adapter. Its origin is the policy's pinned destination;
@@ -164,6 +170,9 @@ pub enum Plan {
     /// An SSH service command over a custodian-owned, pinned connection.
     #[cfg(feature = "adapter-ssh")]
     Ssh(ssh::SshPlan),
+    /// A login at a PKCS#11 device beside the custodian, whose key signs.
+    #[cfg(feature = "adapter-pkcs11")]
+    Device(Box<pkcs11::DevicePlan>),
     /// Smart-HTTP with canonical git-object projection.
     #[cfg(feature = "adapter-git")]
     Git(git::GitPlan),
@@ -180,6 +189,8 @@ pub enum Plan {
         message: Vec<u8>,
         /// The candidate tags.
         tags: Vec<Vec<u8>>,
+        /// Whether the secret's own text is the key, not what a Standard Webhooks secret encodes.
+        text: bool,
     },
     /// Decrypt an adapter-validated ciphertext with the key.
     Decrypt(Vec<u8>),
@@ -221,6 +232,79 @@ pub enum StepResult<'a> {
     MacVerdict(bool),
     /// Decrypted plaintext (the key's read right, where the operation returns it).
     Plaintext(&'a [u8]),
+}
+
+/// A bound use's answer as JSON. A charged one leaves custody as a fixed-size symbol, which no
+/// JSON object looks like: its first byte is zero. `None` for the sealed and the error symbol.
+pub fn readable(clause: &UseClause, output: &[u8]) -> Option<Vec<u8>> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter, operation, ..
+    } = &clause.form
+    else {
+        return None;
+    };
+    if output.first() != Some(&0) {
+        return Some(output.to_vec());
+    }
+    let registry = registry::Registry::compiled();
+    let answer = registry
+        .get(adapter)?
+        .manifest()
+        .operation(operation)
+        .ok()?
+        .decode_charged(output)
+        .ok()?;
+    Some(answer.release(|_| true))
+}
+
+/// Whether the adapter of a bound use can express this request (§7.11 "a closed set of typed
+/// operations"). Asked before anything is journaled, reserved or spent; custody plans the same
+/// request again when it performs it. Anything but a bound use has no grammar to ask.
+pub fn check_grammar(
+    clause: &UseClause,
+    params: &ParamMap,
+    content: Option<&[u8]>,
+    now: Timestamp,
+    expires: Timestamp,
+) -> Result<()> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter,
+        operation,
+        domain,
+    } = &clause.form
+    else {
+        return Ok(());
+    };
+    let registry = registry::Registry::compiled();
+    let bound = registry
+        .get(adapter)
+        .ok_or_else(|| crate::Error::from(rtk_types::Outcome::CapabilityAbsent))?;
+    let operation = bound.manifest().operation(operation)?;
+    if operation.content_max.is_some() != content.is_some()
+        || content
+            .zip(operation.content_max)
+            .is_some_and(|(bytes, max)| bytes.len() as u64 > max)
+    {
+        return Err(schema::outside());
+    }
+    let planned = bound.plan(&PlanInput {
+        fence: None,
+        model_reservation: None,
+        operation,
+        params,
+        content,
+        clause,
+        domain,
+        caller: PrincipalId::from_bytes([0; 16]),
+        now,
+        expires,
+        ext_key: Some(ExtKey([0; 32])),
+    });
+    match planned {
+        // A provider call is priced and reserved only after this.
+        Err(error) if error.outcome == rtk_types::Outcome::BudgetDenied => Ok(()),
+        planned => planned.map(drop),
+    }
 }
 
 /// What an adapter does with a step's result.
@@ -325,15 +409,17 @@ pub(crate) fn sign(
     ))
 }
 
-/// Whether one of `tags` is a full MAC of `message` under the key.
+/// Whether one of `tags` is a full MAC of `message` under the key, which is the secret's own `text`
+/// or what it encodes.
 #[cfg_attr(not(feature = "adapter-crypto"), allow(unused_variables))]
 pub(crate) fn verify_mac(
     value: &crate::value::SecretValue,
     message: &[u8],
     tags: &[Vec<u8>],
+    text: bool,
 ) -> bool {
     #[cfg(feature = "adapter-crypto")]
-    return crypto::verify_mac(value, message, tags);
+    return crypto::verify_mac(value, message, tags, text);
     #[cfg(not(feature = "adapter-crypto"))]
     false
 }
@@ -386,6 +472,17 @@ pub(crate) fn decrypt_check(
     }
 }
 
+/// What the person confirming a bound use of a key reads: what may be done with it, and as whom.
+pub fn authority_of(clause: &UseClause) -> Option<(String, String)> {
+    let rtk_secrets::policy::UseForm::Bound {
+        adapter, domain, ..
+    } = &clause.form
+    else {
+        return None;
+    };
+    signing_authority(built(adapter)?, domain, clause)
+}
+
 /// The authority statement a key adapter's handle shows.
 #[cfg_attr(not(feature = "adapter-crypto"), allow(unused_variables))]
 pub(crate) fn signing_authority(
@@ -400,7 +497,7 @@ pub(crate) fn signing_authority(
     if manifest.id == "ssh" {
         return Some((
             if clause.name.ends_with(":host_exec") {
-                "host authority: the separately granted host command"
+                "host authority: whatever the account's shell may do on that host, new credentials included"
             } else {
                 "git service commands on the pinned repository"
             }

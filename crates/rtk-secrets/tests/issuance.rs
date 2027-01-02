@@ -18,6 +18,7 @@ fn protocol() -> IssuanceProtocol {
         revocable_with_evidence: true,
         scope_confined: true,
         authority_lifetime: Some(defaults::GATE_MINTED_AUTHORITY_LIFETIME),
+        longest_lifetime: None,
     }
 }
 fn confinement() -> AuthorityConfinement {
@@ -26,7 +27,7 @@ fn confinement() -> AuthorityConfinement {
         sidecar_generated_authenticators: true,
         authority_parameters_sidecar_bound: true,
         external_principal_in_named_set: true,
-        human_ceremony: false,
+        human_ceremony: None,
         issuer_scope_within_operation_set: true,
     }
 }
@@ -66,20 +67,33 @@ fn admitted(n: u8) -> AdmittedUse {
         .unwrap()
 }
 fn start(book: &mut IssuanceBook, n: u8) {
+    start_with(book, n, |_| ());
+}
+fn start_with(
+    book: &mut IssuanceBook,
+    n: u8,
+    change: impl FnOnce(&mut IssuanceProtocol),
+) -> IssuanceId {
+    let instance = IssuanceId([n; 16]);
+    let mut protocol = protocol();
+    change(&mut protocol);
+    let mut confinement = confinement();
+    confinement.human_ceremony = protocol.orphan_possible().then_some([n; 32]);
     book.start(
         Intent {
-            instance: IssuanceId([n; 16]),
+            instance,
             issuer: "issuer".into(),
             idempotency_key: Some(format!("instance-{n}")),
             lineage: LineageId::from_bytes([1; 16]),
         },
-        protocol(),
+        protocol,
         &admitted(n),
-        &confinement(),
+        &confinement,
         policy().digest().unwrap(),
         now(),
     )
     .unwrap();
+    instance
 }
 fn handle(n: u8) -> EmittedHandle {
     EmittedHandle {
@@ -144,6 +158,49 @@ fn issuance_intent_unknown_outcome_and_quarantine_merge() {
     assert!(!b.closure_open(id, now()).unwrap());
     assert!(!b.closure_open(second, now()).unwrap());
     assert!(b.targets_closure(AuthorityHandleId([2; 32])));
+}
+/// Closure semantics 2: an exchange whose answer was lost, or that a crash interrupted, keeps its
+/// lineage "authority possibly live" until the issuer's own bound has passed, and an issuer that
+/// said no leaves nothing behind.
+#[test]
+fn an_orphan_ends_at_the_issuers_bound_and_a_rejection_leaves_none() {
+    let digest = policy().digest().unwrap();
+    let day = DurationMs::from_mins(24 * 60);
+    // The issuer may have been asked up to a minute after the start.
+    let until = |bound| {
+        now()
+            .saturating_add(bound)
+            .saturating_add(DurationMs::from_mins(1))
+    };
+    let later = until(day);
+    for lost in [false, true] {
+        for bound in [None, Some(day)] {
+            let mut b = IssuanceBook::default();
+            let id = start_with(&mut b, 1, |protocol| {
+                protocol.enumerable = false;
+                protocol.idempotency = false;
+                protocol.longest_lifetime = bound;
+            });
+            let lineage = b.intent(id).unwrap().lineage;
+            assert_eq!(b.orphan(lineage, now()), None);
+            b.step(id, "mint", PolicyStep::Fresh, digest).unwrap();
+            if lost {
+                b.unknown_outcome(id).unwrap();
+            }
+            assert_eq!(b.orphan(lineage, now()), Some(bound.map(until)));
+            assert!(b.authority_possibly_live(lineage, now()));
+            assert_eq!(b.authority_possibly_live(lineage, later), bound.is_none());
+            assert_eq!(b.orphan(lineage, later).is_some(), bound.is_none());
+        }
+    }
+    let mut b = IssuanceBook::default();
+    start(&mut b, 1);
+    let id = IssuanceId([1; 16]);
+    let lineage = b.intent(id).unwrap().lineage;
+    assert!(b.rejected(id).is_err(), "nothing was asked yet");
+    b.step(id, "mint", PolicyStep::Fresh, digest).unwrap();
+    assert_eq!(b.rejected(id).unwrap(), Phase::Rejected);
+    assert!(!b.authority_possibly_live(lineage, now()));
 }
 #[test]
 fn authority_confinement_lifetime_abort_and_monitor_refusals() {
@@ -292,12 +349,20 @@ fn af5_monitor_is_stale_after_its_bound_until_an_authenticated_diff() {
     monitor.ensure_current(late).unwrap();
 }
 
+/// An issuer takes time to answer, so a token that lives as long as it may ends later than that
+/// after the start.
 #[test]
-fn completion_checks_actual_minted_expiry_against_intent_start() {
+fn completion_checks_actual_minted_expiry_against_the_answer() {
+    let answered = now().saturating_add(DurationMs::from_secs(20));
+    let bound = defaults::GATE_MINTED_AUTHORITY_LIFETIME;
     for expires in [
         None,
-        Some(now()),
-        Some(now().saturating_add(DurationMs::from_days(2))),
+        Some(answered),
+        Some(
+            answered
+                .saturating_add(bound)
+                .saturating_add(DurationMs::from_millis(1)),
+        ),
     ] {
         let mut book = IssuanceBook::default();
         start(&mut book, 1);
@@ -306,9 +371,11 @@ fn completion_checks_actual_minted_expiry_against_intent_start() {
             .unwrap();
         let mut emitted = handle(1);
         emitted.issuer_expires = expires;
-        assert!(book.complete(id, vec![emitted], &[], now()).is_err());
+        assert!(book.complete(id, vec![emitted], &[], answered).is_err());
         assert!(!book.targets_closure(AuthorityHandleId([1; 32])));
-        book.complete(id, vec![handle(1)], &[], now()).unwrap();
+        let mut whole = handle(1);
+        whole.issuer_expires = Some(answered.saturating_add(bound));
+        book.complete(id, vec![whole], &[], answered).unwrap();
     }
 }
 

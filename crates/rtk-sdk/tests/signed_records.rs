@@ -366,7 +366,10 @@ fn notice(
     rtk_broker::wire::NoticeDeliver::new(
         Signed::sign(
             rtk_proto::DeliveryAnnotation {
+                wake_window: None,
                 readmitted: None,
+                proven_parent: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq,
@@ -556,6 +559,7 @@ async fn disclosure(
 ) -> Signed<rtk_proto::DisclosureIntent> {
     let signed = Signed::sign(
         rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: rtk_proto::LedgerId::from_bytes([53; 16]),
             attempt_id: rtk_types::AttemptId::from_bytes([54; 16]),
             space,
@@ -584,6 +588,53 @@ async fn disclosure(
     .await;
     applies(member, delivery).await;
     signed
+}
+
+#[tokio::test]
+async fn a_space_reader_cannot_explain_or_list_an_unheld_range() {
+    let (pki, broker, member, space) = holder(8217).await;
+    let visible = disclosure(&pki, &member, &broker, space).await;
+    let hidden = rtk_proto::LedgerId::from_bytes([12; 16]);
+    let intent = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: hidden,
+            attempt_id: rtk_types::AttemptId::from_bytes([13; 16]),
+            object: rtk_proto::DisclosedObject::ThreadRange {
+                thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+                from: rtk_types::Seq(1),
+                to: rtk_types::Seq(100),
+            },
+            ..visible.statement.clone()
+        },
+        &member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    applies(
+        &member,
+        repeat(
+            &member,
+            &broker,
+            space,
+            "rtk-sdk.disclosure",
+            rtk_codec::to_vec(&intent).unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert!(matches!(
+        member
+            .endpoint
+            .explain_metadata(rtk_explain::explain::Target::Disclosure(hidden))
+            .await,
+        Err(SdkError::Outcome(rtk_types::Outcome::NotFound))
+    ));
+    let page = member.endpoint.disclosures(space, None, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].intent, visible);
 }
 
 #[tokio::test]
@@ -846,7 +897,9 @@ async fn budget_repeat_checks_the_stored_signature_and_preserves_valid_conflicts
                 .await
                 .unwrap()
                 .policy_generation,
-            reserved_at: pki.now(),
+            reserved_at: pki
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_millis(500)),
             expires: pki
                 .now()
                 .saturating_add(rtk_types::DurationMs::from_mins(10)),
@@ -1244,6 +1297,7 @@ async fn narrowing_export_gate_checks_the_stored_signature() {
     client.wait_accepted(id, WAIT).await.unwrap();
     client.close().await;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: false,
         sources: vec![source],
         destination,
         thread: member
@@ -1370,6 +1424,7 @@ async fn a_grant_with_a_stale_signing_key_does_not_block_the_outbox() {
         device: member.device,
         grants: vec![],
         capability: rtk_proto::CapabilityRef(Vec::new()),
+        wake_bounds: None,
         revocation: vec![],
         constraints: Default::default(),
     };

@@ -294,7 +294,11 @@ fn a_batch_leaves_the_result_and_output_of_each_program_it_ran() {
         .collect();
     assert_eq!(
         names.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["rtk-types.test.bounds.json", "rtk-types.test.bounds.log"]
+        [
+            "rtk-types.test.bounds.json",
+            "rtk-types.test.bounds.log",
+            "rtk-types.test.bounds.sha256"
+        ]
     );
     let record: Record = serde_json::from_slice(
         &std::fs::read(results.path().join("programs/rtk-types.test.bounds.json")).unwrap(),

@@ -3,7 +3,7 @@
 //! every projected field through which the fake returns a function of the credential. A
 //! violation is a broken condition: opacity fails for that adapter and the label names it.
 //! Tests and the rehearsal harness drive it; production custodians never call it.
-use super::schema::{FieldRuleSpec, ParamMap};
+use super::schema::{FieldRuleSpec, FieldType, OperationManifest, ParamMap, ParamType};
 use super::{BoundAdapter, Finish, Plan, PlanInput, StepResult};
 use crate::error::{Error, Result};
 use rtk_secrets::policy::UseClause;
@@ -39,6 +39,8 @@ pub struct ReflectionReport {
     pub operation: &'static str,
     /// Projected fields whose value depends on the credential, or that carry it.
     pub broken: Vec<String>,
+    /// Both replies fit the operation's schema, so there was something to compare.
+    pub projected: bool,
 }
 
 impl ReflectionReport {
@@ -126,6 +128,7 @@ pub fn check_reflection(
             now: Timestamp::from_millis(0),
             expires: Timestamp::from_millis(u64::MAX / 2),
             ext_key: None,
+            fence: None,
         };
         let projection = project_http(adapter, &input, credential, &mut fake)?;
         projections.push((credential, projection));
@@ -156,10 +159,104 @@ pub fn check_reflection(
         }
     }
     Ok(ReflectionReport {
+        projected: projections.iter().all(|(_, p)| p.is_some()),
         adapter: manifest.id,
         operation: op.name,
         broken,
     })
+}
+
+/// One admitted value of each of `operation`'s parameters.
+fn admitted(operation: &OperationManifest) -> ParamMap {
+    use rtk_secrets::policy::Parameter;
+    operation
+        .params
+        .iter()
+        .map(|spec| {
+            let value = match spec.ty {
+                ParamType::Text { .. } => Parameter::Text("a1".into()),
+                ParamType::Integer { min, .. } => Parameter::Integer(min),
+                ParamType::Boolean => Parameter::Boolean(true),
+                ParamType::Enum(values) => Parameter::Text(values[0].into()),
+            };
+            (spec.name.to_owned(), value)
+        })
+        .collect()
+}
+
+/// A documented reply to `operation`, in which only the field `reflecting` follows `turn`.
+fn documented(operation: &OperationManifest, reflecting: Option<&str>, turn: bool) -> Vec<u8> {
+    let fields = operation.projection.iter().map(|field| {
+        let other = turn && reflecting == Some(field.name);
+        let value = match field.ty {
+            FieldType::Text { .. } => if other { "b" } else { "a" }.into(),
+            FieldType::Integer { min, .. } => (min + i64::from(other)).into(),
+            FieldType::Boolean => other.into(),
+            FieldType::List { .. } => vec![if other { "b" } else { "a" }].into(),
+            FieldType::Enum(values) => values[usize::from(other)].into(),
+        };
+        (field.name.to_owned(), value)
+    });
+    serde_json::Value::Object(fields.collect())
+        .to_string()
+        .into_bytes()
+}
+
+/// Send every operation of `adapter` as an admitted request to a fake whose reply first ignores
+/// the credential and then follows it in one projected field after another. Return, for each
+/// operation, the first field whose reflection went unnoticed or was reported without cause.
+/// An operation that is no HTTP request of plain parameters is not in the answer: its own service
+/// test covers it.
+pub fn reflecting_fields(
+    adapter: &dyn BoundAdapter,
+    clause: &UseClause,
+) -> Vec<(&'static str, Option<&'static str>)> {
+    let manifest = adapter.manifest();
+    let mut answer = Vec::new();
+    for operation in manifest.operations {
+        let params = admitted(operation);
+        let mut clause = clause.clone();
+        clause.form = rtk_secrets::policy::UseForm::Bound {
+            adapter: manifest.id.to_owned(),
+            operation: operation.name.to_owned(),
+            domain: manifest.domain.to_owned(),
+        };
+        let report = |reflecting: Option<&str>| {
+            let mut turn = false;
+            check_reflection(
+                adapter,
+                operation.name,
+                &params,
+                &clause,
+                [b"public-a", b"public-b"],
+                |_| {
+                    let body = documented(operation, reflecting, turn);
+                    turn = true;
+                    FakeResponse { status: 200, body }
+                },
+            )
+        };
+        let Ok(quiet) = report(None) else {
+            continue;
+        };
+        if !quiet.projected {
+            continue;
+        }
+        let missed = operation
+            .projection
+            .iter()
+            .filter(|field| {
+                !matches!(field.rule, FieldRuleSpec::SecretDerived)
+                    && !matches!(field.ty, FieldType::Enum(values) if values.len() < 2)
+            })
+            .map(|field| field.name)
+            .find(|field| {
+                !quiet.broken.is_empty()
+                    || !report(Some(field)).is_ok_and(|report| report.broken == [*field])
+            });
+        answer.push((operation.name, missed));
+    }
+    answer
 }
 
 /// Reflection declarations in this build, including feature-selected adapters (§21.2).
@@ -175,8 +272,8 @@ pub struct EchoObservation {
     pub distinguishable: bool,
 }
 
-/// Run the real response scrubber against two public markers. Non-literal
-/// external outcomes are injected as opaque symbols, per §15.4.
+/// Run the real response scrubber against replies that a helping destination makes of two public
+/// markers. The whole way through the sidecar is a service test of its own.
 pub fn echo_observations() -> Vec<EchoObservation> {
     let markers = [b"public rehearsal color A", b"public rehearsal color B"];
     let scrubbers = markers.map(|marker| crate::scrub::Scrubber::new(marker));
@@ -200,16 +297,25 @@ pub fn echo_observations() -> Vec<EchoObservation> {
             markers.map(|m| data_encoding::HEXLOWER.encode(m).into_bytes()),
         ),
         examine("constant response", [b"ok".to_vec(), b"ok".to_vec()]),
-        examine("chunked", [b"chunk-A".to_vec(), b"chunk-B".to_vec()]),
         examine(
-            "compressed",
-            [b"compressed-A".to_vec(), b"compressed-B".to_vec()],
+            "pieces",
+            markers.map(|m| m.chunks(5).collect::<Vec<_>>().join(&b'/')),
+        ),
+        examine(
+            "reversed",
+            markers.map(|m| m.iter().rev().copied().collect()),
         ),
         examine(
             "reader-selected encryption",
-            [b"box-A".to_vec(), b"box-B".to_vec()],
+            markers.map(|m| m.iter().zip(1u8..).map(|(byte, key)| byte ^ key).collect()),
         ),
-        examine("comparison", [b"no".to_vec(), b"yes".to_vec()]),
+        examine(
+            "comparison",
+            markers.map(|m| {
+                let yes = m.as_slice() > b"public rehearsal color A".as_slice();
+                if yes { "yes" } else { "no" }.into()
+            }),
+        ),
         examine(
             "transformed process output",
             markers.map(|m| rtk_crypto::sha256(m).to_vec()),

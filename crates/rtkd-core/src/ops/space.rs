@@ -1,4 +1,5 @@
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_policy::SpaceTemplate;
 use rtk_sdk::SpaceKind;
 
@@ -20,10 +21,30 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            let mut view = held(&endpoint, input.space).await?;
             let sdk = endpoint.endpoint();
+            let (source, through) = sdk.recovery_prefix(input.space).await.map_err(domain)?;
+            let mut view = held(&endpoint, source).await?;
+            if let Some(through) = through {
+                view.agents_held = Some(if source == input.space {
+                    format!(
+                        "This space is closed. Its agreed history ends at position {}. Use the new group for messages.",
+                        through.0
+                    )
+                } else {
+                    format!(
+                        "This read-only archive shows the original policy through position {}. The new group is not serving.",
+                        through.0
+                    )
+                });
+                return crate::api::completed(operation, view);
+            }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
+            if view.closed.is_none() && !view.removed {
+                let missing = sdk.undeclared_egress(input.space).await.map_err(domain)?;
+                view.undeclared = missing.map(|missing| undeclared(input.space, &missing));
+                super::labels::check_secret_destinations(&context, &mut view).await;
+            }
             crate::api::completed(operation, view)
         }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
@@ -43,29 +64,43 @@ pub(super) async fn dispatch(
             .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
-            let templates = [
-                SpaceTemplate::Direct,
-                SpaceTemplate::Solo,
-                SpaceTemplate::Team,
-                SpaceTemplate::Swarm,
-                SpaceTemplate::Incident,
-                SpaceTemplate::Community,
-                SpaceTemplate::Forum,
-                SpaceTemplate::Announce,
-                SpaceTemplate::Paste,
-            ];
-            let items = templates
+            let verified = endpoint
+                .endpoint()
+                .release_verified()
+                .await
+                .map_err(domain)?;
+            let mut items = SpaceTemplate::ALL
                 .into_iter()
                 .map(|template| {
-                    let document = endpoint.release_template(template)?;
-                    template_view(&document)
+                    template_view(&rtk_policy::TemplateDocument::builtin(template), verified)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            for document in crate::templates::installed(endpoint.state_directory()).await? {
+                // One that no longer stands, as after its root's rotation, does not hide the rest.
+                match endpoint
+                    .endpoint()
+                    .check_template_publisher(document.clone())
+                    .await
+                {
+                    Ok(()) => items.push(template_view(&document, verified)?),
+                    Err(error) => rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Policy,
+                        "installed space template left out of the list",
+                        outcome = error.outcome()
+                    ),
+                }
+            }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::TemplateGet, Request::TemplateGet(input)) => {
-            let template = template_for(&endpoint, &input.template)?;
-            crate::api::completed(operation, template_view(&template)?)
+            let template = template_for(&endpoint, &input.template).await?;
+            let verified = endpoint
+                .endpoint()
+                .release_verified()
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, template_view(&template, verified)?)
         }
         (OperationId::SpaceUpdate, Request::SpaceUpdate(input)) => {
             let current = endpoint
@@ -79,7 +114,7 @@ pub(super) async fn dispatch(
             }
             group.required_proven.extend(input.required_proven);
             if let Some(profile) = input.profile {
-                group.profile = profile_for(profile);
+                group.profile = profile.into();
             }
             if let Some(history) = input.history_policy {
                 group.history = history_for(
@@ -118,6 +153,16 @@ pub(super) async fn dispatch(
                 witness_k,
                 goes_public: input.goes_public,
                 register_writers: input.register_writers.map(register_writers),
+                linked_ceiling: input
+                    .linked_ceiling
+                    .map(|names| {
+                        names
+                            .iter()
+                            .map(rtk_policy::Right::new)
+                            .collect::<std::result::Result<_, _>>()
+                    })
+                    .transpose()
+                    .map_err(|_| Error::malformed("a right in linked_ceiling"))?,
                 ..Default::default()
             };
             commit_policy(
@@ -138,6 +183,13 @@ pub(super) async fn dispatch(
                 .check_space_administration(input.space)
                 .await
                 .map_err(domain)?;
+            use rtk_api::dto::ExistingMessages;
+            if input.existing_messages == Some(ExistingMessages::Preview) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "This time limit affects existing chat messages through the current position. It can shorten their lifetime and cannot be undone. To proceed set existing_messages to confirm-irreversible.",
+                ));
+            }
             // Complete envelope edits include trigger/auditor options and therefore use the
             // SDK's freshness gate. The dedicated protective legal-hold path remains usable
             // before feeds are available (PRD §8.3).
@@ -169,6 +221,8 @@ pub(super) async fn dispatch(
                 hide_until_floor: false,
             };
             let change = rtk_sdk::space_management::PolicyChange {
+                tighten_existing: input.existing_messages
+                    == Some(ExistingMessages::ConfirmIrreversible),
                 retention: Some(input.retention),
                 retention_options: Some(RetentionOptions {
                     allowed_triggers,
@@ -263,12 +317,7 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
                 .await
-                .map_err(|error| match error.outcome() {
-                    Outcome::CapabilityAbsent => Error::absent(
-                        "a space holds people of at most two organizations in this version",
-                    ),
-                    _ => domain(error),
-                })?;
+                .map_err(domain)?;
             let elsewhere = std::time::Duration::ZERO;
             let sent = context
                 .decided(&endpoint, principal, input.space, elsewhere)
@@ -291,7 +340,15 @@ pub(super) async fn dispatch(
             search(operation, input, &endpoint).await
         }
         (OperationId::SpaceRemove, Request::SpaceRemove(input)) => {
-            let member = (input.principal, input.device);
+            if input.device.is_some() != input.since.is_some() {
+                return Err(Error::malformed(
+                    "supply device and since together from space.get",
+                ));
+            }
+            let member = (
+                input.principal,
+                input.device.zip(input.since.map(rtk_types::Seq)),
+            );
             remove(operation, input.space, member, &context, &endpoint).await
         }
         (OperationId::SpaceLeave, Request::SpaceLeave(input)) => {
@@ -322,7 +379,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::Dm, Request::Dm(input)) => {
             use rtk_api::dto::DmRequest;
-            let template = endpoint.release_template(SpaceTemplate::Direct)?;
+            let template = rtk_policy::TemplateDocument::builtin(SpaceTemplate::Direct);
             let mut choosing = None;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
@@ -392,7 +449,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::SpaceFork, Request::SpaceFork(input)) => {
-            let template = template_for(&endpoint, &input.create.template)?;
+            let template = template_for(&endpoint, &input.create.template).await?;
             let options = creation_options(&endpoint, input.create).await?;
             let client = endpoint.sequencer().await.ok();
             let space = match endpoint
@@ -421,11 +478,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .complete_fork_attachments(
-                        space,
-                        rtk_proto::MAX_BUNDLE_LEN as u64,
-                        client.as_ref(),
-                    )
+                    .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
                     .await
                     .map_err(domain)?;
                 client.flush();
@@ -445,38 +498,54 @@ pub(super) async fn dispatch(
     }
 }
 
-pub(super) fn template_for(
+async fn template_for(
     endpoint: &EndpointRuntime,
     id: &rtk_types::CapabilityId,
 ) -> Result<rtk_policy::TemplateDocument> {
-    let template = match id.as_str() {
-        "template.direct" => SpaceTemplate::Direct,
-        "template.solo" => SpaceTemplate::Solo,
-        "template.team" => SpaceTemplate::Team,
-        "template.swarm" => SpaceTemplate::Swarm,
-        "template.incident" => SpaceTemplate::Incident,
-        "template.community" => SpaceTemplate::Community,
-        "template.forum" => SpaceTemplate::Forum,
-        "template.announce" => SpaceTemplate::Announce,
-        "template.paste" => SpaceTemplate::Paste,
-        _ => {
-            return Err(Error::refused(
-                Outcome::NotFound,
-                "Unknown template. This build cannot check an organization's template yet.",
-            ));
-        }
-    };
-    endpoint.release_template(template)
+    if let Some(template) = SpaceTemplate::named(id.as_str()) {
+        return Ok(rtk_policy::TemplateDocument::builtin(template));
+    }
+    let document = crate::templates::installed(endpoint.state_directory())
+        .await?
+        .into_iter()
+        .find(|document| document.id() == id.as_str())
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "Unknown template."))?;
+    endpoint
+        .endpoint()
+        .check_template_publisher(document.clone())
+        .await
+        .map_err(domain)?;
+    Ok(document)
 }
 
-fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto::TemplateView> {
+fn template_view(
+    template: &rtk_policy::TemplateDocument,
+    release_verified: bool,
+) -> Result<rtk_api::dto::TemplateView> {
     Ok(rtk_api::dto::TemplateView {
         id: template
-            .template
             .id()
             .parse()
             .map_err(|_| Error::malformed("template id"))?,
-        description: template.template.description().to_owned(),
+        description: match template.publisher {
+            rtk_policy::TemplatePublisher::Release => template.template.description().to_owned(),
+            rtk_policy::TemplatePublisher::Org(org) => {
+                format!(
+                    "Published by {org}. Based on {}: {}",
+                    template.template.id(),
+                    template.template.description()
+                )
+            }
+        },
+        publisher: match template.publisher {
+            rtk_policy::TemplatePublisher::Release if release_verified => {
+                rtk_api::dto::TemplateSource::Release
+            }
+            rtk_policy::TemplatePublisher::Release => rtk_api::dto::TemplateSource::Program,
+            rtk_policy::TemplatePublisher::Org(org) => {
+                rtk_api::dto::TemplateSource::Organization { org }
+            }
+        },
         confidentiality: template.policy.confidentiality,
         discoverability: template.policy.discoverability,
         required_capabilities: match template.template {
@@ -546,7 +615,7 @@ async fn search(
         .transpose()
         .map_err(|_| Error::malformed("search cursor"))?;
     let found = endpoint
-        .sequencer()
+        .sequencer_for(input.space)
         .await?
         .search_posts(
             input.space,
@@ -793,12 +862,6 @@ async fn reachable_keys(endpoint: &EndpointRuntime) -> String {
     reason
 }
 
-fn profile_for(profile: rtk_api::dto::CryptoProfile) -> rtk_mls::Profile {
-    match profile {
-        rtk_api::dto::CryptoProfile::Standard => rtk_mls::Profile::Standard,
-        rtk_api::dto::CryptoProfile::LongTermConfidential => rtk_mls::Profile::LongTermConfidential,
-    }
-}
 pub(super) fn history_choice(history: &rtk_mls::HistoryPolicy) -> rtk_api::dto::HistoryPolicy {
     match history {
         rtk_mls::HistoryPolicy::None => rtk_api::dto::HistoryPolicy::None,
@@ -869,14 +932,18 @@ pub(super) async fn apply_policy(
     }
     // `list` alone may change whether a space is listed, and its card (§13.9), which the SDK
     // decides. Whoever may not make another change is told so, whether or not a broker answers.
-    if change.policy.is_none() && change.discoverability.is_none() && change.card.is_none() {
+    if change.successors.is_none()
+        && change.policy.is_none()
+        && change.discoverability.is_none()
+        && change.card.is_none()
+    {
         endpoint
             .endpoint()
             .check_space_administration(space)
             .await
             .map_err(domain)?;
     }
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(space).await?;
     let (outbox, generation) = endpoint
         .endpoint()
         .change_space_policy(space, base, change)
@@ -1021,7 +1088,7 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
         .request_space_leave(space)
         .await
         .map_err(domain)?;
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return Ok(());
     };
     client.flush();
@@ -1038,10 +1105,14 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
 async fn remove(
     operation: OperationId,
     space: rtk_types::SpaceId,
-    (principal, device): (rtk_types::PrincipalId, Option<rtk_types::DeviceId>),
+    (principal, admission): (
+        rtk_types::PrincipalId,
+        Option<(rtk_types::DeviceId, rtk_types::Seq)>,
+    ),
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    let device = admission.map(|(device, _)| device);
     if principal == endpoint.principal() {
         context.require_secret_owner().await?;
     }
@@ -1138,7 +1209,40 @@ async fn remove(
             // Somebody may have taken this device out since the look above, and a space that it is
             // out of takes no leave. With that, what this device gave ended for everybody. What
             // another device of this principal gave may go on, so then the refusal stands.
-            return match endpoint.endpoint().space_info(space).await {
+            let sdk = endpoint.endpoint();
+            let mut changes = sdk.changes();
+            let mut current = sdk.space_info(space).await;
+            if refusal.outcome() == Outcome::NotFound && from_here == ended_secrets {
+                // Subscribe before reading. The broker can refuse this request
+                // while its earlier Remove is still waiting for fan-out.
+                let started = tokio::time::Instant::now();
+                let limit = std::time::Duration::from_secs(5);
+                let result = tokio::time::timeout(limit, async {
+                    while current
+                        .as_ref()
+                        .is_ok_and(|info| info.state != rtk_sdk::SpaceState::Removed)
+                    {
+                        if changes.changed().await.is_err() {
+                            break;
+                        }
+                        current = sdk.space_info(space).await;
+                    }
+                })
+                .await;
+                rtk_env::log::note!(
+                    Wait,
+                    rtk_env::log::Step::Admission,
+                    "waited for the removal after the broker could not find our membership",
+                    limit = limit,
+                    elapsed = started.elapsed(),
+                    space,
+                    timed_out = result.is_err(),
+                    removed = current
+                        .as_ref()
+                        .is_ok_and(|info| info.state == rtk_sdk::SpaceState::Removed)
+                );
+            }
+            return match current {
                 Ok(info)
                     if info.state == rtk_sdk::SpaceState::Removed && from_here == ended_secrets =>
                 {
@@ -1154,12 +1258,35 @@ async fn remove(
                 _ => Err(refusal),
             };
         }
+        let current = endpoint
+            .endpoint()
+            .space_info(space)
+            .await
+            .map_err(domain)?;
+        if current.state == rtk_sdk::SpaceState::Removed {
+            return crate::api::completed(
+                operation,
+                rtk_api::dto::Departure {
+                    generation: current.policy_generation,
+                    seq: current.cursor,
+                    ended_secrets,
+                },
+            );
+        }
+        let deadline = match current.pending_leaves.get(&principal) {
+            Some((at, true)) => format!(
+                "Removal is overdue since {}. Ask another member to come online.",
+                at.rfc3339()
+            ),
+            Some((at, false)) => format!("Members must commit your removal by {}.", at.rfc3339()),
+            None => "Removal is pending.".to_owned(),
+        };
         return crate::api::reported(
             operation,
             Outcome::LeavePending,
             None,
             Some(&format!(
-                "you left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
+                "{deadline} You left: nothing is sent or read here any more. Another member's device takes you off the list when it is online. {ended_secrets} secrets you shared in the space have ended for everybody, since nobody else could revoke them. To come back you need a new invitation"
             )),
         );
     }
@@ -1170,9 +1297,9 @@ async fn remove(
         Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
         _ => {}
     }
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(space).await?;
     let members = sdk
-        .order_removal(space, principal, device)
+        .order_removal(space, principal, admission)
         .await
         .map_err(domain)?;
     if members.is_empty() {
@@ -1201,10 +1328,11 @@ async fn remove(
         .await
         .map_err(domain)?
         .policy_generation;
+    rtk_env::failpoint!("space.removal.ordered").map_err(domain)?;
     // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
-        match take_out(sdk, &client, space, *device, *since).await {
+        match take_out(sdk, &client, space, principal, *device, *since).await {
             Ok(()) => {}
             Err(NotOut::Unanswered) => break,
             Err(NotOut::Refused(error)) => {
@@ -1273,12 +1401,15 @@ async fn take_out(
     sdk: &rtk_sdk::Endpoint,
     client: &rtk_sdk::BrokerClient,
     space: rtk_types::SpaceId,
+    principal: rtk_types::PrincipalId,
     device: rtk_types::DeviceId,
     since: Option<rtk_types::Seq>,
 ) -> std::result::Result<(), NotOut> {
     let mut tries = 0;
     loop {
-        let queued = sdk.queue_removal_of(space, device, since).await;
+        let queued = sdk
+            .queue_member_removal(space, Some(principal), device, since)
+            .await;
         let Some(outbox) = queued.map_err(|error| NotOut::Refused(domain(error)))? else {
             return Ok(());
         };
@@ -1322,7 +1453,7 @@ async fn close(
         .is_none()
     {
         let outbox = sdk.close_space(space).await.map_err(domain)?;
-        if let Ok(client) = endpoint.sequencer().await {
+        if let Ok(client) = endpoint.sequencer_for(space).await {
             client.flush();
             match client
                 .wait_accepted(outbox, std::time::Duration::from_secs(20))
@@ -1387,10 +1518,10 @@ pub(super) async fn creation_plan(
     SpaceKind,
     rtk_sdk::space_management::CreationOptions,
 )> {
-    let template = template_for(endpoint, &input.template)?;
+    let template = template_for(endpoint, &input.template).await?;
     let options = creation_options(endpoint, input).await?;
     let kind = match template.template {
-        SpaceTemplate::Solo => SpaceKind::Solo,
+        SpaceTemplate::Solo | SpaceTemplate::Paste => SpaceKind::Solo,
         SpaceTemplate::Direct => return Err(Error::malformed("direct template requires dm")),
         _ => SpaceKind::Group,
     };
@@ -1455,7 +1586,8 @@ async fn creation_options(
         (None, Vec::new())
     };
     let group = rtk_mls::GroupPolicy {
-        profile: profile_for(input.profile),
+        external_rejoin: input.external_rejoin,
+        profile: input.profile.into(),
         history: history_for(
             input.history_policy,
             input.archive_custodians,
@@ -1495,17 +1627,45 @@ fn verified_within(policy: rtk_api::dto::VerifiedWithinPolicy) -> rtk_sdk::Verif
     }
 }
 
+/// How often the upkeep looks whether a declaration has to be renewed.
+const DECLARATIONS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the members are not told of this device, what follows, and the command that tells them with
+/// everything this device knows already in it (PRD §7.5).
+fn undeclared(space: rtk_types::SpaceId, missing: &rtk_sdk::Undeclared) -> String {
+    if !missing.never {
+        return "This device's statement of where the content of this space goes is out of date. It renews it by itself, at the latest before it next says something here. Until then the space's label says that a member's declaration is missing.".into();
+    }
+    let known = if missing.known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It adds what it knows itself: {}.",
+            missing.known.join(", ")
+        )
+    };
+    format!(
+        "The members are not told where the content of this space goes from this device. So the space's label says that a member's declaration is missing, and whether the server's operator can read here stays unknown. Only you know which model reads here. Run `rtk egress declare --space {space} --model PROVIDER`, with `local` for a model on this machine and `none` if no model reads here.{known} Afterwards this device keeps the statement current by itself."
+    )
+}
+
 impl DispatchContext {
     /// Drive admission-key rotation (§13.9) for the owner and managed agents.
     pub async fn run_admission(self: Arc<Self>) {
         let stop = &self.lifecycle.shutdown;
         let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut declared = None::<tokio::time::Instant>;
         loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 _ = beat.tick() => {}
+            }
+            // Declarations get old by the hour (§7.5).
+            let declare = declared.is_none_or(|at| at.elapsed() >= DECLARATIONS);
+            if declare {
+                declared = Some(tokio::time::Instant::now());
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
@@ -1516,7 +1676,18 @@ impl DispatchContext {
                         () = stop.cancelled() => return,
                         result = runtime.endpoint().maintain_admission_keys(&client) => {
                             if let Err(error) = result {
-                                tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+                                note!(Warn, Step::Admission, "admission key upkeep deferred to the next pass", principal = runtime.principal(), outcome = error.outcome());
+                            }
+                        }
+                    }
+                    // Only while the device is connected anyway.
+                    if declare && client.status().borrow().in_session() {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            result = runtime.endpoint().maintain_declarations() => {
+                                if let Err(error) = result {
+                                    note!(Warn, Step::Admission, "declaration upkeep deferred", principal = runtime.principal(), retry = DECLARATIONS, outcome = rtk_types::HasOutcome::outcome(&error));
+                                }
                             }
                         }
                     }
@@ -1538,10 +1709,22 @@ impl DispatchContext {
                 return;
             };
             if let Err(error) = runtime.endpoint().drive_rejoin(&client).await {
-                tracing::warn!(outcome = %error.outcome(), "safe rejoin continues at the next pass");
+                note!(
+                    Warn,
+                    Step::Readmission,
+                    "safe rejoin continues at the next pass",
+                    principal = runtime.principal(),
+                    outcome = error.outcome()
+                );
             }
             if let Err(error) = runtime.endpoint().drive_readmissions(&client).await {
-                tracing::warn!(outcome = %error.outcome(), "readmission continues at the next pass");
+                note!(
+                    Warn,
+                    Step::Readmission,
+                    "readmission continues at the next pass",
+                    principal = runtime.principal(),
+                    outcome = error.outcome()
+                );
             }
         };
         loop {

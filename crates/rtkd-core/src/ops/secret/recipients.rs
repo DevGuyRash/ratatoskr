@@ -2,8 +2,9 @@
 //! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it and its device signed it, whether its class and
 //! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_sdk::SecretRecipient;
-use rtk_secrets::custody::{CarryMode, ClassBasis, Custody, RecipientPath, check_recipient};
+use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
 use rtk_types::{PrincipalId, SpaceId};
 
 /// How long a recipient's endpoint has to answer. One that is away answers when it returns, and
@@ -74,31 +75,30 @@ pub(super) async fn own_custodian(
     }))
 }
 
+/// What its creator can do instead (§7.11): carry it onward (S1), or let it be read (S3).
+pub(crate) const ALTERNATIVES: &str = "can't be given a secret to use: its agent could read the value, or its uses pass no gate. If it only has to carry the secret to somebody else, name that person or agent as the recipient, and let this one pass the sealed message on with `rtk secret forward`. It could never read it. If it may read the value, its controller can choose that, and you can send it as an ordinary message. Advisory, no bound: being told not to read a value is an instruction, not a control.";
+
 /// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
 pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
     let evidence = rtk_custodian::adapter::observed_capabilities(policy);
-    for clause in &policy.uses {
-        let path = RecipientPath {
-            mode: if clause.class == UseClass::Mediated(MraClass::Mra4) {
-                CarryMode::S2Contained
-            } else {
-                CarryMode::S2Bound
-            },
-            agent: recipient.agent,
-            enforcement: recipient.enforcement,
-            custody: Custody {
-                class: recipient.class,
-                basis: ClassBasis::Declared,
-            },
-            veiled: clause.class == UseClass::Veiled,
-            signed_same_host_ack: policy.acknowledgments.same_host_custody,
-            require_attested: policy.require_attested,
-        };
-        check_recipient(&evidence, path)
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custody class"))?;
-    }
-    Ok(())
+    check_s2(
+        policy,
+        &evidence,
+        recipient.agent,
+        recipient.enforcement,
+        Custody {
+            class: recipient.class,
+            basis: ClassBasis::Declared,
+        },
+    )
+    .map_err(|error| match error.outcome() {
+        Outcome::UnsupportedForRecipient => Error::Explained {
+            outcome: Outcome::UnsupportedForRecipient,
+            reason: format!("{} {ALTERNATIVES}", recipient.principal),
+        },
+        outcome => Error::refused(outcome, "secret recipient custody class"),
+    })
 }
 
 /// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its
@@ -133,6 +133,23 @@ pub(super) async fn admit(
         .map(drop)
 }
 
+/// What other people's devices said yes to. Everything between the yes and the sealing may wait, so
+/// whoever seals asks [`Self::stands`] right before.
+pub(super) struct Agreed {
+    space: SpaceId,
+    devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+    offered: rtk_sdk::OfferedSecret,
+}
+impl Agreed {
+    pub(super) async fn stands(&self, sdk: &rtk_sdk::Endpoint) -> Result<()> {
+        sdk.secret_consents_stand(self.space, self.devices.clone(), self.offered.clone())
+            .await
+            .map_err(|error| {
+                Error::refused(error.outcome(), "secret recipient consent, before sealing")
+            })
+    }
+}
+
 async fn consents(
     client: &rtk_sdk::BrokerClient,
     space: SpaceId,
@@ -141,7 +158,7 @@ async fn consents(
     devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
     transfer: Option<rtk_types::RequestId>,
     authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
-) -> Result<Vec<rtk_sdk::SecretConsent>> {
+) -> Result<(Vec<rtk_sdk::SecretConsent>, Agreed)> {
     let offered = rtk_sdk::OfferedSecret {
         carried_from: policy
             .carry_key
@@ -171,8 +188,8 @@ async fn consents(
             .map(|clause| (clause.name.clone(), clause.class))
             .collect(),
     };
-    let consents = client
-        .secret_consents(space, devices, offered, ANSWER)
+    let (space, consents) = client
+        .secret_consents_with_space(space, devices.clone(), offered.clone(), ANSWER)
         .await
         .map_err(|error| {
             if policy.carry_key.is_some() && error.outcome() == Outcome::PolicyInputStale {
@@ -187,7 +204,17 @@ async fn consents(
             "The recipient already has this generation or another transfer is pending. No uses moved.",
         )),
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
-        None => Ok(consents),
+        None => {
+            rtk_env::failpoints::rendezvous("secret.recipient.agreed").await;
+            Ok((
+                consents,
+                Agreed {
+                    space,
+                    devices,
+                    offered,
+                },
+            ))
+        }
     }
 }
 
@@ -212,6 +239,20 @@ pub(super) async fn checkable(
     Ok(())
 }
 
+/// A system installation without an administrator admission needs the
+/// same independent authority and log evidence as a remote custodian.
+pub(super) async fn check_import_device(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    custodian: &crate::custody::CustodianPeer,
+) -> Result<()> {
+    match checkable(endpoint, custodian).await {
+        Err(error) if error.outcome() == Outcome::CapabilityAbsent => Err(Error::absent(
+            "the installed custodian cannot check your confirming device. Link one with rtk enroll --add-device and have the administrator run rtkd device admit --service NAME --code CODE. For an existing device repeat its admission with the original answer and code, or install the organization's --broker and --kt-trust files and wait for its device declaration",
+        )),
+        result => result,
+    }
+}
+
 /// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
 /// this daemon checks itself (§7.11 zero-trust table).
 pub(crate) async fn evidence(
@@ -227,15 +268,19 @@ pub(crate) async fn evidence(
             .named_key(principal, device, source.as_ref())
             .await
             .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
+        let sdk = endpoint.endpoint();
+        let (root, rotations) = sdk
+            .org_root_with_rotations(named.authority.org)
+            .await
+            .map_err(domain)?;
         let proof = rtk_custodian::KeyEvidence {
+            rotations,
             acceptance: None,
             authority: named.authority,
             named: named.named,
             checkpoint: named.proof.checkpoint,
             lookup: named.proof.lookup,
         };
-        let sdk = endpoint.endpoint();
-        let root = sdk.org_root(proof.authority.org).await.map_err(domain)?;
         match proof.check_publication(&root, principal, device, sdk.now()) {
             Ok(()) => return Ok(proof),
             Err(error)
@@ -256,15 +301,66 @@ pub(crate) async fn evidence(
     }
 }
 
-/// The evidence an activation of `policy` confirmed on `device` needs before `custodian` seals the
-/// value to another one: for the confirming device and each remote recipient. A local
-/// custodian uses the current keys verified here.
+/// The yes of everybody else a made secret is for. It asks again where the last one lapsed while a
+/// person decided or the secret waited. The recipient's device signature, not a status from this
+/// endpoint, travels.
+async fn asked(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Record,
+) -> Result<Option<(Vec<rtk_sdk::SecretConsent>, Agreed)>> {
+    let policy = &record.policy;
+    let devices = policy
+        .recipients
+        .iter()
+        .filter(|recipient| recipient.principal != policy.creator)
+        .map(|recipient| {
+            recipient
+                .device
+                .map(|device| (recipient.principal, device))
+                .ok_or_else(|| {
+                    Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if devices.is_empty() {
+        return Ok(None);
+    }
+    let authority = record
+        .authority
+        .as_ref()
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
+    let client = endpoint.sequencer().await?;
+    consents(
+        &client,
+        record.space,
+        policy,
+        authority.statement.nonce,
+        devices,
+        None,
+        None,
+    )
+    .await
+    .map(Some)
+}
+
+/// Whether a sealed secret may go out to those it is for: it may have waited for the server, or for
+/// its exchange, since they said yes (§12.9).
+pub(crate) async fn still_agreed(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    record: &crate::secret_state::Record,
+) -> Result<()> {
+    asked(endpoint, record).await.map(drop)
+}
+
+/// Evidence for the deciding device and each remote recipient. An installed
+/// custodian can use its own admission for imports that stay with the creator.
+/// Recheck the recipients’ consent immediately before sealing.
 pub(super) async fn activation_evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     custodian: &crate::custody::CustodianPeer,
     record: &crate::secret_state::Record,
     device: rtk_types::DeviceId,
-) -> Result<rtk_custodian::ingest::Delivery> {
+) -> Result<(rtk_custodian::ingest::Delivery, Option<Agreed>)> {
     let mut delivery = rtk_custodian::ingest::Delivery::default();
     let policy = &record.policy;
     let own = custodian.describe().await?.identity;
@@ -280,40 +376,41 @@ pub(super) async fn activation_evidence(
                         .any(|key| recipient.custodian == (*key).into())
         })
         .collect();
-    if others.is_empty() {
-        return Ok(delivery);
-    }
-    // Refresh an offer that expired while the person was deciding. The
-    // recipient's device signature, not a status from this endpoint, travels.
-    let devices = others
-        .iter()
-        .filter(|r| r.principal != policy.creator)
-        .map(|r| {
-            r.device.map(|id| (r.principal, id)).ok_or_else(|| {
-                Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut agreed = BTreeMap::new();
-    if !devices.is_empty() {
-        let authority = record
-            .authority
-            .as_ref()
-            .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
-        let client = endpoint.sequencer().await?;
-        for consent in consents(
-            &client,
-            record.space,
-            policy,
-            authority.statement.nonce,
-            devices,
-            None,
-            None,
-        )
-        .await?
+    if others.is_empty() && custodian.ingests_locally().is_ok() {
+        if !custodian.needs_import_evidence(policy.creator)?
+            || !matches!(
+                creation_origin(record)?,
+                IngestOrigin::Import | IngestOrigin::ImportFromDevice
+            ) && !super::creation::mints(record)?
         {
+            // The administrator may have admitted this device long ago. The log says whether it
+            // still stands, and the custodian decides what follows from its silence.
+            if custodian.stands_apart() && custodian.checks_named_keys().is_ok() {
+                match evidence(endpoint, policy.creator, device).await {
+                    Ok(proof) => delivery.named.push(proof),
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Custodian,
+                            "no log evidence for the confirming device; the custodian decides without it",
+                            creator = policy.creator,
+                            device,
+                            outcome = error.outcome()
+                        );
+                    }
+                }
+            }
+            return Ok((delivery, None));
+        }
+        check_import_device(endpoint, custodian).await?;
+    }
+    let mut proofs = BTreeMap::new();
+    let mut agreed = None;
+    if let Some((answers, yes)) = asked(endpoint, record).await? {
+        agreed = Some(yes);
+        for consent in answers {
             if let Some(proof) = consent.acceptance {
-                agreed.insert((proof.statement.recipient, proof.statement.device), proof);
+                proofs.insert((proof.statement.recipient, proof.statement.device), proof);
             }
         }
     }
@@ -368,7 +465,7 @@ pub(super) async fn activation_evidence(
         }
         if custodian.stands_apart() {
             let mut proof = evidence(endpoint, recipient.principal, device).await?;
-            proof.acceptance = agreed.remove(&(recipient.principal, device));
+            proof.acceptance = proofs.remove(&(recipient.principal, device));
             delivery.named.push(proof);
         } else {
             delivery.local.push(CustodianRecipient {
@@ -378,7 +475,10 @@ pub(super) async fn activation_evidence(
             });
         }
     }
-    Ok(delivery)
+    if let Some(agreed) = &agreed {
+        agreed.stands(endpoint.endpoint()).await?;
+    }
+    Ok((delivery, agreed))
 }
 
 /// Require consent to the child, with the original maker and this relayer
@@ -391,9 +491,9 @@ pub(super) async fn relay_evidence(
     recipient: &SecretRecipient,
     request_id: rtk_types::RequestId,
     authority: rtk_proto::Signed<rtk_proto::SecretAuthority>,
-) -> Result<Option<Box<rtk_custodian::KeyEvidence>>> {
+) -> Result<(Option<Box<rtk_custodian::KeyEvidence>>, Agreed)> {
     floor(child, recipient)?;
-    let answers = consents(
+    let (answers, agreed) = consents(
         client,
         authority.statement.space,
         child,
@@ -409,11 +509,11 @@ pub(super) async fn relay_evidence(
         .and_then(|a| a.acceptance)
         .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "relay consent"))?;
     if !peer.stands_apart() {
-        return Ok(None);
+        return Ok((None, agreed));
     }
     let mut proof = evidence(endpoint, recipient.principal, recipient.device).await?;
     proof.acceptance = Some(acceptance);
-    Ok(Some(Box::new(proof)))
+    Ok((Some(Box::new(proof)), agreed))
 }
 
 /// An S1 recipient outside the source answers privately, with the same

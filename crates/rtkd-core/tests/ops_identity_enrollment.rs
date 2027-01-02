@@ -13,8 +13,9 @@ mod identity;
 mod support;
 
 use identity::{
-    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, approve_link, classified, confirmation, enroll,
-    install, new_device, new_device_with_key, new_device_with_keys, posture, proposed, reported,
+    ORIGIN, PRESENT, Passkey, RP_ID, VERIFIED, approve_link, classified, confirmation, decide_with,
+    enroll, install, new_device, new_device_with_key, new_device_with_keys, owner_shell, posture,
+    proposed, reported,
 };
 use rtk_api::{dto::*, ops};
 use rtk_broker::wire::{KtCurrent, KtRead};
@@ -58,6 +59,7 @@ on_daemon_stack! {
     without_a_server_no_recovery_code_is_made_and_the_person_reads_why
     a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_the_authority
     controllers_on_the_agents_own_machine_are_refused_on_either_device
+    security_keys_let_a_second_device_decide_beside_them
     an_organization_declares_a_member_whose_controllers_are_on_another_machine
     nothing_an_agent_changes_in_a_carried_text_is_taken
     a_key_an_agent_left_among_the_controllers_is_named
@@ -103,6 +105,7 @@ fn issue(
         recipient: native.public_key().to_bytes(),
         principal,
         lifetime,
+        may_add_agents: false,
     })
 }
 
@@ -738,6 +741,8 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     };
     let next = RecoveryCode::generate(&mut rand_core::OsRng);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),
@@ -817,6 +822,8 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         ..recovered.clone()
     };
     let again = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -834,6 +841,8 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     // The code in force admits nobody either where it cannot be replaced in the same step, as with
     // a change dated before the last one. Nothing of it is announced, and that code stays good.
     let backdated = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         rotated_at: rtk_types::Timestamp::from_millis(now.as_millis() - 1),
         ..again
     };
@@ -862,10 +871,10 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
     assert_eq!(made.unwrap(), None);
     // Nobody is asked into a conversation this device could not open, and the refusal says why.
     let refused = async || {
-        let template = n_runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct);
         let asked = n_runtime
             .endpoint()
-            .open_direct(template.unwrap(), f.members[0].principal(), true, None)
+            .open_direct(template, f.members[0].principal(), true, None)
             .await;
         match asked {
             Err(rtk_sdk::SdkError::Withheld(why)) => why,
@@ -1260,6 +1269,8 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -1340,11 +1351,13 @@ async fn without_a_server_no_recovery_code_is_made_and_the_person_reads_why() {
     let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
     let broker = f.dirs[0].path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: f.address.clone(),
         ca: std::fs::read(broker.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&broker).unwrap(),
         anchor: first.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         f.dirs[0].path().join("remote-broker.rce"),
@@ -1440,6 +1453,8 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
@@ -1451,11 +1466,12 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
     let refused = a.call::<ops::Enroll>(&admit).await;
     assert!(
         matches!(
-            refused.reply,
+            &refused.reply,
             Reply::Reported {
                 outcome: Outcome::NotAdmitted,
+                reason: Some(reason),
                 ..
-            }
+            } if reason.contains("accept-alerts") && reason.contains("new identity")
         ),
         "{refused:?}"
     );
@@ -2367,6 +2383,140 @@ async fn controllers_on_the_agents_own_machine_are_refused_on_either_device() {
     }
 }
 
+/// §20.1, §12.9: somebody whose security keys decide, in an account their agents share, gets to a
+/// device that decides apart from the agents with `rtk enroll --add-device`. The daemon holds no
+/// controller and cannot let it decide: the keys sign that, one alone for an objection window and
+/// both together at once. Until they did, the device is linked and decides nothing.
+async fn security_keys_let_a_second_device_decide_beside_them() {
+    use rtkd_core::{
+        ceremony::{KeyAnswer, ShellDecision},
+        second_device, security_key,
+    };
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let (_dir, runtime, d) = enroll_by_ticket(&f, &a).await;
+    let principal = runtime.principal();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let (context, owner) = owner_shell(&d);
+    let (first, second) = (Passkey::new(), Passkey::new());
+    decide_with(&context, owner, &[&first, &second], None).await;
+    let endpoint = runtime.endpoint();
+    let before = endpoint.controller_set().await.unwrap();
+    assert_eq!(before.keys(), [first.material(), second.material()]);
+
+    let (_second_dir, device) = new_device(&f).await;
+    let invitation = api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::InviteDevice))
+            .await,
+    )
+    .handover
+    .unwrap();
+    let (answer, code) = second_device::answer(
+        &device,
+        second_device::invitation(&invitation).unwrap(),
+        elsewhere(principal),
+    )
+    .await
+    .unwrap();
+    let admit = async || {
+        d.call::<ops::Enroll>(&enroll(EnrollLink::AdmitDevice {
+            answer: answer.clone(),
+            code: code.clone(),
+        }))
+        .await
+    };
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        reason: Some(reason),
+        ..
+    } = admit().await.reply
+    else {
+        panic!("the daemon has nothing to let it decide with");
+    };
+    assert_eq!(endpoint.controller_set().await.unwrap(), before);
+    let (_, rest) = reason.split_once("`rtk confirm ").expect(&reason);
+    let proposal: ProposalId = rest.split_whitespace().next().unwrap().parse().unwrap();
+
+    // ---- What `rtk confirm PROPOSAL --security-key` signs with both keys plugged in ----
+    let shown = std::sync::Arc::new(context)
+        .decide_in_shell(
+            owner,
+            proposal,
+            ShellDecision {
+                code: None,
+                decline: false,
+                key: Some(KeyAnswer::Show),
+                given: None,
+            },
+        )
+        .await
+        .unwrap();
+    let shown: security_key::Shown = serde_json::from_value(shown).unwrap();
+    assert_eq!(shown.keys.len(), 2);
+    let asked = shown.proposal.decode().unwrap();
+    let rtk_sdk::TypedDecision::ControllerStatement(body) =
+        rtk_sdk::proposal_decision(&asked).unwrap()
+    else {
+        panic!("a statement of the controllers");
+    };
+    let statement = rtk_proto::ControllerStatement {
+        principal,
+        body: *body,
+        signed_at: shown.at,
+    };
+    let bytes = rtk_crypto::signed_bytes(
+        rtk_proto::Statement::statement_class(&statement),
+        &*statement.closed(),
+    )
+    .unwrap();
+    let signed = rtk_proto::SignedControllerStatement {
+        signatures: [&first, &second]
+            .map(|key| (key.material().id().unwrap(), key.touched(&bytes)))
+            .into(),
+        statement,
+    };
+    let changed = d
+        .call::<ops::ControllerChange>(&ControllerStatementRequest {
+            statement: Rce::new(&signed).unwrap(),
+        })
+        .await;
+    assert!(
+        !matches!(
+            changed.reply,
+            Reply::Reported {
+                outcome: Outcome::PolicyDenied | Outcome::SignatureInvalid,
+                ..
+            }
+        ),
+        "{changed:?}"
+    );
+
+    // ---- The same admission again ends it: the device decides, and so do the keys ----
+    let admitted = api::completed(admit().await);
+    assert!(
+        admitted
+            .note
+            .as_ref()
+            .unwrap()
+            .contains("beside your security keys"),
+        "{admitted:?}"
+    );
+    second_device::take_on(&device, &admitted.handover.unwrap())
+        .await
+        .unwrap();
+    let set = endpoint.controller_set().await.unwrap();
+    assert_eq!(set.version(), before.version() + 1);
+    assert_eq!(set.keys()[..2], before.keys()[..]);
+    assert_eq!(set.keys().len(), 3);
+    // It is apart from the agents, so it answers what no touch in their account can.
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    endpoint
+        .secret_confirming_device(device.device())
+        .await
+        .unwrap();
+}
+
 /// A member of an organization whose identity authority is another daemon: once its controllers
 /// are keys made on another machine, the authority reads what the devices signed and declares the
 /// class, and only then does the member hold a multi-party space's high-authority rights.
@@ -3161,6 +3311,8 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
     let mut rng = SeededRng::from_u64(39170);
     let second = RecoveryCode::generate(&mut rng);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(first.verifying_key()),
@@ -3190,6 +3342,8 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
         issued_at: endpoint.now(),
     };
     let next = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         old_key: Some(second.verifying_key()),

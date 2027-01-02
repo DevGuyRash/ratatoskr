@@ -109,7 +109,7 @@ fn an_answer_carries_what_its_driver_could_not_establish() {
 #[test]
 fn an_unknown_effect_says_who_may_hold_its_answer() {
     let executor = DeviceId::from_bytes([7; 16]);
-    let text = |call_started, held_answer| {
+    let late = |call_started, held_answer, late_answer| {
         SecurityAnswer::outcome_unknown(UnknownAnswer {
             effects: vec![UnknownEffect {
                 space: SpaceId::from_bytes([1; 16]),
@@ -122,6 +122,7 @@ fn an_unknown_effect_says_who_may_hold_its_answer() {
                 evidence_gap: false,
                 call_started,
                 held_answer,
+                late_answer,
                 may_reconcile: true,
             }],
             in_progress: 0,
@@ -130,6 +131,21 @@ fn an_unknown_effect_says_who_may_hold_its_answer() {
         .text()
         .to_owned()
     };
+    let text = |call_started, held_answer| late(call_started, held_answer, None);
+    let told = late(
+        None,
+        None,
+        Some(LateAnswer {
+            device: executor,
+            told_at: rtk_types::Timestamp::from_millis(0),
+            status: Some(201),
+            text: Some("from outside".into()),
+        }),
+    );
+    assert!(told.contains(&executor.to_string()), "{told}");
+    assert!(told.contains("status 201"), "{told}");
+    assert!(told.contains("evidence, not a result"), "{told}");
+    assert!(!told.contains("from outside"), "{told}");
     let elsewhere = text(None, None);
     assert!(elsewhere.contains(&executor.to_string()), "{elsewhere}");
     assert!(elsewhere.contains("before you decide"), "{elsewhere}");
@@ -227,10 +243,11 @@ fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
         grows_with_membership: false,
         older_than_30_days: None,
     };
-    let answer = |rules, bridge_opt_ins| {
+    let answer = |rules, told_before, bridge_opt_ins| {
         SecurityAnswer::consent(ConsentAnswer {
             manifest_version: Some(3),
             rules,
+            told_before,
             bridge_opt_ins,
             controller_separation: None,
         })
@@ -243,13 +260,16 @@ fn the_text_of_a_consent_answer_names_expiry_host_disclosure_and_bridges() {
     assert_eq!(
         answer(
             vec![rule(leap, false, true), rule(eve, true, false)],
+            vec![rule(None, false, false).text()],
             vec!["Slack bridges operated by Example".into()]
         ),
         "allow waking me for anyone everywhere (until 2024-02-29 12:30 UTC) (disclosed to host)\n\
          allow waking me for anyone everywhere (expired 2023-12-31 23:59 UTC)\n\
+         The host still knows these rules, which you have changed since: \
+         allow waking me for anyone everywhere (no expiry)\n\
          Your messages may cross: Slack bridges operated by Example"
     );
-    assert!(answer(vec![rule(None, false, false)], vec![]).ends_with("no bridge."));
+    assert!(answer(vec![rule(None, false, false)], vec![], vec![]).ends_with("no bridge."));
 }
 
 #[test]
@@ -312,4 +332,95 @@ fn every_catalog_condition_distinguishes_missing_failure_and_success() {
             facts = Observations::default();
         }
     }
+}
+
+#[test]
+fn a_condition_nobody_can_see_says_why_and_never_holds_a_guarantee() {
+    use rtk_labels::basis::{Basis, KEY_UNCOMPROMISED, UNOBSERVABLE};
+    use rtk_labels::guarantees::{Observations, catalog};
+    for (name, why) in UNOBSERVABLE {
+        let entry = catalog()
+            .find(|entry| entry.conditions.contains(name))
+            .unwrap_or_else(|| panic!("no guarantee depends on {name}"));
+        let view = Observations::default().view(entry.id, None).unwrap();
+        let condition = view
+            .record
+            .conditions
+            .iter()
+            .find(|condition| condition.name == *name)
+            .unwrap();
+        let basis = condition.basis.as_ref().unwrap();
+        assert_eq!(condition.holds, None, "{name}");
+        assert!(!basis.observable, "{name}");
+        assert_eq!(basis.seen, *why);
+        let answer = SecurityAnswer::guarantee(std::slice::from_ref(&view), &Default::default());
+        assert!(answer.text().contains("cannot be observed"), "{name}");
+        assert!(answer.text().contains(why), "{name}");
+    }
+
+    // What was seen to go wrong still fails it, with its own reason.
+    let mut facts = Observations::default();
+    facts.observe(KEY_UNCOMPROMISED, false, Basis::now("a device was revoked"));
+    let view = facts.view("authenticity", None).unwrap();
+    assert!(view.is_unavailable());
+    let checked = [KEY_UNCOMPROMISED.to_owned()].into();
+    let answer = SecurityAnswer::guarantee(&[view], &checked);
+    assert!(
+        answer
+            .text()
+            .contains("does not hold (a device was revoked)")
+    );
+}
+
+/// §20: who hears that nothing vouches for a space, or that two views conflict, hears what to do.
+#[test]
+fn a_verification_that_does_not_hold_says_what_to_do_next() {
+    let text = |state| {
+        let stopped = state == VerificationState::Contradicted;
+        SecurityAnswer::verification(VerificationAnswer {
+            state,
+            last_verified: None,
+            sending_stopped: stopped,
+            automation_paused: stopped,
+        })
+        .text()
+        .to_owned()
+    };
+    for state in [VerificationState::Missing, VerificationState::Stale] {
+        assert!(text(state).contains("`rtk checkpoint "), "{}", text(state));
+    }
+    let contradicted = text(VerificationState::Contradicted);
+    assert!(
+        contradicted.contains("`rtk space recovery SPACE`"),
+        "{contradicted}"
+    );
+    assert!(!text(VerificationState::Verified).contains("`rtk "));
+}
+
+#[test]
+fn the_handle_warns_of_an_echo_beyond_the_page_and_names_the_next_read() {
+    let handle = rtk_types::SecretHandleId::from_bytes([8; 16]);
+    let answer = SecurityAnswer::secret(SecretAnswer {
+        handle,
+        mode: "S2Bound".into(),
+        custodian_class: rtk_types::CustodianClass::Sc2,
+        attested: false,
+        uses: vec![],
+        bits_spent: 1.0,
+        bits_remaining: 2.0,
+        lifetime_cap: 3,
+        leak_ledger: String::new(),
+        statements: vec![],
+        use_ledger: vec![],
+        ledger_next: Some(57),
+        echoed: true,
+        revoked: false,
+        evidence: rtk_types::EvidenceStatus::Unreviewed,
+    });
+    assert!(answer.text().contains("recorded an echo"));
+    assert!(
+        answer
+            .text()
+            .contains(&format!("rtk explain secret {handle}@57"))
+    );
 }

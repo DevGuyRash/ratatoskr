@@ -19,6 +19,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+type RotatedRoots = BTreeMap<rtk_types::OrgId, (VerifyingKey, rtk_identity::OrgRoot)>;
 type PartnerHeads = BTreeMap<rtk_types::OrgId, (u64, [u8; 32])>;
 
 /// The custodian's own facts.
@@ -35,6 +36,10 @@ pub(crate) struct Meta {
     /// Every sequenced count command since is salted with it: a winner proved before the
     /// restoration may already have been used, and authorizes nothing more.
     pub count_epoch: u64,
+    /// When the endpoint this custodian serves last found itself restored (§4.6 step 2), by that
+    /// endpoint's word. The slices held then were discarded, and later ones count again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint_restored_at: Option<Timestamp>,
     /// Next use-ledger sequence number.
     pub ledger_seq: u64,
     /// Size and root of the newest log head a named key was accepted at ([`crate::KeyEvidence`]).
@@ -43,6 +48,15 @@ pub(crate) struct Meta {
     pub log_head: Option<(u64, [u8; 32])>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub partner_heads: PartnerHeads,
+    /// Installation pin and the latest root independently verified from it (§18.6).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub rotated_roots: RotatedRoots,
+    /// The spaces that left this organization's server for a successor.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub followed: crate::follow::Spaces,
+    /// The signed changes of the servers' keys that this custodian followed (§7.6).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub server_keys: Vec<rtk_broker::ServerKeyRotation>,
 }
 impl<'de> Deserialize<'de> for Meta {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -56,9 +70,17 @@ impl<'de> Deserialize<'de> for Meta {
             restored_at: Option<Timestamp>,
             #[serde(default)]
             count_epoch: u64,
+            #[serde(default)]
+            endpoint_restored_at: compat::Newer<Option<Timestamp>>,
             ledger_seq: u64,
             #[serde(default)]
             partner_heads: compat::Newer<PartnerHeads>,
+            #[serde(default)]
+            rotated_roots: compat::Newer<RotatedRoots>,
+            #[serde(default)]
+            followed: compat::Newer<crate::follow::Spaces>,
+            #[serde(default)]
+            server_keys: compat::Newer<Vec<rtk_broker::ServerKeyRotation>>,
             #[serde(default)]
             log_head: compat::Newer<Option<(u64, [u8; 32])>>,
         }
@@ -68,9 +90,13 @@ impl<'de> Deserialize<'de> for Meta {
             certifier: fields.certifier.0,
             restored_at: fields.restored_at,
             count_epoch: fields.count_epoch,
+            endpoint_restored_at: fields.endpoint_restored_at.0,
             ledger_seq: fields.ledger_seq,
             log_head: fields.log_head.0,
             partner_heads: fields.partner_heads.0,
+            rotated_roots: fields.rotated_roots.0,
+            followed: fields.followed.0,
+            server_keys: fields.server_keys.0,
         })
     }
 }
@@ -88,6 +114,8 @@ pub(crate) struct Deferred {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HandleRecord {
     pub display_name: String,
+    /// This custodian recognized the format of this generation at acceptance (§25 F2).
+    pub recognized: bool,
     pub space: SpaceId,
     /// The creator's capability root, pinned when the secret was accepted.
     pub creator_root: CapabilityRoot,
@@ -122,6 +150,12 @@ pub(crate) struct HandleRecord {
     /// persisted under the same anchored head as the use state.
     #[serde(default)]
     pub spend: Option<rtk_secrets::sealed_register::SealedSpendLog>,
+    /// An archive never replaces active spend authority or refunds a reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<(
+        crate::protocol::SpendCut,
+        rtk_secrets::sealed_register::SealedSpendLog,
+    )>,
     /// The twin's handle, when a twin is armed for this secret's MRA-2 reads.
     pub twin: Option<SecretHandleId>,
     /// Destinations that echoed the value (scrubbing matches); rotate at source.
@@ -130,6 +164,12 @@ pub(crate) struct HandleRecord {
     pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
     /// Revoked here.
     pub revoked: bool,
+    /// The last ordinary read under each use of this generation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reads: crate::probe::Reads,
+    /// Earlier values that independent ones replaced, until their death is evidenced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub replaced: BTreeMap<VersionId, crate::probe::Replaced>,
 }
 
 /// A cell the custodian knows: an E cell running a tool or an agent under the sandbox
@@ -208,6 +248,9 @@ pub(crate) struct AttemptBinding {
     pub settlement_client: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<PairSettlement>,
+    /// The sealed answer of a use that issued a new secret, until its endpoint has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<serde_bytes::ByteBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -525,6 +568,9 @@ pub enum LedgerEvent {
     Rotation,
     /// Revocation.
     Revocation,
+    /// The issuer itself confirmed that the value of this generation is revoked there. The creator's
+    /// custodian says so, and so does every custodian that held a copy, once it was told.
+    IssuerConfirmed,
     /// Burn: the envelope was deleted.
     Burn,
     /// The value or one of its common encodings was in a confined tool's output and was
@@ -566,16 +612,14 @@ pub(crate) struct IssuanceState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub relays:
         BTreeMap<(rtk_types::PrincipalId, rtk_types::RequestId), crate::protocol::RelayCopy>,
-    pub pending: BTreeMap<SecretHandleId, IssuedSecret>,
+    /// What an aborted issuance left: sealed, given to nobody, until its authority is dead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub quarantined: BTreeMap<SecretHandleId, IssuedSecret>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct IssuedSecret {
     pub parent: SecretHandleId,
-    pub parent_policy: [u8; 32],
     pub payload: rtk_proto::SecretPayload,
-    pub creator_root: CapabilityRoot,
-    pub space: SpaceId,
-    pub aborted: bool,
 }
 
 /// AF5 (§7.11): each issuer-side authority target of a credential (an adapter that lists its
@@ -592,9 +636,23 @@ pub(crate) struct AuthorityWatch {
 /// Principal and scope returned by the authenticated issuer for this exact version.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct IssuerScope {
+    /// Canonical origin of the authenticated token endpoint.
     pub issuer: String,
-    pub subject: String,
+    pub subject: Option<String>,
     pub scopes: std::collections::BTreeSet<String>,
+}
+
+impl IssuerScope {
+    pub(crate) fn new(origin: &rtk_net::Origin, scope: &str, subject: Option<&str>) -> Self {
+        Self {
+            issuer: origin.as_str().to_owned(),
+            // Twin independence still needs a usable subject and a bounded scope.
+            subject: subject
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512 && scope.len() <= 8192)
+                .map(str::to_owned),
+            scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
+        }
+    }
 }
 
 /// Everything persisted, keyed by record.
@@ -623,15 +681,29 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// Hold what is decided from this state to the deployment's security bounds (§3.9).
+    pub(crate) fn hold_to(&mut self, bounds: &rtk_types::SecurityBounds) -> crate::Result<()> {
+        self.registry.hold_to(bounds)?;
+        for watch in self.authority.values_mut() {
+            for monitor in watch.targets.values_mut() {
+                monitor.hold_to(bounds.orp_monitor_cadence())?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn new(custodian: X25519Public) -> Self {
         Self {
             meta: Meta {
                 custodian,
                 restored_at: None,
                 count_epoch: 0,
+                endpoint_restored_at: None,
                 ledger_seq: 0,
                 log_head: None,
                 partner_heads: Default::default(),
+                rotated_roots: Default::default(),
+                followed: Default::default(),
+                server_keys: Default::default(),
                 certifier: None,
             },
             registry: LineageRegistry::default(),

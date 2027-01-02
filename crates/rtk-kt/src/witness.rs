@@ -123,6 +123,31 @@ pub struct WitnessRecord {
     pub declaration_signature: Option<rtk_crypto::Signature>,
 }
 impl WitnessRecord {
+    /// Whether this witness co-signed both of two heads that one log cannot have: the same origin
+    /// and size with different roots (§25 A2, "removal on proven equivocation").
+    pub fn proves_equivocation(
+        &self,
+        first: &CheckpointNote,
+        second: &CheckpointNote,
+    ) -> Result<(), KtError> {
+        let (a, b) = (first.head(), second.head());
+        if a.origin != b.origin || a.size != b.size || a.root == b.root {
+            return Err(KtError::PoolRegistrationDenied);
+        }
+        let signed = |note: &CheckpointNote| {
+            note.signatures()
+                .iter()
+                .filter(|line| line.key_id == self.public_key.key_id_with_type(4))
+                .filter_map(|line| Cosignature::from_note_signature(line).ok())
+                .any(|cosignature| cosignature.verify(note.text(), &self.public_key))
+        };
+        if signed(first) && signed(second) {
+            Ok(())
+        } else {
+            Err(KtError::SignatureInvalid)
+        }
+    }
+
     /// The first timely signature on this note that matches the pinned witness.
     pub fn timely_signature<'a>(
         &self,
@@ -626,15 +651,15 @@ impl AddCheckpointResponse {
                     .into_bytes(),
                 ))
             }
-            WitnessHttpStatus::TooManyRequests => Ok((
+            WitnessHttpStatus::TooManyRequests if self.refusal_clause.is_none() => {
+                Err(KtError::Storage)
+            }
+            _ => Ok((
                 "text/plain; charset=utf-8",
-                format!(
-                    "witness-refused:{}\n",
-                    self.refusal_clause.ok_or(KtError::Storage)?
-                )
-                .into_bytes(),
+                self.refusal_clause
+                    .map(|clause| format!("witness-refused:{clause}\n").into_bytes())
+                    .unwrap_or_default(),
             )),
-            _ => Ok(("text/plain; charset=utf-8", Vec::new())),
         }
     }
 }
@@ -663,6 +688,7 @@ pub struct Witness<S: WitnessStore> {
     policy: UniformWitnessPolicy,
     registrations: (u64, u32),
     requests: BTreeMap<String, (u64, u32)>,
+    stopped: BTreeSet<String>,
 }
 impl<S: WitnessStore> Witness<S> {
     pub fn new(
@@ -687,7 +713,13 @@ impl<S: WitnessStore> Witness<S> {
             policy,
             registrations: (0, 0),
             requests: BTreeMap::new(),
+            stopped: BTreeSet::new(),
         })
+    }
+    /// The logs this witness signs nothing for any more. The driver stores and publishes them. The
+    /// last head of each stays, so that nothing older is signed if the operator resumes.
+    pub fn set_stopped(&mut self, origins: BTreeSet<String>) {
+        self.stopped = origins;
     }
     pub fn published_policy(&self) -> UniformWitnessPolicy {
         self.policy
@@ -729,6 +761,11 @@ impl<S: WitnessStore> Witness<S> {
         now: Timestamp,
     ) -> Result<(), KtError> {
         LogHead::empty(origin)?;
+        if self.stopped.contains(origin) {
+            return Err(KtError::WitnessRefused(
+                crate::WitnessRefusalClause::StoppedByOperator,
+            ));
+        }
         if let Some(existing) = self.log_keys.get(origin) {
             return if existing == &log_key {
                 Ok(())
@@ -798,6 +835,12 @@ impl<S: WitnessStore> Witness<S> {
         };
         if note.verify_log_signature(log_key).is_err() {
             return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::Forbidden));
+        }
+        if self.stopped.contains(origin) {
+            return Ok(AddCheckpointResponse {
+                refusal_clause: Some(crate::WitnessRefusalClause::StoppedByOperator),
+                ..AddCheckpointResponse::refusal(WitnessHttpStatus::Forbidden)
+            });
         }
         let window = now.as_millis() / 60_000;
         let request_count = self.requests.entry(origin.into()).or_insert((window, 0));

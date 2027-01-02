@@ -575,6 +575,10 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         certificate_signer: proof.device_key,
         credential: Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,
@@ -583,6 +587,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
                 org: pki.org,
                 handle: None,
                 controller_set: Some(common::controllers(principal)),
+                objection_windows: Default::default(),
                 issued_at: pki.now(),
                 expiry: pki.now().saturating_add(DurationMs::from_days(1)),
             },

@@ -16,7 +16,7 @@ use crate::{
     descriptor::{receive_tagged, send_tagged},
     service::{Installation, Service},
 };
-use rtk_crypto::log::Step;
+use rtk_env::log::Step;
 use rtk_net::{Dns, SystemDns};
 use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -53,6 +53,10 @@ enum Ask {
     Launcher,
     /// A server of the PostgreSQL store that the custodian's own network file names, by its place.
     Database(usize),
+    /// The client certificate that file names for the store, or its key.
+    DatabaseCertificate {
+        key: bool,
+    },
     /// Whether the installation and the custodian's own directory are as they were installed.
     Whole,
     /// What the administrator configured for the service.
@@ -130,6 +134,12 @@ pub(crate) fn start(service: Service) -> Result<&'static Outside> {
         .stdout(std::process::Stdio::null())
         .spawn()?;
     Ok(HELD.get_or_init(|| Outside::over(near)))
+}
+
+/// For a test that is itself the second process.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn beside(channel: UnixStream) -> &'static Outside {
+    HELD.get_or_init(|| Outside::over(channel))
 }
 
 impl Outside {
@@ -301,9 +311,48 @@ impl Dns for &'static Outside {
     }
 }
 
-/// Connections to the PostgreSQL store for a process that asks.
+/// The servers of the PostgreSQL store for a process that asks. TLS, where they are on another
+/// machine, ends in this process.
 #[cfg(feature = "postgres")]
-impl deadpool_postgres::Connect for &'static Outside {
+pub(crate) struct Servers {
+    pub outside: &'static Outside,
+    pub tls: Option<rtk_broker::pg::Handed>,
+    /// Whether they know the custodian by a certificate.
+    pub certificate: bool,
+}
+#[cfg(feature = "postgres")]
+impl Servers {
+    /// As its files hold it now.
+    async fn identity(&self) -> Result<Option<rtk_net::tls::TlsIdentity>> {
+        if !self.certificate {
+            return Ok(None);
+        }
+        let file = async |key| {
+            let ask = Ask::DatabaseCertificate { key };
+            Ok::<File, Error>(self.outside.given(&ask).await?.into())
+        };
+        let identity =
+            rtk_net::tls::TlsIdentity::from_opened(file(false).await?, file(true).await?)?;
+        Ok(Some(identity))
+    }
+    async fn secured(&self, name: &str) -> Result<Option<rtk_broker::pg::Connect>> {
+        let Some(tls) = &self.tls else {
+            return Ok(None);
+        };
+        Ok(Some(tls.connection(name, self.identity().await?)?))
+    }
+}
+#[cfg(feature = "postgres")]
+fn driven<C>(
+    (client, connection): (tokio_postgres::Client, C),
+) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>)
+where
+    C: Future<Output = std::result::Result<(), tokio_postgres::Error>> + Send + 'static,
+{
+    (client, tokio::spawn(async move { drop(connection.await) }))
+}
+#[cfg(feature = "postgres")]
+impl deadpool_postgres::Connect for Servers {
     fn connect(
         &self,
         config: &tokio_postgres::Config,
@@ -319,24 +368,33 @@ impl deadpool_postgres::Connect for &'static Outside {
         Box::pin(async move {
             let hosts = config.get_hosts();
             for (place, host) in hosts.iter().enumerate() {
-                let Ok(given) = self.given(&Ask::Database(place)).await else {
+                let Ok(given) = self.outside.given(&Ask::Database(place)).await else {
                     continue;
                 };
                 let opened = match host {
-                    Host::Tcp(_) => match remote(given) {
-                        Ok(stream) => config
-                            .connect_raw(stream, NoTls)
-                            .await
-                            .map(|(c, held)| (c, tokio::spawn(async move { drop(held.await) }))),
-                        Err(_) => continue,
-                    },
-                    Host::Unix(_) => match local(given) {
-                        Ok(stream) => config
-                            .connect_raw(stream, NoTls)
-                            .await
-                            .map(|(c, held)| (c, tokio::spawn(async move { drop(held.await) }))),
-                        Err(_) => continue,
-                    },
+                    Host::Tcp(name) => {
+                        let Ok(stream) = remote(given) else { continue };
+                        let secured = match self.secured(name).await {
+                            Ok(secured) => secured,
+                            Err(error) => {
+                                rtk_env::log::note!(
+                                    Refused,
+                                    Step::Connect,
+                                    "the client certificate for PostgreSQL or its key cannot be used",
+                                    outcome = error.outcome()
+                                );
+                                continue;
+                            }
+                        };
+                        match secured {
+                            Some(tls) => config.connect_raw(stream, tls).await.map(driven),
+                            None => config.connect_raw(stream, NoTls).await.map(driven),
+                        }
+                    }
+                    Host::Unix(_) => {
+                        let Ok(stream) = local(given) else { continue };
+                        config.connect_raw(stream, NoTls).await.map(driven)
+                    }
                 };
                 if opened.is_ok() || place + 1 == hosts.len() {
                     return opened;
@@ -366,7 +424,7 @@ struct Office {
 /// The process entry: `rtkd custodian --outside --service NAME`, with the channel as its input.
 #[cfg(target_os = "freebsd")]
 pub async fn run(service: Service) -> Result<()> {
-    let installation = Arc::new(Installation::for_service()?);
+    let installation = Arc::new(Installation::for_service(service)?);
     if rtk_ipc::current_user_id() != installation.custodian_uid(service)? {
         return Err(Error::denied(
             "an installed custodian runs only as its own user",
@@ -407,7 +465,7 @@ async fn serve(channel: UnixStream, office: Arc<Office>) -> Result<()> {
         tokio::spawn(async move {
             // A request that was dropped is no failure of either process.
             if let Err(error) = office.attend(stream).await {
-                rtk_crypto::log::note!(
+                rtk_env::log::note!(
                     Debug,
                     Step::Ipc,
                     "a request of the custodian ended early",
@@ -469,6 +527,7 @@ impl Office {
                 given(stream.into_std()?.into())
             }
             Ask::Database(place) => given(database(&self.state, place).await?),
+            Ask::DatabaseCertificate { key } => given(database_certificate(&self.state, key)?),
             Ask::Whole => {
                 let (installation, service) = (self.installation.clone(), self.service);
                 let installation =
@@ -479,7 +538,15 @@ impl Office {
                 (Told::Done, None)
             }
             Ask::Configured(kind) => {
-                if !["broker", "kt-trust", "partner-orgs", "backup-key"].contains(&kind.as_str()) {
+                if ![
+                    "broker",
+                    "kt-trust",
+                    "partner-orgs",
+                    "backup-key",
+                    "import-device",
+                ]
+                .contains(&kind.as_str())
+                {
                     return Err(Error::denied("this configuration is not the custodian's"));
                 }
                 let bytes = crate::service::configuration(self.service, &kind)?;
@@ -557,9 +624,10 @@ async fn reply(
 #[cfg(feature = "postgres")]
 async fn database(state: &Path, place: usize) -> Result<OwnedFd> {
     use tokio_postgres::config::Host;
-    let config = crate::custody::network_provision(state)?
-        .and_then(|provision| provision.database().transpose())
-        .ok_or_else(|| Error::absent("this custodian has no PostgreSQL store"))??;
+    let provision = crate::custody::network_provision(state)?.unwrap_or_default();
+    let (config, _) = provision
+        .database()?
+        .ok_or_else(|| Error::absent("this custodian has no PostgreSQL store"))?;
     let missing = || Error::absent("this custodian's PostgreSQL store has no such server");
     let ports = config.get_ports();
     let port = ports
@@ -593,10 +661,20 @@ async fn database(state: &Path, place: usize) -> Result<OwnedFd> {
         None => connecting.await,
     }
 }
+/// The certificate that file names for the custodian, or its key. Only the custodian reads them.
+fn database_certificate(state: &Path, key: bool) -> Result<OwnedFd> {
+    let provision = crate::custody::network_provision(state)?.unwrap_or_default();
+    let client = provision
+        .postgres
+        .and_then(|database| database.client)
+        .ok_or_else(|| Error::absent("this custodian's PostgreSQL store names no certificate"))?;
+    let path = if key { client.tls_key } else { client.tls_cert };
+    Ok(rtk_net::tls::open_identity_file(&path, key)?.into())
+}
 #[cfg(not(feature = "postgres"))]
 async fn database(_: &Path, _: usize) -> Result<OwnedFd> {
     Err(Error::absent("PostgreSQL custodian store is not built"))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

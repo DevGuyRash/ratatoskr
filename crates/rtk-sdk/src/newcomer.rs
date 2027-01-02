@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
-use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::endpoint::{Ctx, with_mls_read, with_space_mls};
 use crate::missed;
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
@@ -88,8 +88,10 @@ const REQUEST_GAP: DurationMs = DurationMs::from_mins(1);
 const PATIENCE: DurationMs = DurationMs::from_mins(5);
 /// What a receiver accepts of an anchor or a request.
 const LIMITS: rtk_codec::Limits = rtk_codec::Limits {
-    max_size: 4096,
-    max_depth: 4,
+    // In addition to each sequence, the handoff can now identify its
+    // device. Allow both maps and the digest, still bounded to NAMED entries.
+    max_size: 16 * 1024,
+    max_depth: 6,
     max_seq_len: missed::NAMED,
 };
 
@@ -155,6 +157,8 @@ impl Doubt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_history: crate::coordination::HistoryRules,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     archive_periods: crate::space_archive::Periods,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     requests: crate::request_close::Snapshot,
@@ -195,10 +199,18 @@ impl State {
 /// committer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Handoff {
+    /// Only a commitment stays in the signed evidence after the welcome is opened.
+    notice_digest: [u8; 32],
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
     state: State,
+    /// Retained positions depend on local erasure, so they travel under the
+    /// committer's signature but do not decide the authority-state digest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    registers: crate::ops::RegisterSnapshot,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    register_ends: crate::ops::RegisterEnds,
     /// The identity facts of principals who signed a document in the state and left since: the
     /// newcomer could not check their signatures without them. Each authenticates itself.
     departed: Vec<PrincipalFacts>,
@@ -213,6 +225,14 @@ struct Handoff {
     /// The first of them that may have been a stop, or have taken a right from somebody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hole: Option<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restrictions: Option<missed::Page>,
+    /// How many notices in force could not be handed over with it (§14.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notices_left_out: Option<crate::ops::LeftOut>,
+    /// What threads have in place of the space's defaults (§8.2), without their titles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    threads: Vec<crate::space_management::ThreadRules>,
 }
 impl rtk_proto::Statement for Handoff {
     fn statement_class(&self) -> StatementClass {
@@ -257,7 +277,7 @@ fn admission(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Adm
     tx.get(ADMISSION, &key(space, device))
 }
 
-/// The open admissions of `space`, by device.
+/// The open admissions of `space`, by the place of the device ([`crate::chain::slot`]).
 fn admissions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, Admission>> {
     tx.scan::<Admission>(ADMISSION, space.as_bytes())?
         .into_iter()
@@ -277,10 +297,12 @@ fn doubt(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Doubt>> {
 }
 /// The admission of this device, until it is settled for this device too.
 fn unconfirmed(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Admission>> {
-    Ok(match admission(ctx.tx, space, ctx.inner.device)? {
-        Some(open) => Some(open),
-        None => doubt(ctx.tx, space)?.map(|doubt| doubt.of),
-    })
+    Ok(
+        match admission(ctx.tx, space, crate::chain::own_slot(ctx, space)?)? {
+            Some(open) => Some(open),
+            None => doubt(ctx.tx, space)?.map(|doubt| doubt.of),
+        },
+    )
 }
 /// Whether members lack a control of `space` that whoever let this device in did not mention: it may
 /// have been a stop, and that member may have kept it to itself.
@@ -288,7 +310,8 @@ pub(crate) fn doubted(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     let Some(doubt) = doubt(ctx.tx, space)? else {
         return Ok(false);
     };
-    Ok(!doubt.untold.is_empty() || admission(ctx.tx, space, ctx.inner.device)?.is_none())
+    Ok(!doubt.untold.is_empty()
+        || admission(ctx.tx, space, crate::chain::own_slot(ctx, space)?)?.is_none())
 }
 
 /// How sure this device is of its state in `space`.
@@ -322,6 +345,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        register_history: crate::coordination::histories(ctx.tx, space)?,
         archive_periods: crate::space_archive::periods(ctx.tx, space)?,
         requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
@@ -382,6 +406,7 @@ pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()
 }
 /// Hold `state` from now on, but for its bridges, its call and its admissions.
 fn install(ctx: &mut Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+    crate::coordination::replace_histories(ctx.tx, space, &state.register_history)?;
     crate::space_archive::install(ctx.tx, space, &state.archive_periods)?;
     crate::andon::replace(ctx.tx, space, &state.andons)?;
     crate::space_management::replace_pending(ctx.tx, space, &state.pending)?;
@@ -451,12 +476,13 @@ fn put_admissions(
     space: SpaceId,
     open: &BTreeMap<DeviceId, Admission>,
 ) -> Result<()> {
+    let me = crate::chain::own_slot(ctx, space)?;
     for (device, _) in admissions(ctx.tx, space)? {
         if open.contains_key(&device) {
             continue;
         }
         ctx.tx.delete(ADMISSION, &key(space, device))?;
-        if device == ctx.inner.device {
+        if device == me {
             ctx.tx.delete(HANDOFF, space.as_bytes())?;
             // The label may drop what it assumed while the speaking policy was unchecked.
             ctx.tx
@@ -471,7 +497,7 @@ fn put_admissions(
 
 /// A commit was applied in full: follow the admissions it opened and closed, and keep the digest
 /// of the state that starts the new epoch. A device readmitted with a fresh leaf (§4.6) is in both
-/// `adds` and `removes`. `own` is the commit's entry if this device made it.
+/// `adds`, which names places, and `removes`. `own` is the commit's entry if this device made it.
 pub(crate) fn epoch_started(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -481,48 +507,55 @@ pub(crate) fn epoch_started(
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
 ) -> Result<()> {
-    crate::acknowledgment::members_changed(
-        ctx.tx,
-        space,
-        seq,
-        adds,
-        removes.iter().map(|removed| removed.device),
-    )?;
-    missed::epoch_started(ctx.tx, space)?;
-    let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
-    crate::let_in::members_changed(
-        ctx.tx,
-        space,
-        (committer.device, seq),
-        adds,
-        removes,
-        &group.members,
-    )?;
+    if !ctx.tx.exists(
+        crate::space_management::RENEWAL,
+        &crate::store::seq_key(space, seq),
+    )? {
+        missed::epoch_started(ctx.tx, space)?;
+    }
+    if !adds.is_empty() && own.is_none() {
+        missed::Page::snapshot(ctx.tx, space)?.reference(ctx.tx, space)?;
+    }
+    let group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?)
+    })?;
+    let here = crate::chain::placed(ctx.tx, space, &group.members)?;
+    let gone = crate::chain::placed(ctx.tx, space, removes)?;
+    let by = crate::chain::slot_of(ctx.tx, space, committer)?;
+    crate::let_in::members_changed(ctx.tx, space, (by, seq, ctx.now), adds, &gone, &here)?;
+    crate::org_handles::members_changed(ctx, space, at, adds, &gone, &here)?;
+    crate::succession::consume(ctx.tx, space, &group.members)?;
     let mut open = admissions(ctx.tx, space)?;
-    open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
+    open.retain(|device, _| !gone.iter().any(|removed| removed.device == *device));
     for device in adds {
-        crate::join_flow::came_in(ctx, space, *device)?;
+        let Some(member) = here.iter().position(|m| m.device == *device) else {
+            continue;
+        };
+        let member = &group.members[member];
+        if !gone.iter().any(|old| old.device == *device) {
+            crate::contact::observed(ctx, space, seq, at, member, own.is_some())?;
+        }
+        crate::join_flow::came_in(ctx, space, member)?;
         open.insert(
             *device,
             Admission {
                 seq,
                 epoch: group.epoch,
-                committer: committer.device,
+                committer: by,
                 source: committer.principal,
                 asked: 0,
                 asked_at: None,
             },
         );
     }
-    crate::secret_standing::roster_changed(ctx, space, seq, &group.members, adds)?;
+    crate::secret_standing::roster_changed(ctx, space, seq, &here, adds)?;
     let mut record = space::load(ctx.tx, space)?;
     // Every existing device observes the same sequenced Add. A replacement
     // leaf or a further device of either party never reopens a conversation.
     if record.paired_at.is_none()
         && let Some(peer) = space::direct_peer(&record, committer.principal)
         && group.members.iter().any(|member| member.principal == peer)
-        && group
-            .members
+        && here
             .iter()
             .filter(|member| member.principal == peer)
             .all(|member| adds.contains(&member.device))
@@ -530,28 +563,82 @@ pub(crate) fn epoch_started(
     {
         record.paired_at = Some(at);
     }
-    let holders = crate::join_link::holders(&record.policy, &group.members);
+    let holders = crate::join_link::holders(&record.policy, &here);
     settle(&holders, &mut open);
     put_admissions(ctx, space, &open)?;
+    if !adds.is_empty() {
+        let committer = (committer.principal, committer.device);
+        crate::succession::late::members_came(ctx, space, committer)?;
+    }
     if let Some(doubt) = doubt(ctx.tx, space)?
-        && sole(&holders, &open, ctx.inner.device, &doubt.of)
+        && sole(
+            &holders,
+            &open,
+            crate::chain::own_slot(ctx, space)?,
+            &doubt.of,
+        )
     {
         ctx.tx.delete(DOUBT, space.as_bytes())?;
     }
-    crate::governance::follow_roster(&mut record.policy, &group.members, removes, at);
     space::store(ctx.tx, &record)?;
-    crate::bridge_approval::follow(ctx, space, &group.members, (seq, at))?;
-    crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
-    crate::space_management::drop_abandoned(ctx, space, &group.members)?;
-    crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    follow_epoch(
+        ctx,
+        space,
+        (seq, at),
+        own,
+        &group.members,
+        removes,
+        group.epoch,
+    )?;
+    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+}
+
+/// Replay only the state consequences of a verified self-update. Its roster and
+/// policy did not change. The MLS ratchet and verification history stay ahead.
+pub(crate) fn renewed_again(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    at: Timestamp,
+    epoch: u64,
+) -> Result<()> {
+    let roster = space::roster(ctx, space)?;
+    #[cfg(feature = "calls")]
+    crate::calls::commit_applied(ctx, space, epoch, at, &[], &[])?;
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Control,
+        "replaying space state across a key refresh",
+        space,
+        seq,
+        epoch
+    );
+    follow_epoch(ctx, space, (seq, at), None, &roster, &[], epoch)
+}
+
+fn follow_epoch(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (seq, at): (Seq, Timestamp),
+    own: Option<crate::OutboxId>,
+    roster: &[DeviceCertificate],
+    removes: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    crate::governance::follow_roster(&mut record.policy, roster, removes, at);
+    space::store(ctx.tx, &record)?;
+    crate::bridge_approval::follow(ctx, space, roster, (seq, at))?;
+    crate::permission::follow_roster(ctx, space, own, roster, removes, at)?;
+    crate::space_management::drop_abandoned(ctx, space, roster)?;
+    crate::space_management::drop_left(ctx.tx, space, roster, removes)?;
     crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
-    view.starts.insert(group.epoch, digest);
+    view.starts.insert(epoch, digest);
     view.starts
-        .retain(|epoch, _| epoch.saturating_add(EPOCHS) > group.epoch);
-    ctx.tx.put(VIEW, space.as_bytes(), &view)?;
-    crate::verification::epoch_started(ctx, space, group.epoch, &group.members)
+        .retain(|start, _| start.saturating_add(EPOCHS) > epoch);
+    ctx.tx.put(VIEW, space.as_bytes(), &view)
 }
 
 fn handoff_key(
@@ -562,7 +649,7 @@ fn handoff_key(
 ) -> Result<(AeadKey, Vec<u8>)> {
     let context = rtk_codec::to_vec(&(commit, newcomer))?;
     let secret =
-        with_mls(ctx, |p, v| {
+        with_space_mls(ctx, space, |p, v| {
             Ok(Group::from_space(space).export_secret(
                 p,
                 ExporterPurpose::StateHandoff,
@@ -585,10 +672,18 @@ fn mandatory(
     newcomer: DeviceId,
     state: State,
     roster: &[DeviceCertificate],
-) -> Result<Handoff> {
+) -> Result<(Handoff, Vec<crate::ops::StandingNotice>)> {
+    let to = crate::chain::placed(ctx.tx, space, roster)?
+        .iter()
+        .find(|member| member.device == newcomer)
+        .ok_or(Outcome::NotAdmitted)?
+        .principal;
+    let (notices, notices_left_out) = crate::ops::standing_notices(ctx, space, to)?;
     let present: BTreeSet<PrincipalId> = roster.iter().map(|member| member.principal).collect();
     let mut departed = Vec::new();
-    for principal in signers(ctx, &state)?.difference(&present) {
+    let mut authors = signers(ctx, &state)?;
+    authors.extend(notices.iter().map(|notice| notice.author));
+    for principal in authors.difference(&present) {
         departed.extend(crate::facts::load(ctx.tx, *principal)?);
     }
     let labels = Some(crate::label_state::snapshot(ctx, space, roster)?);
@@ -599,17 +694,27 @@ fn mandatory(
         labels
     };
     let roots = crate::trust::rotations(ctx, roster)?;
-    Ok(Handoff {
-        space,
-        commit,
-        newcomer,
-        state,
-        departed,
-        labels,
-        roots,
-        missed: missed::stated(ctx.tx, space, u64::MAX)?,
-        hole: missed::hole(ctx.tx, space)?,
-    })
+    let (registers, register_ends) = crate::ops::register_snapshot(ctx, space)?;
+    Ok((
+        Handoff {
+            registers,
+            register_ends,
+            notice_digest: rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?,
+            space,
+            commit,
+            newcomer,
+            state,
+            departed,
+            labels,
+            roots,
+            notices_left_out,
+            threads: crate::space_management::thread_rules(ctx.tx, space)?,
+            restrictions: None,
+            missed: missed::stated(ctx.tx, space, u64::MAX)?,
+            hole: missed::hole(ctx.tx, space)?,
+        },
+        notices,
+    ))
 }
 
 /// Budget the signed statement's field names, Ed25519 signature, AEAD tag,
@@ -623,16 +728,14 @@ pub(crate) fn projected_size(
 ) -> Result<usize> {
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
-    if let Some(binding) =
-        crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, admission.bridge)?
-    {
-        state
-            .bridge_admissions
-            .entry(candidate.device)
-            .or_insert(binding);
+    let slot = crate::chain::slot_of(ctx.tx, space, candidate)?;
+    if let Some(binding) = crate::let_in::Binding::at_add(ctx.tx, space, slot, admission.bridge)? {
+        state.bridge_admissions.entry(slot).or_insert(binding);
     }
     let mut roster = space::roster(ctx, space)?;
-    roster.retain(|member| member.device != candidate.device);
+    roster.retain(|member| {
+        (member.principal, member.device) != (candidate.principal, candidate.device)
+    });
     roster.push(candidate.clone());
     crate::governance::arrived(
         &mut state.policy,
@@ -642,20 +745,20 @@ pub(crate) fn projected_size(
     // The open admission can settle immediately. Count it until that is known.
     let commit = Seq(u64::MAX);
     state.admissions.insert(
-        candidate.device,
+        slot,
         Admission {
             seq: commit,
             epoch: u64::MAX,
-            committer: ctx.inner.device,
+            committer: crate::chain::own_slot(ctx, space)?,
             source: ctx.principal()?,
             asked: 0,
             asked_at: None,
         },
     );
-    let mut handoff = mandatory(ctx, space, commit, candidate.device, state, &roster)?;
+    let (mut handoff, notices) = mandatory(ctx, space, commit, slot, state, &roster)?;
     if let Some(labels) = &mut handoff.labels {
         labels.admissions.insert(
-            candidate.device,
+            slot,
             crate::label_state::provenance(
                 ctx,
                 space,
@@ -672,7 +775,7 @@ pub(crate) fn projected_size(
             labels.declarations.push((commit, d.clone()));
         }
     }
-    Ok(rtk_codec::to_vec(&handoff)?.len() + SEAL_OVERHEAD)
+    Ok(rtk_codec::to_vec(&(handoff, notices))?.len() + SEAL_OVERHEAD + 128)
 }
 
 /// The committer of the Add at `commit`, once it is applied in full: the state sealed for
@@ -682,12 +785,13 @@ pub(crate) fn handoff(
     space: SpaceId,
     commit: Seq,
     newcomer: DeviceId,
+    room: usize,
 ) -> Result<Vec<u8>> {
     let state = capture(ctx, space)?;
     #[cfg(feature = "test-support")]
     let state = falsified(ctx, space, state)?;
     let roster = space::roster(ctx, space)?;
-    let handoff = mandatory(ctx, space, commit, newcomer, state, &roster)?;
+    let (handoff, notices) = mandatory(ctx, space, commit, newcomer, state, &roster)?;
     #[cfg(feature = "test-support")]
     let handoff = match ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? {
         Some(FalseState {
@@ -699,11 +803,26 @@ pub(crate) fn handoff(
         },
         _ => handoff,
     };
+    let mut handoff = handoff;
+    let page = missed::Page::snapshot(ctx.tx, space)?;
+    if page != missed::Page::default() {
+        let size =
+            rtk_codec::to_vec(&(&handoff, &notices))?.len() + rtk_codec::to_vec(&page)?.len();
+        handoff.restrictions = Some(if size + SEAL_OVERHEAD + 128 <= room {
+            page
+        } else {
+            page.reference(ctx.tx, space)?
+        });
+    }
     let signed = Signed::sign(handoff, ctx.inner.keys().signing())?;
     // The key is used once: it is bound to this epoch, commit and newcomer.
     let (key, aad) = handoff_key(ctx, space, commit, newcomer)?;
-    key.seal(&AeadNonce::ZERO, &aad, &rtk_codec::to_vec(&signed)?)
-        .map_err(|_| crate::store::corrupt("state handoff seal"))
+    key.seal(
+        &AeadNonce::ZERO,
+        &aad,
+        &rtk_codec::to_vec(&(signed, notices))?,
+    )
+    .map_err(|_| crate::store::corrupt("state handoff seal"))
 }
 
 /// The principals whose signatures the documents in `state` carry.
@@ -718,9 +837,10 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
         .chain(crate::join_link::signers(policy))
         .collect();
     // Whoever waits to be readmitted is not in the group either.
-    signers.extend(crate::facts::principal_of(
+    signers.extend(crate::facts::signed_by(
         ctx.tx,
         state.statement.statement.creator_device,
+        &state.statement,
     )?);
     Ok(signers)
 }
@@ -736,18 +856,24 @@ pub(crate) fn accept(
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
     (sealed, heads): (&[u8], &[rtk_proto::ChainHead]),
-    held: Option<&SpaceRecord>,
+    (held, confirmed_return): (Option<&SpaceRecord>, bool),
 ) -> Result<Option<crate::LabelStateSnapshot>> {
-    let me = ctx.inner.device;
+    let me = crate::chain::own_slot(ctx, space)?;
     let (key, aad) = handoff_key(ctx, space, commit, me)?;
     let opened = key
         .open(&AeadNonce::ZERO, &aad, sealed)
         .map_err(|_| Outcome::HeaderMismatch)?;
-    let signed: Signed<Handoff> = rtk_codec::from_slice(&opened)?;
+    let (signed, notices): (Signed<Handoff>, Vec<crate::ops::StandingNotice>) =
+        rtk_codec::from_slice(&opened)?;
     let handoff = signed
         .verify(committer_key)
         .map_err(|_| Outcome::HeaderMismatch)?;
-    if handoff.space != space || handoff.commit != commit || handoff.newcomer != me {
+    if handoff.notice_digest
+        != rtk_proto::tagged_digest("ratatoskr.sdk.standing-notices", &notices)?
+        || handoff.space != space
+        || handoff.commit != commit
+        || handoff.newcomer != me
+    {
         return Err(Outcome::HeaderMismatch.into());
     }
     let labels = handoff.labels.clone();
@@ -765,9 +891,11 @@ pub(crate) fn accept(
         }
     }
     let group = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
-    check_admissions(&state, &group.members, me, commit, group.epoch, committer)?;
+    let here = crate::chain::placed(ctx.tx, space, &group.members)?;
+    let by = crate::chain::slot(ctx.tx, space, committer.1, committer.0)?;
+    check_admissions(&state, &here, me, commit, group.epoch, (by, committer.1))?;
     crate::space_management::check_leaving(&state.leaving, &group.members)?;
-    check_documents(ctx, space, &state)?;
+    check_documents(ctx, space, &state, &group.members)?;
     crate::reporting::verify_held(space, &state.policy, &group.members)?;
     crate::bridge_approval::check_held(&state.policy, &state.bridges, &group.members, commit)?;
     // Nobody signs that a stop was lifted, and one member says it here. Until another confirms it, or
@@ -800,22 +928,32 @@ pub(crate) fn accept(
         &state.derivatives,
         &state.derivative_floors,
         &handoff.missed,
+        confirmed_return,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::ops::inherit_registers(
+        ctx.tx,
+        space,
+        commit,
+        handoff.registers.clone(),
+        handoff.register_ends.clone(),
+    )?;
     crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
+    crate::ops::install_notices(ctx, space, commit, &notices)?;
+    crate::ops::keep_left_out(ctx.tx, space, handoff.notices_left_out)?;
+    crate::space_management::install_thread_rules(ctx.tx, space, &handoff.threads)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     for (&device, &binding) in &state.bridge_admissions {
-        let member = group
-            .members
+        let member = here
             .iter()
             .find(|member| member.device == device)
             .ok_or(Outcome::HeaderMismatch)?;
         if !binding.agrees_with(ctx.tx, member, heads)? {
             return Err(Outcome::HeaderMismatch.into());
         }
-        crate::let_in::bind(ctx.tx, space, device, binding)?;
+        crate::let_in::found(ctx.tx, space, device, binding, ctx.now)?;
     }
     #[cfg(feature = "calls")]
     crate::calls::snapshot::install(ctx, space, state.calls.as_deref(), &group)?;
@@ -826,7 +964,20 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, held.is_some())?;
+    missed::replace(
+        ctx,
+        space,
+        commit,
+        (committer.1, committer.0),
+        handed,
+        held.is_some(),
+    )?;
+    handoff.restrictions.clone().unwrap_or_default().take(
+        ctx.tx,
+        space,
+        commit,
+        space.as_bytes(),
+    )?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.
@@ -899,7 +1050,12 @@ fn check_admissions(
 /// Every document in a handed state, checked as a receiver on the live path checks it, except
 /// for what only the log shows (that it was sequenced, and by an editor who held the right then),
 /// which is what confirmation by a second holder is for.
-fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
+fn check_documents(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    state: &State,
+    roster: &[DeviceCertificate],
+) -> Result<()> {
     let invited = space::load(ctx.tx, space)?.policy;
     let policy = &state.policy;
     if policy.creator != invited.creator
@@ -917,7 +1073,7 @@ fn check_documents(ctx: &Ctx<'_>, space: SpaceId, state: &State) -> Result<()> {
     space::verify_policy(ctx, space, policy, &state.statement)?;
     crate::transparent::check_agreement(policy, &space::load(ctx.tx, space)?.group)?;
     for (device, change) in &state.pending {
-        crate::space_management::verify_pending(ctx, space, *device, change)?;
+        crate::space_management::verify_pending(ctx, space, (*device, roster), change)?;
     }
     crate::governance::verify_held(ctx, space, policy)
 }
@@ -947,7 +1103,9 @@ fn judge_anchor(
     bytes: &[u8],
 ) -> Result<()> {
     let anchor: Anchor = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-    let current = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    let current = with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.epoch)
+    })?;
     if anchor.epoch > current || anchor.epoch.saturating_add(EPOCHS) <= current {
         return Err(Outcome::EpochStale.into());
     }
@@ -960,7 +1118,9 @@ fn judge_anchor(
     let own = view(ctx.tx, space)?.starts.get(&anchor.epoch).copied();
     let agrees = own.map(|own| own == anchor.digest);
     let complete = anchor.missed.is_empty();
-    let (device, sender) = (author.device, author.principal);
+    let sender = author.principal;
+    let device = crate::chain::slot(ctx.tx, space, sender, author.device)?;
+    let me = crate::chain::own_slot(ctx, space)?;
     // What one read and the other did not may explain a difference. Nothing explains one between two
     // that lack the same.
     if agrees == Some(false)
@@ -975,10 +1135,10 @@ fn judge_anchor(
         // Only a holder whose own state is confirmed vouches for it.
         return Err(Outcome::PolicyInputStale.into());
     }
-    let mine = open.get(&ctx.inner.device);
+    let mine = open.get(&me);
     let resting = unconfirmed(ctx, space)?;
     let source = resting.is_some_and(|of| sources(&open, &of).contains(&sender));
-    let own_word = source || device == ctx.inner.device;
+    let own_word = source || device == me;
     if let Some(agrees) = agrees
         && !own_word
         && let Some(mut doubt) = doubt(ctx.tx, space)?
@@ -998,8 +1158,20 @@ fn judge_anchor(
             && missed::hole(ctx.tx, space)?.is_none()
             && missed::came_back(ctx.tx, space)?.is_none()
         {
-            for party in sources(&open, mine).into_iter().chain([sender]) {
-                crate::contradiction::concerns(ctx, space, party)?;
+            if let Some(seq) = missed::inherited_gap(ctx.tx, space)? {
+                // The signed handoff already disclosed the missing frame.
+                // Ask for a replacement covering it, then require confirmation.
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Control,
+                    "requesting readmission for a disclosed gap in the handoff",
+                    space,
+                    seq
+                );
+            } else {
+                for party in sources(&open, mine).into_iter().chain([sender]) {
+                    crate::contradiction::concerns(ctx, space, party)?;
+                }
             }
             return space::contradict_with(ctx, space, missed::BEHIND);
         }
@@ -1040,7 +1212,7 @@ fn conflict(ctx: &mut Ctx<'_>, space: SpaceId, signer: PrincipalId, epoch: u64) 
         return Ok(());
     }
     crate::contradiction::concerns(ctx, space, signer)?;
-    if admission(ctx.tx, space, ctx.inner.device)?.is_some() {
+    if admission(ctx.tx, space, crate::chain::own_slot(ctx, space)?)?.is_some() {
         return space::contradict_with(ctx, space, "newcomer-state");
     }
     let id = queue_anchor(ctx, space, epoch)?;
@@ -1065,7 +1237,7 @@ pub(crate) fn evidence_settled(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> 
     Ok(())
 }
 
-fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+pub(crate) fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
     Ok(outbox::load(tx, id)?.is_some_and(|entry| {
         matches!(
             entry.state,
@@ -1074,21 +1246,20 @@ fn is_open(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
     }))
 }
 
-/// The devices in `space` whose word about its state counts.
+/// The devices in `space` whose word about its state counts, by their places.
 fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
     let policy = space::load(ctx.tx, space)?.policy;
-    Ok(crate::join_link::holders(
-        &policy,
-        &space::roster(ctx, space)?,
-    ))
+    let roster = space::roster(ctx, space)?;
+    let here = crate::chain::placed(ctx.tx, space, &roster)?;
+    Ok(crate::join_link::holders(&policy, &here))
 }
 
-/// A sequenced request for an anchor from `device`. If its admission is settled, it doubts what it was
+/// A sequenced request for an anchor from the device at the place `device`. If its admission is settled, it doubts what it was
 /// handed: that changes nothing members agree on, and members answer it as they do an open one.
 pub(crate) fn receive_request(ctx: &mut Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
     let at = ctx.now;
     let Some(mut of) = admission(ctx.tx, space, device)? else {
-        if device == ctx.inner.device {
+        if device == crate::chain::own_slot(ctx, space)? {
             return Ok(());
         }
         let key = key(space, device);
@@ -1124,7 +1295,7 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let waiting = ctx.tx.scan::<()>(WAITING, space.as_bytes())?;
     ctx.tx.delete_prefix(WAITING, space.as_bytes())?;
     let open = admissions(ctx.tx, space)?;
-    let me = ctx.inner.device;
+    let me = crate::chain::own_slot(ctx, space)?;
     if open.is_empty() && waiting.is_empty()
         || open.contains_key(&me)
         || space::find(ctx.tx, space)?.is_none_or(|record| !record.is_operational())
@@ -1133,6 +1304,7 @@ pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     let policy = space::load(ctx.tx, space)?.policy;
     let roster = space::roster(ctx, space)?;
+    let roster = crate::chain::placed(ctx.tx, space, &roster)?;
     // One device answers for a principal: the lowest of those whose own state is confirmed. A doubt of
     // its own no device settles, so another one of its principal answers that.
     let answering = |asker: Option<DeviceId>| -> BTreeMap<PrincipalId, DeviceId> {
@@ -1266,6 +1438,9 @@ pub struct FalseState {
     /// Whether the stops in force are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
+    /// Omit restrictions applied after the grants were issued.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub without_wake_bounds: bool,
     /// Grants put beside the held ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<Signed<crate::GrantIssuance>>,
@@ -1297,6 +1472,9 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     }
     if lie.without_stops {
         state.andons.clear();
+    }
+    if lie.without_wake_bounds {
+        state.policy.grant_wake_bounds.clear();
     }
     state.policy.grants.extend(lie.grants);
     for (author, decision) in lie.decisions {
@@ -1346,7 +1524,9 @@ impl Endpoint {
     /// that keeps to its story.
     pub async fn false_anchor(&self, space: SpaceId) -> Result<Vec<u8>> {
         self.run(move |ctx| {
-            let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+            let epoch = with_space_mls(ctx, space, |p, v| {
+                Ok(Group::from_space(space).info(p, v)?.epoch)
+            })?;
             let state = capture(ctx, space)?;
             let digest = falsified(ctx, space, state)?.digest()?;
             Ok(rtk_codec::to_vec(&Anchor {
@@ -1381,7 +1561,7 @@ impl Endpoint {
                 if !record.is_operational() {
                     continue;
                 }
-                let me = ctx.inner.device;
+                let me = crate::chain::own_slot(ctx, record.space)?;
                 let alone = holders(ctx, record.space)?
                     .iter()
                     .all(|member| member.device == me);

@@ -164,7 +164,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         signatures: Vec<(VerifyingKey, Signature)>,
     ) -> Result<HandleEvent> {
         let mut tx = self.begin_kt().await?;
-        if request.issued_at > self.clock.now()
+        if request.issued_at.is_ahead_of(self.clock.now())
             || request.expiry <= self.clock.now()
             || request.expiry <= request.issued_at
             || request.expiry.saturating_since(request.issued_at) > DurationMs::from_hours(1)
@@ -313,6 +313,10 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         credential.handle = new.clone();
         record.enrollment.credential = self.sign(credential).await?;
         entry.credentials = vec![record.enrollment.credential.statement.clone()];
+        entry.credential_proof(
+            record.enrollment.credential.signature,
+            rtk_codec::to_vec(&self.config.authority)?,
+        );
         tx.changes.push(self.db.change(pk, &record).await?);
         identifiers.push(LookupIdentifier::Principal(principal));
         self.stage_kt(
@@ -385,7 +389,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let now = self.clock.now();
         self.controller_signatures(request.principal, &request, &signatures, false)
             .await?;
-        if request.issued_at > now
+        if request.issued_at.is_ahead_of(now)
             || request.target.until <= now
             || request.target.until.saturating_since(request.issued_at) > DurationMs::from_days(90)
         {

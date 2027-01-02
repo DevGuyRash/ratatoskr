@@ -1135,6 +1135,14 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
     let mut t = team(9961).await;
     let (carol, c) = carol_of(&t, 9963).await;
     t.away().await;
+    common::consent::blocks(&t.alice, t.bob.principal).await;
+    let contact = t
+        .alice
+        .endpoint
+        .publish_contact_consent(t.space)
+        .await
+        .unwrap();
+    t.a.wait_accepted(contact, WAIT).await.unwrap();
     t.role(
         RoleMutation::Create,
         write("caller", 0, &["call:start"], &[t.bob.principal]),
@@ -1153,6 +1161,15 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
         assert_eq!(imported.freshness, Some(Outcome::BundleStale));
     }
     assert_eq!(t.decision(&t.bob, "call:start").await.unwrap(), None);
+    let intro = t
+        .bob
+        .endpoint
+        .send_introduction(t.space, t.alice.principal, t.bob.principal, "hello".into())
+        .await;
+    assert_eq!(
+        intro.unwrap_err().outcome(),
+        Outcome::DeclinedByRecipientPolicy
+    );
     t.back().await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;
@@ -1912,6 +1929,7 @@ async fn what_a_revoked_device_issued_counts_nowhere_it_is_known_to_be_revoked()
     let key = device_key(&t.bob);
     let removal = Signed::sign(
         rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: t.bob.principal,
             device: t.bob.device,
             removed_at: t.pki.now(),
@@ -3217,6 +3235,81 @@ async fn a_removed_device_joins_the_same_space_again() {
     t.close(vec![c, d]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsent_allowance_gets_a_new_boundary_after_readmission() {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let t = team(10_421).await;
+    let (carol, c) = carol_of(&t, 10_423).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    let endpoint = &carol.endpoint;
+    let mut manifest = common::consent::manifest(&carol).await;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    let allow = manifest
+        .rules
+        .iter_mut()
+        .find(|rule| rule.action() == ConsentAction::Dispatch)
+        .unwrap();
+    *allow = ConsentRule::new(
+        ConsentSubject::Principal(carol.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        allow.expiry(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    endpoint.narrow_consent(manifest).await.unwrap();
+    let thread = endpoint.space_info(t.space).await.unwrap().main_thread;
+    let fence = endpoint
+        .send_text(t.space, thread, "before".into())
+        .await
+        .unwrap();
+    c.wait_accepted(fence, WAIT).await.unwrap();
+    c.close().await;
+    let (old, _) = request_of(&t, &t.alice, &t.a).await;
+    let mut policy = endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    endpoint.set_agent_policy(policy.clone()).await.unwrap();
+    let removal = t
+        .alice
+        .endpoint
+        .remove_device(t.space, carol.device)
+        .await
+        .unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    let from = t.info_cursor(&carol).await;
+    for item in t.broker.log(t.space).await {
+        if item.annotation.statement.seq > from {
+            endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(t.state(&carol).await, SpaceState::Removed);
+    let c = common::consent::online(&t.broker, &carol).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    policy.operation_allow_list.insert(common::NOTIFY_E3.into());
+    endpoint.set_agent_policy(policy).await.unwrap();
+    let fence = endpoint
+        .send_text(t.space, thread, "after".into())
+        .await
+        .unwrap();
+    c.wait_accepted(fence, WAIT).await.unwrap();
+    let (new, _) = request_of(&t, &t.alice, &t.a).await;
+    eventually(endpoint, || async {
+        endpoint.inbox_entry(new).await.unwrap().is_some()
+    })
+    .await;
+    assert!(endpoint.inbox_entry(old).await.unwrap().is_none());
+    t.close(vec![c]).await;
+}
+
 /// Leaving is asked for once per stay (§12.4): Carol leaves, is admitted again, and leaves again.
 /// The first leave, long carried out, does not answer for the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3277,6 +3370,34 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
         t.state(&carol).await == SpaceState::Removed
     })
     .await;
+    t.close(vec![c]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_leave_does_not_extend_the_commit_deadline() {
+    let clock = clock_at(0);
+    let t = team_on(Pki::new(clock.clone()), 10_331).await;
+    let (carol, c) = carol_of(&t, 10_333).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.broker.keep(&[carol.device]);
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    c.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.refused_removals() >= 2
+    })
+    .await;
+    let due = clock.now().saturating_add(DurationMs::from_hours(1));
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, false));
+    }
+    clock.advance(DurationMs::from_hours(1));
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, true));
+    }
     t.close(vec![c]).await;
 }
 
@@ -4207,6 +4328,98 @@ async fn a_member_that_is_behind_comes_back_with_what_the_members_hold() {
     t.close(vec![c, d]).await;
 }
 
+/// A later loosening applies to new loans only (§11.3, §12.2). Carol learns
+/// the old limit on admission and checks it herself when she comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_cannot_lift_the_limit_on_an_outstanding_wake_grant() {
+    use rtk_types::WakeLevel::Normal;
+
+    let t = team(15_431).await;
+    let both = [&t.alice, &t.bob];
+    let hire = write("hire", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, hire, &both).await;
+    let lender = |version| write("lender", version, &["wake:urgent"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, lender(0), &both).await;
+    let lend = async |count| {
+        t.alice
+            .endpoint
+            .issue_grant(
+                t.space,
+                t.bob.principal,
+                t.bob.endpoint.device_key(),
+                rights(&["wake:urgent"]),
+                t.alice
+                    .endpoint
+                    .now()
+                    .saturating_add(DurationMs::from_mins(30)),
+                None,
+            )
+            .await
+            .unwrap();
+        for member in both {
+            eventually(&member.endpoint, || async {
+                member
+                    .endpoint
+                    .managed_policy(t.space)
+                    .await
+                    .unwrap()
+                    .grants
+                    .len()
+                    == count
+            })
+            .await;
+        }
+    };
+    lend(1).await;
+    let mut less = lender(1);
+    less.constraints
+        .insert(rtk_policy::Constraint::WakeCeiling(Normal));
+    t.role(RoleMutation::Edit, less, &both).await;
+    t.role(RoleMutation::Edit, lender(2), &both).await;
+    lend(2).await;
+
+    let (carol, c) = carol_of(&t, 15_433).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    let check = async || {
+        let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), 2);
+        let first = &policy.grants[0].statement.revocation[0];
+        let second = &policy.grants[1].statement.revocation[0];
+        assert_eq!(policy.grant_wake_bounds[first].ceiling, Some(Normal));
+        assert!(!policy.grant_wake_bounds.contains_key(second));
+    };
+    check().await;
+
+    // An unread role followed by an epoch change requires readmission.
+    c.close().await;
+    let unheard = write("unheard", 0, &["send"], &[t.alice.principal]);
+    t.role(RoleMutation::Create, unheard, &both).await;
+    let missing = t.info_cursor(&t.alice).await;
+    deliver_altered(&t, &carol, &[missing], withhold).await;
+    let (dave, d) = person(&t, 15_434, &[&t.alice, &t.bob, &carol]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let c = t.connect(&carol).await;
+    t.caught_up(&[&carol]).await;
+    t.asks_to_return(&carol, &t.bob).await;
+    let lie = FalseState {
+        without_wake_bounds: true,
+        ..Default::default()
+    };
+    t.bob.endpoint.falsify_state(t.space, lie).await.unwrap();
+    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
+    let refused = carol.endpoint.accept_welcome(welcome).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+
+    t.caught_up(&[&t.alice]).await;
+    let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    check().await;
+    t.close(vec![c, d]).await;
+}
+
 /// The Welcome with which `by` lets `device` into its space again (§4.6 step 4).
 async fn returning(t: &Team, device: &Member, by: (&Member, &BrokerClient)) -> Welcome {
     let request = device.endpoint.rejoin_request(t.space, by.0.principal);
@@ -4814,6 +5027,7 @@ fn named_attachment(t: &Team, bytes: &[u8]) -> Vec<u8> {
         kind: PrincipalKind::Human,
         key: device_key(&t.bob).verifying_key(),
         controllers: controllers.keys().to_vec(),
+        settled: vec![],
     };
     posture.expires = posture.at.saturating_add(DurationMs::from_days(1));
     posture.issued = Some(rtk_sdk::IssuedPosture {
@@ -4843,6 +5057,7 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
     t.caught_up(&[&t.alice, &t.bob, &bridge, &dave]).await;
     d.close().await;
 
+    let signed_at = t.pki.now();
     let (id, mut announcement) = t.approved_attachment(&bridge).await;
     if named {
         announcement = named_attachment(&t, &announcement);
@@ -4853,22 +5068,39 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
 
     if removed {
         let key = device_key(&t.bob);
-        let mut facts = t.bob.facts.clone();
-        facts.removals.push(rtk_sdk::DeviceRemoval {
-            after_certificates: facts.chain.len(),
-            signed_after: None,
+        let removal = rtk_identity::DeviceSetChange::Removed {
             removal: Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground: None,
                     principal: t.bob.principal,
                     device: t.bob.device,
-                    removed_at: t.pki.now(),
+                    removed_at: signed_at,
                 },
                 &key,
             )
             .unwrap(),
             signer: key.verifying_key(),
-        });
-        dave.endpoint.record_principal(facts).await.unwrap();
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let journal = t.pki.sqlite_broker();
+        journal.keep_journal(vec![common::recovery::journaled(
+            &t.pki,
+            1,
+            t.pki.now(),
+            rtk_identity::IdentityRecord::DeviceSet(removal),
+        )]);
+        let reader = BrokerClient::start_bootstrap(dave.endpoint.clone(), journal.connector());
+        reader.connected(WAIT).await.unwrap();
+        dave.endpoint.sync_member_identities(&reader).await.unwrap();
+        reader.close().await;
+        assert!(
+            !dave
+                .endpoint
+                .identity_notices_of(t.bob.principal)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
     d.connected(WAIT).await.unwrap();
@@ -5296,6 +5528,7 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
             retention_class: Default::default(),
             effect_class: None,
             idempotency_key: rtk_proto::IdempotencyKey([n; 16]),
+            file_commitment: None,
             content_commitment: rtk_crypto::ContentCommitment([0; 32]),
             policy_generation: info.policy_generation,
             capability_ref: None,
@@ -5329,6 +5562,121 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
         assert_eq!(trouble.disputed_with, [mallory.principal].into());
     }
     t.close(vec![]).await;
+}
+
+/// Bob asked an agent for something, and it may start.
+async fn agent_with_work(seed: u64) -> (Arc<ManualClock>, Team, Member, BrokerClient, MessageRef) {
+    let clock = clock_at(-60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let agent = Member::enroll(&t.pki, seed + 3, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let all = [&t.alice, &t.bob, &agent];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let bob = &t.bob.endpoint;
+    let op = "send".to_owned();
+    let capability = bob.request_capability(t.space, op.clone(), DurationMs::from_mins(50));
+    let spec = rtk_sdk::RequestSpec {
+        space: t.space,
+        thread: bob.space_info(t.space).await.unwrap().main_thread,
+        op,
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: bob.now().saturating_add(DurationMs::from_hours(1)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = bob.request(spec).await.unwrap();
+    t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
+    let work = bob.sent_ref(id).await.unwrap();
+    t.caught_up(&all).await;
+    (clock, t, agent, c, work)
+}
+
+/// The host delivers a later message to an agent and leaves out the one before, of which it says nothing.
+/// The agent starts nothing until it has that one, nor after a restart. Then it goes on, unless it was
+/// a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_message_holds_an_agent_until_the_one_before_it_came() {
+    for (seed, stopped) in [(13_301, true), (13_311, false)] {
+        let (_, t, mut agent, c, work) = agent_with_work(seed).await;
+        c.close().await;
+        let missing = if stopped {
+            stop(&t, &t.alice, &t.a).await
+        } else {
+            says_text(&t, "nothing to stop for").await
+        };
+        let later = says_text(&t, "later").await;
+        let log = t.broker.log(t.space).await;
+        let at = |seq| {
+            let mut items = log.iter();
+            let found = items.find(|item| item.annotation.statement.seq == seq);
+            found.unwrap().clone()
+        };
+        assert!(!t.held(&agent).await);
+        agent.endpoint.process_delivery(at(later)).await.unwrap();
+        for restarted in [false, true] {
+            if restarted {
+                agent.reopen(&t.pki).await;
+            }
+            assert!(t.held(&agent).await);
+            let started = starts(&t, &agent, work).await;
+            assert_eq!(started, Err(Outcome::PolicyDenied), "{restarted}");
+        }
+        agent.endpoint.process_delivery(at(missing)).await.unwrap();
+        assert_eq!(t.info_cursor(&agent).await, later);
+        assert!(!t.held(&agent).await);
+        let expected = if stopped {
+            Err(Outcome::PolicyDenied)
+        } else {
+            Ok(())
+        };
+        assert_eq!(starts(&t, &agent, work).await, expected);
+        t.close(vec![]).await;
+    }
+}
+
+/// The host says nothing of a stop, and accepts what the agent sends after it. The acceptance may
+/// overtake what is on its way, so the agent is held only once that would have come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_message_shows_an_agent_that_one_before_it_is_missing() {
+    let (clock, t, agent, c, work) = agent_with_work(13_321).await;
+    let next = Seq(t.info_cursor(&agent).await.0 + 1);
+    t.broker.tell_instead(t.space, next, None);
+    assert_eq!(stop(&t, &t.alice, &t.a).await, next);
+    let thread = agent.endpoint.space_info(t.space).await.unwrap();
+    let sent = agent
+        .endpoint
+        .send_text(t.space, thread.main_thread, "said".into());
+    sent.await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.info_cursor(&t.alice).await > next
+    })
+    .await;
+    // Wait for a reply on the sending session after the broker sent the acceptance.
+    c.refresh_authority().await.unwrap();
+    assert!(t.info_cursor(&agent).await < next);
+    assert!(!t.held(&agent).await);
+    clock.advance(DurationMs::from_secs(5));
+    eventually(&agent.endpoint, || async { t.held(&agent).await }).await;
+    assert_eq!(starts(&t, &agent, work).await, Err(Outcome::PolicyDenied));
+    t.close(vec![c]).await;
+}
+
+async fn says_text(t: &Team, text: &str) -> Seq {
+    let alice = &t.alice.endpoint;
+    let thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let sent = alice.send_text(t.space, thread, text.into()).await;
+    t.a.wait_accepted(sent.unwrap(), WAIT).await.unwrap()
 }
 
 /// Bob may stop nobody. Two things he took back never reached Carol's agent: what it may do for a
@@ -5570,10 +5918,56 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     deliver_altered(t, agent, &[w.missing], withhold).await;
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
 
+    let step = rtk_delivery::CoordinationCommand::BeginStep {
+        workflow: rtk_types::RequestId::from_bytes([66; 16]),
+        request: w.request,
+        generation: Generation(1),
+        resume: false,
+    };
+    let ep = &agent.endpoint;
+    for result in [
+        ep.begin_handling(t.space, w.request).await,
+        ep.coordinate(t.space, step).await.map(drop),
+        submits(t, agent, Some(w.request)).await.map(drop),
+        ep.verified_request(t.space, w.request).await.map(drop),
+    ] {
+        assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    }
     let carol = w.members_agree(10_844).await;
     deliver_altered(t, agent, &[], withhold).await;
     common::confirm_growth(agent, t.space).await;
     assert!(!w.knows_the_limit().await);
+    assert_eq!(
+        agent
+            .endpoint
+            .begin_handling(t.space, w.request)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    let begin = rtk_delivery::CoordinationCommand::BeginStep {
+        workflow: w.later_request,
+        request: w.request,
+        generation: rtk_types::Generation(1),
+        resume: false,
+    };
+    assert_eq!(
+        agent
+            .endpoint
+            .coordinate(t.space, begin)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    assert_eq!(
+        submits(t, agent, Some(w.request))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
     w.starts(w.later).await.unwrap();
 
@@ -5606,6 +6000,13 @@ async fn a_member_that_refuses_who_asked_follows_who_took_a_step_over() {
     takes_a_step_over(10_901, Held::Refuses).await;
 }
 
+/// The same where they let him ask it for nothing before he asked. The agent keeps nothing of what he
+/// asked, does nothing for it, and follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_refused_the_request_when_it_came_follows_who_took_a_step_over() {
+    takes_a_step_over(10_921, Held::RefusedAtOnce).await;
+}
+
 /// Alice, who has the claim, waits for something herself and burned it. She does not even begin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_waits_for_something_burned_does_not_begin_a_step() {
@@ -5619,6 +6020,20 @@ enum Held {
     LacksARestriction,
     Waits,
     Refuses,
+    RefusedAtOnce,
+}
+/// `agent` lets Bob ask it for nothing any more.
+async fn refuses_bob(t: &Team, agent: &Member) {
+    let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
+    let (dispatch, deny) = (
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    );
+    let mut next = common::consent::manifest(agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(who, dispatch, deny));
+    agent.endpoint.narrow_consent(next).await.unwrap();
 }
 
 async fn takes_a_step_over(seed: u64, by: Held) {
@@ -5633,6 +6048,9 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         b.wait_accepted(sent, WAIT).await.unwrap();
         t.bob.endpoint.sent_ref(sent).await.unwrap()
     };
+    if by == Held::RefusedAtOnce {
+        refuses_bob(&t, &agent).await;
+    }
     let (work, step) = request_of(&t, &t.bob, b).await;
     let workflow = rtk_types::RequestId::from_bytes([61; 16]);
     let coordinates = async |member: &Member, client: &BrokerClient, command| {
@@ -5674,7 +6092,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
     t.caught_up(&[&t.alice, &t.bob, &agent]).await;
     match by {
         Held::WaitsToBegin => unreachable!("Alice did not begin"),
-        Held::LacksARestriction => {}
+        Held::LacksARestriction | Held::RefusedAtOnce => {}
         Held::Waits => {
             let deadline = agent.endpoint.now();
             let deadline = deadline.saturating_add(DurationMs::from_hours(2));
@@ -5682,18 +6100,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
             assert!(ready.unwrap());
             agent.endpoint.burn_local(note).await.unwrap();
         }
-        Held::Refuses => {
-            let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
-            let (dispatch, deny) = (
-                rtk_proto::ConsentAction::Dispatch,
-                rtk_proto::ConsentDecision::Deny,
-            );
-            let mut next = common::consent::manifest(&agent).await;
-            next.base_version = Some(next.version);
-            next.version += 1;
-            next.rules.push(common::consent::rule(who, dispatch, deny));
-            agent.endpoint.narrow_consent(next).await.unwrap();
-        }
+        Held::Refuses => refuses_bob(&t, &agent).await,
     }
     c.close().await;
 
@@ -5732,8 +6139,14 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let ended = Some(rtk_delivery::WorkflowStepState::Done);
         assert_eq!(steps.state(step), ended);
         held.push(rtk_codec::to_vec(&view).unwrap());
-        let known = member.endpoint.body(work).await;
-        known.unwrap();
+        let known = member.endpoint.body(work).await.map(drop);
+        let keeps_it = by != Held::RefusedAtOnce || member.device != agent.device;
+        let expected = if keeps_it {
+            Ok(())
+        } else {
+            Err(Outcome::NotVisible)
+        };
+        assert_eq!(known.map_err(|error| error.outcome()), expected);
     }
     assert!(
         held.iter().all(|view| *view == held[0]),
@@ -5744,11 +6157,62 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let own = agent.endpoint.coordinate(t.space, begins(2, true)).await;
         let expected = match by {
             Held::Waits => Outcome::DependencyBurned,
+            Held::RefusedAtOnce => Outcome::NotVisible,
             _ => Outcome::DeclinedByExecutor,
         };
         assert_eq!(own.unwrap_err().outcome(), expected);
     }
     t.close(vec![]).await;
+}
+
+/// What Bob asked for the agent refuses when it comes. It keeps none of that, cannot claim it or have a
+/// part of it done, and hears that he restricted and cancelled it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_refused_a_request_follows_it_and_does_nothing_for_it() {
+    let (t, agent, c, _) = asked(13_991).await;
+    let b = t.b.as_ref().unwrap();
+    refuses_bob(&t, &agent).await;
+    let (work, request) = request_of(&t, &t.bob, b).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    assert_eq!(
+        starts(&t, &agent, work).await,
+        Err(Outcome::NotFound),
+        "it is not in the inbox"
+    );
+    let runner = rtk_sdk::EffectRunner::new(agent.endpoint.clone());
+    let claimed = runner.claim(&c, t.space, request, Generation(1)).await;
+    assert_eq!(
+        claimed.map(drop).unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    let args = runner.outbound_arguments(t.space, request).await;
+    assert_eq!(args.map(drop).unwrap_err().outcome(), Outcome::NotVisible);
+    let part = submits(&t, &agent, Some(request)).await;
+    assert_eq!(
+        part.map(drop).unwrap_err().outcome(),
+        Outcome::DependencyMissing
+    );
+
+    let limit = rtk_policy::Constraint::Named("not any more".into());
+    forbid(&t, (&t.bob, b), request, &limit).await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request,
+        cleanup: Vec::new(),
+        reason: "not any more".into(),
+    };
+    let cancel = t.bob.endpoint.safety_control(t.space, cancel).await;
+    b.wait_accepted(cancel.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    let mut seen = Vec::new();
+    for member in [&t.alice, &agent] {
+        let limits = member.endpoint.inherited_constraints(t.space, request);
+        assert!(limits.await.unwrap().as_set().contains(&limit));
+        let ended = member.endpoint.cancellation(t.space, request).await;
+        let ended = ended.unwrap().expect("it was cancelled");
+        seen.push(rtk_codec::to_vec(&ended).unwrap());
+    }
+    assert_eq!(seen[0], seen[1]);
+    t.close(vec![c]).await;
 }
 
 /// `by` puts `limit` on `request`; where that was sequenced.
@@ -5946,6 +6410,195 @@ async fn a_part_of_a_request_from_a_stale_bundle_is_as_old_as_the_whole() {
     w.t.close(vec![clients.0, clients.1]).await;
 }
 
+/// `member`, whose client is stopped, knows of a later revocation than Alice, and takes from a file of
+/// hers everything after `after`.
+async fn imports_what_is_stale(t: &Team, member: &Member, after: Seq) {
+    let most = rtk_proto::MAX_BUNDLE_LEN;
+    let files = (t.alice.endpoint).export_bundle(t.space, after, most, 100_000);
+    let files = files.await.unwrap();
+    member.endpoint.apply_feeds(t.pki.feeds(5)).await.unwrap();
+    for file in files {
+        let imported = member.endpoint.import_bundle(file).await.unwrap();
+        assert_eq!(imported.freshness, Some(Outcome::BundleStale));
+    }
+}
+/// What Bob takes back from the agent, each time of a request of its own.
+struct TakenBack {
+    restricted: MessageRef,
+    cancelled: MessageRef,
+    step: MessageRef,
+    /// The only one that he leaves as it is.
+    untouched: MessageRef,
+    workflow: rtk_types::RequestId,
+    /// Where he bound the step to the workflow, and where he cancelled that.
+    said: [Seq; 2],
+}
+async fn coordinates(
+    t: &Team,
+    (member, client): (&Member, &BrokerClient),
+    command: rtk_delivery::CoordinationCommand,
+) -> Seq {
+    let sent = member.endpoint.coordinate(t.space, command).await.unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap()
+}
+/// Bob asked the agent for four things, and takes back three of them once it is away.
+async fn takes_back(t: &Team, agent: &Member, c: BrokerClient) -> TakenBack {
+    use rtk_delivery::CoordinationCommand as Command;
+    let b = t.b.as_ref().unwrap();
+    let mut asked = Vec::new();
+    for _ in 0..4 {
+        asked.push(request_of(t, &t.bob, b).await);
+    }
+    t.caught_up(&[&t.alice, &t.bob, agent]).await;
+    c.close().await;
+    forbid(
+        t,
+        (&t.bob, b),
+        asked[0].1,
+        &rtk_policy::Constraint::Named("not any more".into()),
+    )
+    .await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request: asked[1].1,
+        cleanup: Vec::new(),
+        reason: "not any more".into(),
+    };
+    let cancel = t.bob.endpoint.safety_control(t.space, cancel).await;
+    b.wait_accepted(cancel.unwrap(), WAIT).await.unwrap();
+    let workflow = rtk_types::RequestId::from_bytes([62; 16]);
+    let steps = vec![rtk_delivery::WorkflowStep {
+        request: asked[2].1,
+        effect_class: rtk_types::EffectClass::E1,
+        compensation: None,
+        dependencies: Default::default(),
+    }];
+    let create = Command::CreateWorkflow { workflow, steps };
+    let created = coordinates(t, (&t.bob, b), create).await;
+    t.caught_up(&[&t.bob]).await;
+    let cancel = Command::CancelWorkflow {
+        workflow,
+        request: asked[2].1,
+    };
+    let cancelled = coordinates(t, (&t.bob, b), cancel).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    TakenBack {
+        restricted: asked[0].0,
+        cancelled: asked[1].0,
+        step: asked[2].0,
+        untouched: asked[3].0,
+        workflow,
+        said: [created, cancelled],
+    }
+}
+/// What `member` reads of the workflow, if it knows it.
+async fn steps(t: &Team, member: &Member, back: &TakenBack) -> Option<Vec<u8>> {
+    let view = member.endpoint.coordination(t.space, back.workflow).await;
+    view.ok().map(|view| rtk_codec::to_vec(&view).unwrap())
+}
+async fn starts(t: &Team, agent: &Member, work: MessageRef) -> Result<(), Outcome> {
+    assert_eq!(work.space, t.space);
+    let started = agent.endpoint.dispatch(work).await;
+    started.map(drop).map_err(|error| error.outcome())
+}
+
+/// The agent had the requests from the server. That Bob took them back, it reads only in a file older than
+/// what it knows. Nobody says it again, so it counts, also once the agent is back at the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_stale_bundle_takes_away_is_gone() {
+    let (t, agent, c, _) = asked(13_951).await;
+    let back = takes_back(&t, &agent, c).await;
+    imports_what_is_stale(&t, &agent, t.info_cursor(&agent).await).await;
+    let all_gone = async || {
+        for (work, refused) in [
+            (back.restricted, Outcome::PolicyDenied),
+            (back.cancelled, Outcome::PolicyDenied),
+            // A step waits for its turn, which does not come any more.
+            (back.step, Outcome::NotVisible),
+        ] {
+            assert_eq!(starts(&t, &agent, work).await, Err(refused));
+        }
+    };
+    all_gone().await;
+    let c = t.connect(&agent).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    all_gone().await;
+    assert_eq!(
+        steps(&t, &agent, &back).await,
+        steps(&t, &t.alice, &back).await
+    );
+    starts(&t, &agent, back.untouched).await.unwrap();
+    t.close(vec![c]).await;
+}
+
+/// Bob, who administers nothing, takes out a device that its owner removed, and says by what he may. The
+/// agent reads both only in a file older than what it knows, and stays in the space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_bundle_shows_why_a_device_was_taken_out() {
+    let (t, agent, c, _) = asked(13_961).await;
+    let all = [&t.alice, &t.bob, &agent];
+    let (carol, d) = person(&t, 13_964, &all).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    c.close().await;
+    d.close().await;
+    let after = t.info_cursor(&agent).await;
+    let key = device_key(&carol);
+    let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
+        principal: carol.principal,
+        device: carol.device,
+        removed_at: t.pki.now(),
+    };
+    let removal = Signed::sign(removal, &key).unwrap();
+    let told = (t.bob.endpoint).record_device_removal(removal, key.verifying_key());
+    told.await.unwrap();
+    let out = t.bob.endpoint.remove_device(t.space, carol.device).await;
+    let b = t.b.as_ref().unwrap();
+    let out = b.wait_accepted(out.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice]).await;
+    imports_what_is_stale(&t, &agent, after).await;
+    assert_eq!(t.info_cursor(&agent).await, out);
+    assert_eq!(t.state(&agent).await, SpaceState::Active);
+    let c = t.connect(&agent).await;
+    t.caught_up(&all).await;
+    assert_eq!(t.state(&agent).await, SpaceState::Active);
+    t.close(vec![c]).await;
+}
+
+/// The agent goes on without the control that cancels a workflow, or without that and the one that made
+/// it. It does not take up what Bob asked for until it has read them, and then it is cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_lacks_the_end_of_a_workflow_begins_no_step_of_it() {
+    for (seed, both) in [(13_971, false), (13_981, true)] {
+        let (t, agent, c, _) = asked(seed).await;
+        let back = takes_back(&t, &agent, c).await;
+        let missing = &back.said[usize::from(!both)..];
+        deliver_altered(&t, &agent, missing, withhold).await;
+        // Which of his requests it was, the agent cannot tell.
+        for work in [back.step, back.untouched] {
+            assert_eq!(starts(&t, &agent, work).await, Err(Outcome::NotVisible));
+        }
+        let all_know = steps(&t, &t.alice, &back).await;
+        assert_ne!(steps(&t, &agent, &back).await, all_know);
+        let c = t.connect(&agent).await;
+        t.ask(&[(&agent, &c)]).await;
+        eventually(&agent.endpoint, || async {
+            starts(&t, &agent, back.untouched).await.is_ok()
+        })
+        .await;
+        assert_eq!(steps(&t, &agent, &back).await, all_know);
+        assert_eq!(
+            starts(&t, &agent, back.step).await,
+            Err(Outcome::NotVisible)
+        );
+        t.close(vec![c]).await;
+    }
+}
+
 /// The daemon restarts between the return and the agent's next look at its inbox. Nobody reads the old
 /// request by its name, and Bob hears of it all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6073,6 +6726,7 @@ async fn a_stop_that_whoever_let_it_in_left_out_still_holds_an_agents_links() {
         rights: Default::default(),
         paste: false,
         drop: Some(rtk_sdk::links::DropSpec {
+            offer: None,
             uses: 1,
             secret_receiver: None,
         }),
@@ -6175,6 +6829,15 @@ async fn a_harmless_gap_of_the_state_is_closed_and_stops_no_newcomer() {
             t.caught_up(&[&t.alice, &t.bob]).await;
             let early = t.alice.endpoint.rejoin_request(t.space, t.bob.principal);
             early.await.map(drop).unwrap_err();
+        } else {
+            let alice = &t.alice.endpoint;
+            let info = alice.space_info(t.space).await.unwrap();
+            let (_, message) = says(&t, (&t.alice, &t.a), info.main_thread).await;
+            alice.burn_local(message).await.unwrap();
+            eventually(alice, || async {
+                alice.space_info(t.space).await.unwrap().epoch > info.epoch
+            })
+            .await;
         }
         t.ask(&[(&t.alice, &t.a)]).await;
         if overtaken {
@@ -6926,10 +7589,9 @@ fn all_of<'a>(t: &'a Team, mallory: &'a Member, others: &'a [Member]) -> Vec<&'a
 
 /// Everybody is honest. Alice lacks what Bob did, which took nothing from anybody, and he is away. She
 /// lets Carol in before anybody could give her a copy. So Carol was handed another state than Bob
-/// holds. When he speaks she stops, and asks neither of them by herself. Alice takes her out and invites
-/// her anew, and Carol's person agrees to that.
+/// holds. When he speaks she asks for a handoff covering the disclosed gap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_persons_word() {
+async fn a_newcomer_asks_its_admitter_for_a_state_covering_the_disclosed_gap() {
     let clock = clock_at(-3 * 60 * 60 * 1000);
     let mut t = team_on(Pki::new(clock.clone()), 11_261).await;
     let spare = t.alice_away(11_266).await;
@@ -6944,10 +7606,17 @@ async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_perso
     t.contradicted(&carol).await;
     let reasons = carol.endpoint.contradictions(t.space).await.unwrap();
     assert_eq!(reasons, ["missing-control"]);
-    for by in [&t.alice, &t.bob] {
-        let asked = carol.endpoint.rejoin_request(t.space, by.principal).await;
-        assert_eq!(asked.map(drop).unwrap_err().outcome(), Outcome::NotAdmitted);
-    }
+    let asked = carol
+        .endpoint
+        .rejoin_request(t.space, t.alice.principal)
+        .await
+        .unwrap();
+    assert_eq!(asked.missing, Some(missing));
+    let early = t.alice.endpoint.readmit(asked).await;
+    assert_eq!(
+        early.map(drop).unwrap_err().outcome(),
+        Outcome::PolicyInputStale
+    );
     // Alice comes back through Bob, and holds what he does.
     common::confirm_growth(&t.bob, t.space).await;
     t.ask(&[(&t.alice, &t.a)]).await;
@@ -6963,20 +7632,9 @@ async fn a_newcomer_whose_honest_admitter_lacked_a_control_comes_back_on_a_perso
     let welcome = returning(&t, &t.alice, (&t.bob, b)).await;
     t.alice.endpoint.accept_welcome(welcome).await.unwrap();
 
-    let removal = t.alice.endpoint.remove_device(t.space, carol.device).await;
-    t.a.wait_accepted(removal.unwrap(), WAIT).await.unwrap();
     t.confirmed(&t.alice).await;
     t.caught_up(&[&t.alice, &t.bob]).await;
-    let invitation = t.invitation(&carol).await;
-    let considered = carol.endpoint.consider_invitation(invitation).await;
-    assert!(
-        matches!(considered.unwrap(), JoinDecision::Held { .. }),
-        "her person decides"
-    );
-    let offer = common::accept_from_airlock(&carol, t.space).await;
-    let pending = t.alice.endpoint.admit(offer).await.unwrap();
-    t.a.wait_accepted(pending.commit, WAIT).await.unwrap();
-    let welcome = t.alice.endpoint.welcome(pending).await.unwrap();
+    let welcome = returning(&t, &carol, (&t.alice, &t.a)).await;
     carol.endpoint.accept_welcome(welcome).await.unwrap();
     t.confirmed(&carol).await;
     assert!(!t.held(&carol).await);
@@ -7510,6 +8168,31 @@ async fn a_missing_control_that_names_every_member_is_asked_for() {
         common::confirm_growth(member, t.space).await;
     }
     c.close().await;
+    let bob = &t.bob;
+    let thread = bob.endpoint.space_info(t.space).await.unwrap().main_thread;
+    let said = says(&t, (bob, t.b.as_ref().unwrap()), thread).await;
+    let subset = t
+        .bob_sends(
+            "rtk-sdk.of-a-later-build/1",
+            vec![0],
+            |sent| {
+                sent.audience =
+                    rtk_proto::Audience::Principals([bob.principal, carol.principal].into());
+                sent.request = Some(rtk_sdk::RequestHeader {
+                    request_id: rtk_types::RequestId::from_bytes([77; 16]),
+                    parent: None,
+                    op_class: rtk_types::OpClass::Control,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+            },
+            |_| (),
+        )
+        .await
+        .unwrap();
+    deliver_altered(&t, &carol, &[subset], withhold).await;
+    quotes(&t, &carol, said).await.unwrap();
     let everybody = all.map(|member| member.principal).into();
     let to_everybody =
         |sent: &mut Compose| sent.audience = rtk_proto::Audience::Principals(everybody);
@@ -8523,6 +9206,7 @@ async fn grants_andon_part(
         generation,
     );
     let grant = rtk_sdk::GrantIssuance {
+        wake_bounds: None,
         space,
         issuer: bob.principal,
         device: signer.device,
@@ -8772,6 +9456,23 @@ async fn whoever_waited_for_what_was_no_certificate_goes_on() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_that_might_not_have_fit_waits_for_a_withheld_entry() {
+    let w = Working::start(13_408, None).await;
+    let t = &w.t;
+    let first = harmless(t, &t.bob).await;
+    let lead = write("lead", 0, &["andon"], &[w.dave.principal]);
+    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob, &w.dave])
+        .await;
+    deliver_altered(t, &w.agent, &[first], withhold).await;
+    assert!(t.held(&w.agent).await);
+    let client = t.connect(&w.agent).await;
+    t.works_it_out(&w.clock, &w.all(), async || !t.held(&w.agent).await)
+        .await;
+    let Working { t, d, .. } = w;
+    t.close(vec![client, d]).await;
+}
+
 /// Bob certified two keys. The first one counts, so for everybody who read both the grant under the
 /// second is void, and so is what Dave does by it: he lifts Alice's stop. The agent never got the first
 /// key. It cannot tell that the second is void, but that an earlier one of Bob's may be missing, and
@@ -8867,7 +9568,23 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
             harmless(t, &t.bob).await;
         }
         grants_alice_andon(t).await;
-        deliver_altered(t, agent, &[garbage], damage).await;
+        // The sender itself supplied an invalid MLS packet. A host changing
+        // it without this key cannot produce the same evidence.
+        let from = t.info_cursor(agent).await;
+        for mut item in t.broker.log(t.space).await {
+            if item.annotation.statement.seq <= from {
+                continue;
+            }
+            if item.annotation.statement.seq == garbage {
+                item.mls
+                    .truncate(item.header.frame_content(&item.mls).unwrap().len());
+                damage(&mut item.mls);
+                item.header
+                    .bind_frame(&device_key(dave), &mut item.mls)
+                    .unwrap();
+            }
+            agent.endpoint.process_delivery(item).await.unwrap();
+        }
         let policy = agent.endpoint.managed_policy(t.space).await.unwrap();
         assert_eq!(policy.grants.len(), 1);
         assert!(!t.held(agent).await);
@@ -8877,76 +9594,79 @@ async fn what_others_sent_before_a_grant_holds_nobody() {
     }
 }
 
-/// Alice lacks Bob's key, which he certified as an ordinary member, and lets the agent Carol in. Carol
-/// knows of the missing key only from what Alice handed her. The first thing she reads is that Bob
-/// grants Dave something under it. She cannot tell whether that counts, so from then on she could take a
-/// stop of Dave's for void, and holds her work. Bob, who lacks nothing, lets her in again.
+/// Carol knows of Bob's missing certificate only from Alice's handoff.
+/// A second certificate in that handoff cannot vouch for a later grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_grant_under_a_key_that_only_the_handoff_called_missing() {
-    let (clock, mut t, dave, d) = with_mallory(13_601, &[]).await;
-    let spare = t.alice_away(13_611).await;
-    let missing = harmless(&t, &t.bob).await;
-    t.caught_up(&[&dave]).await;
-    d.close().await;
-    deliver_altered(&t, &t.alice, &[missing], withhold).await;
-    t.alice_back(spare).await;
-    let may = ["grant:issue", "andon", "invite"];
-    let lead = write("lead", 0, &may, &[t.bob.principal]);
-    t.role(RoleMutation::Create, lead, &[&t.alice, &t.bob])
+    for (seed, two) in [(13_601, false), (13_621, true)] {
+        let (clock, mut t, dave, d) = with_mallory(seed, &[]).await;
+        let spare = t.alice_away(seed + 10).await;
+        let missing = harmless(&t, &t.bob).await;
+        let second = rtk_policy::CapabilityIssuer::from_bytes(&[7; 32]);
+        if two {
+            let key = certificate_of(&t, &t.bob, &second);
+            let void = t.bob_sends(CERTIFICATE, key, |_| (), |_| ()).await;
+            assert_eq!(void, Err(Outcome::CasConflict));
+        }
+        t.caught_up(&[&dave]).await;
+        d.close().await;
+        t.away().await;
+        deliver_altered(&t, &t.alice, &[missing], withhold).await;
+        t.alice_back(spare).await;
+        let carol = Member::enroll(&t.pki, seed + 4, PrincipalKind::Agent).await;
+        for member in [&t.alice, &t.bob, &dave] {
+            introduce(member, &carol).await;
+        }
+        let c = t.connect(&carol).await;
+        t.admit(&carol).await;
+        t.caught_up(&[&carol]).await;
+        assert!(!t.held(&carol).await);
+        // The right itself might not have fit. Alice learns this from her
+        // acceptance, Carol from delivery after the incomplete Welcome.
+        let lead = write(
+            "lead",
+            0,
+            &["grant:issue", "andon", "invite"],
+            &[t.bob.principal],
+        );
+        t.role(RoleMutation::Create, lead, &[&t.alice, &carol])
+            .await;
+        assert!(t.held(&t.alice).await);
+        assert!(t.held(&carol).await);
+        t.back().await;
+        t.caught_up(&[&t.bob]).await;
+        common::confirm_growth(&t.bob, t.space).await;
+        if two {
+            let grant = grants_andon(&t, (&t.bob, t.bob.device, &second), &dave).await;
+            t.bob_sends(GRANT, grant, |_| (), |_| ()).await.unwrap_err();
+        } else {
+            let until = t.bob.endpoint.now();
+            let grant = t.bob.endpoint.issue_grant(
+                t.space,
+                dave.principal,
+                dave.endpoint.device_key(),
+                rights(&["andon"]),
+                until.saturating_add(DurationMs::from_mins(30)),
+                None,
+            );
+            grant.await.unwrap();
+        }
+        t.caught_up(&[&t.bob, &carol]).await;
+        assert!(t.held(&carol).await);
+        t.works_it_out(&clock, &[&t.alice, &t.bob, &carol], async || {
+            carol
+                .endpoint
+                .rejoin_request(t.space, t.bob.principal)
+                .await
+                .is_ok()
+        })
         .await;
-    t.away().await;
-    let until = t.bob.endpoint.now();
-    let grant = t.bob.endpoint.issue_grant(
-        t.space,
-        dave.principal,
-        dave.endpoint.device_key(),
-        rights(&["andon"]),
-        until.saturating_add(DurationMs::from_mins(30)),
-        None,
-    );
-    grant.await.unwrap();
-    let carol = Member::enroll(&t.pki, 13_605, PrincipalKind::Agent).await;
-    for member in [&t.alice, &t.bob, &dave] {
-        introduce(member, &carol).await;
+        let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
+        assert_eq!(policy.grants.len(), usize::from(!two));
+        t.close(vec![c]).await;
     }
-    let c = t.connect(&carol).await;
-    let admitted = t.admit(&carol).await;
-    t.caught_up(&[&carol]).await;
-    c.close().await;
-    assert!(!t.held(&carol).await);
-
-    t.back().await;
-    t.caught_up(&[&t.bob]).await;
-    common::confirm_growth(&t.bob, t.space).await;
-    eventually(&t.bob.endpoint, || async {
-        let policy = t.bob.endpoint.managed_policy(t.space).await.unwrap();
-        policy.grants.len() == 1
-    })
-    .await;
-    let from_bob = |item: &rtk_proto::Deliver| {
-        item.annotation.statement.seq > admitted
-            && item.header.statement.sender_device == t.bob.device
-    };
-    // He may confirm his state before the grant.
-    let log = t.broker.log(t.space).await;
-    for item in log.into_iter().filter(from_bob) {
-        assert_eq!(item.header.statement.op_class, rtk_types::OpClass::Control);
-        carol.endpoint.process_delivery(item).await.unwrap();
-    }
-    assert_eq!(t.state(&carol).await, SpaceState::Active);
-    assert!(t.held(&carol).await);
-
-    let c = t.connect(&carol).await;
-    t.works_it_out(&clock, &[&t.alice, &t.bob, &carol], async || {
-        let asked = carol.endpoint.rejoin_request(t.space, t.bob.principal);
-        asked.await.is_ok()
-    })
-    .await;
-    let welcome = returning(&t, &carol, (&t.bob, t.b.as_ref().unwrap())).await;
-    carol.endpoint.accept_welcome(welcome).await.unwrap();
-    let policy = carol.endpoint.managed_policy(t.space).await.unwrap();
-    assert_eq!(policy.grants.len(), 1);
-    t.close(vec![c]).await;
 }
 
 /// The same holds for what is not of the state, where a commit or a right rests on it: the data that an
@@ -9008,6 +9728,47 @@ async fn whoever_missed_that_the_ceiling_was_raised_can_still_stop_agents() {
     stop(&t, &t.bob, t.b.as_ref().unwrap()).await;
     t.caught_up(&[&t.alice]).await;
     assert!(stops_agents(&t, &t.alice).await);
+    t.close(vec![]).await;
+}
+
+/// Alice raised the ceiling and quotes what she wrote. Bob never read that she raised it, so the quote
+/// seems to outlive its source. It waits, and is there once he has the copy of the change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quote_under_a_ceiling_that_was_missed_is_judged_when_it_is_known() {
+    let mut t = team(13_851).await;
+    set_ceiling(&t, 2).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.away().await;
+    let raised = set_ceiling(&t, 4).await;
+    let info = t.alice.endpoint.space_info(t.space).await.unwrap();
+    let said = says(&t, (&t.alice, &t.a), info.main_thread).await;
+    // The quote ends with its source, later than it began.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let before = t.broker.log(t.space).await.len();
+    quotes(&t, &t.alice, said).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.log(t.space).await.len() > before
+    })
+    .await;
+    let quote = t.broker.log(t.space).await[before]
+        .annotation
+        .statement
+        .message_ref();
+    deliver_altered(&t, &t.bob, &[raised], withhold).await;
+    assert!(t.held(&t.bob).await);
+    let bob = &t.bob.endpoint;
+    assert!(bob.body(quote).await.is_err());
+    assert_eq!(bob.refusal(quote).await.unwrap(), None);
+    t.back().await;
+    t.ask(&[(&t.bob, t.b.as_ref().unwrap())]).await;
+    t.released(&t.bob).await;
+    let bob = &t.bob.endpoint;
+    eventually(bob, || async { bob.body(quote).await.is_ok() }).await;
+    let shown = bob.body(quote).await.unwrap().reply;
+    assert!(matches!(
+        shown,
+        Some(rtk_sdk::ReplyState::Resolved(Some(_)))
+    ));
     t.close(vec![]).await;
 }
 
@@ -9220,6 +9981,7 @@ fn decision_on_copies(
         value,
         bridge_attachments: Default::default(),
         published_at: author.endpoint.now().saturating_add(ahead),
+        bridge_threads: Default::default(),
     }
 }
 /// `author` publishes `decision` as it is; where that was sequenced.
@@ -9356,7 +10118,7 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
         };
         t.alice.endpoint.falsify_state(t.space, lie).await.unwrap();
         let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
-        let accepted = t.bob.endpoint.accept_welcome(welcome).await;
+        let accepted = t.bob.endpoint.accept_welcome(welcome.clone()).await;
         let accepted = accepted.map(drop).map_err(|error| error.outcome());
         let expected = if handed == Some(5) {
             Ok(())
@@ -9364,6 +10126,20 @@ async fn a_return_does_not_undo_the_number_of_a_refused_first_decision() {
             Err(Outcome::PolicyInputStale)
         };
         assert_eq!(accepted, expected, "{handed:?}");
+        if handed == Some(3) {
+            let endpoint = &t.bob.endpoint;
+            let proposal = endpoint
+                .propose_acknowledgment(rtk_sdk::Acknowledge::Contradiction(t.space))
+                .await
+                .unwrap();
+            endpoint
+                .confirm_recovery(proposal, common::confirmed(&t.bob, proposal).await)
+                .await
+                .unwrap();
+            endpoint.accept_welcome(welcome).await.unwrap();
+            let protected = decision_of(&t, &t.bob, &carol).await;
+            assert!(protected.is_none_or(|(cg, value)| cg >= 4 && value != Allow));
+        }
         t.close(vec![c, d]).await;
     }
 }
@@ -9562,7 +10338,10 @@ async fn phone_ends_with(t: &Team, phone: &Member, last: (u64, rtk_proto::Deriva
         assert_eq!(decision_of(t, member, &t.alice).await, Some(last));
     }
     // Nothing that was given up counts for what the phone itself does next.
-    let policy = phone.endpoint.default_derivative_policy(t.space).await;
+    let policy = phone
+        .endpoint
+        .default_derivative_policy(t.space, None)
+        .await;
     assert_eq!(policy.unwrap().project, last.1);
     p.close().await;
 }
@@ -9821,12 +10600,11 @@ async fn a_no_that_waits_counts_for_its_author_whatever_number_was_refused() {
     t.close(vec![p]).await;
 }
 
-/// Nobody may copy from `thread` any more, says Alice; where that was sequenced. Something else may be
-/// sequenced meanwhile, so it is her record itself that is looked for.
-async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
+/// Nobody may copy from `thread` any more, says `author`; where that was sequenced.
+async fn closes(t: &Team, author: &Member, thread: rtk_types::ThreadId) -> Seq {
     use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
-    let alice = &t.alice.endpoint;
-    let held = alice.consent_manifest(t.alice.principal).await.unwrap();
+    let endpoint = &author.endpoint;
+    let held = endpoint.consent_manifest(author.principal).await.unwrap();
     let mut next = held.unwrap().statement;
     next.base_version = Some(next.version);
     next.version += 1;
@@ -9847,15 +10625,56 @@ async fn closes(t: &Team, thread: rtk_types::ThreadId) -> Seq {
         None,
     );
     next.rules.push(rule.unwrap());
-    let before = t.info_cursor(&t.alice).await;
+    let before = t.info_cursor(author).await;
     let said = async || {
         let name = "rtk-sdk.derivative-narrowing".into();
-        let said = alice.control_records(t.space, name, before, 1).await;
+        let said = endpoint.control_records(t.space, name, before, 1).await;
         said.unwrap().first().map(|record| record.message.seq)
     };
-    alice.narrow_consent(next).await.unwrap();
-    eventually(alice, || async { said().await.is_some() }).await;
+    endpoint.narrow_consent(next).await.unwrap();
+    eventually(endpoint, || async { said().await.is_some() }).await;
     said().await.unwrap()
+}
+
+/// A message in one thread.
+type Said = (rtk_types::ThreadId, MessageRef);
+fn some_words(text: &str) -> Payload {
+    Payload::Text(rtk_proto::TextPayload {
+        text: text.into(),
+        supersedes: None,
+    })
+}
+/// `author` writes something that may be copied for all it says about that there.
+async fn says(
+    t: &Team,
+    (author, client): (&Member, &BrokerClient),
+    thread: rtk_types::ThreadId,
+) -> Said {
+    let mut open = Compose::new(t.space, thread, some_words("said by the author"));
+    open.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let sent = author.endpoint.send(open).await.unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap();
+    (thread, author.endpoint.sent_ref(sent).await.unwrap())
+}
+/// `member` quotes `said` in its thread.
+async fn quotes(t: &Team, member: &Member, (thread, message): Said) -> Result<(), Outcome> {
+    let excerpt = rtk_proto::Excerpt::Text("said".into());
+    let mut compose = Compose::new(t.space, thread, some_words("as you said"));
+    compose.reply_to = Some(message);
+    compose.quote = Some(rtk_proto::Quote {
+        excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+        excerpt,
+    });
+    let sent = member.endpoint.send(compose).await;
+    sent.map(drop).map_err(|error| error.outcome())
+}
+/// Whether `member` may let `message` leave the space through a link, by what it knows of its author.
+async fn leaves(t: &Team, member: &Member, (_, message): Said) -> bool {
+    let link = rtk_policy::LinkRequest::default();
+    let looked = member
+        .endpoint
+        .preflight_link_inputs(t.space, vec![message], link);
+    looked.await.unwrap().author_allows
 }
 
 /// Bob missed something that Alice said about copies of her words. What she says of the other kind
@@ -9879,59 +10698,34 @@ async fn what_an_author_says_later_ends_only_what_it_takes_the_place_of() {
         let main = alice.space_info(t.space).await.unwrap().main_thread;
         let aside = alice.create_thread(t.space, "aside".into()).await.unwrap();
         let other = alice.create_thread(t.space, "other".into()).await.unwrap();
-        let words = |text: &str| {
-            Payload::Text(rtk_proto::TextPayload {
-                text: text.into(),
-                supersedes: None,
-            })
-        };
         let mut said = Vec::new();
         for thread in [main, aside] {
-            let mut open = Compose::new(t.space, thread, words("said by Alice"));
-            open.derivative_policy.snapshot = Allow;
-            let sent = alice.send(open).await.unwrap();
-            t.a.wait_accepted(sent, WAIT).await.unwrap();
-            said.push((thread, alice.sent_ref(sent).await.unwrap()));
+            said.push(says(&t, (&t.alice, &t.a), thread).await);
         }
         t.caught_up(&both).await;
-        let bob = t.bob.endpoint.clone();
-        let space = t.space;
-        let quotes = async |(thread, message): (rtk_types::ThreadId, MessageRef)| {
-            let excerpt = rtk_proto::Excerpt::Text("said".into());
-            let mut compose = Compose::new(space, thread, words("as you said"));
-            compose.reply_to = Some(message);
-            compose.quote = Some(rtk_proto::Quote {
-                excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
-                excerpt,
-            });
-            let sent = bob.send(compose).await;
-            sent.map(drop).map_err(|error| error.outcome())
-        };
-        let leaves = async |(_, message): (rtk_types::ThreadId, MessageRef)| {
-            let link = rtk_policy::LinkRequest::default();
-            let looked = bob.preflight_link_inputs(space, vec![message], link).await;
-            looked.unwrap().author_allows
-        };
         for message in &said {
-            assert_eq!(quotes(*message).await, Ok(()));
-            assert!(leaves(*message).await);
+            assert_eq!(quotes(&t, &t.bob, *message).await, Ok(()));
+            assert!(leaves(&t, &t.bob, *message).await);
         }
 
         t.away().await;
         let missed = if missed_thread {
-            let missed = closes(&t, aside).await;
+            let missed = closes(&t, &t.alice, aside).await;
             decides_on_copies(&t, Allow).await;
             missed
         } else {
             let missed = decides_on_copies(&t, WithinSpace).await;
-            closes(&t, aside).await;
+            closes(&t, &t.alice, aside).await;
             missed
         };
         t.caught_up(&[&t.alice]).await;
         deliver_altered(&t, &t.bob, &[missed], withhold).await;
         for message in &said {
-            assert_eq!(quotes(*message).await, Err(Outcome::PolicyInputStale));
-            assert!(!leaves(*message).await);
+            assert_eq!(
+                quotes(&t, &t.bob, *message).await,
+                Err(Outcome::PolicyInputStale)
+            );
+            assert!(!leaves(&t, &t.bob, *message).await);
         }
 
         if by_copy {
@@ -9940,18 +10734,18 @@ async fn what_an_author_says_later_ends_only_what_it_takes_the_place_of() {
             t.released(&t.bob).await;
         } else {
             if missed_thread {
-                closes(&t, other).await;
+                closes(&t, &t.alice, other).await;
             } else {
                 decides_on_copies(&t, WithinSpace).await;
             }
             t.caught_up(&[&t.alice]).await;
             deliver_altered(&t, &t.bob, &[], withhold).await;
         }
-        assert_eq!(quotes(said[0]).await, Ok(()));
-        assert_eq!(leaves(said[0]).await, missed_thread);
+        assert_eq!(quotes(&t, &t.bob, said[0]).await, Ok(()));
+        assert_eq!(leaves(&t, &t.bob, said[0]).await, missed_thread);
         let refused = Err(Outcome::DeclinedByRecipientPolicy);
-        assert_eq!(quotes(said[1]).await, refused);
-        assert!(!leaves(said[1]).await);
+        assert_eq!(quotes(&t, &t.bob, said[1]).await, refused);
+        assert!(!leaves(&t, &t.bob, said[1]).await);
         t.close(vec![]).await;
     }
 }
@@ -10122,6 +10916,25 @@ async fn a_revocation_ends_what_comes_after_it_and_what_shares_its_capability() 
     let _ = t.bob_sends(GRANT, grant, |_| (), |_| ()).await;
     held(0).await;
 
+    // A late grant can reveal the common root even after all ordinary slots filled.
+    let earlier = rtk_types::Timestamp::from_millis(minted.as_millis() - 10_000);
+    let late = grants_andon_part(&t, bob, &dave, Some((earlier, 7))).await;
+    let ids = grant_in(&late).statement.revocation;
+    t.bob_revokes(vec![ids[1].clone()]).await.unwrap();
+    t.caught_up(&all).await;
+    for member in all {
+        member
+            .endpoint
+            .fill_grant_reservation(t.space)
+            .await
+            .unwrap();
+    }
+    t.bob_sends(GRANT, late, |_| (), |_| ()).await.unwrap();
+    held(0).await;
+    for member in all {
+        let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+        assert!(policy.revoked.contains_key(&ids[0]));
+    }
     let (erin, e) = person(&t, 13_924, &all).await;
     t.admit(&erin).await;
     t.confirmed(&erin).await;
@@ -10463,14 +11276,17 @@ async fn a_compacted_request_still_counts_after_a_missed_control() {
     let alice = &t.alice.endpoint;
     let feed = t.pki.global_burn(&t.broker, &t.bob, message, 2).await;
     alice.apply_feeds(feed).await.unwrap();
-    let checkpoints = vec![
-        alice.chain_checkpoint(space).await.unwrap(),
-        t.bob.endpoint.chain_checkpoint(space).await.unwrap(),
-    ];
-    assert_eq!(
-        alice.compact_tombstones(space, checkpoints).await.unwrap(),
-        1
-    );
+    let certificate = t.bob.facts.chain[0].certificate.statement.clone();
+    let log = t.pki.kt(certificate).checkpoint;
+    for member in [alice, &t.bob.endpoint] {
+        let known = member.monitoring_inputs().await.unwrap().2;
+        let proof = known.map_or_else(Vec::new, |known| t.pki.kt_consistency(known.head()));
+        let read = member.apply_kt_checkpoint(log.clone(), proof).await;
+        read.unwrap();
+    }
+    let view = t.bob.endpoint.comparison(space).await.unwrap();
+    alice.compare_peer(view).await.unwrap();
+    assert_eq!(alice.compact_tombstones().await.unwrap(), 1);
     assert!(alice.history_entry(message).await.unwrap().is_none());
     t.alice_back(spare).await;
     t.ask(&[(&t.alice, &t.a)]).await;
@@ -10549,4 +11365,1141 @@ async fn a_first_unsent_no_survives_readmission() {
     assert_eq!(decision_of(&t, &t.bob, &t.alice).await, None);
     phone_ends_with(&t, &phone, (1, Deny)).await;
     t.close(vec![c]).await;
+}
+
+/// Alice lets others copy her words, but none of the main thread. Whoever joins after that, and Bob, who
+/// missed it and is let in again, refuse the same copies as somebody who was there all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_is_let_in_keeps_to_what_an_author_closed_before() {
+    for (seed, missed) in [(14_081, false), (14_091, true)] {
+        let mut t = team(seed).await;
+        for member in [&t.alice, &t.bob] {
+            common::confirm_growth(member, t.space).await;
+        }
+        decides_on_copies(&t, rtk_proto::DerivativeValue::Allow).await;
+        let alice = &t.alice.endpoint;
+        let main = alice.space_info(t.space).await.unwrap().main_thread;
+        let aside = alice.create_thread(t.space, "aside".into()).await.unwrap();
+        t.caught_up(&[&t.alice]).await;
+        says(&t, (&t.alice, &t.a), aside).await;
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        if missed {
+            t.away().await;
+            let closed = closes(&t, &t.alice, main).await;
+            deliver_altered(&t, &t.bob, &[closed], withhold).await;
+            t.back().await;
+        } else {
+            closes(&t, &t.alice, main).await;
+            t.caught_up(&[&t.bob]).await;
+        }
+        let (carol, c) = carol_of(&t, seed + 2).await;
+        t.admit(&carol).await;
+        t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+        if missed {
+            t.asks_to_return(&t.bob, &t.alice).await;
+            let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+            t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+        }
+        let members = [&t.alice, &t.bob, &carol];
+        t.caught_up(&members).await;
+        for member in members {
+            common::confirm_growth(member, t.space).await;
+        }
+        let (closed, open) = (
+            says(&t, (&t.alice, &t.a), main).await,
+            says(&t, (&t.alice, &t.a), aside).await,
+        );
+        t.caught_up(&members).await;
+        for member in [&t.bob, &carol] {
+            let refused = Err(Outcome::DeclinedByRecipientPolicy);
+            assert_eq!(quotes(&t, member, closed).await, refused);
+            assert!(!leaves(&t, member, closed).await);
+            assert_eq!(quotes(&t, member, open).await, Ok(()));
+            assert!(leaves(&t, member, open).await);
+        }
+        t.close(vec![c]).await;
+    }
+}
+
+/// Bob closed a thread to copies. Alice's device and Carol's missed it, and the state of both is the
+/// members' all the same. When Carol is let in again for something else, by Alice or by Dave, who was let
+/// in by her since, she still copies nothing of Bob's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_that_agrees_does_not_settle_what_an_author_closed() {
+    missing_author(14_101, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newcomer_inherits_the_missing_author_and_gets_only_the_restriction() {
+    missing_author(14_121, true).await;
+}
+
+async fn missing_author(seed: u64, by_newcomer: bool) {
+    let mut t = team(seed).await;
+    let (carol, c) = carol_of(&t, seed + 2).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    for member in [&t.alice, &t.bob, &carol] {
+        common::confirm_growth(member, t.space).await;
+    }
+    let allow = rtk_proto::DerivativeValue::Allow;
+    let allowed = t.bob.endpoint.publish_derivative_consent(t.space, allow);
+    let bobs = t.b.as_ref().unwrap();
+    bobs.wait_accepted(allowed.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+    let info = t.bob.endpoint.space_info(t.space).await.unwrap();
+    let said = says(&t, (&t.bob, bobs), info.main_thread).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    assert_eq!(quotes(&t, &carol, said).await, Ok(()));
+    assert!(leaves(&t, &carol, said).await);
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+
+    let spare = t.alice_away(seed + 3).await;
+    c.close().await;
+    let closed = closes(&t, &t.bob, info.main_thread).await;
+    for member in [&t.alice, &carol] {
+        deliver_altered(&t, member, &[closed], withhold).await;
+    }
+    t.alice_back(spare).await;
+    let c = t.connect(&carol).await;
+    // Only Bob, who lacks nothing, can confirm the state each of the two is handed.
+    let known = [&t.alice, &t.bob, &carol];
+    let (erin, e) = person(&t, seed + 4, &known).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    let (dave, d) = person(&t, seed + 5, &[&t.alice, &t.bob, &carol, &erin]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let all = [&t.alice, &t.bob, &carol, &erin, &dave];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let host = write("host", 0, &["invite"], &[dave.principal]);
+    t.role(RoleMutation::Create, host, &all).await;
+    let refused = Err(Outcome::PolicyInputStale);
+    assert_eq!(quotes(&t, &carol, said).await, refused);
+    t.caught_up(&all).await;
+
+    if by_newcomer {
+        // A new member missed no delivery of its own. It still inherits the lock.
+        common::confirm_growth(&t.bob, t.space).await;
+        let fresh = says(&t, (&t.bob, t.b.as_ref().unwrap()), info.main_thread).await;
+        t.caught_up(&[&erin, &carol]).await;
+        common::confirm_growth(&erin, t.space).await;
+        assert_eq!(quotes(&t, &erin, fresh).await, refused);
+        assert!(!leaves(&t, &erin, fresh).await);
+        t.ask(&[(&erin, &e)]).await;
+        eventually(&erin.endpoint, || async {
+            quotes(&t, &erin, fresh).await == Err(Outcome::DeclinedByRecipientPolicy)
+        })
+        .await;
+        assert!(!leaves(&t, &erin, fresh).await);
+        let history = erin.endpoint.history(t.space).await.unwrap();
+        assert!(
+            !history
+                .iter()
+                .any(|entry| entry.message.seq == closed || entry.message == said.1)
+        );
+    }
+
+    c.close().await;
+    let stopped = stop(&t, &t.alice, &t.a).await;
+    deliver_altered(&t, &carol, &[stopped], withhold).await;
+    let known = [&t.alice, &t.bob, &carol, &erin, &dave];
+    let (frank, f) = person(&t, seed + 6, &known).await;
+    t.admit(&frank).await;
+    let c = t.connect(&carol).await;
+    t.caught_up(&[&t.alice, &t.bob, &carol, &dave]).await;
+    let by = match by_newcomer {
+        true => (&dave, &d),
+        false => (&t.alice, &t.a),
+    };
+    t.asks_to_return(&carol, by.0).await;
+    let welcome = returning(&t, &carol, by).await;
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    assert_eq!(t.state(&carol).await, SpaceState::Active);
+    common::confirm_growth(&carol, t.space).await;
+    assert_eq!(quotes(&t, &carol, said).await, refused);
+    assert!(!leaves(&t, &carol, said).await);
+    common::confirm_growth(&t.bob, t.space).await;
+    // A return changes the admission date. Bob can still answer this question.
+    t.ask(&[(&carol, &c)]).await;
+    eventually(&carol.endpoint, || async {
+        quotes(&t, &carol, said).await == Err(Outcome::DeclinedByRecipientPolicy)
+    })
+    .await;
+    assert!(!leaves(&t, &carol, said).await);
+    t.close(vec![c, d, e, f]).await;
+}
+
+/// Make a projected device statement directly so two branches can use the very same base.
+async fn branch_rules(t: &Team, threads: &[rtk_types::ThreadId]) -> rtk_proto::ConsentManifest {
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let mut next = t.bob.endpoint.consent_for_narrowing().await.unwrap();
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.retain(|rule| {
+        rule.action() == ConsentAction::Derivatives && rule.decision() != ConsentDecision::Allow
+    });
+    for thread in threads {
+        next.rules.push(
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                ConsentAction::Derivatives,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Thread(t.space, *thread),
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    next
+}
+
+async fn send_branch(
+    t: &Team,
+    (author, client): (&Member, &BrokerClient),
+    manifest: rtk_proto::ConsentManifest,
+) -> Result<Seq, SdkError> {
+    let signed = Signed::sign(manifest, &device_key(author)).unwrap();
+    let body = rtk_codec::to_vec(&signed).unwrap();
+    let id = t
+        .send_raw(author, "rtk-sdk.derivative-narrowing", body)
+        .await;
+    client.wait_accepted(id, WAIT).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_thread_restrictions_survive_admission_in_either_order() {
+    for (seed, reverse) in [(14_151, false), (14_161, true)] {
+        let mut t = team(seed).await;
+        let phone = t.bob.link_device(&t.pki, seed + 2).await;
+        introduce(&t.alice, &phone).await;
+        let p = t.connect(&phone).await;
+        t.admit(&phone).await;
+        t.confirmed(&phone).await;
+        let bob = (&t.bob, t.b.as_ref().unwrap());
+        let main = t
+            .alice
+            .endpoint
+            .space_info(t.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let aside = t
+            .alice
+            .endpoint
+            .create_thread(t.space, "aside".into())
+            .await
+            .unwrap();
+        let open = t
+            .alice
+            .endpoint
+            .create_thread(t.space, "open".into())
+            .await
+            .unwrap();
+        t.caught_up(&[&t.bob, &phone]).await;
+        for member in [&t.bob, &phone] {
+            common::confirm_growth(member, t.space).await;
+        }
+        let allow = t
+            .bob
+            .endpoint
+            .publish_derivative_consent(t.space, rtk_proto::DerivativeValue::Allow);
+        bob.1
+            .wait_accepted(allow.await.unwrap(), WAIT)
+            .await
+            .unwrap();
+        let mut branches = [
+            (bob, branch_rules(&t, &[main]).await),
+            ((&phone, &p), branch_rules(&t, &[aside]).await),
+        ];
+        if reverse {
+            branches.reverse();
+        }
+        for (author, manifest) in branches {
+            send_branch(&t, author, manifest).await.unwrap();
+        }
+        t.caught_up(&[&t.alice, &t.bob, &phone]).await;
+        let (carol, c) = carol_of(&t, seed + 3).await;
+        t.admit(&carol).await;
+        let all = [&t.alice, &t.bob, &phone, &carol];
+        t.caught_up(&all).await;
+        for member in all {
+            common::confirm_growth(member, t.space).await;
+        }
+        for thread in [main, aside, open] {
+            let said = says(&t, bob, thread).await;
+            t.caught_up(&all).await;
+            for member in [&t.alice, &phone, &carol] {
+                let expected = if thread == open {
+                    Ok(())
+                } else {
+                    Err(Outcome::DeclinedByRecipientPolicy)
+                };
+                assert_eq!(quotes(&t, member, said).await, expected);
+                assert_eq!(leaves(&t, member, said).await, thread == open);
+            }
+        }
+        t.close(vec![p, c]).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomparable_device_branches_close_only_the_threads_they_name() {
+    let t = team(14_171).await;
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let alice = &t.alice.endpoint;
+    let main = alice.space_info(t.space).await.unwrap().main_thread;
+    let threads = [
+        alice.create_thread(t.space, "aside".into()).await.unwrap(),
+        alice.create_thread(t.space, "other".into()).await.unwrap(),
+    ];
+    t.caught_up(&[&t.bob]).await;
+    for thread in threads {
+        send_branch(&t, bob, branch_rules(&t, &[thread]).await)
+            .await
+            .unwrap();
+    }
+    t.caught_up(&[&t.alice]).await;
+    let (carol, c) = carol_of(&t, 14_173).await;
+    t.admit(&carol).await;
+    t.caught_up(&[&t.bob]).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let said = says(&t, bob, main).await;
+    let closed = [
+        says(&t, bob, threads[0]).await,
+        says(&t, bob, threads[1]).await,
+    ];
+    t.caught_up(&[&t.alice, &carol]).await;
+    for member in [&t.alice, &carol] {
+        common::confirm_growth(member, t.space).await;
+        assert_eq!(quotes(&t, member, said).await, Ok(()));
+        for message in closed {
+            assert_eq!(
+                quotes(&t, member, message).await,
+                Err(Outcome::DeclinedByRecipientPolicy)
+            );
+        }
+    }
+    let mut successor = branch_rules(&t, &threads).await;
+    successor.base_version = Some(successor.version);
+    successor.version += 1;
+    send_branch(&t, bob, successor).await.unwrap();
+    t.caught_up(&[&t.alice, &carol]).await;
+    for member in [&t.alice, &carol] {
+        assert_eq!(quotes(&t, member, said).await, Ok(()));
+    }
+    t.close(vec![c]).await;
+}
+
+fn thread_ids(n: u32) -> Vec<rtk_types::ThreadId> {
+    (0..n)
+        .map(|i| {
+            let mut id = [7; 16];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            rtk_types::ThreadId::from_bytes(id)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_projection_never_closes_admission_even_after_removal() {
+    let t = team(14_181).await;
+    let big = branch_rules(&t, &thread_ids(4472)).await;
+    let mut full = t.bob.endpoint.consent_for_narrowing().await.unwrap();
+    full.rules.extend(
+        big.rules
+            .iter()
+            .filter(|rule| rule.decision() == rtk_proto::ConsentDecision::Deny)
+            .cloned(),
+    );
+    full.base_version = Some(full.version);
+    full.version += 1;
+    let error = t
+        .bob
+        .endpoint
+        .narrow_consent(full.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::Overloaded);
+    let reason = error.explanation().unwrap();
+    assert!(reason.contains("16 KiB") && reason.contains("whole space"));
+    // A sender can bypass the local check. Members still judge the bytes at sequencing.
+    let signed = Signed::sign(big, &device_key(&t.bob)).unwrap();
+    let id = t
+        .send_raw(
+            &t.bob,
+            "rtk-sdk.derivative-narrowing",
+            rtk_codec::to_vec(&signed).unwrap(),
+        )
+        .await;
+    let sent = t.b.as_ref().unwrap().wait_accepted(id, WAIT).await;
+    assert_eq!(sent.unwrap_err().outcome(), Outcome::Overloaded);
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    for member in [&t.alice, &t.bob] {
+        let held = member
+            .endpoint
+            .derivative_narrowing(t.space, t.bob.principal);
+        assert_eq!(held.await.unwrap(), None);
+    }
+    // The suggested fallback also fits when the thread list itself does not.
+    full.rules.push(
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::Anyone,
+            rtk_proto::ConsentAction::Derivatives,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Space(t.space),
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap(),
+    );
+    t.bob.endpoint.narrow_consent(full).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.alice
+            .endpoint
+            .derivative_narrowing(t.space, t.bob.principal)
+            .await
+            .unwrap()
+            .is_some_and(|signed| {
+                signed.statement.rules.len() == 1
+                    && signed.statement.rules[0].scope() == rtk_proto::ConsentScope::Space(t.space)
+            })
+    })
+    .await;
+    let (carol, c) = carol_of(&t, 14_183).await;
+    t.admit(&carol).await;
+    let removal = t
+        .alice
+        .endpoint
+        .remove_device(t.space, t.bob.device)
+        .await
+        .unwrap();
+    t.a.wait_accepted(removal, WAIT).await.unwrap();
+    let (dave, d) = person(&t, 14_184, &[&t.alice, &carol]).await;
+    t.admit(&dave).await;
+    t.close(vec![c, d]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_page_of_departed_authors_delays_only_copies() {
+    let t = team(14_191).await;
+    let main = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let mut authors = Vec::new();
+    for seed in 14_193..14_196 {
+        let (author, client) = carol_of(&t, seed).await;
+        t.admit(&author).await;
+        t.confirmed(&author).await;
+        let mut rules = branch_rules(&t, &thread_ids(80)).await;
+        rules.principal = author.principal;
+        send_branch(&t, (&author, &client), rules).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        let removal = t
+            .alice
+            .endpoint
+            .remove_device(t.space, author.device)
+            .await
+            .unwrap();
+        t.a.wait_accepted(removal, WAIT).await.unwrap();
+        authors.push(author.principal);
+        client.close().await;
+    }
+    let (carol, c) = carol_of(&t, 14_196).await;
+    t.admit(&carol).await;
+    let all = [&t.alice, &t.bob, &carol];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let said = says(&t, (&t.alice, &t.a), main).await;
+    t.caught_up(&all).await;
+    assert_eq!(
+        quotes(&t, &carol, said).await,
+        Err(Outcome::PolicyInputStale)
+    );
+    t.ask(&[(&carol, &c)]).await;
+    eventually(&carol.endpoint, || async {
+        for author in &authors {
+            let held = carol.endpoint.derivative_narrowing(t.space, *author);
+            if held.await.unwrap().is_none() {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    assert_eq!(quotes(&t, &carol, said).await, Ok(()));
+    t.close(vec![c]).await;
+}
+
+/// An authenticated key may already have signed statements while introductions
+/// still show the old certificate. Keep reading through both and after the Add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_restriction_does_not_stop_admission() {
+    rotated_restrictions(14_211, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_rotated_restrictions_do_not_stop_delivery_or_admission() {
+    rotated_restrictions(14_201, 2).await;
+}
+
+async fn rotated_restrictions(seed: u64, changes: usize) {
+    let t = team(seed).await;
+    let (carol, c) = carol_of(&t, seed + 2).await;
+    let mut rng = rtk_crypto::SeededRng::from_u64(seed + 3);
+    let next = rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device);
+    for member in [&t.alice, &t.bob] {
+        let mut facts = member
+            .endpoint
+            .identity_facts(t.bob.principal)
+            .await
+            .unwrap();
+        facts.rotations.push(rtk_sdk::KeyRotationRecord {
+            after_certificates: facts.chain.len(),
+            rotation: rtk_identity::DeviceKeyRotation::sign(
+                t.bob.principal,
+                t.bob.device,
+                &device_key(&t.bob),
+                &next,
+                t.pki.now(),
+            )
+            .unwrap(),
+        });
+        member.endpoint.record_principal(facts).await.unwrap();
+    }
+    let main = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let mut manifest = branch_rules(&t, &[main]).await;
+    for count in 1..=changes {
+        let signed = Signed::sign(manifest.clone(), &next).unwrap();
+        let id = t
+            .send_raw(
+                &t.bob,
+                "rtk-sdk.derivative-narrowing",
+                rtk_codec::to_vec(&signed).unwrap(),
+            )
+            .await;
+        bob.1.wait_accepted(id, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+        if count < changes {
+            manifest = branch_rules(&t, &[main, rtk_types::ThreadId::from_bytes([8; 16])]).await;
+            manifest.base_version = Some(manifest.version);
+            manifest.version += 1;
+        }
+    }
+    t.admit(&carol).await;
+    let all = [&t.alice, &t.bob, &carol];
+    t.caught_up(&all).await;
+    for member in all {
+        if member.device == t.bob.device {
+            // This fixture installed the rotation in the device set alone.
+            common::confirm_growth_with_key(member, t.space, &next).await;
+        } else {
+            common::confirm_growth(member, t.space).await;
+        }
+        let held = member
+            .endpoint
+            .derivative_narrowing(t.space, t.bob.principal)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.verify(&next.verifying_key()).unwrap(), &manifest);
+    }
+    let said = says(&t, bob, main).await;
+    t.caught_up(&all).await;
+    for member in [&t.alice, &carol] {
+        assert_eq!(
+            quotes(&t, member, said).await,
+            Err(Outcome::DeclinedByRecipientPolicy)
+        );
+    }
+    t.close(vec![c]).await;
+}
+
+/// Bob closes a thread, lets a bridge carry his words, and closes another thread. What he never closed
+/// stays open to the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opt_in_between_two_closed_threads_closes_nothing_else() {
+    let t = team(14_301).await;
+    t.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let main = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let threads = thread_ids(2);
+    closes(&t, &t.bob, threads[0]).await;
+    let opt_in = rtk_proto::ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Attachment(rtk_types::RegistrationId::from_bytes([9; 16])),
+        space: None,
+        expiry: t
+            .bob
+            .endpoint
+            .now()
+            .saturating_add(DurationMs::from_days(7)),
+    };
+    common::consent::submits(bob.0, bob.1, common::consent::decided(bob.0, opt_in)).await;
+    closes(&t, &t.bob, threads[1]).await;
+    t.caught_up(&[&t.alice]).await;
+    for member in [&t.alice, &t.bob] {
+        common::confirm_growth(member, t.space).await;
+    }
+    let said = says(&t, bob, main).await;
+    t.caught_up(&[&t.alice]).await;
+    assert_eq!(quotes(&t, &t.alice, said).await, Ok(()));
+    let held = t
+        .alice
+        .endpoint
+        .derivative_narrowing(t.space, t.bob.principal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.statement.rules.len(), 2);
+    assert!(
+        held.statement
+            .rules
+            .iter()
+            .all(|rule| rule.decision() == rtk_proto::ConsentDecision::Deny)
+    );
+    assert!(
+        common::consent::manifest(&t.bob)
+            .await
+            .rules
+            .iter()
+            .any(|r| r.bridge().is_some())
+    );
+    t.close(vec![]).await;
+}
+
+/// Bob missed what Alice closed. Carol answers with Alice's genuine statement and a made-up note beside
+/// it that nobody signed for. Alice can still let Bob in again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_altered_answer_keeps_nobody_from_coming_back() {
+    #[derive(serde::Serialize)]
+    struct Handed {
+        seq: Seq,
+        device: rtk_types::DeviceId,
+        key: rtk_crypto::VerifyingKey,
+        rotation: Option<rtk_identity::DeviceKeyRotation>,
+        signed: Signed<rtk_proto::ConsentManifest>,
+    }
+    #[derive(serde::Serialize)]
+    enum Reply {
+        Restriction(Handed),
+    }
+    #[derive(serde::Serialize)]
+    struct Answer {
+        seq: Seq,
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    }
+    let mut t = team(14_311).await;
+    let (carol, c) = carol_of(&t, 14_313).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    for member in [&t.alice, &t.bob, &carol] {
+        common::confirm_growth(member, t.space).await;
+    }
+    t.caught_up(&[&t.alice, &t.bob, &carol]).await;
+    let main = t.alice.endpoint.space_info(t.space).await.unwrap();
+    t.away().await;
+    let closed = closes(&t, &t.alice, main.main_thread).await;
+    let held = t
+        .alice
+        .endpoint
+        .derivative_narrowing(t.space, t.alice.principal);
+    let mut rng = rtk_crypto::SeededRng::from_u64(14_315);
+    let [old, new] =
+        [(); 2].map(|()| rtk_crypto::SigningKey::generate(&mut rng, rtk_crypto::KeyClass::Device));
+    let made_up = rtk_identity::DeviceKeyRotation::sign(
+        t.alice.principal,
+        t.alice.device,
+        &old,
+        &new,
+        t.pki.now(),
+    );
+    let reply = Reply::Restriction(Handed {
+        seq: closed,
+        device: t.alice.device,
+        key: device_key(&t.alice).verifying_key(),
+        rotation: Some(made_up.unwrap()),
+        signed: held.await.unwrap().unwrap(),
+    });
+    let answer = Answer {
+        seq: Seq(0),
+        body: rtk_codec::to_vec(&reply).unwrap(),
+    };
+    let answer = rtk_codec::to_vec(&answer).unwrap();
+    let sent = t.send_raw(&carol, "rtk-sdk.missed-copy/1", answer).await;
+    c.wait_accepted(sent, WAIT).await.unwrap();
+    deliver_altered(&t, &t.bob, &[closed], withhold).await;
+    // It was taken: otherwise this shows nothing.
+    let known = t
+        .bob
+        .endpoint
+        .derivative_narrowing(t.space, t.alice.principal);
+    assert!(known.await.unwrap().is_some());
+    t.back().await;
+    let (dave, d) = person(&t, 14_316, &[&t.alice, &t.bob, &carol]).await;
+    t.admit(&dave).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    t.asks_to_return(&t.bob, &t.alice).await;
+    let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
+    t.bob.endpoint.accept_welcome(welcome).await.unwrap();
+    t.close(vec![c, d]).await;
+}
+
+/// The fifth independent branch is void. A later successor still replaces the
+/// first, also for a reader that gets the first position last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_branches_count_in_log_order_even_after_a_late_copy() {
+    late_branch(14_321, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_branches_count_when_the_first_is_missing_at_admission() {
+    late_branch(14_361, true).await;
+}
+
+async fn late_branch(seed: u64, inherited: bool) {
+    let mut t = team(seed).await;
+    let spare = t.alice_away(seed + 2).await;
+    let bob = (&t.bob, t.b.as_ref().unwrap());
+    let threads = thread_ids(6);
+    let mut expected = Vec::new();
+    let first = branch_rules(&t, &threads[..1]).await;
+    let missing = send_branch(&t, bob, first).await.unwrap();
+    for thread in &threads[1..4] {
+        let branch = branch_rules(&t, &[*thread]).await;
+        send_branch(&t, bob, branch.clone()).await.unwrap();
+        expected.push(branch);
+    }
+    let fifth = branch_rules(&t, &threads[4..5]).await;
+    let _ = send_branch(&t, bob, fifth).await;
+    let mut successor = branch_rules(&t, &[threads[0], threads[5]]).await;
+    successor.base_version = Some(successor.version);
+    successor.version += 1;
+    send_branch(&t, bob, successor.clone()).await.unwrap();
+    expected.push(successor);
+    let author = t.bob.principal;
+    let space = t.space;
+    let agrees = async |member: &Member| {
+        member
+            .endpoint
+            .derivative_narrowings(space, author)
+            .await
+            .is_ok_and(|held| {
+                held.len() == 4
+                    && expected
+                        .iter()
+                        .all(|m| held.iter().any(|h| &h.statement == m))
+            })
+    };
+    assert!(agrees(&t.bob).await);
+    deliver_altered(&t, &t.alice, &[missing], withhold).await;
+    t.alice_back(spare).await;
+    if !inherited {
+        t.ask(&[(&t.alice, &t.a)]).await;
+        eventually(&t.alice.endpoint, || agrees(&t.alice)).await;
+    }
+    let (carol, c) = carol_of(&t, seed + 3).await;
+    t.admit(&carol).await;
+    if inherited {
+        let all = [&t.alice, &t.bob, &carol];
+        t.caught_up(&all).await;
+        for member in all {
+            common::confirm_growth(member, t.space).await;
+        }
+        let main = t
+            .alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        let said = says(&t, (&t.alice, &t.a), main).await;
+        t.caught_up(&all).await;
+        assert_eq!(quotes(&t, &carol, said).await, Ok(()));
+        t.ask(&[(&carol, &c)]).await;
+        eventually(&carol.endpoint, || agrees(&carol)).await;
+    }
+    assert!(agrees(&carol).await);
+    t.close(vec![c]).await;
+}
+
+/// A controller may change the private base between ordinary device edits.
+/// Previously published restrictions still count, without spending another slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn taking_back_private_rules_does_not_exhaust_the_four_branches() {
+    let t = team(14_331).await;
+    t.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    let b = t.b.as_ref().unwrap();
+    for (i, thread) in thread_ids(6).into_iter().enumerate() {
+        if i > 0 {
+            let mut next = common::consent::manifest(&t.bob).await;
+            next.base_version = Some(next.version);
+            next.version += 1;
+            next.rules
+                .retain(|r| r.decision() != rtk_proto::ConsentDecision::Deny);
+            let body = rtk_proto::ControllerStatementBody::ConsentReplace(next);
+            common::consent::submits(&t.bob, b, common::consent::decided(&t.bob, body)).await;
+            assert!(
+                !common::consent::manifest(&t.bob)
+                    .await
+                    .rules
+                    .iter()
+                    .any(|r| r.decision() == rtk_proto::ConsentDecision::Deny)
+            );
+        }
+        closes(&t, &t.bob, thread).await;
+    }
+    t.caught_up(&[&t.alice]).await;
+    let held = t
+        .alice
+        .endpoint
+        .derivative_narrowing(t.space, t.bob.principal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held.statement.rules.len(), 6);
+    t.close(vec![]).await;
+}
+
+/// Alice missed a limit on a request. Carol needs only Bob's word about
+/// copying, and must learn nothing of the request from before her admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inherited_gap_about_a_request_ends_on_the_authors_word() {
+    request_gap(14_341, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_admitting_device_can_answer_for_a_departed_author() {
+    request_gap(14_351, true).await;
+}
+
+async fn request_gap(seed: u64, departed: bool) {
+    let (mut t, agent, c, (_, request)) = asked(seed).await;
+    let spare = t.alice_away(seed + 3).await;
+    let limit = rtk_policy::Constraint::NoExternalEffects;
+    let missing = forbid(&t, (&t.bob, t.b.as_ref().unwrap()), request, &limit).await;
+    deliver_altered(&t, &t.alice, &[missing], withhold).await;
+    t.alice_back(spare).await;
+    let (carol, d) = person(&t, seed + 4, &[&t.alice, &t.bob, &agent]).await;
+    t.admit(&carol).await;
+    let all = [&t.alice, &t.bob, &agent, &carol];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let main = t
+        .bob
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let said = says(&t, (&t.bob, t.b.as_ref().unwrap()), main).await;
+    t.caught_up(&all).await;
+    assert_eq!(
+        quotes(&t, &carol, said).await,
+        Err(Outcome::PolicyInputStale)
+    );
+    if departed {
+        #[derive(serde::Serialize)]
+        enum Reply {
+            NoRestriction(Seq),
+        }
+        #[derive(serde::Serialize)]
+        struct Answer {
+            seq: Seq,
+            #[serde(with = "serde_bytes")]
+            body: Vec<u8>,
+        }
+        let answer = Answer {
+            seq: Seq(0),
+            body: rtk_codec::to_vec(&Reply::NoRestriction(missing)).unwrap(),
+        };
+        let bytes = rtk_codec::to_vec(&answer).unwrap();
+        let answers = async |member: &Member, client: &BrokerClient| {
+            let id = t
+                .send_raw(member, "rtk-sdk.missed-copy/1", bytes.clone())
+                .await;
+            client.wait_accepted(id, WAIT).await.unwrap();
+            t.caught_up(&[&carol]).await;
+        };
+        // Even the committer cannot answer while Bob is here.
+        answers(&t.alice, &t.a).await;
+        assert_eq!(
+            quotes(&t, &carol, said).await,
+            Err(Outcome::PolicyInputStale)
+        );
+        let remove = t
+            .alice
+            .endpoint
+            .remove_device(t.space, t.bob.device)
+            .await
+            .unwrap();
+        t.a.wait_accepted(remove, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &agent, &carol]).await;
+        answers(&agent, &c).await;
+        assert_eq!(
+            quotes(&t, &carol, said).await,
+            Err(Outcome::PolicyInputStale)
+        );
+        answers(&t.alice, &t.a).await;
+    } else {
+        t.ask(&[(&carol, &d)]).await;
+    }
+    eventually(&carol.endpoint, || async {
+        quotes(&t, &carol, said).await.is_ok()
+    })
+    .await;
+    let history = carol.endpoint.history(t.space).await.unwrap();
+    assert!(!history.iter().any(|entry| entry.message.seq == missing));
+    t.close(vec![c, d]).await;
+}
+
+/// Only the named earlier publication stops closing one thread. A newcomer
+/// learns the same decision, and a later narrowing still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_reopens_one_thread_for_existing_and_later_members() {
+    let t = team(14_501).await;
+    t.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    common::confirm_growth(&t.alice, t.space).await;
+    let author = &t.alice.endpoint;
+    let main = author.space_info(t.space).await.unwrap().main_thread;
+    let aside = author.create_thread(t.space, "aside".into()).await.unwrap();
+    closes(&t, &t.alice, aside).await;
+    let seq = closes(&t, &t.alice, main).await;
+    t.caught_up(&[&t.bob]).await;
+    let said = says(&t, (&t.alice, &t.a), main).await;
+    t.caught_up(&[&t.bob]).await;
+    let denied = Err(Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(quotes(&t, &t.bob, said).await, denied);
+    let mut next = common::consent::manifest(&t.alice).await;
+    next.rules
+        .retain(|r| r.scope() != rtk_proto::ConsentScope::Thread(t.space, main));
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let replace = rtk_proto::ControllerStatementBody::ConsentReplace(next);
+    common::consent::submits(&t.alice, &t.a, common::consent::decided(&t.alice, replace)).await;
+
+    let held = author
+        .derivative_narrowing(t.space, t.alice.principal)
+        .await
+        .unwrap()
+        .unwrap();
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-base", &held).unwrap();
+    let body = serde_json::from_value(serde_json::json!({"lift-thread": {
+        "space": t.space, "generation": author.space_info(t.space).await.unwrap().policy_generation,
+        "thread": main, "position": seq, "digest": digest
+    }}))
+    .unwrap();
+    assert_eq!(author.thread_release(t.space, main).await.unwrap(), body);
+    let signed = common::consent::as_it_reads(&t.alice, body);
+    let id = author
+        .widen_derivative_consent(signed.clone())
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let (later, c) = carol_of(&t, 14_503).await;
+    t.admit(&later).await;
+    let all = [&t.alice, &t.bob, &later];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let opened = says(&t, (&t.alice, &t.a), main).await;
+    let closed = says(&t, (&t.alice, &t.a), aside).await;
+    t.caught_up(&all).await;
+    for member in [&t.bob, &later] {
+        assert_eq!(quotes(&t, member, opened).await, Ok(()));
+        assert_eq!(quotes(&t, member, closed).await, denied);
+    }
+    closes(&t, &t.alice, main).await;
+    t.caught_up(&all).await;
+    assert!(author.widen_derivative_consent(signed).await.is_err());
+    assert_eq!(quotes(&t, &later, opened).await, denied);
+    t.close(vec![c]).await;
+}
+
+/// Who joins after a move between servers was not there when somebody brought an unknown
+/// restriction. A member tells of it, and the newcomer's decision counts for everybody (§18.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn somebody_who_joined_after_a_move_decides_on_what_waits() {
+    let mut team = team(7710).await;
+    let (space, bob) = (team.space, team.bob.principal);
+    let alice = &team.alice.endpoint;
+    alice
+        .hold_late_removal(space, bob, team.alice.principal)
+        .await
+        .unwrap();
+    assert!(
+        alice.tell_late().await.unwrap().is_empty(),
+        "nobody is new yet"
+    );
+
+    let carol = Member::enroll(&team.pki, 7712, PrincipalKind::Human).await;
+    introduce(&team.alice, &carol).await;
+    introduce(&team.bob, &carol).await;
+    team.admit(&carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), team.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let waits = async || carol.endpoint.waiting_changes(space).await.unwrap();
+    assert!(waits().await.is_empty());
+    assert_eq!(team.alice.endpoint.tell_late().await.unwrap(), [space]);
+    team.a.flush();
+    eventually(&carol.endpoint, || async { !waits().await.is_empty() }).await;
+    let list = waits().await.remove(0);
+    assert_eq!(list.changes, [format!("{bob} was removed")]);
+    assert_eq!(
+        (list.by, list.told),
+        (team.alice.principal, Some(team.alice.principal))
+    );
+    assert!(!list.proven && !list.may_decide);
+    let position = list.message.seq;
+    let refused = carol.endpoint.decide_late(space, position, true).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    // Everybody new has heard it now.
+    team.caught_up(&[&team.alice, &carol]).await;
+    assert!(team.alice.endpoint.tell_late().await.unwrap().is_empty());
+
+    let rights = ["space:admin"];
+    let deputy = write("deputy", 0, &rights, &[carol.principal]);
+    team.role(RoleMutation::Create, deputy, &[&team.alice, &carol])
+        .await;
+    assert!(waits().await[0].may_decide);
+    let id = carol
+        .endpoint
+        .decide_late(space, position, true)
+        .await
+        .unwrap();
+    c.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.late_due().await.unwrap() == [space]
+    })
+    .await;
+    // The one who was there at the move follows the decision, and leaves it to Carol first.
+    team.caught_up(&[&team.alice]).await;
+    assert!(
+        team.alice
+            .endpoint
+            .waiting_changes(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(team.alice.endpoint.late_due().await.unwrap().is_empty());
+    let step = carol.endpoint.take_late(space).await.unwrap().queued;
+    let Some((_, rtk_sdk::LateStep::Commit(commit))) = step else {
+        panic!("the removal is a commit");
+    };
+    carol
+        .endpoint
+        .commit_native_change(&c, commit)
+        .await
+        .unwrap();
+    for member in [&team.alice, &carol] {
+        eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            !info.members.contains(&bob)
+        })
+        .await;
+    }
+    let left = carol.endpoint.take_late(space).await.unwrap();
+    assert!(left.queued.is_none() && left.refused.is_empty());
+    team.away().await;
+}
+
+/// §13.1. Availability from previous participants can outnumber the
+/// present roster. Inspect the signed controls delivered to the newcomer,
+/// before the public directory filters out people who have left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn availability_beyond_one_control_reaches_the_newcomer() {
+    use rtk_crypto::KeyStore;
+    const NAME: &str = "rtk-sdk.availability";
+    let t = team(31_000).await;
+    let mut declarations = Vec::new();
+    for seed in 31_010..31_267 {
+        let signer = Member::enroll(&t.pki, seed, PrincipalKind::Human).await;
+        t.alice
+            .endpoint
+            .record_principal(signer.facts.clone())
+            .await
+            .unwrap();
+        let key = signer
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let declaration = rtk_sdk::MemberAvailability {
+            space: t.space,
+            device: signer.device,
+            principal: signer.principal,
+            declared: rtk_sdk::Availability {
+                version: 1,
+                dormant_capable: true,
+                accepts_introductions: Some(true),
+                quiet_hours: None,
+                declared_at: t.pki.now(),
+            },
+        };
+        declarations.push(Signed::sign(declaration, &key).unwrap());
+    }
+    for part in declarations.chunks(128) {
+        let id = t
+            .send_raw(&t.alice, NAME, rtk_codec::to_vec(&part).unwrap())
+            .await;
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let (guest, client) = carol_of(&t, 31_268).await;
+    let start = t.admit(&guest).await;
+    let pages = async || {
+        guest
+            .endpoint
+            .control_records(t.space, NAME.into(), start, 3)
+            .await
+            .unwrap()
+    };
+    eventually(&guest.endpoint, || async { pages().await.len() >= 2 }).await;
+    let mut received = Vec::new();
+    for page in pages().await {
+        let entries: Vec<Signed<rtk_sdk::MemberAvailability>> =
+            rtk_codec::from_slice(&page.body).unwrap();
+        assert!(entries.len() <= 256);
+        received.extend(entries);
+    }
+    declarations.sort_by_key(|d| d.statement.principal);
+    received.sort_by_key(|d| d.statement.principal);
+    assert_eq!(received, declarations);
+    t.close(vec![client]).await;
 }

@@ -201,6 +201,12 @@ impl PrimaryStore for SqlitePrimaryStore {
                     [space.as_bytes()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 ).optional().map_err(sqlite_error)?;
+            let blocked: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM registers WHERE space_id=?1 AND (key=?2 OR (key=?3 AND value<>?4)))",
+                params![space.as_bytes(), crate::pending_transfer().0, crate::designated_broker().0, holder.as_bytes()],
+                |row| row.get(0),
+            ).map_err(sqlite_error)?;
+            if blocked { return Err(StoreError::Fenced); }
                 if let Some((old, owner)) = current {
                     let old = Generation(i64_u64(old, "generation")?);
                     if generation < old || (generation == old && owner != holder.as_bytes()) {
@@ -263,6 +269,16 @@ impl PrimaryStore for SqlitePrimaryStore {
                 .session(Scope::Space(space), weight, move |db| {
                     reservations.check(Scope::Space(space))?;
                     check_fence(db, space, lease)?;
+                    let pending: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM registers WHERE space_id=?1 AND key=?2)",
+                            params![space.as_bytes(), crate::pending_transfer().0],
+                            |row| row.get(0),
+                        )
+                        .map_err(sqlite_error)?;
+                    if pending {
+                        return Err(StoreError::Fenced);
+                    }
                     check_restore(db, false)
                 })
         })
@@ -285,7 +301,65 @@ pub struct SqliteSequencedTxn {
     lease: SequencerLease,
     items: Vec<SequencedItem>,
 }
+async fn clear_pointer(
+    session: &mut Session,
+    space: SpaceId,
+    recipient: DeviceId,
+    seq: Seq,
+) -> StoreResult<()> {
+    session
+        .call(move |db| {
+            db.execute(
+                "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq=?3",
+                params![
+                    space.as_bytes(),
+                    recipient.as_bytes(),
+                    u64_i64(seq.0, "sequence")?
+                ],
+            )
+            .map_err(sqlite_error)?;
+            Ok(())
+        })
+        .await
+}
+
 impl SequencedTxn for SqliteSequencedTxn {
+    async fn transfer_space(
+        mut self,
+        holder: BrokerId,
+        next: Seq,
+        appointment: Vec<u8>,
+    ) -> StoreResult<()> {
+        let generation = self.lease.generation.next().ok_or(StoreError::Fenced)?;
+        if !self.items.is_empty() || self.lease.holder == holder {
+            return Err(StoreError::Fenced);
+        }
+        self.put(
+            StateTable::Registers,
+            crate::pending_transfer(),
+            appointment,
+        )
+        .await?;
+        self.put(
+            StateTable::Registers,
+            crate::designated_broker(),
+            holder.as_bytes().to_vec(),
+        )
+        .await?;
+        let space = self.space;
+        self.session.call(move |db| {
+            check_restore(db, true)?;
+            let changed = db.execute(
+                "UPDATE sequencer SET generation=?2, holder_id=?3 WHERE space_id=?1 AND next_seq=?4",
+                params![space.as_bytes(), u64_i64(generation.0, "generation")?, holder.as_bytes(), u64_i64(next.0, "sequence")?],
+            ).map_err(sqlite_error)?;
+            if changed != 1 { return Err(StoreError::Fenced); }
+            Ok(())
+        }).await?;
+        self.lease = SequencerLease::new(generation, holder);
+        self.commit().await.map(|_| ())
+    }
+
     async fn journal_values(
         &mut self,
         kind: JournalKind,
@@ -404,21 +478,7 @@ impl SequencedTxn for SqliteSequencedTxn {
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
     }
     async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
-        let space = self.space;
-        self.session
-            .call(move |db| {
-                db.execute(
-                    "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq=?3",
-                    params![
-                        space.as_bytes(),
-                        recipient.as_bytes(),
-                        u64_i64(seq.0, "sequence")?
-                    ],
-                )
-                .map_err(sqlite_error)?;
-                Ok(())
-            })
-            .await
+        clear_pointer(&mut self.session, self.space, recipient, seq).await
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let space = self.space;
@@ -1072,6 +1132,34 @@ impl ApplyTxn for SqliteApplyTxn {
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
         read_ciphertext(&mut self.session, space_scope(self.head.scope)?, seq).await
     }
+    async fn replace_ciphertext(&mut self, seq: Seq, item: Vec<u8>) -> StoreResult<()> {
+        let scope = self.head.scope;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "UPDATE space_log SET ciphertext=?3 WHERE space_id=?1 AND seq=?2 AND burned=0",
+                    params![
+                        space_scope(scope)?.as_bytes(),
+                        u64_i64(seq.0, "log sequence")?,
+                        item
+                    ],
+                )
+                .map(drop)
+                .map_err(sqlite_error)
+            })
+            .await
+    }
+
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        clear_pointer(
+            &mut self.session,
+            space_scope(self.head.scope)?,
+            recipient,
+            seq,
+        )
+        .await
+    }
+
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let scope = self.head.scope;
         self.session

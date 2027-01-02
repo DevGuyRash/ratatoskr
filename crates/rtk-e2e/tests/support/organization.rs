@@ -1,5 +1,5 @@
 //! An organization with a server of its own, set up and used by the commands its operator types.
-use crate::support::binary;
+use crate::support::released_binary;
 use rtk_types::{DurationMs, RequestId, SpaceId, ThreadId};
 use serde_json::{Value, json};
 use std::{
@@ -20,7 +20,8 @@ impl Organization {
     pub const INFRASTRUCTURE: &str = "Example Org rack";
 
     pub async fn start() -> Self {
-        let (rtk, rtkd) = (binary("rtk-cli", "rtk").await, binary("rtkd", "rtkd").await);
+        let rtk = released_binary("rtk-cli", "rtk").await;
+        let rtkd = released_binary("rtkd", "rtkd").await;
         let disk = tempfile::tempdir().unwrap();
         let directory = disk.path().join("server");
         let address = format!("127.0.0.1:{}", rtk_testkit::free_port());
@@ -68,6 +69,12 @@ impl Organization {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         organization
+    }
+
+    /// The program its server and the operator's other devices run.
+    #[cfg(target_os = "linux")]
+    pub fn rtkd(&self) -> &Path {
+        &self.rtkd
     }
 
     /// The public file a new machine is given.

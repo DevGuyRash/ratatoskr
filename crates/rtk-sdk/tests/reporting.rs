@@ -1,6 +1,8 @@
 mod common;
 #[path = "common/damage.rs"]
 mod damage;
+#[path = "common/world.rs"]
+mod world;
 use common::{Member, Pki, WAIT, eventually, introduce, join};
 use damage::{Damage, DamagedBody, DamagedCall};
 use rtk_policy::{Right, SpaceTemplate};
@@ -12,8 +14,11 @@ use rtk_sdk::{
 use rtk_types::{DurationMs, Generation, HasOutcome, Outcome, WakeLevel};
 use std::collections::BTreeSet;
 
-async fn reporting<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
-where
+async fn reporting<P, J>(
+    pki: &Pki,
+    broker: &common::TestBroker<P, J>,
+    timed: Option<(&rtk_env::ManualClock, bool)>,
+) where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -38,6 +43,7 @@ where
             true,
             DurationMs::from_days(1),
             pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -88,6 +94,7 @@ where
             true,
             DurationMs::from_days(1),
             pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -100,6 +107,24 @@ where
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .declarations
+            .iter()
+            .any(|(_, entry)| {
+                entry.statement.device == alice.device
+                    && entry.statement.destinations.iter().any(|d| {
+                        d.kind == rtk_labels::inventory::DestinationKind::Moderator
+                            && d.name.contains(&bob.device.to_string())
+                            && d.name.contains("no onward disclosure")
+                    })
+            })
+    })
+    .await;
     let grant = alice
         .endpoint
         .publish_authority(
@@ -122,17 +147,70 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= grant_seq
     })
     .await;
-    let id = bob
-        .endpoint
-        .send_text(space, thread, "verifiable reported content".into())
-        .await
-        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "verifiable reported content".into(),
+            supersedes: None,
+        }),
+    );
+    if let Some((_, relative)) = timed {
+        let file = bob
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                "brief.txt".into(),
+                "text/plain".into(),
+                5,
+                &b,
+            )
+            .await
+            .unwrap();
+        compose.attachments.push(if relative {
+            file.expire_after(DurationMs::from_secs(5)).unwrap()
+        } else {
+            file.expire_at(pki.now().saturating_add(DurationMs::from_secs(5)))
+                .unwrap()
+        });
+    }
+    let id = bob.endpoint.send(compose).await.unwrap();
     let seq = b.wait_accepted(id, WAIT).await.unwrap();
     let source = bob.endpoint.sent_ref(id).await.unwrap();
     eventually(&alice.endpoint, || async {
         alice.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    let mut file_key = None;
+    if let Some((clock, expire_first)) = timed {
+        assert_eq!(
+            alice.endpoint.preservable(source).await.unwrap(),
+            Some(bob.principal)
+        );
+        let bytes: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
+            rusqlite::Connection::open(&alice.db)
+                .unwrap()
+                .query_row(
+                    "SELECT secret FROM sdk_records WHERE kind='message' AND key=?1",
+                    [DamagedBody::message_key(source)],
+                    |row| row.get(0),
+                )
+                .unwrap(),
+        );
+        let body = rtk_proto::SealedBody::from_plaintext(&bytes).unwrap();
+        file_key = Some(zeroize::Zeroizing::new(
+            *body.attachments[0].sealed.key.expose_secret(),
+        ));
+        if expire_first {
+            clock.advance(DurationMs::from_secs(5));
+            assert!(alice.endpoint.body(source).await.unwrap().attachments[0].erased);
+            assert_eq!(
+                alice.endpoint.preservable(source).await.unwrap(),
+                Some(bob.principal)
+            );
+        }
+    }
     let plan = ReportPlan {
         source,
         preserve: true,
@@ -351,12 +429,75 @@ where
         panic!("preservation should complete")
     };
     let packet: EncryptedReport = rtk_codec::from_slice(&response.body).unwrap();
+    // The pre-digest packet has no versioned envelope. One such item,
+    // even supplied only as context, invalidates the entire bundle.
+    #[derive(serde::Serialize)]
+    struct LegacyPacket<'a> {
+        source: rtk_types::MessageRef,
+        recipient: rtk_types::DeviceId,
+        expires: rtk_types::Timestamp,
+        envelope: &'a rtk_crypto::HpkeEnvelope,
+    }
+    #[derive(serde::Serialize)]
+    struct MixedBundle<'a> {
+        reason: &'a rtk_crypto::HpkeEnvelope,
+        reported: Vec<&'a EncryptedReport>,
+        context: Vec<LegacyPacket<'a>>,
+    }
+    let mixed = rtk_codec::to_vec(&MixedBundle {
+        reason: &packet.envelope,
+        reported: vec![&packet],
+        context: vec![LegacyPacket {
+            source: packet.source,
+            recipient: packet.recipient,
+            expires: packet.expires,
+            envelope: &packet.envelope,
+        }],
+    })
+    .unwrap();
+    assert!(rtk_codec::from_slice::<rtk_sdk::ReportBundle>(&mixed).is_err());
     assert!(
         !response
             .body
             .windows(b"verifiable reported content".len())
             .any(|b| b == b"verifiable reported content")
     );
+    if let Some((clock, false)) = timed {
+        clock.advance(DurationMs::from_secs(5));
+        assert!(alice.endpoint.body(source).await.unwrap().attachments[0].erased);
+    }
+    if timed.is_some() {
+        let draft = rtk_sdk::ReportDraft {
+            reason: "expired file".into(),
+            reported: vec![packet.clone()],
+            context: vec![],
+        };
+        let id = alice
+            .endpoint
+            .send_report_packets(
+                space,
+                bob.principal,
+                draft,
+                rtk_types::RequestId::from_bytes([81; 16]),
+                [82; 32],
+            )
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        let reference = alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        let view = bob.endpoint.read_report(reference).await.unwrap();
+        let verified = view.items[0].verified.as_ref().unwrap();
+        let ended = &verified.body.as_ref().unwrap().attachments[0];
+        assert!(ended.erased);
+        assert_eq!(
+            ended.expires_at,
+            Some(verified.entry.at.saturating_add(DurationMs::from_secs(5)))
+        );
+    }
     alice.endpoint.burn_local(source).await.unwrap();
     assert_eq!(
         alice.endpoint.body(source).await.unwrap_err().outcome(),
@@ -402,6 +543,19 @@ where
     })
     .await;
     let report = bob.endpoint.open_report(packet).await.unwrap();
+    if let Some(key) = file_key {
+        assert!(
+            report
+                .encode()
+                .unwrap()
+                .windows(32)
+                .any(|v| v == key.as_slice())
+        );
+        let mut frame = zeroize::Zeroizing::new(Vec::new());
+        rtk_codec::write_bytes(&mut frame, report.plaintext());
+        let projected = rtk_proto::SealedBody::from_plaintext(&frame).unwrap();
+        assert!(projected.attachments[0].sealed.key.expose_secret() == key.as_slice());
+    }
     let roster = [(
         bob.device,
         rtk_retention::integrity::DeviceAuthority {
@@ -436,7 +590,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_sqlite() {
     let pki = common::system_pki();
-    reporting(&pki, &pki.sqlite_broker()).await;
+    reporting(&pki, &pki.sqlite_broker(), None).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reporting_on_postgresql() {
@@ -444,5 +598,84 @@ async fn reporting_on_postgresql() {
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    reporting(&pki, &broker).await;
+    reporting(&pki, &broker, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_discloses_the_exact_key_before_and_after_file_expiry() {
+    use rtk_env::Clock;
+    for expire_first in [false, true] {
+        let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        reporting(&pki, &pki.sqlite_broker(), Some((&clock, expire_first))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn report_discloses_the_exact_key_on_postgresql() {
+    use rtk_env::Clock;
+    for expire_first in [false, true] {
+        let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
+        let pki = Pki::new(clock.clone());
+        let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
+            return;
+        };
+        reporting(&pki, &broker, Some((&clock, expire_first))).await;
+    }
+}
+
+/// PRD §§9.4, 18.1. Device numbers belong to a principal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moderator_leaves_another_members_device_number_behind() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    world.pki.same_number = Some(*world.alice.device.as_bytes());
+    let (bob, client) = world::second_member(&world, space, 6403).await;
+    assert_eq!(world.alice.device, bob.device);
+    assert_ne!(world.alice.principal, bob.principal);
+    let alice = &world.alice.endpoint;
+    for (endpoint, session) in [(alice, &world.client), (&bob.endpoint, &client)] {
+        let id = endpoint
+            .offer_reports(
+                space,
+                false,
+                DurationMs::from_days(1),
+                world.pki.now().saturating_add(DurationMs::from_days(2)),
+                "no onward disclosure".into(),
+            )
+            .await
+            .unwrap();
+        session.wait_accepted(id, WAIT).await.unwrap();
+    }
+    eventually(alice, || async {
+        alice.report_offers(space).await.unwrap().len() == 2
+    })
+    .await;
+    let id = alice
+        .declare_moderator(space, Some(bob.principal))
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice
+            .report_recipient(space)
+            .await
+            .unwrap()
+            .is_some_and(|r| r.principal == bob.principal)
+    })
+    .await;
+    let id = alice
+        .remove_member_device(space, bob.principal, bob.device)
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(alice, || async {
+        alice.report_recipient(space).await.unwrap().is_none()
+    })
+    .await;
+    let remaining = alice.report_offers(space).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].principal, world.alice.principal);
+    client.stop().await.unwrap();
+    world::shutdown(world).await;
 }

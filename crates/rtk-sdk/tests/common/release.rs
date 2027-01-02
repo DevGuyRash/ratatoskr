@@ -138,8 +138,9 @@ pub fn reviewed(version: u8) -> ReleaseTrust {
     let record = ResultRecord::from_artifact("review", &rtk_codec::to_vec(&run).unwrap()).unwrap();
     let mut manifest =
         EvidenceManifest::from_results(run.build_hash, run.configuration, vec![record]).unwrap();
-    manifest.signature = Some(
-        signer(80, KeyClass::ReleaseSigner)
+    // The trust above asks for both of its signers.
+    let [first, second] = [80, 81].map(|seed| {
+        signer(seed, KeyClass::ReleaseSigner)
             .sign(
                 rtk_crypto::StatementClass::new(
                     "ratatoskr.evidence-manifest",
@@ -147,8 +148,10 @@ pub fn reviewed(version: u8) -> ReleaseTrust {
                 ),
                 &manifest,
             )
-            .unwrap(),
-    );
+            .unwrap()
+    });
+    manifest.signature = Some(first);
+    manifest.cosignatures.push(second);
     let mut pinned = trust();
     pinned.ceremony = Some(("frontend".into(), manifest));
     pinned

@@ -517,6 +517,14 @@ impl HostContext {
         if context.class == rtk_types::EffectClass::E1 {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
+        if let Some(used) = gateway.gate(&context, request) {
+            let output = self.wait(used)?;
+            if output.len() > request.response_limit as usize {
+                return Err(Error::budget(MeterAxis::Output));
+            }
+            self.capability(&cap)?;
+            return self.resource(cap, Resource::Buffer(output));
+        }
         let attempt = self.begin_effect(&gateway, &context, EffectRequest::Secret(request))?;
         self.capability(&cap)?;
         let result = self.wait(gateway.use_secret(&context, request, &attempt));

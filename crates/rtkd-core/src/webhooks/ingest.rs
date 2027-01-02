@@ -24,28 +24,37 @@ use axum::{
     routing::post,
 };
 use rtk_bridges::{
-    callback::GithubSecret,
+    callback::SignatureSecret,
     transport::{CustodianPlatform, Gate},
 };
 use rtk_broker::wire::{IngestHook, IngestHookAction, IngestHookStatus};
 use rtk_types::{
-    HasOutcome, Outcome, PrincipalId, RegistrationId, SecretHandleId, SpaceId, Timestamp, defaults,
+    DeviceId, HasOutcome, Outcome, PrincipalId, RegistrationId, SecretHandleId, SpaceId, Timestamp,
+    defaults,
 };
 use rtk_webhooks::{
     Ed25519VerifyingKey,
     ingest::{
-        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Sender,
+        Acceptance, DurableAccept, IngestConfig, IngestRegistration, Placement, Published, Sender,
         VerifiedIngest,
     },
     registration::Kind,
     signing::{NoMac, TrustedKey},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
-/// The largest event that still fits one sealed message, with who vouches for it beside the words.
-const MAX_EVENT: usize = rtk_proto::MAX_FRAME_LEN / 2 - 1024;
+/// The largest event that a message has in its own words. A larger one is its attachment: a broker
+/// takes a sealed message of half its frame at most, by default 512 KiB with all its padding.
+const MAX_WORDS: usize = 128 * 1024;
+/// The largest event a sender posts without saying how long it is.
+const USUAL: usize = defaults::INGEST_BODY_MAX_SIZE as usize;
+/// The largest event any sender may declare (PRD §25 C1).
+const MAX_EVENT: usize = defaults::INGEST_BODY_DECLARED_MAX as usize;
+/// Events over [`USUAL`] that are held at once while they are judged.
+const LARGE: usize = 4;
 /// How often the listener's certificate is read again.
 const RENEWAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -66,6 +75,9 @@ pub(crate) struct Ingest {
     /// with a key of its own.
     pub address: Option<String>,
     pub keys: Vec<ProviderKey>,
+    /// What the sender, another Ratatoskr deployment, published of itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<Published>,
     pub expires: Timestamp,
     pub removed: bool,
     /// What the space was told of it once it was, and the devices that were members then.
@@ -91,8 +103,12 @@ pub(crate) enum ProviderKeyKind {
 
 impl Ingest {
     /// Where the provider posts. The registrant alone is shown it.
-    pub(crate) fn callback(&self, now: Timestamp) -> Result<String> {
-        let url = self.registration(now)?.url();
+    pub(crate) fn callback(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> Result<String> {
+        let url = self.registration(bounds, now)?.url();
         Ok(match &self.address {
             Some(address) => format!("{url}/{address}"),
             None => url,
@@ -103,8 +119,15 @@ impl Ingest {
         self.provider.source(self.id)
     }
     /// The verifier as of `now`, with the keys still accepted.
-    pub(crate) fn registration(&self, now: Timestamp) -> Result<IngestRegistration> {
-        let profile = self.provider.profile(self.source()).map_err(domain)?;
+    pub(crate) fn registration(
+        &self,
+        bounds: &rtk_types::SecurityBounds,
+        now: Timestamp,
+    ) -> Result<IngestRegistration> {
+        let profile = self
+            .provider
+            .declared(self.source(), self.sender.as_ref())
+            .map_err(domain)?;
         let keys = self
             .keys
             .iter()
@@ -146,7 +169,7 @@ impl Ingest {
             // A host-confidential space refused an I-2 registration before it was made.
             false,
             Ok(()),
-            defaults::DEDUP_RETENTION,
+            bounds.dedup_retention(),
             keys,
         )
         .map_err(domain)
@@ -154,10 +177,20 @@ impl Ingest {
 }
 
 /// The listener, started when the operator configures one and kept for the daemon's life.
-#[derive(Default)]
-pub(super) struct Listener {
+pub(super) struct Listener<G> {
     running: Option<Running>,
+    agents: Agents<G>,
 }
+impl<G> Default for Listener<G> {
+    fn default() -> Self {
+        Self {
+            running: None,
+            agents: Arc::default(),
+        }
+    }
+}
+/// What each local agent's events are judged with, once one came for it.
+type Agents<G> = Arc<std::sync::Mutex<BTreeMap<DeviceId, Arc<SecretUse<G>>>>>;
 struct Running {
     config: crate::inbound_https::ListenerConfig,
     tls: Arc<RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>,
@@ -169,12 +202,14 @@ struct Serving<G> {
     context: Arc<DispatchContext>,
     gate: Arc<G>,
     uses: Arc<SecretUse<G>>,
+    agents: Agents<G>,
     pool: Arc<rtk_crypto::ComputePool>,
     callers: Callers,
+    large: tokio::sync::Semaphore,
 }
 
-impl Listener {
-    pub(super) async fn keep<G: Gate + 'static>(
+impl<G: Gate + 'static> Listener<G> {
+    pub(super) async fn keep(
         &mut self,
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
@@ -196,7 +231,7 @@ impl Listener {
                 })
             }
             Some(_) => Ok(()),
-            None => match Self::start(context, gate, uses).await {
+            None => match Self::start(context, gate, uses, &self.agents).await {
                 Ok(running) => {
                     self.running = running;
                     Ok(())
@@ -207,22 +242,37 @@ impl Listener {
         if let Err(error) = result {
             tracing::warn!(outcome = %error.outcome(), %error, "webhook ingest listener");
         }
+        self.tell_rejections(false).await;
     }
-    async fn start<G: Gate + 'static>(
+    /// Tell each agent's spaces of the signatures that were rejected for it.
+    async fn tell_rejections(&self, all: bool) {
+        let agents: Vec<_> = {
+            let agents = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+            agents.values().cloned().collect()
+        };
+        for uses in agents {
+            if let Err(error) = uses.tell_rejections(all).await {
+                tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+            }
+        }
+    }
+    async fn start(
         context: &Arc<DispatchContext>,
         gate: &Arc<G>,
         uses: &Arc<SecretUse<G>>,
+        agents: &Agents<G>,
     ) -> Result<Option<Running>> {
         let Some(ingest) = context.config.webhooks()?.ingest else {
             return Ok(None);
         };
         let config = ingest.listener;
         let tls = Arc::new(RwLock::new(config.tls()?));
-        let listener = tokio::net::TcpListener::bind(config.listen).await?;
+        let listener = rtk_ipc::listen(config.listen).await?;
         let serving = Arc::new(Serving {
             context: context.clone(),
             gate: gate.clone(),
             uses: uses.clone(),
+            agents: agents.clone(),
             pool: Arc::new(
                 rtk_crypto::ComputePool::new(
                     1.try_into()
@@ -233,13 +283,14 @@ impl Listener {
                 .map_err(domain)?,
             ),
             callers: Callers::default(),
+            large: tokio::sync::Semaphore::new(LARGE),
         });
         let router = Router::new()
             .route(
                 "/ratatoskr-ingest/{registration}/{address}",
                 post(receive::<G>),
             )
-            .layer(DefaultBodyLimit::max(MAX_EVENT))
+            .layer(DefaultBodyLimit::disable())
             .with_state(serving);
         let stop = CancellationToken::new();
         let current = tls.clone();
@@ -263,6 +314,7 @@ impl Listener {
         }))
     }
     pub(super) async fn shutdown(self) {
+        self.tell_rejections(true).await;
         if let Some(running) = self.running {
             running.stop.cancel();
             let _ = running.task.await;
@@ -275,18 +327,43 @@ async fn receive<G: Gate + 'static>(
     Extension(caller): Extension<Caller>,
     Path((registration, address)): Path<(String, String)>,
     headers: HeaderMap,
-    body: std::result::Result<Bytes, axum::extract::rejection::BytesRejection>,
+    body: axum::body::Body,
 ) -> Response {
-    let Ok(body) = body else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-    };
     let Ok(id) = registration.parse::<RegistrationId>() else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if !serving.callers.judged(caller) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    match accept(&serving, id, &address, &headers, body).await {
+    // Only who knows the whole address may have a large body read, and few of those at once.
+    let known = addressed(&serving, id, &address).await;
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok()?.parse().ok())
+        .unwrap_or(USUAL);
+    let large = length > USUAL && known.is_ok();
+    let _held = if large {
+        match serving.large.try_acquire() {
+            Ok(held) => Some(held),
+            Err(_) => return later(),
+        }
+    } else {
+        None
+    };
+    let most = if large { MAX_EVENT } else { USUAL };
+    let Ok(body) = axum::body::to_bytes(body, most).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    // The provider waits for all that follows, not for the verifier alone (PRD §25 C1).
+    let deadline = std::time::Duration::from_millis(defaults::INGEST_ACK_DEADLINE.as_millis());
+    let accepted = async {
+        let (whose, ingest) = known.map_err(|error| error.outcome())?;
+        accept(&serving, &whose, ingest, &headers, body).await
+    };
+    match tokio::time::timeout(deadline, accepted)
+        .await
+        .unwrap_or(Err(Outcome::TimedOut))
+    {
         Ok(()) => {
             serving.callers.found(caller, true);
             StatusCode::OK.into_response()
@@ -303,40 +380,72 @@ async fn receive<G: Gate + 'static>(
                 Outcome::BoundViolated { .. } => StatusCode::PAYLOAD_TOO_LARGE,
                 Outcome::PolicyDenied => StatusCode::FORBIDDEN,
                 // Authentic or undecided, and not stored: the provider should send it again.
-                _ => {
-                    return (
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        [(header::RETRY_AFTER, "30")],
-                    )
-                        .into_response();
-                }
+                _ => return later(),
             }
             .into_response()
         }
     }
 }
 
-async fn accept<G: Gate + 'static>(
+/// Not stored: the provider should send it again.
+fn later() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "30")],
+    )
+        .into_response()
+}
+/// The live registration that a callback's whole address names, and the context of the endpoint it
+/// belongs to: the installation's, or a local agent's.
+async fn addressed<G>(
     serving: &Serving<G>,
     id: RegistrationId,
     address: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-) -> std::result::Result<(), Outcome> {
-    let failed = |error: Error| error.outcome();
-    let context = &serving.context;
-    let runtime = context.endpoint().map_err(failed)?;
-    let Some(Hook::Ingest(ingest)) = load(&context.state_dir, id).map_err(failed)? else {
-        return Err(Outcome::NotFound);
-    };
-    let now = runtime.endpoint().now();
+) -> Result<(Arc<DispatchContext>, Box<Ingest>)> {
+    let unknown = || Error::refused(Outcome::NotFound, "webhook ingest address");
+    let mut contexts = vec![serving.context.clone()];
+    contexts.extend(serving.context.of_agents().await);
+    let mut found = None;
+    for context in contexts {
+        if let Some(Hook::Ingest(ingest)) = load(&context.state_dir, id)? {
+            found = Some((context, ingest));
+            break;
+        }
+    }
+    let (context, ingest) = found.ok_or_else(unknown)?;
     // Compared by digest, so that how long it takes says nothing of the address.
     let known = ingest.address.as_ref().is_some_and(|known| {
         rtk_crypto::sha256(address.as_bytes()) == rtk_crypto::sha256(known.as_bytes())
     });
+    let now = context.endpoint()?.endpoint().now();
     if !known || ingest.removed || now >= ingest.expires {
-        return Err(Outcome::NotFound);
+        return Err(unknown());
     }
+    Ok((context, ingest))
+}
+
+async fn accept<G: Gate + 'static>(
+    serving: &Serving<G>,
+    context: &Arc<DispatchContext>,
+    ingest: Box<Ingest>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> std::result::Result<(), Outcome> {
+    let failed = |error: Error| error.outcome();
+    let runtime = context.endpoint().map_err(failed)?;
+    let uses = if Arc::ptr_eq(context, &serving.context) {
+        serving.uses.clone()
+    } else {
+        let mut agents = serving
+            .agents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        agents
+            .entry(runtime.device())
+            .or_insert_with(|| Arc::new(SecretUse::new(context.clone(), serving.gate.clone())))
+            .clone()
+    };
+    let now = runtime.endpoint().now();
     // Decided by what this endpoint knows, so that no provider waits for a broker: many do not send
     // again. What is known to be withdrawn is refused here, and the rest is judged again by what
     // the space says before it is sealed.
@@ -345,25 +454,38 @@ async fn accept<G: Gate + 'static>(
         Err(outcome) => return Err(outcome),
     }
     let mac = match ingest.keys.first().map(|key| &key.key) {
-        Some(ProviderKeyKind::Secret(_)) if ingest.provider == Sender::StandardSymmetric => {
-            Secrets::Standard(serving.uses.clone())
+        Some(ProviderKeyKind::Secret(_))
+            if crate::bridge_callback::verdict_of(ingest.provider).is_some() =>
+        {
+            Secrets::Sender(uses)
         }
         Some(ProviderKeyKind::Secret(handle)) => {
             let record = crate::bound_use::usable(context, *handle)
                 .await
                 .map_err(failed)?;
             let (profile, origin) = profile(&record, "verify").map_err(failed)?;
-            Secrets::Github(GithubSecret(CustodianPlatform::with_gate(
+            Secrets::Platform(SignatureSecret(CustodianPlatform::with_gate(
                 serving.gate.clone(),
                 origin,
                 profile,
-                serving.uses.clone(),
+                uses,
             )))
         }
         _ => Secrets::None(NoMac),
     };
     rtk_webhooks::ingest::receive(
-        &ingest.registration(now).map_err(failed)?,
+        &ingest
+            .registration(
+                &context
+                    .endpoint()
+                    .map_err(failed)?
+                    .endpoint()
+                    .security_bounds()
+                    .await
+                    .map_err(|e| failed(domain(e)))?,
+                now,
+            )
+            .map_err(failed)?,
         headers,
         zeroize::Zeroizing::new(body.to_vec()),
         now,
@@ -377,7 +499,11 @@ async fn accept<G: Gate + 'static>(
     )
     .await
     .map(drop)
-    .map_err(|error| error.outcome())
+    .map_err(|error| match error.outcome() {
+        // Its signed time says that it is older than its sender sends: later it is older still.
+        Outcome::PolicyInputStale => Outcome::PolicyDenied,
+        outcome => outcome,
+    })
 }
 
 /// An authentic event on its way into the space, as the listener left it (§25 C1: durable accept
@@ -389,6 +515,9 @@ struct Waiting {
     /// The words with who vouches for them, as they are sealed.
     #[serde(with = "serde_bytes")]
     content: Vec<u8>,
+    /// The event itself, where it is too large to be in the words.
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+    attached: Option<Vec<u8>>,
 }
 /// Dropped events kept for the registrant to read.
 const REPORTED: usize = 64;
@@ -449,13 +578,15 @@ impl DurableAccept for Inbox<'_> {
             return Err(refused(Outcome::Overloaded));
         }
         let received_at = event.payload().received_at;
-        let rtk_proto::Payload::External(payload) = event.into_payload()? else {
+        let (payload, attached) = event.into_payload_within(MAX_WORDS)?;
+        let rtk_proto::Payload::External(payload) = payload else {
             return Err(refused(Outcome::Malformed));
         };
         let bytes = rtk_codec::to_vec(&Waiting {
             event_id,
             received_at,
             content: payload.content,
+            attached,
         })
         .map_err(|_| refused(Outcome::Malformed))?;
         write(&path, &bytes).map_err(failed)?;
@@ -507,9 +638,9 @@ pub(super) async fn seal(
         let event: Waiting = rtk_codec::from_slice_with_limits(
             &std::fs::read(&path)?,
             rtk_codec::Limits {
-                max_size: rtk_proto::MAX_FRAME_LEN,
+                max_size: 2 * MAX_EVENT,
                 max_depth: 8,
-                max_seq_len: rtk_proto::MAX_FRAME_LEN,
+                max_seq_len: 2 * MAX_EVENT,
             },
         )
         .map_err(|_| Error::malformed("waiting ingest event"))?;
@@ -517,13 +648,16 @@ pub(super) async fn seal(
         let result = match &refused {
             Some(outcome) => Err(outcome.clone()),
             None => {
+                // A clock set back since it came in would put it in the future.
+                let received_at = event.received_at.min(runtime.endpoint().now());
                 seal_event(
                     runtime,
-                    ingest.id,
-                    event.event_id,
-                    // A clock set back since it came in would put it in the future.
-                    event.received_at.min(runtime.endpoint().now()),
-                    event.content,
+                    client,
+                    ingest,
+                    Waiting {
+                        received_at,
+                        ..event
+                    },
                 )
                 .await
             }
@@ -558,28 +692,71 @@ pub(super) async fn seal(
 /// of the endpoint's store, so an event is sealed once however often this is asked.
 async fn seal_event(
     runtime: &EndpointRuntime,
-    registration: RegistrationId,
-    event_id: String,
-    received_at: Timestamp,
-    content: Vec<u8>,
+    client: &rtk_sdk::BrokerClient,
+    ingest: &Ingest,
+    event: Waiting,
 ) -> std::result::Result<(), Outcome> {
+    let failed = |error: rtk_sdk::SdkError| error.outcome();
+    let endpoint = runtime.endpoint();
     let signer = runtime.bridge_signer().map_err(|error| error.outcome())?;
+    let Waiting {
+        event_id,
+        received_at,
+        content,
+        attached,
+    } = event;
+    let known = endpoint.ingest_receipt(ingest.id, event_id.clone());
+    // A file is encrypted under a new key each time, so one sealed before is not compared with.
+    if attached.is_some() && known.await.map_err(failed)?.is_some() {
+        return Ok(());
+    }
+    let event = rtk_sdk::IngestEvent {
+        thread: None,
+        registration: ingest.id,
+        event_id,
+        received_at,
+        content,
+    };
+    let Some(attached) = attached else {
+        let signed =
+            rtk_proto::Signed::sign(event, signer.as_ref()).map_err(|_| Outcome::Failed)?;
+        return endpoint
+            .ingest_event(signed)
+            .await
+            .map(drop)
+            .map_err(failed);
+    };
+    let json = serde_json::from_slice::<serde::de::IgnoredAny>(&attached).is_ok();
+    let (name, media_type) = if json {
+        ("event.json", "application/json")
+    } else {
+        ("event", "application/octet-stream")
+    };
+    let file = endpoint
+        .prepare_attachment(
+            ingest.space,
+            std::io::Cursor::new(attached),
+            name.into(),
+            media_type.into(),
+            MAX_EVENT as u64,
+            client,
+        )
+        .await
+        .map_err(failed)?;
     let signed = rtk_proto::Signed::sign(
-        rtk_sdk::IngestEvent {
-            registration,
-            event_id,
-            received_at,
-            content,
+        rtk_sdk::IngestAttachments {
+            event,
+            attachments: vec![file.info()],
+            mentions: Vec::new(),
         },
         signer.as_ref(),
     )
     .map_err(|_| Outcome::Failed)?;
-    runtime
-        .endpoint()
-        .ingest_event(signed)
+    endpoint
+        .ingest_attachments(signed, vec![file])
         .await
         .map(drop)
-        .map_err(|error| error.outcome())
+        .map_err(failed)
 }
 
 /// Seal what the broker verified and holds for an I-2 registration, oldest first, and tell it which
@@ -605,12 +782,33 @@ pub(super) async fn collect(
     };
     while !stop.is_cancelled() {
         let now = runtime.endpoint().now();
-        let Some(event) = ask(IngestHookAction::Take(ingest.id)).await?.event else {
+        let Some(mut event) = ask(IngestHookAction::Take(ingest.id)).await?.event else {
             return Ok(());
         };
         let key = event.key;
+        // No answer holds a large event whole.
+        while let Some(size) = event.size
+            && event.body.len() < size as usize
+        {
+            let more = ask(IngestHookAction::TakeMore {
+                registration: ingest.id,
+                event: key,
+                offset: u32::try_from(event.body.len())
+                    .map_err(|_| Error::malformed("ingest event size"))?,
+            });
+            let more = more.await?.event;
+            let more = more.filter(|more| more.size == Some(size) && !more.body.is_empty());
+            let more = more.ok_or_else(|| Error::malformed("a part of an ingest event"))?;
+            event.body.extend(more.body);
+            if event.body.len() > MAX_EVENT {
+                return Err(Error::malformed("ingest event size"));
+            }
+        }
         let asserted = ingest
-            .registration(now)?
+            .registration(
+                &runtime.endpoint().security_bounds().await.map_err(domain)?,
+                now,
+            )?
             .host_asserted(
                 event.event_id,
                 zeroize::Zeroizing::new(event.body),
@@ -620,6 +818,7 @@ pub(super) async fn collect(
         Sealing {
             context,
             runtime: &runtime,
+            client: &client,
             ingest,
         }
         .accept(asserted)
@@ -638,6 +837,7 @@ pub(super) async fn collect(
 struct Sealing<'a> {
     context: &'a DispatchContext,
     runtime: &'a EndpointRuntime,
+    client: &'a rtk_sdk::BrokerClient,
     ingest: &'a Ingest,
 }
 impl DurableAccept for Sealing<'_> {
@@ -660,18 +860,19 @@ impl DurableAccept for Sealing<'_> {
             });
         }
         let received_at = event.payload().received_at;
-        let rtk_proto::Payload::External(payload) = event.into_payload()? else {
+        let (payload, attached) = event.into_payload_within(MAX_WORDS)?;
+        let rtk_proto::Payload::External(payload) = payload else {
             return Err(refused(Outcome::Malformed));
         };
-        seal_event(
-            self.runtime,
-            self.ingest.id,
+        let event = Waiting {
             event_id,
             received_at,
-            payload.content,
-        )
-        .await
-        .map_err(refused)?;
+            content: payload.content,
+            attached,
+        };
+        seal_event(self.runtime, self.client, self.ingest, event)
+            .await
+            .map_err(refused)?;
         Ok(Acceptance {
             key,
             duplicate: false,

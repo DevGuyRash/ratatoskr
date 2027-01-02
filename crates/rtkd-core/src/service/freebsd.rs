@@ -4,23 +4,22 @@
 use super::{
     Service,
     plain::{account, printed, ready_socket, serves, tool, within_time},
-    rcd::STARTER,
 };
 pub(super) use super::{
     plain::{
         account_exists, check_new_service, clear, copy_tree, hand_over, installable,
         prepare_accounts, settle_disk, take_back,
     },
-    rcd::LAUNCHER,
+    rcd::{LAUNCHER, STARTER},
 };
 use crate::{Error, Result};
 use nix::unistd::{Group, User};
 use rtk_types::Outcome;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
-/// Where rc.d reads the scripts of what is not part of the system.
-pub(super) const DEFINITIONS: &str = "/usr/local/etc/rc.d";
-pub(super) const SCRIPTS: &str = DEFINITIONS;
+/// Where the configuration of what is not part of the system is, and the scripts rc.d reads there.
+pub(super) const DEFINITIONS: &str = "/usr/local/etc";
+pub(super) const SCRIPTS: &str = "/usr/local/etc/rc.d";
 /// `ls` marks a file that has an access control list beyond its mode with a `+`.
 pub(super) const LISTS: &str = "-ld";
 pub(super) const GRANTED: &str = "an installed file or a directory above it has an access control list, which can let another account in; `getfacl` shows it and `setfacl -b` removes it";
@@ -142,15 +141,13 @@ pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     stop(root, services)
 }
 
-/// Start every service: the custodians, which act for nobody yet, then each service in turn, and
-/// the launcher. One that does not come to serve fails here.
+/// Start every service, each after its custodian, which acts for nobody yet, and then the launcher.
+/// One that does not come to serve fails here, after the others were started too.
 pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
-    for service in services {
+    super::each(services, |service| {
         begin(&service.custodian_rcd_name(), &service.custodian_socket())?;
-    }
-    for service in services {
-        begin(&service.rcd_name(), &ready_socket(*service))?;
-    }
+        begin(&service.rcd_name(), &ready_socket(service))
+    })?;
     begin(LAUNCHER, &super::launcher_socket())
 }
 

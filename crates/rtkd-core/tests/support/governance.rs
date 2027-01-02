@@ -249,12 +249,45 @@ impl Fixture {
         template: rtk_policy::SpaceTemplate,
         live_log: bool,
     ) -> Self {
+        Self::build_on(count, humans, clock, acquainted, template, live_log, None).await
+    }
+
+    pub async fn with_witnesses(
+        first: tempfile::TempDir,
+        witnesses: rtk_broker::witnessing::JournalWitnessing,
+    ) -> Self {
+        Self::build_on(
+            3,
+            &[1],
+            Arc::new(SystemClock),
+            |_, _| true,
+            TEAM,
+            true,
+            Some((first, witnesses)),
+        )
+        .await
+    }
+
+    async fn build_on(
+        count: usize,
+        humans: &[usize],
+        clock: Arc<dyn Clock>,
+        acquainted: impl Fn(usize, usize) -> bool,
+        template: rtk_policy::SpaceTemplate,
+        live_log: bool,
+        watched: Option<(tempfile::TempDir, rtk_broker::witnessing::JournalWitnessing)>,
+    ) -> Self {
         // A failing test shows its members' log as `RUST_LOG` selects it.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .with_test_writer()
             .try_init();
-        let dirs: Vec<_> = (0..count).map(|_| tempfile::tempdir().unwrap()).collect();
+        let (first, witnesses) = watched.unzip();
+        let dirs: Vec<_> = first
+            .into_iter()
+            .chain(std::iter::repeat_with(|| tempfile::tempdir().unwrap()))
+            .take(count)
+            .collect();
         let a = Arc::new(EndpointRuntime::open(dirs[0].path()).await.unwrap());
         let anchor = a.broker_anchor().await.unwrap();
         drop(a);
@@ -281,11 +314,13 @@ impl Fixture {
         let directory = dirs[0].path().join("broker");
         rtk_sdk::local_broker::prepare(&directory, anchor.clone(), 34999).unwrap();
         let provision = RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: "wss://127.0.0.1:1/v1/ws".into(),
             ca: std::fs::read(directory.join("tls.der")).unwrap(),
             broker: rtk_sdk::local_broker::key(&directory).unwrap(),
             anchor: anchor.clone(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         std::fs::write(
             dirs[0].path().join("remote-broker.rce"),
@@ -295,7 +330,14 @@ impl Fixture {
         // Strangers must authenticate the lookup that the running broker serves.
         // The other fixtures issue their own proofs against a separate test log.
         let pin = |dir: &Path| {
-            if live_log {
+            if let Some(watched) = &witnesses {
+                static_kt::pin_live(
+                    dir,
+                    &provision,
+                    rtk_sdk::local_broker::kt_trust(&directory).unwrap(),
+                    watched,
+                );
+            } else if live_log {
                 let trust = rtk_sdk::local_broker::kt_trust(&directory).unwrap();
                 std::fs::write(dir.join("kt-trust.rce"), rtk_codec::to_vec(&trust).unwrap())
                     .unwrap();
@@ -478,6 +520,7 @@ impl Fixture {
                 ConsentAction::ReplyNotification,
                 ConsentAction::SpacePosture,
                 ConsentAction::Derivatives,
+                ConsentAction::Observation,
             ]
             .into_iter()
             .map(|action| {
@@ -510,6 +553,10 @@ impl Fixture {
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),
+                        operation_allow_list: rtk_policy::OperationRegistry::core()
+                            .descriptors()
+                            .map(|op| op.op_name.clone())
+                            .collect(),
                         ..Default::default()
                     }),
                 )
@@ -526,7 +573,7 @@ impl Fixture {
         let space = members[0]
             .endpoint()
             .create_space(
-                members[0].release_template(template).unwrap(),
+                rtk_policy::TemplateDocument::builtin(template),
                 rtk_sdk::SpaceKind::Group,
             )
             .await
@@ -536,15 +583,34 @@ impl Fixture {
             zeroize::Zeroizing::new(std::fs::read(directory.join("tls-key.der")).unwrap()),
         )
         .unwrap();
-        let broker = rtk_sdk::local_broker::listen(
-            &directory,
-            &tls,
-            None,
-            clock,
-            ([127, 0, 0, 1], 0).into(),
-        )
-        .await
-        .unwrap();
+        let broker = if let Some(watched) = &witnesses {
+            let keys = rtk_broker::BrokerKeys::load(&directory, rtk_broker::KT_KEY_NAME).unwrap();
+            let leases = rtk_broker::Leases::single(keys.broker_id());
+            let config = rtk_broker::BrokerConfig::load(&directory.join("broker.toml")).unwrap();
+            rtk_broker::BrokerBuilder::new(
+                rtk_store::SqlitePrimaryStore::open(directory.join("primary.db")).unwrap(),
+                rtk_store::SqliteJournalStore::open(directory.join("authority.db")).unwrap(),
+                rtk_store::SqliteJournalStore::open(directory.join("evidence.db")).unwrap(),
+                keys,
+                leases,
+                clock.clone(),
+                rtk_net::tls::server_config(&tls, None, clock).unwrap(),
+                ([127, 0, 0, 1], 0).into(),
+                rtk_broker::operator_statement(&config.operator),
+                Arc::new(rtk_broker::ProviderPush::new(None, None)),
+                directory.clone(),
+            )
+            .trust(vec![anchor.clone()])
+            .kt_origin(rtk_broker::KT_ORIGIN)
+            .journal_witnessing(watched.clone())
+            .start()
+            .await
+            .unwrap()
+        } else {
+            rtk_sdk::local_broker::listen(&directory, &tls, None, clock, ([127, 0, 0, 1], 0).into())
+                .await
+                .unwrap()
+        };
         for member in &members {
             let identity = member.endpoint().identity().await.unwrap();
             broker
@@ -563,6 +629,9 @@ impl Fixture {
                 .await
                 .unwrap();
         }
+        if witnesses.is_some() {
+            broker.checkpoint_journals().await.unwrap();
+        }
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
         for (index, (dir, member)) in dirs.iter().zip(&members).enumerate() {
             let mut provision = provision.clone();
@@ -572,7 +641,14 @@ impl Fixture {
                 rtk_codec::to_vec(&provision).unwrap(),
             )
             .unwrap();
-            let source = attach(member, &address).await;
+            let source = if witnesses.is_some() {
+                member.start_remote_broker(&address).await.unwrap();
+                let source = member.kt_source().await.unwrap();
+                static_kt::observe(member, &source).await;
+                Some(source)
+            } else {
+                attach(member, &address).await
+            };
             if live_log {
                 let source = source.expect("the running broker's log");
                 for (other, peer) in members.iter().enumerate() {

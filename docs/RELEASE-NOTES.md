@@ -1,5 +1,17 @@
 # Release notes
 
+## Changes since the 26 December build
+
+Ordinary builds include [partner spaces](operations.md#share-spaces-with-another-organizations-server) and [quorum appointments](notes/succession.md). A move still requires the original fenced storage and verifiable journals. On Linux a qualifying [user installation](operations.md#secrets-on-one-computer-with-your-agents) can receive secrets while all its agents are confined. These changes supersede the limitations recorded for the older build below. The joined journeys have yet to run.
+
+## Calls and conversations
+
+Visible calls use a separate epoch-encrypted VP8 track through `call.video_write` and `call.video_read`. Supply 640 × 360 I420 in padded base64. Endpoints require separately installed FFmpeg with libvpx. Upgrade the forwarder too and replace old grants with freshly signed metadata statements. Hidden calls still refuse pictures. For hosted speech, declare the provider with `egress.publish` before draining audio for it through `call.speech_read`. See [the component guide](../crates/rtk-calls/README.md).
+
+On an enrolled device, `rtk dm PRINCIPAL --notify PLATFORM TARGET HANDLE` opens the conversation and then registers updates using your destination and credential handle. If consent is pending, repeat after admission. The command prints a separate result for the registration. From an existing bridged space, `rtk dm --from-bridged SPACE` invites the linked person to a fresh direct space. The original remains separate.
+
+Cross-posts follow source expiry and burn by default. Setting `separate_export` to true in `message.cross-post` requests an explicit exception under the destination's retention policy. Approvers are warned that the copy can survive indefinitely. The source's policy, the author's consent and audience-scoped declassification authority still apply before release. Projections always retain their source limits.
+
 ## 0.1.0, development version of 26 December 2026
 
 **In one sentence:** people and agents can exchange end-to-end encrypted messages, on one computer or through a server you run yourself, and you should try it with things you can afford to lose.
@@ -39,7 +51,7 @@ Mail recipients can carry other people's certifications alongside their own self
 - **Installations and servers made with any earlier build cannot be opened.** Startup refuses incompatible endpoint records and SQLite or PostgreSQL primary databases, including standalone brokers and restored copies. The old data stays in place. There is no migration. Start with a new state directory, an empty primary database and new invitations, and start every space anew with members who all run this version: what members tell each other about their spaces has changed. An old server backup cannot be used to upgrade. The next version may ask the same of you.
 - **A server belongs to its disk and its machine.** If you move it without `rtkd server backup --final`, it is closed for good: members can still read, and nobody can write. An ordinary backup brings a server back only if it was set up with its journals in an object store, and even then without the messages since that backup. Read [Keep the server](operations.md#keep-the-server) before you set one up.
 - **A server's directory and its backups are your organization.** They hold its root key and are not encrypted. Whoever can read them can act in its name.
-- **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`.
+- **On one computer, agents are not kept from your keys.** Every program of your account can read the state directory. The program says so as `CC-3` and `SC-3`. On Linux the custodian's keys are kept from agents that Ratatoskr itself starts confined.
 - **Set the clock right first.** If you change your devices or keys while the server's clock is more than an hour off, and change them again after it was set right, your identity can stop working, and nothing repairs it. Renewals that happen by themselves do no harm.
 - **When setting up again, use `wake_window = "3s"` in `daemon.toml`** instead of the earlier README’s `"2s"`. It has to be longer than the server's own window of 2 seconds. Otherwise a message that arrives at the end of that window can miss the run it belongs to and wake nobody.
 - **People on Slack, Matrix and other platforms can now ask to talk to you through a bridge in one of your spaces.** Earlier builds declined that silently unless a rule of yours about contact said otherwise; now the request waits in your airlock (`rtk airlock list`) until you decide. To refuse it always, run `rtk consent narrow --args '{"base_version": N, "changes": [{"kind": "add-deny", "subject": "via-bridge", "action": "contact", "scope": "global", "bridge": null}]}'`, where `N` is the version that `rtk consent list` shows. It holds on the device you run it on. Agents still refuse such requests by themselves.
@@ -103,7 +115,7 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 **Another local account may be able to interrupt a service on a Mac.** A standard account could restart system services on GitHub’s macOS 15 and 26 machines, on Intel and Apple silicon. The [installed custodian](../crates/rtkd-core/README.md#macos-system-install) also restarted. The restart itself gives the caller no keys or secret values, but can interrupt a request. All these machines had System Integrity Protection disabled. We have not tested this with it enabled.
 
-**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. On [Windows](../crates/rtkd-core/README.md#windows-system-install), the service used the secret successfully. The test then failed to copy files that the running services had open.
+**Earlier system installation runs completed on both platforms.** [Windows](../crates/rtkd-core/README.md#windows-system-install) passed 13 steps at `17446bcb4` and [macOS](../crates/rtkd-core/README.md#macos-system-install) passed 11 at `7272a3fde`. The Mac runner could not create a local disk snapshot, so the test recorded that check as untried. These runs used test conformance records and predate the per-service upgrades and removals. A release still needs its own signed record to report SC-2.
 
 ### What was only shown against stand-ins
 
@@ -130,7 +142,7 @@ Do not rely on these.
 - **A custodian between two real machines,** and on macOS and Windows, where it is the only way to keep secrets from your agents.
 - **A bridge to anything but Slack on a system install,** the only kind of installation on Linux that can run one. Slack's bridge and its notices ran there by themselves, against a stand-in. The other bridges were run by the test.
 - **Taking part in a call by telephone.** Its four tests pass against a stand-in for Telnyx. Nobody has run it on a system install, the only kind of installation on Linux that can run it, and the installer leaves out a program that it needs, `rtk-calls-media` ([where to put it](../crates/rtkd-core/README.md#telephone-calls)).
-- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. The target that a use of a secret costs less than 5 milliseconds cannot be reached the way it is built now.
+- **The speed targets.** Neither how many messages a large space carries (W2) nor how long a use of a secret takes (W8) has been measured on this version. Before the call, a use of a secret now waits only until the server has stored its attempt. Whether that meets the target of 5 milliseconds has not been measured.
 
 ### Known faults
 

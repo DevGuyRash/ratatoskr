@@ -72,6 +72,8 @@ fn submission(
     tag: u8,
 ) -> RequestSubmitRequest {
     RequestSubmitRequest {
+        budget_claim: None,
+        role: None,
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -233,7 +235,8 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
         },
         CoordinationCommand::Commit {
             round,
-            digest: rtk_delivery::commit(b"answer", &[7; 32]),
+            // Independent RCE byte-string framing: lengths six and thirty-two.
+            digest: rtk_crypto::sha256(&[b"\x06answer\x20".as_slice(), &[7; 32]].concat()),
         },
     ] {
         completed(
@@ -306,6 +309,8 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
     );
     // A non-holder cannot send, even though its ordinary role still holds `send`.
     let mut input = RequestSubmitRequest {
+        budget_claim: None,
+        role: None,
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -516,6 +521,24 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
             .state,
         RequestStateView::OperationallyClosed
     );
+    let explanation = completed(
+        daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(reference.request),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = explanation.detail.unwrap();
+    assert!(detail["request"]["constraints"].is_array());
+    assert!(
+        detail["request"]["executor"]["lineage"]
+            .as_str()
+            .unwrap()
+            .contains("no security guarantee")
+    );
+    assert_eq!(detail["request"]["state"], "OperationallyClosed");
+    assert_eq!(detail["request"]["force_close"], serde_json::json!(report));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -849,7 +872,61 @@ async fn owner_confirmation_survives_restart_and_only_releases_concurrency() {
             tool_cost: Some(0),
         },
     };
-    apply(&daemon, reserve(first)).await;
+    let preview = async |command: C| {
+        let input: PreflightRequest = serde_json::from_value(serde_json::json!({
+            "action": {"operation":"budget.apply", "arguments":BudgetRequest { command: Rce::new(&command).unwrap() }},
+            "cached_only":true
+        })).unwrap();
+        completed(daemon.call::<ops::Preflight>(&input).await)
+    };
+    let read = async || {
+        completed(
+            daemon
+                .call::<ops::BudgetGet>(&BudgetGetRequest {
+                    ledger: Rce::new(&ledger).unwrap(),
+                })
+                .await,
+        )
+        .decode()
+        .unwrap()
+    };
+    let before = read().await;
+    let allowed = preview(reserve(first)).await;
+    assert_eq!(
+        serde_json::to_value(&allowed).unwrap()["reservation_maximum"],
+        10
+    );
+    assert_eq!(
+        rtk_codec::to_vec(&read().await).unwrap(),
+        rtk_codec::to_vec(&before).unwrap()
+    );
+    let held = apply(&daemon, reserve(first)).await;
+    assert_eq!(held.reserved, 10);
+    let blocked = request(&daemon, space, thread, 212).await.request;
+    let denied = preview(reserve(blocked)).await;
+    assert_ne!(denied.snapshot, allowed.snapshot);
+    assert!(
+        denied
+            .unavailable
+            .iter()
+            .any(|item| item.outcome == rtk_types::Outcome::BudgetDenied)
+    );
+    assert_eq!(
+        rtk_codec::to_vec(&read().await).unwrap(),
+        rtk_codec::to_vec(&held).unwrap()
+    );
+    let refusal = daemon
+        .call::<ops::BudgetApply>(&BudgetRequest {
+            command: Rce::new(&reserve(blocked)).unwrap(),
+        })
+        .await;
+    assert!(matches!(
+        refusal.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::BudgetDenied,
+            ..
+        }
+    ));
     apply(
         &daemon,
         C::Ambiguous {
@@ -914,6 +991,40 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
                     command: Rce::new(&command).unwrap(),
                 })
                 .await,
+        );
+    }
+    // PC-20 is checked at configuration time, before any request or provider call.
+    for (provider_output_cap, tool_cost, priced) in [
+        (false, Some(0), true),
+        (true, None, true),
+        (true, Some(0), false),
+    ] {
+        let command = C::BindProvider {
+            report_key: None,
+            ledger: child,
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "bounded".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262_144),
+                max_output: Some(50),
+                provider_output_cap,
+                tool_cost,
+            },
+            prices: priced.then_some(rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 1,
+                output_price: 2,
+            }),
+        };
+        outcome(
+            daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+            Outcome::BudgetUnboundable,
         );
     }
     let parent_view: BudgetView = completed(
@@ -996,6 +1107,16 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
     assert!(view.advisory);
     assert_eq!(view.finite_overshoot_bound, None);
     assert_eq!(view.self_reported_unverified, 500);
+    let id = serde_json::to_value(Rce::new(&advisory).unwrap()).unwrap();
+    let (status, answer) = daemon
+        .cli(&["explain", "budget", id.as_str().unwrap()], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let detail = &answer["reply"]["result"]["detail"];
+    assert_eq!(detail["assurance"], "advisory, no bound");
+    assert_eq!(detail["credentials"], "uncontrolled");
+    assert_eq!(detail["self_reported_unverified"], "500");
+    assert_eq!(detail["settled"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1093,6 +1214,36 @@ async fn a_workflow_step_waits_for_the_one_before_it_across_a_restart() {
     assert_eq!(state.state(first), Some(WorkflowStepState::Executing));
     assert_eq!(state.state(second), Some(WorkflowStepState::Pending));
     assert!(!state.ready(second));
+
+    // No parent_request edge connects these two independently submitted steps.
+    completed(
+        daemon
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space: solo.space,
+                request: first,
+                reason: "withdraw the work".into(),
+            })
+            .await,
+    );
+    let view: rtk_delivery::SafetyView = completed(
+        daemon
+            .call::<ops::SafetyGet>(&SafetyGetRequest {
+                space: solo.space,
+                request: Some(second),
+                interrupt: None,
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let rtk_delivery::SafetyView::Cancellation(cancel) = view else {
+        panic!("dependent step must receive cancellation")
+    };
+    assert_eq!(cancel.state(), rtk_delivery::CancellationState::Requested);
+    outcome(
+        daemon.call::<ops::CoordinationApply>(&begin(second)).await,
+        Outcome::PolicyDenied,
+    );
 }
 
 /// A real sequenced request in a solo space for the CLI transport cases (§5.1, §14.2).
@@ -1221,6 +1372,7 @@ async fn dispute_resolution_burns_the_cancelled_request() {
     completed(
         daemon
             .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                existing_messages: None,
                 space,
                 if_generation: solo.policy_generation,
                 retention: rtk_types::RetentionClass::new(

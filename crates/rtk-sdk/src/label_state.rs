@@ -32,11 +32,14 @@ pub struct LabelStateSnapshot {
     pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub paths: Vec<crate::StandingPath>,
+    pub registrations: Vec<crate::ExportRegistration>,
     /// Independently authenticated broker statements, separate from member assertions.
     pub operator_statements: Vec<rtk_kt::SignedOperatorStatement>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
+    /// Public origins receiving click metadata through declared short links.
+    pub shorteners: BTreeMap<rtk_types::LinkId, String>,
     pub current: rtk_labels::LabelDecision,
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
@@ -45,6 +48,7 @@ pub struct SpaceInventories {
     pub plaintext: PlaintextInventory,
     pub history: LabelHistory,
     pub exported: rtk_labels::ledger::ExportedObjects,
+    pub ping_responses: Vec<(rtk_types::RegistrationId, rtk_types::Timestamp)>,
     pub combinations: rtk_labels::CombinationReport,
 }
 
@@ -66,7 +70,7 @@ fn cached_inputs(
     members: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<CachedInputs> {
-    if let Some(cached) = ctx
+    if let Some(mut cached) = ctx
         .tx
         .get::<CachedInputs>(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())?
         && cached.generation == record.policy.generation
@@ -74,46 +78,23 @@ fn cached_inputs(
         && cached.from <= ctx.now
         && cached.until.is_none_or(|until| ctx.now < until)
     {
+        crate::runtime_facts::refresh(ctx, record.space, &mut cached.facts)?;
         return Ok(cached);
     }
     tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
-    let declarations = crate::egress::declarations(ctx, record.space)?;
-    let input = inputs(
+    let Assessment {
+        declarations,
+        input,
+        facts,
+        ..
+    } = assess(
         ctx,
         record.space,
         &record.policy,
         &record.group,
         members,
         epoch,
-        &declarations,
     )?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                record.policy.generation,
-            )
-        })
-        .collect();
-    let inventory = rtk_labels::inventory::plaintext_inventory(
-        record.space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &input,
-        &inventory,
-    )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -143,10 +124,7 @@ fn cached_inputs(
         );
     }
     for member in members {
-        if let Some(posture) = ctx
-            .tx
-            .get::<Signed<crate::MemberPosture>>("member-posture", member.device.as_bytes())?
-        {
+        if let Some(posture) = crate::posture::held(ctx.tx, (member.principal, member.device))? {
             boundary(posture.statement.at);
             boundary(posture.statement.expires);
         }
@@ -242,8 +220,8 @@ fn live(
         &history(ctx.tx, record.space)?,
         snapshot.epoch,
     );
-    if let Some((label, _)) = space::bridged_label(&record.group.membership) {
-        decision.label = label;
+    if let Some((best, _)) = space::bridged_label(&record.group.membership) {
+        decision.label = decision.label.max(best);
     }
     let lost = observe(
         ctx,
@@ -253,6 +231,59 @@ fn live(
         &decision,
     )?;
     Ok((decision.label, lost))
+}
+
+/// What the label of a space is computed from (§3.5), read once for the label and for every answer
+/// that rests on it.
+pub(crate) struct Assessment {
+    pub declarations: Vec<rtk_labels::inventory::SequencedDeclaration>,
+    pub input: LabelInputs,
+    pub inventory: rtk_labels::PlaintextInventory,
+    pub facts: rtk_labels::ConfigFacts,
+}
+
+pub(crate) fn assess(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
+    members: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<Assessment> {
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input = inputs(ctx, space, policy, group, members, epoch, &declarations)?;
+    let generations = input
+        .roster
+        .iter()
+        .map(|m| {
+            (
+                (m.certificate.principal, m.certificate.device),
+                policy.generation,
+            )
+        })
+        .collect();
+    let inventory = rtk_labels::inventory::plaintext_inventory(
+        space,
+        &input.roster,
+        &declarations,
+        &generations,
+        ctx.now,
+    );
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        space,
+        &declarations,
+        policy,
+        &group.history,
+        &input,
+        &inventory,
+    )?;
+    Ok(Assessment {
+        declarations,
+        input,
+        inventory,
+        facts,
+    })
 }
 
 pub(crate) fn current_decision(
@@ -286,7 +317,12 @@ pub(crate) fn record_admission(
     // keep their original provenance even if policy or a join link has since changed.
     ctx.tx.put(
         ADMISSION,
-        &admission_key(record.space, certificate.device),
+        &crate::chain::member_key(
+            ctx.tx,
+            record.space,
+            certificate.principal,
+            certificate.device,
+        )?,
         &value,
     )
 }
@@ -331,12 +367,11 @@ fn member_host_parties(
     let mut parties: BTreeMap<_, _> = crate::gateway_inventory::records(ctx, space)?
         .into_iter()
         .map(|inventory| {
-            (
-                inventory.statement.declaration.statement.device,
-                inventory.statement.host_parties,
-            )
+            let of = &inventory.statement.declaration.statement;
+            let slot = crate::chain::slot(ctx.tx, space, of.member, of.device)?;
+            Ok((slot, inventory.statement.host_parties))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     for (key, value) in ctx
         .tx
         .scan::<BTreeSet<rtk_types::OperatingParty>>(MEMBER_HOST_PARTIES, space.as_bytes())?
@@ -411,10 +446,13 @@ pub(crate) fn space_kt(
     group: &rtk_mls::GroupPolicy,
     marks: &crate::facts::Marks,
 ) -> Result<rtk_labels::labels::KtStatus> {
+    let bounds = ctx.bounds()?;
+    let max_staleness = bounds.kt_staleness_in(policy.kt_max_staleness);
+    let required_witnesses = bounds.kt_witnesses_in(policy.witness_k);
     let mut status = rtk_labels::labels::KtStatus {
         head_at: marks.kt_at,
-        max_staleness: policy.kt_max_staleness,
-        required_witnesses: policy.witness_k,
+        max_staleness,
+        required_witnesses,
         independent_witnesses: 0,
     };
     if marks.kt_witnesses == 0 || group.witness_keys.is_empty() {
@@ -431,7 +469,7 @@ pub(crate) fn space_kt(
         .observed
         .iter()
         .map(|(_, at)| *at)
-        .filter(|at| at.is_fresh(ctx.now, policy.kt_max_staleness))
+        .filter(|at| at.is_fresh(ctx.now, max_staleness))
         .collect::<Vec<_>>();
     times.sort_unstable();
     times.dedup();
@@ -447,9 +485,9 @@ pub(crate) fn space_kt(
     if let Some(first) = times.first() {
         status.independent_witnesses = count(*first);
         // The latest time at which a whole independent quorum still signed.
-        if status.independent_witnesses >= policy.witness_k {
+        if status.independent_witnesses >= required_witnesses {
             for at in times.into_iter().rev() {
-                if count(at) >= policy.witness_k {
+                if count(at) >= required_witnesses {
                     status.head_at = status.head_at.min(Some(at));
                     break;
                 }
@@ -469,20 +507,28 @@ pub(crate) fn inputs(
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
     let marks = crate::facts::marks_in(ctx, space)?;
-    let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
+    let present: BTreeSet<_> = certificates
+        .iter()
+        .map(|c| (c.principal, c.device))
+        .collect();
     let inventories: Vec<_> = declarations
         .iter()
-        .filter(|i| present.contains(&i.declaration().device))
+        .filter(|i| present.contains(&(i.declaration().member, i.declaration().device)))
         .collect();
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
-        let class = crate::posture::current(ctx.tx, &ctx.inner.trust, certificate.device, ctx.now)?
-            .map(|p| p.declaration.custodian);
-        let admission = match ctx
-            .tx
-            .get(ADMISSION, &admission_key(space, certificate.device))?
-        {
+        let class = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (certificate.principal, certificate.device),
+            ctx.now,
+        )?
+        .map(|p| p.declaration.custodian);
+        let admission = match ctx.tx.get(
+            ADMISSION,
+            &crate::chain::member_key(ctx.tx, space, certificate.principal, certificate.device)?,
+        )? {
             Some(admission) => admission,
             None if planned
                 && epoch == 0
@@ -526,6 +572,12 @@ pub(crate) fn inputs(
         crate::operator_labels::merge(&mut operator, observed);
     }
     operator.statements.extend(route.disclosure());
+    operator.held = crate::operator_labels::sequencer_stated(ctx, space)?;
+    if !operator.held {
+        operator.statements.push(
+            "No signed statement of what this space's server runs is held here, so nothing is known of the services its operator runs.".into(),
+        );
+    }
     let (join_links, standing_host_readable_paths) =
         crate::egress::standing(ctx, space, &host_parties)?;
     Ok(LabelInputs {
@@ -544,9 +596,11 @@ pub(crate) fn inputs(
         kt: space_kt(ctx, policy, group, &marks)?,
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
+            && crate::succession::current(ctx.tx, space)?.is_none()
             && crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),
+        profile: group.profile,
     })
 }
 /// Append through the store's existing immutable tables, in the caller's transaction.
@@ -599,7 +653,7 @@ pub(crate) fn snapshot(
     roster: &[DeviceCertificate],
 ) -> Result<LabelStateSnapshot> {
     space::load(ctx.tx, space)?;
-    let devices: BTreeSet<_> = roster.iter().map(|m| m.device).collect();
+    let devices: BTreeSet<_> = roster.iter().map(|m| (m.principal, m.device)).collect();
     let admissions = ctx
         .tx
         .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
@@ -615,6 +669,7 @@ pub(crate) fn snapshot(
         .collect::<Result<_>>()?;
     Ok(LabelStateSnapshot {
         history: ledger(ctx.tx, space)?.1,
+        registrations: crate::registrations::rows(ctx, space)?,
         admissions,
         host_parties: member_host_parties(ctx, space)?,
         operator_statements: crate::operator_labels::observations(ctx, space)?,
@@ -623,9 +678,14 @@ pub(crate) fn snapshot(
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
-            // Only gateway destinations feed the plaintext label. Thousands of inert
+            // Gateways and shorteners feed the label. Thousands of inert
             // link placeholders must not crowd the actual label inputs out of a Welcome.
-            .filter(|path| path.destination.is_some())
+            .filter(|path| {
+                path.destination.is_some()
+                    || ((path.shortened || path.shortener.is_some())
+                        && !path.revoked
+                        && path.expires > ctx.now)
+            })
             .collect(),
         declarations: ctx
             .tx
@@ -635,7 +695,7 @@ pub(crate) fn snapshot(
             )?
             .into_iter()
             .map(|(_, v)| v)
-            .filter(|(_, d)| devices.contains(&d.statement.device))
+            .filter(|(_, d)| devices.contains(&(d.statement.member, d.statement.device)))
             .collect(),
     })
 }
@@ -649,6 +709,7 @@ pub(crate) fn check_snapshot(
         || snapshot.host_parties.len() > 4096
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
+        || snapshot.registrations.len() > 4096
         || snapshot.paths.len() > 4096
         || snapshot.operator_statements.len() > 4096
         || snapshot
@@ -720,7 +781,7 @@ pub(crate) fn accept_snapshot(
     for (seq, d) in &snapshot.declarations {
         ctx.tx.put(
             "egress-sequenced",
-            &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, d.statement.member, d.statement.device)?,
             &(*seq, d),
         )?;
     }
@@ -737,6 +798,9 @@ pub(crate) fn accept_snapshot(
         }
         ctx.tx
             .put(MEMBER_HOST_PARTIES, &admission_key(space, *device), known)?;
+    }
+    for row in &snapshot.registrations {
+        row.save(ctx, space)?;
     }
     for path in &snapshot.paths {
         let object = rtk_codec::to_vec(&path.id)?;
@@ -810,8 +874,8 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let present: BTreeSet<_> = snapshot
         .members
         .iter()
-        .map(|member| member.device)
-        .collect();
+        .map(|member| crate::chain::slot(ctx.tx, space, member.principal, member.device))
+        .collect::<Result<_>>()?;
     if ctx
         .tx
         .get::<BTreeSet<DeviceId>>("label-current-devices", space.as_bytes())?
@@ -858,6 +922,7 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             &history,
         )?;
     }
+    let _ = crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?;
     // The per-item cursor is mutable; immutable storage grows only with actual transitions.
     ctx.tx
         .put("label-current-history", space.as_bytes(), &history)?;
@@ -907,22 +972,23 @@ pub(crate) fn ledger(
     };
     for (index, event) in events.into_iter().enumerate() {
         let position = Seq(index as u64 + 1);
-        let link = match &event {
-            EvidenceEvent::Attempt(attempt) => attempt
-                .disclosure()
-                .filter(|intent| {
-                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
-                })
-                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+        use rtk_labels::ledger::ExportedObjectId;
+        let object = match &event {
+            EvidenceEvent::Attempt(attempt) => match attempt.disclosure().map(|d| &d.statement) {
+                Some(d) if matches!(d.path, rtk_proto::DisclosurePath::Link(_)) => links
+                    .bindings
+                    .get(&d.ledger_id)
+                    .copied()
+                    .map(ExportedObjectId::Link),
+                Some(d) => crate::effect::source::binding(tx, d)?,
+                None => None,
+            },
             _ => None,
         };
-        match (event, link) {
-            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
-                *attempt,
-                rtk_labels::ledger::ExportedObjectId::Link(*link),
-                position,
-                &mut history,
-            ),
+        match (event, object) {
+            (EvidenceEvent::Attempt(attempt), Some(object)) => {
+                ledger.replay_for_exported_object(*attempt, object, position, &mut history)
+            }
             (event, _) => ledger.replay(event, position, &mut history),
         }
         .map_err(refused)?;
@@ -1044,49 +1110,18 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     let (epoch, members) = snapshot
         .map(|snapshot| (snapshot.epoch, snapshot.members))
         .unwrap_or_else(|| (0, Vec::new()));
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input = inputs(
-        ctx,
-        space,
-        &record.policy,
-        &record.group,
-        &members,
-        epoch,
-        &declarations,
-    )?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                record.policy.generation,
-            )
-        })
-        .collect();
-    let plaintext = rtk_labels::inventory::plaintext_inventory(
-        space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        &declarations,
-        &record.policy,
-        &record.group.history,
-        &input,
-        &plaintext,
-    )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, space, facts)?;
+    let Assessment {
+        declarations,
+        input,
+        inventory: plaintext,
+        facts,
+    } = assess(ctx, space, &record.policy, &record.group, &members, epoch)?;
     let mut combinations = rtk_labels::combinations::validate(&facts);
     crate::runtime_facts::scope_to_space(&mut combinations);
     let (ledger, history) = ledger(ctx.tx, space)?;
     let mut current = current_decision(ctx, &input, &facts, &history, epoch);
-    if let Some((label, description)) = space::bridged_label(&record.group.membership) {
-        current.label = label;
+    if let Some((best, description)) = space::bridged_label(&record.group.membership) {
+        current.label = current.label.max(best);
         current.open_paths.push(rtk_labels::labels::OpenPath {
             path: None,
             description,
@@ -1095,10 +1130,14 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     if !members.is_empty() {
         observe(ctx, space, record.policy.generation, &input, &current)?;
     }
-    let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
-    let signed_declarations = declarations
+    let present: BTreeSet<_> = input
+        .roster
         .iter()
-        .filter(|d| present.contains(&d.declaration().device))
+        .map(|m| (m.certificate.principal, m.certificate.device))
+        .collect();
+    let signed_declarations: Vec<_> = declarations
+        .iter()
+        .filter(|d| present.contains(&(d.declaration().member, d.declaration().device)))
         .map(|d| (d.sequence(), d.signed_declaration().clone()))
         .collect();
     let egress_changes = ctx
@@ -1114,7 +1153,26 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         input.roster.iter().map(|member| &member.certificate),
     ));
     operator_statements.extend(crate::transparency::operator_history(ctx)?);
+    let mut exported = ledger.exports_without_registrations(ctx.now);
+    crate::registrations::count(ctx, space, &signed_declarations, &mut exported)?;
+    let mut shorteners = BTreeMap::new();
+    for (_, path) in ctx
+        .tx
+        .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
+    {
+        if !path.revoked
+            && path.expires > ctx.now
+            && let Some(name) = path.shortener
+            && let rtk_labels::ledger::ExportedObjectId::Link(id) = path.id
+            && let Ok(origin) = rtk_net::Origin::parse(&name)
+            && origin.as_str() == name
+            && name.starts_with("https://")
+        {
+            shorteners.insert(id, name);
+        }
+    }
     Ok(SpaceInventories {
+        shorteners,
         current,
         operator_statements,
         declarations: signed_declarations,
@@ -1122,7 +1180,13 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),
         plaintext,
         history,
-        exported: ledger.exported_objects(ctx.now),
+        exported,
+        ping_responses: ctx
+            .tx
+            .scan(crate::evidence::PING, space.as_bytes())?
+            .into_iter()
+            .map(|(_, response)| response)
+            .collect(),
         combinations,
     })
 }

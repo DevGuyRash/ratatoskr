@@ -196,7 +196,10 @@ fn burn_floor_acceptance_and_quote_conflicts_are_shared() {
     a.burn = Some(BurnInput {
         envelope: envelope.clone(),
         class: class.clone(),
-        acceptance: Some(AcceptanceContract::c1(s.now)),
+        acceptance: Some(AcceptanceContract::evidence(
+            s.now,
+            rtk_types::ClosingWindows::default(),
+        )),
         quote: None,
         secret_expiry: Some(s.now),
     });
@@ -546,6 +549,7 @@ fn author_withholding_is_reported_without_rejecting_registration() {
             value: DerivativeValue::Allow,
             bridge_attachments: [].into(),
             published_at: now(),
+            bridge_threads: Default::default(),
         })
         .unwrap();
     a.authors.push(AuthorInput {
@@ -557,6 +561,7 @@ fn author_withholding_is_reported_without_rejecting_registration() {
         },
         kind: DerivativeKind::Bridge {
             platform: "test".into(),
+            thread: None,
         },
         attachment: None,
         freshness: DurationMs::from_hours(1),

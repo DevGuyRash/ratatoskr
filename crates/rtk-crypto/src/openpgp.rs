@@ -330,6 +330,72 @@ impl OpenPgpCert {
         self.0.primary_key.fingerprint().as_bytes().to_vec()
     }
 
+    /// §4.11. Issuer claims for display only. An issuer hint is not a signature check.
+    pub fn certification_issuers(&self) -> Vec<Vec<u8>> {
+        let mut issuers = std::collections::BTreeSet::new();
+        let me = self.fingerprint();
+        for user in &self.0.details.users {
+            for sig in user.signatures.iter().filter(|sig| sig.is_certification()) {
+                for fp in sig.issuer_fingerprint() {
+                    if fp.as_bytes() != me {
+                        issuers.insert(fp.as_bytes().to_vec());
+                    }
+                }
+            }
+        }
+        issuers.into_iter().collect()
+    }
+
+    /// A current certification of a self-bound user ID by the exact named primary.
+    /// No transitive trust. A verified revocation of either statement excludes that ID.
+    pub fn certified_by(&self, certifier: &Self, at: SystemTime) -> bool {
+        let subject = &self.0.primary_key;
+        let signer = &certifier.0.primary_key;
+        let live = |sig: &Signature, created: Timestamp| {
+            sig.created()
+                .is_some_and(|t| UNIX_EPOCH + Duration::from_secs(u64::from(t.as_secs())) <= at)
+                && expiry(created, sig).is_none_or(|until| at < until)
+        };
+        if self.fingerprint() == certifier.fingerprint()
+            || primary_revoked(&self.0)
+            || primary_revoked(&certifier.0)
+            || check_allowed(signer.public_params()).is_err()
+            || current_primary_signature(&certifier.0)
+                .is_none_or(|s| !s.key_flags().certify() || !live(s, signer.created_at()))
+            || current_primary_signature(&self.0).is_none_or(|s| !live(s, subject.created_at()))
+        {
+            return false;
+        }
+        self.0.details.users.iter().any(|user| {
+            let (mut bound, mut certified) = (false, false);
+            for sig in &user.signatures {
+                let revoked = sig.typ() == Some(SignatureType::CertRevocation);
+                if !revoked && (!sig.is_certification() || !live(sig, subject.created_at())) {
+                    continue;
+                }
+                if sig
+                    .verify_certification(subject, Tag::UserId, &user.id)
+                    .is_ok()
+                {
+                    if revoked {
+                        return false;
+                    }
+                    bound = true;
+                }
+                if sig
+                    .verify_third_party_certification(subject, signer, Tag::UserId, &user.id)
+                    .is_ok()
+                {
+                    if revoked {
+                        return false;
+                    }
+                    certified = true;
+                }
+            }
+            bound && certified
+        })
+    }
+
     /// Fingerprints of the certificate's subkeys (bindings are checked at verification).
     pub fn subkey_fingerprints(&self) -> Vec<Vec<u8>> {
         self.0

@@ -1,6 +1,6 @@
 # Spaces with members at two brokers (PRD §18.1)
 
-**Switched off in this version** ([why](../FOLLOWUPS.md#spaces-and-members)). PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
+PRD §18.1 says that a space can include members homed on different brokers. This note says how that works here, who is trusted for what, and what is left. The code is in `rtk-sdk/src/partner.rs`, `sequencer.rs` and `contact.rs`, and in `rtk-broker/src/federation.rs`, `peer_trust.rs` and `introduction.rs`.
 
 ## How it works
 
@@ -10,6 +10,8 @@ Each device keeps its authenticated session at its own broker. It can fetch a pu
 2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
 3. **It stays current.** Revocations, burns, execution evidence and the state of this device are asked of each sequencer about its own spaces, and kept apart for each. What starts an effect in such a space needs current answers of both brokers: the home broker journals the revocations of this device.
 4. **It starts again.** A reopened database may be an older copy. The home broker tells for its spaces, and each partner's broker for its own. Until a partner's broker has answered, its spaces wait: nothing is read or sent there. Nothing at home waits for it. What a partner's broker says about this device counts for its own spaces only: where it says that it saw a later state, the device starts anew there and in no other space.
+5. **It wakes devices that sleep.** A device registers for pushes at its own broker alone. Where the sequencer grants a wake to a partner's member who is away, it names that device to the partner's broker, which sends the ping without content. Nothing waits for an answer.
+6. **It stops claims and grants when too few can be reached.** In a space that names a successor, the sequencer counts the people who could appoint one: the administrators, or both people of a pair. Somebody counts if their own broker is this one or is linked to it, also while they are away. With fewer than the required number, the others may already have appointed a successor, so a claim, a renewal and a grant are refused as `fenced` until the link is back. Messages go on. This costs availability on the side with fewer administrators (§18.4). If all administrators belong to the sequencer's organization, a lost link stops nothing. Behind a forwarding broker, the sequencer sees only its own link to that one.
 
 ## Who is trusted for what
 
@@ -43,12 +45,34 @@ Both servers peer, and both organizations install each other's connection file i
 
 The partner list confirmation, invitation from a foreign sequencer and space label explain the route (§18.7). The sequencer sees membership and timing for the whole space. Both servers see headers for traffic they handle and the space, device, cursor positions, revocation identifiers and timing of feed queries. These queries carry no secret values. The label links to each operator's statement.
 
+## Three or more organizations
+
+The operator can publish the root-signed list at `/v1/partner-orgs` with `rtkd server peer publish`. This exposes the listed connection addresses. A connected member can retrieve it with `rtk install --fetch-partners`. The daemon periodically fetches signed lists from installed partners when there are at least two. SDK hosts use `refresh_partner_lists`. Before admission into a space spanning more than two organizations, the endpoint checks every pair for matching root, broker and KT pins. A partner cannot add trust on this device. An observation older than the stricter of the deployment and space KT freshness limits leaves admission waiting for fresh evidence. A signed omission denies admission. An operator changing pins should publish the replacement and restart member daemons with the same list.
+
 ## What is left
 
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
 - A guest ticket must come from the local server or exactly one installed partner. A different origin is refused with `target-mismatch`. [How guest tickets cross the peer link](join-links.md#guest-tickets-between-partners).
 - **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
-- **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
-- **A space has people of two orgs at most.** A member can check the people of a third org only if its own administrator lists that org too, and whoever invites them cannot know. The invitation is refused with `capability-absent`.
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.
+
+## Device removals during a partition
+
+The daemon checks member journals every minute, skipping overlapping rounds. Each pass reads up to 64 pages and reserves capacity for a home read while partners are silent. New journal information triggers a check of the affected spaces. After each timed removal pass the daemon looks again for the next turn within that interval. A silent sequencer, a missing journal prefix or the absence of an authorized remover can still delay removal. Pending work follows the normal outbox retry and reconciliation rules.
+
+## Waiting for a private lookup
+
+The sequencer can report that it has established access on the authenticated link. This signal carries only the pending request number. Each relay accepts it once from the peer asked and passes it back under its own incoming number. This retires the short discovery deadline for that question only. The ordinary limit of 30 seconds still applies. A confirmed member can receive a definitive miss in that space even while a different peer is unavailable. Without confirmation, private and absent spaces keep the same response window and availability check. Lost progress grants no access and can cause a retry.
+
+## Contact from a shared space
+
+After a closed recipient's home declines a group invitation, the sender can name a space they already share. The SDK prefers a space sequenced by the recipient's home. Otherwise the recipient's home learns the shared space and its sequencer. It asks only that pinned sequencer, naming the recipient and the sender's principal, device and admitted key. The sequencer checks the roster and signs the exact question with a fresh challenge from the home. Each broker verifies the recipient's completed admission for this home and sequencer. An answer never authorizes a later invitation. Individual refusals and rates still apply. This composition is unreviewed.
+
+## Revocation evidence after an issuer change
+
+A principal revocation carries the credential and the issuer certificate from the journal. A receiving broker that no longer lists that online issuer can still check the certificate against the organization's current root at the credential's issue time. This grants no admission rights. A changed or compromised root cannot be replaced by anything a peer sends on this path. Unverifiable events wait in the bounded queue until trusted evidence arrives. The queue holds at most 256 entries and 512 KiB per peer. Overflow stops checkpoint advancement and triggers replay after a change or five minutes.
+
+## A device number shared by two people
+
+The home certifies a principal and device together (§4.1). The broker checks both against the enrolled key before selecting a queue, cursor or sender chain. The first holder keeps the original storage address. A second holder gets a separate address derived from both identifiers. A stored address grants no membership. The signed header retains the device number, and the endpoint uses the signature and certified key to distinguish the two sender chains. An MLS removal by number alone refuses an ambiguous target. What a member is told, shown or allowed goes by person and device: comparisons, admissions, rights, issuer keys, reports, claims, attempts and the participants of a call. To vouch for an admission again where two members have the number, name the person as well (`principal`).

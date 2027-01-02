@@ -1,7 +1,9 @@
 //! Assurance and guarantee records (§3.2, §3.6, §3.9, §23.2).
 use crate::{
     Error,
+    basis::{self, Basis},
     evidence::{EvidenceRequirement, VerifiedManifest},
+    inventory::UNPROTECTED_FIELDS,
 };
 use rtk_proto::BridgeMode;
 use rtk_types::{EnforcementClass, EvidenceStatus, Outcome, Param};
@@ -120,22 +122,32 @@ pub struct BridgeAssurance {
     pub plaintext_recipients: Vec<String>,
     pub properties: Vec<AssuranceProperty>,
 }
+/// PRD §25 E3. The approval and inventory use the same disclosure.
+pub const MATRIX_RELAY_LABEL: &str = "The bridge operator and Matrix recipients can read the messages and files. Matrix homeservers see ciphertext, room membership, sender and device identifiers, timing, sizes, event relationships and redactions. Deletion is not guaranteed. Matrix devices do not establish a Ratatoskr identity.";
+
 pub fn bridge_assurance(
     mode: BridgeMode,
     host_operated: bool,
     platform: impl Into<String>,
 ) -> BridgeAssurance {
     let platform = platform.into();
+    let matrix = mode == BridgeMode::RelaySealed && platform.eq_ignore_ascii_case("matrix");
     let statement = match mode {
+        BridgeMode::RelaySealed if matrix => MATRIX_RELAY_LABEL.into(),
         BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
-        BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
+        BridgeMode::Mirror => format!(
+            "plaintext reaches the bridge operator and {platform}, which keeps what it receives"
+        ),
         BridgeMode::RelaySealed => format!(
-            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and unprotected addresses, dates, sizes, message and threading IDs, and MIME outer structure"
+            "encrypted from the bridge to your key; the bridge operator can read it; {platform} receives ciphertext and sees {UNPROTECTED_FIELDS}"
         ),
     };
     let plaintext_recipients = match mode {
         BridgeMode::Notify => vec![],
         BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
+        BridgeMode::RelaySealed if matrix => {
+            vec!["bridge operator".into(), "Matrix recipients".into()]
+        }
         BridgeMode::RelaySealed => vec!["bridge operator".into()],
     };
     let mut properties = vec![
@@ -145,8 +157,8 @@ pub fn bridge_assurance(
                 BridgeMode::RelaySealed => "What the platform receives: ciphertext plus the listed unprotected fields",
                 BridgeMode::Mirror => "What the platform receives: declared exposure; no confidentiality from the platform",
             }.into(),
-            assurance: if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
-            holds: mode != BridgeMode::Mirror,
+            assurance: if matrix { AssuranceLevel::Unavailable } else if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
+            holds: !matrix && mode != BridgeMode::Mirror,
         },
         AssuranceProperty {
             name: "Per-author platform opt-in, identity ceilings, and command confirmation at compliant endpoints".into(),
@@ -182,7 +194,9 @@ pub enum ReportingMode {
 }
 pub fn reporting_label(mode: ReportingMode) -> &'static str {
     match mode {
-        ReportingMode::Enabled => "reporting enabled; unreviewed; unproven in this build",
+        ReportingMode::Enabled => {
+            "reporting enabled; unreviewed; unproven in this build. A reported message is non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake"
+        }
         ReportingMode::DeniabilityKept => {
             "reporting disabled; deniability kept, accountability given up"
         }
@@ -206,7 +220,7 @@ pub fn reporting_claim(mode: ReportingMode, manifest: Option<&VerifiedManifest>)
     ReportingClaim {
         mode,
         text: if proven {
-            "reporting enabled; moderator reports are verifiable; reported messages are non-deniable to the moderator".into()
+            "reporting enabled; moderator reports are verifiable; reported messages are non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake".into()
         } else {
             reporting_label(mode).into()
         },
@@ -271,6 +285,9 @@ pub struct Condition {
     pub id: ConditionId,
     pub name: String,
     pub holds: Option<bool>,
+    /// What was looked at and when, or why nobody can look.
+    #[serde(default)]
+    pub basis: Option<Basis>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ConditionId {
@@ -341,6 +358,12 @@ pub struct CatalogEntry {
 const ROLLBACK_ANCHOR: &str = "the V or hardware rollback anchor is available";
 const INDEPENDENT_QUORUM: &str = "the independent V quorum or hardware counter is available";
 
+/// What only a custodian's rollback anchor can show (§3.9, V quorum).
+pub const VERIFIER_CONDITIONS: [&str; 2] = [ROLLBACK_ANCHOR, INDEPENDENT_QUORUM];
+
+/// Class semantics, independent of whether this deployment meets their conditions (§10.2).
+pub const EFFECT_ASSURANCE: &str = "E1 exactly-once is enforced for fenced, deduplicated internal transactions with durable commits. E2 exactly-once is enforced-conditional on the external system honoring its idempotency contract within the key-retention window. E3 has no exactly-once guarantee. The independent journal preserves attempt evidence across broker restoration (§10.3, §19).";
+
 pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "confidentiality",
@@ -350,7 +373,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the sending and receiving endpoints",
         failure_mode: "a member device or declared plaintext recipient is compromised",
         component: "MLS encryption and endpoint admission validation",
-        conditions: &["the MLS group state and device keys remain valid"],
+        conditions: &[basis::GROUP_VALID],
         detector: "endpoint members",
         procedure: "verify the signed MLS sender chain and membership state",
         detection_latency: "on each commit and message validation",
@@ -368,11 +391,11 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         failure_mode: "the host controls an admission or plaintext path",
         component: "endpoint admission, MLS sealing, KT witness verification, and label evaluation",
         conditions: &[
-            "host-independent admission",
-            "fresh KT head",
-            "k independent witnesses",
-            "no host-operated plaintext path",
-            "independent release trust",
+            basis::HOST_INDEPENDENT,
+            basis::KT_FRESH,
+            basis::KT_WITNESSED,
+            basis::NO_HOST_PATH,
+            basis::RELEASE_INDEPENDENT,
         ],
         detector: "KT witnesses and space members",
         procedure: "compare witnessed KT heads and re-evaluate the four disclosure paths",
@@ -394,7 +417,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "each compliant admitting endpoint",
         failure_mode: "an unvalidated or fraudulent device is admitted",
         component: "the endpoint admission validator",
-        conditions: &["the admission credential and join consent are valid"],
+        conditions: &[basis::ADMISSION_VALID],
         detector: "the admitting endpoint and other members",
         procedure: "verify the certificate and its client class, consent, authority, KT witnesses and freshness",
         detection_latency: "before the commit is accepted",
@@ -411,7 +434,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the two direct-space member endpoints",
         failure_mode: "a third principal or bridge is admitted",
         component: "the direct-space policy validator",
-        conditions: &["the space remains a direct space"],
+        conditions: &[basis::DIRECT],
         detector: "the direct-space members",
         procedure: "compare the authenticated roster and policy generation",
         detection_latency: "at each membership commit",
@@ -423,12 +446,12 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "authenticity",
         assurance: AssuranceLevel::Enforced,
-        statement: "Every message is signed by the sending device, and its header is bound to its body.",
+        statement: "Every message is signed by the sending device, and its header is bound to its body. The signature cannot tell you whether the header is truthful or whether a person, an operator or a model caused the device to sign.",
         scope: "sender identity and header/body binding of each message",
         issuer: "the sending device and receiving endpoint",
         failure_mode: "a forged signature or mismatched body is accepted",
         component: "the signed rtk-proto header and body verifier",
-        conditions: &["the device signing key remains uncompromised"],
+        conditions: &[basis::KEY_UNCOMPROMISED],
         detector: "every receiving endpoint",
         procedure: "verify the domain-separated device signature and header digest",
         detection_latency: "before dispatch or decryption",
@@ -445,7 +468,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "space members and checkpoint witnesses",
         failure_mode: "a withheld or missing message is not detected until a later comparison",
         component: "the sender-chain and checkpoint verifier",
-        conditions: &["a later message or checkpoint arrives"],
+        conditions: &[basis::LATER_MESSAGE],
         detector: "space members",
         procedure: "compare sequence continuity and witnessed checkpoints",
         detection_latency: "when the next later message or checkpoint arrives",
@@ -462,7 +485,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the endpoint dispatch gate",
         failure_mode: "an operation is injected or acted on without the required authority",
         component: "the typed operation registry and dispatch gate",
-        conditions: &["the endpoint enforcement class supports the operation"],
+        conditions: &[basis::CLASS_SUPPORTS],
         detector: "the endpoint and its policy evaluator",
         procedure: "validate the operation, rights, consent, and generation immediately before action",
         detection_latency: "at every action boundary",
@@ -482,10 +505,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the recipient's endpoint and separated controller",
         failure_mode: "a stale or unauthorized consent loosening is applied",
         component: "the consent manifest evaluator and controller-key gate",
-        conditions: &[
-            "the consent projection is fresh",
-            "controller separation exists for loosening",
-        ],
+        conditions: &[basis::CONSENT_FRESH, basis::CONTROLLER_SEPARATE],
         detector: "the recipient endpoint",
         procedure: "evaluate the signed consent projection and generation",
         detection_latency: "at delivery and effect dispatch",
@@ -502,7 +522,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian and endpoint boundary",
         failure_mode: "a value is copied into context, logs, metadata, or durable evidence",
         component: "the custodian handle gate and typed effect boundary",
-        conditions: &["the value stays inside the authorized use"],
+        conditions: &[basis::VALUE_INSIDE],
         detector: "the custodian and runtime canary tests",
         procedure: "inspect boundary records and run the no-value canary suite",
         detection_latency: "for every use and crash-recovery path",
@@ -536,7 +556,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the reviewed bound-use adapter",
         failure_mode: "the agent receives a credential or destination can use an unbound key",
         component: "the typed adapter request builder",
-        conditions: &["the adapter and reflection declaration are reviewed"],
+        conditions: &[basis::ADAPTER_REVIEWED],
         detector: "the adapter review gate",
         procedure: "verify the typed request schema and reflection evidence",
         detection_latency: "at adapter admission and each use",
@@ -553,10 +573,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the twin gate and custodian",
         failure_mode: "a reflecting or colluding destination defeats the probabilistic bound",
         component: "the twin comparison and reissue gate",
-        conditions: &[
-            "the twin is distinct and independent",
-            "the compared field meets its coverage bound",
-        ],
+        conditions: &[basis::TWIN_INDEPENDENT, basis::COMPARED_COVERED],
         detector: "the twin-gate verifier",
         procedure: "compare projections and quarantine on mismatch",
         detection_latency: "per paired use and reissue",
@@ -573,7 +590,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the reviewed adapter and destination",
         failure_mode: "the destination reflects a credential-derived value",
         component: "the reviewed adapter reflection declaration",
-        conditions: &["the adapter's non-reflection review remains current"],
+        conditions: &[basis::REFLECTION_CURRENT],
         detector: "the adapter review process",
         procedure: "run the reflecting-fake rehearsal and record the projection",
         detection_latency: "at adapter review and each release",
@@ -590,7 +607,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the creator and destination",
         failure_mode: "the agent can extract the value by design",
         component: "no opacity boundary is provided",
-        conditions: &["creator acknowledged reveal-equivalence"],
+        conditions: &[basis::REVEAL_ACKNOWLEDGED],
         detector: "the disclosure ledger",
         procedure: "render the reveal-equivalent wording before use",
         detection_latency: "before each use",
@@ -607,10 +624,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian boundary",
         failure_mode: "custodian compromise or incorrect operation classification",
         component: "the attested custodian and operation registry",
-        conditions: &[
-            "the custodian is in the declared class",
-            "the operation is in the reviewed closed set",
-        ],
+        conditions: &[basis::CUSTODIAN_CLASS, basis::CLOSED_SET],
         detector: "the custodian and review gate",
         procedure: "check attestation, operation admission, and ledger state",
         detection_latency: "at admission and use",
@@ -627,10 +641,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the custodian use gate",
         failure_mode: "a use reaches an unnamed destination or operation",
         component: "the passport validator and destination pinning policy",
-        conditions: &[
-            "the passport is caller-bound and current",
-            "the destination matches the creator's policy",
-        ],
+        conditions: &[basis::PASSPORT_CURRENT, basis::DESTINATION_MATCHES],
         detector: "the custodian",
         procedure: "validate passport, policy clause, nonce, attestation, and resolved destination",
         detection_latency: "before the first byte",
@@ -664,11 +675,11 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the endpoint resolver",
         failure_mode: "a non-member learns a target or resolution performs an action",
         component: "the locator access check",
-        conditions: &["the requester already sees the target"],
+        conditions: &[basis::REQUESTER_SEES],
         detector: "the resolving endpoint",
         procedure: "compare membership and object visibility before resolving",
         detection_latency: "for each resolution",
-        detection_does_not_cover: "metadata visible to the broker",
+        detection_does_not_cover: "metadata visible to the broker. A locator shows a key number, by which anyone can tell that two locators come from the same space until its administrator changes the key. A former member keeps the keys it had and can read from a locator which space and position it names, and none of the content",
         maximum_overshoot: "not applicable",
         bounds: &[],
         capabilities: &["locator"],
@@ -681,7 +692,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the compliant broker and gateway",
         failure_mode: "unknown and private identifiers receive distinguishable responses",
         component: "the uniform probe response",
-        conditions: &["identifiers are unguessable", "listing is explicit"],
+        conditions: &[basis::UNGUESSABLE, basis::LISTING_EXPLICIT],
         detector: "the probe test harness",
         procedure: "compare response class and body for unknown and private IDs",
         detection_latency: "on every lookup",
@@ -693,12 +704,12 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "effects",
         assurance: AssuranceLevel::EnforcedConditional,
-        statement: "No unconditional exactly-once claim. Evidence that an attempt happened survives broker restoration (§10.3, §19).",
+        statement: EFFECT_ASSURANCE,
         scope: "external effects and their attempt evidence",
         issuer: "the effect runner and independent evidence journal",
         failure_mode: "an effect is acknowledged without a durable attempt or is silently retried",
         component: "the journal-first effect protocol",
-        conditions: &["the independent evidence journal is reachable"],
+        conditions: &[basis::EVIDENCE_REACHABLE, basis::E2_CONTRACT],
         detector: "the reconciler and evidence journal",
         procedure: "replay attempt, outcome, and reconciliation records",
         detection_latency: "at append and restore",
@@ -715,7 +726,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the independent authority journal",
         failure_mode: "a committed revocation is lost or an uncommitted event is applied",
         component: "journal-first authority commit and replay",
-        conditions: &["the independent journal is durable"],
+        conditions: &[basis::JOURNAL_DURABLE],
         detector: "the restore driver and journal witnesses",
         procedure: "append, apply past applied_through, and compare witnessed heads",
         detection_latency: "at commit and restore",
@@ -732,7 +743,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the receipt issuer",
         failure_mode: "a receipt is interpreted as evidence of another issuer's observation",
         component: "rtk-proto receipt kind and issuer checks",
-        conditions: &["the signing key matches the issuer role"],
+        conditions: &[basis::ISSUER_ROLE],
         detector: "the receiving endpoint",
         procedure: "verify receipt signature, kind, subject, and issuer",
         detection_latency: "on receipt ingestion",
@@ -749,7 +760,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the policy and delivery budget evaluator",
         failure_mode: "an uncontrolled credential is presented as bounded",
         component: "the cost budget evaluator",
-        conditions: &["the credential is controlled by Ratatoskr"],
+        conditions: &[basis::CREDENTIAL_CONTROLLED],
         detector: "the policy evaluator",
         procedure: "classify credential control before applying a budget",
         detection_latency: "at policy admission",
@@ -760,19 +771,55 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     },
     CatalogEntry {
         id: "burn-and-expiry",
-        assurance: AssuranceLevel::Advisory,
-        statement: "Burn = compliant deletion, signed deletion claims, and cryptographic erasure conditional on all key copies destroyed. **Never** deletion provable against a hostile host. Managed-quote deletion converges for compliant endpoints that sync the burn feed, and is bounded by a staleness window otherwise (§8.5), within §3.9's bound.",
+        assurance: AssuranceLevel::Enforced,
+        statement: "Deletion is enforced within compliant software and advisory against hostile parties. The broker and endpoints retire ciphertext, plaintext, keys and queue entries. Managed quotes follow the burn feed within the freshness bound.",
         scope: "burn, expiry, and managed copies",
         issuer: "compliant endpoints and the burn feed",
         failure_mode: "a hostile host retains a copy despite a deletion claim",
         component: "burn feed synchronization and endpoint deletion",
-        conditions: &["endpoints sync within the configured freshness bound"],
+        conditions: &[basis::BURN_SYNCED],
         detector: "members and burn-feed checkpoints",
         procedure: "verify signed burn notices and endpoint state",
         detection_latency: "within the burn-sync bound",
         detection_does_not_cover: "host-held copies and unsynced endpoints",
         maximum_overshoot: "no bound",
         bounds: &[Param::BurnSyncMaxStaleness],
+        // Journal order and signatures do not establish deletion.
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "burn-receipts",
+        assurance: AssuranceLevel::Advisory,
+        statement: "Signed deletion claims are advisory. A receipt identifies who claimed to delete which copy and when. A valid chain cannot prove deletion.",
+        scope: "signed deletion receipts",
+        issuer: "the broker or recipient device",
+        failure_mode: "a signer claims deletion while retaining a copy",
+        component: "burn receipts",
+        conditions: &[],
+        detector: "members",
+        procedure: "check the signer, object and time on the receipt",
+        detection_latency: "when the receipt arrives",
+        detection_does_not_cover: "the truth of a signed deletion claim",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        capabilities: &[],
+    },
+    CatalogEntry {
+        id: "burn-key-erasure",
+        assurance: AssuranceLevel::EnforcedConditional,
+        statement: "Cryptographic erasure is enforced-conditional. Retained ciphertext becomes unreadable only once every recipient, archive, backup and custodian has destroyed every relevant key and the MLS epoch has advanced.",
+        scope: "ciphertext retained after a burn",
+        issuer: "each holder of a decryption key",
+        failure_mode: "a recipient or backup retains key material",
+        component: "message and epoch key deletion",
+        conditions: &[basis::KEYS_DESTROYED],
+        detector: "each endpoint for its own copies",
+        procedure: "check local erasure and MLS epoch advancement",
+        detection_latency: "after key destruction and epoch advancement",
+        detection_does_not_cover: "other devices and uncontrolled copies",
+        maximum_overshoot: "no bound",
+        bounds: &[],
+        // No registered capability attests destruction of all key copies.
         capabilities: &[],
     },
     CatalogEntry {
@@ -783,7 +830,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the disclosure ledger",
         failure_mode: "an external effect starts without an intent recorded first",
         component: "ledger-before-effect and disclosure-path registry",
-        conditions: &["the ledger journal is durable"],
+        conditions: &[basis::LEDGER_DURABLE],
         detector: "the ledger and reconciler",
         procedure: "replay intent, possible, outcome, and reconciliation states",
         detection_latency: "before the first byte and after restore",
@@ -800,7 +847,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "a conforming ceremony client",
         failure_mode: "an agent-driven confirmation is accepted as human consent",
         component: "the ceremony channel and signed rendered digest",
-        conditions: &["the confirmation channel is outside the agent's control"],
+        conditions: &[basis::CHANNEL_SEPARATE],
         detector: "the ceremony verifier",
         procedure: "verify proposal digest, wording, channel, and confirmation signature",
         detection_latency: "before the decision takes effect",
@@ -817,7 +864,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the endpoint dispatch gate",
         failure_mode: "a broker downgrade is hidden or a wake is mistaken for semantic dispatch",
         component: "wake grant and endpoint semantic-dispatch checks",
-        conditions: &["the endpoint validates the message before dispatch"],
+        conditions: &[basis::VALIDATED_FIRST],
         detector: "the endpoint",
         procedure: "compare requested, granted, and dispatched wake levels",
         detection_latency: "on every wake",
@@ -834,7 +881,7 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         issuer: "the protocol headers and operator statement",
         failure_mode: "metadata is mistaken for hidden content or anonymity",
         component: "header minimization and padding",
-        conditions: &["the host-visible list is followed"],
+        conditions: &[basis::HOST_KEEPS_LIST],
         detector: "members and monitoring clients",
         procedure: "compare emitted metadata with the HostVisibleMetadata registry",
         detection_latency: "on each protocol change",
@@ -844,13 +891,31 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         capabilities: &[],
     },
 ];
+/// The original burn question covers all three §8.1 guarantees.
+pub const BURN_GUARANTEES: [&str; 3] = ["burn-and-expiry", "burn-receipts", "burn-key-erasure"];
+
 pub fn catalog() -> impl Iterator<Item = &'static CatalogEntry> {
     GUARANTEES.iter()
+}
+/// The opacity a use of `class` has (§7.11). One secret can have uses of several classes, and
+/// what holds for one of them says nothing about another.
+pub fn secret_opacity(class: rtk_types::UseClass) -> &'static str {
+    use rtk_types::{MraClass, UseClass};
+    match class {
+        UseClass::Veiled => "secrets-opacity-veiled",
+        UseClass::Mediated(MraClass::Mra1) => "secrets-opacity-mediated-key-bound",
+        UseClass::Mediated(MraClass::Mra2) => "secrets-opacity-mediated-bearer-read-twin-gated",
+        UseClass::Mediated(MraClass::Mra3) => {
+            "secrets-opacity-mediated-bearer-write-or-twinless-read"
+        }
+        UseClass::Mediated(MraClass::Mra4) => "secrets-opacity-pass-through",
+        UseClass::Mediated(MraClass::Mra5) => "secrets-shared-basis",
+    }
 }
 pub fn lookup(id: &str) -> Option<&'static CatalogEntry> {
     catalog().find(|g| g.id == id)
 }
-fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
+pub(crate) fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
     match level {
         AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
             EvidenceRequirement::SecurityGuarantee
@@ -864,16 +929,12 @@ fn requirement(level: AssuranceLevel) -> EvidenceRequirement {
 
 fn condition_id(name: &str) -> ConditionId {
     match name {
-        "fresh KT head" => ConditionId::Parameter(Param::KtMaxStaleness),
-        "k independent witnesses" => ConditionId::Parameter(Param::KtWitnessK),
+        basis::KT_FRESH => ConditionId::Parameter(Param::KtMaxStaleness),
+        basis::KT_WITNESSED => ConditionId::Parameter(Param::KtWitnessK),
         ROLLBACK_ANCHOR => ConditionId::Parameter(Param::VQuorum),
-        "endpoints sync within the configured freshness bound" => {
-            ConditionId::Parameter(Param::BurnSyncMaxStaleness)
-        }
-        "the consent projection is fresh" => ConditionId::Parameter(Param::ConsentFreshness),
-        "the compared field meets its coverage bound" => {
-            ConditionId::Parameter(Param::TwinComparisonCoverage)
-        }
+        basis::BURN_SYNCED => ConditionId::Parameter(Param::BurnSyncMaxStaleness),
+        basis::CONSENT_FRESH => ConditionId::Parameter(Param::ConsentFreshness),
+        basis::COMPARED_COVERED => ConditionId::Parameter(Param::TwinComparisonCoverage),
         _ => ConditionId::Named(name.into()),
     }
 }
@@ -911,6 +972,7 @@ pub fn evaluate(
                     id: condition,
                     name: (*name).into(),
                     holds: Some(holds),
+                    basis: None,
                 }
             })
             .collect(),
@@ -1037,6 +1099,9 @@ pub fn evaluate(
 pub struct Observations {
     pub conditions: std::collections::BTreeMap<String, bool>,
     pub parameters: std::collections::BTreeMap<Param, bool>,
+    /// By condition, and `bound:⟨parameter⟩` for a bound: what the entry above rests on, or why
+    /// there is none.
+    pub bases: std::collections::BTreeMap<String, Basis>,
 }
 
 pub type ConditionStates = std::collections::BTreeMap<String, Option<bool>>;
@@ -1070,10 +1135,41 @@ impl GuaranteeView {
 }
 
 impl Observations {
+    pub fn observe(&mut self, condition: &str, holds: bool, basis: Basis) {
+        self.conditions.insert(condition.into(), holds);
+        self.bases.insert(condition.into(), basis);
+    }
+
+    pub fn observe_bound(&mut self, parameter: Param, holds: bool, basis: Basis) {
+        self.parameters.insert(parameter, holds);
+        self.bases.insert(format!("bound:{parameter}"), basis);
+    }
+
+    /// Say why `condition` has no value here. A value observed otherwise keeps its own basis.
+    pub fn unknown(&mut self, condition: &str, why: Basis) {
+        if !self.conditions.contains_key(condition) {
+            self.bases.insert(condition.into(), why);
+        }
+    }
+
+    /// As [`Self::unknown`], for a bound.
+    pub fn unknown_bound(&mut self, parameter: Param, why: Basis) {
+        if !self.parameters.contains_key(&parameter) {
+            self.bases.insert(format!("bound:{parameter}"), why);
+        }
+    }
+
+    fn basis(&self, name: &str) -> Basis {
+        self.bases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| basis::missing(name))
+    }
+
     /// The custodian checks both the independent verifier and hardware alternatives (§3.9).
     pub fn record_v_quorum(&mut self, holds: bool) {
         self.parameters.insert(Param::VQuorum, holds);
-        for condition in [ROLLBACK_ANCHOR, INDEPENDENT_QUORUM] {
+        for condition in VERIFIER_CONDITIONS {
             self.conditions.insert(condition.into(), holds);
         }
     }
@@ -1118,12 +1214,15 @@ impl Observations {
         let mut view = evaluate(id, &bounds, &unmet, manifest)?;
         for condition in &mut view.record.conditions {
             condition.holds = self.conditions.get(&condition.name).copied();
+            condition.basis = Some(self.basis(&condition.name));
         }
         // A measurement here and a property of all endpoints are distinct (e.g. burn sync).
         for &parameter in entry.bounds {
+            let name = format!("bound:{parameter}");
             view.record.conditions.push(Condition {
                 id: ConditionId::Parameter(parameter),
-                name: format!("bound:{parameter}"),
+                basis: Some(self.basis(&name)),
+                name,
                 holds: self.parameters.get(&parameter).copied(),
             });
         }

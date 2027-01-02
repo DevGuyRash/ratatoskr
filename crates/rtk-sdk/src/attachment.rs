@@ -1,19 +1,33 @@
 //! STREAM attachments and bounded ciphertext transfer (§7.9). Blob adapters authenticate the
 //! endpoint to the broker; they never receive an attachment key or plaintext.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind, seq_key};
-use crate::{Result, SdkError};
+use crate::store::Tx;
+use crate::{OutboxId, Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
-use rtk_proto::Attachment;
+use rtk_proto::{Attachment, Signed, files::SequencerKey};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
 /// Authenticated broker blob I/O, supplied by the transport assembler. Each successful put
 /// acknowledges durable ciphertext storage. Partial uploads contain no key and are reclaimable
-/// by the broker. A delete is requested only after a verified global burn.
+/// by the broker, which also removes a file by itself once its last use has ended.
 pub trait BlobTransport: Send + Sync {
+    /// The authority's publication, checked by the endpoint, even through a relay.
+    fn publication(
+        &self,
+        _space: SpaceId,
+    ) -> impl Future<Output = Result<Signed<SequencerKey>>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
+    fn put_cards(
+        &self,
+        _put: rtk_broker::blob::BlobPut,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     fn put(
         &self,
         space: SpaceId,
@@ -27,18 +41,22 @@ pub trait BlobTransport: Send + Sync {
         hash: [u8; 32],
         chunks: u32,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Fetch through this message's own live use. Adapters without a
+    /// protected submission channel cannot serve accepted files.
+    fn get_for(
+        &self,
+        _message: MessageRef,
+        _hash: [u8; 32],
+        _index: u32,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     fn get(
         &self,
         space: SpaceId,
         hash: [u8; 32],
         index: u32,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
-    fn delete(
-        &self,
-        space: SpaceId,
-        hash: [u8; 32],
-        message: MessageRef,
-    ) -> impl Future<Output = Result<()>> + Send;
 }
 /// Uploaded attachment ready for exactly one space. Its key cannot be logged or serialized;
 /// moving it into `Compose.attachments` puts the key only in the sealed message body.
@@ -46,7 +64,98 @@ pub struct PreparedAttachment {
     pub(crate) source: Option<MessageRef>,
     pub(crate) space: SpaceId,
     pub(crate) attachment: Attachment,
+    /// The ciphertext, while the server could not be reached for its upload (§5.1).
+    pub(crate) unsent: Option<Arc<Unsent>>,
 }
+
+/// The ciphertext of a file that is not uploaded yet.
+pub(crate) struct Unsent {
+    file: Mutex<std::fs::File>,
+    chunks: u32,
+}
+
+/// The number of chunks of each file a queued message still has to upload, by message and file.
+const UNSENT: &str = "file-unsent";
+/// Their ciphertext, by message, file and number. The key is only in the message.
+const UNSENT_CHUNK: &str = "file-unsent-chunk";
+
+fn unsent_key(id: OutboxId, hash: &[u8; 32]) -> Vec<u8> {
+    [id.0.as_slice(), hash].concat()
+}
+
+/// Keep `unsent` with the queued message `id`, which waits for its upload.
+pub(crate) fn keep_unsent(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    id: OutboxId,
+    hash: &[u8; 32],
+    unsent: &Unsent,
+) -> Result<()> {
+    let key = unsent_key(id, hash);
+    let mut file = unsent
+        .file
+        .lock()
+        .map_err(|_| SdkError::Invalid("attachment file"))?;
+    file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+    let mut bytes = vec![0; SEALED_CHUNK_SIZE];
+    for index in 0..unsent.chunks {
+        let count = fill(&mut *file, &mut bytes)?;
+        tx.put(
+            UNSENT_CHUNK,
+            &[key.as_slice(), &index.to_be_bytes()].concat(),
+            serde_bytes::Bytes::new(&bytes[..count]),
+        )?;
+    }
+    tx.put(UNSENT, &key, &unsent.chunks)?;
+    tx.put(
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, id),
+        &id,
+    )
+}
+
+/// Whether the queued message `id` still has files to upload.
+pub(crate) fn has_unsent(tx: &Tx<'_>, id: OutboxId) -> Result<bool> {
+    Ok(!tx.scan::<u32>(UNSENT, &id.0)?.is_empty())
+}
+
+/// Drop what the message `id` still had to upload. It was uploaded, or the message ended.
+pub(crate) fn forget_unsent(tx: &Tx<'_>, space: SpaceId, id: OutboxId) -> Result<()> {
+    if !has_unsent(tx, id)? {
+        return Ok(());
+    }
+    tx.delete_prefix(UNSENT, &id.0)?;
+    tx.delete_prefix(UNSENT_CHUNK, &id.0)?;
+    tx.delete(crate::derivation::COPY_RETRY, &id.0)?;
+    tx.delete(
+        crate::derivation::HELD_FILES,
+        &crate::derivation::held_files_key(space, id),
+    )
+}
+
+/// Whether `error` says that the server was not reached, and nothing about the file.
+pub(crate) fn unreachable(error: &SdkError) -> bool {
+    matches!(
+        error.outcome(),
+        Outcome::TargetUnavailable | Outcome::TimedOut | Outcome::OutcomeUnknown { .. }
+    )
+}
+
+/// A stored copy inherits its source's end (§7.9). It cannot replace that
+/// end with another, even when both would separately satisfy the floor.
+pub(crate) fn require_unset_end(attachment: &Attachment) -> Result<()> {
+    if attachment.expires_at.is_some() || attachment.expires_after.is_some() {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "cannot replace a file end",
+            outcome = Outcome::PolicyDenied
+        );
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(())
+}
+
 impl PreparedAttachment {
     /// The attachment of `source` as it is, for a copy inside the same space (§7.3).
     pub(crate) fn shared(source: MessageRef, attachment: &Attachment) -> Self {
@@ -54,6 +163,7 @@ impl PreparedAttachment {
             source: Some(source),
             space: source.space,
             attachment: Attachment {
+                expires_after: attachment.expires_after,
                 expires_at: attachment.expires_at,
                 name: attachment.name.clone(),
                 media_type: attachment.media_type.clone(),
@@ -65,25 +175,23 @@ impl PreparedAttachment {
                     ciphertext_hash: attachment.sealed.ciphertext_hash,
                 },
             },
+            unsent: None,
         })
     }
-    /// Require the owning broker to retire the ciphertext even if this device goes offline.
-    /// The endpoint also checks the sealed deadline, including on a cache hit (§7.9, §8.2).
-    pub async fn expire_at(mut self, at: Timestamp, broker: &crate::BrokerClient) -> Result<Self> {
-        if self.attachment.expires_at.is_some() {
+    /// The deadline goes only to members and the sequencer at submission.
+    pub fn expire_at(mut self, at: Timestamp) -> Result<Self> {
+        require_unset_end(&self.attachment)?;
+        self.attachment.expires_at = Some(at);
+        Ok(self)
+    }
+
+    /// Measure the file's own end from message acceptance.
+    pub fn expire_after(mut self, duration: rtk_types::DurationMs) -> Result<Self> {
+        require_unset_end(&self.attachment)?;
+        if duration == rtk_types::DurationMs::ZERO {
             return Err(Outcome::PolicyDenied.into());
         }
-        let _: rtk_broker::wire::Accepted = broker
-            .request(
-                &rtk_broker::blob::BlobExpire {
-                    space: self.space,
-                    blob: self.attachment.sealed.ciphertext_hash,
-                    until: at,
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await?;
-        self.attachment.expires_at = Some(at);
+        self.attachment.expires_after = Some(duration);
         Ok(self)
     }
 
@@ -156,6 +264,29 @@ fn unpad(mut plain: Zeroizing<Vec<u8>>, size: u64) -> Result<Zeroizing<Vec<u8>>>
     Ok(plain)
 }
 
+const KEY: &str = "file-sequencer-key";
+const REFRESH: &str = "refresh-file-key";
+
+pub(crate) fn stale(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.put(REFRESH, space.as_bytes(), &true)
+}
+
+pub(crate) fn sealing_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<SequencerKey>> {
+    if ctx.tx.exists(REFRESH, space.as_bytes())? {
+        return Ok(None);
+    }
+    let key: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
+    let current = crate::facts::sequencer_generation(ctx.tx, space)?;
+    let broker = rtk_proto::BrokerId::from_key(&crate::succession::retention_key(ctx, space)?);
+    Ok(key.filter(|k| {
+        k.space == space
+            && k.broker == broker
+            && current.is_none_or(|high| high <= k.generation)
+            && k.starts <= ctx.clock
+            && ctx.clock < k.expires
+    }))
+}
+
 const CACHE: &str = "attachment-ciphertext-cache";
 const VERIFIED: &str = "attachment-ciphertext-verified";
 const RANGE: &str = "attachment-range-progress";
@@ -176,103 +307,34 @@ pub(crate) fn check_deadline(
     retention: rtk_types::RetentionClass,
     at: Timestamp,
     sent: Timestamp,
+    hide_until_floor: bool,
 ) -> Result<()> {
     let class = rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at }]),
-        hide_until_floor: false,
+        hide_until_floor,
     };
     crate::space_management::check_send(record, &class)?;
-    rtk_retention::policy::check_attachment_floor(
-        retention.with_attachment_deadline(Some(at)),
-        sent,
-    )?;
+    rtk_retention::policy::check_attachment_floor(retention, sent, Some(at), hide_until_floor)?;
     Ok(())
 }
 
 const EXPIRY: &str = "attachment-expiry";
-pub(crate) const ERASED: &str = "attachment-erased";
-
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CopyOf {
-    Draft(crate::OutboxId),
-    History(MessageRef),
-}
-
-// One ordered wake-up per copy. Drafts move in the queue, so follow their stable ID.
-pub(crate) fn schedule(tx: &Tx<'_>, copy: CopyOf, body: &rtk_proto::SealedBody) -> Result<()> {
-    if let Some(at) = body
-        .attachments
-        .iter()
-        .filter(|a| !a.erased())
-        .filter_map(|a| a.expires_at)
-        .min()
-    {
-        let mut key = at.as_millis().to_be_bytes().to_vec();
-        key.extend_from_slice(&rtk_codec::to_vec(&copy)?);
-        tx.put(EXPIRY, &key, &(at, copy))?;
-    }
-    Ok(())
-}
-
+// A file end removes cached ciphertext and resumable transfer state.
+// Keep the exact authenticated body for §9.4 until the message burns.
 pub(crate) fn expire(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
-    while let Some((key, (at, copy))) = tx
-        .scan_after::<(Timestamp, CopyOf)>(EXPIRY, &[], None, 1)?
+    while let Some((key, (at, cache))) = tx
+        .scan_after::<(Timestamp, Vec<u8>)>(EXPIRY, &[], None, 1)?
         .pop()
     {
         if at > now {
             break;
         }
         tx.delete(EXPIRY, &key)?;
-        match copy {
-            CopyOf::History(message) => {
-                let key = seq_key(message.space, message.seq);
-                if let Some(bytes) = tx.get_secret(kind::MESSAGE, &key)? {
-                    let held = crate::receive::held(tx, message)?;
-                    if held.reference() == message {
-                        let bytes = erase(tx, copy, &bytes, now)?;
-                        tx.put_with_secret(kind::MESSAGE, &key, &held, Some(&bytes))?;
-                        tx.put(ERASED, &key, &())?;
-                    }
-                }
-            }
-            CopyOf::Draft(id) => {
-                if let Some(entry) = crate::outbox::load(tx, id)?
-                    && let Some(bytes) = crate::outbox::body(tx, &entry)?
-                {
-                    let bytes = erase(tx, copy, &bytes, now)?;
-                    tx.put_with_secret(
-                        kind::OUTBOX,
-                        &crate::outbox::entry_key(entry.space, entry.order),
-                        &entry,
-                        Some(&bytes),
-                    )?;
-                }
-            }
-        }
+        tx.delete_prefix(CACHE, &cache)?;
+        tx.delete(VERIFIED, &cache)?;
+        tx.delete(RANGE, &cache)?;
     }
     Ok(())
-}
-
-fn erase(tx: &Tx<'_>, copy: CopyOf, bytes: &[u8], now: Timestamp) -> Result<Zeroizing<Vec<u8>>> {
-    let mut body = crate::store::stored_body(bytes)?;
-    for (index, a) in body.attachments.iter_mut().enumerate() {
-        if a.expires_at.is_some_and(|at| at <= now) {
-            a.sealed.key = rtk_crypto::AttachmentKey::from_bytes([0; 32]);
-            if let CopyOf::History(message) = copy {
-                let key = cache_key(message, index)?;
-                tx.delete_prefix(CACHE, &key)?;
-                tx.delete(VERIFIED, &key)?;
-                tx.delete(RANGE, &key)?;
-            }
-        }
-    }
-    schedule(tx, copy, &body)?;
-    let (_, mut result) = body.to_plaintext(&[])?;
-    if result.len() > bytes.len() {
-        return Err(SdkError::Invalid("attachment redaction grew the body"));
-    }
-    result.resize(bytes.len(), 0);
-    Ok(result)
 }
 
 fn read_gate(
@@ -280,12 +342,18 @@ fn read_gate(
     message: MessageRef,
     deadline: Option<Timestamp>,
 ) -> Result<std::result::Result<(), Outcome>> {
+    crate::succession::retention_route(ctx.tx, message)?;
     if deadline.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
     let space = crate::space::load(ctx.tx, message.space)?;
     if !space.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(Err(Outcome::NotVisible));
+    }
+    // A bundle showed the text before this device had the burns that might end the file (§5.1).
+    let stale = crate::InboxState::Held(Outcome::OfflineStale);
+    if crate::dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| entry.state == stale) {
+        return Ok(Err(Outcome::OfflineStale));
     }
     crate::dispatch::retention_gate(ctx, message)
 }
@@ -296,7 +364,7 @@ pub(crate) fn copy_source(
     index: usize,
     destination: SpaceId,
     max_bytes: u64,
-) -> Result<std::result::Result<(Attachment, bool), Outcome>> {
+) -> Result<std::result::Result<Attachment, Outcome>> {
     if source.space != destination {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -304,7 +372,7 @@ pub(crate) fn copy_source(
         Ok(original) => original,
         Err(outcome) => return Ok(Err(outcome)),
     };
-    if original.expires_at.is_some() {
+    if once {
         return Ok(Err(Outcome::PolicyDenied));
     }
     if original.size > max_bytes {
@@ -315,7 +383,7 @@ pub(crate) fn copy_source(
     let held = crate::receive::held(ctx.tx, source)?;
     let body = crate::receive::held_body(ctx.tx, &held)?;
     crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
-    Ok(Ok((original, once)))
+    Ok(Ok(original))
 }
 
 fn attachment(
@@ -333,8 +401,10 @@ fn attachment(
     if index >= body.attachments.len() {
         return Err(Outcome::NotFound.into());
     }
-    let selected = body.attachments.swap_remove(index);
-    if selected.erased() || selected.expires_at.is_some_and(|at| at <= ctx.clock) {
+    let mut selected = body.attachments.swap_remove(index);
+    selected.expires_at = selected.deadline(held.annotation.statement.delivered_at);
+    selected.expires_after = None;
+    if selected.expires_at.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
     Ok(Ok((
@@ -368,7 +438,7 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::Malformed))?;
         let key = cache_key(message, index)?;
         let range_key = key.clone();
-        let selected = self
+        let (selected, once) = self
             .run_changed(move |ctx| {
                 let (attachment, once) = match attachment(ctx, message, index)? {
                     Ok(attachment) => attachment,
@@ -377,38 +447,7 @@ impl Endpoint {
                 if end > attachment.size {
                     return Err(Outcome::NotFound.into());
                 }
-                if once && length != 0 {
-                    let (next, ordinal) = ctx
-                        .tx
-                        .get::<(u64, u32)>(RANGE, &range_key)?
-                        .unwrap_or((0, 0));
-                    if next != offset {
-                        return Ok(Err(Outcome::PolicyDenied));
-                    }
-                    let base = u64::try_from(index)
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
-                        .checked_add(1)
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                    let part = if ordinal == 0 {
-                        base
-                    } else {
-                        (base << 32) | u64::from(ordinal)
-                    };
-                    if let Err(outcome) = crate::dispatch::component(ctx, message, part)? {
-                        return Ok(Err(outcome));
-                    }
-                    ctx.tx.put(
-                        RANGE,
-                        &range_key,
-                        &(
-                            end,
-                            ordinal
-                                .checked_add(1)
-                                .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                        ),
-                    )?;
-                }
-                Ok(Ok(attachment))
+                Ok(Ok((attachment, once)))
             })
             .await?
             .map_err(SdkError::Outcome)?;
@@ -418,10 +457,11 @@ impl Endpoint {
             return Ok((Zeroizing::new(Vec::new()), total));
         }
         let marker = key.clone();
-        let cached = self
-            .run(move |ctx| ctx.tx.get::<[u8; 32]>(VERIFIED, &marker))
-            .await?
-            == Some(selected.sealed.ciphertext_hash);
+        let cached = !once
+            && self
+                .run(move |ctx| ctx.tx.get::<[u8; 32]>(VERIFIED, &marker))
+                .await?
+                == Some(selected.sealed.ciphertext_hash);
         let count = selected.size.max(1).div_ceil(CHUNK_SIZE as u64);
         if !cached {
             let mut hash = rtk_crypto::Sha256Stream::new();
@@ -429,7 +469,7 @@ impl Endpoint {
                 let index =
                     u32::try_from(chunk).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
                 let bytes = blobs
-                    .get(message.space, selected.sealed.ciphertext_hash, index)
+                    .get_for(message, selected.sealed.ciphertext_hash, index)
                     .await?;
                 let fits = if chunk + 1 == count {
                     last_chunk_fits(selected.size, bytes.len())
@@ -484,7 +524,9 @@ impl Endpoint {
             // marker: a chunk that is missing is a fault of this endpoint's storage.
             let bytes: Vec<u8> = self
                 .run(move |ctx| {
-                    if deadline.is_some_and(|at| at <= ctx.clock) {
+                    if let Some(at) = deadline
+                        && at <= ctx.clock
+                    {
                         return Ok(Err(Outcome::TargetBurned));
                     }
                     Ok(Ok(ctx.tx.require(CACHE, &chunk_key, "attachment chunk")?))
@@ -509,9 +551,45 @@ impl Endpoint {
                     .ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?,
             );
         }
-        self.run_changed(move |ctx| read_gate(ctx, message, deadline))
-            .await?
-            .map_err(SdkError::Outcome)?;
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = read_gate(ctx, message, deadline)? {
+                return Ok(Err(outcome));
+            }
+            if once {
+                let (next, ordinal) = ctx
+                    .tx
+                    .get::<(u64, u32)>(RANGE, &range_key)?
+                    .unwrap_or((0, 0));
+                if next != offset {
+                    return Ok(Err(Outcome::PolicyDenied));
+                }
+                let base = u64::try_from(index)
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                let part = if ordinal == 0 {
+                    base
+                } else {
+                    (base << 32) | u64::from(ordinal)
+                };
+                if let Err(outcome) = crate::dispatch::component(ctx, message, part)? {
+                    return Ok(Err(outcome));
+                }
+                ctx.tx.put(
+                    RANGE,
+                    &range_key,
+                    &(
+                        end,
+                        ordinal
+                            .checked_add(1)
+                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                    ),
+                )?;
+            }
+            Ok(Ok(()))
+        })
+        .await?
+        .map_err(SdkError::Outcome)?;
         Ok((plain, total))
     }
     /// Encrypt a reader using a fresh per-attachment STREAM key. Only two plaintext chunks
@@ -520,12 +598,131 @@ impl Endpoint {
     pub async fn prepare_attachment<R: Read + Send + 'static, B: BlobTransport>(
         &self,
         space: SpaceId,
-        mut reader: R,
+        reader: R,
         name: String,
         media_type: String,
         max_bytes: u64,
         blobs: &B,
     ) -> Result<PreparedAttachment> {
+        self.prepare_upload(space, reader, name, media_type, max_bytes, blobs, None)
+            .await
+    }
+
+    /// The same, but a server that cannot be reached holds nothing up: the ciphertext then stays
+    /// on this device with the message it is sent in, and that message goes out after
+    /// [`upload_unsent_files`](crate::BrokerClient::upload_unsent_files) (§5.1). `blobs` is `None`
+    /// where no server is connected.
+    pub async fn prepare_or_queue_attachment<R: Read + Send + 'static, B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: Option<&B>,
+    ) -> Result<PreparedAttachment> {
+        let (file, attachment, chunks) = self
+            .seal_file(space, reader, name, media_type, max_bytes)
+            .await?;
+        let mut unsent = None;
+        let uploaded = match blobs {
+            Some(blobs) => {
+                let sent = file.try_clone().map_err(io_error)?;
+                let hash = attachment.sealed.ciphertext_hash;
+                self.upload(space, hash, sent, chunks, blobs, None).await
+            }
+            None => Err(Outcome::TargetUnavailable.into()),
+        };
+        match uploaded {
+            Err(error) if unreachable(&error) => {
+                unsent = Some(Arc::new(Unsent {
+                    file: Mutex::new(file),
+                    chunks,
+                }));
+            }
+            uploaded => uploaded?,
+        }
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+            unsent,
+        })
+    }
+
+    /// Upload the files the queued message `id` still waits with, and let it go.
+    pub(crate) async fn upload_unsent<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        id: OutboxId,
+        blobs: &B,
+    ) -> Result<()> {
+        let files = self
+            .run(move |ctx| ctx.tx.scan::<u32>(UNSENT, &id.0))
+            .await?;
+        for (key, chunks) in files {
+            let hash: [u8; 32] = crate::store::exact(&key[id.0.len()..], "unsent file")?;
+            for index in 0..chunks {
+                let place = [key.as_slice(), &index.to_be_bytes()].concat();
+                let chunk = self
+                    .run(move |ctx| ctx.tx.get::<serde_bytes::ByteBuf>(UNSENT_CHUNK, &place))
+                    .await?;
+                // The message ended meanwhile, and its files with it.
+                let Some(chunk) = chunk else {
+                    return Ok(());
+                };
+                blobs.put(space, hash, index, chunk.into_vec()).await?;
+            }
+            blobs.seal(space, hash, chunks).await?;
+        }
+        self.refresh_file_key(space, blobs).await?;
+        self.run_changed(move |ctx| {
+            crate::outbox::uploaded(ctx, space, id)?;
+            forget_unsent(ctx.tx, space, id)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_upload<R: Read + Send + 'static, B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: &B,
+        cards: Option<rtk_broker::blob::CardPackage>,
+    ) -> Result<PreparedAttachment> {
+        let (file, attachment, chunks) = self
+            .seal_file(space, reader, name, media_type, max_bytes)
+            .await?;
+        self.upload(
+            space,
+            attachment.sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+            cards,
+        )
+        .await?;
+        Ok(PreparedAttachment {
+            space,
+            attachment,
+            source: None,
+            unsent: None,
+        })
+    }
+
+    /// Encrypt a file under a key of its own. Its ciphertext stands at its start.
+    async fn seal_file<R: Read + Send + 'static>(
+        &self,
+        space: SpaceId,
+        mut reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+    ) -> Result<(std::fs::File, Attachment, u32)> {
         validate_metadata(&name, &media_type)?;
         let (sealer, buckets) = self
             .run(move |ctx| {
@@ -537,8 +734,7 @@ impl Endpoint {
                 ))
             })
             .await?;
-        let (file, attachment, chunks) = self
-            .pool
+        self.pool
             .submit(move || -> Result<_> {
                 let mut sealer = sealer;
                 let mut file = tempfile::tempfile().map_err(io_error)?;
@@ -560,6 +756,7 @@ impl Endpoint {
                         return Ok((
                             file,
                             Attachment {
+                                expires_after: None,
                                 expires_at: None,
                                 sealed,
                                 size,
@@ -586,20 +783,45 @@ impl Endpoint {
                         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
                 }
             })?
-            .await??;
-        self.upload(
-            space,
-            attachment.sealed.ciphertext_hash,
-            file,
-            chunks,
-            blobs,
-        )
-        .await?;
-        Ok(PreparedAttachment {
-            space,
-            attachment,
-            source: None,
+            .await?
+    }
+
+    /// Refresh the key used for live submissions and outgoing bundles.
+    pub async fn refresh_file_key<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        blobs: &B,
+    ) -> Result<()> {
+        let signed = blobs.publication(space).await?;
+        self.install_file_key(space, signed).await
+    }
+
+    pub(crate) async fn install_file_key(
+        &self,
+        space: SpaceId,
+        signed: Signed<SequencerKey>,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let last: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
+            let generation = signed.statement.generation;
+            if crate::facts::sequencer_generation(ctx.tx, space)?
+                .is_some_and(|high| high > generation)
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let key = SequencerKey::verify_for_sealing(
+                &signed,
+                // Files of a retired log stay with whoever keeps that log (§18.4).
+                &crate::succession::retention_key(ctx, space)?,
+                space,
+                generation,
+                last.as_ref(),
+                ctx.clock,
+            )?;
+            ctx.tx.delete(REFRESH, space.as_bytes())?;
+            ctx.tx.put(KEY, space.as_bytes(), &key)
         })
+        .await
     }
 
     async fn upload<B: BlobTransport>(
@@ -609,6 +831,7 @@ impl Endpoint {
         mut file: std::fs::File,
         chunks: u32,
         blobs: &B,
+        cards: Option<rtk_broker::blob::CardPackage>,
     ) -> Result<()> {
         for index in 0..chunks {
             let (returned, bytes) = self
@@ -621,9 +844,24 @@ impl Endpoint {
                 })?
                 .await??;
             file = returned;
-            blobs.put(space, hash, index, bytes).await?;
+            if let Some(cards) = &cards {
+                blobs
+                    .put_cards(rtk_broker::blob::BlobPut {
+                        space,
+                        blob: hash,
+                        index,
+                        chunk: bytes,
+                        cards: Some(cards.clone()),
+                    })
+                    .await?;
+            } else {
+                blobs.put(space, hash, index, bytes).await?;
+            }
         }
         blobs.seal(space, hash, chunks).await?;
+        if cards.is_none() {
+            self.refresh_file_key(space, blobs).await?;
+        }
         Ok(())
     }
 
@@ -645,34 +883,22 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<PreparedAttachment> {
         validate_metadata(&name, &media_type)?;
-        let (original, once, sealer, buckets) = self
+        let (original, sealer, buckets) = self
             .run_changed(move |ctx| {
-                let (original, once) =
-                    match copy_source(ctx, source, index, destination, max_bytes)? {
-                        Ok(original) => original,
-                        Err(outcome) => return Ok(Err(outcome)),
-                    };
+                let original = match copy_source(ctx, source, index, destination, max_bytes)? {
+                    Ok(original) => original,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
                 let record = crate::space::load(ctx.tx, destination)?;
                 crate::space::require_sendable(&record)?;
                 Ok(Ok((
                     original,
-                    once,
                     AttachmentSealer::new(&mut *ctx.rng),
                     record.policy.padding().to_vec(),
                 )))
             })
             .await?
             .map_err(SdkError::Outcome)?;
-        if once {
-            self.dispatch_part(
-                source,
-                u64::try_from(index)
-                    .ok()
-                    .and_then(|index| index.checked_add(1))
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-            )
-            .await?;
-        }
         let hash = original.sealed.ciphertext_hash;
         let size = original.size;
         let chunks = u32::try_from(size.max(1).div_ceil(CHUNK_SIZE as u64))
@@ -685,7 +911,7 @@ impl Endpoint {
             .await??;
         let mut sealed = None;
         for chunk in 0..chunks {
-            let ciphertext = blobs.get(source.space, hash, chunk).await?;
+            let ciphertext = blobs.get_for(source, hash, chunk).await?;
             let last = chunk + 1 == chunks;
             let fits = if last {
                 last_chunk_fits(size, ciphertext.len())
@@ -729,16 +955,26 @@ impl Endpoint {
         let sealed = sealed.ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?;
         // The source authenticated completely; it must still be readable before the copy is
         // uploaded where other members can fetch it.
-        self.run_changed(move |ctx| read_gate(ctx, source, None))
+        let deadline = original.expires_at;
+        self.run_changed(move |ctx| read_gate(ctx, source, deadline))
             .await?
             .map_err(SdkError::Outcome)?;
-        self.upload(destination, sealed.ciphertext_hash, file, chunks, blobs)
-            .await?;
+        self.upload(
+            destination,
+            sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+            None,
+        )
+        .await?;
         Ok(PreparedAttachment {
             source: Some(source),
             space: destination,
+            unsent: None,
             attachment: Attachment {
-                expires_at: None,
+                expires_after: None,
+                expires_at: deadline,
                 sealed,
                 size,
                 name,
@@ -749,7 +985,8 @@ impl Endpoint {
 
     /// Retrieve and authenticate an attachment. No plaintext is returned until the final
     /// STREAM flag, index sequence and complete ciphertext hash have all verified. A
-    /// per-principal message consumes its dispatch attempt before any download begins.
+    /// per-principal message needs a recorded broker claim before transfer. Mark the
+    /// part presented only after authentication so interrupted transfers can resume.
     pub async fn read_attachment<B: BlobTransport>(
         &self,
         message: MessageRef,
@@ -770,17 +1007,23 @@ impl Endpoint {
             })
             .await?
             .map_err(SdkError::Outcome)?;
-        if once {
-            self.dispatch_part(message, (index as u64).saturating_add(1))
-                .await?;
-        }
         let plaintext = self
-            .fetch_sealed(message.space, &attachment.sealed, attachment.size, blobs)
+            .fetch_sealed(
+                message.space,
+                Some(message),
+                &attachment.sealed,
+                attachment.size,
+                blobs,
+            )
             .await?;
         let visible = self
             .run_changed(move |ctx| read_gate(ctx, message, attachment.expires_at))
             .await?;
         visible.map_err(SdkError::Outcome)?;
+        if once {
+            self.dispatch_part(message, (index as u64).saturating_add(1))
+                .await?;
+        }
         Ok(plaintext)
     }
 
@@ -788,6 +1031,7 @@ impl Endpoint {
     pub(crate) async fn fetch_sealed<B: BlobTransport>(
         &self,
         space: SpaceId,
+        message: Option<MessageRef>,
         sealed: &rtk_crypto::SealedAttachment,
         size: u64,
         blobs: &B,
@@ -796,13 +1040,15 @@ impl Endpoint {
         let mut opener = AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
         let mut plaintext = Zeroizing::new(Vec::new());
         for index in 0..count {
-            let bytes = blobs
-                .get(
-                    space,
-                    sealed.ciphertext_hash,
-                    u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                )
-                .await?;
+            let chunk = u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let bytes = match message {
+                Some(message) => {
+                    blobs
+                        .get_for(message, sealed.ciphertext_hash, chunk)
+                        .await?
+                }
+                None => blobs.get(space, sealed.ciphertext_hash, chunk).await?,
+            };
             if bytes.len() > SEALED_CHUNK_SIZE {
                 return Err(Outcome::Malformed.into());
             }
@@ -829,103 +1075,53 @@ impl Endpoint {
         }
         Ok(plaintext)
     }
-
-    /// Delete at the broker what global burns left there: the attachments of burned messages
-    /// (§8.1, §8.5). A driver calls this for as long as it has a session. Local-copy burns never
-    /// delete another recipient's ciphertext, and an attachment that another message here still
-    /// has stays until that one burns too. The broker lets the device that uploaded an attachment
-    /// delete it, and members with `burn`; for anybody else there is nothing to do. What fails for
-    /// another reason stays queued.
-    pub async fn flush_blob_deletions<B: BlobTransport>(
-        &self,
-        blobs: &B,
-        limit: usize,
-    ) -> Result<usize> {
-        let pending = self
-            .run(move |ctx| {
-                ctx.tx
-                    .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], None, limit.min(128))
-            })
-            .await?;
-        let mut count = 0;
-        for (key, (message, hash)) in pending {
-            let shared = self
-                .run(move |ctx| {
-                    Ok(ctx
-                        .tx
-                        .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
-                        .iter()
-                        .any(|(_, (_, hashes))| hashes.contains(&hash)))
-                })
-                .await?;
-            if !shared {
-                match blobs.delete(message.space, hash, message).await {
-                    Ok(()) => count += 1,
-                    Err(error)
-                        if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            self.run(move |ctx| ctx.tx.delete(DELETE, &key)).await?;
-        }
-        Ok(count)
-    }
 }
 
-const REFS: &str = "attachment-refs";
-const DELETE: &str = "attachment-delete";
+pub(crate) fn deletion_due(ctx: &Ctx<'_>, key: &[u8]) -> Result<bool> {
+    Ok(ctx
+        .tx
+        .get::<(Timestamp, u64)>(DELETE_RETRY, key)?
+        .is_none_or(|(until, _)| until <= ctx.now))
+}
+
+pub(crate) fn defer_deletion(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    let seconds = ctx
+        .tx
+        .get::<(Timestamp, u64)>(DELETE_RETRY, key)?
+        .map_or(4, |(_, previous)| previous.saturating_mul(2).min(3600));
+    let until = ctx
+        .now
+        .saturating_add(rtk_types::DurationMs::from_secs(seconds));
+    ctx.tx.put(DELETE_RETRY, key, &(until, seconds))
+}
+
+pub(crate) fn clear_deletion_retry(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
+    ctx.tx.delete(DELETE_RETRY, key)
+}
+
+const DELETE_RETRY: &str = "attachment-delete-retry";
 pub(crate) fn record(
     ctx: &Ctx<'_>,
     message: MessageRef,
     body: &rtk_proto::SealedBody,
 ) -> Result<()> {
     let tx = ctx.tx;
-    // A prepared draft can lose its local key while its immutable ciphertext awaits
-    // acceptance. Its history copy is already redacted when it gets a sequence number.
-    if body.attachments.iter().any(|a| a.erased()) {
-        tx.put(ERASED, &seq_key(message.space, message.seq), &())?;
+    if body.attachments.is_empty() {
+        return Ok(());
     }
-    schedule(tx, CopyOf::History(message), body)?;
-    // Late arrivals must lose the key in the transaction that receives them.
-    if body
-        .attachments
-        .iter()
-        .any(|a| a.expires_at.is_some_and(|at| at <= ctx.clock))
-    {
-        expire(tx, ctx.clock)?;
-    }
-    // A message shared again carries its original's attachments, which burn with the original.
-    let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
-        if value.source == rtk_delivery::RESHARE_SOURCE);
-    if !body.attachments.is_empty() && !shared {
-        let hashes: Vec<_> = body
-            .attachments
-            .iter()
-            .map(|a| a.sealed.ciphertext_hash)
-            .collect();
-        tx.put(
-            REFS,
-            &crate::store::seq_key(message.space, message.seq),
-            &(message, hashes),
-        )?;
-    }
-    Ok(())
-}
-pub(crate) fn global_burn(
-    tx: &crate::store::Tx<'_>,
-    space: SpaceId,
-    seq: rtk_types::Seq,
-) -> Result<()> {
-    let key = crate::store::seq_key(space, seq);
-    if let Some((message, hashes)) = tx.get::<(MessageRef, Vec<[u8; 32]>)>(REFS, &key)? {
-        for hash in hashes {
-            let mut deletion = space.as_bytes().to_vec();
-            deletion.extend_from_slice(&hash);
-            tx.put(DELETE, &deletion, &(message, hash))?;
+    let accepted = crate::receive::held(tx, message)?
+        .annotation
+        .statement
+        .delivered_at;
+    for (index, file) in body.attachments.iter().enumerate() {
+        if let Some(at) = file.deadline(accepted) {
+            let cache = cache_key(message, index)?;
+            let mut key = at.as_millis().to_be_bytes().to_vec();
+            key.extend_from_slice(&cache);
+            tx.put(EXPIRY, &key, &(at, cache))?;
         }
-        tx.delete(REFS, &key)?;
     }
+    expire(tx, ctx.clock)?;
     Ok(())
 }
 
@@ -935,6 +1131,7 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
         source: value.source,
         space: value.space,
         attachment: Attachment {
+            expires_after: a.expires_after,
             expires_at: a.expires_at,
             name: a.name.clone(),
             media_type: a.media_type.clone(),
@@ -944,10 +1141,86 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
                 ciphertext_hash: a.sealed.ciphertext_hash,
             },
         },
+        unsent: value.unsent.clone(),
+    }
+}
+
+impl crate::BrokerClient {
+    /// Upload the files that queued messages kept on this device while the server could not be
+    /// reached, and send those messages (§5.1).
+    pub async fn upload_unsent_files(&self) -> Result<()> {
+        let scope = self.successor_space;
+        let spaces = self
+            .endpoint
+            .run(move |ctx| {
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                let mut spaces = std::collections::BTreeSet::new();
+                for (key, id) in ctx
+                    .tx
+                    .scan::<OutboxId>(crate::derivation::HELD_FILES, &[])?
+                {
+                    let space = &key[..key.len().saturating_sub(id.0.len())];
+                    let space = SpaceId::from_bytes(crate::store::exact(space, "held files")?);
+                    if route.serves(space) && has_unsent(ctx.tx, id)? {
+                        spaces.insert(space);
+                    }
+                }
+                Ok(spaces)
+            })
+            .await?;
+        let mut failure = None;
+        for space in spaces {
+            let done = self
+                .endpoint
+                .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, self)
+                .await;
+            self.flush();
+            failure = failure.or(done.err());
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn ask_chunk(
+        &self,
+        message: MessageRef,
+        hash: [u8; 32],
+        index: u32,
+    ) -> Result<rtk_broker::blob::BlobChunk> {
+        let space = message.space;
+        let request = self
+            .endpoint
+            .run(move |ctx| {
+                let key = sealing_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+                rtk_broker::sequencer_key::FileRead::seal(
+                    key,
+                    ctx.inner.device,
+                    message,
+                    rtk_broker::blob::BlobGet {
+                        space,
+                        blob: hash,
+                        index,
+                    },
+                )
+                .map_err(|e| SdkError::Outcome(e.outcome()))
+            })
+            .await?;
+        self.request(&request, std::time::Duration::from_secs(10))
+            .await
     }
 }
 
 impl BlobTransport for crate::BrokerClient {
+    async fn publication(&self, space: SpaceId) -> Result<Signed<SequencerKey>> {
+        let reply: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::sequencer_key::KeyRequest { space },
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(
+            &reply.data.ok_or(Outcome::PolicyInputStale)?,
+        )?)
+    }
     async fn seal(
         &self,
         space: rtk_types::SpaceId,
@@ -965,6 +1238,11 @@ impl BlobTransport for crate::BrokerClient {
         .await
         .map(|_: rtk_broker::wire::Accepted| ())
     }
+    async fn put_cards(&self, put: rtk_broker::blob::BlobPut) -> Result<()> {
+        self.request(&put, std::time::Duration::from_secs(10))
+            .await
+            .map(|_: rtk_broker::wire::Accepted| ())
+    }
     async fn put(
         &self,
         space: rtk_types::SpaceId,
@@ -974,6 +1252,7 @@ impl BlobTransport for crate::BrokerClient {
     ) -> crate::Result<()> {
         self.request(
             &rtk_broker::blob::BlobPut {
+                cards: None,
                 space,
                 blob: hash,
                 index,
@@ -983,6 +1262,53 @@ impl BlobTransport for crate::BrokerClient {
         )
         .await
         .map(|_: rtk_broker::wire::Accepted| ())
+    }
+
+    async fn get_for(&self, message: MessageRef, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
+        let space = message.space;
+        // Text and files are one view, and opening a file first starts it too (§8.4).
+        // A range starts by authenticating the whole ciphertext. Recheck the
+        // existing attempt then, so an overtaken reader can start over later.
+        if index == 0 || self.endpoint.needs_file_claim(message).await? {
+            self.claim_view(message).await?;
+        }
+        let held = self
+            .endpoint
+            .run(move |ctx| sealing_key(ctx, space))
+            .await?;
+        if held.is_none() {
+            self.endpoint.refresh_file_key(space, self).await?;
+        }
+        let mut answer = self.ask_chunk(message, hash, index).await;
+        // The server answers a request under a key from before its restart like one for a file it
+        // does not have. One under its current key decides.
+        if held.is_some()
+            && matches!(&answer, Err(error) if error.outcome() == Outcome::NotFound)
+            && self.endpoint.refresh_file_key(space, self).await.is_ok()
+            && self
+                .endpoint
+                .run(move |ctx| sealing_key(ctx, space))
+                .await?
+                != held
+        {
+            answer = self.ask_chunk(message, hash, index).await;
+        }
+        let chunk = match answer {
+            Err(error)
+                if error.outcome() == Outcome::NotFound
+                    && self.endpoint.lost_files(space).await?.is_some() =>
+            {
+                return Err(SdkError::RecoveryStep {
+                    outcome: Outcome::NotFound,
+                    reason: "This conversation moved to a new server, and not all of its files came along. This one may be lost. Ask whoever shared it to share it again.",
+                });
+            }
+            answer => answer?,
+        };
+        if chunk.blob != hash || chunk.index != index {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Ok(chunk.chunk)
     }
 
     async fn get(
@@ -1001,19 +1327,5 @@ impl BlobTransport for crate::BrokerClient {
         )
         .await
         .map(|chunk: rtk_broker::blob::BlobChunk| chunk.chunk)
-    }
-
-    async fn delete(
-        &self,
-        space: rtk_types::SpaceId,
-        hash: [u8; 32],
-        _message: rtk_types::MessageRef,
-    ) -> crate::Result<()> {
-        self.request(
-            &rtk_broker::blob::BlobDelete { space, blob: hash },
-            std::time::Duration::from_secs(10),
-        )
-        .await
-        .map(|_: rtk_broker::wire::Accepted| ())
     }
 }

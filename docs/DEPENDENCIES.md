@@ -38,6 +38,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Versions and licenses.** A probe crate depending on every entry, with the features declared in the root `Cargo.toml`, was resolved on 2026-10-06 and checked with `cargo deny check licenses bans sources` under this repository's `deny.toml`; all three passed for the whole tree (596 crates). The license shown is the crate's SPDX expression; `cargo-deny` accepted each one under §22.1 (dual-licensed crates pass on an allowed alternative). Re-verify at integration: §22.6 says none of these is a settled fact.
 - **Crates beneath it** counts the distinct crates reachable through normal and build edges on `x86_64-unknown-linux-gnu` in that unified graph. It is the "publisher count" input of §22.2, not a risk metric, and it is inflated where other entries enable extra features of shared crates.
 - **`unsafe` sites** counts `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait` and `unsafe extern` in the crate's own `src/` at that version. It is an indicator for review, not an audit.
+- **The packages beneath these** have no section, because nobody here chose them. `cargo xtask inventory` measures every one of them and names each resolved version’s normal and build dependents, unified features, license, repository and authors, Rust lines and `unsafe` sites under `src/`, and whether it has native code, a build script or a macro. For review, follow the versioned dependents to their [first-party consumers](COMPONENTS.md) and assume exposure to all the inputs and privileges of those consumers until the call sites narrow it. Build scripts and procedural macros have the builder’s privileges. Count distinct upstream packages as a proxy for publishing exposure. Authors listed in a manifest do not establish who can publish. Treat maintenance and response times as unknown wherever no assessment is recorded. Each release publishes the result as `inventory.json`. A new one also needs an entry in `xtask/supply-chain`, so it can't enter unseen.
 - **Maintenance and ownership** are assessments of the upstream project as of these versions; no §22.4 vetting record exists yet for any security component, so none is "vetted".
 
 ## Policy notes
@@ -88,7 +89,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 ### `serde_bytes`
 
 - **Version · license:** 0.11.19 · `MIT OR Apache-2.0`
-- **Why:** `rtk-proto`'s wire types mark their byte blobs (ciphertexts, tokens, frame bodies, bundle items) `#[serde(with = "serde_bytes")]`, so RCE reads each as one length-prefixed byte string instead of visiting it byte by byte, and the decoder's element-count limit bounds real sequences (a bundle's item list) rather than blob lengths; `rtk-codec`'s tests prove the encoding is the same as a plain `Vec<u8>`.
+- **Why:** `rtk-proto`'s wire types mark their byte blobs (ciphertexts, tokens, frame bodies, bundle items) `#[serde(with = "serde_bytes")]`, so RCE reads each as one length-prefixed byte string instead of visiting it byte by byte, and the decoder's element-count limit bounds real sequences (a bundle's item list) rather than blob lengths; `rtk-codec`'s tests prove the encoding is the same as a plain `Vec<u8>`. The calls IPC uses this for bounded I420 playback planes.
 - **Alternatives considered:** a hand-written byte-buffer newtype with its own `Serialize`/`Deserialize` in `rtk-proto` (the same few lines `serde_bytes` already provides, kept by the serde project).
 - **Attack surface:** privileged position — it deserializes byte strings out of untrusted frames, but the length checks and size limits are first-party `rtk-codec`'s; unsafe/native — 5 `unsafe` sites, no build script; reachable code — byte-string serialize/deserialize helpers; publishers — `serde` beneath it, dtolnay; maintenance — active; ownership — serde-rs project.
 - **Features:** `default-features = false`; `std` (the `Vec<u8>` and `ByteBuf` implementations).
@@ -214,7 +215,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `sha2`
 
-- **Version · license:** 0.11.0 · `MIT OR Apache-2.0`
+- **Version · license:** 0.11.3 · `MIT OR Apache-2.0`
 - **Why:** SHA-256 for hashes, hash chains and `effect_id` (§10.3), `rtk-net`'s SPKI and OHTTP configuration hashes, and `rtk-broker`'s streaming check that an attachment's stored chunks hash to its name (§7.9).
 - **Alternatives considered:** `ring::digest` (second crypto library); `aws-lc-rs` digest (native code for a pure-Rust-available primitive).
 - **Attack surface:** privileged position — hashes untrusted input; unsafe/native — 53 `unsafe` sites (CPU-feature-dispatched assembly-like intrinsics); reachable code — compression function; publishers — 20 crates beneath it; maintenance — active; ownership — RustCrypto organization.
@@ -222,15 +223,15 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ### `argon2`
 
-- **Version · license:** 0.5.3 · `MIT OR Apache-2.0`
+- **Version · license:** 0.6.0 · `MIT OR Apache-2.0`
 - **Why:** Argon2id for passphrase wraps within the §3.9 bounds (default 256 MiB, 3 passes; at least 64 MiB and 3 passes) and the key-file KeyStore (SP-3).
 - **Alternatives considered:** `rust-argon2` (less maintained); scrypt/bcrypt (bcrypt is excluded by SP-3).
-- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 2 `unsafe` sites; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `rand` are unused.
+- **Attack surface:** privileged position — derives keys from passphrases, with parameters read from wrapped key files that callers must bound to §3.9 before use; unsafe/native — 13 `unsafe` sites, in its block memory and its AVX2 path; reachable code — memory-hard loop sized by parameters; publishers — 25 crates beneath it; maintenance — active; ownership — RustCrypto organization.
+- **Features:** `default-features = false`; `zeroize`. `rtk-crypto` hashes with `hash_password_into_with_memory` in its own zeroized block buffer, so the default `alloc`, `password-hash` and `getrandom` are unused.
 
 ### `zeroize`
 
-- **Version · license:** 1.9.1 · `Apache-2.0 OR MIT`
+- **Version · license:** 1.9.2 · `Apache-2.0 OR MIT`
 - **Why:** zeroizing containers for keys, passphrases and secret values (ED-6, §22.6 A-20), including `rtk-net`'s TLS PKCS#8 input, HTTP bodies, ACME credential export and OHTTP gateway key material and `rtk-ipc`'s token and bearer values (the protocol libraries keep their own key representations, governed upstream).
 - **Alternatives considered:** `secrecy` (named in §22.6 A-20; it wraps `zeroize` with a `Debug`-redacting box — Ratatoskr's own secret types already refuse `Debug`/`Display`/`Serialize`, so the extra wrapper adds nothing yet); hand-written volatile writes (would need `unsafe`).
 - **Attack surface:** privileged position — touches every secret buffer; unsafe/native — 18 `unsafe` sites (volatile writes and fences, its purpose); reachable code — small; publishers — 5 crates beneath it (`zeroize_derive` proc macro); maintenance — active; ownership — RustCrypto organization.
@@ -303,7 +304,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 - **Why:** SSH keys and `sshsig` signatures (§22.6 A-15) for external-key role bindings and the bound-use SSH adapter; `rtk-custodian`'s signing adapters (feature `adapter-crypto`) produce `sshsig` signatures and git commit signatures with it, and `rtkd-core`'s identity tests sign the external direction of an SSH key's attestation with it (dev-dependency).
 - **Alternatives considered:** `osshkeys`/`thrussh-keys` (less maintained); shelling out to `ssh-keygen -Y verify` (a process boundary for every verification).
 - **Attack surface:** privileged position — parses keys and signatures supplied by users and platforms, may hold private keys; unsafe/native — none in its own source; reachable code — OpenSSH key and signature encodings; publishers — 82 crates beneath it (the `ecdsa` default pulls the NIST curves); maintenance — active; ownership — RustCrypto organization.
-- **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
+- **Features:** `default-features = false`; `alloc`, `ed25519`, `ecdsa`, `encryption`. `encryption` opens an imported key that a passphrase protects (bcrypt-pbkdf and the ciphers of `ssh-keygen`), only inside the custodian. `ecdsa` only lets an ECDSA key line parse so that `rtk-crypto` refuses it as `UnsupportedAlgorithm` instead of `Malformed`; no ECDSA verification code is enabled (that needs `p256`, `p384` or `p521`). The default `rand_core` and `std` are unused.
 
 ### `opaque-ke`
 
@@ -317,6 +318,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 - **Version · license:** 0.1.3 · `MIT OR Apache-2.0`; new crates beneath it: `ciborium` 0.2.2, `ciborium-io` 0.2.2 and `ciborium-ll` 0.2.2 (`Apache-2.0`), `half` 2.7.1 (`MIT OR Apache-2.0`) and `crunchy` 0.2.4 (`MIT`).
 - **Why:** the adopted WebAuthn verifier (§4.11, §22.6 "Passkeys") that authenticates a human to the identity authority for first-device enrollment (§4.2): `rtk-crypto` feature `webauthn` wraps it as `WebAuthnRelyingParty`, which checks a passkey assertion's client data (type, challenge, exact origin), relying-party ID hash, user-presence and user-verification flags, COSE key and ES256 signature; `rtkd-core` installs it for the relying party in the daemon configuration's `[webauthn]` table. The wrapper keeps the profile's allowed list to ES256 keys in their canonical COSE encoding, always requires user verification, refuses authenticator data that is not a complete assertion envelope (its extension map is read with `ciborium`, below; `passkey-auth` reads the extension data only when bytes follow the fixed part) and passes no ceremony state or clock in (the challenge is the enrollment statement's digest).
+- **Approval pending** under §22.6. Before accepting this substitution, require independent review of the integration and interoperability evidence from real authenticators, including user verification, origin and relying-party checks, replay and malformed assertion refusals. The vectors in `rtk-crypto/tests/webauthn.rs` are part of that evidence. They cannot establish hardware interoperability or provide an independent review.
 - **Substitution:** §22.6 names `webauthn-rs` for passkeys. This build adopts `passkey-auth` in its place for the reasons below; the substitution is a flagged decision for the owner, recorded with the adopted components in docs/ARCHITECTURE.md and docs/notes/misc-protocols.md.
 - **Alternatives considered:** `webauthn-rs` 0.5, which §22.6 names, needs OpenSSL through `webauthn-rs-core` (no OpenSSL license decision exists, `deny.toml`) and is MPL-2.0, which §22.1 admits only case by case; its OpenSSL-free 0.6 line is unreleased. `webauthn_rp` 0.3 has `unsafe` code of its own and brings `rsa` and `p384`. A first-party verifier is excluded by §4.11 ("Ratatoskr writes no ... WebAuthn ... code of its own").
 - **Attack surface:** privileged position — verifies attacker-supplied assertions for the identity authority, holds no secret; unsafe/native — `#![forbid(unsafe_code)]` in its own source; `half` beneath it has 84 `unsafe` sites (bit-level float conversions, used by `ciborium` for CBOR half floats); no native code; reachable code — base64url and JSON client data, the binary authenticator data, CBOR COSE keys (the wrapper accepts only the canonical ES256 encoding before CBOR parsing), DER ECDSA signatures through `p256`; publishers — 104 crates beneath it, nearly all already in the tree (`p256` and `ed25519-dalek`, `x509-cert`, `url`, `serde_json`, `base64`, `rand` 0.8, `sha2` 0.10); maintenance — a young single-author project in its 0.1 series, small and focused; ownership — Sriram (marirs). It is unvetted under §22.4.
@@ -371,10 +373,18 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ## Async runtime, HTTP, WebSocket, TLS
 
+### `aws-lc-rs`
+
+- **Version · license:** 1.18.1 · `ISC AND (Apache-2.0 OR ISC)` (existing lockfile version, beneath `rustls`).
+- **Why:** `rtk-crypto`'s `smime` feature encrypts relay-sealed mail to an S/MIME key with it (§17.6): AES-256-GCM, ephemeral-static ECDH on P-256, P-384 and P-521 with AES key wrap, and RSAES-OAEP. `rtk-testkit` reads such mail with it. The custodian uses the same library to generate P-256 keys and sign DPoP proofs for issuer-bound tokens (RFC 9449).
+- **Alternatives considered:** RustCrypto's `p256`, `p384`, `p521`, `aes-gcm` and `aes-kw` (five more direct dependencies for what the TLS provider here already does); `cms`'s own builder (RSA with PKCS #1 v1.5 and CBC, which this mail must not use). For DPoP, the `rustls` signer produces ASN.1 signatures where JWS needs fixed-width fields.
+- **Attack surface:** as `rustls`, whose provider it is; reachable code — public-key operations on the attacher's own certificate, which the bridge accepts only for the key a live binding names. The custodian generates and parses its own PKCS#8 keys and signs with them.
+- **Features:** `default-features = false`; `alloc`, `aws-lc-sys`.
+
 ### `cms`
 
 - **Version · license:** 0.2.3 · `Apache-2.0 OR MIT`
-- **Why:** `rtk-crypto`'s `smime` feature reads the CMS `SignedData` of an S/MIME signature (RFC 5652) for the role bindings of §4.11 and signed mail (§17.6). It decodes only; signatures are verified by `rustls-webpki`.
+- **Why:** `rtk-crypto`'s `smime` feature reads the CMS `SignedData` of an S/MIME signature (RFC 5652) for the role bindings of §4.11 and signed mail (§17.6), and writes the message types of mail encrypted to such a key. It decodes and encodes only; signatures are verified by `rustls-webpki`, and `aws-lc-rs` encrypts.
 - **Alternatives considered:** hand-parsed ASN.1 (rejected by P16); `cryptographic-message-syntax` (brings its own network client, certificate store and `ring`); calling OpenSSL (an external program over attacker-supplied files).
 - **Attack surface:** privileged position — parses signatures from received mail, holds no secret; unsafe/native — `#![forbid(unsafe_code)]`, no native code; reachable code — DER decoding of one bounded (256 KiB) signature after its lengths are made definite, property tested against damage; publishers — the RustCrypto family already present; maintenance — maintained; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; none, so no builder, no PBE decryption and no signature code.
@@ -382,7 +392,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `der`
 
 - **Version · license:** 0.7.10 · `Apache-2.0 OR MIT` (existing lockfile version, beneath the `elliptic-curve` family).
-- **Why:** the decoding traits `cms` and `x509-cert` are written in, and the RSA modulus size check of the §4.11 allowed list. The 0.7 line is the one those crates use.
+- **Why:** the decoding traits `cms` and `x509-cert` are written in, and the RSA modulus size check of the §4.11 allowed list. The 0.7 line is the one those crates use. The OIDC feature also uses it to convert RSA JWK public components into PKCS#1 for the existing verifier.
 - **Alternatives considered:** `x509-parser` (already adopted for certificates in `rtk-net`, but reads no CMS).
 - **Attack surface:** as `cms`; `#![forbid(unsafe_code)]`; RustCrypto organization.
 - **Features:** `default-features = false`; `alloc`, `derive`, `oid`, `std`.
@@ -397,7 +407,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `tokio`
 
-- **Version · license:** 1.53.3 · `MIT`
+- **Version · license:** 1.54.1 · `MIT`
 - **Security floor:** 1.53.3 fixes RUSTSEC-2026-0386's `AsyncFd` I/O-safety defect; descriptor-owning pipe APIs keep first-party code safe without changing runtime features.
 - **Why:** the async runtime for every I/O edge (§22.6 A-05, ED-14): one task per connection, one actor per space, bounded channels, processes and signals.
 - **Alternatives considered:** `async-std` (discontinued); `smol` (smaller ecosystem for hyper/axum/tokio-postgres).
@@ -430,7 +440,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `http`
 
-- **Version · license:** 1.5.0 · `MIT OR Apache-2.0`
+- **Version · license:** 1.6.0 · `MIT OR Apache-2.0`
 - **Why:** the one HTTP vocabulary (methods, headers, status codes, URIs) that `hyper` and `instant-acme` share, which `rtk-net` also uses for its request and ACME transport records, so no private header types that fail to interoperate.
 - **Alternatives considered:** a hand-written HTTP grammar (rejected by P16); private header and status types (they would not interoperate with `hyper` and `instant-acme`).
 - **Attack surface:** privileged position — holds untrusted header and URI bytes that `hyper` hands it; unsafe/native — 64 `unsafe` sites (header-value and byte-string handling), no build script; reachable code — header, method, status and URI parsing, bounded by `rtk-net` before it gets here; publishers — 2 crates beneath it; maintenance — active; ownership — hyperium.
@@ -605,7 +615,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Why:** the sans-I/O WebRTC media stack for calls (§22.6 A-19, decision B4): ICE, DTLS-SRTP, RTP/RTCP, in `rtk-calls`.
 - **Alternatives considered:** `webrtc-rs` (async-coupled, larger); libwebrtc bindings (huge native surface).
 - **Attack surface:** privileged position — parses STUN, DTLS and RTP from the network; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`), aws-lc beneath for DTLS crypto; reachable code — every media-plane parser; publishers — 111 crates beneath it; maintenance — active; ownership — Martin Algesten.
-- **Features:** `default-features = false`; `aws-lc-rs` only. `rtk-calls` uses the ICE-lite SFU pattern with Opus pass-through, fingerprint verification and voice-independent RTP headers. No example server, RED, video codec or SCTP channel is negotiated.
+- **Features:** `default-features = false`; `aws-lc-rs` only. `rtk-calls` uses the ICE-lite SFU pattern with Opus pass-through, fingerprint verification and voice-independent RTP headers. Visible calls also negotiate VP8. Direct RTP carries opaque SFrame fragments. No example server, RED or SCTP channel is negotiated.
 - **Version convergence:** `dimpl` 0.7.5 and `sctp-proto` 0.10.5 require the rand 0.9 family, while the MLS provider requires rand 0.10. The resulting runtime duplicates are `rand` 0.9.5, `rand_core` 0.9.5, `rand_chacha` 0.9.0 and `getrandom` 0.3.4. Cargo cannot unify these incompatible upstream requirements; the exact intermediate versions need documented entries in `deny.toml`, following its existing duplicate-version policy. Neither the adopted transport nor the MLS provider is replaced to hide the duplication.
 
 ### `sframe`
@@ -615,6 +625,12 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Alternatives considered:** implementing SFrame locally (unnecessary cryptographic protocol code); per-hop SRTP alone (does not hide media from the forwarder).
 - **Attack surface:** parses bounded encrypted media at endpoints, never at the forwarder; uses RustCrypto AEAD/HKDF and zeroizing key storage. Its RFC vectors and API were exercised in `docs/notes/calls-media.md`; this is not an independent §22.4 record. The composition remains unreviewed.
 - **Features:** `default-features = false`; `rust-crypto` only; the default `ring` backend and optional OpenMLS integration are off. MLS state stays in the daemon.
+
+#### Separately installed FFmpeg with libvpx for visible calls
+
+- **Placement and license.** Under §22.1 the endpoint talks to an independently installed program over rawvideo and IVF pipes. Ratatoskr neither links nor ships FFmpeg. Its [license depends on build options](https://ffmpeg.org/legal.html), including LGPL or GPL. [libvpx](https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/LICENSE) is BSD-3-Clause. Use patched builds from a trusted distributor on Linux, macOS and Windows. See [FFmpeg platform builds](https://ffmpeg.org/download.html), [libvpx build targets](https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/README) and [maintenance history](https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/CHANGELOG). No new linked codec, native build step or runtime download.
+- **Why.** [libvpx via FFmpeg](https://ffmpeg.org/ffmpeg-codecs.html#libvpx) provides VP8 real-time deadlines, explicit bitrate and key intervals, zero lookahead and predictive coding. This avoids encoding each picture independently. [rav1e](https://github.com/xiph/rav1e) describes its fastest preset as near real time. That does not establish desktop latency with concurrent voice and decoding. The cached [rav1d](https://github.com/memorysafety/rav1d) 1.1.0 decoder presents unsafe C entry points. Using it directly would require an additional safe wrapper. The choice is based on the interfaces and isolation available, with speed and quality still to be measured.
+- **Exposure.** The media component owns fixed-argument native codec subprocesses. Only the encoder sees local camera planes. A decoder sees one authenticated remote stream, never an arbitrary file, URL, MLS state or key. The endpoint checks dimensions and frame sizes before decoding, supplies its own IVF headers, limits queues, decoder count, threads, allocation size, frame rates and time, and retires a failing worker. These process boundaries contain ordinary crashes. A worker runs with the local account's rights and is not an OS sandbox. The operator maintains the external installation and Ratatoskr owns the adapter and its verification. See [media limits and pending evidence](notes/calls-media.md).
 
 ### `opus-pure`
 
@@ -628,14 +644,42 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `mdns-sd`
 
-- **Version · license:** 0.13.11 · `Apache-2.0 OR MIT`
+- **Version · license:** 0.21.5 · `Apache-2.0 OR MIT`
 - **Why:** mDNS LAN discovery (`rtkd-core` feature `lan`, on by default in `rtkd`).
 - **Alternatives considered:** `libmdns` (responder only); system Avahi/Bonjour over D-Bus or FFI (platform-specific, native).
 - **Attack surface:** privileged position — parses multicast DNS packets from anyone on the LAN; unsafe/native — none in its own source (`#![forbid(unsafe_code)]`); reachable code — DNS message parsing; publishers — 12 crates beneath it; maintenance — active, single main maintainer; ownership — keepsimple1.
 - **Features:** `default-features = false`; synchronous, bounded discovery channels only. `rtkd-core` owns the daemon shutdown acknowledgment; multicast announcements carry an opaque fresh hostname and the fixed `rtk/1` protocol marker.
-- **Version convergence:** the reviewed `mdns-sd` 0.13.11 requires `socket2` 0.5 (resolved to 0.5.10) and `if-addrs` 0.13 (resolved to 0.13.4), which respectively require `windows-sys` 0.52.0 and 0.59.0. Tokio and hyper-util require `socket2` 0.6, and the current network stack uses `windows-sys` 0.61.2. These upstream requirements cannot unify within the adopted versions; `deny.toml` records only the three exact older versions, so additional duplicates still fail the policy. The Windows bindings are target-specific; the socket dependency is used by the optional LAN feature.
+- **Why 0.21.5:** a single short multicast packet from anybody on the network ended the discovery of 0.13.11 ([what was measured](notes/misc-protocols.md#6-mdns-lan-discovery-mdns-sd-0215-not-013)). `if-addrs`, `socket2` and `windows-sys` are the versions the rest of the build uses. `socket-pktinfo` 0.4.1 is new beneath it: it asks the system which interface a packet came in on, with `unsafe` calls of the socket interface.
 
 ## Storage
+
+### `matrix-sdk-crypto`
+
+- **Version and license** 0.21.0, Apache-2.0. Matrix Rust SDK implements §25 E3 with vodozemac 0.12.0 (Apache-2.0). Its QR sign-in, which Ratatoskr does not call, takes `hpke` 0.15.3 (MIT OR Apache-2.0) beside the 0.14.1 of `ohttp`. No optional features in production. The SDK enables vodozemac defaults, libolm compatibility, precomputed tables, experimental session configuration and legacy PK encryption. No key backup or forwarding service is configured.
+- **Why** The SDK crypto machine handles Olm, Megolm, signatures, device queries, and encrypted attachments. The full client would bring a separate network path. The SDK SQLite backend in 0.21.0 requires rusqlite 0.43 which cannot link beside 0.44. The custodian instead provides CryptoStore on its existing SQLite connection.
+- **Advisories** 0.20.1 is the first release with the fixes for RUSTSEC-2026-0699 to 0702. 0.21.0 has them too and compiles dehydrated devices only on request. Emoji and QR verification (0700, 0701) and the import of cross-signing keys (0702) are never called. Of 0699 one trace was possible: an older build could store an identity into which a homeserver had put a second key. It granted no trust, because delivery and the "pinned device" mark rest on the pinned device keys. The SDK no longer reads such a row, so the device opens without it. The impersonation feature (`experimental-msc4350`) stays off.
+- **Review record (§22.4)** See [the compiled record](../crates/rtk-custodian/src/adapter/platform/matrix-review.json). Independent reviewer and date remain empty. Open items include the review of custody, device verification, key lifetime, logging, cross-platform behavior and interoperability. Track RustSec and Matrix security releases under the emergency update window. Require a renewed record and rerun store, interoperability and teardown checks for changes. The record names 0.21.0 because the build uses it. For this update the changelogs, the advisories and the differences in the SDK source that the custodian reaches were read. The composition was not reviewed again, and the store suite and the two-client journey have not run with it yet. The local RustSec entries for Matrix crypto, vodozemac, Ruma identifier validation, rmp-serde and imbl-sized-chunks list these selected releases as patched. No claim of an independent audit.
+- **Transitive licensing** as_variant 1.3.0 (enum matching), eyeball 0.8.8, eyeball-im 0.9.1 and readlock 0.1.11 (observable state), imbl 7.1.0 and imbl-sized-chunks 0.2.0 (persistent collections) are unmodified MPL-2.0 dependencies. Include each notice and source location in the distribution. No SDK SQLite, xxhash-rust or Boost license exception remains. Exact duplicate versions and their callers are in deny.toml.
+
+### `matrix-sdk-common`
+
+Apache-2.0, 0.21.0, no default features. SDK response types and store lease generation are required by the SDK interface. Same Matrix maintainers and release schedule as the machine. Both handle remote data inside the custodian.
+
+### `ruma`
+
+MIT, 0.18.0, client-api-c plus SDK compatibility features. Ruma provides Matrix protocol types for key requests, raw events and identifiers, avoiding independent wire parsers. Keep the SDK-compatible version and patched ruma-identifiers-validation 0.14.1 or newer. Ruma maintainers own the parser surface.
+
+### `async-trait`
+
+MIT or Apache-2.0, 0.1.92, defaults off. The SDK CryptoStore interface requires this macro's boxed future signatures. It expands at build time and receives no runtime secrets.
+
+### `matrix-sdk-test`
+
+Apache-2.0, 0.21.0, defaults off, development only. SDK-maintained fixtures for the published CryptoStore suites, together with the crypto crate's testing feature. They do not qualify a deployment.
+
+### `assert_matches`
+
+MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used by the SDK store suite. No production input or runtime access.
 
 ### `rusqlite`
 
@@ -691,7 +735,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `capsicum`
 
-- **Version · license:** 0.4.5 · `MPL-2.0`, which §22.1 admits case by case. It is used unmodified, on FreeBSD only, on the same terms as the MPL-2.0 crates above. The owner approved the library; the license as a case decision is flagged for them. `deny.toml` checks the tier-one systems, so it does not see this one.
+- **Version · license:** 0.4.5 · `MPL-2.0`, which §22.1 admits case by case. It is used unmodified, on FreeBSD only, on the same terms as the MPL-2.0 crates above. The owner decided this case: the library may be used under that license, for FreeBSD only. `deny.toml` names this version alone. Its license text stands among the third-party notices of every release, with the address of its source.
 - **Why:** `cap_enter(2)` and `cap_sandboxed(2)` without `unsafe` code of our own: a process of a FreeBSD system install gives up every global name, and then observes that it did (PRD §17.5 "FreeBSD").
 - **Alternatives considered:** `nix` and `rustix` have no wrapper for it; `libc` directly needs `unsafe`, which only `rtk-ffi` may hold, and that crate depends on `rtkd-core`; `cap-std` resolves paths in the process and does not make the kernel refuse them.
 - **Attack surface:** privileged position — called by processes that hold keys, and only gives rights up; unsafe/native — one libc call behind each function used; reachable code — `enter` and `sandboxed`; build — a script that refuses other systems and asks for the compiler's version (`version_check`); maintenance — active, release of June 2026; ownership — one author.
@@ -699,17 +743,17 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ### `rustix`
 
-- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags.
+- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags. `rtk-env` reads `CLOCK_BOOTTIME`, which nobody can set back, for how old an answer of the server is.
 - **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
 - **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
-- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, and `process` there on FreeBSD, for `procctl(2)`, which keeps other processes from tracing one that holds keys.
+- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, `fs` and `process` there on FreeBSD (`procctl(2)` keeps other processes from tracing one that holds keys), and `time` on Linux in `rtk-env`.
 
 ### `nix`
 
-- **Version · license:** 0.30.1 · `MIT`
+- **Version · license:** 0.31.3 · `MIT`
 - **Why:** safe wrappers for user/mount/PID/network namespaces, signals, sockets and process control in the supervisor and sandbox (`rtkd-core`), and for the peer credentials (`SO_PEERCRED`, `getpeereid`) and effective-uid checks `rtk-ipc` authenticates local peers with, so first-party code stays `#![forbid(unsafe_code)]`; the standard library does not yet expose peer credentials on the pinned toolchain (`docs/notes/linux-sandbox.md`). Unix private-file readers use the existing no-follow and nonblocking open flags to check the same descriptor they read.
 - **Alternatives considered:** `rustix` (no namespace and mount coverage comparable for this use); `libc` directly (would need `unsafe`).
-- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 1,033 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
+- **Attack surface:** privileged position — performs privileged process and namespace operations; unsafe/native — 878 `unsafe` sites (it is the FFI layer) and a build script; reachable code — only the wrappers called; publishers — 6 crates beneath it; maintenance — active; ownership — nix-rust organization.
 - **Features:** `default-features = false` (its defaults are empty); `user` and `socket`, the two `rtk-ipc` uses. `rtk-adapters` uses `user` for directory ownership and adds `fs` in its own manifest for no-follow opens and per-directory writer locking, and `signal` for the process group of an activated agent. `rtkd-core` adds `sched`, `process`, `signal`, `fs`, `mount` and `resource` on supported targets; `ptrace` and `uio` are test-only probes. Its namespace keeper creates PID 1 with a second safe `Command` re-exec, never a first-party unsafe fork. `/usr/bin/ip` (iproute2) is the documented external helper for bringing loopback up before confinement; no veth or default route is created.
 - **T-CELL:** `rtk-custodian`'s `cell-hypervisor` feature adds `sched`, to keep each veiled cell's QEMU process on the hardware threads of one reserved physical core, and `term`, for the cell init (`rtk-cell-init`) to put its serial channel in raw mode inside the virtual machine.
 - **Gateway process ownership:** Tokio's owned pipe receiver sets the custodian's inherited parent pipe nonblocking, observes EOF and stops the custodian if the gateway dies. This avoids a detached blocking stdin reader or first-party unsafe descriptor handling; it does not claim process isolation above SC-3.
@@ -742,7 +786,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 - **Version · license:** 1.11.0 · `MIT OR Apache-2.0`
 - **Why:** property tests for every parser of untrusted input (architecture §3.1 rule 8, ED-12), including `rtk-net`'s destination, certificate and OHTTP parsers; dev-dependency only.
-- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (complements it for fuzzing; not a replacement for in-suite properties).
+- **Alternatives considered:** `quickcheck` (weaker shrinking); `arbitrary` with `cargo-fuzz` (needs a nightly toolchain and links libFuzzer, whose NCSA license the project does not allow; campaigns use AFL++ from outside instead, see `docs/FUZZING.md`).
 - **Attack surface:** privileged position — none (tests only, never in a shipped binary); unsafe/native — 7 `unsafe` sites; reachable code — test-time only; publishers — 27 crates beneath it; maintenance — active; ownership — proptest-rs organization.
 - **Features:** `default-features = false`; `std` (strategies from regular expressions). The default `fork`, `timeout` and `bit-set` are unused.
 
@@ -760,7 +804,7 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 - **Why:** the optional `rtk-adapters/pty` Tier C wrapper owns the harness PTY, fixed 120×40 terminal geometry, child launch and byte injection. The wrapper supplies the tested environment and performs whole-screen recognition before writing anything.
 - **Alternatives considered:** `pty-process` (Unix-only and less suitable for the Windows target set); direct libc/ConPTY bindings (platform-specific and would put unsafe process and terminal code in Ratatoskr).
 - **Attack surface:** privileged position — starts the selected harness and transports its terminal bytes; unsafe/native — the upstream Unix and Windows PTY implementations use platform bindings; reachable code — PTY setup, child lifecycle, terminal reads and writes; publishers — its small WezTerm-maintained dependency set; maintenance — active and used by WezTerm; ownership — WezTerm project.
-- **Features:** `default-features = false`; the crate has no default runtime features. It is optional and compiled only for the `pty` feature; no terminal parser or shell is enabled by the dependency itself.
+- **Features:** `default-features = false`; the crate has no default runtime features. It is compiled only for the `pty` feature, which `rtkd` turns on for Linux and macOS; no terminal parser or shell is enabled by the dependency itself.
 
 ### `signed_note`
 
@@ -870,10 +914,11 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 ### `jsonschema`
 
 - **Version · license:** 0.58.6 · `MIT`.
-- **Why:** development-only validation of the generated schemas against real serialized requests, outcomes and responses, including schema references and refusal constraints.
+- **Why:** the SDK checks module argument schemas at registration and request processing. API tests validate the generated schemas against real serialized requests, outcomes and responses, including schema references and refusal constraints.
 - **Alternatives considered:** snapshot comparison alone (cannot prove validity); writing a schema interpreter (unnecessary parser and standards work).
-- **Attack surface:** JSON Schema and regular-expression evaluation in tests, with local schemas generated from this crate; no production reachability. Unsafe/native — 0 executable unsafe sites in its source (the two unsafe examples are documentation for optional PostgreSQL integration). Publisher footprint — 90 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the jsonschema project. The validator accounts for approximately 24 of the original 30 newly locked packages; it remains justified by schema/serde agreement and official OpenAPI meta-schema tests. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
-- **Features:** `default-features = false`; dev dependency only.
+- **Attack surface:** JSON Schema and regular-expression evaluation of module schemas and request values in the SDK, including the cost of compiling a schema. Unsafe/native — 0 executable unsafe sites in its source (the two unsafe examples are documentation for optional PostgreSQL integration). Publisher footprint — 90 unique transitive normal/build packages in the workspace-resolved graph (shared dependencies included), maintained by the jsonschema project. The validator accounts for approximately 24 of the original 30 newly locked packages; it remains justified by schema/serde agreement and official OpenAPI meta-schema tests. External file/HTTP resolution is disabled, and no test schema retrieves external resources.
+- **Features:** `default-features = false`. The SDK uses it at runtime and the API crate in tests. Through `referencing` and `fluent-uri` it brings in `borrow-or-share` 0.2.4. Its MIT-0 license grants the MIT permissions without the attribution condition. The §22.1 allowance is limited to this version.
+
 ### Broker linked-code inspection (test helper)
 
 Broker tests also require binutils `nm` to inspect the unstripped broker executable for the absence of MLS group and key-schedule code. The L3 broker service uses `rtk-links`, whose package graph includes endpoint-only MLS APIs; the executable check verifies that those APIs remain unlinked. This is a local, read-only test helper with no production reachability; a package-name assertion alone cannot distinguish compiled dependencies from linked code.
@@ -966,6 +1011,22 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 - **Attack surface:** Windows handle ownership, security descriptor conversion and overlapped I/O. The listener rejects remote clients. The client opens its handle with identification-only impersonation rights.
 - **Features:** Only `tokio`, on Windows. Defaults disabled.
 
+### `winapi-util`
+
+- **Version · license:** 0.1.11 · Unlicense OR MIT.
+- **Why:** Switches off the echo of a Windows console while a person types a secret value, and puts the former mode back. Other packages already bring it in.
+- **Alternatives considered:** A direct `windows-sys` call needs `unsafe`, which the workspace forbids. `rpassword` and `crossterm` keep the typed value in memory that they do not clear.
+- **Attack surface:** Two calls, `GetConsoleMode` and `SetConsoleMode`, on the process's own standard input ([Microsoft's description](https://learn.microsoft.com/en-us/windows/console/setconsolemode), read on 2026-12-31).
+- **Features:** Windows only. It has none.
+
+### `win-custody`
+
+- **Version · license** — exactly 0.1.7 · MIT OR Apache-2.0.
+- **Why** — Windows service supervision needs a job that kills its members on close, explicit handle inheritance, an AppContainer profile and queries of actual process tokens.
+- **Alternatives considered** — Direct Win32 calls require unsafe code. The standard process builder alone cannot create this container and assign the job at creation.
+- **Attack surface** — This young project has a single maintainer. Its unsafe Windows bindings handle process creation, token queries, capabilities and profile storage. Review those paths again before changing the exact pin. The launch supplies the installed executable and fixed capability names.
+- **Features** — Windows only, defaults disabled.
+
 ### `windows-permissions`
 
 - **Version · license:** 0.2.4 · MIT.
@@ -1033,3 +1094,7 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 ### Linux remote custodian unlock (§7.11, §17.5)
 
 The optional PKCS#11 and Secret Service sources run the system OpenSC `/usr/bin/pkcs11-tool` and libsecret `/usr/bin/secret-tool` directly on the custodian's machine. Using the installed clients keeps native token modules and session-bus code outside the Rust process. Trust the installed tools, the operator-selected module and the custodian's account and session. Only startup uses these clients. Their replies are bounded and their diagnostics discarded. The PKCS#11 client reads the PIN on standard input, requires a terminal for the prompt (`nix` feature `term`) and writes the MAC into a private FIFO. SoftHSM and GNOME Keyring implement the two interfaces in the Linux guest tests.
+
+### CPU-bound compute pool (§22.6)
+
+The implementation uses a fixed set of dedicated standard-library threads and a bounded queue in `rtk_crypto::ComputePool`. This differs from the Rayon or Tokio blocking pool listed in §22.6. The SDK and broker can reject excess work before it competes with I/O. Run the broker `sessions` tests filtered to `verification_and_new_connections_make_progress_together` with `--nocapture` to see verified signed batches per second and the slowest group of four concurrent TLS handshakes under that load on each backend. The timeout checks progress on the test host. It does not establish a reference latency target.

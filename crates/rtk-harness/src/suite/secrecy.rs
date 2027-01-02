@@ -23,7 +23,7 @@ pub(super) fn projections(
         SecretBudgetInput, SecretMetadataInput, SecretPolicyInput, SecretPutRequest,
         SecretUseRequest,
     };
-    use rtk_explain::preflight::{ActionKind, SecretInput, SecretMode, SecretRecipient};
+    use rtk_explain::explain::{Item as Explanation, Target, Trace, Visibility, assemble};
 
     let body = SealedBody::new(
         Payload::Secret(secret.clone()),
@@ -97,6 +97,7 @@ pub(super) fn projections(
         output.matches(&text).count() == 4 && canary.scan(output.as_bytes()).is_ok(),
     ));
     let meta = SecretPutRequest {
+        mint: None,
         source: Default::default(),
         metadata: SecretMetadataInput {
             recipient_devices: Default::default(),
@@ -113,6 +114,7 @@ pub(super) fn projections(
                 veiled_uses: vec![],
                 relay_to: vec![],
                 max_relay_depth: 0,
+                relay_approvers: vec![],
                 budget: SecretBudgetInput::None {},
                 expiry: deadline,
                 reveal: Default::default(),
@@ -149,27 +151,27 @@ pub(super) fn projections(
     let bundle = rtk_proto::BundleItem::Secret(secret);
     let encoded = rtk_codec::to_vec(&bundle)?;
     checks.push(check("bundle contains only sealed envelopes with the handle",canary.scan(&encoded).is_ok() && matches!(rtk_codec::from_slice::<rtk_proto::BundleItem>(&encoded)?,rtk_proto::BundleItem::Secret(secret) if secret.handle.id()==id && secret.envelopes.len()==1)));
-    let report = super::preflight::preview(
-        now,
-        ActionKind::Secret(SecretInput {
-            handle: id,
-            recipients: [(
-                p(2),
-                SecretRecipient {
-                    mode: SecretMode::S2Bound,
-                    uses: [handle.uses()[0].class].into(),
-                    enforcement: rtk_types::EnforcementClass::X2,
-                    custodian: rtk_types::CustodianClass::Sc2,
-                },
-            )]
-            .into(),
-        }),
-        None,
-    )?;
+    let item = explanation(&projected.handle, now)?;
+    let compose = |access| {
+        assemble(
+            rtk_explain::SnapshotId([1; 32]),
+            now,
+            access,
+            &item,
+            &Trace::default(),
+        )
+    };
+    let report = compose(Visibility::Object)?;
+    let diagram = rtk_explain::diagram::mermaid(&report)?;
+    let json = serde_json::to_vec(&report).map_err(|_| Error::Malformed)?;
     checks.push(check(
         "explain contains the requested handle, never the value",
-        canary.scan(&rtk_codec::to_vec(&report)?).is_ok()
-            && report.secret.is_some_and(|r| r.requested.handle == id),
+        report.target() == &Target::Secret(id)
+            && matches!(report.detail(), Some(Explanation::Secret(detail)) if detail.handle == handle)
+            && canary.scan(&json).is_ok()
+            && diagram.contains("allowed_uses")
+            && canary.scan(diagram.as_bytes()).is_ok()
+            && refused(compose(Visibility::Metadata), Outcome::NotFound),
     ));
     for level in [
         rtk_types::LinkLevel::L1,
@@ -192,6 +194,49 @@ pub(super) fn projections(
             && projected.policy.is_empty(),
     ));
     Ok(())
+}
+
+fn explanation(handle: &SecretHandle, now: Timestamp) -> Result<rtk_explain::explain::Item, Error> {
+    use rtk_explain::explain::{
+        CreationPath, Item, RevealPolicy, SecretBudget, SecretBudgetMode, SecretPolicy,
+        SecretReport,
+    };
+    use rtk_labels::guarantees::{Observations, secret_opacity};
+    let facts = Observations::default();
+    Ok(Item::Secret(Box::new(SecretReport {
+        handle: handle.clone(),
+        mode: rtk_explain::preflight::SecretMode::S2Bound,
+        budget: SecretBudget {
+            mode: SecretBudgetMode::Partitioned,
+            count: handle.budget_remaining(),
+            spent: 0,
+            remaining_as_of: now,
+            rates: vec![],
+            aggregate_rate: None,
+        },
+        policy: SecretPolicy {
+            generation: Generation(1),
+            expiry: handle.expiry(),
+            allowed_uses: handle.uses().to_vec(),
+            destinations: vec![],
+            relay_to: BTreeSet::new(),
+            max_relay_depth: 0,
+            reveal: RevealPolicy::Never,
+        },
+        uses: vec![],
+        relays: vec![],
+        creation: CreationPath::Import,
+        importer: p(1),
+        echoes: vec![],
+        containment: facts.view("secrets-containment", None)?,
+        opacity: handle
+            .uses()
+            .iter()
+            .map(|u| facts.view(secret_opacity(u.class), None))
+            .collect::<Result<_, _>>()?,
+        use_policy_and_pinning: facts.view("secrets-use-policy-and-destination-pinning", None)?,
+        budget_guarantee: facts.view("secrets-budgets", None)?,
+    })))
 }
 
 pub(super) fn adapters(
@@ -240,6 +285,7 @@ pub(super) fn adapters(
                 now,
                 expires: now.saturating_add(DurationMs::from_hours(1)),
                 ext_key: None,
+                fence: None,
             };
             closed &= clause.validate_parameters(&params).is_err();
             for status in [200, 400, 500] {
@@ -267,6 +313,24 @@ pub(super) fn adapters(
             ),
             closed,
         ));
+    }
+    // Each operation again, now as a request its grammar admits: a credential that shows in any
+    // one projected field is a broken condition for that field.
+    for m in harness::manifests() {
+        let adapter = harness::compiled(m.id).ok_or(Error::Malformed)?;
+        let rehearsed = harness::reflecting_fields(adapter.as_ref(), source);
+        if m.id == "acme-http" {
+            checks.push(check(
+                "every operation of the reference adapter is rehearsed with an admitted request",
+                rehearsed.len() == m.operations.len(),
+            ));
+        }
+        for (operation, missed) in rehearsed {
+            checks.push(check(
+                &format!("{}:{operation} reports a reflection in each field", m.id),
+                missed.is_none(),
+            ));
+        }
     }
     let adapter = harness::compiled("acme-http").ok_or(Error::Malformed)?;
     let mut clause = source.clone();
@@ -343,6 +407,7 @@ pub(super) fn adapters(
         now,
         expires: now.saturating_add(DurationMs::from_hours(1)),
         ext_key: None,
+        fence: None,
     };
     let mut destinations = 0;
     let redirected = harness::project_http(adapter.as_ref(), &input, marker.as_bytes(), |_| {
@@ -437,7 +502,7 @@ pub(super) fn pass_through(
             };
         }
         let clause = &test.uses[0];
-        let signed = Signed::sign(
+        let signed = rtk_secrets::policy::SignedGrant::sign(
             ControllerGrant {
                 kind: ControllerGrantKind::PassThrough,
                 creator: p(1),
@@ -455,7 +520,7 @@ pub(super) fn pass_through(
             &signed,
             &ControllerEvidence {
                 creator: p(1),
-                key: controller.verifying_key(),
+                key: rtk_proto::KeyMaterial::Ed25519(controller.verifying_key()),
                 human: true,
                 separation: ControllerSeparation::Cc1,
                 user_verified: true,
@@ -559,6 +624,7 @@ pub(super) fn pass_through(
             revocation_as_of: now,
             grant: Some(&grant),
             veiled_cell_available: false,
+            surface_reviewed: false,
             count_slice: slice.id,
             register: None,
             count_epoch: 0,

@@ -1,9 +1,9 @@
 //! The keeper process of an activated agent (PRD §11.7, §12.6, §17.5): `rtkd agent-keeper`.
 //!
 //! `rtk-adapters` owns its protocol. This module supplies the platform's confinement, X2: the
-//! launcher's construction on Linux, and a virtual machine on macOS and Windows, and a jail on
-//! FreeBSD. The only route
-//! out of either is the local API of the agent's own daemon.
+//! launcher's construction on Linux, or the container the agent has for itself, a virtual machine on
+//! macOS and Windows, and a jail on FreeBSD. The only route out of each is the local API of the
+//! agent's own daemon.
 use crate::{Error, Result};
 use rtk_adapters::activation::{Confined, RunSettings};
 use rtk_types::HasOutcome;
@@ -39,7 +39,12 @@ fn confine(
     settings: &RunSettings,
     briefing: String,
 ) -> std::result::Result<Box<dyn Confined>, String> {
-    linux::confine(settings, briefing)
+    let confined = match linux::in_own_container() {
+        Ok(Some(account)) => linux::confine_in_container(settings, briefing, account),
+        Ok(None) => linux::confine(settings, briefing),
+        Err(error) => Err(error),
+    };
+    confined
         .map(|agent| Box::new(agent) as Box<dyn Confined>)
         .map_err(|error| error.context().unwrap_or("sandbox I/O").to_owned())
 }
@@ -88,7 +93,7 @@ mod machine {
 
     pub(super) fn confine(settings: &RunSettings, briefing: String) -> Result<Cell> {
         // §17.5 names no such construction for a user install of Windows.
-        let installed = crate::service::Installation::for_service()
+        let installed = crate::service::Installation::whole()
             .and_then(|installation| installation.verify_self())
             .is_ok();
         let install = if installed {
@@ -104,13 +109,18 @@ mod machine {
             .ok_or_else(|| Error::malformed("agent API socket"))?;
         let mut request = SandboxRequest::new(settings.command.program());
         request.args = settings.command.args().to_vec();
-        request.workspace = Some(settings.workspace.canonicalize()?);
+        request.workspace = settings
+            .workspace
+            .as_deref()
+            .map(std::path::Path::canonicalize)
+            .transpose()?;
+        let home = request.workspace.as_ref().map_or("/tmp", |_| WORKSPACE);
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()?;
-        let mut machine = runtime.block_on(Runtime::installed()?.launch(request))?;
+        let mut machine = runtime.block_on(Runtime::of_daemon()?.launch(request))?;
         let report = classify(
             &HostProbe::unsupported(Platform::current()),
             ClassContext {
@@ -138,11 +148,12 @@ mod machine {
             #[cfg(not(target_os = "freebsd"))]
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         );
-        environment.insert("HOME".into(), WORKSPACE.into());
+        environment.insert("HOME".into(), home.into());
         environment.insert("RTK_API_LOOPBACK".into(), machine.address().to_string());
         let gate = runtime.block_on(machine.release(&ToolBootstrap {
             environment,
             files: BTreeMap::new(),
+            input: None,
         }))?;
         let mut connections = machine
             .connections()
@@ -184,8 +195,9 @@ mod linux {
     use super::*;
     use crate::platform::{AgentPlacement, ClassContext, classify, probe_host};
     use crate::sandbox::{SandboxChild, SandboxLauncher, SandboxRequest, ToolBootstrap};
+    use crate::service::{Installation, container};
     use rtk_adapters::activation::{GivenBriefing, RunClass};
-    use rtk_types::EnforcementClass;
+    use rtk_types::{CustodianClass, EnforcementClass};
     use std::{
         collections::BTreeMap,
         io::{self, Write},
@@ -203,8 +215,13 @@ mod linux {
     /// Connections of one agent the relay carries at once.
     const MAX_CONNECTIONS: usize = 16;
 
+    /// The agent's first process: in namespaces of its own, or in the container it has for itself.
+    enum Program {
+        Nested(SandboxChild),
+        Container(std::process::Child),
+    }
     pub(super) struct Cell {
-        child: SandboxChild,
+        child: Program,
         class: RunClass,
         briefing: Option<GivenBriefing<UnixStream>>,
     }
@@ -229,13 +246,23 @@ mod linux {
             self.class
         }
         fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
-            self.child
-                .try_wait()
-                .map(|status| status.map(|status| status.code()))
-                .map_err(io::Error::other)
+            let ended = match &mut self.child {
+                Program::Nested(child) => child.try_wait().map_err(io::Error::other)?,
+                Program::Container(child) => child.try_wait()?,
+            };
+            Ok(ended.map(|status| status.code()))
         }
         fn terminate(&mut self) {
-            let _ = self.child.terminate();
+            match &mut self.child {
+                Program::Nested(child) => {
+                    let _ = child.terminate();
+                }
+                // What it started besides ends when the container's first process hears of the end.
+                Program::Container(child) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
         fn left_unread(&mut self) -> bool {
             self.briefing.take().is_none_or(GivenBriefing::left_unread)
@@ -252,7 +279,7 @@ mod linux {
             .ok_or_else(|| Error::malformed("agent API socket"))?;
         let mut request = SandboxRequest::new(program);
         request.args = settings.command.args().to_vec();
-        request.workspace = Some(settings.workspace.clone());
+        request.workspace.clone_from(&settings.workspace);
 
         let installed = crate::process::program()?;
         // The client the agent reaches the daemon with: the one installed beside it, or, as a
@@ -267,7 +294,7 @@ mod linux {
         let launcher =
             SandboxLauncher::new(installed).excluding_cores(settings.excluded_cores.clone());
         let host = probe_host(&launcher)?;
-        let (mut gate, cell_gate) = UnixStream::pair()?;
+        let (gate, cell_gate) = UnixStream::pair()?;
         gate.set_read_timeout(Some(WAIT))?;
         let agent_end = cell_gate.try_clone()?;
         let mut child = launcher.launch_proxy(request, cell_gate)?;
@@ -290,27 +317,144 @@ mod linux {
         // Nothing of the host's file system is there, so its paths mean nothing inside.
         environment.insert("PATH".into(), "/tools:/usr/bin:/bin".into());
         environment.insert("HOME".into(), "/workspace".into());
-        environment.insert(
-            "RTK_API_LOOPBACK".into(),
-            listener.local_addr()?.to_string(),
-        );
-        ToolBootstrap {
-            environment,
-            files: BTreeMap::new(),
-        }
-        .send(&mut gate)?;
-        listener.set_nonblocking(false)?;
-        std::thread::spawn(move || relay(&listener, &api));
-        gate.set_read_timeout(None)?;
-        let mut output = gate.try_clone()?;
-        // What the agent prints can repeat sealed content; it is kept nowhere.
-        std::thread::spawn(move || io::copy(&mut output, &mut io::sink()));
-        let briefing = GivenBriefing::write(Input(gate), agent_end, briefing);
-        Ok(Cell {
-            child,
+        Setup {
+            child: Program::Nested(child),
             class,
-            briefing: Some(briefing),
-        })
+            gate,
+            agent_end,
+            listener,
+            api,
+            environment,
+        }
+        .release(briefing, None)
+    }
+
+    /// The account an agent has in the container this process runs in, where that is one of the
+    /// installation's ([`container`]). The operator's own container has none for them.
+    pub(super) fn in_own_container() -> Result<Option<(u32, u32)>> {
+        let Some(installation) = Installation::whole()
+            .ok()
+            .filter(Installation::in_container)
+        else {
+            return Ok(None);
+        };
+        if !nix::unistd::geteuid().is_root() {
+            return Err(Error::absent(
+                "a container of the agent's own, which `rtkd agent-starter` starts as root",
+            ));
+        }
+        let operator = installation.operator_uid();
+        let account = nix::unistd::User::from_uid(operator.into())
+            .ok()
+            .flatten()
+            .ok_or_else(|| Error::absent("the operator's account in this container"))?;
+        Ok(Some((operator, account.gid.as_raw())))
+    }
+
+    /// The starter found that this container holds the agent ([`container::agent_apart`]) and asked
+    /// for this run after that; it has only one at a time.
+    pub(super) fn confine_in_container(
+        settings: &RunSettings,
+        briefing: String,
+        account: (u32, u32),
+    ) -> Result<Cell> {
+        let mut environment: BTreeMap<String, String> =
+            settings.environment.0.iter().cloned().collect();
+        let api = environment
+            .remove("RTK_API_SOCKET")
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::malformed("agent API socket"))?;
+        let mut request = SandboxRequest::new(settings.command.program());
+        request.args = settings.command.args().to_vec();
+        request.workspace = Some(container::WORKSPACE.into());
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let (gate, cell_gate) = UnixStream::pair()?;
+        let agent_end = cell_gate.try_clone()?;
+        let child = crate::sandbox::start_in_container(
+            &request,
+            cell_gate,
+            &settings.excluded_cores,
+            account,
+        )?;
+        environment.insert("HOME".into(), container::WORKSPACE.into());
+        environment.remove("USER");
+        Setup {
+            child: Program::Container(child),
+            // How far the custodian is from it is for the service to say.
+            class: RunClass {
+                enforcement: EnforcementClass::X2,
+                custodian: CustodianClass::Sc3,
+            },
+            gate,
+            agent_end,
+            listener,
+            api,
+            environment,
+        }
+        .release(briefing, Some(account))
+    }
+
+    /// A program that waits for its bootstrap in the finished construction.
+    struct Setup {
+        child: Program,
+        class: RunClass,
+        gate: UnixStream,
+        agent_end: UnixStream,
+        listener: TcpListener,
+        api: PathBuf,
+        environment: BTreeMap<String, String>,
+    }
+    impl Setup {
+        /// Let it begin. Its connections reach the API as `account`, or as this process's own.
+        fn release(self, briefing: String, account: Option<(u32, u32)>) -> Result<Cell> {
+            let Self {
+                child,
+                class,
+                mut gate,
+                agent_end,
+                listener,
+                api,
+                mut environment,
+            } = self;
+            environment.insert(
+                "RTK_API_LOOPBACK".into(),
+                listener.local_addr()?.to_string(),
+            );
+            ToolBootstrap {
+                environment,
+                files: BTreeMap::new(),
+                input: None,
+            }
+            .send(&mut gate)?;
+            listener.set_nonblocking(false)?;
+            std::thread::spawn(move || {
+                // The API takes root for the administrator, and this carries what the agent says.
+                if account.is_none_or(|account| become_account(account).is_ok()) {
+                    relay(&listener, &api);
+                }
+            });
+            gate.set_read_timeout(None)?;
+            let mut output = gate.try_clone()?;
+            // What the agent prints can repeat sealed content; it is kept nowhere.
+            std::thread::spawn(move || io::copy(&mut output, &mut io::sink()));
+            let briefing = GivenBriefing::write(Input(gate), agent_end, briefing);
+            Ok(Cell {
+                child,
+                class,
+                briefing: Some(briefing),
+            })
+        }
+    }
+
+    /// Make this thread, and those it starts, act as `account` for good. Every other thread of the
+    /// process stays what it is.
+    fn become_account((user, group): (u32, u32)) -> io::Result<()> {
+        use rustix::thread::{Gid, Uid};
+        let (user, group) = (Uid::from_raw(user), Gid::from_raw(group));
+        rustix::thread::set_thread_groups(&[])?;
+        rustix::thread::set_thread_res_gid(group, group, group)?;
+        rustix::thread::set_thread_res_uid(user, user, user)?;
+        Ok(())
     }
 
     /// The program's file: an absolute path, or a name found on the operator's `PATH`.

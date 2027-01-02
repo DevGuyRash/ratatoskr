@@ -11,23 +11,34 @@ use rtk_secrets::policy::{
 };
 use rtk_types::{Outcome, SpaceId, Timestamp};
 
-fn verify(
-    facts: &GrantFacts,
-    policy: &UsePolicy,
-    now: Timestamp,
-) -> Result<VerifiedControllerGrant> {
-    Ok(VerifiedControllerGrant::verify(
-        &facts.grant,
-        &ControllerEvidence {
-            creator: policy.creator,
-            key: facts.key,
-            human: facts.human,
-            separation: facts.separation,
-            user_verified: facts.user_verified,
-            ceremony_completed: facts.ceremony_completed,
-        },
-        now,
-    )?)
+impl GrantFacts {
+    /// Verify against the policy that was activated, before attenuation by any relay.
+    pub fn verify(&self, policy: &UsePolicy, now: Timestamp) -> Result<VerifiedControllerGrant> {
+        let key = match (self.key, self.passkey.as_deref()) {
+            (Some(key), None) => rtk_proto::KeyMaterial::Ed25519(key),
+            (None, Some(key @ rtk_proto::KeyMaterial::Passkey { .. }))
+                if self.separation == rtk_types::ControllerSeparation::Cc2 =>
+            {
+                key.clone()
+            }
+            _ => return Err(Outcome::SignatureInvalid.into()),
+        };
+        if !self.grant.covers(policy) {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        Ok(VerifiedControllerGrant::verify(
+            &self.grant,
+            &ControllerEvidence {
+                creator: policy.creator,
+                key,
+                human: self.human,
+                separation: self.separation,
+                user_verified: self.user_verified,
+                ceremony_completed: self.ceremony_completed,
+            },
+            now,
+        )?)
+    }
 }
 
 fn grant_entry(
@@ -96,22 +107,19 @@ impl Custodian {
         policy.validate(now)?;
         let mut entries = std::collections::BTreeMap::new();
         for facts in grants {
-            let verified = verify(facts, policy, now)?;
+            let verified = facts.verify(policy, now)?;
             let grant = verified.grant();
             let clause = policy.clause(&grant.use_name)?;
-            if clause.class != rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
-                || grant.expires != policy.expires
-                || !verified.permits(
-                    ControllerGrantKind::PassThrough,
-                    policy,
-                    grant.recipient,
-                    clause,
-                    now,
-                )
+            let Some(kind) = policy.needed_grant(clause) else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            let reveal = kind == ControllerGrantKind::PassThrough;
+            if grant.expires != policy.expires
+                || !verified.permits(kind, policy, grant.recipient, clause, now)
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let entry = grant_entry(space, policy, grant, true, now)?;
+            let entry = grant_entry(space, policy, grant, reveal, now)?;
             if entries
                 .insert((grant.recipient, grant.use_name.clone()), entry)
                 .is_some()
@@ -180,14 +188,20 @@ impl Custodian {
             let (credential, root) =
                 record.credential(call.token.clone(), cell.principal, &call.facts.revoked)?;
             let verified = credential.verify(root, &verification)?;
-            if verified.policy() != &record.bundle.policy
-                || !call.facts.authority_allowed
-                || !call.facts.approvals_satisfied
-                || !call.facts.andon_clear
-            {
+            if verified.policy() != &record.bundle.policy {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let grant = verify(facts, &record.bundle.policy, now)?;
+            self.admit_caller(
+                &record,
+                crate::evidence::Needed::Use,
+                cell.principal,
+                &call.facts,
+                now,
+            )?;
+            let grant = facts.verify(
+                record.bundle.root.as_ref().unwrap_or(&record.bundle.policy),
+                now,
+            )?;
             if grant.grant().use_name != request.use_name
                 || grant.grant().recipient != cell.principal
             {
@@ -206,7 +220,12 @@ impl Custodian {
                         .record_high_value_write_grant(&verified, &grant, now)?;
                     false
                 }
-                ControllerGrantKind::Reveal => return Err(Outcome::PolicyDenied.into()),
+                // An issuance or a top-up is granted inside the confirmation, which says all of it.
+                ControllerGrantKind::Issue
+                | ControllerGrantKind::TopUp
+                | ControllerGrantKind::Reveal => {
+                    return Err(Outcome::PolicyDenied.into());
+                }
             };
             let entry = grant_entry(
                 record.space,

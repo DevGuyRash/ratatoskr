@@ -330,6 +330,9 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
         channel.rotate(&skipped, &skipped_signatures),
         Err(KtError::ReleaseSignatureInvalid)
     );
+    // What the daemon asks its installation: whose word about this program counts now (§7.8).
+    let installed = rtk_kt::channel::MonitorChannel::Database(path.clone());
+    assert_eq!(installed.signers().unwrap(), Some(trust.signers.clone()));
     channel.rotate(&next, &signatures).unwrap();
     drop(channel);
     let mut channel = ReleaseChannel::open(&path, trust.clone()).unwrap();
@@ -380,6 +383,9 @@ fn channel_rotation_requires_remaining_threshold_and_persists_across_reopen() {
             .unwrap(),
         Some(release.artifact)
     );
+    assert_eq!(installed.signers().unwrap(), Some(next.clone()));
+    let unmanaged = rtk_kt::channel::MonitorChannel::Database(directory.path().join("absent.db"));
+    assert_eq!(unmanaged.signers().unwrap(), None);
 }
 
 #[test]

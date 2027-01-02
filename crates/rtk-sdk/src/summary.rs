@@ -8,6 +8,22 @@ use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 
 pub use rtk_delivery::{SUMMARY_CONTROL as CONTROL, SummaryContent};
 
+/// A signed, live role names the producer in this space. A human holding the same role
+/// still cannot speak as an agent. Check the sequenced policy again at delivery.
+pub(crate) fn declared(
+    ctx: &crate::endpoint::Ctx<'_>,
+    policy: &crate::SpacePolicy,
+    sender: rtk_types::PrincipalId,
+    at: rtk_types::Timestamp,
+) -> Result<bool> {
+    Ok(policy
+        .roles_of(sender, Some(at))
+        .any(|role| role.role == "summarizer" && role.holders.contains(&sender))
+        && crate::facts::load(ctx.tx, sender)?.is_some_and(|facts| {
+            facts.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+        }))
+}
+
 impl Endpoint {
     /// Seal an endpoint-produced summary with verified source lineage and the strictest source retention (§6.6).
     pub async fn summarize(
@@ -29,6 +45,9 @@ impl Endpoint {
             {
                 return Err(Outcome::NotAdmitted.into());
             }
+            if !declared(ctx, &record.policy, principal, ctx.now)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let selected = sources.iter().copied().collect();
             let mut lineage = Vec::new();
             let mut classes = Vec::new();
@@ -48,7 +67,7 @@ impl Endpoint {
                 let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
                 let prior = TaintLineage {
                     derived_from: body.lineage.derived_from.clone(),
-                    trust_floor: body.lineage.trust_floor,
+                    trust_floor: crate::lineage::floor(ctx, &held, &body)?,
                     retention: class.retention,
                     burn: class.burn.triggers.clone(),
                 };

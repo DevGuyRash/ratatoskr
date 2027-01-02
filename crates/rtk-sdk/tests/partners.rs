@@ -585,6 +585,7 @@ async fn a_known_partners_devices_change_after_the_word_of_their_log_grew_old() 
         .unwrap()
         .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: carol.principal,
         device: lost.device,
         removed_at: home.now(),

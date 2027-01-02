@@ -20,16 +20,20 @@ pub(super) async fn dispatch(
             ) {
                 return Err(Error::malformed("key binding statement"));
             }
-            // It would say that this key recovers the principal, and none but the code does.
-            if matches!(
-                &statement.statement.body,
-                rtk_proto::ControllerStatementBody::RoleBinding(binding)
-                    if binding.role == rtk_proto::BindingRole::RecoverySigner
-            ) {
-                return Err(Error::refused(
-                    Outcome::CapabilityAbsent,
-                    "no key recovers you by itself: a FIDO2 key keeps your recovery code, with `rtkd recovery seal` on a device of your own",
+            if matches!(&statement.statement.body, rtk_proto::ControllerStatementBody::RoleBinding(binding)
+                if binding.role == rtk_proto::BindingRole::RecoverySigner && !matches!(binding.key, rtk_proto::KeyMaterial::OpenPgp{..} | rtk_proto::KeyMaterial::ExternalEd25519(_) | rtk_proto::KeyMaterial::CloudKms{..}))
+            {
+                return Err(Error::denied(
+                    "choose OpenPGP or a hardware signing key for the recovery role",
                 ));
+            }
+            if statement.signatures.is_empty() {
+                return super::governance::ask_controllers(
+                    operation,
+                    &runtime,
+                    statement.statement,
+                )
+                .await;
             }
             let evidence = input
                 .evidence
@@ -89,6 +93,11 @@ pub(super) async fn views(
     Option<rtk_authority::ExternalStatus>,
 )> {
     let endpoint = runtime.endpoint();
+    let polling = endpoint
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .external_key_status_polling();
     let remote = if principal == runtime.principal() {
         None
     } else {
@@ -219,7 +228,7 @@ pub(super) async fn views(
             forges: Vec::new(),
             passkey: binding.attestation().passkey_kind(),
             checked_at: binding.status_high_water(),
-            polling: rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
+            polling,
         });
     }
     let now = endpoint.now();
@@ -244,11 +253,21 @@ pub(super) async fn views(
                 .map(rtk_authority::ForgeObservation::advisory),
         );
     }
+    #[cfg(feature = "openpgp")]
+    for (key, issuers) in endpoint.certification_claims().await.map_err(domain)? {
+        if let Some(item) = items
+            .iter_mut()
+            .find(|item| item.key == rtk_api::dto::ControllerKeyId::from(key))
+        {
+            item.certification_statements.extend(issuers.into_iter().map(|fp|format!("Certification attributed to {}. Unverified issuer claim. Admission requires verification against the key named by the space.",data_encoding::HEXUPPER.encode(&fp))));
+        }
+    }
     Ok((items, status))
 }
 
 fn key_view(material: &rtk_proto::KeyMaterial) -> Result<rtk_api::dto::KeyView> {
     Ok(rtk_api::dto::KeyView {
+        certification_statements: Vec::new(),
         key: material.id().map_err(domain)?.into(),
         forge_advisories: Vec::new(),
         signer_disclosure: material.signer_disclosure(None),

@@ -11,9 +11,10 @@ use crate::{
     process::ProcessRole,
     supervisor::{ChildSpec, RestartPolicy, RoleHandle, RoleState, Supervisor, SupervisorPlan},
 };
+use rtk_env::log::{Step, note};
 use rtk_labels::inventory::{Destination, DestinationKind, Placement};
 use rtk_policy::Right;
-use rtk_proto::{OutcomeStatus, ResultStatus};
+use rtk_proto::OutcomeStatus;
 use rtk_sdk::{BrokerClient, EffectRunner, Endpoint};
 use rtk_types::{
     DeviceId, Generation, HasOutcome, MessageRef, Outcome, PrincipalId, RegistrationId, RequestId,
@@ -195,6 +196,34 @@ pub struct Extensions {
     declaring: tokio::sync::Mutex<()>,
 }
 
+/// Why a request or a grant starts nothing now, in words where waiting or asking again helps
+/// (§14.9, §16.4).
+fn unverified(error: &rtk_sdk::SdkError, what: &str) -> Error {
+    let outcome = error.outcome();
+    let reason = match outcome {
+        Outcome::PolicyInputStale => format!(
+            "a constraint on this {what} may not have reached this device, or its view of what was revoked is too old. Nothing was run. Try again once the device has caught up"
+        ),
+        Outcome::EpochStale => format!(
+            "this {what} was made before something this device missed for good, so nobody can tell it whether the {what} was restricted since. Nothing was run. Make the {what} again"
+        ),
+        Outcome::Malformed => format!(
+            "the arguments of this {what} do not match the schema the extension declares. Nothing was run"
+        ),
+        _ => {
+            return Error::refused(
+                outcome,
+                if what == "grant" {
+                    "extension grant authority"
+                } else {
+                    "extension request authority"
+                },
+            );
+        }
+    };
+    Error::Explained { outcome, reason }
+}
+
 impl Extensions {
     pub(crate) fn new(
         catalog: Arc<Catalog>,
@@ -308,22 +337,13 @@ impl Extensions {
         client: &BrokerClient,
         instance: &Instance,
         added: &[Destination],
-        persists_plaintext_to_disk: bool,
     ) -> Result<()> {
         let _declaring = self.declaring.lock().await;
         self.update(endpoint, instance.space, instance.id, |state| {
             state.declared = merged(&state.declared, added)
         })
         .await?;
-        declare(
-            endpoint,
-            client,
-            instance.space,
-            &[],
-            added,
-            persists_plaintext_to_disk,
-        )
-        .await
+        declare(endpoint, client, instance.space, &[], added).await
     }
 
     /// What the other instances of this endpoint in `space` declare, from their records. A
@@ -377,7 +397,7 @@ impl Extensions {
             })
             .collect();
         if !retire.is_empty() {
-            declare(endpoint, client, space, &retire, &[], false).await?;
+            declare(endpoint, client, space, &retire, &[]).await?;
         }
         self.update(endpoint, space, id, |state| state.declared = keep.to_vec())
             .await
@@ -546,14 +566,8 @@ impl Extensions {
             state.module_hash = Some(pinned.pin)
         })
         .await?;
-        self.declare_added(
-            endpoint,
-            client,
-            instance,
-            &added,
-            pinned.package.manifest.state.is_some(),
-        )
-        .await?;
+        self.declare_added(endpoint, client, instance, &added)
+            .await?;
         // What an earlier incarnation declared and this module does not is retired now.
         self.settle(endpoint, client, space, instance.id, &added)
             .await?;
@@ -688,14 +702,17 @@ impl Extensions {
         let mut spent = Vec::new();
         for source in sources {
             let held = endpoint
-                .verified_request(instance.space, *source)
+                .verified_grant(
+                    instance.space,
+                    *source,
+                    operation.map(|operation| (operation.to_string(), Vec::new())),
+                )
                 .await
-                .map_err(|error| Error::refused(error.outcome(), "extension grant authority"))?;
+                .map_err(|error| unverified(&error, "grant"))?;
             let grant: Grant = rtk_codec::from_slice(&held.arguments)
                 .map_err(|_| Error::malformed("extension grant"))?;
             let manifest = &live.package.package.manifest;
-            if grant_name(&grant.capability)
-                .is_none_or(|name| held.operation != format!("ext:grant:{name}"))
+            if held.operation != format!("ext:grant:{}", grant_name(&grant.capability))
                 || grant.instance != instance.id
                 || grant.generation != generation
                 || grant.space != instance.space
@@ -717,6 +734,21 @@ impl Extensions {
                 if !canonical {
                     return Err(Error::denied("extension network origin"));
                 }
+            }
+            // Nobody else lends out what this device's principal holds (§7.11, §16.1).
+            if matches!(grant.capability, Capability::SecretUse { .. })
+                && held.requester
+                    != endpoint
+                        .identity()
+                        .await
+                        .map_err(domain)?
+                        .certificate
+                        .statement
+                        .principal
+            {
+                return Err(Error::denied(
+                    "the use of a secret is granted only by the principal whose device holds it",
+                ));
             }
             if let Some(bound) = grant.invocation {
                 spent.push((*source, bound));
@@ -747,6 +779,7 @@ impl Extensions {
     /// own authority is the only authority the guest has, plus the grants named here.
     pub async fn invoke(
         &self,
+        context: &Arc<crate::ops::DispatchContext>,
         endpoint: &Endpoint,
         client: &BrokerClient,
         space: SpaceId,
@@ -757,7 +790,7 @@ impl Extensions {
         let held = endpoint
             .verified_request(space, request)
             .await
-            .map_err(|error| Error::refused(error.outcome(), "extension request authority"))?;
+            .map_err(|error| unverified(&error, "request"))?;
         let operation: rtk_types::ExtensionKind = held
             .operation
             .parse()
@@ -787,7 +820,11 @@ impl Extensions {
             live.declaration.generation,
         )
         .await?;
-        let runner = EffectRunner::new(endpoint.clone());
+        let origin = rtk_proto::ExtensionOrigin {
+            operation: operation.clone(),
+            module: Some((live.declaration.module_hash, live.declaration.generation)),
+        };
+        let runner = EffectRunner::for_extension(endpoint.clone(), origin.clone());
         let current = endpoint
             .request_snapshot(space, request)
             .await
@@ -826,6 +863,7 @@ impl Extensions {
         // never found alive. Other requests keep running: nothing is revoked here.
         let until = endpoint.now().saturating_add(GRANT_WINDOW);
         let admitted = Admitted {
+            origin: origin.clone(),
             instance: instance.id,
             generation: live.declaration.generation,
             scope: InvocationScope {
@@ -883,6 +921,8 @@ impl Extensions {
             _ => return Err(Error::malformed("extension invoke reply")),
         }
         let mut performed = false;
+        // The same claim backs either host call. A local credential operation has no external attempt.
+        let mut used = false;
         // The invocation's wall clock covers the time it is blocked in a host call (§16.3). The
         // child enforces it on the guest; this is the same bound on the work done for the guest
         // here, which would otherwise outlive the invocation by as long as the remote end takes.
@@ -900,7 +940,7 @@ impl Extensions {
                 match instance.exchange(Command::Collect { request }).await? {
                     Response::Pending(id) if id == request => tokio::time::sleep(POLL).await,
                     Response::Effect { request: id, call } if id == request => {
-                        let answer = if std::mem::replace(&mut performed, true) {
+                        let answer = if used || std::mem::replace(&mut performed, true) {
                             EffectAnswer::Refused(Outcome::PolicyDenied)
                         } else if let Err(error) = self
                             .begin_effect(endpoint, &instance, admitted.generation, request)
@@ -933,6 +973,33 @@ impl Extensions {
                         };
                         instance.unit(Command::Effect { request, answer }).await?;
                     }
+                    Response::SecretUse { request: id, call } if id == request => {
+                        let answer = if performed || std::mem::replace(&mut used, true) {
+                            EffectAnswer::Refused(Outcome::PolicyDenied)
+                        } else if let Err(error) = self
+                            .begin_effect(endpoint, &instance, admitted.generation, request)
+                            .await
+                        {
+                            EffectAnswer::Refused(error.outcome())
+                        } else {
+                            tokio::select! {
+                                biased;
+                                _ = tokio::time::sleep_until(deadline) => {
+                                    EffectAnswer::Refused(Outcome::ExtensionBudgetExceeded {
+                                        axis: rtk_types::MeterAxis::WallClock,
+                                    })
+                                }
+                                _ = active.2.cancelled() => EffectAnswer::Refused(Outcome::TimedOut),
+                                answer = super::effect::use_secret(
+                                    context,
+                                    endpoint,
+                                    &admitted,
+                                    call,
+                                ) => answer,
+                            }
+                        };
+                        instance.unit(Command::Effect { request, answer }).await?;
+                    }
                     Response::Completed(result) => return Ok(result),
                     Response::Refused(error) => return Err(domain(error)),
                     _ => return Err(Error::malformed("extension collect reply")),
@@ -956,13 +1023,21 @@ impl Extensions {
         // However the invocation ended, the record of its effect is brought up to date: it
         // stays while the journal does not show the effect finished, so a refusal or a lost
         // process does not lose it.
-        if performed {
+        if performed || used {
             self.settle_effect(endpoint, &instance, request).await;
-            // The guest had no answer to work with, so what it made of that is not the request's.
-            if let Some(completion) = endpoint
-                .result_without_answer(space, request)
-                .await
-                .map_err(domain)?
+            if used {
+                performed = runner
+                    .journaled_attempt(space, request)
+                    .await
+                    .map_err(domain)?
+                    .is_some();
+            }
+            // A private projection is absent from the posted result even when the guest got it.
+            if (!used || !matches!(&finished, Ok(Ok(_))))
+                && let Some(completion) = endpoint
+                    .result_without_answer(space, request)
+                    .await
+                    .map_err(domain)?
             {
                 self.checkpoint(endpoint, &instance).await?;
                 return Ok(Invocation {
@@ -1008,7 +1083,7 @@ impl Extensions {
                 .contains(super::defects::DESTINATION)
         {
             for sent in
-                super::defects::dispatch(endpoint, &operation, space, held.thread, request, &result)
+                super::defects::dispatch(endpoint, &origin, space, held.thread, request, &result)
                     .await?
             {
                 client
@@ -1017,11 +1092,16 @@ impl Extensions {
                     .map_err(domain)?;
             }
         }
+        // What the module emitted under one of its kinds is a message of that kind (§6.1).
+        if admitted.holds(&Capability::Output, endpoint.now()) {
+            self.send_kinds(endpoint, client, &live, &origin, &held, request, &result)
+                .await?;
+        }
         if !performed {
             let body = rtk_codec::to_vec(&(result.value, &result.output))
                 .map_err(|_| Error::malformed("extension output"))?;
             let outbox = endpoint
-                .send_result(space, held.thread, request, ResultStatus::Completed, body)
+                .send_extension_result(space, held.thread, request, origin, body)
                 .await
                 .map_err(domain)?;
             client
@@ -1049,6 +1129,62 @@ impl Extensions {
             result: Some(result),
             completion,
         })
+    }
+
+    /// Send each output that names a kind the verified manifest declares as a message of that kind.
+    /// Each is queued once for its place in the request's output, so a repeated invocation sends
+    /// none twice.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_kinds(
+        &self,
+        endpoint: &Endpoint,
+        client: &BrokerClient,
+        live: &Live,
+        origin: &rtk_proto::ExtensionOrigin,
+        held: &rtk_sdk::VerifiedRequest,
+        request: RequestId,
+        result: &InvocationResult,
+    ) -> Result<()> {
+        let space = held.message.space;
+        for (index, output) in result.output.iter().enumerate() {
+            let Some(kind) = &output.kind else { continue };
+            // The process names the kind; only the manifest this endpoint verified declares it.
+            if !live.package.package.manifest.kinds.contains(kind) {
+                return Err(Error::denied("extension message kind"));
+            }
+            let intent =
+                rtk_proto::tagged_digest("ratatoskr.extension.message/1", &(request, index as u64))
+                    .map_err(domain)?;
+            let mut key = [0; 16];
+            key.copy_from_slice(&intent[..16]);
+            let sent = endpoint
+                .send_extension_message(
+                    space,
+                    held.thread,
+                    request,
+                    origin.clone(),
+                    kind.clone(),
+                    output.bytes.to_vec(),
+                    RequestId::from_bytes(key),
+                    intent,
+                )
+                .await
+                .map_err(domain)?;
+            client
+                .wait_accepted(sent, BROKER_WAIT)
+                .await
+                .map_err(domain)?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Extension,
+                "extension message sent",
+                space = space,
+                request = request,
+                instance = live.declaration.instance,
+                output = index
+            );
+        }
+        Ok(())
     }
 
     /// Replace the running module of `namespace` with another provisioned one (PRD §16.5):
@@ -1148,14 +1284,8 @@ impl Extensions {
         // Declared before the new module can hold the capability that needs declaring, and kept
         // beside the old module's: the old generation is still running, and may still receive
         // plaintext and export logs, until the swap has activated and its requests have ended.
-        self.declare_added(
-            endpoint,
-            client,
-            &instance,
-            &new_destinations,
-            candidate.package.manifest.state.is_some(),
-        )
-        .await?;
+        self.declare_added(endpoint, client, &instance, &new_destinations)
+            .await?;
         // Validated and declared. From here no new request may start under the generation being
         // replaced (§16.5 step 2); the guard lets them start again however this ends.
         let _resume = self.quiesce(&instance).await;
@@ -1663,7 +1793,46 @@ impl Extensions {
         endpoint: &Endpoint,
         client: &BrokerClient,
     ) -> Looked {
-        looked_up(self, operation, permit, endpoint, client).await
+        let answer = looked_up(self, operation, permit).await;
+        if matches!(answer, Looked::Missing)
+            && let Err(outcome) =
+                super::effect::resume(endpoint, client, self, operation, permit).await
+        {
+            note!(
+                Debug,
+                Step::Extension,
+                "extension continuation deferred",
+                space = permit.space,
+                request = permit.request,
+                attempt = permit.attempt,
+                outcome
+            );
+        }
+        answer
+    }
+
+    /// What that system shows of the effect whose key `permit` carries, for the runner that is
+    /// deciding whether to make the call again. Nothing is resumed here.
+    #[cfg(feature = "notify")]
+    pub(crate) async fn shown_by_key(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Looked {
+        looked_up(self, operation, permit).await
+    }
+
+    /// The caller already holds the original request lock. Never enter
+    /// continuation or issue a new permit under an appointment.
+    pub(crate) async fn original_receipt(
+        &self,
+        operation: &rtk_wasm::OperationDescriptor,
+        permit: &rtk_sdk::EffectPermit,
+    ) -> Option<rtk_sdk::Shown> {
+        match looked_up(self, operation, permit).await {
+            Looked::Shown(shown) => Some(shown),
+            Looked::Missing | Looked::Unanswered => None,
+        }
     }
 
     /// Stop every instance and retire what it declared. A declaration that cannot be retired
@@ -1792,14 +1961,12 @@ async fn declare(
     space: SpaceId,
     removed: &[Destination],
     added: &[Destination],
-    persists_plaintext_to_disk: bool,
 ) -> Result<()> {
     let outbox = endpoint
         .update_egress_destinations(
             space,
             removed.iter().map(|d| d.id).collect(),
             added.to_vec(),
-            persists_plaintext_to_disk,
         )
         .await
         .map_err(domain)?;

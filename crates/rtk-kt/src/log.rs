@@ -84,22 +84,100 @@ impl KtAttribute {
 }
 
 impl KtEntry {
+    /// Check an exact, independently verified external grant against the current directory (§4.11).
+    pub fn holds_role(&self, grant: &rtk_proto::CredentialRole) -> bool {
+        self.attributes.iter().any(|attribute| {
+            matches!(attribute, KtAttribute::ExternalKeyRole(role)
+            if role.key_fingerprint == grant.key.0 && role.role == grant.role.kt_name()
+            && role.valid_from == grant.valid_from && role.expires_at == Some(grant.expires)
+            && role.revoked_at.is_none() && role.compromised_since.is_none())
+        })
+    }
+
+    /// Publish the signed credential together with the RCE authority certificate.
+    /// A contact needs no access to the principal's journal to follow a renewal (§4.1).
+    pub fn credential_proof(&mut self, signature: rtk_crypto::Signature, issuer: Vec<u8>) {
+        self.attributes.retain(|a| {
+            !matches!(
+                a,
+                KtAttribute::CredentialSignature(_) | KtAttribute::CredentialIssuer(_)
+            )
+        });
+        self.attributes
+            .push(KtAttribute::CredentialSignature(signature));
+        self.attributes.push(KtAttribute::CredentialIssuer(issuer));
+    }
+
     /// Replace the §20.1 decision markers from the same journal replay as
     /// the active device list. No earlier marker survives a new publication.
+    /// `touch` says where a security key's touch separates a decision.
     pub fn set_deciding_devices(
         &mut self,
         decides: impl Fn(rtk_types::DeviceId, &ControllerSet) -> bool,
+        touch: impl Fn(rtk_types::DeviceId) -> bool,
     ) {
-        self.attributes
-            .retain(|a| !matches!(a, KtAttribute::DecidingDevice(_)));
+        self.attributes.retain(|a| {
+            !matches!(
+                a,
+                KtAttribute::DecidingDevice(_) | KtAttribute::TouchDevice(_)
+            )
+        });
         if let Some(set) = &self.controller_set {
             for listed in &self.devices {
                 if decides(listed.device, set) {
                     self.attributes
                         .push(KtAttribute::DecidingDevice(listed.device));
                 }
+                if touch(listed.device) {
+                    self.attributes
+                        .push(KtAttribute::TouchDevice(listed.device));
+                }
             }
         }
+    }
+
+    /// The controller whose touch `confirmed` names, if by this entry it is one at `now` and its
+    /// touch separates a decision on that device (§20.1, §25 B3). That it signed the confirmation is
+    /// for the caller to check, with `rtk_identity::verify_listed_presence`.
+    pub fn touch_key(
+        &self,
+        confirmed: &rtk_proto::CeremonyConfirmation,
+        now: Timestamp,
+    ) -> Option<&rtk_proto::KeyMaterial> {
+        let rtk_proto::CeremonyChannel::HardwareAuthenticator(presence) = &confirmed.channel else {
+            return None;
+        };
+        self.touch_controller(confirmed.device, presence.key, now)
+    }
+
+    /// Another key that signed a grant on the same channel needs its own live binding (§4.11).
+    pub fn touch_controller(
+        &self,
+        device: rtk_types::DeviceId,
+        id: rtk_proto::ControllerKeyId,
+        now: Timestamp,
+    ) -> Option<&rtk_proto::KeyMaterial> {
+        let holds = |role: &ExternalKeyRoleBinding| {
+            role.key_fingerprint == id.0
+                && role.role == rtk_proto::BindingRole::Controller.kt_name()
+                && role.revoked_at.is_none()
+                && role.compromised_since.is_none()
+                && role.valid_from <= now
+                && role.expires_at.is_some_and(|expiry| now < expiry)
+        };
+        if !self.attributes.contains(&KtAttribute::TouchDevice(device))
+            || !self
+                .attributes
+                .iter()
+                .any(|a| matches!(a, KtAttribute::ExternalKeyRole(role) if holds(role)))
+        {
+            return None;
+        }
+        self.controller_set
+            .as_ref()?
+            .keys()
+            .iter()
+            .find(|key| key.id().is_ok_and(|other| other == id))
     }
 
     /// An ambiguous or missing enrollment confirmation cannot establish first admission.
@@ -123,11 +201,16 @@ pub enum KtAttribute {
     /// The signature on the sole listed credential. A restored authority can attest
     /// membership to peers before the member reconnects (§4.7, §19).
     CredentialSignature(rtk_crypto::Signature),
+    /// Canonical IdentityAuthorityKeyCertificate for the listed credential (§4.1).
+    CredentialIssuer(#[serde(with = "serde_bytes")] Vec<u8>),
     /// The authority's original admission, retained across rotations and removals
     /// so a broker can start journal replay at enrollment (§4.6).
     EnrollmentCertificate(Box<rtk_proto::Signed<DeviceCertificate>>),
     /// Still eligible to decide on this principal's journal (§20.1).
     DecidingDevice(rtk_types::DeviceId),
+    /// No agent reaches the person's session on this device, by its custodian's statement in the
+    /// journal, so the touch of a security key there separates a decision (§12.9 CC-2, §25 B3).
+    TouchDevice(rtk_types::DeviceId),
     /// The authority authenticated the first certificate's external admitting device (§4.2).
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
@@ -511,6 +594,8 @@ pub struct TransparencyLog<S: LogStore> {
 /// One view per device and key, in first publication order (§4.5).
 #[derive(Default)]
 struct Listings {
+    // The key in the same publication that first listed a legacy link.
+    links: BTreeMap<rtk_types::DeviceId, rtk_crypto::VerifyingKey>,
     seen: std::collections::HashSet<(rtk_types::DeviceId, rtk_crypto::VerifyingKey)>,
     devices: Vec<DeviceCertificate>,
 }
@@ -600,12 +685,39 @@ impl<S: LogStore> TransparencyLog<S> {
     fn remember(devices: &mut BTreeMap<PrincipalId, Listings>, record: &LogLeaf) {
         if let LookupIdentifier::Principal(principal) = &record.identifier {
             let listed = devices.entry(*principal).or_default();
+            let current: BTreeMap<_, _> = record
+                .entry
+                .devices
+                .iter()
+                .map(|cert| (cert.device, cert.device_key))
+                .collect();
             for cert in &record.entry.devices {
                 if listed.seen.insert((cert.device, cert.device_key)) {
+                    if let rtk_proto::Admitter::Device(by) = cert.admitted_by
+                        && by != cert.device
+                        && let Some(key) = current.get(&by)
+                    {
+                        listed.links.entry(cert.device).or_insert(*key);
+                    }
                     listed.devices.push(cert.clone());
                 }
             }
         }
+    }
+
+    /// Signer at first publication of an exact linked device (§4.3), for
+    /// older directories that did not record their signed enrollment chain.
+    pub fn link_signer(&self, certificate: &DeviceCertificate) -> Option<rtk_crypto::VerifyingKey> {
+        let listed = self.devices.get(&certificate.principal)?;
+        if listed
+            .devices
+            .iter()
+            .find(|c| c.device == certificate.device)?
+            != certificate
+        {
+            return None;
+        }
+        listed.links.get(&certificate.device).copied()
     }
 
     /// Historical evidence for a principal, including devices and keys no longer current.

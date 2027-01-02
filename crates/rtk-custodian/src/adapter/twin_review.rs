@@ -77,14 +77,8 @@ impl Acceptance {
     }
 }
 
-#[derive(Deserialize)]
-struct Trust {
-    signers: ReleaseSignerSet,
-    log: String,
-}
-
 fn accepted(adapter: &str, operation: &str, origin: &str, issuer: Option<&str>) -> bool {
-    let Ok(trust) = serde_json::from_str::<Trust>(include_str!("twin-signers.json")) else {
+    let Some(trust) = super::review::trust() else {
         return false;
     };
     let Ok(records) =

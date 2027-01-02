@@ -70,6 +70,32 @@ impl Drop for TerminalEchoGuard {
     }
 }
 
+/// The Windows console returns to its former mode when this ends.
+#[cfg(windows)]
+struct TerminalEchoGuard {
+    original: u32,
+}
+
+#[cfg(windows)]
+impl TerminalEchoGuard {
+    fn disable() -> Result<Self, SurfaceError> {
+        use winapi_util::{HandleRef, console};
+        /// `ENABLE_ECHO_INPUT`. Line input stays on, so a mistyped key can still be taken back.
+        const ECHO: u32 = 0x0004;
+        let original = console::mode(HandleRef::stdin()).map_err(|_| SurfaceError::Malformed)?;
+        console::set_mode(HandleRef::stdin(), original & !ECHO)
+            .map_err(|_| SurfaceError::Malformed)?;
+        Ok(Self { original })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TerminalEchoGuard {
+    fn drop(&mut self) {
+        let _ = winapi_util::console::set_mode(winapi_util::HandleRef::stdin(), self.original);
+    }
+}
+
 pub(crate) struct DriverTask(pub(crate) Option<tokio::task::JoinHandle<()>>);
 
 impl Drop for DriverTask {
@@ -158,12 +184,15 @@ pub enum SurfaceError {
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
     #[error(
-        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+        "the organization, which somebody else runs, did not let this installation add an agent: repeat the command, or ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
     /// The daemon's words about directories that keep an agent from being reached or added.
     #[error("{0}")]
     AgentsOff(String),
+    /// The authority refused to give the parent a ticket for a named agent.
+    #[error("{1}")]
+    AgentRefused(Outcome, String),
     #[error(
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
@@ -177,7 +206,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::BackupPasskey(outcome, _) => outcome.clone(),
+            Self::BackupPasskey(outcome, _) | Self::AgentRefused(outcome, _) => outcome.clone(),
             Self::Malformed | Self::TwoAgents | Self::NoBackupKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
@@ -996,6 +1025,7 @@ pub struct Invocation {
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
     pub(crate) invited: Option<invite_link::Told>,
+    pub(crate) direct_notify: Option<(rtk_api::dto::Platform, String, rtk_types::SecretHandleId)>,
     pub(crate) bundle_output: Option<PathBuf>,
     pub(crate) replace_backup: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
@@ -1019,6 +1049,7 @@ impl Invocation {
             uploads: Vec::new(),
             passphrase: None,
             invited: None,
+            direct_notify: None,
             bundle_output: None,
             replace_backup: None,
             delegate_program: None,
@@ -1133,6 +1164,13 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
         if let Some(retry_after) = reply.get("retry_after").filter(|value| !value.is_null()) {
             rendered.push_str(&format!(" retry_after={retry_after}"));
         }
+        if value["operation"] == OperationId::StateWrite.as_str()
+            && let Ok(receipt) =
+                serde_json::from_value::<rtk_api::dto::StateWriteReceipt>(reply["result"].clone())
+            && let Ok(args) = serde_json::to_string(&receipt)
+        {
+            rendered.push_str(&format!("\nrtk state result --args '{args}'"));
+        }
         if value["operation"] == OperationId::Enroll.as_str()
             && let Some(claim) = reply["result"]["claim"].as_str()
             && let Some(next) = reply["result"]["next"].as_str()
@@ -1169,6 +1207,7 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                     Some(format!("Compare space {} at epoch {} over a separate trusted channel.\nSafety number {}", head.space, head.epoch, head.safety_number().ok()?))
                 })
                 .or_else(|| invitation_note(result).map(str::to_owned))
+                .or_else(|| refusals_note(result))
                 .or_else(|| {
                     [
                         OperationId::SecretGet,
@@ -1239,19 +1278,43 @@ fn invitation_note(result: &serde_json::Value) -> Option<&'static str> {
     )
 }
 
+/// A run that used its secret completes, and its tool may not say that it was refused in between.
+fn refusals_note(result: &serde_json::Value) -> Option<String> {
+    let refusals: Vec<_> = result
+        .get("refusals")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    (!refusals.is_empty()).then(|| {
+        format!(
+            "The tool used the secret, and other requests of it for the secret were refused: {}",
+            refusals.join(", ")
+        )
+    })
+}
+
 /// PRD §6.14: until a call's media has a §22.4 review record, every human-facing view of the
 /// call says it is unproven. The call views carry the machine-readable status as `assurance`,
-/// directly or under `call`.
+/// directly, under `call` or in the discovery page.
 fn call_media_note(result: &serde_json::Value) -> Option<&'static str> {
-    let status = result
-        .get("assurance")
-        .or_else(|| result.pointer("/call/assurance"))?
-        .as_str()?;
-    matches!(
-        status,
-        "unimplemented" | "implemented-unproven" | "unreviewed"
-    )
-    .then_some("call media is unproven in this build")
+    std::iter::once(result)
+        .chain(result.get("call"))
+        .chain(
+            result
+                .get("items")
+                .and_then(|items| items.as_array())
+                .into_iter()
+                .flatten()
+                .filter(|item| item.get("announcement").is_some()),
+        )
+        .any(|item| {
+            matches!(
+                item.get("assurance").and_then(|s| s.as_str()),
+                Some("unimplemented" | "implemented-unproven" | "unreviewed")
+            )
+        })
+        .then_some("call media is unproven in this build")
 }
 
 /// Find the exit code belonging to a response envelope. Unknown future outcomes remain code 6.
@@ -1290,13 +1353,19 @@ pub(crate) fn read_secret_value_with_capacity(
         return Err(SurfaceError::Malformed);
     }
     if file.is_none() && io::stdin().is_terminal() {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let _echo = TerminalEchoGuard::disable()?;
             let mut input = stdin_file()?;
-            return read_terminal_value(&mut input, expected_len);
+            let value = read_terminal_value(&mut input, expected_len)?;
+            // A Windows console hands other characters over in its own code page, so what custody
+            // kept would differ from what was typed. A pipe or a file carries them unchanged.
+            if cfg!(windows) && !value.is_ascii() {
+                return Err(SurfaceError::Malformed);
+            }
+            return Ok(value);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             return Err(SurfaceError::Malformed);
         }
@@ -1330,11 +1399,7 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
 #[cfg(windows)]
 fn stdin_file() -> Result<std::fs::File, SurfaceError> {
     use std::os::windows::io::AsHandle;
-    let input = io::stdin();
-    if input.is_terminal() {
-        return Err(SurfaceError::Malformed);
-    }
-    input
+    io::stdin()
         .as_handle()
         .try_clone_to_owned()
         .map(std::fs::File::from)
@@ -1344,7 +1409,6 @@ fn stdin_file() -> Result<std::fs::File, SurfaceError> {
 pub(crate) fn read_stdin_line(capacity: usize) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
     #[cfg(any(unix, windows))]
     {
-        #[cfg(unix)]
         let _echo = io::stdin()
             .is_terminal()
             .then(TerminalEchoGuard::disable)
@@ -1385,7 +1449,8 @@ fn read_terminal_value<R: io::Read>(
     capacity: Option<usize>,
 ) -> Result<Zeroizing<Vec<u8>>, SurfaceError> {
     let limit = capacity.unwrap_or(MAX_SECRET_BYTES);
-    let mut value = Zeroizing::new(Vec::with_capacity(limit));
+    // One more for the carriage return that ends a line on Windows.
+    let mut value = Zeroizing::new(Vec::with_capacity(limit + 1));
     let mut byte = Zeroizing::new([0_u8; 1]);
     loop {
         let read = reader
@@ -1394,7 +1459,7 @@ fn read_terminal_value<R: io::Read>(
         if read == 0 || byte[0] == b'\n' {
             break;
         }
-        if value.len() == limit {
+        if value.len() > limit {
             return Err(SurfaceError::Malformed);
         }
         value.push(byte[0]);
@@ -1402,12 +1467,26 @@ fn read_terminal_value<R: io::Read>(
     if value.last() == Some(&b'\r') {
         value.pop();
     }
+    if value.len() > limit {
+        return Err(SurfaceError::Malformed);
+    }
     Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Windows console ends a line with both characters, also after a value of full length.
+    #[test]
+    fn a_typed_value_ends_at_either_kind_of_line() {
+        for ending in ["\n", "\r\n", ""] {
+            let line = format!("abcd{ending}");
+            let read = |limit| read_terminal_value(&mut line.as_bytes(), Some(limit));
+            assert_eq!(read(4).unwrap().as_slice(), b"abcd");
+            assert!(read(3).is_err());
+        }
+    }
 
     #[test]
     fn human_report_keeps_proposal_and_retry_fields() {
@@ -1430,11 +1509,26 @@ mod tests {
     }
 
     #[test]
+    fn human_run_output_says_what_was_refused_in_between() {
+        let mut run = serde_json::json!({"exit": 0, "output": "done"});
+        let silent = render(&completed(run.clone()), false);
+        assert_eq!(silent, serde_json::to_string_pretty(&run).unwrap());
+        run["refusals"] = serde_json::json!(["policy-input-stale", "secret-use-denied"]);
+        let text = render(&completed(run), false);
+        let last = text.lines().last().unwrap();
+        assert!(last.ends_with("were refused: policy-input-stale, secret-use-denied"));
+    }
+
+    #[test]
     fn human_call_output_says_the_media_is_unproven() {
         // A call view, and the media status that holds one.
         let view = serde_json::json!({"active": true, "assurance": "unreviewed"});
         let status = serde_json::json!({"connected": true, "call": view});
-        for result in [view, status] {
+        let page = serde_json::json!({"items": [
+            {"announcement": {}, "assurance": "reviewed"},
+            {"announcement": {}, "assurance": "unreviewed"},
+        ]});
+        for result in [view, status, page] {
             let text = render(&completed(result.clone()), false);
             assert!(text.starts_with("call media is unproven in this build\n"));
             // The state itself follows, unchanged.

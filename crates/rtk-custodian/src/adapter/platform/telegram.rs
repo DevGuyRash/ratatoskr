@@ -3,6 +3,7 @@
 //! supergroup is refused with the group's new number, and is made there.
 use super::transfer::{json_bytes, multipart, object, segment, whole};
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_types::HasOutcome;
 use serde_json::{Value, json};
 
@@ -13,7 +14,7 @@ const PROPOSED: &str = "If this chat is bridged to a Ratatoskr space, this is no
 
 /// Telegram makes a link of any `@name` it finds, and tells whoever has that name. Mirrored text
 /// mentions nobody.
-fn unmentioned(text: &str) -> String {
+pub fn telegram_text(text: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut before = ' ';
     let mut rest = text.chars().peekable();
@@ -27,7 +28,7 @@ fn unmentioned(text: &str) -> String {
         }
         before = c;
     }
-    out
+    (out.chars().count() <= 4096).then_some(out)
 }
 /// Where the group a request named is now, when that is why Telegram refused it.
 fn moved(status: u16, body: &[u8]) -> Option<String> {
@@ -128,7 +129,12 @@ impl Custodian {
                 )
                 .await
             {
-                tracing::debug!(outcome = %error.outcome(), "a Telegram button was not answered");
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "a Telegram button was not answered; it goes on showing as working",
+                    outcome = error.outcome()
+                );
             }
         }
         Ok((status, body))
@@ -147,13 +153,14 @@ impl Custodian {
         text: &str,
         files: &[File],
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        let text = telegram_text(text).ok_or_else(outside)?;
         let mut chat = target.to_owned();
         let mut first = None;
         let mut parts = Vec::with_capacity(files.len() + 1);
         let words = (!text.trim().is_empty() || files.is_empty()).then_some(None);
         for part in words.into_iter().chain(files.iter().map(Some)) {
             let sent = self
-                .telegram_part(plan, dest, value, received, &mut chat, text, part)
+                .telegram_part(plan, dest, value, received, &mut chat, &text, part)
                 .await;
             // Once something is up, a later part that failed leaves the whole half made.
             let (status, body) = match sent {
@@ -202,7 +209,7 @@ impl Custodian {
                     "/sendMessage",
                     "application/json".to_owned(),
                     json_bytes(&json!({
-                        "chat_id": chat, "text": unmentioned(text),
+                        "chat_id": chat, "text": text,
                         "link_preview_options": {"is_disabled": true},
                     }))?,
                 ),
@@ -258,5 +265,32 @@ impl Custodian {
                     .is_some_and(|told| told.contains("message to delete not found"))
             });
         Ok((if gone { 404 } else { status }, body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// §22.8: Telegram's refusal is untrusted. Only a number names the group's new place.
+        #[test]
+        fn only_a_number_moves_a_group(
+            chat in any::<i64>(),
+            text in ".{0,32}",
+            raw in prop::collection::vec(any::<u8>(), 0..256),
+            status in 100_u16..600,
+        ) {
+            let answer = |chat: Value| {
+                json!({"ok": false, "parameters": {"migrate_to_chat_id": chat}}).to_string()
+            };
+            prop_assert_eq!(moved(400, answer(json!(chat)).as_bytes()), Some(chat.to_string()));
+            prop_assert_eq!(moved(400, answer(json!(text)).as_bytes()), None);
+            if status != 400 {
+                prop_assert_eq!(moved(status, answer(json!(chat)).as_bytes()), None);
+            }
+            let _ = moved(400, &raw);
+        }
     }
 }

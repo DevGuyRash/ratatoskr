@@ -10,9 +10,40 @@ use rtk_types::{DeviceId, Kind, LinkId, LinkLevel, PrincipalId, WakeLevel};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 pub const MAX_DEPOSIT: usize = 1024 * 1024;
-// Both ticket and deposit holders prove possession of a random credential released only
-// after complete local decryption. Reuse the same zeroizing, non-serializable value type.
-pub use crate::ticket::TicketCredential as DepositCredential;
+use crate::admission::not_admitted;
+use rtk_crypto::{Rng, sha256};
+use subtle::ConstantTimeEq;
+pub struct DepositCredential(Zeroizing<[u8; 16]>);
+impl DepositCredential {
+    pub fn generate(rng: &mut dyn Rng) -> Self {
+        let mut b = Zeroizing::new([0; 16]);
+        rng.fill_bytes(b.as_mut());
+        Self(b)
+    }
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() != 22 {
+            return Err(not_admitted());
+        }
+        let bytes = Zeroizing::new(
+            data_encoding::BASE64URL_NOPAD
+                .decode(text.as_bytes())
+                .map_err(|_| not_admitted())?,
+        );
+        let array = bytes.as_slice().try_into().map_err(|_| not_admitted())?;
+        Ok(Self(Zeroizing::new(array)))
+    }
+    /// Explicit export into a TLS POST body, never a URL, log or shortener request.
+    pub fn expose_for_redemption(&self) -> Zeroizing<String> {
+        Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(self.0.as_ref()))
+    }
+    /// What a broker keeps of the credential.
+    pub fn hash(&self) -> [u8; 32] {
+        sha256(self.0.as_ref())
+    }
+    pub(crate) fn matches(&self, hash: &[u8; 32]) -> bool {
+        bool::from(self.hash().ct_eq(hash))
+    }
+}
 const BOX_PREFIX: &[u8] = b"rtk-dropbox/2\n";
 pub struct SealedDropBox {
     pub(crate) link: LinkId,

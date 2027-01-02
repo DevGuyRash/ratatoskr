@@ -6,7 +6,7 @@ mod world;
 
 use common::{Member, WAIT, eventually};
 use rtk_adapters::{
-    activation::{Activation, Environment, Recovered, RunEnd, RunSettings, keep},
+    activation::{Authorized, Environment, Recovered, RunEnd, RunSettings, WakeBatch, keep},
     briefing::Rendered,
 };
 use rtk_env::{Clock, ManualClock, MemorySink, SystemClock, failpoints};
@@ -123,9 +123,17 @@ async fn activate(
         shown,
         named: Vec::new(),
     };
-    let activation = Activation::authorize(
-        agent.principal,
-        [&wakes[0].evidence],
+    let decisions = MemorySink::new();
+    let authorize = |agent| {
+        Authorized::by_traced(
+            agent,
+            [&wakes[0].evidence],
+            &briefing,
+            Some((&decisions, endpoint.now())),
+        )
+    };
+    assert!(authorize(rtk_types::PrincipalId::from_bytes([0; 16])).is_err());
+    let activation = authorize(agent.principal).unwrap().with(
         RunSettings {
             command: vec![
                 binary.display().to_string(),
@@ -134,16 +142,28 @@ async fn activate(
             ]
             .try_into()
             .unwrap(),
-            workspace: workspace.path().to_owned(),
+            workspace: Some(workspace.path().to_owned()),
             confined: false,
             limit_ms: 10_000,
             environment: Environment(vec![(role.into(), "agent".into())]),
             excluded_cores: Vec::new(),
         },
-        &briefing,
         workspace.path().join("run"),
-    )
-    .unwrap();
+    );
+    let records = decisions.take();
+    check_runtime_trace(&records, &[WakeBatch::MACHINE; 2]).unwrap();
+    for (record, expected) in records.iter().zip([false, true]) {
+        assert_eq!(
+            rtk_codec::from_slice::<bool>(&record.decision).unwrap(),
+            expected
+        );
+        assert!(
+            !record
+                .input
+                .windows(briefing.text.len())
+                .any(|w| w == briefing.text.as_bytes())
+        );
+    }
     endpoint
         .start_activation(run, briefing.shown)
         .await

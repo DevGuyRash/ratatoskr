@@ -98,11 +98,13 @@ impl Installation {
         let broker = serve(&directory, &clock, 0).await;
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
         let provision = RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: address.clone(),
             ca: std::fs::read(directory.join("tls.der")).unwrap(),
             broker: local_broker::key(&directory).unwrap(),
             anchor,
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         std::fs::write(
             state.path().join("remote-broker.rce"),
@@ -395,10 +397,7 @@ async fn an_installation_founded_by_a_clock_that_ran_ahead_works_once_it_is_righ
     home.clock.set(now);
     let home = home.off(DurationMs::from_mins(1)).await;
     home.corrected().await;
-    let template = home
-        .agent
-        .release_template(rtk_policy::SpaceTemplate::Solo)
-        .unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Solo);
     let space = home
         .agent
         .endpoint()
@@ -582,6 +581,8 @@ fn admission(
         issued_at: now,
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),

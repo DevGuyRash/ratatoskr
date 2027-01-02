@@ -68,7 +68,7 @@ pub const PROHIBITED: &[Rule] = &[
     },
     Rule {
         id: "PC-12",
-        description: "An acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure",
+        description: "An acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure",
     },
     Rule {
         id: "PC-13",
@@ -374,7 +374,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-05",
-        description: "fewer than *k* independent witnesses",
+        description: "too few independent witnesses for host confidentiality",
     },
     Rule {
         id: "LR-06",
@@ -382,31 +382,31 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-07",
-        description: "a live join link without approve-on-redeem",
+        description: "a live join link permits entry without approval. The space is open-sealed and joiners remain marked",
     },
     Rule {
         id: "LR-08",
-        description: "an L3 gateway link or a gateway delegate",
+        description: "the gateway operator and the delegate’s own services receive plaintext",
     },
     Rule {
         id: "LR-09",
-        description: "a gateway custodian for delegates",
+        description: "the gateway operator holds secret values for delegates",
     },
     Rule {
         id: "LR-10",
-        description: "a mirror or relay-sealed bridge",
+        description: "the bridge operator reads plaintext. A mirror also sends plaintext to the platform. Relay-sealed mail exposes the listed outer fields to mail providers",
     },
     Rule {
         id: "LR-11",
-        description: "a bridged pair space",
+        description: "the bridge operator and platform read everything in the bridged pair",
     },
     Rule {
         id: "LR-12",
-        description: "a notify registration",
+        description: "the platform receives fixed-schema activity metadata",
     },
     Rule {
         id: "LR-13",
-        description: "contained secret uses",
+        description: "contained secret uses are reveal-equivalent to the agents that hold them",
     },
     Rule {
         id: "LR-14",
@@ -414,7 +414,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-15",
-        description: "an attached shortener, and broker-enforced consent rules",
+        description: "the shortener sees click metadata and the host sees broker-enforced consent rules",
     },
     Rule {
         id: "LR-16",
@@ -422,7 +422,7 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-17",
-        description: "calls with speaking activity visible to the forwarder",
+        description: "the call forwarder sees speaking activity and video stream sizes and times",
     },
     Rule {
         id: "LR-18",
@@ -430,11 +430,11 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-19",
-        description: "controller separation class CC-3, and custodian class SC-3",
+        description: "controller separation is absent (CC-3). Members with SC-3 custody cannot receive S2",
     },
     Rule {
         id: "LR-20",
-        description: "a one-key controller set",
+        description: "a single controller key can take over the account",
     },
     Rule {
         id: "LR-21",
@@ -442,11 +442,11 @@ pub const LABEL_REDUCING: &[Rule] = &[
     },
     Rule {
         id: "LR-22",
-        description: "a PostgreSQL deployment with only asynchronous replication",
+        description: "the sequencer reports asynchronous replication only, so E1 is unavailable",
     },
     Rule {
         id: "LR-23",
-        description: "a human whose only interface has no ceremony channel",
+        description: "no ceremony channel is available. Decisions lack separated confirmation",
     },
 ];
 
@@ -635,11 +635,17 @@ pub struct ConfigFacts {
     pub notify_registration: bool,
     pub contained_secret_use: bool,
     pub host_terminated_ingest: bool,
-    pub shortener_or_broker_consent: bool,
+    pub shortener_attached: bool,
+    pub broker_consent: bool,
+    /// A space grants contained use. PC-45 checks each actual use separately.
+    pub contained_use_granted: bool,
     pub opaque_backup: bool,
     pub speaking_visible: bool,
     pub embedded_sequencer_without_witnesses: bool,
     pub s2_recipient_unsupported: bool,
+    /// CC-3 reduces the label independently of the recipient's S2 eligibility.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub controller_unseparated: bool,
     pub one_key_controller: bool,
     pub external_role_stale: bool,
     pub async_replication_only: bool,
@@ -836,7 +842,7 @@ fn reduction_triggered(id: &str, f: &ConfigFacts) -> bool {
         "LR-02" => f.enrollment_service_host,
         "LR-03" => f.escrow_key_host,
         "LR-04" => f.kt_stale,
-        "LR-05" => f.host_confidential && !f.witnesses_independent,
+        "LR-05" => !f.witnesses_independent,
         "LR-06" => f.member_declaration_missing,
         "LR-07" => f.live_join_link_without_approval,
         "LR-08" => f.l3_gateway_or_delegate,
@@ -844,13 +850,13 @@ fn reduction_triggered(id: &str, f: &ConfigFacts) -> bool {
         "LR-10" => f.mirror_or_relay_bridge,
         "LR-11" => f.bridged_pair,
         "LR-12" => f.notify_registration,
-        "LR-13" => f.contained_secret_use,
+        "LR-13" => f.contained_secret_use || f.contained_use_granted,
         "LR-14" => f.host_terminated_ingest,
-        "LR-15" => f.shortener_or_broker_consent,
+        "LR-15" => f.shortener_attached || f.broker_consent,
         "LR-16" => f.opaque_backup,
         "LR-17" => f.speaking_visible,
         "LR-18" => f.embedded_sequencer_without_witnesses,
-        "LR-19" => f.s2_recipient_unsupported,
+        "LR-19" => f.s2_recipient_unsupported || f.controller_unseparated,
         "LR-20" => f.one_key_controller,
         "LR-21" => f.external_role_stale,
         "LR-22" => f.async_replication_only,
@@ -895,6 +901,20 @@ fn outcome_for(rule: &Rule, facts: &ConfigFacts) -> Outcome {
         _ => Outcome::ProhibitedCombination { rule: rid(rule.id) },
     }
 }
+fn reduction_description(rule: &Rule, facts: &ConfigFacts) -> &'static str {
+    match (rule.id, facts.shortener_attached, facts.broker_consent) {
+        ("LR-19", _, _) if !facts.s2_recipient_unsupported => {
+            "controller separation is absent (CC-3)"
+        }
+        ("LR-19", _, _) if !facts.controller_unseparated => {
+            "members with SC-3 custody cannot receive S2"
+        }
+        ("LR-15", true, false) => "an attached shortener sees click metadata",
+        ("LR-15", false, true) => "broker-enforced consent rules disclosed to the host",
+        _ => rule.description,
+    }
+}
+
 pub fn validate(facts: &ConfigFacts) -> CombinationReport {
     let prohibited = PROHIBITED
         .iter()
@@ -910,7 +930,7 @@ pub fn validate(facts: &ConfigFacts) -> CombinationReport {
         .filter(|r| reduction_triggered(r.id, facts))
         .map(|r| LabelReduction {
             id: rid(r.id),
-            description: r.description.into(),
+            description: reduction_description(r, facts).into(),
         })
         .collect();
     CombinationReport {
@@ -951,7 +971,11 @@ pub fn apply_reductions(label: &mut LabelDecision, facts: &ConfigFacts) {
         }
         label.open_paths.push(crate::labels::OpenPath {
             path: None,
-            description: format!("{}: {}", reduction.id, reduction.description),
+            description: format!(
+                "{}: {}",
+                reduction.id,
+                reduction_description(reduction, facts)
+            ),
         });
     }
 }

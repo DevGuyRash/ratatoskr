@@ -332,6 +332,42 @@ pub fn verify_release_update(
     Ok(())
 }
 
+/// What the release signers sign of a tested listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListingStatement {
+    pub component: String,
+    pub build_digest: [u8; 32],
+    pub envelope_digest: [u8; 32],
+    pub hosted: bool,
+    pub last_pass: Timestamp,
+}
+impl ListingStatement {
+    /// Also the listing's entry in the release log.
+    pub fn digest(&self) -> Result<[u8; 32], KtError> {
+        Ok(rtk_crypto::sha256(&rtk_crypto::signed_bytes(
+            TESTED_LISTING,
+            &(
+                &self.component,
+                self.build_digest,
+                self.envelope_digest,
+                self.hosted,
+                self.last_pass,
+            ),
+        )?))
+    }
+    pub fn sign(&self, key: &SigningKey) -> Result<ReleaseSignature, KtError> {
+        sign(key, TESTED_LISTING, &self.digest()?)
+    }
+    /// Whether the threshold of `signers` signed it.
+    pub fn verify(
+        &self,
+        signers: &ReleaseSignerSet,
+        signatures: &[ReleaseSignature],
+    ) -> Result<(), KtError> {
+        signers.verify(TESTED_LISTING, &self.digest()?, signatures)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestedListing {
     pub component: String,
@@ -348,17 +384,17 @@ pub struct TestedListing {
     pub checkpoint: CheckpointNote,
 }
 impl TestedListing {
+    pub fn statement(&self) -> ListingStatement {
+        ListingStatement {
+            component: self.component.clone(),
+            build_digest: self.build_digest,
+            envelope_digest: self.envelope_digest,
+            hosted: self.hosted,
+            last_pass: self.last_pass,
+        }
+    }
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
-        Ok(rtk_crypto::sha256(&rtk_crypto::signed_bytes(
-            TESTED_LISTING,
-            &(
-                &self.component,
-                self.build_digest,
-                self.envelope_digest,
-                self.hosted,
-                self.last_pass,
-            ),
-        )?))
+        self.statement().digest()
     }
     #[allow(clippy::too_many_arguments)]
     pub fn verify(
@@ -370,7 +406,7 @@ impl TestedListing {
         release_origin: &str,
         release_log_key: &crate::TransparencyPublicKey,
     ) -> Result<(), KtError> {
-        signer_set.verify(TESTED_LISTING, &self.digest()?, &self.signatures)?;
+        self.statement().verify(signer_set, &self.signatures)?;
         if self.last_pass > now
             || (self.hosted && now.saturating_since(self.last_pass) >= DurationMs::from_days(30))
         {
@@ -412,5 +448,5 @@ pub fn sign_tested_listing(
     key: &SigningKey,
     listing: &TestedListing,
 ) -> Result<ReleaseSignature, KtError> {
-    sign(key, TESTED_LISTING, &listing.digest()?)
+    listing.statement().sign(key)
 }

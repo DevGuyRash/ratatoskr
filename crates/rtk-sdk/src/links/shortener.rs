@@ -247,6 +247,14 @@ impl<S: ExternalSystem> ExternalSystem for Bound<'_, S> {
     fn target(&self) -> &str {
         self.inner.target()
     }
+    async fn uses(
+        &self,
+        ledger: Option<rtk_proto::LedgerId>,
+        op: &str,
+        args: &[u8],
+    ) -> Option<[u8; 32]> {
+        self.inner.uses(ledger, op, args).await
+    }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         if !self.create {
             // Check on the first attempt as well as after recovery. The alias

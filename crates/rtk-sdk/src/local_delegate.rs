@@ -2,13 +2,14 @@
 //! mints the short-lived capability every operation runs under, and hands out only plaintext of
 //! the named threads. The process that serves the delegate decides its class from the isolation
 //! it built, authenticates it, and ends it.
+use rtk_env::log::{Step, note};
 use std::collections::BTreeSet;
 
 use rtk_crypto::VerifyingKey;
 use rtk_policy::{CapabilityToken, OperationRequest, Right};
 use rtk_types::{
     DelegateClass, DurationMs, Kind, MessageRef, Outcome, PrincipalId, RequestId, SecretHandleId,
-    Seq, SpaceId, ThreadId, Timestamp, defaults,
+    Seq, SpaceId, ThreadId, Timestamp,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -76,6 +77,8 @@ pub enum DelegateEnd {
     Revoked,
     /// The daemon that served it stopped.
     Stopped,
+    /// Work was stopped in its space, and the daemon ended its program (§14.5).
+    Halted,
 }
 
 /// A delegate of this endpoint. It is named after the key it signs with, so nobody can pass one
@@ -102,7 +105,6 @@ pub fn delegate_principal(holder: &VerifyingKey) -> Result<PrincipalId> {
 pub(crate) fn reconcile(
     ctx: &Ctx<'_>,
     declaration: &mut rtk_labels::EgressDeclaration,
-    attested: bool,
 ) -> Result<()> {
     let destinations = &mut declaration.destinations;
     for (_, delegate) in ctx.tx.scan::<LocalDelegate>(RECORD, &[])? {
@@ -115,10 +117,6 @@ pub(crate) fn reconcile(
         let found = destinations.iter().position(|d| d.id == destination.id);
         if found.is_some() == live {
             continue;
-        }
-        // A third party's signature covers the exact list.
-        if attested {
-            return Err(Outcome::PolicyDenied.into());
         }
         if let Some(index) = found {
             destinations.remove(index);
@@ -224,7 +222,7 @@ fn capability(
             rights,
             expires: scope
                 .expires
-                .min(ctx.now.saturating_add(defaults::CAPABILITY_TOKEN_LIFETIME)),
+                .min(ctx.now.saturating_add(ctx.bounds()?.longest_token(true))),
             threads: scope.threads.clone(),
             constraints,
         },
@@ -384,7 +382,14 @@ impl Endpoint {
             })
             .await
         {
-            tracing::warn!(%principal, %error, "could not withdraw delegate declaration");
+            note!(
+                Warn,
+                Step::Operator,
+                "the delegate ended here, but its declaration could not be withdrawn",
+                principal,
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         Ok(ended)
     }

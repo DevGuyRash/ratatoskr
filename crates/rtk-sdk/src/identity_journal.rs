@@ -33,6 +33,7 @@ use rtk_broker::wire::{
     AuthorityAccess, IdentityLog, IdentityLogProgress, IdentityLogRead, IdentityReceipt,
     IdentitySequenced, IdentitySubmit,
 };
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     DeviceControllerVeto, DeviceSetChange, IdentityContext, IdentityEvent, IdentityRecord,
     IdentityState, JournaledIdentity, RecoveryState, StatementRecord, StatementState,
@@ -122,6 +123,21 @@ pub(crate) fn unopposed_times(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
+    Ok(applied(ctx, principal, |_| true)?
+        .into_iter()
+        .filter_map(|record| match record.state {
+            StatementState::Applied { at } => Some((record.digest, at)),
+            _ => None,
+        })
+        .collect())
+}
+
+/// Only a signed read through the effective time proves an unopposed decision.
+pub(crate) fn applied(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    matches: impl Fn(&ControllerStatementBody) -> bool,
+) -> Result<Vec<StatementRecord>> {
     let Some(read) = completed_at(ctx, principal)? else {
         return Ok(Default::default());
     };
@@ -131,13 +147,9 @@ pub(crate) fn unopposed_times(
     };
     Ok(state
         .statements
-        .iter()
-        .filter_map(|record| match record.state {
-            StatementState::Applied { at } if record.position <= through && at <= read => {
-                Some((record.digest, at))
-            }
-            _ => None,
-        })
+        .into_iter()
+        .filter(|record| matches(&record.statement.statement.body))
+        .filter(|record| matches!(record.state,StatementState::Applied { at } if record.position <= through && at <= read))
         .collect())
 }
 
@@ -170,6 +182,19 @@ pub enum ControllerWrite {
     Contested,
 }
 
+/// Where a reveal stands that fewer controller keys signed than reveal at once (§12.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealStanding {
+    /// No controller put it before the principal's devices.
+    Unasked,
+    /// They may still object, until then.
+    Waits(Timestamp),
+    /// One objected, or it was signed with a key that no longer counts.
+    Stopped,
+    /// Nobody objected in time.
+    Settled,
+}
+
 /// The proposal ID a pending statement or recovery event is shown and vetoed by.
 pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
     let mut id = [0; 16];
@@ -196,7 +221,83 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
     }
     credential.require_home()?;
     let partner = crate::partner::find(ctx.tx, credential.org)?.ok_or(Outcome::PolicyInputStale)?;
-    Ok(partner.broker.broker)
+    crate::server_keys::newest(ctx.tx, partner.broker.broker)
+}
+
+pub(crate) fn device_events(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<Vec<rtk_explain::explain::DeviceEvent>> {
+    let mut events = Vec::new();
+    for notice in entries_of(ctx.tx, principal, ctx.principal()? == principal)? {
+        if !matches!(notice.event, AuthorityEvent::IdentityRecord { .. }) {
+            continue;
+        }
+        // Checked when it was taken in, maybe under a key that the server has replaced since.
+        let key = journal_key(ctx, notice.receipt.statement.principal)?;
+        let key = crate::server_keys::of_kept(ctx.tx, key, &notice.receipt)?;
+        let event = verify_with(&key, &notice)?;
+        if let IdentityEvent::Record(IdentityRecord::Posture {
+            status: Some(status),
+            ..
+        }) = &event
+        {
+            let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+            let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+            if rtk_identity::ControllerStatus::verify(
+                status,
+                principal,
+                &root,
+                notice.receipt.statement.sequenced_at,
+            )
+            .is_ok_and(|status| status.deciding == Some(device))
+                && !events
+                    .iter()
+                    .any(|event: &rtk_explain::explain::DeviceEvent| {
+                        event.category == "deciding-device"
+                    })
+            {
+                events.push(rtk_explain::explain::DeviceEvent {
+                    position: notice.receipt.statement.position,
+                    at: notice.receipt.statement.sequenced_at,
+                    category: "deciding-device",
+                });
+            }
+        }
+        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = event else {
+            continue;
+        };
+        if change.principal() != principal {
+            return Err(crate::store::corrupt("device journal principal"));
+        }
+        let category = match change {
+            DeviceSetChange::Admitted { certificate, .. }
+                if certificate.statement.device == device =>
+            {
+                "device-admitted"
+            }
+            DeviceSetChange::Removed { removal, .. } if removal.statement.device == device => {
+                let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotAdmitted)?;
+                if !facts.removals.iter().any(|held| held.removal == removal)
+                    || !crate::departure::decision_read(ctx, &facts, &removal)?
+                {
+                    continue;
+                }
+                "device-removal"
+            }
+            DeviceSetChange::KeyRotated { rotation, .. } if rotation.device == device => {
+                "device-key-rotated"
+            }
+            _ => continue,
+        };
+        events.push(rtk_explain::explain::DeviceEvent {
+            position: notice.receipt.statement.position,
+            at: notice.receipt.statement.sequenced_at,
+            category,
+        });
+    }
+    Ok(events)
 }
 
 fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
@@ -210,11 +311,12 @@ fn verify_with(key: &rtk_crypto::VerifyingKey, notice: &IdentityNotice) -> Resul
     let Ok(Some(event)) = IdentityEvent::from_authority(&notice.event) else {
         // The broker takes no such entry. Where one is there all the same, this device reads the
         // journal no further than that, and says so.
-        tracing::error!(
-            target: "rtk_sdk",
-            principal = %notice.receipt.statement.principal,
-            position = notice.receipt.statement.position,
-            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server"
+        note!(
+            Error,
+            Step::Journal,
+            "the server's identity journal holds an entry that nobody can read; ask whoever runs the server",
+            principal = notice.receipt.statement.principal,
+            position = notice.receipt.statement.position
         );
         return Err(Outcome::Malformed.into());
     };
@@ -421,7 +523,14 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
     match tx.get::<IdentityNotice>(store, &key)? {
         Some(held) if held.receipt.statement == notice.receipt.statement => Ok(false),
         Some(_) => {
-            tracing::warn!(target: "rtk_sdk", "two identity events at one journal position");
+            note!(
+                Refused,
+                Step::Journal,
+                "two identity events at one journal position",
+                principal = notice.receipt.statement.principal,
+                position = notice.receipt.statement.position,
+                outcome = Outcome::PolicyDenied
+            );
             Err(Outcome::PolicyDenied.into())
         }
         None => {
@@ -429,6 +538,17 @@ fn record(tx: &Tx<'_>, store: &str, notice: &IdentityNotice) -> Result<bool> {
             Ok(true)
         }
     }
+}
+
+/// Index only authenticated journal receipts, never the signer's clock or
+/// arrival time. The signed removal identifies the exact historical transition.
+const REMOVAL_RECEIPT: &str = "device-removal-receipt";
+
+pub(crate) fn removal_receipt(
+    tx: &Tx<'_>,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> Result<Option<Timestamp>> {
+    tx.get(REMOVAL_RECEIPT, &rtk_codec::to_vec(removal)?)
 }
 
 /// The journal notices this endpoint holds for `principal`, in position order.
@@ -475,7 +595,7 @@ pub(crate) fn recovery_state(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&entries, now),
     )?
     .into_iter()
@@ -527,9 +647,6 @@ pub(crate) fn entries(
     Ok(entries)
 }
 
-/// How far the clock of the broker that dates a journal may be ahead of this device's.
-const JOURNAL_LEAD: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-
 /// The time to judge `entries` at: `now`, or a little later where the journal already came further.
 /// The broker dates each entry after the one before it and by its own clock. What this device just
 /// journaled there would otherwise not have happened yet.
@@ -537,7 +654,7 @@ fn present(entries: &[JournaledIdentity], now: Timestamp) -> Timestamp {
     entries
         .iter()
         .map(|entry| entry.sequenced_at)
-        .filter(|at| *at <= now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(now))
         .fold(now, Timestamp::max)
 }
 
@@ -663,7 +780,7 @@ pub(crate) fn held_recoveries(
     let through = read_through_in(tx, principal, own)?;
     let device_set =
         match crate::identity_recovery::with_waiting(tx, trust, now, &facts, &held, through)? {
-            Some(shown) => shown,
+            Some((_, shown)) => shown,
             None => facts.device_set_with_trust(tx, now, trust)?,
         };
     let root = crate::receive::verdict(crate::trust::root_in(
@@ -677,7 +794,7 @@ pub(crate) fn held_recoveries(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&held, now),
     )?)
 }
@@ -767,12 +884,18 @@ pub(crate) fn settle(ctx: &Ctx<'_>) -> Result<IdentityState> {
 }
 
 /// Why a statement that took effect changes nothing here, if it does not.
+#[track_caller]
 fn refused(applied: Result<()>) -> Option<Outcome> {
     let outcome = applied
         .err()
         .map(|error| rtk_types::HasOutcome::outcome(&error));
     if let Some(outcome) = outcome.as_ref().filter(|_| !awaits_input(&outcome)) {
-        tracing::info!(target: "rtk_sdk", %outcome, "a matured controller statement could not take local effect");
+        note!(
+            Refused,
+            Step::Consent,
+            "a matured controller statement could not take local effect",
+            outcome
+        );
     }
     outcome
 }
@@ -857,6 +980,7 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
             body,
             ControllerStatementBody::DerivativeRelax { .. }
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
         );
         if effect == Some(None) || effect.is_some() && !apart {
             continue;
@@ -1040,7 +1164,13 @@ pub(crate) fn settle_peer(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Ident
                     // Its input has not reached this endpoint yet: tried again on a later call.
                     Some(Outcome::NotFound | Outcome::PolicyInputStale) => continue,
                     Some(outcome) => {
-                        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a principal's role binding could not be installed");
+                        note!(
+                            Refused,
+                            Step::Admission,
+                            "a principal's role binding could not be installed",
+                            principal,
+                            outcome
+                        );
                     }
                     None => changed = true,
                 }
@@ -1183,7 +1313,7 @@ pub(crate) fn custody(
         principal,
         &device_set,
         root.as_ref(),
-        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        &facts.credential.statement.objection_windows,
         present(&entries, ctx.now),
     )?;
     Ok((records, device_set.active_devices().collect()))
@@ -1367,6 +1497,24 @@ fn take_on(
     let mut new = Vec::with_capacity(notices.len());
     for notice in notices {
         new.push(record(ctx.tx, store, notice)?);
+        if let Ok(Some(IdentityEvent::Record(IdentityRecord::DeviceSet(
+            DeviceSetChange::Removed { removal, .. },
+        )))) = IdentityEvent::from_authority(&notice.event)
+        {
+            let at = notice.receipt.statement.sequenced_at;
+            if removal_receipt(ctx.tx, &removal)?.is_none_or(|held| at < held) {
+                ctx.tx
+                    .put(REMOVAL_RECEIPT, &rtk_codec::to_vec(&removal)?, &at)?;
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Journal,
+                    "dated device removal by signed journal receipt",
+                    principal,
+                    device = removal.statement.device,
+                    at
+                );
+            }
+        }
     }
     let fresh: Vec<_> = (notices.iter().zip(&new))
         .filter(|(_, new)| **new)
@@ -1383,6 +1531,7 @@ fn take_on(
     }
     if !fresh.is_empty() {
         keep_in_force(ctx, principal, true)?;
+        crate::secret_audit::retry(ctx, principal)?;
     }
     for event in &fresh {
         if let IdentityEvent::Record(record) = event {
@@ -1477,9 +1626,17 @@ fn replay(
     let mut entries = entries(ctx.tx, principal, own)?;
     if let Some(event) = extra {
         let last = entries.last();
+        if last.is_some_and(|entry| entry.sequenced_at.is_ahead_of(ctx.now)) {
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Journal,
+                "trial follows the last journal position without adopting its future date",
+                principal
+            );
+        }
         entries.push(JournaledIdentity {
             position: last.map_or(1, |entry| entry.position.saturating_add(1)),
-            sequenced_at: last.map_or(ctx.now, |entry| entry.sequenced_at.max(ctx.now)),
+            sequenced_at: present(&entries, ctx.now),
             event: event.clone(),
         });
     }
@@ -1487,59 +1644,151 @@ fn replay(
     // quiet journal. Give it the same bounded lead as a signed receipt.
     let now = present(&entries, ctx.now);
     let now = completed_at(ctx, principal)?
-        .filter(|at| *at <= ctx.now.saturating_add(JOURNAL_LEAD))
+        .filter(|at| !at.is_ahead_of(ctx.now))
         .map_or(now, |read| now.max(read));
     let through = read_through(ctx, principal)?;
     let trust = &ctx.inner.trust;
     let shown =
         crate::identity_recovery::with_waiting(ctx.tx, trust, ctx.now, &facts, &entries, through)?;
+    let trace = ctx.inner.trace.get();
+    let verifier = ctx.inner.webauthn();
+    let listening = trace.map(|_| crate::controller_trace::Listening::new(verifier));
+    let verifier = Some(match &listening {
+        Some(listening) => listening as &dyn rtk_identity::WebAuthnVerifier,
+        None => verifier,
+    });
+    // Only a principal with a controller set has statements that a binding could count for.
+    let (bindings, recorded) = match facts.credential.statement.controller_set {
+        Some(_) => (
+            crate::identity_bindings::live_with(ctx, principal, verifier)?,
+            crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?,
+        ),
+        None => Default::default(),
+    };
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .unwrap_or(Timestamp::from_millis(0));
+    let evidence = Evidence {
+        facts: &facts,
+        device_set: &device_set,
+        waiting: shown.as_ref().map(|(_, set)| set),
+        root: root.as_ref(),
+        entries: &entries,
+        bindings: &bindings,
+        recorded: &recorded,
+        kt_head_at,
+        kt_max_staleness: ctx.bounds()?.kt_max_staleness(),
+        now,
+        read: rtk_identity::JournalPoint {
+            position: through,
+            at: completed_at(ctx, principal)?.unwrap_or(Timestamp::from_millis(0)),
+        },
+        verifier,
+    };
+    let state = decide(&evidence);
+    if let Some(sink) = trace {
+        use crate::controller_trace::{Input, MACHINE, encode};
+        let input = Input {
+            waiting: shown.as_ref().map(|(facts, _)| facts.clone()),
+            root: root.clone(),
+            behind: crate::trust::root_behind(
+                ctx.tx,
+                trust,
+                facts.credential.statement.org,
+                &facts.authority,
+            )
+            .ok(),
+            entries: entries
+                .iter()
+                .map(JournaledIdentity::recorded)
+                .collect::<core::result::Result<_, _>>()?,
+            bindings: match facts.credential.statement.controller_set {
+                Some(_) => crate::identity_bindings::held(ctx, principal)?,
+                None => Vec::new(),
+            },
+            recorded: recorded.clone(),
+            kt_head_at,
+            kt_max_staleness: evidence.kt_max_staleness,
+            now,
+            read: evidence.read,
+            assertions: listening.map(crate::controller_trace::Listening::heard),
+            facts: facts.clone(),
+        };
+        sink.record(rtk_env::TraceRecord::new(
+            MACHINE,
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            encode(&state).unwrap_or_default(),
+            ctx.now,
+        ));
+    }
+    state
+}
+
+/// All that says who controls a principal and what became of each statement of its journal.
+pub(crate) struct Evidence<'a> {
+    pub facts: &'a crate::PrincipalFacts,
+    pub device_set: &'a rtk_identity::DeviceSet,
+    /// The set with a recovery that nobody let in yet.
+    pub waiting: Option<&'a rtk_identity::DeviceSet>,
+    pub root: Option<&'a rtk_identity::OrgRoot>,
+    pub entries: &'a [JournaledIdentity],
+    pub bindings: &'a [rtk_identity::ExternalRoleBinding],
+    pub recorded: &'a [u64],
+    pub kt_head_at: Timestamp,
+    pub kt_max_staleness: rtk_types::DurationMs,
+    pub now: Timestamp,
+    pub read: rtk_identity::JournalPoint,
+    pub verifier: Option<&'a dyn rtk_identity::WebAuthnVerifier>,
+}
+
+/// The decision itself, which reads no store and no clock, so that a trace of it can be decided again.
+pub(crate) fn decide(evidence: &Evidence<'_>) -> Result<IdentityState> {
+    let credential = &evidence.facts.credential.statement;
     let recoveries = |device_set: &rtk_identity::DeviceSet| {
         rtk_identity::replay_recoveries(
-            &entries,
-            principal,
+            evidence.entries,
+            credential.principal_id,
             device_set,
-            root.as_ref(),
-            rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
-            now,
+            evidence.root,
+            &credential.objection_windows,
+            evidence.now,
         )
     };
     // A principal whose credential carries no controller set (§4.1 attaches one for agents and
     // services) has no controller statement in effect: its recovery events, their vetoes and
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
-    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+    let Some(initial) = credential.controller_set.as_ref() else {
         return Ok(IdentityState {
+            controller_status: None,
+            bindings: Vec::new(),
             controller_set: None,
             history: Vec::new(),
             statements: Vec::new(),
-            recoveries: recoveries(shown.as_ref().unwrap_or(&device_set))?,
+            recoveries: recoveries(evidence.waiting.unwrap_or(evidence.device_set))?,
             revocations: Vec::new(),
             contests: Vec::new(),
             void_codes: Vec::new(),
         });
     };
-    let bindings = crate::identity_bindings::live(ctx, principal)?;
-    let recorded = crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?;
-    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
-    let kt_head_at = crate::facts::marks(ctx.tx)?
-        .kt_at
-        .unwrap_or(Timestamp::from_millis(0));
+    let suspect = crate::identity_bindings::suspects(evidence.bindings)?;
     let cx = IdentityContext {
-        owner: principal,
+        owner: credential.principal_id,
         initial_set: initial,
-        device_set: &device_set,
-        root: root.as_ref(),
-        bindings: &bindings,
-        kt_head_at,
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-        window: rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW,
+        device_set: evidence.device_set,
+        root: evidence.root,
+        bindings: evidence.bindings,
+        kt_head_at: evidence.kt_head_at,
+        kt_max_staleness: evidence.kt_max_staleness,
+        windows: &credential.objection_windows,
         suspect: &suspect,
-        recorded: &recorded,
-        verifier: ctx.inner.webauthn(),
+        recorded: evidence.recorded,
+        verifier: evidence.verifier,
     };
-    let mut state = rtk_identity::replay_identity(&entries, &cx, now)?;
+    let mut state =
+        rtk_identity::replay_observed_identity(evidence.entries, &cx, evidence.now, evidence.read)?;
     // One that waits is shown, and decides nothing about the controllers yet.
-    if let Some(shown) = &shown {
-        state.recoveries = recoveries(shown)?;
+    if let Some(waiting) = evidence.waiting {
+        state.recoveries = recoveries(waiting)?;
     }
     Ok(state)
 }
@@ -1746,6 +1995,55 @@ enum Submission {
 }
 
 impl Endpoint {
+    /// Where the reveal `decision` names stands, by this principal's journal read to its end now.
+    pub async fn reveal_standing(
+        &self,
+        client: &BrokerClient,
+        decision: [u8; 32],
+    ) -> Result<RevealStanding> {
+        self.sync_identity(client).await?;
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let same = |body: &ControllerStatementBody| {
+                matches!(body, ControllerStatementBody::RevealAllow { decision: of, .. } if *of == decision)
+            };
+            if !applied(ctx, principal, same)?.is_empty() {
+                return Ok(RevealStanding::Settled);
+            }
+            let state = state_of(ctx, principal)?;
+            let last = state
+                .statements
+                .iter()
+                .rfind(|record| same(&record.statement.statement.body));
+            Ok(match last.map(|record| &record.state) {
+                None => RevealStanding::Unasked,
+                Some(StatementState::Pending(change)) => RevealStanding::Waits(change.window_ends),
+                Some(StatementState::Applied { at }) => RevealStanding::Waits(*at),
+                Some(_) => RevealStanding::Stopped,
+            })
+        })
+        .await
+    }
+
+    /// Whether a reveal of `secret` waits for objections, or can be carried out since, as far as this
+    /// device read the principal's journal.
+    pub async fn reveal_waits(&self, secret: rtk_types::SecretHandleId) -> Result<bool> {
+        self.run(move |ctx| {
+            let state = state_of(ctx, ctx.principal()?)?;
+            Ok(state.statements.iter().any(|record| {
+                matches!(record.statement.statement.body, ControllerStatementBody::RevealAllow { secret: of, .. } if of == secret)
+                    && match &record.state {
+                        StatementState::Pending(_) => true,
+                        StatementState::Applied { at } => {
+                            ctx.now < at.saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME)
+                        }
+                        _ => false,
+                    }
+            }))
+        })
+        .await
+    }
+
     /// Journal one of this principal's identity events at its sequencer, record the receipt
     /// and broadcast the event into every space it belongs to. The event must already be what
     /// the caller means: the dry run refuses what the evaluators would refuse. `access` is this
@@ -1783,6 +2081,7 @@ impl Endpoint {
                                     ControllerStatementBody::ConsentReset { .. }
                                         | ControllerStatementBody::DerivativeRelax { .. }
                                         | ControllerStatementBody::DerivativeLoosen { .. }
+                                        | ControllerStatementBody::LiftThread { .. }
                                 )
                         }) && unread(ctx, &settle(ctx)?)?
                         {
@@ -1873,7 +2172,13 @@ impl Endpoint {
             body if body.is_consent_change() => {
                 self.submit_consent(client, statement, digest).await
             }
-            _ => {
+            body => {
+                let answers = matches!(
+                    body,
+                    ControllerStatementBody::Approval { .. }
+                        | ControllerStatementBody::DispatchAllow { .. }
+                        | ControllerStatementBody::RevealAllow { .. }
+                );
                 let state = self
                     .submit_identity(
                         client,
@@ -1882,6 +2187,10 @@ impl Endpoint {
                         None,
                     )
                     .await?;
+                if answers {
+                    // The receipt proves this position alone. Learn the prefix before answering.
+                    return write_of(&self.sync_identity(client).await?, digest);
+                }
                 write_of(&state, digest)
             }
         }
@@ -1994,6 +2303,7 @@ impl Endpoint {
             let target = target_of(&settle(ctx)?, proposal)?;
             Ok(Signed::sign(
                 DeviceControllerVeto {
+                    signer: ctx.inner.keys().verifying_key(),
                     principal: ctx.principal()?,
                     change: target,
                 },
@@ -2046,12 +2356,13 @@ impl Endpoint {
 
     /// Journal what this device, which serves agents, states about itself (§12.6, §12.9): the
     /// machine it runs on, its classes, and the controller keys it holds, each signing for it.
-    /// Only the keys of the principal's set in force are stated. Stating what is already journaled changes nothing.
+    /// Only the keys of the principal's set in force are stated. Without `classes` those it stated
+    /// last stand. Stating what is already journaled changes nothing.
     pub async fn state_standing(
         &self,
         client: &BrokerClient,
         host: rtk_identity::HostMark,
-        classes: rtk_identity::DeviceClasses,
+        classes: Option<rtk_identity::DeviceClasses>,
         keys: Vec<rtk_crypto::SigningKey>,
     ) -> Result<()> {
         let record = self
@@ -2067,10 +2378,11 @@ impl Endpoint {
                             .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
                     })
                     .collect();
-                let standing = standing(ctx, principal, host, Some(classes), &keys)?;
                 let (records, _) = custody(ctx, principal)?;
-                Ok(records
-                    .latest(ctx.inner.device)
+                let held = records.latest(ctx.inner.device);
+                let classes = classes.or_else(|| Some(held?.classes.as_ref()?.statement.clone()));
+                let standing = standing(ctx, principal, host, classes, &keys)?;
+                Ok(held
                     .is_none_or(|held| !standing.statement.same_as(held))
                     .then_some(IdentityRecord::DeviceStanding(standing)))
             })
@@ -2283,6 +2595,7 @@ impl Endpoint {
         self.read_journal(client, principal, None).await?;
         self.run_changed(move |ctx| {
             let state = settle(ctx)?;
+            crate::consent_ask::settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
             relay_open(ctx, &state)?;
@@ -2444,6 +2757,7 @@ impl Endpoint {
         let identity = ctx.identity()?;
         let permission = Signed::sign(
             rtk_broker::identity_admission::JournalPermission {
+                home: None,
                 principal: identity.certificate.statement.principal,
                 org: identity.credential.statement.org,
                 device: ctx.inner.device,
@@ -2557,17 +2871,32 @@ impl Endpoint {
                 client.request(&upgrade, SUBMIT_TIMEOUT).await;
             self.run(move |ctx| {
                 if let Ok(accepted) = &result
-                    && accepted.receipt.statement.validation.statement.permission == upgrade.permission
+                    && accepted.receipt.statement.validation.statement.permission
+                        == upgrade.permission
                     && Self::proves_membership(ctx, space, &accepted.receipt)?
                 {
-                    ctx.tx.put(MEMBERSHIP_UPGRADED, space.as_bytes(), &accepted.receipt)?;
-                    ctx.tx.delete("identity-membership-retry", space.as_bytes())?;
+                    ctx.tx
+                        .put(MEMBERSHIP_UPGRADED, space.as_bytes(), &accepted.receipt)?;
+                    ctx.tx
+                        .delete("identity-membership-retry", space.as_bytes())?;
                 } else {
-                    ctx.tx.put("identity-membership-retry", space.as_bytes(), &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)))?;
-                    tracing::warn!(target: "rtk_sdk", %space, "identity membership upgrade held; retry after one hour");
+                    ctx.tx.put(
+                        "identity-membership-retry",
+                        space.as_bytes(),
+                        &ctx.now.saturating_add(rtk_types::DurationMs::from_hours(1)),
+                    )?;
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "identity membership upgrade held; retry after one hour",
+                        space,
+                        answered = result.is_ok(),
+                        retry = rtk_types::DurationMs::from_hours(1)
+                    );
                 }
                 Ok(())
-            }).await
+            })
+            .await
         });
         for result in futures::future::join_all(submissions).await {
             result?;
@@ -2661,7 +2990,13 @@ impl Endpoint {
                 Ok(false) => {}
                 Err(error) => {
                     let principal = read.principal;
-                    tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "a member's identity journal was not read; asked again next round",
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                     self.run(move |ctx| {
                         ctx.tx.put(
                             MEMBER_ROUTE,
@@ -2679,7 +3014,13 @@ impl Endpoint {
             if let Some(reading) = read.reading
                 && let Err(error) = self.finish_member(reading, route).await
             {
-                tracing::info!(target: "rtk_sdk", %principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member's identity journal was not read");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a member's identity journal was read but not taken in; asked again next round",
+                    principal,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(())

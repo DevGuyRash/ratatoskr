@@ -1,6 +1,7 @@
 //! The endpoint: its key store, private database, clock, randomness and trust anchors (§4.1,
 //! §4.2, §4.4), and the one way work runs: a transaction on the compute pool.
 
+use rtk_env::log::{Step, note};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
@@ -58,7 +59,7 @@ pub struct TrustAnchors {
     pub org_roots: Vec<OrgRoot>,
     /// The home broker's key: it signs annotations, broker receipts and session challenges.
     pub broker: VerifyingKey,
-    /// Release signers for built-in space templates.
+    /// Release signers, beside those of [`Endpoint::configure_release_signers`].
     pub release_signers: Vec<VerifyingKey>,
 }
 
@@ -121,6 +122,8 @@ pub(crate) struct Inner {
     pub keystore: Arc<dyn KeyStore>,
     /// The device keys in use: replaced once a device-key rotation completes (§4.5).
     keys: std::sync::RwLock<Arc<DeviceKeys>>,
+    /// Only the authenticated driver owns its ephemeral signing key.
+    pub session_key: Mutex<Weak<rtk_crypto::SigningKey>>,
     pub device: DeviceId,
     pub clock: Arc<dyn Clock>,
     rng: Mutex<Box<dyn Rng + Send>>,
@@ -128,11 +131,14 @@ pub(crate) struct Inner {
     pub profiles: ApprovedProfiles,
     pub supported: BTreeSet<CapabilityId>,
     pub registry: OperationRegistry,
-    pub trust: TrustAnchors,
+    pub trust: crate::server_keys::Trust,
     pub changes: watch::Sender<u64>,
+    pub route_change: watch::Sender<()>,
+    pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub async_only: std::sync::atomic::AtomicBool,
     /// Last measured offset from the home broker in milliseconds, for diagnostics only.
     clock_ahead: std::sync::atomic::AtomicI64,
     /// Completed source reads belong to live sessions and one membership.
@@ -142,8 +148,14 @@ pub(crate) struct Inner {
     pub verified_egress: Mutex<VerifiedEgressCache>,
     /// One execution lock per effect, shared by every runner of this endpoint.
     pub effect_locks: crate::effect::EffectLocks,
+    /// The steps whose calls are under way.
+    pub step_receipts: crate::effect::steps::Receipts,
+    /// A reader needs a burn head that covers a quoted reply (§6.7).
+    pub quote_sync: tokio::sync::Notify,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// Current broker session, without keeping its driver alive.
+    pub disclosure_session: Mutex<Option<crate::client::DisclosureSession>>,
     /// One speculative MLS application opening at a time per group.
     pub openings: SharedLocks<SpaceId>,
     #[cfg(feature = "test-support")]
@@ -193,13 +205,21 @@ impl Inner {
         }
     }
 
-    /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
-    /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
-    pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
-        self.webauthn.get().map(|verifier| {
-            let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
-            verifier
-        })
+    /// The adopted WebAuthn verifier the deployment supplied for the passkeys of its relying party.
+    /// Without one their statements and bindings are refused, and only what a security key signed
+    /// for Ratatoskr's own programs is verified (§4.11).
+    pub(crate) fn webauthn(&self) -> &dyn rtk_identity::WebAuthnVerifier {
+        match self.webauthn.get() {
+            Some(verifier) => verifier.as_ref(),
+            None => &rtk_identity::SecurityKeysOnly,
+        }
+    }
+
+    pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {
+        self.session_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
     }
 
     /// The device keys in use now.
@@ -221,7 +241,7 @@ impl Inner {
 pub struct Endpoint {
     pub(crate) inner: Arc<Inner>,
     pub(crate) delegate: Option<Arc<crate::DelegateContext>>,
-    v_quorum: Option<bool>,
+    custody: Arc<crate::CustodyObservations>,
     // Worker jobs retain Inner, never their own pool. Cancelling the last caller must not
     // make a worker drop and join the ComputePool thread it is currently running on.
     pub(crate) pool: Arc<ComputePool>,
@@ -231,7 +251,7 @@ pub struct Endpoint {
 pub(crate) struct Ctx<'a> {
     pub inner: &'a Inner,
     pub preview: Option<Preview>,
-    pub v_quorum: Option<bool>,
+    pub custody: Arc<crate::CustodyObservations>,
     pub tx: &'a Tx<'a>,
     /// The time to judge by: this device's own, or an item's while that is judged at the time the
     /// sequencer gave it.
@@ -248,12 +268,18 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Prior private choices to put in space order before this transaction commits.
+    pub consent_before: std::cell::RefCell<Option<crate::consent::DecisionRules>>,
     /// Whether a gap in what this endpoint read of a space is being repaired
     /// ([`crate::derivation::repairing`]).
     pub repairing: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
+    pub disclosures: crate::derivation::Disclosures,
+    /// Transaction-local permission to start an agreed group or drain
+    /// its exact signed prefix after a live startup comparison (§18.4).
+    pub recovery_start: Option<SpaceId>,
 }
 
 impl Ctx<'_> {
@@ -289,6 +315,8 @@ impl Ctx<'_> {
 
     /// Isolate each independent recovery item. Snapshot keys before modifying rows
     /// so a failed decode or write cannot undo other work or skip the next key.
+    /// The log names the caller, whose records these are.
+    #[track_caller]
     pub(crate) fn recover_records(
         &mut self,
         kind: &'static str,
@@ -304,7 +332,12 @@ impl Ctx<'_> {
             self.tx.raw().execute_batch("SAVEPOINT recover_record")?;
             if let Err(error) = recover(self, &key) {
                 self.tx.raw().execute_batch("ROLLBACK TO recover_record")?;
-                tracing::warn!(kind, outcome = %error.outcome(), "endpoint record remains held");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "endpoint record remains held: recovering it failed",
+                    outcome = error.outcome()
+                );
             }
             self.tx.raw().execute_batch("RELEASE recover_record")?;
         }
@@ -358,11 +391,38 @@ pub(crate) fn with_mls<T>(
     with_mls_read(ctx, apply)
 }
 
+/// The same MLS transaction gate for an operation confined to this one group.
+pub(crate) fn with_space_mls<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    with_space_mls_judged(ctx, space, |_, p, v| apply(p, v))
+}
+
+/// [`with_space_mls`] for a commit whose admissions are judged by what this endpoint holds. MLS has
+/// the endpoint's randomness meanwhile, and judging draws none.
+pub(crate) fn with_space_mls_judged<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    crate::succession::require_ready(ctx, space)?;
+    with_mls_judged(ctx, apply)
+}
+
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
 /// decrypt, or merge through this path.
 pub(crate) fn with_mls_read<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    with_mls_judged(ctx, |_, p, v| apply(p, v))
+}
+
+fn with_mls_judged<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
     let tx = ctx.tx;
     let now = ctx.now;
@@ -374,8 +434,11 @@ pub(crate) fn with_mls_read<T>(
         profiles: &inner.profiles,
         verify_certificate: &check,
     };
-    let p = Provider::new(&inner.crypto, &mut *ctx.rng, tx);
-    apply(&p, &v)
+    // A type without a size: nothing is allocated, and nothing leaks.
+    let lent = std::mem::replace(&mut ctx.rng, Box::leak(Box::new(rtk_crypto::OsRng)));
+    let result = apply(ctx, &Provider::new(&inner.crypto, &mut *lent, tx), &v);
+    ctx.rng = lent;
+    result
 }
 
 /// The capabilities this build supports: every active mandatory-security capability plus the
@@ -388,6 +451,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::FILE_USE,
         rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
@@ -396,6 +460,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "template.team",
         "consent.manifest",
         "consent.bridge-opt-in",
+        rtk_types::capabilities::BRIDGE_PLATFORMS,
         "webhook.ping",
         "secret.s1",
         #[cfg(feature = "secret-driver")]
@@ -487,11 +552,13 @@ pub(crate) fn install(
         Some(_) if !sponsored => {}
         _ => facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)?,
     }
+    crate::blocks::installed(ctx, credential.principal_id)?;
     ctx.tx.put(kind::SINGLETON, IDENTITY, identity)
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Preview {
+    Evidence,
     Cached,
     Current(rtk_proto::CursorEnd),
 }
@@ -501,11 +568,9 @@ tokio::task_local! {
 }
 
 impl Endpoint {
-    /// A diagnostic read with the custodian's current §3.9 observation. The shared
-    /// endpoint retains no verdict across calls or custodian restarts.
-    pub fn with_v_quorum(&self, v_quorum: Option<bool>) -> Self {
+    pub(crate) fn observing(&self, custody: Arc<crate::CustodyObservations>) -> Self {
         Self {
-            v_quorum,
+            custody,
             ..self.clone()
         }
     }
@@ -518,6 +583,13 @@ impl Endpoint {
         } else {
             PREVIEW.scope(Preview::Cached, reads).await
         }
+    }
+
+    pub(crate) async fn simulate_evidence<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        PREVIEW.scope(Preview::Evidence, self.run(apply)).await
     }
 
     /// Require the transaction that evaluates the action to cover the observed log head.
@@ -547,6 +619,7 @@ impl Endpoint {
     /// never authorizes replacement of an already published device key.
     pub async fn open_or_create(store: EndpointStore, config: EndpointConfig) -> Result<Endpoint> {
         let endpoint = Self::initialize(store, config, true).await?;
+        endpoint.resume_server_keys().await?;
         endpoint.recover().await?;
         Ok(endpoint)
     }
@@ -559,6 +632,7 @@ impl Endpoint {
         // view. Restored snapshots already discarded uncertain views at rejoin.
         let resume = self.startup_state() == StartupState::Synchronizing;
         self.run_changed(move |ctx| {
+            crate::outbox::recover_starts(ctx)?;
             crate::handling::recover(ctx)?;
             if resume {
                 crate::dispatch::recover_claims(ctx)?;
@@ -689,7 +763,7 @@ impl Endpoint {
                 };
                 rtk_env::failpoint!("endpoint.initialized")?;
                 keystore.remove(CREATING_KEY)?;
-                tracing::info!(target: "rtk_sdk", "created a new endpoint device");
+                note!(Info, Step::Storage, "created a new endpoint device", device = device);
                 Ok((db, keys, device, rng, StartupState::NotEnrolled))
             })?
             .await??;
@@ -758,7 +832,7 @@ impl Endpoint {
         Endpoint {
             pool: config.pool,
             delegate: None,
-            v_quorum: None,
+            custody: Arc::default(),
             inner: Arc::new(Inner {
                 native_calls: Default::default(),
                 ceremony_client: Default::default(),
@@ -774,16 +848,22 @@ impl Endpoint {
                 profiles: config.profiles,
                 supported: supported(),
                 registry: config.operations,
-                trust: config.trust,
+                trust: crate::server_keys::Trust::new(config.trust),
                 changes,
+                route_change: watch::channel(()).0,
+                successors_compared: Default::default(),
                 startup: Mutex::new(startup),
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                async_only: Default::default(),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 read_to_end: Default::default(),
+                session_key: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
+                step_receipts: Default::default(),
+                quote_sync: Default::default(),
                 evidence_locks: Default::default(),
                 openings: Default::default(),
                 #[cfg(feature = "test-support")]
@@ -793,6 +873,7 @@ impl Endpoint {
                 member_maintenance: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
+                disclosure_session: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -860,13 +941,13 @@ impl Endpoint {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
         let own = delegate.is_none();
-        let v_quorum = self.v_quorum;
+        let custody = self.custody.clone();
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
             .submit(move || {
                 let result = inner.transaction(preview, |ctx| {
                     ctx.delegate = delegate;
-                    ctx.v_quorum = v_quorum;
+                    ctx.custody = custody;
                     apply(ctx)
                 });
                 if preview.is_none()
@@ -874,6 +955,12 @@ impl Endpoint {
                     && let Err(crate::SdkError::AudienceChanged(space, text)) = &result
                 {
                     inner.transaction(None, |ctx| crate::egress::reported(ctx, *space, text))?;
+                }
+                // The next session asks the server what the replaced key had vouched for.
+                if preview.is_none()
+                    && let Err(crate::SdkError::RetiredSigner { space, seq }) = &result
+                {
+                    inner.transaction(None, |ctx| crate::server_keys::ask(ctx, *space, *seq))?;
                 }
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()
@@ -1094,9 +1181,10 @@ impl Endpoint {
     /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
     /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
     /// say only less are refused, and those with another first device or first recovery code.
-    pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
+    pub async fn record_principal(&self, mut facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
         self.run_changed(move |ctx| {
+            crate::credential_renewal::from_lookup(ctx, &mut facts)?;
             match crate::device_history::take_card(ctx, facts, |facts| {
                 facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
             }) {
@@ -1174,7 +1262,7 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let log = crate::partner::OrgLog::own(&ctx.inner.trust);
-            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let max_age = ctx.bounds()?.kt_max_staleness();
             let Some(head) =
                 crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
             else {
@@ -1197,6 +1285,7 @@ impl Endpoint {
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
             crate::transparency::checkpoint_received(ctx)?;
             crate::verification::judge_waiting(ctx)?;
+            crate::bundle::release_synchronized(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))
         })
@@ -1240,7 +1329,13 @@ impl Endpoint {
             .run_changed(move |ctx| facts::apply_burn_feed(ctx, space, &entries, &head))
             .await;
         if let Err(SdkError::Retention(rtk_retention::Error::Contradicted(reason))) = &applied {
-            tracing::warn!(target: "rtk_sdk", reason, "burn feed contradicted");
+            note!(
+                Error,
+                Step::Message,
+                "burn feed contradicted; the space stops",
+                space,
+                development_detail = reason.to_string()
+            );
             self.run_changed(move |ctx| crate::space::contradict(ctx, space))
                 .await?;
         }
@@ -1281,7 +1376,8 @@ impl Inner {
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let regression_change = std::cell::Cell::new(None);
-        let result = self.db.transaction(preview.is_some(), |tx| {
+        let result = self.db.transaction(preview, |tx| {
+            rejoin::require_unsuspected(tx)?;
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }
@@ -1295,11 +1391,14 @@ impl Inner {
                 startup_change: std::cell::Cell::new(None),
                 regression_change: &regression_change,
                 delegate: None,
-                v_quorum: None,
+                custody: Arc::default(),
                 unjudged: std::cell::Cell::new(false),
+                consent_before: Default::default(),
                 repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
+                disclosures: Default::default(),
+                recovery_start: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);
@@ -1313,6 +1412,7 @@ impl Inner {
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
             if value.is_ok() {
+                crate::consent::sequence_change(&mut ctx)?;
                 crate::effect::replay::finish(&ctx)?;
                 durable_generation.set(
                     tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?
@@ -1336,10 +1436,7 @@ impl Inner {
             if committed {
                 self.regressed
                     .store(hold, std::sync::atomic::Ordering::Release);
-            } else if matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            ) {
+            } else if matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed()) {
                 self.regressed
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -1354,10 +1451,7 @@ impl Inner {
         if committed && let Some(state) = startup_change.get() {
             *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
         } else if startup_change.get().is_some()
-            && matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            )
+            && matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed())
         {
             // A lost commit reply cannot authorize using a possibly restored ratchet. A new
             // authenticated startup comparison recovers the durable state.

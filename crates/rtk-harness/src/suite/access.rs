@@ -170,6 +170,7 @@ pub(super) fn run(results: &mut Results, rng: &mut SeededRng, now: Timestamp) ->
         mode: BudgetMode::Partitioned,
         count: Some(1),
         carry: None,
+        grown: None,
         slices: vec![SliceGrant {
             id: slice,
             custodian,
@@ -283,6 +284,7 @@ fn spend_rules(
         require_charged: false,
         require_attested: false,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: bound,
     };
     let checks = results.entry("H-SEC-9").or_default();
@@ -300,7 +302,25 @@ fn spend_rules(
         "acknowledgment and an assigned slice admit the policy",
         current,
     ));
-    state.revoke();
+    let event = super::recovery::replay(
+        results.entry("H-REST-1").or_default(),
+        now,
+        rtk_proto::AuthorityEvent::Revocation {
+            id: rtk_proto::RevocationId([4; 16]),
+            target: rtk_proto::RevocationTarget::Secret {
+                space: space(),
+                handle: policy.handle,
+            },
+            compromised_since: None,
+            at: now,
+        },
+    )?;
+    if matches!(event, rtk_proto::AuthorityEvent::Revocation {
+        target: rtk_proto::RevocationTarget::Secret {space: at, handle}, ..
+    } if at == space() && handle == policy.handle)
+    {
+        state.revoke();
+    }
     let revoked = refused(
         state.live(&policy, edge, edge),
         Outcome::SecretUseDenied { reason: None },
@@ -313,6 +333,7 @@ fn spend_rules(
         custodian: other,
     });
     policy.budget.slices.clear();
+    let checks = results.entry("H-SEC-9").or_default();
     checks.push(check(
         "an unsliced count cannot be shared between two custodians",
         refused(policy.validate(now), Outcome::PolicyDenied),
@@ -340,6 +361,10 @@ fn spend_rules(
             ),
         ],
     );
+    results.entry("H-REST-1").or_default().push(check(
+        "secret revocation denies use after rollback",
+        current && revoked,
+    ));
     let checks = results.entry("H-RACE-7").or_default();
     checks.push(check(
         "revocation takes effect before the next admission even with a fresh feed",
@@ -477,6 +502,30 @@ fn mentions(results: &mut Results, now: Timestamp) -> Result<(), Error> {
     let denied = resolve(person, true, false, false)?;
     checks.push(check("nonmember and out-of-scope delegate cannot distinguish a hidden roster from recipient refusal",
         silent(&hidden) && hidden == denied));
+    // Neither actor is handed a roster. Each asks about somebody seen in its own thread, a member
+    // that is only elsewhere, and an outsider.
+    for (actor, readable) in [("gateway delegate", 11), ("bridge identity", 12)] {
+        let thread = |n| rtk_types::ThreadId::from_bytes([n; 16]);
+        let seen = BTreeMap::from([(p(2), thread(readable)), (p(3), thread(13))]);
+        let ask = |target| {
+            rtk_wake::resolve_scoped_mention(
+                seen.contains_key(&target),
+                &[thread(readable)].into(),
+                |at| Ok::<_, Error>(seen.get(&target) == Some(at)),
+            )
+        };
+        let member_elsewhere = ask(p(3))?;
+        checks.push(check(
+            &format!("a {actor} cannot tell a member outside its threads from an outsider"),
+            ask(p(2))? == MentionResult::Valid
+                && member_elsewhere == ask(p(4))?
+                && member_elsewhere.outcome() == Some(Outcome::MentionUnresolved)
+                && hidden
+                    .statuses
+                    .get(&p(2))
+                    .is_some_and(|status| MentionResult::from(*status) == member_elsewhere),
+        ));
+    }
     checks.push(check(
         "@all requires its own right",
         refused(

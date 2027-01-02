@@ -338,7 +338,7 @@ async fn a_controller_statement_is_signed_once_the_person_read_it_in_words() {
                 proposal: ProposalId::from_bytes([4; 16]),
                 answer: rtk_proto::AskAnswer::Allow,
             },
-            "rtkd device confirm",
+            "answer a request on its own proposal",
         ),
         (
             ControllerStatementBody::Veto { change: [5; 32] },
@@ -355,5 +355,140 @@ async fn a_controller_statement_is_signed_once_the_person_read_it_in_words() {
             device.run("sign", &serde_json::to_string(&body).unwrap(), Some(&typed));
         assert!(!signed && printed.is_empty(), "{printed:?}");
         assert!(said.contains(instead), "{said}");
+    }
+}
+
+/// What an agent asked the controllers for reaches the device that holds their keys as a proposal
+/// (PRD §20.1): the person reads the statement they sign, and one for somebody else or past its end
+/// is not shown at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_signs_the_statement_an_agent_asked_for() {
+    let device = Device::new().await;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let expiry = now.saturating_add(DurationMs::from_days(30));
+    let body = ControllerStatementBody::BridgeOptIn {
+        target: rtk_proto::BridgeTarget::Platform {
+            platform: "slack".into(),
+            operator: "Example".into(),
+        },
+        space: None,
+        expiry,
+    };
+    let decision = rtk_sdk::TypedDecision::ControllerStatement(Box::new(body.clone()));
+    let carried = |principal, end| {
+        let proposal = rtk_sdk::make_proposal(principal, &decision, now, end).unwrap();
+        serde_json::to_string(&rtk_api::dto::Rce::new(&proposal).unwrap()).unwrap()
+    };
+    let (printed, signed, said) =
+        device.run("sign", &carried(device.principal, expiry), Some(&typed));
+    assert!(signed, "{said}");
+    let shown = printed[0]["rendered"].as_str().unwrap();
+    assert!(shown.contains("Let every \"slack\" bridge that \"Example\" operates"));
+    let statement: rtk_api::dto::Rce<rtk_proto::SignedControllerStatement> =
+        serde_json::from_value(printed[1]["statement"].clone()).unwrap();
+    let statement = statement.decode().unwrap();
+    assert_eq!(*statement.statement.body.opened(), body);
+    assert_eq!(
+        rtk_policy::render_statement(&statement.statement).unwrap(),
+        shown
+    );
+    for (principal, end) in [
+        (PrincipalId::from_bytes([9; 16]), expiry),
+        (device.principal, now),
+    ] {
+        let (printed, signed, _) = device.run("sign", &carried(principal, end), Some(&typed));
+        assert!(!signed && printed.is_empty(), "{printed:?}");
+    }
+    // No confirmation of a device takes the place of the controllers' signatures.
+    let proposal = serde_json::json!({ "proposal": serde_json::from_str::<serde_json::Value>(&carried(device.principal, expiry)).unwrap() });
+    let (printed, confirmed, said) = device.run("confirm", &proposal.to_string(), Some(&typed));
+    assert!(!confirmed && printed.is_empty(), "{printed:?}");
+    assert!(said.contains("rtkd device sign"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_sees_only_the_decision_covered_by_its_signature() {
+    use rtk_proto::{Approval, ApprovalDecision, ApprovalScope};
+    use rtk_types::{Generation, HeaderDigest, MessageRef, RequestId, Seq};
+    let device = Device::new().await;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let expiry = now.saturating_add(DurationMs::from_mins(30));
+    let space = SpaceId::from_bytes([2; 16]);
+    let message = MessageRef {
+        space,
+        seq: Seq(9),
+        header_digest: HeaderDigest::from_bytes([7; 32]),
+    };
+    let incoming = rtk_sdk::TypedDecision::Incoming(Box::new(rtk_sdk::Inquiry {
+        message,
+        sender: PERSON,
+        incoming: rtk_sdk::Incoming::Dispatch {
+            op: "send".into(),
+            args: rtk_sdk::encode_json(&serde_json::json!({"text":"hello"})).unwrap(),
+            high_risk: false,
+        },
+    }));
+    let proposal = rtk_sdk::make_proposal(device.principal, &incoming, now, expiry).unwrap();
+    let carried = serde_json::json!({
+        "proposal": rtk_api::dto::Rce::new(&proposal).unwrap(),
+        "answer": rtk_proto::AskAnswer::Allow,
+    });
+    let (printed, signed, said) = device.run("sign", &carried.to_string(), Some(&typed));
+    assert!(signed, "{said}");
+    let preview = printed[0]["rendered"].as_str().unwrap();
+    assert!(preview.contains("hello"));
+    assert!(!preview.contains(&expiry.rfc3339()));
+    let args = rtk_codec::to_vec(&42u64).unwrap();
+    let scope = ApprovalScope::Resolved(vec![(message.seq, message.header_digest)]);
+    let approval = Approval {
+        space_id: space,
+        policy_generation: Generation(1),
+        op_id: "transfer".into(),
+        op_digest: rtk_proto::operation_digest("transfer", &args).unwrap(),
+        args_digest: rtk_proto::args_digest(&args).unwrap(),
+        scope_digest: scope.digest().unwrap(),
+        request_id: RequestId::from_bytes([6; 16]),
+        request_generation: Generation(1),
+        approver_principal: device.principal,
+        decision: ApprovalDecision::Approve,
+        not_before: now,
+        expiry,
+    };
+    let schema = "rtk.scalar.u64/1";
+    let expected = approval.controller_body(schema).unwrap();
+    let decision = rtk_sdk::TypedDecision::HumanApproval(rtk_sdk::HumanApprovalDecision {
+        approval,
+        schema: schema.into(),
+        args,
+        scope,
+    });
+    let proposal = rtk_sdk::make_proposal(device.principal, &decision, now, expiry).unwrap();
+    let sign = |p: &Proposal| {
+        let carried = serde_json::to_string(&rtk_api::dto::Rce::new(p).unwrap()).unwrap();
+        device.run("sign", &carried, Some(&typed))
+    };
+    let (printed, signed, said) = sign(&proposal);
+    assert!(signed, "{said}");
+    assert!(
+        printed[0]["rendered"]
+            .as_str()
+            .unwrap()
+            .contains("Unsigned argument: 42")
+    );
+    let statement: rtk_api::dto::Rce<rtk_proto::SignedControllerStatement> =
+        serde_json::from_value(printed[1]["statement"].clone()).unwrap();
+    assert_eq!(statement.decode().unwrap().statement.body, expected);
+    for changed in [
+        Proposal {
+            expiry: expiry.saturating_add(DurationMs::from_days(1)),
+            ..proposal.clone()
+        },
+        Proposal {
+            id: ProposalId::from_bytes([5; 16]),
+            ..proposal
+        },
+    ] {
+        let (printed, signed, _) = sign(&changed);
+        assert!(printed.is_empty() && !signed);
     }
 }

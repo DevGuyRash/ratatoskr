@@ -261,6 +261,10 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
@@ -269,6 +273,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at: Timestamp::UNIX_EPOCH,
                 expiry: FAR,
             },
@@ -286,6 +291,10 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
@@ -294,6 +303,7 @@ impl Org {
                 org: self.id,
                 handle: None,
                 controller_set: None,
+                objection_windows: Default::default(),
                 issued_at,
                 expiry,
             },
@@ -401,6 +411,7 @@ impl PgEnv {
         rtk_broker::pg::pool_with_roots(
             &self.conninfo(db),
             vec![rustls::pki_types::CertificateDer::from(self.root.clone())],
+            None,
             size,
         )
         .unwrap()
@@ -419,7 +430,21 @@ impl PgEnv {
 
 /// Start a cluster and turn on TLS 1.3 (the stores refuse plaintext TCP sessions).
 pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
-    let mut cluster = match PgCluster::start().await {
+    pg_env(PgCluster::start().await, &["primary"], ca).await
+}
+
+/// Another cluster, whose commits wait for one of two standbys: an independent journal store.
+pub async fn replicated_pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
+    let nodes = ["primary", "s1", "s2"];
+    pg_env(PgCluster::start_replicated().await, &nodes, ca).await
+}
+
+async fn pg_env(
+    started: Result<PgCluster, rtk_testkit::Skip>,
+    nodes: &[&str],
+    ca: &TestCa,
+) -> Option<PgEnv> {
+    let mut cluster = match started {
         Ok(cluster) => cluster,
         Err(skip) => {
             skip.report();
@@ -427,21 +452,25 @@ pub async fn pg_with_tls(ca: &TestCa) -> Option<PgEnv> {
         }
     };
     let cert = ca.issue_localhost();
-    let dir = cluster.primary().data_dir().to_owned();
-    cluster.stop("primary").await;
-    std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
-    #[cfg(not(windows))]
-    private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
-    // initdb owns this separate cluster directory and its permissions.
-    #[cfg(windows)]
-    std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(dir.join("postgresql.conf"))
-        .unwrap()
-        .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
-        .unwrap();
-    cluster.restart("primary").await;
+    for name in nodes.iter().rev() {
+        let dir = cluster.node(name).data_dir().to_owned();
+        cluster.stop(name).await;
+        std::fs::write(dir.join("server.crt"), cert.cert_pem()).unwrap();
+        #[cfg(not(windows))]
+        private_file(&dir.join("server.key"), cert.key_pem().as_bytes());
+        // initdb owns this separate cluster directory and its permissions.
+        #[cfg(windows)]
+        std::fs::write(dir.join("server.key"), cert.key_pem().as_bytes()).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("postgresql.conf"))
+            .unwrap()
+            .write_all(b"\nssl=on\nssl_min_protocol_version='TLSv1.3'\nmax_connections=400\n")
+            .unwrap();
+    }
+    for name in nodes {
+        cluster.restart(name).await;
+    }
     let primary = cluster.create_database().await;
     let authority = cluster.create_database().await;
     let evidence = cluster.create_database().await;
@@ -523,6 +552,7 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    pub file_fence: Option<rtk_types::Timestamp>,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
     /// One node of several over the same PostgreSQL stores, with the leases they share.
@@ -551,6 +581,8 @@ pub struct Start {
     /// Who moderates transparent spaces for the operator.
     pub moderators: Vec<PrincipalId>,
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
+    /// Peers that took over a space from another one, each with that one's key.
+    pub stand_ins: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>,
 }
 
 impl Default for Start {
@@ -566,6 +598,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            file_fence: None,
             embedded: false,
             node: false,
             member_operated_log: false,
@@ -580,6 +613,7 @@ impl Default for Start {
             inclusion: None,
             moderators: Vec::new(),
             suppressed_cards: Vec::new(),
+            stand_ins: Vec::new(),
         }
     }
 }
@@ -607,6 +641,8 @@ type AuditRecords<'a> = Pin<
 
 /// A broker running in this process, its store types erased.
 pub trait Running: Send + Sync {
+    /// Record every decision from now on (PRD §15.4). False if a sink is attached already.
+    fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool;
     fn audit_records(&self, scope: rtk_proto::Scope) -> AuditRecords<'_>;
     fn checkpoint_journals(
         &self,
@@ -658,6 +694,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool {
+        Self::trace_decisions(self, sink)
+    }
     fn checkpoint_journals(
         &self,
     ) -> Pin<
@@ -1002,6 +1041,7 @@ impl Env {
         .limits(options.limits)
         .rates(options.rates)
         .suppressed_cards(options.suppressed_cards)
+        .stand_ins(options.stand_ins)
         .moderators(options.moderators)
         .trust(
             options
@@ -1012,6 +1052,10 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.file_fence {
+            Some(at) => broker.restored_after_fencing(at),
+            None => broker,
+        };
         let broker = if options.member_operated_log {
             broker
                 .member_operated_log(true)
@@ -1312,7 +1356,7 @@ impl Env {
         }
     }
 
-    async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
+    pub(super) async fn pg_journal(&self, db: Db) -> rtk_store_pg::PostgresJournalStore {
         let pg = self.pg.as_ref().unwrap();
         let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
             .await
@@ -1573,7 +1617,12 @@ pub fn exporter(tls: &Tls) -> [u8; 32] {
 }
 
 pub fn offer() -> CapabilityOffer {
-    CapabilityOffer::local(rtk_proto::mandatory().map(|def| def.capability_id())).unwrap()
+    CapabilityOffer::local(
+        rtk_proto::mandatory()
+            .map(|def| def.capability_id())
+            .chain([rtk_types::capabilities::FILE_USE.parse().unwrap()]),
+    )
+    .unwrap()
 }
 
 /// How a test session binds its proof to the TLS connection.
@@ -1655,6 +1704,7 @@ impl Client {
             Binding::Exporter,
             None,
             CapabilityOffer::local(ids).unwrap(),
+            None,
         )
         .await
         .unwrap_or_else(|(_, reason)| panic!("{reason}"))
@@ -1667,16 +1717,17 @@ impl Client {
         binding: Binding,
         receive_buffer: Option<u32>,
     ) -> Result<Client, (Outcome, String)> {
-        Self::establish_offer(addr, ca, id, binding, receive_buffer, offer()).await
+        Self::establish_offer(addr, ca, id, binding, receive_buffer, offer(), None).await
     }
 
-    async fn establish_offer(
+    pub(super) async fn establish_offer(
         addr: SocketAddr,
         ca: &TestCa,
         id: &Identity,
         binding: Binding,
         receive_buffer: Option<u32>,
         offer: CapabilityOffer,
+        authority: Option<Vec<u8>>,
     ) -> Result<Client, (Outcome, String)> {
         let tls = tls_connect_buffered(addr, ca, receive_buffer).await;
         let bound = match binding {
@@ -1690,6 +1741,10 @@ impl Client {
             )
             .unwrap();
         if let Binding::Browser(origin) = binding {
+            upgrade.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("rtk.host-trusting.v1"),
+            );
             upgrade
                 .headers_mut()
                 .insert("origin", http::HeaderValue::from_static(origin));
@@ -1728,7 +1783,7 @@ impl Client {
             proof: Signed::sign(proof, &id.key).unwrap(),
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
-            authority: None,
+            authority,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;
@@ -2154,6 +2209,19 @@ pub fn mls_private(
     out
 }
 
+/// Public RFC 9420 framing of an external commit. As with `mls_private`,
+/// the body is opaque to the delivery service.
+pub fn external_commit(commit: &mut MembershipCommit, epoch: u64) {
+    let mut out = vec![0, 1, 0, 1];
+    vector(&mut out, commit.header.statement.space.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.push(4); // new_member_commit
+    vector(&mut out, &commit.header.aad().unwrap());
+    out.push(3); // commit
+    out.extend_from_slice(b"commit");
+    commit.mls = out;
+}
+
 /// The payload [`mls_private`] framed.
 pub fn mls_payload(mls: &[u8]) -> Vec<u8> {
     fn take(rest: &mut &[u8]) -> Vec<u8> {
@@ -2248,7 +2316,13 @@ impl Spec {
     /// A state change of request `request` (a claim, renewal, completion).
     pub fn claim(request: RequestId, change: StateChange, generation: Generation) -> Self {
         Self {
-            kind: Kind::Progress,
+            kind: if change.is_progress() {
+                Kind::Progress
+            } else if change == StateChange::Complete {
+                Kind::Result
+            } else {
+                Kind::Control
+            },
             request,
             claim: Some((change, generation)),
             ..Self::text()
@@ -2296,6 +2370,16 @@ pub fn accepted_header(frame: &Frame, reply: &Frame) {
     }
 }
 
+/// Where the server has `id`'s chain in `space`, or let it go on from there again: a server that
+/// comes back from a backup knows an earlier one.
+pub fn sender_head(space: SpaceId, id: &Identity) -> Option<(u64, ChainLink)> {
+    HEADS.lock().unwrap().get(&(space, id.device)).copied()
+}
+pub fn rewind_sender(space: SpaceId, id: &Identity, head: Option<(u64, ChainLink)>) {
+    let mut heads = HEADS.lock().unwrap();
+    heads.insert((space, id.device), head.unwrap_or((0, ChainLink::GENESIS)));
+}
+
 /// A signed header for a message whose content is `body` (the commitment covers it).
 pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> SignedHeader {
     let (parent_request, ancestry_digest, hop_count) = match spec.parent {
@@ -2329,6 +2413,7 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
         retention_class: RetentionClass::default(),
         effect_class: spec.effect_class,
         idempotency_key: IdempotencyKey(spec.idempotency),
+        file_commitment: None,
         content_commitment: ContentCommitment(rtk_crypto::sha256(body)),
         policy_generation: spec.policy_generation,
         capability_ref: None,
@@ -2344,9 +2429,12 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
 /// A message whose MLS framing authenticates its signed header as AAD.
 pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u8]) -> SendMessage {
     let header = header(id, space, spec, body);
-    let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    let mut mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
+    header.bind_frame(&id.key, &mut mls).unwrap();
     SendMessage {
+        file_instruction: None,
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,
@@ -2379,7 +2467,9 @@ pub fn clear_message(
         .encode()
         .unwrap();
     SendMessage {
+        file_instruction: None,
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,
@@ -2390,7 +2480,9 @@ pub fn clear_message(
 pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8]) -> SendMessage {
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
     SendMessage {
+        file_instruction: None,
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,
@@ -2504,6 +2596,7 @@ pub fn permit(
         commit.permissions.push(
             Signed::sign(
                 rtk_broker::identity_admission::JournalPermission {
+                    home: None,
                     principal: invitee.principal,
                     org: invitee.credential.statement.org,
                     device: invitee.device,
@@ -2595,6 +2688,7 @@ pub fn attempt(
     )
     .unwrap();
     rtk_proto::AttemptAppend {
+        approvals_through: None,
         space,
         event: rtk_proto::EvidenceEvent::Attempt(Box::new(event)),
     }
@@ -2670,6 +2764,7 @@ pub async fn upgrade_journal(
 ) -> Signed<rtk_broker::identity_admission::AdmissionReceipt> {
     let permission = Signed::sign(
         rtk_broker::identity_admission::JournalPermission {
+            home: None,
             principal: identity.principal,
             org: identity.credential.statement.org,
             device: identity.device,
@@ -2711,6 +2806,7 @@ pub async fn feed_page(
     let mut nonce = [0; 32];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
     let query = Query {
+        witnessed: None,
         space,
         after: 0,
         nonce,
@@ -2890,6 +2986,7 @@ impl Https {
         let mut all = headers.to_vec();
         if let Some(origin) = self.origin {
             all.push(("origin", origin.to_owned()));
+            all.push(("rtk-browser-notice", "host-trusting".to_owned()));
         }
         all
     }
@@ -3159,7 +3256,20 @@ pub async fn feeds(
     spaces: &[SpaceId],
     cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
 ) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
+    feeds_with(client, broker, spaces, cursors, None).await
+}
+
+/// [`feeds`] as a custodian asks it (§7.11): with the space's signed grants and every control after
+/// them and `control_after`.
+pub async fn feeds_with(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    spaces: &[SpaceId],
+    cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
+    control_after: Option<rtk_types::Seq>,
+) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
     let query = rtk_broker::endpoint_feeds::FeedQuery {
+        control_after,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
         device: client.id.device,
         spaces: spaces.to_vec(),
@@ -3342,6 +3452,13 @@ impl Process {
     /// Run `rtk-broker` on `config` expecting it to refuse to start: its exit status and
     /// everything it wrote to standard error.
     pub async fn refused(config: &Path) -> (std::process::ExitStatus, String) {
+        Self::refused_with(config, None).await
+    }
+    /// The same with `failpoints`.
+    pub async fn refused_with(
+        config: &Path,
+        failpoints: Option<&str>,
+    ) -> (std::process::ExitStatus, String) {
         let output = tokio::time::timeout(
             Duration::from_secs(120),
             tokio::process::Command::new(
@@ -3351,7 +3468,7 @@ impl Process {
             )
             .arg(config)
             .env("RUST_LOG", "warn")
-            .env_remove("RTK_FAILPOINTS")
+            .env("RTK_FAILPOINTS", failpoints.unwrap_or_default())
             .kill_on_drop(true)
             .output(),
         )
@@ -3489,4 +3606,145 @@ pub async fn snapshot_store(env: &Env, store: &str, name: &str) -> String {
             .unwrap();
         backup
     }
+}
+
+/// The owner's signed change of `space` to `policy`, keeping messages as `retention` says.
+pub fn envelope_frame(
+    owner: &Identity,
+    space: SpaceId,
+    policy: rtk_broker::SpacePolicy,
+    retention: rtk_types::RetentionClass,
+) -> Frame {
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention,
+    };
+    Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+    }
+}
+
+pub async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
+    upload_ciphertext(a, space).await.ciphertext_hash
+}
+
+pub async fn upload_ciphertext(
+    a: &mut Client,
+    space: rtk_types::SpaceId,
+) -> rtk_crypto::SealedAttachment {
+    let (chunks, file) =
+        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
+    let blob = file.ciphertext_hash;
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobPut {
+            cards: None,
+            space,
+            blob,
+            index: 0,
+            chunk: chunks[0].clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &a.call(&rtk_broker::blob::BlobSeal {
+            space,
+            blob,
+            chunks: 1,
+        })
+        .await,
+    )
+    .unwrap();
+    file
+}
+
+pub async fn attach(
+    client: &mut Client,
+    send: &mut rtk_proto::SendMessage,
+    files: &[([u8; 32], Option<rtk_types::Timestamp>)],
+    at: rtk_types::Timestamp,
+) -> rtk_proto::files::SequencerKey {
+    use rtk_proto::files::{FileEnd, FileUse};
+    let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
+    let uses = files
+        .iter()
+        .map(|&(ciphertext_hash, end)| FileUse {
+            ciphertext_hash,
+            end: end.map_or(FileEnd::Message, FileEnd::At),
+        })
+        .collect::<Vec<_>>();
+    let mut h = send.header.statement.clone();
+    h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
+    let header = Signed::sign(h, &client.id.key).unwrap();
+    let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
+    *send = message_with(
+        header,
+        send.header.statement.space,
+        epoch,
+        &mls_payload(&send.mls),
+    );
+    declare(client, send, &opening, &uses, at).await
+}
+
+/// Seal the files of the signed message `send` to the sequencer's current key, again if it must be.
+pub async fn declare(
+    client: &mut Client,
+    send: &mut rtk_proto::SendMessage,
+    opening: &rtk_crypto::FileOpening,
+    uses: &[rtk_proto::files::FileUse],
+    at: rtk_types::Timestamp,
+) -> rtk_proto::files::SequencerKey {
+    let space = send.header.statement.space;
+    let published = open_or_refusal::<rtk_broker::wire::Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<rtk_proto::files::SequencerKey> =
+        rtk_codec::from_slice(&published.data.unwrap()).unwrap();
+    send.file_instruction = Some(
+        rtk_proto::files::FileInstruction::seal(
+            &key.statement,
+            &send.header,
+            &send.mls,
+            opening,
+            uses,
+            at,
+            &client.id.key,
+        )
+        .unwrap(),
+    );
+    key.statement
+}
+
+pub async fn read_for(
+    client: &mut Client,
+    message: rtk_types::MessageRef,
+    blob: [u8; 32],
+) -> rtk_broker::sequencer_key::FileRead {
+    let space = message.space;
+    let reply = open_or_refusal::<rtk_broker::wire::Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<rtk_proto::files::SequencerKey> =
+        rtk_codec::from_slice(&reply.data.unwrap()).unwrap();
+    rtk_broker::sequencer_key::FileRead::seal(
+        key.statement,
+        client.id.device,
+        message,
+        rtk_broker::blob::BlobGet {
+            space,
+            blob,
+            index: 0,
+        },
+    )
+    .unwrap()
 }

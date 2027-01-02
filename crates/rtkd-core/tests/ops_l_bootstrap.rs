@@ -280,9 +280,7 @@ async fn solo_bootstrap_does_not_reuse_an_unrelated_direct_space() {
     let group = runtime
         .endpoint()
         .create_space(
-            runtime
-                .release_template(rtk_policy::SpaceTemplate::Direct)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct),
             rtk_sdk::SpaceKind::Direct {
                 peer: rtk_types::PrincipalId::from_bytes([96; 16]),
             },
@@ -332,6 +330,8 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
     let submitted = completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread,

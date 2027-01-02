@@ -35,6 +35,44 @@ fn all_102_standing_scenarios_execute_and_pass() {
                 .all(|(name, ok)| !name.is_empty() && *ok)
         );
     }
+    let probes = report.iter().find(|r| r.id == "H-RPL-6").unwrap();
+    assert!(
+        probes
+            .checks
+            .iter()
+            .any(|(name, ok)| name.contains("bridge-asserted") && *ok)
+    );
+    let files = report.iter().find(|r| r.id == "H-EFF-2").unwrap();
+    for required in [
+        "interrupted view",
+        "burn between chunks",
+        "effect retry",
+        "restore preserves shared bytes",
+    ] {
+        assert!(
+            files
+                .checks
+                .iter()
+                .any(|(name, ok)| name.contains(required) && *ok),
+            "{required}"
+        );
+    }
+    let authority = report
+        .iter()
+        .find(|result| result.id == "H-RACE-3")
+        .unwrap();
+    for required in [
+        "role tightening before dispatch stops queued work",
+        "dispatch before role tightening uses the earlier version",
+    ] {
+        assert!(
+            authority
+                .checks
+                .iter()
+                .any(|(name, ok)| name == required && *ok),
+            "{required}"
+        );
+    }
     let swap = report
         .iter()
         .find(|scenario| scenario.id == "H-FED-2")
@@ -92,10 +130,11 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
         (
             "H-REST-1",
             &[
-                "link revocation",
-                "secret revocation",
-                "webhook removal",
-                "bridge detachment",
+                "link revocation stops redemption",
+                "secret revocation denies use",
+                "webhook removal stops delivery",
+                "bridge detachment stops admission",
+                "notify removal stops admission",
                 "replaced controller",
                 "lost authority",
             ][..],
@@ -263,6 +302,19 @@ fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
                 result.checks
             );
             assert!(!result.checks.is_empty());
+            if id == "H-RACE-9" {
+                for hour in [72, 73, 74] {
+                    let expected = format!(
+                        "delayed propagation of veto at hour {hour}, 576 two-device orders"
+                    );
+                    assert!(
+                        result
+                            .checks
+                            .iter()
+                            .any(|(name, passed)| *passed && name == &expected)
+                    );
+                }
+            }
         }
     }
 }

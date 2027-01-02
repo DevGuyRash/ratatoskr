@@ -270,6 +270,7 @@ fn report_intent(
 ) -> Signed<DisclosureIntent> {
     Signed::sign(
         DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes([5; 16]),
             attempt_id: rtk_types::AttemptId::from_bytes([6; 16]),
             space: target.space,
@@ -291,7 +292,10 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     let target = f.annotation.statement.message_ref();
     let mut r = Reportability::new(target, principal(2));
     let mut policy = report_policy();
-    let intent = report_intent(&f, target, false);
+    let send = report_intent(&f, target, false);
+    let mut preservation = send.statement.clone();
+    preservation.path = DisclosurePath::ReportPreserve;
+    let intent = Signed::sign(preservation, &f.recipient).unwrap();
     assert_eq!(
         r.preserve(
             Err(Outcome::PolicyDenied),
@@ -356,6 +360,13 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     .unwrap();
     r.burn(&t).unwrap();
     let r: Reportability = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
+    assert_eq!(
+        r.authorize(&policy, Some(&intent), &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    let intent = send;
     r.authorize(&policy, Some(&intent), &f.devices).unwrap();
     let wrong_intent = report_intent(&f, reference(99), false);
     assert_eq!(
@@ -635,4 +646,42 @@ fn audit_preparation_refuses_a_record_from_a_retired_generation() {
             .outcome(),
         Outcome::Fenced
     );
+}
+
+#[test]
+fn a_signed_full_key_opening_cannot_be_relabelled_as_a_timed_digest_report() {
+    let f = Fixture::new([]);
+    let mut body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "before expiry".into(),
+            supersedes: None,
+        }),
+        FrankingKey::from_bytes([7; 32]),
+    );
+    let (_, sealed) = rtk_crypto::seal_attachment(&mut SeededRng::from_u64(8), b"brief").unwrap();
+    body.attachments.push(Attachment {
+        expires_after: None,
+        expires_at: Some(time(5000)),
+        sealed,
+        size: 5,
+        name: "brief".into(),
+        media_type: "text/plain".into(),
+    });
+    let mut h = header([]);
+    body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([31; 32]));
+    h.file_commitment = body.file_commitment().unwrap();
+    let input = h.commitment_input().unwrap();
+    // The old header input was the bare RCE map, and the opening
+    // included the live key. Even a fresh envelope must not validate it.
+    let mut old_input = input.as_slice();
+    assert_eq!(
+        rtk_codec::read_bytes(&mut old_input).unwrap(),
+        b"rtk.franking/2"
+    );
+    let old_body = body.encode().unwrap();
+    h.content_commitment = commit(&body.franking_key, old_input, &old_body);
+    let h = Signed::sign(h, &f.sender).unwrap();
+    let a = annotation(&h, Seq(1), time(0), &f.broker);
+    let old = FrankedReport::from_parts(old_body, body.franking_key, h, a).unwrap();
+    assert!(verify_signed_report(&old, &f.devices, &f.broker_public).is_err());
 }

@@ -41,6 +41,10 @@ use world::{NoFiles, SERIAL, Scenario};
 struct Mailbox {
     mails: Mutex<Vec<(u32, String)>>,
     reads: Mutex<Vec<u32>>,
+    /// The number the server gives the mailbox itself; 0 stands for the first, 42.
+    renumbered: std::sync::atomic::AtomicU32,
+    /// The custodian refuses, because what it knows of its own standing is out of date.
+    behind: std::sync::atomic::AtomicBool,
 }
 impl Gate for Mailbox {
     async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
@@ -48,27 +52,42 @@ impl Gate for Mailbox {
             panic!("a mailbox read is a bound use");
         };
         let Request::Mailbox {
-            mailbox, after_uid, ..
+            mailbox,
+            after_uid,
+            uid_validity,
+            idle,
         } = Request::decode(call.content.as_ref().unwrap()).unwrap()
         else {
             panic!("a mailbox read");
         };
         assert_eq!(mailbox, "INBOX");
+        assert!(idle, "the server is asked to say when mail arrives");
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.behind.load(SeqCst) {
+            return Ok(GateAnswer::Refused(Outcome::PolicyInputStale));
+        }
+        let number = match self.renumbered.load(SeqCst) {
+            0 => 42,
+            number => number,
+        };
+        let anew = uid_validity.is_some_and(|known| known != number);
         self.reads.lock().unwrap().push(after_uid);
         let next = self
             .mails
             .lock()
             .unwrap()
             .iter()
-            .find(|(uid, _)| *uid > after_uid)
+            .find(|(uid, _)| !anew && *uid > after_uid)
             .cloned();
         let body = match next {
             Some((uid, mime)) => serde_json::json!({
                 "uid": uid,
-                "uid_validity": 42,
+                "uid_validity": number,
                 "mail": data_encoding::BASE64.encode(mime.as_bytes()),
             }),
-            None => serde_json::json!({}),
+            None => {
+                serde_json::json!({"uid": after_uid, "uid_validity": number, "mail": null})
+            }
         };
         let output = serde_json::to_vec(&serde_json::json!({
             "status": 200,
@@ -129,9 +148,12 @@ impl BoundUseAuthorizer for Authorizer {
                 revoked: vec![],
                 revocation_as_of: Timestamp::from_millis(1000),
                 grant: None,
+                confirmed: None,
             },
             content: Some(request.encode().unwrap().into()),
             register: None,
+            attempt: None,
+            taken_in: None,
         })
     }
 }
@@ -139,7 +161,6 @@ impl BoundUseAuthorizer for Authorizer {
 impl world::Scenario {
     /// Every mail the fake server accepted: sender, recipient and the text the client shows.
     /// The MIME of every mail the bridge sent, as the mail provider received it.
-    #[cfg(feature = "openpgp")]
     fn raw_mails(&self) -> Vec<Vec<u8>> {
         self.fake
             .seen
@@ -176,6 +197,156 @@ impl world::Scenario {
             })
             .collect()
     }
+}
+
+struct Shared(Arc<Mailbox>);
+impl Gate for Shared {
+    async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
+        self.0.call(call).await
+    }
+}
+/// The bridge's view of `mailbox` through its custodian.
+fn reading(s: &Scenario, mailbox: &Arc<Mailbox>) -> CustodianInbound<Authorizer, Shared> {
+    let transport = Arc::new(CustodianPlatform::with_gate(
+        Shared(mailbox.clone()),
+        rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
+        Profile {
+            platform: "email".into(),
+            account: "bridge@example.test".into(),
+            gateway: "".into(),
+            gateway_pin: [0; 32],
+        },
+        Authorizer(SigningKey::generate(
+            &mut SeededRng::from_u64(8),
+            KeyClass::Session,
+        )),
+    ));
+    CustodianInbound {
+        transport,
+        credential: SecretHandleId::from_bytes([8; 16]),
+        store: s.store.clone(),
+        clock: Arc::new(rtk_env::SystemClock),
+    }
+}
+
+/// Somebody who has only a mailbox starts a conversation by mail (PRD §17.6 "Start talking"). The
+/// address on a mail proves nothing, so the bridge first writes to it, once a day at most, and goes
+/// on when that mail is answered from there. What is then answered goes into that conversation, and
+/// not into the space whose attachment reads the mailbox.
+#[test]
+fn a_conversation_starts_by_mail_once_its_author_answered_from_their_address() {
+    world::on_large_stack(started_by_mail);
+}
+async fn started_by_mail() {
+    use mailparse::MailHeaderMap;
+    use rtk_bridges::{principal, service::Service, start, store::BridgeStore};
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
+    s.adopted().await;
+    s.bridge_reads_the_log().await;
+    let mailbox = Arc::new(Mailbox {
+        mails: Mutex::default(),
+        reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
+    });
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: reading(&s, &mailbox),
+        files: NoFiles,
+        spaces: vec![s.served()],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let kept = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("member.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let counterpart = async || {
+        let bob = &s.bob.endpoint;
+        principal::serve_pairs(bob, &s.b, &kept, s.space, s.member.principal)
+            .await
+            .unwrap()
+    };
+    let arrives = |mime: String| {
+        let mut mails = mailbox.mails.lock().unwrap();
+        let uid = u32::try_from(mails.len()).unwrap() + 1;
+        mails.push((uid, mime));
+    };
+    let dan = "dan@example.test";
+    // What the bridge has written to Dan: the text, and what an answer to it names.
+    let told = || {
+        let mails = s.mails().into_iter().zip(s.raw_mails());
+        mails
+            .filter(|((_, to, _), _)| to == dan)
+            .map(|((_, _, text), mime)| {
+                let parsed = mailparse::parse_mail(&mime).unwrap();
+                let id = parsed.headers.get_first_value("Message-ID").unwrap();
+                (text.trim_end().to_owned(), id)
+            })
+            .collect::<Vec<_>>()
+    };
+    let asks = |id: &str| {
+        let request = format!("rtk talk {}", world::BOB_HANDLE);
+        mail(dan, id, "please").replacen("Subject: hello", &format!("Subject: {request}"), 1)
+    };
+    let answers = |id: &str, to: &str, text: &str| {
+        let subject = format!("In-Reply-To: {to}\r\nSubject:");
+        mail(dan, id, text).replacen("Subject:", &subject, 1)
+    };
+    // Whoever writes in Dan's name has one mail a day sent to him, and nobody is invited.
+    arrives(asks("one@mail.example.test"));
+    arrives(asks("two@mail.example.test"));
+    for _ in 0..3 {
+        service.round().await;
+    }
+    let first = told();
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].0, rtk_bridges::email::PROVE);
+    assert!(counterpart().await.offered.is_empty());
+    // An absence notice answers by itself, and asks nothing.
+    let request = format!("talk {}\r\n\r\n> as it was asked", world::BOB_HANDLE);
+    let notice = answers("three@mail.example.test", &first[0].1, &request);
+    arrives(notice.replacen("Subject:", "Auto-Submitted: auto-replied\r\nSubject:", 1));
+    service.round().await;
+    assert_eq!(told().len(), 1);
+    // Dan answers, and the bridge says what it makes before Bob is asked.
+    arrives(answers("four@mail.example.test", &first[0].1, &request));
+    let opening = world::until(&s.member.endpoint, || async {
+        service.round().await;
+        told().get(1).cloned()
+    })
+    .await;
+    assert!(
+        opening
+            .0
+            .contains("The bridge operator and Email read everything here.")
+            && opening.0.ends_with(start::NOT_IN_YET),
+        "{opening:?}"
+    );
+    let pair = world::until(&s.bob.endpoint, || async {
+        service.round().await;
+        counterpart().await.joined.pop()
+    })
+    .await;
+    let joined = world::until(&s.member.endpoint, || async {
+        service.round().await;
+        told().get(2).cloned()
+    })
+    .await;
+    // The answer to that mail is said to Bob, and to nobody in the space the mailbox is read for.
+    arrives(answers("five@mail.example.test", &joined.1, "hello Bob"));
+    service.round().await;
+    let bob = &s.bob.endpoint;
+    let said = world::until(bob, || async {
+        let heard = bob.history(pair).await.unwrap().into_iter();
+        heard
+            .map(|row| row.kind)
+            .find(|kind| *kind == rtk_types::Kind::External)
+    })
+    .await;
+    assert_eq!(said, rtk_types::Kind::External);
+    assert!(s.bridged_messages().await.is_empty());
 }
 
 fn mail(from: &str, message_id: &str, text: &str) -> String {
@@ -256,33 +427,10 @@ async fn scenario() {
             ),
         ]),
         reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
     });
-    struct Shared(Arc<Mailbox>);
-    impl Gate for Shared {
-        async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
-            self.0.call(call).await
-        }
-    }
-    let transport = Arc::new(CustodianPlatform::with_gate(
-        Shared(mailbox.clone()),
-        rtk_net::Origin::parse("imaps://mail.example.test").unwrap(),
-        Profile {
-            platform: "email".into(),
-            account: "bridge@example.test".into(),
-            gateway: "".into(),
-            gateway_pin: [0; 32],
-        },
-        Authorizer(SigningKey::generate(
-            &mut SeededRng::from_u64(8),
-            KeyClass::Session,
-        )),
-    ));
-    let source = CustodianInbound {
-        transport,
-        credential: SecretHandleId::from_bytes([8; 16]),
-        store: s.store.clone(),
-        clock: Arc::new(rtk_env::SystemClock),
-    };
+    let source = reading(&s, &mailbox);
     let report = s
         .bridge
         .inbound_pass(&registration, &source, &NoFiles, &*s.m)
@@ -314,6 +462,144 @@ async fn scenario() {
     // The first pass read from the start; the second resumed after the last committed UID.
     assert_eq!(*mailbox.reads.lock().unwrap(), [0, 1, 2, 2]);
     assert_eq!(s.bridged_messages().await.len(), 1);
+
+    // A custodian that is behind says nothing about the mailbox: its position stays.
+    use std::sync::atomic::Ordering::SeqCst;
+    let pass = || {
+        s.bridge
+            .inbound_pass(&registration, &source, &NoFiles, &*s.m)
+    };
+    mailbox.behind.store(true, SeqCst);
+    let behind = pass().await;
+    assert!(
+        !matches!(&behind, Ok(report) if report.deferred.is_none()),
+        "{behind:?}"
+    );
+    mailbox.behind.store(false, SeqCst);
+    mailbox.reads.lock().unwrap().clear();
+    assert_eq!(pass().await.unwrap(), InboundReport::default());
+    assert_eq!(*mailbox.reads.lock().unwrap(), [2]);
+
+    // The server numbers the mailbox anew. It is read from its start, and what the space has
+    // already is not sealed again. Mail the mailbox's own server took a day before the bridge was
+    // attached was not sent to this space; the date the sender wrote says nothing about that.
+    let taken = |ago: u64, id: &str, text: &str| {
+        let at = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() / 1000 - ago;
+        let at = time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).unwrap()).unwrap();
+        format!(
+            "Received: from out.example.test by mail.example.test; {}\r\n{}",
+            at.format(&time::format_description::well_known::Rfc2822)
+                .unwrap(),
+            mail("stranger@example.test", id, text)
+        )
+    };
+    mailbox.renumbered.store(43, SeqCst);
+    {
+        let mut mails = mailbox.mails.lock().unwrap();
+        let first = mails[0].1.clone();
+        *mails = vec![
+            (1, first),
+            (2, taken(86_400, "old@mail.example.test", "from yesterday")),
+            (3, taken(0, "new@mail.example.test", "from today")),
+        ];
+    }
+    let mut dropped = Vec::new();
+    for _ in 0..4 {
+        let report = pass().await.unwrap();
+        assert_eq!(report.deferred, None, "{report:?}");
+        dropped.extend(report.dropped);
+    }
+    assert_eq!(dropped, [Outcome::PolicyDenied], "yesterday's mail alone");
+    let texts: Vec<_> = s
+        .bridged_messages_count(2)
+        .await
+        .iter()
+        .map(|message| message["text"].as_str().unwrap().trim_end().to_owned())
+        .collect();
+    assert_eq!(texts, ["hello from the mailbox", "from today"]);
+
+    // A thread of the space is a mail thread under its title, and an answer comes back into it.
+    let bob = &s.bob.endpoint;
+    let plan = bob.create_thread(s.space, "The plan".into()).await.unwrap();
+    s.says_in(plan, &s.bob, &s.b, "first of the plan").await;
+    s.says_in(plan, &s.bob, &s.b, "second of the plan").await;
+    let before = s.raw_mails().len();
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 2);
+    let field = |mime: &[u8], name: &str| {
+        use mailparse::MailHeaderMap;
+        let parsed = mailparse::parse_mail(mime).unwrap();
+        parsed.headers.get_first_value(name)
+    };
+    let sent = &s.raw_mails()[before..];
+    assert_eq!(sent.len(), 2);
+    for mime in sent {
+        assert_eq!(field(mime, "Subject").as_deref(), Some("The plan"));
+    }
+    let root = field(&sent[0], "Message-ID").unwrap();
+    assert_eq!(field(&sent[0], "In-Reply-To"), None);
+    for name in ["In-Reply-To", "References"] {
+        assert_eq!(field(&sent[1], name).as_ref(), Some(&root), "{name}");
+    }
+    let answer = taken(0, "answer@mail.example.test", "an answer to the plan");
+    let answer = answer.replacen("Subject:", &format!("In-Reply-To: {root}\r\nSubject:"), 1);
+    mailbox.mails.lock().unwrap().push((4, answer));
+    assert_eq!(pass().await.unwrap().accepted, 1);
+    sdk::eventually(bob, || async {
+        let heard = bob.history(s.space).await.unwrap();
+        let heard = heard
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::External && row.thread == plan);
+        heard.count() == 1
+    })
+    .await;
+}
+
+/// The title and reply have different authors. Only the reply has fresh consent (§3.9, §12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mail_leaves_out_a_thread_title_when_its_authors_consent_is_too_old() {
+    use mailparse::MailHeaderMap;
+    use rtk_types::{DurationMs, Param, SecurityBounds, defaults::Value};
+
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::on(Arc::new(clock.clone()), Platform::Email).await;
+    let registration = s.adopted().await;
+    let mut bounds = SecurityBounds::default();
+    bounds
+        .set(
+            Param::ConsentFreshness,
+            Value::Duration(DurationMs::from_mins(1)),
+        )
+        .unwrap();
+    s.member
+        .endpoint
+        .configure_security_bounds(bounds)
+        .await
+        .unwrap();
+    s.opts_in(&s.alice, &s.a).await;
+    let thread = s
+        .alice
+        .endpoint
+        .create_thread(s.space, "Private title".into())
+        .await
+        .unwrap();
+    for endpoint in [&s.bob.endpoint, &s.member.endpoint] {
+        sdk::eventually(endpoint, || async {
+            endpoint.thread_announcement(s.space, thread).await.is_ok()
+        })
+        .await;
+    }
+    s.pass_time(&clock, DurationMs::from_mins(2)).await;
+    s.bob_opts_in().await;
+    s.says_in(thread, &s.bob, &s.b, "public reply").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    let sent = s.raw_mails();
+    let mail = mailparse::parse_mail(&sent[0]).unwrap();
+    assert_eq!(
+        mail.headers.get_first_value("Subject").as_deref(),
+        Some("Ratatoskr message")
+    );
 }
 
 /// Relay-sealed mail (PRD §17.6, §4.11): the attacher's certificate reaches the bridge in the
@@ -368,18 +654,36 @@ async fn relay_sealed() {
         "the provider sees ciphertext"
     );
     assert!(wire.contains("Subject: Encrypted message\r\n"));
-    let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
-    let end = wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
-    let (message, _) =
-        Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
-    let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
-    let clear = String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap();
-    let inner = rtk_bridges::email::ReceivedMail::parse(clear.as_bytes()).unwrap();
+    let opened = |wire: &str| {
+        let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
+        let end =
+            wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
+        let (message, _) =
+            Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
+        let mut decrypted = message.decrypt(&Password::empty(), &secret).unwrap();
+        String::from_utf8(decrypted.as_data_vec().unwrap()).unwrap()
+    };
+    let inner = rtk_bridges::email::ReceivedMail::parse(opened(&wire).as_bytes()).unwrap();
     assert!(
         inner.text.contains("sealed for the human"),
         "{}",
         inner.text
     );
+    // The title of a thread travels only inside, and the provider sees who answers whom.
+    let bob = &s.bob.endpoint;
+    let plan = bob.create_thread(s.space, "The plan".into()).await.unwrap();
+    for text in ["one", "two"] {
+        s.says_in(plan, &s.bob, &s.b, text).await;
+    }
+    assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 2);
+    let titled = data_encoding::BASE64.encode(b"The plan");
+    let raw = s.raw_mails();
+    for (mail, answers) in raw[1..].iter().zip([false, true]) {
+        let wire = String::from_utf8(mail.clone()).unwrap();
+        assert!(!wire.contains(&titled) && !wire.contains("The plan"));
+        assert_eq!(wire.contains("\r\nIn-Reply-To: <"), answers);
+        assert!(opened(&wire).contains(&titled));
+    }
 
     // Alice's binding is revoked in KT: the next pass mails nothing and says why.
     let mut facts = s.alice.facts.clone();
@@ -406,7 +710,48 @@ async fn relay_sealed() {
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!(report.posted, 0);
     assert_eq!(report.deferred, Some(Outcome::NotFound));
-    assert_eq!(s.raw_mails().len(), 1, "nothing more is mailed");
+    assert_eq!(s.raw_mails().len(), 3, "nothing more is mailed");
+}
+
+/// The same for somebody whose bound key is an S/MIME one (PRD §17.6, §4.11).
+#[cfg(feature = "smime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_sealed_mail_goes_to_a_bound_smime_key() {
+    let _serial = SERIAL.lock().await;
+    let key = rtk_testkit::smime::MailKey::new("alice@example.test");
+    let bound = rtk_proto::KeyMaterial::X509 { spki: key.spki() };
+    let bound = bound.id().unwrap().0.to_vec();
+    let s = Scenario::with_terms(
+        Arc::new(rtk_env::SystemClock),
+        Platform::Email,
+        world::Terms {
+            relay: Some((key.certificate(), bound)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "sealed for the human").await;
+    let report = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(report.posted, 1, "{report:?}");
+    let raw = s.raw_mails();
+    let wire = String::from_utf8(raw[0].clone()).unwrap();
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    assert!(head.contains("Subject: Encrypted message\r\n"));
+    assert!(head.contains("smime-type=authEnveloped-data"));
+    let sealed = data_encoding::BASE64_MIME.decode(body.as_bytes()).unwrap();
+    let opened = key.open(&sealed).expect("mail to this key");
+    // The headers a provider sees are named inside as well (RFC 9788).
+    let text = String::from_utf8(opened.clone()).unwrap();
+    assert!(text.contains("HP-Outer: Subject: Encrypted message\r\n"));
+    assert!(text.contains("hp=\"cipher\""));
+    let inner = rtk_bridges::email::ReceivedMail::parse(&opened).unwrap();
+    assert!(
+        inner.text.contains("sealed for the human"),
+        "{}",
+        inner.text
+    );
 }
 
 /// Mail a member signs with a key their live mail-signing binding names is that member's own words
@@ -416,16 +761,6 @@ async fn relay_sealed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_mail_is_the_words_of_the_member_whose_live_binding_names_its_key() {
     Box::pin(signed_mail()).await;
-}
-
-/// A mailbox the test adds mail to while the bridge reads it.
-#[cfg(all(feature = "openpgp", feature = "smime"))]
-struct Shared(Arc<Mailbox>);
-#[cfg(all(feature = "openpgp", feature = "smime"))]
-impl Gate for Shared {
-    async fn call(&self, call: GateCall) -> rtk_bridges::Result<GateAnswer> {
-        self.0.call(call).await
-    }
 }
 
 /// `entity` in a `multipart/signed` mail that claims to be from another address than any other mail.
@@ -624,6 +959,8 @@ async fn signed_mail() {
     let mailbox = Arc::new(Mailbox {
         mails: Mutex::new((1..).zip(mails.drain(..)).collect()),
         reads: Mutex::default(),
+        renumbered: Default::default(),
+        behind: Default::default(),
     });
     let source = CustodianInbound {
         transport: Arc::new(CustodianPlatform::with_gate(
@@ -797,4 +1134,51 @@ async fn signed_mail() {
         "after the revocation"
     );
     assert_eq!(messages[count]["trust"], "BridgeAsserted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_mail_reply_waits_for_reconciliation_without_sending_again() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::on(Arc::new(rtk_env::SystemClock), Platform::Email).await;
+    let registration = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "posted once").await;
+    s.fake.lose_next_reply();
+    let first = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert!(
+        matches!(first.deferred, Some(Outcome::OutcomeUnknown { .. })),
+        "{first:?}"
+    );
+    assert_eq!(s.mails().len(), 1);
+    assert!(s.mails()[0].2.contains("posted once"));
+    let carrier = s.bridge_carrier();
+    let endpoint = &s.member.endpoint;
+    let unknown = endpoint.unknown_effects(Some(carrier)).await.unwrap();
+    assert_eq!(unknown.effects.len(), 1);
+    let request = unknown.effects[0].request;
+    s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(s.mails().len(), 1);
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    runner
+        .reconcile(
+            &s.m,
+            carrier,
+            request,
+            rtk_proto::Resolution::ConfirmedDone,
+            "mail server confirmed receipt".into(),
+        )
+        .await
+        .unwrap();
+    let settled = s.bridge.mirror_pass(&registration).await.unwrap();
+    assert_eq!(settled.posted, 1, "{settled:?}");
+    assert!(
+        endpoint
+            .unknown_effects(Some(carrier))
+            .await
+            .unwrap()
+            .effects
+            .is_empty()
+    );
+    assert_eq!(runner.duplicates(carrier, request).await.unwrap(), 0);
+    assert_eq!(s.mails().len(), 1);
 }

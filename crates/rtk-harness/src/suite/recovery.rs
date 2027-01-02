@@ -34,6 +34,7 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
             } else {
                 String::new()
             },
+            flushes: true,
         };
         let mode = topology.durability();
         let mut contract = crate::trace::Contract::rehearsal(EffectClass::E1, E3Stance::AtMostOnce);
@@ -139,91 +140,69 @@ pub(super) async fn storage(results: &mut Results) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn restore_authority(
-    results: &mut Results,
+pub(super) fn replay(
+    checks: &mut Checks,
     now: Timestamp,
-    change: rtk_proto::SignedControllerStatement,
-) -> Result<rtk_proto::SignedControllerStatement, Error> {
+    event: rtk_proto::AuthorityEvent,
+) -> Result<rtk_proto::AuthorityEvent, Error> {
     use crate::store::{CommitFault, SqliteHarnessStore};
-    use rtk_proto::{
-        AuthorityEvent as Event, LinkEnd, RegistrationKind, RevocationId, RevocationTarget, Scope,
-    };
+    use rtk_proto::{AuthorityEvent, Scope};
     use rtk_store::{JournalKind, RestoreDecision};
-    let checks = results.entry("H-REST-1").or_default();
-    let scope = Scope::Space(space());
     let lease = SequencerLease::new(Generation(1), BrokerId([4; 32]));
-    let replay = |events: &[Event], checks: &mut super::Checks| -> Result<Vec<Event>, Error> {
-        let mut db = SqliteHarnessStore::new(events[0].scope(), scope, lease, d(1))?;
-        let backup = db.backup()?;
-        for e in events {
-            db.commit_authority(lease, e, CommitFault::None)?;
-        }
-        let kind = JournalKind::Authority;
-        let intact = db.journal(kind).clone();
-        db.load_backup(&backup)?;
-        let input = db.restore_input(Some(intact.head), None, now)?;
-        let mut missing = intact.clone();
-        missing.available = false;
-        db.set_journal(kind, missing)?;
-        checks.push(check(
-            "lost authority journal refuses service after rollback",
-            matches!(db.restart(&input)?, RestoreDecision::FailClosed { .. })
-                && !db.serving()
-                && db.applied(kind)?.is_empty(),
-        ));
-        db.set_journal(kind, intact)?;
-        let restored = db.restart(&input)?;
-        let applied = db
-            .applied(kind)?
-            .into_iter()
-            .map(|entry| Event::from_body(entry.body()))
-            .collect::<Result<Vec<_>, _>>()?;
-        checks.push(check(
-            "intact journal restores every authority decision before serving",
-            restored == RestoreDecision::Serve && db.serving() && applied == events,
-        ));
-        Ok(applied)
+    let scope = match event.scope() {
+        scope @ Scope::Space(_) => scope,
+        _ => Scope::Space(space()),
     };
-    let mut events = vec![
-        Event::LinkEnded {
-            space: space(),
-            link: rtk_types::LinkId::from_bytes([3; 16]),
-            end: LinkEnd::Revoked,
-        },
-        Event::Revocation {
-            id: RevocationId([4; 16]),
-            target: RevocationTarget::Secret {
-                space: space(),
-                handle: rtk_types::SecretHandleId::from_bytes([4; 16]),
-            },
-            compromised_since: None,
-            at: now,
-        },
-    ];
-    for (n, kind) in [
-        (5, RegistrationKind::Webhook),
-        (6, RegistrationKind::Bridge),
-    ] {
-        events.push(Event::RegistrationRemoved {
-            space: space(),
-            registration: rtk_types::RegistrationId::from_bytes([n; 16]),
-            kind,
-        });
-    }
-    let applied = replay(&events, checks)?;
-    for (name, expected) in [
-        "link revocation",
-        "secret revocation",
-        "webhook removal",
-        "bridge detachment",
-    ]
-    .into_iter()
-    .zip(&events)
-    {
-        checks.push(check(name, applied.contains(expected)));
-    }
-    match replay(&[Event::ControllerSetChange(change)], checks)?.pop() {
-        Some(Event::ControllerSetChange(change)) => Ok(change),
-        _ => Err(Error::Malformed),
-    }
+    let mut db = SqliteHarnessStore::new(event.scope(), scope, lease, d(1))?;
+    let backup = db.backup()?;
+    db.commit_authority(lease, &event, CommitFault::None)?;
+    let kind = JournalKind::Authority;
+    let intact = db.journal(kind).clone();
+    db.load_backup(&backup)?;
+    let input = db.restore_input(Some(intact.head), None, now)?;
+    let mut missing = intact.clone();
+    missing.available = false;
+    db.set_journal(kind, missing)?;
+    checks.push(check(
+        "lost authority journal refuses service after rollback",
+        matches!(db.restart(&input)?, RestoreDecision::FailClosed { .. })
+            && !db.serving()
+            && db.applied(kind)?.is_empty(),
+    ));
+    db.set_journal(kind, intact)?;
+    let restored = db.restart(&input)?;
+    let entries = db.applied(kind)?;
+    let [entry] = entries.as_slice() else {
+        return Err(Error::Malformed);
+    };
+    let applied = AuthorityEvent::from_body(entry.body())?;
+    checks.push(check(
+        "intact journal restores every authority decision before serving",
+        restored == RestoreDecision::Serve && db.serving() && applied == event,
+    ));
+    Ok(applied)
+}
+
+/// The SQLite rehearsal owns its runtime. Run it outside the service driver.
+pub(super) async fn removal(
+    checks: &mut Checks,
+    now: Timestamp,
+    space: rtk_types::SpaceId,
+    registration: rtk_types::RegistrationId,
+    kind: rtk_proto::RegistrationKind,
+) -> Result<rtk_proto::AuthorityEvent, Error> {
+    let event = rtk_proto::AuthorityEvent::RegistrationRemoved {
+        space,
+        registration,
+        kind,
+    };
+    let (observed, applied) = tokio::task::spawn_blocking(move || {
+        let mut observed = Vec::new();
+        let applied = replay(&mut observed, now, event)?;
+        Ok::<_, Error>((observed, applied))
+    })
+    .await
+    .map_err(|_| Error::Worker)??;
+    checks.extend(observed);
+    Ok(applied)
 }

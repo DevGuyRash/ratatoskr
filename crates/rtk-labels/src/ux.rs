@@ -14,7 +14,7 @@ use rtk_types::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A question of the §20 table, in its order.
 #[derive(
@@ -143,6 +143,7 @@ pub struct ConfidentialityAnswer {
     pub roster: Vec<RosterEntry>,
     pub declared_destinations: String,
     pub exported_objects: String,
+    pub file_visibility: String,
     pub operator_statement: Vec<String>,
 }
 
@@ -253,6 +254,8 @@ impl Visibility {
     }
 }
 
+/// The `path` of an egress webhook's delivery.
+const WEBHOOK: &str = "webhook";
 /// What an endpoint declared it sent out of the group, and what the broker saw of it (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DisclosureLine {
@@ -283,6 +286,16 @@ impl DisclosureAnswer {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
         for line in self.declared.iter().filter(|line| line.left()) {
+            if line.path == WEBHOOK {
+                lines.push(format!(
+                    "{}: Emitted to {} at {}. Not recallable. ({})",
+                    line.object,
+                    line.recipient_class,
+                    when(line.at),
+                    line.state
+                ));
+                continue;
+            }
             lines.push(format!(
                 "{} via {} to {} at {} ({}).",
                 line.object,
@@ -292,11 +305,30 @@ impl DisclosureAnswer {
                 line.state
             ));
         }
+        for line in &self.declared {
+            if !line.left() {
+                lines.push(format!(
+                    "{} via {} at {} ({}).",
+                    line.object,
+                    line.path,
+                    when(line.at),
+                    line.state
+                ));
+            }
+            if let Some(end) = line.revoked_at {
+                lines.push(format!(
+                    "{} was revoked at {}. Earlier copies may remain.",
+                    line.path,
+                    when(end)
+                ));
+            }
+        }
         if lines.is_empty() {
             lines.push(
                 "The ledger here records nothing that took this message out of the group.".into(),
             );
         }
+        lines.extend(self.observed_by_broker.iter().cloned());
         lines.extend(self.limits.iter().cloned());
         lines.join("\n")
     }
@@ -348,11 +380,14 @@ impl DisclosureLine {
             },
             path: match &intent.path {
                 rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
-                rtk_proto::DisclosurePath::Webhook => "webhook".into(),
+                rtk_proto::DisclosurePath::HostEnlistment(service) => format!("host service enrollment ({service:?})"),
+                rtk_proto::DisclosurePath::HostIngest => "host-terminated inbound event".into(),
+                rtk_proto::DisclosurePath::Webhook => WEBHOOK.into(),
                 rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
                 rtk_proto::DisclosurePath::Projection => "projection".into(),
                 rtk_proto::DisclosurePath::Snapshot => "snapshot".into(),
+                rtk_proto::DisclosurePath::ReportPreserve => "preserved locally for report".into(),
                 rtk_proto::DisclosurePath::Report => "report".into(),
                 rtk_proto::DisclosurePath::Archive => "archive".into(),
                 rtk_proto::DisclosurePath::GatewayRead => "gateway read".into(),
@@ -392,7 +427,7 @@ impl DisclosureLine {
     }
 }
 /// A time as a person reads it, to the minute, in UTC.
-fn when(at: Timestamp) -> String {
+pub fn when(at: Timestamp) -> String {
     let minutes = at.as_millis() / 60_000;
     // Civil date from days since 1970-01-01, counted in years that begin in March.
     let days = minutes / 1440 + 719_468;
@@ -427,11 +462,11 @@ pub struct LinkAnswer {
     pub retrieval_mode: String,
     #[schemars(with = "u64")]
     pub expiry: Timestamp,
-    /// Whether it serves anything now: neither revoked nor expired.
-    pub live: bool,
+    /// Whether the link is served now. If unknown, someone may still be able to open it.
+    pub live: Option<bool>,
     pub uses_allowed: Option<u32>,
-    pub redemptions: u64,
-    pub fetches: u64,
+    pub redemptions: Option<u64>,
+    pub fetches: Option<u64>,
     pub shortener_sees_clicks: Option<String>,
     /// Who can read what it opens.
     pub readers: String,
@@ -481,9 +516,16 @@ pub struct SecretAnswer {
     pub bits_spent: f64,
     pub bits_remaining: f64,
     pub lifetime_cap: u32,
+    /// The custodian's signed statement of that ledger, base64 of its canonical encoding. A later
+    /// one of the same lineage never shows less spent.
+    pub leak_ledger: String,
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,
+    /// First sequence on the next page of this custodian's ledger, if any.
+    pub ledger_next: Option<u64>,
+    /// Whether this custodian recorded an echo on any page.
+    pub echoed: bool,
     pub revoked: bool,
     #[schemars(with = "String")]
     pub evidence: EvidenceStatus,
@@ -520,11 +562,40 @@ pub struct ConsentLine {
     /// For a live allowance; `null` when its beginning is not known here.
     pub older_than_30_days: Option<bool>,
 }
+impl ConsentLine {
+    pub fn text(&self) -> String {
+        format!(
+            "{} {} for {} {}{}{}{}",
+            self.decision,
+            self.what,
+            self.who,
+            self.scope,
+            match self.expiry {
+                Some(expiry) if self.expired => format!(" (expired {})", when(expiry)),
+                Some(expiry) => format!(" (until {})", when(expiry)),
+                None => " (no expiry)".into(),
+            },
+            if self.grows_with_membership {
+                " (grows with membership)"
+            } else {
+                ""
+            },
+            if self.disclosed_to_host {
+                " (disclosed to host)"
+            } else {
+                ""
+            },
+        )
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsentAnswer {
     /// Whether a manifest is in force; without one only the built-in defaults decide.
     pub manifest_version: Option<u64>,
     pub rules: Vec<ConsentLine>,
+    /// Rules the host was given and that the manifest no longer has, in words: the host still
+    /// knows them.
+    pub told_before: Vec<String>,
     pub bridge_opt_ins: Vec<String>,
     #[schemars(with = "Option<String>")]
     pub controller_separation: Option<ControllerSeparation>,
@@ -684,6 +755,22 @@ pub enum HeldAnswer {
     Refused,
 }
 
+/// What the device that made an attempt was answered, sent into the space after its claim had
+/// passed to another (§10.4). It is evidence for whoever decides and settles nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LateAnswer {
+    /// The device that was answered.
+    #[schemars(with = "String")]
+    pub device: DeviceId,
+    /// When the space took its message.
+    #[schemars(with = "u64")]
+    pub told_at: Timestamp,
+    /// The HTTP status or what the operation has in its place.
+    pub status: Option<u16>,
+    /// The first 4 KiB of the answer where it is text. The outside system wrote it, no member did.
+    pub text: Option<String>,
+}
+
 /// One external effect whose outcome nobody knows, with its attempt record (§10.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UnknownEffect {
@@ -711,6 +798,9 @@ pub struct UnknownEffect {
     /// `null` says nothing about another executor, which may hold such an answer and shows it when
     /// it is asked itself.
     pub held_answer: Option<HeldAnswer>,
+    /// What another executor was answered, where it told the space and the journal did not take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_answer: Option<LateAnswer>,
     /// Whether the reader holds `reconcile` in the space.
     pub may_reconcile: bool,
 }
@@ -728,8 +818,14 @@ pub struct UnknownAnswer {
 pub struct GuaranteeLine {
     #[serde(default)]
     pub conditions: crate::guarantees::ConditionStates,
+    /// By condition: what was looked at and when, with its bound, or why nobody can look.
+    #[serde(default)]
+    pub bases: BTreeMap<String, crate::basis::Basis>,
     pub id: String,
     pub statement: String,
+    pub scope: String,
+    pub issuer: String,
+    pub failure_mode: String,
     /// `false` when a bound or condition fails; `null` when some condition was not checked or
     /// this build carries no evidence for the claim.
     pub in_force: Option<bool>,
@@ -756,8 +852,17 @@ impl GuaranteeLine {
             .collect();
         Self {
             conditions,
+            bases: view
+                .record
+                .conditions
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), c.basis.clone()?)))
+                .collect(),
             id: view.record.id.clone(),
             statement: view.record.statement.clone(),
+            scope: view.record.scope.clone(),
+            issuer: view.record.issuer.clone(),
+            failure_mode: view.record.failure_mode.clone(),
             in_force: if view.is_unavailable() && view.evidence_label != "unproven in this build" {
                 Some(false)
             } else if unchecked.is_empty() && view.assurance.is_some() {
@@ -793,6 +898,13 @@ pub enum TypedAnswer {
     Disclosure(DisclosureAnswer),
     Link(LinkAnswer),
     Secret(SecretAnswer),
+    CarriedSecret {
+        #[schemars(with = "String")]
+        handle: SecretHandleId,
+        mode: String,
+        #[schemars(with = "u64")]
+        expiry: Timestamp,
+    },
     Consent(ConsentAnswer),
     ConsentSelfLoosening {
         #[schemars(with = "Option<String>")]
@@ -903,6 +1015,7 @@ impl SecurityAnswer {
                 .collect(),
             declared_destinations: plaintext.render(),
             exported_objects: objects.render(),
+            file_visibility: crate::catalog::FILE_VISIBILITY.join("\n"),
             operator_statement,
         };
         let mut text = [
@@ -910,6 +1023,7 @@ impl SecurityAnswer {
             answer.history.as_str(),
             answer.declared_destinations.as_str(),
             answer.exported_objects.as_str(),
+            answer.file_visibility.as_str(),
         ]
         .join("\n");
         text.push('\n');
@@ -922,7 +1036,7 @@ impl SecurityAnswer {
         ));
         for member in &answer.roster {
             text.push_str(&format!(
-                "\n- {} on {}: admitted by {}{}; key {}",
+                "\n- {} on {}: admitted by {}{}; key {}{}",
                 member.principal,
                 member.device,
                 member.admission,
@@ -932,6 +1046,9 @@ impl SecurityAnswer {
                     ""
                 },
                 member.key_custody,
+                crate::platform::custody_warning(member.custodian_class)
+                    .map(|warning| format!("; {warning}"))
+                    .unwrap_or_default(),
             ));
         }
         text.push_str("\nOperator statement: ");
@@ -972,17 +1089,20 @@ impl SecurityAnswer {
             answer.level,
             answer.verb,
             answer.retrieval_mode,
-            if answer.live {
-                "live"
-            } else {
-                "no longer served"
+            match answer.live {
+                Some(true) => "live",
+                Some(false) => "no longer served",
+                None => "current status unknown. Someone may still be able to open this link",
             },
             when(answer.expiry),
-            answer.redemptions,
-            answer
-                .uses_allowed
-                .map(|allowed| format!(" of {allowed} times"))
-                .unwrap_or_else(|| " times, without a limit".into()),
+            answer.redemptions.map_or_else(
+                || "an unknown number of times".to_owned(),
+                |n| format!("{n} times")
+            ),
+            answer.uses_allowed.map_or_else(
+                || ", without a limit".to_owned(),
+                |limit| format!(", limit {limit}")
+            ),
             answer.readers,
             if answer.host_proof_paths.is_empty() {
                 "no opening path".into()
@@ -997,12 +1117,41 @@ impl SecurityAnswer {
         );
         Self::new(QuestionId::Ux7, TypedAnswer::Link(answer), text)
     }
+    /// S1 (§7.11). This carrier has no local use path or ledger for the envelope.
+    pub fn carried_secret(handle: SecretHandleId, expiry: Timestamp) -> Self {
+        Self::new(
+            QuestionId::Ux8,
+            TypedAnswer::CarriedSecret { handle, mode: "S1".into(), expiry },
+            format!("S1 carry. This agent can carry the sealed envelope until {}. It cannot open it or use the secret through this envelope.", when(expiry)),
+        ).without(["the recipient's custody, uses, leakage budget and recorded echoes".to_owned()])
+    }
+
     pub fn secret(answer: SecretAnswer) -> Self {
         let mut text = if answer.revoked {
             "Revoked: no new use of it is allowed.\n".to_owned()
         } else {
             String::new()
         };
+        text.push_str(&format!(
+            "{}. Custodian {} ({}). Charged channels here have spent {} bits, with {} remaining and a lifetime cap of {}.\n",
+            answer.mode,
+            answer.custodian_class,
+            if answer.attested { "attested" } else { "declared" },
+            answer.bits_spent,
+            answer.bits_remaining,
+            answer.lifetime_cap
+        ));
+        if answer.echoed {
+            text.push_str(
+                "This custodian recorded an echo of the value. Rotate it at its source.\n",
+            );
+        }
+        if let Some(next) = answer.ledger_next {
+            text.push_str(&format!(
+                "Only the first ledger page is included. Continue with `rtk explain secret {}@{next}`.\n",
+                answer.handle
+            ));
+        }
         text.push_str(&answer.statements.join("\n"));
         Self::new(QuestionId::Ux8, TypedAnswer::Secret(answer), text)
     }
@@ -1014,33 +1163,14 @@ impl SecurityAnswer {
             answer
                 .rules
                 .iter()
-                .map(|rule| {
-                    format!(
-                        "{} {} for {} {}{}{}{}",
-                        rule.decision,
-                        rule.what,
-                        rule.who,
-                        rule.scope,
-                        match rule.expiry {
-                            Some(expiry) if rule.expired => format!(" (expired {})", when(expiry)),
-                            Some(expiry) => format!(" (until {})", when(expiry)),
-                            None => " (no expiry)".into(),
-                        },
-                        if rule.grows_with_membership {
-                            " (grows with membership)"
-                        } else {
-                            ""
-                        },
-                        if rule.disclosed_to_host {
-                            " (disclosed to host)"
-                        } else {
-                            ""
-                        },
-                    )
-                })
+                .map(ConsentLine::text)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        if !answer.told_before.is_empty() {
+            text.push_str("\nThe host still knows these rules, which you have changed since: ");
+            text.push_str(&answer.told_before.join("; "));
+        }
         text.push_str("\nYour messages may cross: ");
         text.push_str(&if answer.bridge_opt_ins.is_empty() {
             "no bridge.".to_owned()
@@ -1161,13 +1291,13 @@ impl SecurityAnswer {
                 "Verified: your view matched another member's, and it is still current."
             }
             VerificationState::Missing => {
-                "Missing: no member's view was ever compared with yours here."
+                r#"Missing: no member's view was ever compared with yours here. Another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Stale => {
-                "Stale: a comparison matched once, and it no longer covers the present."
+                r#"Stale: a comparison matched once, and it no longer covers the present. Repeat it: another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Contradicted => {
-                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused."
+                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused. `rtk space recovery SPACE` says whose evidence conflicts and how to go on. Tell the other members outside this space."
             }
         };
         Self::new(
@@ -1268,6 +1398,18 @@ impl SecurityAnswer {
                 (Some(HeldAnswer::Refused), ..) => {
                     text.push_str(". This device made the call and was told that it was refused; the shared record does not have that");
                 }
+                _ if effect.late_answer.is_some() => {
+                    if let Some(late) = &effect.late_answer {
+                        let status = late
+                            .status
+                            .map_or_else(String::new, |status| format!(", with status {status}"));
+                        text.push_str(&format!(
+                            ". Device {} was answered{status} and told the space {}, too late to be recorded. That is evidence, not a result: read the answer, then settle the effect",
+                            late.device,
+                            when(late.told_at)
+                        ));
+                    }
+                }
                 (None, None, Some(executor)) => {
                     text.push_str(&format!(
                         ". Device {executor} made the attempt and may hold the answer: run rtk reconcile there before you decide that it was not done"
@@ -1293,7 +1435,9 @@ impl SecurityAnswer {
             .collect();
         let mut text = guarantees
             .iter()
-            .map(|line| {
+            .zip(views)
+            .map(|(line, view)| {
+                use crate::guarantees::AssuranceLevel;
                 let mut text = match &line.unavailable {
                     Some(reason) => format!("{}: unavailable ({reason})", line.id),
                     None => format!(
@@ -1302,9 +1446,35 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
-                if !line.unchecked.is_empty() {
-                    text.push_str(". Not checked here: ");
-                    text.push_str(&line.unchecked.join(", "));
+                text.push_str(&format!(
+                    "\n  Build evidence: {}\n  Design: {}\n  Scope: {}\n  Issuer: {}\n  Failure mode: {}",
+                    line.evidence, line.statement, line.scope, line.issuer, line.failure_mode
+                ));
+                let record = &view.record;
+                match record.assurance {
+                    AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
+                        text.push_str(&format!("\n  Component: {}", record.component));
+                    }
+                    AssuranceLevel::Verified => text.push_str(&format!(
+                        "\n  Detection by {}: {}.\n  When: {}.\n  Outside detection: {}.",
+                        record.detector, record.procedure, record.detection_latency, record.detection_does_not_cover
+                    )),
+                    AssuranceLevel::Advisory => text.push_str(&format!(
+                        "\n  Maximum overshoot: {}", record.maximum_overshoot
+                    )),
+                    AssuranceLevel::NotProvided | AssuranceLevel::Unavailable => {}
+                }
+                for (name, holds) in &line.conditions {
+                    let state = match (holds, line.bases.get(name)) {
+                        (Some(true), _) => "holds",
+                        (Some(false), _) => "does not hold",
+                        (None, Some(basis)) if !basis.observable => "cannot be observed",
+                        (None, _) => "not known",
+                    };
+                    text.push_str(&format!("\n  {name}: {state}"));
+                    if let Some(basis) = line.bases.get(name) {
+                        text.push_str(&format!(" ({basis})"));
+                    }
                 }
                 text
             })

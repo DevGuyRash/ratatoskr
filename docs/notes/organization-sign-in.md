@@ -1,0 +1,5 @@
+# Organization sign-in (§4.2)
+
+Read 2026-12-30. [OpenID Connect Core §10.1.1](https://openid.net/specs/openid-connect-core-1_0.html#RotateSigKeys) describes signing key rollover. The operator selects the issuer and HTTPS key set URI. No URL in a token controls a request. The authority fetches the current set at completion and accepts only an unambiguous signing key, matching the case-sensitive key ID when present. A missing key or an unavailable provider cannot fall back to a previous key. This avoids a separate cache and costs one HTTPS request per completion.
+
+[RFC 7517 §§4–5](https://www.rfc-editor.org/rfc/rfc7517.html#section-4) defines the key set and optional intended use, operations, algorithm and identifier. [RFC 7518 §§2 and 6.3.1](https://www.rfc-editor.org/rfc/rfc7518.html#section-6.3.1) defines the minimal unsigned base64url RSA integers. The [der 0.7.10 unsigned integer encoder](https://docs.rs/der/0.7.10/der/asn1/struct.UintRef.html) builds the PKCS#1 public key for the existing webpki RS256 verifier. The JOSE algorithm is fixed. The token, nonce and subject stay out of diagnostics.

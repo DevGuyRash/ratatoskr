@@ -1,0 +1,25 @@
+# The Linux image that confined agents run in (PRD §17.5, X2): their programs, and `rtkd`, which
+# guards them from inside. You build it, because only you know which agents you run.
+#
+# Put the Linux package of the same Ratatoskr release for this machine's processor beside this file
+# as `ratatoskr.deb`, after checking it (`rtkd release verify-first`), and add your agents below:
+#
+#   container build -t localhost/ratatoskr-agent:latest .      macOS, Apple's `container`
+#   wslc build -t localhost/ratatoskr-agent:latest .           Windows, WSL 2.9.3 or later
+#   docker build -t localhost/ratatoskr-agent:latest .         Docker; Podman takes the same
+#
+# The base has to be as new as the distribution the package was built on: its C library must not be
+# older. Name yours by digest to get the same image again.
+ARG BASE=docker.io/library/debian:stable-slim
+FROM ${BASE}
+
+COPY ratatoskr.deb /tmp/ratatoskr.deb
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/ratatoskr.deb ca-certificates git \
+    && rm -rf /tmp/ratatoskr.deb /var/lib/apt/lists/* \
+    # The guest is started by this path (`rtkd-core/src/sandbox/machine.rs`).
+    && ln -s /usr/bin/rtkd /usr/bin/rtk /usr/local/bin/
+
+# Your agents' programs, for example:
+# RUN apt-get update && apt-get install -y --no-install-recommends nodejs npm \
+#     && npm install --global YOUR-AGENT@VERSION

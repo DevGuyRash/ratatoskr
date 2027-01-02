@@ -161,8 +161,32 @@ async fn exchange(
                 return unavailable(operation, "gateway provisioning is missing");
             }
             let executable = program(state);
+            // Windows lets a reader refuse writing, renaming and deleting while it holds the file.
+            #[cfg(windows)]
+            let _held = {
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_SHARE_READ: u32 = 1;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(&executable)
+                    .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?
+            };
             crate::release::installed(&directory(state), &executable).await?;
-            let mut child = Command::new(executable)
+            // Linux starts the verified copy itself, whatever is put in its place meanwhile.
+            #[cfg(target_os = "linux")]
+            let sealed = crate::release::sealed(&directory(state), &executable).await?;
+            #[cfg(target_os = "linux")]
+            let image = match &sealed {
+                Some(copy) => {
+                    use std::os::fd::AsRawFd;
+                    format!("/proc/self/fd/{}", copy.as_raw_fd()).into()
+                }
+                None => executable.clone(),
+            };
+            #[cfg(not(target_os = "linux"))]
+            let image = &executable;
+            let mut child = Command::new(image)
                 .arg("managed")
                 .arg(state.join("gateway.json"))
                 .env_clear()
@@ -174,6 +198,9 @@ async fn exchange(
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|_| Error::refused(Outcome::TargetUnavailable, "gateway executable"))?;
+            // It waits for its first request, and gets none if it is another program. Dropping it
+            // ends it.
+            crate::release::started(&directory(state), &executable, child.id()).await?;
             Managed {
                 input: child
                     .stdin

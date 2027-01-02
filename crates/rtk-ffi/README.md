@@ -2,6 +2,8 @@
 
 `rtk-ffi` implements PRD §17.5's C library surface over `rtk-sdk`. Build `cargo build -p rtk-ffi`; link `librtk_ffi.so`/`.dylib`/`.dll` or `librtk_ffi.a` and include `include/rtk.h`. The checked C11/C++11 header is handwritten to avoid adding a build-time parser dependency. It exposes every operation of the registry, as the CLI, the local API and MCP do, and a small grammar of its own for embedded frontends. The Rust SDK remains the domain implementation.
 
+The `ratatoskr-library` package places the dynamic library in `lib`, the header in `include`, and the generated language bindings in `share/ratatoskr/bindings`. On Windows the import library sits beside the DLL. See the [release procedure](../../docs/RELEASING.md).
+
 ## Provisioning and ownership
 
 `rtk_endpoint_open(path, length)` is the standalone C bootstrap. It accepts only a UTF-8 state-directory path, creates or opens the endpoint with `rtkd-core`'s platform keystore and trust assembly, and returns a configuration handle for `rtk_client_create`; no key, credential, recovery code or secret value crosses the ABI. The endpoint assembly also creates the initial local identity, so a C caller can use `device`, `identity`, `spaces` and the other operations without a Rust provisioning fixture. On a target without the daemon's platform keystore construction it returns `capability-absent`.
@@ -29,7 +31,7 @@ An endpoint the Rust host provisioned itself has no installation, so registry re
 
 ## Other languages
 
-`cargo run -p rtk-ffi --example bindings -- DIRECTORY` writes bindings for Python (`ctypes`), Swift (with a module map) and Kotlin (JNA), with one method for every operation, and the header they need. They are generated from the registry and aren't kept in the repository. No release ships the library or its bindings yet.
+`cargo run -p rtk-ffi --example bindings -- DIRECTORY` writes bindings for Python (`ctypes`), Swift (with a module map) and Kotlin (JNA), with one method for every operation, and the header they need. They are generated from the registry and aren't kept in the repository. A release carries them with the library and the header in the package `ratatoskr-library`: `usr/lib`, `usr/include` and `usr/share/ratatoskr/bindings`.
 
 ## Calls and outcomes
 
@@ -62,6 +64,7 @@ An endpoint the Rust host provisioned itself has no installation, so registry re
 | `proposal` | `id` | SDK `proposal`, rendered `text`, `digest` |
 | `register-push` | `platform` (`apns` or `fcm`), `token` (the token the platform issued; hexadecimal for APNs) | `null`; stored and presented to the broker on every connection |
 | `withdraw-push` | none | `null`; the broker forgets the token at the current or next connection |
+| `receive-push-ping` | none | Call once per platform ping before connecting. On `state: connect`, call `rtk_client_connect` and let normal sync fetch the messages. On `fetched`, the connected client already refreshed its cursors. On `rate-limited`, return without connecting or fetching. The budget survives restart. No ping dispatches a message. |
 | `push-status` | none | `state`: `absent`, `pending`, `registered`, or `refused` with `outcome`; every state but `absent` names the `platform` |
 | `pair` | none | `capability-absent` (D1 review gate, delegated to SDK) |
 

@@ -4,6 +4,7 @@
 //! nothing else a stranger can put beside them is ever taken for something this bridge added.
 use super::*;
 use crate::ingest::{VerifiedEvent, connection_event};
+use rtk_env::log::{Step, note};
 use rtk_types::Timestamp;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,15 +25,151 @@ pub struct Known {
     /// Telegram groups that go on under another number: the number each attachment names, by the
     /// one it has now.
     moved: BTreeMap<String, String>,
-    /// When this bridge first took a position in Matrix's stream.
-    listening: Option<Timestamp>,
+    // A room stays here until it catches up to the sync position. No message bodies
+    // are buffered. The queue rotates after each page, even when a server is silent.
+    rooms: Vec<Room>,
+    // Earliest position at which invite discovery exceeded the sync bound.
+    missed: Option<String>,
+    relay_from: Option<String>,
+    late: Vec<String>,
+    // First unadmitted room and the fixed upper token of a multi-pass sync.
+    scan: Option<(String, String)>,
 }
 
-/// Pages of a room's earlier events one read goes back through. A room that said more than that
-/// while nobody listened has the oldest of it left out, and the read says so.
-const GAP_PAGES: usize = 40;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Room {
+    id: String,
+    from: String,
+    invited: bool,
+}
+
+const ROOM_BUDGET: usize = 16;
+const MAX_ROOMS: usize = 4096;
+
+impl Known {
+    // While scanning the same interval, a server can return a newer next_batch.
+    // Keep the original upper bound so rooms already drained do not miss later events.
+    fn admit_active(
+        &mut self,
+        sync: &Value,
+        since: Option<&str>,
+        capacity: usize,
+    ) -> Result<String> {
+        let current = sync["next_batch"]
+            .as_str()
+            .ok_or(crate::Error(Outcome::Malformed))?;
+        let Some(since) = since else {
+            return Ok(current.to_owned());
+        };
+        let (resume, end) = self
+            .scan
+            .take()
+            .unwrap_or_else(|| (String::new(), current.to_owned()));
+        let mut queued: BTreeSet<_> = self.rooms.iter().map(|r| r.id.clone()).collect();
+        let active = sync["active"]
+            .as_array()
+            .ok_or(crate::Error(Outcome::Malformed))?
+            .iter()
+            .map(|id| id.as_str().ok_or(crate::Error(Outcome::Malformed)))
+            .collect::<Result<BTreeSet<_>>>()?;
+        for id in active {
+            if id < resume.as_str() || !queued.insert(id.to_owned()) {
+                continue;
+            }
+            if queued.len() > capacity {
+                self.scan = Some((id.to_owned(), end.clone()));
+                break;
+            }
+            self.rooms.push(Room {
+                id: id.to_owned(),
+                from: since.to_owned(),
+                invited: false,
+            });
+        }
+        Ok(end)
+    }
+}
 
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// The SDK processes to-device messages inside custody. Only ciphertext event
+    /// IDs need retrying after the room has moved past a missing key.
+    pub(super) async fn relay_poll(
+        &self,
+        handle: SecretHandleId,
+        config: &crate::registration::Config,
+        source: &str,
+        since: Option<String>,
+        known: &mut Known,
+        now: Timestamp,
+    ) -> Result<PollBatch> {
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::Read {
+                since,
+                from: known.relay_from.clone(),
+                late: known.late.clone(),
+            },
+        };
+        let (status, bytes) = self.use_bound(handle, request, None).await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let reply: Value = serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        known.late =
+            serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
+        known.relay_from = reply["from"].as_str().map(str::to_owned);
+        let mut batch = PollBatch {
+            events: vec![],
+            next_cursor: Some(
+                reply["next"]
+                    .as_str()
+                    .ok_or(crate::Error(Outcome::Malformed))?
+                    .into(),
+            ),
+            skipped: vec![],
+        };
+        if reply["undecryptable"].as_u64().unwrap_or(0) > 0 {
+            note!(
+                Warn,
+                Step::Bridge,
+                "Matrix messages could not be decrypted and are skipped",
+                outcome = Outcome::DecryptFailed
+            );
+            batch.skipped.push(Outcome::DecryptFailed);
+        }
+        for event in reply["chunk"]
+            .as_array()
+            .ok_or(crate::Error(Outcome::Malformed))?
+        {
+            let result = (|| {
+                let mut value = self
+                    .matrix_event(&config.namespace, &config.target, None, event)?
+                    .ok_or(crate::Error(Outcome::PolicyDenied))?;
+                value["pinned_key"] = event["pinned"].clone();
+                if event["content"]["encrypted_file"] == true {
+                    let id = event["event_id"]
+                        .as_str()
+                        .ok_or(crate::Error(Outcome::Malformed))?;
+                    let token = serde_json::to_string(&(config.id, &config.target, id))
+                        .map_err(crate::error::malformed)?;
+                    let path: String =
+                        url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+                    value["attachments"] = json!([{
+                        "url":format!("{SEALED_FILE}{path}"),
+                        "name":event["content"]["filename"],"content_type":event["content"]["info"]["mimetype"]
+                    }]);
+                }
+                connection_event(Platform::Matrix, source, value, None, now)
+            })();
+            match result {
+                Ok(event) => batch.events.push(event),
+                Err(error) => batch.skipped.push(error.0),
+            }
+        }
+        Ok(batch)
+    }
+
     /// Read on from `cursor`. What this read learns that later ones need is added to `known`.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll(
@@ -55,9 +192,19 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             cursor: cursor.clone(),
         };
         let (status, bytes) = self.use_bound(handle, request, None).await?;
-        if status == 400 && platform == Platform::Matrix && cursor.is_some() {
+        if status == 400
+            && platform == Platform::Matrix
+            && cursor.is_some()
+            && serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["errcode"] == "M_UNKNOWN")
+        {
+            *known = Known::default();
             // A homeserver restored from a backup does not know the tokens it gave out since.
-            tracing::warn!("the homeserver no longer knows this sync position; starting anew");
+            note!(
+                Warn,
+                Step::Bridge,
+                "the homeserver no longer knows this sync position; starting anew, messages since then may be missed",
+                status
+            );
             return Ok(PollBatch {
                 events: vec![],
                 next_cursor: None,
@@ -74,19 +221,11 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
             skipped: vec![],
         };
         if platform == Platform::Matrix {
-            if cursor.is_none() {
-                known.listening = Some(now);
-            }
-            let from = known
-                .listening
-                .unwrap_or(now)
-                .as_millis()
-                .saturating_sub(rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis());
             self.matrix(
                 handle,
                 namespace,
                 cursor,
-                from,
+                known,
                 &reply,
                 &mut batch,
                 |event| connection_event(platform, source, event, None, now),
@@ -112,53 +251,106 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
         handle: SecretHandleId,
         namespace: &str,
         since: Option<String>,
-        listening: u64,
+        known: &mut Known,
         sync: &Value,
         batch: &mut PollBatch,
         accept: impl Fn(Value) -> Result<VerifiedEvent>,
     ) -> Result<()> {
-        let next = sync
-            .get("next_batch")
-            .and_then(Value::as_str)
-            .ok_or(crate::Error(Outcome::Malformed))?;
-        batch.next_cursor = Some(next.to_owned());
-        // The first sync is only for its position.
-        let Some(since) = since else {
-            return Ok(());
+        let end = known.admit_active(sync, since.as_deref(), MAX_ROOMS)?;
+        let next = end.as_str();
+        batch.next_cursor = if known.scan.is_some() {
+            since.clone()
+        } else {
+            Some(end.clone())
         };
-        let rooms = sync.pointer("/rooms/join").and_then(Value::as_object);
-        for (room, state) in rooms.into_iter().flatten() {
-            let timeline = state.get("timeline").unwrap_or(&Value::Null);
-            let mut events: Vec<Value> = Vec::new();
-            // A busy room, or one just joined, has said more than its last events.
-            let limited = timeline.get("limited") == Some(&Value::Bool(true));
-            if limited && let Some(before) = timeline.get("prev_batch").and_then(Value::as_str) {
-                events = self.matrix_gap(handle, room, before, &since, batch).await?;
-            }
-            events.extend(
-                timeline
-                    .get("events")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
-            // A room just joined is told of from its past, which was not said to this bridge. The
-            // homeserver's clock may be a little behind this one.
-            if limited {
-                events.retain(|event| {
-                    event
-                        .get("origin_server_ts")
-                        .and_then(Value::as_u64)
-                        .is_none_or(|at| at >= listening)
+        let mut queued: BTreeSet<_> = known.rooms.iter().map(|r| r.id.clone()).collect();
+        let mut remaining = std::collections::VecDeque::from(std::mem::take(&mut known.rooms));
+        let mut deferred = Vec::new();
+        let mut enqueue = |reply: &Value, from: &str| -> Result<bool> {
+            for id in reply["invited"]
+                .as_array()
+                .ok_or(crate::Error(Outcome::Malformed))?
+            {
+                let id = id.as_str().ok_or(crate::Error(Outcome::Malformed))?;
+                if !queued.insert(id.to_owned()) {
+                    continue;
+                }
+                // Reserve space for ordinary rooms even during an invitation flood.
+                if queued.len() > MAX_ROOMS / 2 {
+                    return Ok(false);
+                }
+                // Persist before joining. A join consumes the invitation even if
+                // the process exits before seeing the reply.
+                deferred.push(Room {
+                    id: id.to_owned(),
+                    from: from.to_owned(),
+                    invited: true,
                 });
             }
-            let owner = sync
-                .get("bridge_direct")
-                .and_then(|direct| direct.get(room))
-                .and_then(Value::as_str);
-            for event in &events {
-                match self.matrix_event(namespace, room, owner, event) {
+            Ok(true)
+        };
+        let start = since.as_deref().unwrap_or(next);
+        if let Some(from) = &known.missed
+            && sync["restricted"] == false
+            && let Ok((200, bytes)) = self
+                .use_bound(handle, Request::Poll { cursor: None }, None)
+                .await
+        {
+            // Initial sync repeats outstanding invites omitted from incremental sync.
+            let outstanding: Value =
+                serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+            if enqueue(&outstanding, from)? && outstanding["restricted"] == false {
+                known.missed = None;
+            }
+        }
+        if !enqueue(sync, start)? || sync["restricted"] == true {
+            known.missed.get_or_insert_with(|| start.to_owned());
+            note!(
+                Warn,
+                Step::Bridge,
+                "more Matrix rooms wait than one batch takes; the rest is read later",
+                restricted = sync["restricted"] == true
+            );
+            batch.skipped.push(Outcome::Overloaded);
+        }
+        let mut budget = ROOM_BUDGET;
+        let mut bytes_left = 4 * 1024 * 1024usize;
+        while budget > 0 && bytes_left > 0 {
+            let Some(mut room) = remaining.pop_front() else {
+                break;
+            };
+            budget -= 1;
+            let request = Request::Messages {
+                room: room.id.clone(),
+                from: room.from.clone(),
+                to: next.to_owned(),
+                invited: room.invited,
+            };
+            let bytes = match self.use_bound(handle, request, None).await {
+                Ok((200, bytes)) => bytes,
+                Ok((403 | 404, _)) => {
+                    batch.skipped.push(Outcome::NotVisible);
+                    continue;
+                }
+                result => {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "Matrix room read again next pass",
+                        outcome = result.err().map_or(Outcome::TargetUnavailable, |e| e.0)
+                    );
+                    deferred.push(room);
+                    continue;
+                }
+            };
+            bytes_left = bytes_left.saturating_sub(bytes.len());
+            let page: Value = serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+            let owner = page["bridge_direct"].as_str();
+            for event in page["chunk"]
+                .as_array()
+                .ok_or(crate::Error(Outcome::Malformed))?
+            {
+                match self.matrix_event(namespace, &room.id, owner, event) {
                     Ok(None) => {}
                     Ok(Some(event)) => match accept(event) {
                         Ok(event) => batch.events.push(event),
@@ -167,58 +359,19 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                     Err(error) => batch.skipped.push(error.0),
                 }
             }
+            if let Some(end) = page["end"].as_str().filter(|end| *end != next) {
+                room.invited = false;
+                if end == room.from {
+                    deferred.push(room);
+                } else {
+                    room.from = end.to_owned();
+                    remaining.push_back(room);
+                }
+            }
         }
+        known.rooms = remaining.into();
+        known.rooms.extend(deferred);
         Ok(())
-    }
-
-    /// What `room` said after `since` and before `before`, in the order it was said.
-    async fn matrix_gap(
-        &self,
-        handle: SecretHandleId,
-        room: &str,
-        before: &str,
-        since: &str,
-        batch: &mut PollBatch,
-    ) -> Result<Vec<Value>> {
-        let mut events = Vec::new();
-        let mut from = before.to_owned();
-        for _ in 0..GAP_PAGES {
-            let request = Request::Messages {
-                room: room.to_owned(),
-                from: from.clone(),
-                to: since.to_owned(),
-            };
-            let (status, bytes) = self.use_bound(handle, request, None).await?;
-            match status {
-                200 => {}
-                // The account is no longer in the room: there is nothing more it may read.
-                403 | 404 => {
-                    batch.skipped.push(Outcome::NotVisible);
-                    break;
-                }
-                _ => return Err(Outcome::TargetUnavailable.into()),
-            }
-            let page: Value = serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
-            events.extend(
-                page.get("chunk")
-                    .and_then(Value::as_array)
-                    .ok_or(crate::Error(Outcome::Malformed))?
-                    .iter()
-                    .cloned(),
-            );
-            // An empty page does not end it; a page that names no end does.
-            match page.get("end").and_then(Value::as_str) {
-                Some(end) if end != from && end != since => from = end.to_owned(),
-                _ => {
-                    events.reverse();
-                    return Ok(events);
-                }
-            }
-        }
-        tracing::warn!("a Matrix room said more than is read back; its oldest events are left out");
-        batch.skipped.push(Outcome::Overloaded);
-        events.reverse();
-        Ok(events)
     }
 
     /// One event as a bridge takes it in, or `None` for one that says nothing new: this bridge's
@@ -232,7 +385,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     ) -> Result<Option<Value>> {
         let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
         match text("/type") {
-            // An encrypted room is one this bridge cannot read; the encrypted bridge is not built.
+            // Only the independently reviewed relay may interpret encrypted events.
             Some("m.room.encrypted") => return Err(Outcome::CapabilityAbsent.into()),
             Some("m.room.message") => {}
             _ => return Ok(None),
@@ -430,4 +583,66 @@ fn telegram_file(message: &Value) -> Option<Result<Value>> {
         "name": text("file_name").unwrap_or(name),
         "content_type": text("mime_type").unwrap_or(media_type),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_room_queue_drains_across_repeated_and_advancing_syncs() {
+        let mut known = Known::default();
+        let first = json!({"next_batch":"s2","active":["c","b","a"]});
+        let later = json!({"next_batch":"s3","active":["a","c","b","d"]});
+        assert_eq!(known.admit_active(&first, Some("s1"), 2).unwrap(), "s2");
+        assert_eq!(known.rooms.len(), 2);
+        // A full queue still returns work with its original end token.
+        assert_eq!(known.admit_active(&first, Some("s1"), 2).unwrap(), "s2");
+        assert_eq!(known.rooms.remove(0).id, "a");
+        let mut known: Known = rtk_codec::from_slice(&rtk_codec::to_vec(&known).unwrap()).unwrap();
+        assert_eq!(known.admit_active(&later, Some("s1"), 2).unwrap(), "s2");
+        assert_eq!(known.rooms.remove(0).id, "b");
+        assert_eq!(known.rooms.remove(0).id, "c");
+        assert_eq!(known.admit_active(&later, Some("s1"), 2).unwrap(), "s2");
+        assert_eq!(known.rooms.remove(0).id, "d");
+        assert!(known.scan.is_none());
+        let newer = json!({"next_batch":"s3","active":["a","d"]});
+        assert_eq!(known.admit_active(&newer, Some("s2"), 2).unwrap(), "s3");
+        assert!(known.rooms.iter().all(|r| r.from == "s2"));
+    }
+
+    proptest::proptest! {
+        /// §22.8: a homeserver's sync is untrusted. The queue never grows past its bound, holds
+        /// each room once, and keeps the end token a scan began with.
+        #[test]
+        fn a_hostile_sync_never_panics_or_overfills_the_queue(
+            pages in proptest::collection::vec(
+                (
+                    "[a-z]{0,4}",
+                    proptest::collection::vec("[a-f]{0,2}", 0..12),
+                    proptest::prelude::any::<bool>(),
+                ),
+                1..6,
+            ),
+            capacity in 0_usize..6,
+        ) {
+            let mut known = Known::default();
+            for (next, active, odd) in pages {
+                let scan = known.scan.clone();
+                let mut active: Vec<_> = active.into_iter().map(Value::from).collect();
+                if odd {
+                    active.push(json!(7));
+                }
+                let sync = json!({"next_batch": next, "active": active});
+                let admitted = known.admit_active(&sync, Some("start"), capacity);
+                proptest::prop_assert_eq!(admitted.is_err(), odd);
+                if let (Ok(end), Some((_, kept))) = (&admitted, &scan) {
+                    proptest::prop_assert_eq!(end, kept);
+                }
+                let rooms: BTreeSet<_> = known.rooms.iter().map(|room| &room.id).collect();
+                proptest::prop_assert_eq!(rooms.len(), known.rooms.len());
+                proptest::prop_assert!(known.rooms.len() <= capacity);
+            }
+        }
+    }
 }

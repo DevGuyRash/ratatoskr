@@ -8,6 +8,7 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
+use rtk_env::log::{Step, note};
 use rtk_proto::{ControlPayload, Payload, Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -158,14 +159,23 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     if !crate::consent::usable(ctx)? {
         return Ok(());
     }
-    let mut held: Vec<_> = ctx
+    let held: Vec<_> = ctx
         .tx
         .scan::<Signed<MemberAvailability>>(DECLARED, space.as_bytes())?
         .into_iter()
         .map(|(_, declaration)| declaration)
         .collect();
-    held.truncate(CARRIED);
-    send(ctx, space, &held)
+    for batch in held.chunks(CARRIED) {
+        send(ctx, space, batch)?;
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "queued availability for new member",
+        space,
+        batches = held.len().div_ceil(CARRIED)
+    );
+    Ok(())
 }
 
 /// Keep what members declare in `space`. Each declaration is authenticated by the principal's own
@@ -178,7 +188,13 @@ pub(crate) fn receive(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()>
     for declaration in declarations {
         // One that does not hold up is left out; it says nothing about the others.
         if let Err(outcome) = crate::receive::verdict(keep(ctx, space, declaration))? {
-            tracing::debug!(target: "rtk_sdk", %outcome, "a member's availability was not kept");
+            note!(
+                Refused,
+                Step::Message,
+                "a member's availability was not kept",
+                space,
+                outcome
+            );
         }
     }
     Ok(())
@@ -217,6 +233,24 @@ fn keep(ctx: &Ctx<'_>, space: SpaceId, signed: Signed<MemberAvailability>) -> Re
         ctx.tx.put(crate::store::kind::SINGLETON, OWN, &declared)?;
     }
     ctx.tx.put(DECLARED, &key, &signed)
+}
+
+/// Coarse declared hours only. The broker and recipient still enforce their actual limits.
+pub(crate) fn quiet_now(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+    let declared = ctx
+        .tx
+        .get::<Signed<MemberAvailability>>(DECLARED, &at(space, principal))?;
+    let Some(hours) = declared.and_then(|entry| entry.statement.declared.quiet_hours) else {
+        return Ok(false);
+    };
+    let shown = rtk_types::QuietHours {
+        from_minute: u16::from(hours.from) * 60,
+        until_minute: u16::from(hours.until) * 60,
+        utc_offset_minutes: 0,
+        ceiling: rtk_types::WakeLevel::None,
+    };
+    Ok(hours.from == hours.until
+        || rtk_wake::quiet_hours_ceiling(Some(&shown), ctx.now) == rtk_types::WakeLevel::None)
 }
 
 /// The quiet hours to show under `choice`, as they are set now.

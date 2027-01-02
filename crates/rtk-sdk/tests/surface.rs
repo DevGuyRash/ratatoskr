@@ -353,6 +353,11 @@ async fn replies_mentions_and_edits_carry_what_this_endpoint_established() {
     ];
     let reply = w.send(reply).await;
     let view = w.bob.endpoint.message_view(reply).await.unwrap();
+    let rendered = json!(view.mentions);
+    assert_eq!(rendered[0]["org"], json!(w._pki.org));
+    assert!(rendered[1].get("org").is_none());
+    let sent = w.alice.endpoint.message_view(reply).await.unwrap();
+    assert_eq!(json!(sent.mentions)[0]["org"], json!(w._pki.org));
     let states: Vec<_> = view.mentions.iter().map(|mention| mention.state).collect();
     assert_eq!(
         states,
@@ -460,6 +465,11 @@ async fn after_n_reads_takes_one_acknowledged_view_at_a_time() {
         .filter(|r| r.statement.kind() == rtk_proto::ReceiptKind::DispatchAttempted)
         .collect();
     assert_eq!(attempts.len(), 2);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt.statement.tier() == Some(rtk_types::WakeTier::A))
+    );
     assert_ne!(attempts[0], attempts[1]);
     let rtk_proto::BurnAuthorization::PerPrincipal { view_claims } =
         proof.tombstone.burn_authorization
@@ -629,7 +639,7 @@ async fn an_alarm_is_shown_by_what_it_did_and_not_by_rights_that_changed_since()
     };
     let raised = Some(MessageContent::Control {
         control: ControlView::Andon {
-            scope: rtk_proto::AndonScope::Space,
+            scope: rtk_api::dto::AndonScope::Space,
             control: rtk_proto::AndonControl::StopExecution,
             raised: true,
         },
@@ -789,6 +799,7 @@ async fn a_notice_whose_views_are_counted_is_not_listed_with_its_text() {
     let mut listed = Vec::new();
     for burn in [None, Some(BurnTrigger::ViewOnce)] {
         let mut compose = w.compose(Payload::Notice(rtk_proto::NoticePayload {
+            safety: false,
             text: "the build is red".into(),
             scope: "space".into(),
             expiry: w
@@ -844,6 +855,7 @@ async fn an_edit_or_a_cancellation_of_someone_elses_message_names_nothing() {
     // A notice that names a message that is no notice cancels nothing.
     let view = w
         .shown(Payload::Notice(rtk_proto::NoticePayload {
+            safety: false,
             text: String::new(),
             scope: "space".into(),
             expiry: Timestamp::from_millis(1),

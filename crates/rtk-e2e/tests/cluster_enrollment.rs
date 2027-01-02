@@ -26,6 +26,7 @@ on_both! {
     replaced_key_at_a_stops_working_at_b => rotate;
     expulsion_at_a_reaches_live_and_returning_nodes => expel;
     an_unverifiable_journal_is_not_an_empty_log => wrong_key;
+    every_node_goes_on_under_a_new_key => change_keys;
 }
 
 struct Node {
@@ -37,11 +38,13 @@ impl Node {
     fn provision(&self, env: &Env, state: &Path, founder: &Daemon) -> String {
         let endpoint = format!("wss://{}/v1/ws", self.process.addr);
         let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             broker: rtk_sdk::local_broker::key(&self.dir).unwrap(),
             anchor: founder.public_bootstrap().anchor,
             ca: env.ca.cert_der().to_vec(),
             addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+            behind_proxy: false,
         };
         let config = rtkd_core::config::DaemonConfig::default()
             .with_broker_endpoint(&endpoint)
@@ -226,28 +229,142 @@ async fn member(env: &Env, operator: &Daemon, node: &Node) -> (Daemon, String) {
     (daemon, up["principal"].as_str().unwrap().to_owned())
 }
 
+/// A conversation of `sender` with `principal`.
+async fn conversation(sender: &Daemon, principal: &str) -> String {
+    let until = tokio::time::Instant::now() + support::WAIT;
+    loop {
+        let dm = reply(sender, &["dm", principal]).await;
+        if let Some(space) = dm["result"]["space"].as_str() {
+            return space.to_owned();
+        }
+        assert!(tokio::time::Instant::now() < until, "{dm}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// `sender` writes `words`, and `reader` gets them.
+async fn arrives(sender: &Daemon, reader: &Daemon, space: &str, words: &str) {
+    let until = tokio::time::Instant::now() + support::WAIT;
+    loop {
+        // A node that just started may not hold the lease yet.
+        let sent = reply(sender, &["send", "--space", space, "--text", words]).await;
+        if sent["status"] == "completed" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < until, "{sent}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let until = tokio::time::Instant::now() + support::WAIT;
+    while !done(reader, &["inbox"]).await.to_string().contains(words) {
+        assert!(tokio::time::Instant::now() < until, "message never arrived");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// PRD §§7.6, 18.3. All nodes stop and change their keys, and the members do nothing. The log goes
+/// on under one new key, and the nodes agree on leases as the same members as before.
+async fn change_keys(env: Env) {
+    let mut operator = Daemon::start_person().await;
+    let nodes = cluster(&env, Some(&operator)).await;
+    attach(&env, &mut operator, &nodes[0]).await;
+    let (sender, _) = member(&env, &operator, &nodes[1]).await;
+    let (reader, principal) = member(&env, &operator, &nodes[1]).await;
+    let space = conversation(&sender, &principal).await;
+    arrives(&sender, &reader, &space, "under the first keys").await;
+    let old = nodes[1].checkpoint(&env).await;
+    let old_log = rtk_sdk::local_broker::kt_trust(&nodes[1].dir).unwrap();
+
+    let mut stopped = Vec::new();
+    for node in nodes {
+        let addr = node.process.addr;
+        node.process.stop().await;
+        stopped.push((node.dir, addr));
+    }
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let mut keys = Vec::new();
+    for (i, (dir, _)) in stopped.iter().enumerate() {
+        let before = rtk_sdk::local_broker::key(dir).unwrap();
+        let mut command = tokio::process::Command::new(&rtkd);
+        command
+            .args(["server", "rotate-node-keys", "--config"])
+            .arg(dir.join("broker.toml"));
+        if i > 0 {
+            command
+                .arg("--cluster-seed")
+                .arg(stopped[0].0.join("cluster.seed"));
+        }
+        let output = command.output().await.unwrap();
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+        let after = rtk_sdk::local_broker::key(dir).unwrap();
+        assert_ne!(before, after);
+        keys.push((before, after));
+    }
+    for (i, (_, after)) in keys.iter().enumerate() {
+        assert!(
+            keys[i + 1..].iter().all(|(_, other)| other != after),
+            "every node still signs as itself"
+        );
+    }
+    let mut nodes = Vec::new();
+    for (dir, addr) in &stopped {
+        let path = dir.join("broker.toml");
+        let mut config = fs::read_to_string(&path).unwrap();
+        assert!(config.contains("listen = \"127.0.0.1:0\""));
+        config = config.replacen(
+            "listen = \"127.0.0.1:0\"",
+            &format!("listen = \"{addr}\""),
+            1,
+        );
+        if env.pg.is_none() {
+            for ((other, _), (before, _)) in stopped.iter().zip(&keys) {
+                if other != dir {
+                    let entry = format!(
+                        "key = \"{}\"\n",
+                        data_encoding::HEXLOWER.encode(&before.to_bytes())
+                    );
+                    assert!(config.contains(&entry));
+                    let change = other.join("server-keys.rce");
+                    config =
+                        config.replace(&entry, &format!("{entry}key_changes = [{:?}]\n", change));
+                }
+            }
+        }
+        fs::write(&path, config).unwrap();
+        nodes.push(Node {
+            dir: dir.clone(),
+            process: Process::spawn(&path, None, false).await,
+        });
+    }
+
+    // The members' daemons ran on and take the new key when they connect again.
+    arrives(&sender, &reader, &space, "under the second keys").await;
+    arrives(&reader, &sender, &space, "and back").await;
+    let _newcomer = member(&env, &operator, &nodes[2]).await;
+    let current = nodes[1].checkpoint(&env).await;
+    let log = rtk_sdk::local_broker::kt_trust(&nodes[1].dir).unwrap();
+    assert!(current.verify_log_signature(&old_log.log_key).is_err());
+    for node in &nodes {
+        let trust = rtk_sdk::local_broker::kt_trust(&node.dir).unwrap();
+        assert_eq!(trust.log_key, log.log_key);
+        let note = node.checkpoint(&env).await;
+        note.verify_log_signature(&log.log_key).unwrap();
+    }
+    goes_on(&env, &nodes[1], &old, &current).await;
+    drop((operator, sender, reader));
+    for node in nodes {
+        node.process.stop().await;
+    }
+}
+
 async fn enroll(env: Env) {
     let mut operator = Daemon::start_person().await;
     let [a, b, c] = cluster(&env, Some(&operator)).await;
     attach(&env, &mut operator, &a).await;
     let (sender, _) = member(&env, &operator, &b).await;
     let (reader, principal) = member(&env, &operator, &b).await;
-    let until = tokio::time::Instant::now() + support::WAIT;
-    let space = loop {
-        let dm = reply(&sender, &["dm", &principal]).await;
-        if let Some(space) = dm["result"]["space"].as_str() {
-            break space.to_owned();
-        }
-        assert!(tokio::time::Instant::now() < until, "{dm}");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
-    let words = "through the second node";
-    done(&sender, &["send", "--space", &space, "--text", words]).await;
-    let until = tokio::time::Instant::now() + support::WAIT;
-    while !done(&reader, &["inbox"]).await.to_string().contains(words) {
-        assert!(tokio::time::Instant::now() < until, "message never arrived");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    let space = conversation(&sender, &principal).await;
+    arrives(&sender, &reader, &space, "through the second node").await;
     drop((operator, sender, reader));
     for node in [a, b, c] {
         node.process.stop().await;
@@ -328,21 +445,26 @@ async fn change(env: Env, rotate: bool) {
     for note in [&old, &current] {
         note.verify_log_signature(&pins.log_key).unwrap();
     }
+    goes_on(&env, &b, &old, &current).await;
+    operator.close().await;
+    for node in [a, b, c] {
+        node.process.stop().await;
+    }
+}
+
+/// The log of `node` went on from `old` to `current`.
+async fn goes_on(env: &Env, node: &Node, old: &CheckpointNote, current: &CheckpointNote) {
     assert!(current.head().size > old.head().size);
     let path = format!(
         "/v1/kt/consistency?size={}&root={}",
         old.head().size,
         data_encoding::HEXLOWER.encode(&old.head().root)
     );
-    let proof = Https::new(b.process.addr, &env.ca)
+    let proof = Https::new(node.process.addr, &env.ca)
         .request("GET", &path, vec![], &[])
         .await;
     assert_eq!(proof.status, 200);
     rtk_kt::verify_consistency(old.head(), current.head(), &proof.body).unwrap();
-    operator.close().await;
-    for node in [a, b, c] {
-        node.process.stop().await;
-    }
 }
 
 async fn expel(env: Env) {
@@ -358,6 +480,27 @@ async fn expel(env: Env) {
     )
     .await;
     let mut live = Client::connect(b.process.addr, &env.ca, &member).await;
+    // A journal write on B gives it the principal lease, renewed every two
+    // seconds even if the member makes no further request. A must still expel.
+    let veto = rtk_proto::Signed::sign(
+        rtk_identity::DeviceControllerVeto {
+            signer: member.key.verifying_key(),
+            principal,
+            change: [7; 32],
+        },
+        &member.key,
+    )
+    .unwrap();
+    let event = rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::DeviceVeto(veto))
+        .to_authority()
+        .unwrap();
+    let reply = live
+        .call(&rtk_broker::wire::IdentitySubmit {
+            event,
+            authority: None,
+        })
+        .await;
+    open_or_refusal::<rtk_broker::wire::IdentityReceipt>(&reply).unwrap();
     let before = c.checkpoint(&env).await;
     c.process.stop().await;
     let expulsion = MemberRevoke {

@@ -1,5 +1,6 @@
 //! Broker integration surfaces, including signed directory search (PRD §13.1, §17.6).
 use super::*;
+use rtk_env::log::{Step, note};
 
 /// Dispatch requests that need broker-owned integration services.
 ///
@@ -65,7 +66,14 @@ async fn directory(
     let origin = endpoint.broker_origin().await?;
     let mut url = url::Url::parse(&origin).map_err(|_| Error::malformed("broker origin"))?;
     url.set_path("/v1/directory");
-    url.query_pairs_mut().append_pair("q", &input.query);
+    // The broker answers in batches. A page starts inside the batch its cursor falls into,
+    // because the broker's own ranking orders within a batch only.
+    const BATCH: usize = rtk_broker::DIRECTORY_BATCH;
+    let offset = super::thread::offset(&input.page)?;
+    let batch = offset - offset % BATCH;
+    url.query_pairs_mut()
+        .append_pair("q", &input.query)
+        .append_pair("from", &batch.to_string());
     let destination = rtk_net::Destination::parse(url.as_str()).map_err(domain)?;
     let network = endpoint.broker_network().await?;
     let fetcher = rtk_sdk::public_fetch::PublicFetcher::new(
@@ -73,9 +81,16 @@ async fn directory(
         context.state_dir.clone(),
         Arc::new(rtk_env::SystemClock),
     )
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?,
+    );
     let disclosed = input.direct_fetch_disclosed;
-    let body = match public_read(
+    let (body, protection) = match public_read(
         &fetcher,
         http::Method::GET,
         destination,
@@ -91,20 +106,28 @@ async fn directory(
     };
     let cards: Vec<rtk_proto::Signed<rtk_proto::Card>> =
         rtk_codec::from_slice(&body).map_err(|_| Error::malformed("directory cards"))?;
-    let cards = cards
-        .into_iter()
-        .filter(|card| {
-            input
-                .page
-                .space
-                .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
-        })
-        .collect::<Vec<_>>();
+    let batch_end = batch + cards.len();
+    let more = cards.len() == BATCH;
     // Only the page asked for is verified: a card of a stranger costs a KT lookup.
-    let page = super::thread::page(cards, &input.page)?;
+    let mut next = offset;
+    let mut page = Vec::new();
+    for card in cards.into_iter().skip(offset - batch) {
+        if page.len() == input.page.limit as usize {
+            break;
+        }
+        next += 1;
+        if input
+            .page
+            .space
+            .is_none_or(|space| card.statement.subject == rtk_proto::CardSubject::Space(space))
+        {
+            page.push(card);
+        }
+    }
+    let next_cursor = (next < batch_end || more).then(|| next.to_string());
     let mut items = Vec::new();
     let mut unresolved = 0;
-    for card in page.items {
+    for card in page {
         let endpoint = endpoint.endpoint();
         let found = match endpoint.verify_directory_cards(vec![card.clone()]).await {
             Ok(cards) => Ok(cards.into_iter().next()),
@@ -113,7 +136,13 @@ async fn directory(
                     Ok(Some(proof)) => endpoint.verify_strangers_card(card, proof).await,
                     Ok(None) => Err(error),
                     Err(error) => {
-                        tracing::debug!(outcome = %error.outcome(), "directory owner not resolved");
+                        note!(
+                            Debug,
+                            Step::Discovery,
+                            "directory owner not resolved",
+                            owner = card.statement.owner,
+                            outcome = error.outcome()
+                        );
                         unresolved += 1;
                         continue;
                     }
@@ -128,6 +157,7 @@ async fn directory(
                     .filter(|_| matches!(card.subject, rtk_proto::CardSubject::Principal(_)));
                 items.push(rtk_api::dto::CardResult {
                     name: card.name.clone(),
+                    fetch_protection: protection.as_str().to_owned(),
                     principal: match card.subject {
                         rtk_proto::CardSubject::Principal(id) => Some(id),
                         rtk_proto::CardSubject::Space(_) => None,
@@ -174,10 +204,7 @@ async fn directory(
             Err(error) => return Err(domain(error)),
         }
     }
-    let page = rtk_api::dto::Page {
-        items,
-        next_cursor: page.next_cursor,
-    };
+    let page = rtk_api::dto::Page { items, next_cursor };
     if unresolved != 0 {
         // Preserve verified cards and report incomplete resolution to the caller.
         return serde_json::to_value(rtk_api::dto::Response {
@@ -195,6 +222,9 @@ async fn directory(
     crate::api::completed(operation, page)
 }
 
+/// What a public read brought, and how far the way there hides who read it.
+type Read = (Vec<u8>, rtk_net::fetch::FetchProtection);
+
 /// One unauthenticated read of the broker's public surface, through the oblivious relay when
 /// one is configured (§5); `Err` is the disclosure a direct fetch needs first.
 async fn public_read(
@@ -203,11 +233,13 @@ async fn public_read(
     destination: rtk_net::Destination,
     body: Vec<u8>,
     disclosed: bool,
-) -> Result<std::result::Result<Vec<u8>, &'static str>> {
+) -> Result<std::result::Result<Read, &'static str>> {
     let limits = rtk_net::Limits::default();
     let request = rtk_net::HttpRequest::new(method, destination, zeroize::Zeroizing::new(body));
-    let response = match fetcher
+    let mut told = rtk_net::fetch::DIRECT_FETCH_DISCLOSURE;
+    let result = match fetcher
         .send(request, limits, |notice| {
+            told = notice.text();
             if disclosed {
                 Ok(notice.displayed())
             } else {
@@ -218,14 +250,15 @@ async fn public_read(
         })
         .await
     {
-        Ok(result) => result.response,
+        Ok(result) => result,
         Err(rtk_sdk::SdkError::Net(net))
             if net.kind == rtk_net::ErrorKind::DirectFetchDisclosureRequired =>
         {
-            return Ok(Err(rtk_net::fetch::DIRECT_FETCH_DISCLOSURE));
+            return Ok(Err(told));
         }
         Err(error) => return Err(domain(error)),
     };
+    let response = result.response;
     if response.status == http::StatusCode::TOO_MANY_REQUESTS {
         return Err(Error::refused(Outcome::Overloaded, "directory rate limit"));
     }
@@ -239,7 +272,7 @@ async fn public_read(
             "directory broker response",
         ));
     }
-    Ok(Ok(response.body.to_vec()))
+    Ok(Ok((response.body.to_vec(), result.protection)))
 }
 
 /// The KT entry of a card's owner this endpoint never met, read the way the card was.
@@ -253,6 +286,7 @@ async fn stranger_lookup(
     let read = async |method, path, body| {
         public_read(fetcher, method, at(path)?, body, disclosed)
             .await?
+            .map(|(body, _)| body)
             .map_err(|_| Error::refused(Outcome::PolicyDenied, "directory owner lookup"))
     };
     let request = rtk_sdk::kt_lookup_request(owner).map_err(domain)?;

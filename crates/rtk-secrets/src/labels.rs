@@ -1,7 +1,7 @@
 //! Normative handle wording (§20, Appendix G) and honest assurance inputs. These are
 //! claims about the design; S2's protocol evidence remains `unreviewed` in this build.
 use crate::budget::BudgetMode;
-use crate::custody::{CarryMode, Custody, KindBasis};
+use crate::custody::{CarryMode, CryptoOutput, Custody, KindBasis};
 use crate::epoch::OperatorGuarantee;
 use crate::ledger::LeakageLedger;
 use crate::machine::UseState;
@@ -18,6 +18,13 @@ pub const OTHER_BEARER: &str = "never given to your agent; secret from it only i
 pub const PASS_THROUGH: &str = "never given to your agent, but not secret from it if it tries";
 pub const DESTINATION_HOLDS_VALUE: &str = "the destination holds the value.";
 pub const BEARER_AUTHORITY: &str = "the destination holds independently exercisable authority until the issuer expires or revokes it.";
+/// Why a read is no longer compared with its twin's.
+pub const TWINS_DIFFERED: &str = "this secret and its twin were answered differently twice, so the destination's answers may tell something about the value.";
+/// What brings the comparison back.
+pub const NEW_PAIR: &str =
+    "To have reads compared again, replace the secret with a newly issued pair.";
+/// What the comparison cannot tell from an ordinary failure.
+pub const UNANSWERED_IS_NO_MISMATCH: &str = "a connection that ends before the destination answers counts as a failure, not as a difference. A destination could end one on purpose, and that isn't noticed.";
 pub const MRA3_CONDITION: &str = "mediated writes/twinless reads: reviewed, not tested (T-DNR)";
 pub const WRITE_RESIDUAL: &str = "write side effects: reviewed, not tested (T-ORP-CHANNEL)";
 pub const CHARGED_SCOPE: &str = "Q_L covers charged channels only: veiled output, C1, C3, C4, declared predicates, and charged mode; it does not cover uncharged MRA-1/2/3 mediated responses.";
@@ -34,18 +41,49 @@ pub fn opacity(class: UseClass, cap: u32, colluding: bool) -> String {
         _ => DESTINATION_HOLDS_VALUE.into(),
     }
 }
-pub fn carry_assurance(mode: CarryMode) -> &'static str {
+/// `reviewed` is whether an independent review of the custodian is recorded for this build:
+/// until then nothing here is called enforced (§22.3).
+pub fn carry_assurance(mode: CarryMode, reviewed: bool) -> &'static str {
     match mode {
+        CarryMode::S2Bound if reviewed => {
+            "Containment enforced; opacity by MRA class. Both conditional on the custodian and enforcement class on the path of use."
+        }
+        CarryMode::S2Contained if reviewed => {
+            "Containment; opacity none: reveal-equivalent against an agent that tries."
+        }
         CarryMode::S1 => "Enforced, cryptographically. The carrier could never read it.",
         CarryMode::S2Bound => "Containment and opacity by MRA class; unreviewed.",
         CarryMode::S2Contained => {
             "Containment; opacity none: reveal-equivalent against an agent that tries; unreviewed."
         }
-        CarryMode::S3 => "Advisory, no bound.",
+        CarryMode::S3 => {
+            "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
+        }
     }
 }
-pub fn count_claim(mode: BudgetMode) -> &'static str {
+/// Who may have the value shown, where the policy lets anybody (§7.11, S3).
+pub fn readable(reveal: crate::policy::Reveal) -> Option<String> {
+    use crate::policy::Reveal;
+    let who = match reveal {
+        Reveal::Never => return None,
+        Reveal::Controller => "a recipient whose controller approves it",
+        Reveal::HumanRecipient => "a person it is given to",
+    };
+    Some(format!(
+        "The value can be shown to {who}. Then it is readable (S3): {}",
+        carry_assurance(CarryMode::S3, false)
+    ))
+}
+/// The count's claim. Without a recorded independent review of the custodian it names what the
+/// count is built on and claims no enforcement (§22.3).
+pub fn count_claim(mode: BudgetMode, reviewed: bool) -> &'static str {
     match mode {
+        BudgetMode::Partitioned if !reviewed => {
+            "Counted, but unproven in this build: the custodian is unreviewed. The count relies on no undetected custodian rollback; duplicate slice ordinals contradict the space. Offline only within revocation-feed freshness."
+        }
+        BudgetMode::Sequenced if !reviewed => {
+            "Counted, but unproven in this build: the custodian is unreviewed. The count relies on the sequencer not equivocating; two winning reservations for a slot contradict the space. Requires the sequencer for every use."
+        }
         BudgetMode::None => "No count; expiry and per-custodian rate apply.",
         BudgetMode::Partitioned => {
             "Enforced-conditional on no undetected custodian rollback; duplicate slice ordinals contradict the space. Offline only within revocation-feed freshness."
@@ -55,7 +93,7 @@ pub fn count_claim(mode: BudgetMode) -> &'static str {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerStatement {
     pub lineage: LineageId,
     pub entropy: u32,
@@ -67,10 +105,23 @@ pub struct LedgerStatement {
 }
 impl LedgerStatement {
     /// Compare authenticated statements in sequence order. Reservations may resolve,
-    /// but spent leakage, the entropy minimum and the creator cap cannot roll back.
+    /// but spent leakage, the entropy minimum and the creator cap cannot roll back. Two of one
+    /// sequence differ in nothing but their time.
     pub fn verify_successor(&self, previous: &Self) -> crate::Result<()> {
         if self.lineage != previous.lineage
-            || self.sequence <= previous.sequence
+            || self.sequence < previous.sequence
+            || self.sequence == previous.sequence
+                && (
+                    self.entropy,
+                    self.cap,
+                    self.spent_factor,
+                    self.reserved_factor,
+                ) != (
+                    previous.entropy,
+                    previous.cap,
+                    previous.spent_factor,
+                    previous.reserved_factor,
+                )
             || self.at < previous.at
             || self.entropy > previous.entropy
             || self.cap > previous.cap
@@ -127,72 +178,40 @@ pub struct HandleEvidence<'a> {
     pub recovery: Option<&'a crate::registry::Recovery>,
     pub version: Option<&'a crate::registry::VersionRecord>,
     pub authority_possibly_live: bool,
+    /// Whether an independent review of the custodian is recorded for this build (§22.3).
+    pub custody_reviewed: bool,
 }
 pub const AUTHORITY_POSSIBLY_LIVE: &str = "authority possibly live.";
 pub const PROBE_EVIDENCED: &str = "probe-evidenced, not issuer-confirmed";
 pub const CLAIMED_REVOKED: &str = "claimed revoked";
-/// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
-/// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
-#[allow(clippy::too_many_arguments)] // Projections from separate trusted decision machines.
-pub fn handle_panel(
-    name: String,
+pub const ISSUER_CONFIRMED: &str = "replaced value: revoked, confirmed by its issuer";
+type Adapters<'a, 'b> =
+    Option<&'a std::collections::BTreeMap<String, crate::machine::AdapterAdmission<'b>>>;
+
+fn current_class(
+    u: &crate::policy::UseClause,
     p: &UsePolicy,
-    state: &UseState,
     l: &LeakageLedger,
-    mode: CarryMode,
-    custody: Custody,
-    enforcement: EnforcementClass,
-    operator: &OperatorGuarantee,
+    adapters: Adapters<'_, '_>,
+) -> UseClass {
+    adapters
+        .and_then(|a| a.get(&u.name))
+        .map_or(u.class, |a| a.effective_class(u, l.id(), p.creator))
+}
+
+/// What the policy and its adapters make of each use, the same for the handle a secret is published
+/// with and for the one a custodian shows that holds it (§7.11).
+pub fn use_labels(
+    p: &UsePolicy,
+    l: &LeakageLedger,
+    adapters: Adapters<'_, '_>,
     colluding: bool,
-    evidence: &HandleEvidence<'_>,
-) -> HandlePanel {
-    // The count claim follows the counts this custodian enforces, not whichever policy the
-    // caller renders: a refused rotation never shows the newer policy's claim.
-    let mut labels = vec![
-        carry_assurance(mode).into(),
-        CHARGED_SCOPE.into(),
-        count_claim(state.counts().mode()).into(),
-        rtk_types::SECRET_END_NOTICE.into(),
-    ];
-    if state.held_generation() != state.generation() {
-        labels.push(format!(
-            "Unavailable: generation {} could not be applied; uses are refused until the creator signs a newer generation",
-            state.held_generation().0
-        ));
-    }
-    if let OperatorGuarantee::Unavailable(reason) = operator {
-        labels.push((*reason).into());
-    }
-    if evidence.authority_possibly_live {
-        labels.push(AUTHORITY_POSSIBLY_LIVE.into());
-    }
-    if state.write_residual() {
-        labels.push(WRITE_RESIDUAL.into());
-    }
-    if let Some(recovery) = evidence.recovery {
-        labels.extend(recovery_labels(
-            &name,
-            p.generation.0,
-            evidence.version,
-            l,
-            recovery,
-        ));
-    }
-    if let Some(version) = evidence.version {
-        labels.push(format!(
-            "creation path {:?}; importer {}; opacity not claimed toward the importer",
-            version.origin, version.importer
-        ));
-    }
-    let current_class = |u: &crate::policy::UseClause| {
-        evidence
-            .adapters
-            .and_then(|a| a.get(&u.name))
-            .map_or(u.class, |a| a.effective_class(u, l.id(), p.creator))
-    };
+    enforcement: Option<EnforcementClass>,
+) -> Vec<String> {
+    let mut labels: Vec<_> = readable(p.reveal).into_iter().collect();
     if l.tier() == crate::ledger::Tier::L {
         labels.push(format!(
-            "whole-value comparison recovery bound N_try · 2^−H = {}",
+            "whole-value comparison recovery bound N_try · 2^−H = {}, counting the comparisons made here",
             l.candidate_recovery_probability()
         ));
     }
@@ -200,8 +219,12 @@ pub fn handle_panel(
         labels.push("acknowledged: same-host-custody".into());
     }
     for u in &p.uses {
-        let class = current_class(u);
-        let adapter = evidence.adapters.and_then(|a| a.get(&u.name));
+        let class = current_class(u, p, l, adapters);
+        labels.push(match enforcement {
+            Some(level) => format!("Use {:?} ({class}), enforcement {level}.", u.name),
+            None => format!("Use {:?} ({class}).", u.name),
+        });
+        let adapter = adapters.and_then(|a| a.get(&u.name));
         if let Some(a) = adapter {
             if class == UseClass::Mediated(MraClass::Mra2)
                 && a.reviewed
@@ -215,17 +238,42 @@ pub fn handle_panel(
                 ));
             }
 
-            if a.key_bound
-                && let Some((objects, principal)) = &a.signing_authority
-            {
-                labels.push(format!(
-                    "your agent can cause the gate to sign {objects} as {principal} within budget"
-                ));
+            if class == UseClass::Mediated(MraClass::Mra2) {
+                labels.push(format!("{}: {UNANSWERED_IS_NO_MISMATCH}", u.name));
             }
-            if a.crypto_output == Some(crate::custody::CryptoOutput::PublicDecryption)
-                && l.tier() != crate::ledger::Tier::L
+            if let Some(gate) = a
+                .twin
+                .filter(|gate| gate.fallback() && gate.matches(u, l.id(), p.creator))
             {
-                labels.push("read right over everything encrypted to that key".into());
+                let now = if gate.nothing_left() {
+                    "No more reads are made with it, and each one asked for answers `sealed`."
+                } else {
+                    "Its reads are no longer compared (MRA-3) and leave out what differed."
+                };
+                labels.push(format!("{}: {TWINS_DIFFERED} {now} {NEW_PAIR}", u.name));
+            }
+
+            match (a.crypto_output, &a.signing_authority) {
+                (Some(CryptoOutput::PublicDecryption), _) if l.tier() != crate::ledger::Tier::L => {
+                    labels.push("read right over everything encrypted to that key".into());
+                }
+                // A MAC comparison takes a candidate tag and releases only a verdict.
+                (Some(CryptoOutput::Mac), _) if a.whole_value_candidate => {
+                    labels.push("your agent can check a presented webhook signature, receiving only the verdict".into());
+                }
+                (
+                    Some(
+                        CryptoOutput::PublicSignature
+                        | CryptoOutput::AttachedSignature
+                        | CryptoOutput::Mac,
+                    ),
+                    Some((objects, principal)),
+                ) if a.key_bound => {
+                    labels.push(format!(
+                        "your agent can cause the gate to sign {objects} as {principal} within budget"
+                    ));
+                }
+                _ => {}
             }
             if l.tier() == crate::ledger::Tier::L && a.reads_own_verifier {
                 labels.push(rtk_types::REVEAL_EQUIVALENT_LABEL.into());
@@ -297,6 +345,69 @@ pub fn handle_panel(
             ));
         }
     }
+    labels
+}
+
+/// Custodian-state labels, never an agent's claim. `colluding` is the observed destination
+/// condition (MRA-5), not an admission class. It cannot remove MRA-1's key-bound guarantee.
+#[allow(clippy::too_many_arguments)] // Projections from separate trusted decision machines.
+pub fn handle_panel(
+    name: String,
+    p: &UsePolicy,
+    state: &UseState,
+    l: &LeakageLedger,
+    mode: CarryMode,
+    custody: Custody,
+    enforcement: EnforcementClass,
+    operator: &OperatorGuarantee,
+    colluding: bool,
+    evidence: &HandleEvidence<'_>,
+) -> HandlePanel {
+    // The count claim follows the counts this custodian enforces, not whichever policy the
+    // caller renders: a refused rotation never shows the newer policy's claim.
+    let mut labels = vec![
+        carry_assurance(mode, evidence.custody_reviewed).into(),
+        CHARGED_SCOPE.into(),
+        count_claim(state.counts().mode(), evidence.custody_reviewed).into(),
+        rtk_types::SECRET_END_NOTICE.into(),
+    ];
+    if state.held_generation() != state.generation() {
+        labels.push(format!(
+            "Unavailable: generation {} could not be applied; uses are refused until the creator signs a newer generation",
+            state.held_generation().0
+        ));
+    }
+    if let OperatorGuarantee::Unavailable(reason) = operator {
+        labels.push((*reason).into());
+    }
+    if evidence.authority_possibly_live {
+        labels.push(AUTHORITY_POSSIBLY_LIVE.into());
+    }
+    if state.write_residual() {
+        labels.push(WRITE_RESIDUAL.into());
+    }
+    if let Some(recovery) = evidence.recovery {
+        labels.extend(recovery_labels(
+            &name,
+            p.generation.0,
+            evidence.version,
+            l,
+            recovery,
+        ));
+    }
+    if let Some(version) = evidence.version {
+        labels.push(format!(
+            "creation path {:?}; importer {}; opacity not claimed toward the importer",
+            version.origin, version.importer
+        ));
+    }
+    labels.extend(use_labels(
+        p,
+        l,
+        evidence.adapters,
+        colluding,
+        Some(enforcement),
+    ));
     for agent in state.revealed_agents() {
         labels.push(format!("revealed by equivalence to {agent}"));
     }
@@ -310,6 +421,8 @@ pub fn handle_panel(
             l.entropy()
         ));
     }
+    let kind_basis = KindBasis::observed(p.evidence.recognized_kind.is_some());
+    labels.push(kind_basis.label().to_owned());
     let handle = SecretHandle::new(
         p.handle,
         name,
@@ -318,7 +431,7 @@ pub fn handle_panel(
             .iter()
             .map(|u| HandleUse {
                 name: u.name.clone(),
-                class: current_class(u),
+                class: current_class(u, p, l, evidence.adapters),
                 enforcement,
             })
             .collect(),
@@ -330,12 +443,12 @@ pub fn handle_panel(
         handle,
         mode,
         custody,
-        evidence: EvidenceStatus::Unreviewed,
-        kind_basis: if p.evidence.recognized_kind.is_some() {
-            KindBasis::Corroborated
+        evidence: if evidence.custody_reviewed {
+            EvidenceStatus::Reviewed
         } else {
-            KindBasis::CreatorDeclared
+            EvidenceStatus::Unreviewed
         },
+        kind_basis,
         lineage: l.id(),
         spent_bits: l.spent_bits(),
         remaining_bits: l.available_bits(),

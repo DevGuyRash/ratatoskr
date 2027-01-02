@@ -226,9 +226,11 @@ fn template_preview_carries_the_full_existing_signed_policy_document() {
     let document = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team);
     let value = json!({
         "id":"template.team", "description":"Team", "confidentiality":"sealed", "discoverability":"private", "required_capabilities":[],
-        "document":Rce::new(&document).unwrap()
+        "document":Rce::new(&document).unwrap(), "publisher":{"by":"program"}
     });
     let dto: TemplateView = serde_json::from_value(value.clone()).unwrap();
+    let reply = Reply::refused(Outcome::SignatureInvalid).unwrap();
+    ops::TemplateGet::response(reply).unwrap();
     assert_eq!(serde_json::to_value(dto).unwrap(), value);
 }
 
@@ -456,6 +458,32 @@ fn resolving_a_handle_reports_a_name_whose_proof_fails() {
             .spec()
             .allows(&rtk_types::Outcome::SignatureInvalid)
     );
+}
+
+#[test]
+fn secret_operations_preserve_publication_and_effect_outcomes() {
+    use OperationId::*;
+    for (outcome, ids) in [
+        (
+            Outcome::DurablyQueued,
+            &[SecretPut, SecretRelay, SecretReveal, SecretBackup][..],
+        ),
+        (Outcome::DecryptFailed, &[SecretPut, Confirm, Run]),
+        (Outcome::SignatureInvalid, &[SecretList, CustodianGet]),
+    ] {
+        for id in ids {
+            assert!(id.spec().allows(&outcome), "{id}: {outcome}");
+        }
+    }
+    for id in [SecretPut, Confirm, SecretBackup] {
+        for outcome in [
+            Outcome::TargetBurned,
+            Outcome::TargetMismatch,
+            Outcome::BudgetDenied,
+        ] {
+            assert!(id.spec().allows(&outcome), "{id}: {outcome}");
+        }
+    }
 }
 
 #[test]

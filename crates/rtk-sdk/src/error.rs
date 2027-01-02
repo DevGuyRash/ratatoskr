@@ -7,6 +7,36 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A key that its server has replaced signed this, and nothing here shows that it did so
+    /// before the change.
+    #[error(
+        "The server has replaced the key that signed position {} of space {space}. Connect, so that the server can confirm that the key had signed this before the change. Then try again.", seq.0
+    )]
+    RetiredSigner {
+        space: rtk_types::SpaceId,
+        seq: rtk_types::Seq,
+    },
+    /// A large Welcome needs a confirmed file lifetime before admission.
+    #[error(
+        "Waiting for the server to confirm how long it will keep the members’ cards. They do not fit in the Welcome. Admission will be tried again."
+    )]
+    CardsPending,
+    /// A positive receipt cannot be established for the original action (§18.4).
+    #[error("{0} Keep the original record. Do not repeat the action.")]
+    OriginalUnknown(&'static str),
+    /// One step of recovery cannot go on. Keep the original outcome
+    /// while saying who can supply the missing input.
+    #[error("{reason}")]
+    RecoveryStep {
+        outcome: Outcome,
+        reason: &'static str,
+    },
+    /// This principal is on probation, which this needs the end of (§13.3).
+    #[error("{0}")]
+    OnProbation(crate::OwnProbation),
+    /// A ballot or installation would omit or skip positions (§18.4).
+    #[error(transparent)]
+    SuccessionHistory(#[from] rtk_broker::succession::HistoryGap),
     /// An identity history reached a lifetime limit.
     #[error("identity history full ({0})")]
     HistoryFull(#[from] rtk_identity::history::HistoryLimit),
@@ -22,6 +52,14 @@ pub enum SdkError {
         org: String,
         until: Timestamp,
     },
+    /// This space's signed copy restrictions would exceed the projection limit.
+    #[error(
+        "Copy restrictions for this space exceed 16 KiB. You can still deny copies for the whole space."
+    )]
+    CopyRestrictionTooLarge,
+    /// None of the organization's signatures given with a declaration covers it now.
+    #[error("The organization's signature does not count: {}.", .0.shortfall().unwrap_or_default())]
+    OrgSignature(rtk_labels::inventory::OrgSignature),
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -31,6 +69,17 @@ pub enum SdkError {
     /// A typed refusal or uncertainty, reported exactly as the PRD names it.
     #[error("{0}")]
     Outcome(Outcome),
+    /// This member may change the sealed policy but cannot publish its projection.
+    #[error("A role editor or space administrator must publish the broker update.")]
+    PublisherNeeded,
+    /// A role or a grant lets this member make the link, and the broker was not told of it yet.
+    #[error(
+        "The server does not know yet that you may make this link. The device of an administrator or role editor tells it soon after it is connected."
+    )]
+    LinkRightUntold,
+    /// An editor published any restrictions but could not relax a wake limit.
+    #[error("A space administrator must publish the looser wake limits.")]
+    AdministratorNeeded,
     /// Endpoint storage failed. `outcome-unknown` may have committed; the checkpoint-pending
     /// variant proves the write committed and only its WAL cleanup remains.
     #[error("endpoint storage: {0}")]
@@ -94,18 +143,28 @@ pub enum SdkError {
     /// `policy-denied`, so that the agent knows before it writes for everyone. The next one goes.
     #[error("policy-denied: the space is public now")]
     SpaceIsPublic,
+    /// A space's policy named an amount as its budget, which nothing would hold anybody to (§6.15).
+    #[error(
+        "policy-denied: a space's policy only says that requests need a budget claim (swarm_budget 1). Amounts are set with `rtk budget apply`."
+    )]
+    BudgetAmount,
     /// A change of the members or the policy waits, because this device may have lost the right to it
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
     MayBeBehind,
-    /// No publisher-to-controller binding is available for §6.15.
-    #[error("This build cannot check an organization's template yet.")]
-    OrganizationTemplateUnavailable,
     /// A re-issue already led to an enrollment, possibly since the last backup.
     #[error(
         "The replacement {0} already enrolled. If the member is still active and lost everything, re-identify them and request a re-issue for {0}."
     )]
     ReplacementEnrolled(rtk_types::PrincipalId),
+    /// The creator disappeared after consumption but before posting an answer.
+    #[error(
+        "The link was used. Ask the organization to check whether it enrolled this device before trying another link."
+    )]
+    EnrollmentUnresolved,
+    /// The publisher is known but the principal lacks a matching home-org grant.
+    #[error("Your organization must grant you template:apply for publisher {0}.")]
+    TemplateGrantRequired(rtk_types::OrgId),
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
@@ -177,7 +236,7 @@ pub const DATED_AHEAD: &str = "the clock of the machine that asks is a little ah
 pub enum Withheld {
     /// The recovery is not in the journal yet, so the time to object has not begun.
     #[error(
-        "The recovery that brought this device is not announced yet. Until it is, and for 72 hours after that, no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
+        "The recovery that brought this device is not announced yet. Until it is, and until the time to object to it is over after that (72 hours unless your organization chose another), no device of yours has a high-risk right: none can invite or admit anybody, declassify, share a secret or spend."
     )]
     Unannounced,
     /// The time to object is over then.
@@ -269,7 +328,7 @@ impl From<rtk_env::FailpointError> for SdkError {
 
 impl From<rusqlite::Error> for SdkError {
     fn from(error: rusqlite::Error) -> Self {
-        SdkError::Store(rtk_store::StoreError::Backend(error.to_string()))
+        SdkError::Store(rtk_store::StoreError::from_sqlite(error))
     }
 }
 
@@ -278,10 +337,18 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::CardsPending => Outcome::TargetUnavailable,
+            SdkError::OnProbation(_) => Outcome::PolicyDenied,
+            SdkError::RecoveryStep { outcome, .. } => outcome.clone(),
+            SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
+            SdkError::RetiredSigner { .. } => Outcome::DependencyMissing,
+            SdkError::SuccessionHistory(gap) => gap.outcome(),
             Self::HistoryFull(_) => Outcome::NotAdmitted,
             Self::HandleForward { .. } => Outcome::HandleRetired,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
+            SdkError::PublisherNeeded | SdkError::AdministratorNeeded => Outcome::PolicyDenied,
+            SdkError::LinkRightUntold => Outcome::PolicyInputStale,
             SdkError::Store(error) => error.outcome(),
             SdkError::Mls(error) => error.outcome(),
             SdkError::Proto(error) => error.outcome(),
@@ -301,14 +368,22 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic
-            | SdkError::ReplacementEnrolled(_)
-            | SdkError::OrganizationTemplateUnavailable => Outcome::PolicyDenied,
+            SdkError::EnrollmentUnresolved => Outcome::OutcomeUnknown { reason: None },
+            SdkError::ReplacementEnrolled(_)
+            | SdkError::SpaceIsPublic
+            | SdkError::BudgetAmount
+            | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::OrgSignature(rtk_labels::inventory::OrgSignature::Expired) => {
+                Outcome::PolicyInputStale
+            }
+            SdkError::OrgSignature(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
-            SdkError::LookupLimited(_) | SdkError::CarriesEnough => Outcome::Overloaded,
+            SdkError::LookupLimited(_)
+            | SdkError::CarriesEnough
+            | Self::CopyRestrictionTooLarge => Outcome::Overloaded,
             SdkError::ClocksApart | SdkError::DatedAhead => Outcome::PolicyInputStale,
             SdkError::Link(error) => error.outcome(),
             SdkError::NotifyRefused(_) => Outcome::PolicyDenied,
@@ -328,9 +403,13 @@ impl HasOutcome for SdkError {
                 Some("This space excludes devices running code served by the host. Join from a native client.".into()),
             Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
-            SdkError::AudienceChanged(..) | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending | SdkError::OnProbation(_) => Some(self.to_string()),
+            SdkError::RetiredSigner { .. } => Some(self.to_string()),
+            SdkError::SuccessionHistory(gap) => gap.explanation(),
+            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::BudgetAmount | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
+            Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Consent(why) => Some(why.to_string()),
@@ -338,6 +417,7 @@ impl HasOutcome for SdkError {
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
             Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
+            Self::CopyRestrictionTooLarge | Self::OrgSignature(_) => Some(self.to_string()),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),

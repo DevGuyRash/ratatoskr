@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::sqlite::error as sqlite_error;
 use crate::{StoreError, StoreResult};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
@@ -61,7 +62,7 @@ impl EndpointStore {
     }
 
     fn from_connection(connection: Connection) -> StoreResult<Self> {
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS endpoint_kv(key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL) WITHOUT ROWID;")
             .map_err(sqlite_error)?;
         crate::label_records::initialize_sqlite(&connection)?;
@@ -79,20 +80,31 @@ impl EndpointStore {
         &self,
         apply: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
+        self.simulate(|tx| {
+            let before = tx.total_changes();
+            let value = apply(tx)?;
+            if tx.total_changes() != before {
+                return Err(StoreError::Invalid(
+                    "write during endpoint inspection".into(),
+                ));
+            }
+            Ok(value)
+        })
+    }
+
+    /// Evaluate a diagnostic replay in a disposable transaction (§21.1).
+    /// As with inspect, even a successful evaluation never commits.
+    pub fn simulate<T>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| StoreError::Backend("endpoint mutex poisoned".into()))?;
         let tx = connection.transaction().map_err(sqlite_error)?;
-        let before = tx.total_changes();
         let value = apply(&tx)?;
-        let changed = tx.total_changes() != before;
         tx.rollback().map_err(sqlite_error)?;
-        if changed {
-            return Err(StoreError::Invalid(
-                "write during endpoint inspection".into(),
-            ));
-        }
         Ok(value)
     }
 
@@ -116,7 +128,7 @@ impl EndpointStore {
         let value = apply(&tx)?;
         rtk_env::failpoint!("endpoint.before_commit")
             .map_err(|_| StoreError::Backend("endpoint commit refused".into()))?;
-        tx.commit().map_err(|_| StoreError::CommitUnknown)?;
+        tx.commit().map_err(crate::sqlite::commit_error)?;
         rtk_env::failpoint!("endpoint.after_commit").map_err(|_| StoreError::CommitUnknown)?;
         // Deleted plaintext must not remain in this connection's WAL after a burn.
         let checkpoint = || {
@@ -130,8 +142,4 @@ impl EndpointStore {
             Ok(_) | Err(_) => Err(StoreError::CommittedCheckpointPending),
         }
     }
-}
-
-fn sqlite_error(error: rusqlite::Error) -> StoreError {
-    StoreError::Backend(error.to_string())
 }

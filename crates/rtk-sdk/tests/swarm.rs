@@ -167,6 +167,24 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    let report = bob
+        .endpoint
+        .space_inventories(space)
+        .await
+        .unwrap()
+        .combinations;
+    assert!(
+        report
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-13")
+    );
+    assert!(
+        !report
+            .prohibited
+            .iter()
+            .any(|r| r.id.to_string() == "PC-45")
+    );
     let id = alice
         .endpoint
         .send(Compose::new(space, thread, secret()))
@@ -188,6 +206,7 @@ where
             .unwrap()
             .contains("sandbox-op")
     );
+    common::permit_spend(&alice, &a, space).await;
     a.close().await;
     let capability = alice
         .endpoint
@@ -362,6 +381,7 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
             .unwrap();
     }
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    common::permit_spend(&alice, &a, space).await;
     a.close().await;
 
     // The org's identity authority re-issued Alice's identity; her device broadcasts the
@@ -558,6 +578,33 @@ async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_ea
         .require_secret_enforcement(space)
         .await
         .unwrap();
+    // What the device says of itself counts before its organization's next posture says it too: an
+    // agent out of its confinement ends S2 secrets here, and one confined again brings them back.
+    for (enforcement, expected) in [
+        (X2, Ok(())),
+        (X1, Err(Outcome::UnsupportedForRecipient)),
+        (X2, Ok(())),
+    ] {
+        bob.endpoint
+            .state_standing(
+                &b,
+                rtk_identity::HostMark::new(bob.principal, Some(b"machine"), None),
+                Some(rtk_identity::DeviceClasses {
+                    device: bob.device,
+                    enforcement,
+                    unmediated_paths: Default::default(),
+                    wake_tier: rtk_types::WakeTier::E,
+                }),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        common::eventually(&bob.endpoint, || async {
+            let held = bob.endpoint.require_secret_enforcement(space).await;
+            held.map_err(|error| error.outcome()) == expected
+        })
+        .await;
+    }
     // Each use is held to the class its path really has, and to the uses its authority names.
     let limits = bob.endpoint.secret_delivery_constraints(space).await;
     let limits = limits.unwrap();
@@ -618,4 +665,65 @@ async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_ea
     }
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_member_cannot_queue_a_shared_reservation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 6781, PrincipalKind::Agent).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::permit_spend(&member, &client, space).await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(10))
+        .await
+        .unwrap();
+    let work = RequestSpec {
+        space,
+        thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability,
+        deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+        parent: None,
+        audience: Audience::ThreadSubscribers,
+        wake: WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    assert_eq!(
+        endpoint.request(work.clone()).await.unwrap_err().outcome(),
+        Outcome::BudgetDenied
+    );
+    let stop = endpoint
+        .andon(
+            space,
+            rtk_sdk::AndonScope::Principal(member.principal),
+            rtk_proto::AndonControl::StopExecution,
+            true,
+        )
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(stop, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let result = endpoint
+        .request_with_budget(
+            work,
+            Some(rtk_proto::BudgetClaim {
+                ledger: "compute".into(),
+                amount: 1,
+            }),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+    client.close().await;
 }

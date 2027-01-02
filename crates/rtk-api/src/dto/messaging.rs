@@ -1,3 +1,4 @@
+use super::CryptoProfile;
 use super::*;
 use crate::schema::Via;
 use rtk_types::*;
@@ -14,6 +15,7 @@ pub(super) fn visible_policy<S: serde::Serializer>(
         && let Some(policy) = policy
     {
         let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["leave_window_minutes"] = policy.leave_window_minutes.into();
         value["webhooks_allowed"] = policy.webhooks_allowed.into();
         return value.serialize(serializer);
     }
@@ -27,6 +29,8 @@ pub const KEEP_LITTLE_WARNING: &str = "Anyone away for more than a day misses th
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SpaceCreateRequest {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
     pub name: String,
     #[schemars(with = "Via<CapabilityId>")]
     pub template: CapabilityId,
@@ -83,10 +87,20 @@ pub enum VerifiedWithinPolicy {
 /// the declaration and do not establish the remote platform or its current availability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberClassView {
+    /// What this endpoint knows about an outstanding Welcome.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_notice: Option<String>,
+    /// First position at which we saw this stay. Supply with device on removal.
+    #[serde(default)]
+    pub since: u64,
     /// Status of the comparison with this device. Null for the local device.
     pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     /// Established by MLS membership for this endpoint alone, never for its delegates.
@@ -96,6 +110,11 @@ pub struct MemberClassView {
     pub declared_enforcement: Option<EnforcementClass>,
     #[schemars(with = "Option<Via<WakeTier>>")]
     pub declared_wake_tier: Option<WakeTier>,
+    #[schemars(with = "Option<Via<CustodianClass>>")]
+    pub declared_custody: Option<CustodianClass>,
+    /// "secret custody: none" for a device that no secret is given to (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_custody: Option<String>,
 }
 
 /// A member kept the same principal through this rename (§25 F4).
@@ -110,11 +129,35 @@ pub struct HandleChangeView {
     pub at: Timestamp,
 }
 
+/// A self-removal still awaiting a peer commit (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingLeave {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub due_at: Timestamp,
+    pub overdue: bool,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_changes: Vec<HandleChangeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_leaves: Vec<PendingLeave>,
+    /// Current space floor and ceiling (§8.3).
+    #[serde(default)]
+    #[schemars(with = "Via<RetentionClass>")]
+    pub retention: RetentionClass,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub default_burn: Vec<BurnTrigger>,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub auditor: Option<PrincipalId>,
+    /// Changes seen on this device, in policy order.
+    #[serde(default)]
+    pub retention_changes: Vec<String>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
@@ -127,9 +170,17 @@ pub struct SpaceView {
     pub label_text: String,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
+    /// Who made the space and signed its policy. A bridge's operator names them beside the ID.
+    /// Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub creator: Option<PrincipalId>,
     pub name: String,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
+    /// What the space encrypts under now. `label_text` says what the profile protects against.
+    #[serde(default)]
+    pub profile: CryptoProfile,
     #[schemars(with = "Via<Discoverability>")]
     pub discoverability: Discoverability,
     #[schemars(with = "Via<ConfidentialityLabel>")]
@@ -142,6 +193,10 @@ pub struct SpaceView {
     /// Why this device's agents start nothing in the space, if this device may have missed a change
     /// there. People read and write as before.
     pub agents_held: Option<String>,
+    /// What the members are not told of this device: where what it reads goes. Says what follows for
+    /// the space's label, and what to run. Shown when one space is asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undeclared: Option<String>,
     pub verification: SpaceVerification,
     /// Set once the space is closed (PRD §8.4). Nothing new is sent or admitted there. What its
     /// members hold stays readable under the space's retention policy.
@@ -165,6 +220,13 @@ pub struct SpaceView {
     /// join. Shown when one space is asked for.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub introductions_held: Vec<IntroductionHoldView>,
+    /// Local owner only. Secret-use destinations missing from this device's declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_destination_gaps: Vec<String>,
+    /// Why the local comparison could not be completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Outcome>>")]
+    pub secret_destination_check: Option<Outcome>,
 }
 
 /// What this device knows of having been taken out of a space.
@@ -315,6 +377,10 @@ pub struct SpaceUpdateRequest {
     /// name can be written by every member that may send.
     #[serde(default)]
     pub register_writers: Option<std::collections::BTreeMap<String, RegisterWriters>>,
+    /// The rights a message from a linked platform account may carry above a guest's, as the
+    /// complete list (PRD §17.6). `wake:normal` lets it wake the members it mentions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_ceiling: Option<Vec<String>>,
 }
 
 /// The holders of the named roles and the named members; each still needs `send` (PRD §6.13).
@@ -391,6 +457,10 @@ pub struct AttachmentInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
+    /// Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub expires_after: Option<DurationMs>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,
@@ -506,25 +576,29 @@ pub struct MessageBurnChoice {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleMention {
+    /// With a wake and no explicit targets, wake every eligible holder. Requires wake:multicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multicast: bool,
     pub role: String,
     /// First byte of the text it covers, and one past the last.
     pub start: u32,
     pub end: u32,
 }
 
-/// How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention
-/// was not notified.
+/// Result for an explicitly mentioned principal (PRD §6.8).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MentionReport {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
-    /// Nothing for a mention that reached its target, `valid, not delivered` for a member that
-    /// does not follow the thread, `mention-unresolved` for everything else.
+    /// Refusals are uniform unless the recipient chose to disclose its rule.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub outcome: Option<Outcome>,
     /// What to send with `subscription.request` to offer the member the thread. Sending it is
     /// a separate act that the host can see.
     pub offer: Option<SubscriptionRequest>,
+    /// The recipient's explanation, only with explicit disclosure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -571,6 +645,8 @@ pub enum QuorumTarget {
     Message(#[schemars(with = "Via<MessageRef>")] MessageRef),
     /// Claim this request.
     Request(#[schemars(with = "Via<RequestId>")] RequestId),
+    /// Claim a direct child of this request in the same space.
+    Children(#[schemars(with = "Via<RequestId>")] RequestId),
 }
 
 /// Send a message that wakes its targets once enough members have acted.
@@ -711,7 +787,7 @@ pub struct AttachmentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
-    /// This endpoint has erased the key. No assertion about any other copy.
+    /// This use has ended. The authenticated body can still supply the key for a report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub erased: bool,
     pub index: u32,
@@ -762,6 +838,9 @@ pub struct MessageEditRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageCopyRequest {
+    /// Require explicit approval for a separate export that can outlive the source under destination policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_export: bool,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub sources: Vec<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]
@@ -827,14 +906,41 @@ pub struct InboxRequest {
 /// Validated inbox items; a cursor does not grant authority.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InboxPage {
+    /// Pending admission decisions, without the requester's text or any wake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_notice: Option<String>,
     pub messages: Vec<MessageView>,
     pub next_cursor: Option<String>,
+}
+
+/// Address a request to the current holders of one space role.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAddress {
+    pub name: String,
+    /// Wake all eligible holders. Requires wake:multicast.
+    #[serde(default)]
+    pub multicast: bool,
+}
+
+/// A maximum to reserve on the space sequencer, in the ledger's integer units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestBudget {
+    pub ledger: String,
+    pub amount: u64,
 }
 
 /// Submit a named domain operation; args are checked by the domain registry, including extension schemas.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSubmitRequest {
+    /// Required for work addressed to other members in a swarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_claim: Option<RequestBudget>,
+    /// Instead of targets, address a role. A wake selects one worker by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleAddress>,
     /// Require evidence to remain independently reproducible through dispute closure (§8.4).
     #[serde(default)]
     pub independently_reproducible_evidence: bool,
@@ -1065,7 +1171,31 @@ pub struct ReminderView {
     pub late: bool,
 }
 
-/// Scoped pause/resume/force-close control interpreted by the domain evaluator.
+/// Whose work an andon holds (§14.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonScope {
+    /// The whole space's.
+    Space,
+    /// One member's.
+    Principal(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+}
+
+/// Whom one andon command names. It holds single members: whoever gets the role later is not held.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum AndonTarget {
+    /// The whole space, whoever joins it later included.
+    Space,
+    /// One member.
+    Principal(#[schemars(with = "Via<PrincipalId>")] PrincipalId),
+    /// Several members, 256 at most.
+    Principals(#[schemars(with = "Vec<Via<PrincipalId>>")] Vec<PrincipalId>),
+    /// Whoever holds this named role now.
+    Role(String),
+}
+
+/// Pause new work or stop work that runs, or lift that again, for everybody named or nobody.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AndonRequest {
@@ -1073,16 +1203,20 @@ pub struct AndonRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<rtk_proto::AndonControl>")]
     pub control: rtk_proto::AndonControl,
-    #[schemars(with = "Via<rtk_proto::AndonScope>")]
-    pub scope: rtk_proto::AndonScope,
+    pub scope: AndonTarget,
     pub raised: bool,
+}
+
+/// Whom an andon command was sent out for. It holds once `andon.list` shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonSent {
+    pub scopes: Vec<AndonScope>,
 }
 
 /// One scope's andon in force (§14.5): which of the two controls are raised.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AndonView {
-    #[schemars(with = "Via<rtk_proto::AndonScope>")]
-    pub scope: rtk_proto::AndonScope,
+    pub scope: AndonScope,
     /// No new work starts.
     pub pause_dispatch: bool,
     /// Work already running is interrupted.
@@ -1093,6 +1227,18 @@ pub struct AndonView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AndonsInForce {
     pub andons: Vec<AndonView>,
+    /// Who got a role after a control was raised for it from this device, and is not held by it.
+    pub joined_later: Vec<AndonJoinedLater>,
+}
+
+/// Members who hold a role now and are not held by a control that was raised for the role before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AndonJoinedLater {
+    pub role: String,
+    #[schemars(with = "Via<rtk_proto::AndonControl>")]
+    pub control: rtk_proto::AndonControl,
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub principals: Vec<PrincipalId>,
 }
 
 /// Cooperative two-phase interrupt, with a required deadline.
@@ -1210,6 +1356,15 @@ pub struct StateWriteRequest {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub write: RegisterInput,
+}
+
+/// Pass this receipt to state.result on the writing endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StateWriteReceipt {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub entry: OutboxId,
 }
 
 /// Current or historical register version.

@@ -358,6 +358,9 @@ pub struct Declaration {
     pub plaintext_recipient: bool,
     pub destinations: BTreeSet<String>,
 }
+/// Where the value and the output of every invocation go: whoever takes part in its request.
+pub const RESULT_DESTINATION: &str = "request-result";
+
 impl Declaration {
     /// The inventory entry for `manifest` at `generation`; the assembler commits exactly this.
     pub fn for_module(
@@ -368,6 +371,13 @@ impl Declaration {
     ) -> Self {
         let mut destinations = manifest.output_destinations.clone();
         destinations.extend(manifest.log_destinations.iter().cloned());
+        // An endpoint's invocation closes its request with what the guest returned (§16.2a).
+        if manifest.side == Side::Endpoint && !manifest.operations.is_empty() {
+            destinations.insert(RESULT_DESTINATION.to_owned());
+        }
+        if manifest.side == Side::Endpoint {
+            destinations.extend(manifest.kinds.iter().map(|kind| format!("message:{kind}")));
+        }
         for c in &manifest.capabilities {
             match c {
                 Capability::Network { origin } => {

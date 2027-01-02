@@ -1,4 +1,4 @@
-# PRD §22.3: all 31 obligations remain listed, including unavailable implementations.
+# PRD §22.3: all 32 obligations remain listed, including unavailable implementations.
 # This is provenance, not a §22.4 vetting record or independent security review.
 
 [[component]]
@@ -249,3 +249,11 @@ decision = "build"
 review = "not-a-first-party-protocol-review"
 providers = []
 sources = ["crates/rtk-delivery/src/lib.rs"]
+
+[[component]]
+id = "SRC-32"
+name = "File-use instructions"
+decision = "adopt"
+review = "unreviewed"
+providers = ["rtk-crypto:hpke-rs"]
+sources = ["crates/rtk-proto/src/files.rs"]

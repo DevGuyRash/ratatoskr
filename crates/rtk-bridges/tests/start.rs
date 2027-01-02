@@ -12,6 +12,8 @@ mod enrollment;
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[path = "support/shown.rs"]
+mod shown;
 #[path = "support/world.rs"]
 mod world;
 use rtk_bridges::{
@@ -91,7 +93,7 @@ impl Journey {
             bridge: s.bridge.clone(),
             source: Connection(events.clone()),
             files: NoFiles,
-            spaces: vec![s.space],
+            spaces: vec![s.served()],
             pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
         }
     }
@@ -378,6 +380,78 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     assert_eq!(joined.count(), 2);
 }
 
+/// Somebody who has only the platform hears what is new there (PRD §17.6 "See updates"): a summary
+/// for the channel goes into the channel, one for a private conversation only to its user, and it
+/// counts in fixed words. Who shares no conversation with the bridge is told so.
+#[test]
+fn a_platform_user_chooses_a_summary_of_what_is_new() {
+    world::on_large_stack(|| async {
+        use rtk_bridges::updates::{HOURLY, NO_CONVERSATION, OFF, USAGE};
+        let _serial = SERIAL.lock().await;
+        let clock = OffsetClock::default();
+        let s =
+            Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+        let j = Journey::on(s).await;
+        let s = &j.s;
+        j.talks("U-dan", BOB_HANDLE).await;
+        j.joined(&s.bob).await;
+        j.told_in_all("U-dan", 2).await;
+        // One event is one request, so each has words of its own.
+        let ask = async |user: &str, text: &str, channel: &str| {
+            let event = s.slack_command_in(user, "/updates", text, channel).await;
+            j.events.0.lock().unwrap().push(event);
+            j.service.round().await;
+            j.told(user).pop().unwrap()
+        };
+        assert_eq!(ask("U-eve", "hourly", "elsewhere").await, NO_CONVERSATION);
+        assert_eq!(ask("U-eve", "sometimes", "channel").await, USAGE);
+        // Any reader of the channel chooses for the channel.
+        assert_eq!(ask("U-dan", "hourly", "channel").await, HOURLY);
+        let reply = ask("U-eve", "mentions", "channel").await;
+        assert!(reply.contains("All mirrored messages still arrive"));
+        assert!(reply.contains("rtk notify add") && reply.contains("sealed content"));
+        s.bob_opts_in().await;
+        s.says(&s.bob, &s.b, "after the summary choice").await;
+        until(&s.member.endpoint, || async {
+            j.service.round().await;
+            j.told("channel")
+                .iter()
+                .any(|text| text.contains("after the summary choice"))
+                .then_some(())
+        })
+        .await;
+        assert_eq!(ask("U-eve", "hourly", "channel").await, HOURLY);
+        let news = |to: &str| {
+            let told = j.told(to).into_iter();
+            told.filter(|text| text.starts_with("New here:"))
+                .collect::<Vec<_>>()
+        };
+        s.says(&s.bob, &s.b, "swordfish").await;
+        s.says(&s.bob, &s.b, "swordfish again").await;
+        j.service.round().await;
+        assert_eq!(news("channel"), [""; 0], "the hour is not over");
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        until(&s.member.endpoint, || async {
+            j.service.round().await;
+            (!news("channel").is_empty()).then_some(())
+        })
+        .await;
+        assert_eq!(news("channel"), ["New here: 2–5 new messages."]);
+        // Nothing of the channel reached a private conversation, and an empty hour is not told of.
+        assert!(news("U-dan").is_empty() && news("U-eve").is_empty());
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        j.service.round().await;
+        assert_eq!(news("channel").len(), 1);
+        assert_eq!(ask("U-eve", "off", "channel").await, OFF);
+        s.says(&s.bob, &s.b, "a third").await;
+        s.pass_time(&clock, DurationMs::from_mins(61)).await;
+        j.service.round().await;
+        assert_eq!(news("channel").len(), 1);
+        // From anywhere else the choice is for the conversations its author started.
+        assert_eq!(ask("U-dan", "hourly", "elsewhere").await, HOURLY);
+    });
+}
+
 #[test]
 fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing() {
     world::on_large_stack(
@@ -457,6 +531,10 @@ async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_th
     let told = j.told("U-bob");
     assert_eq!(told.len(), said + 1);
     assert!(told[said].starts_with(NATIVE_OFFER), "{}", told[said]);
+    assert!(told[said].contains(&format!(
+        "rtk dm {} --notify slack TARGET HANDLE",
+        j.s.carol.principal
+    )));
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     // Keeping to the platform makes the pair that names the linked principal.
     j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;
@@ -612,6 +690,184 @@ async fn slow_broker_world() {
     assert_eq!(j.told("U-dan").len(), 2);
 }
 
+/// The broker refuses the admission for good. The consent it was begun with is used up: the bridge
+/// does not try it again, says that nobody is reached, and invites anew once it is asked.
+#[test]
+fn a_refused_admission_ends_the_consent_it_was_begun_with() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        until(&j.s.bob.endpoint, || async {
+            j.counterpart(&j.s.bob).await.offered.pop()
+        })
+        .await;
+        j.read_by_the_bridge().await;
+        let pair = *j.invited_pairs().await.values().next().unwrap();
+        let point = "bridge.pair.begun";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let round = j.service.round().await;
+        rtk_env::failpoints::remove(point);
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert_eq!(report.waiting, [Outcome::JournalUnavailable]);
+        let bridge = &j.s.member.endpoint;
+        bridge
+            .refuse_commit(pair, Outcome::PolicyInputStale)
+            .await
+            .unwrap();
+        // The invitation is over before Dan hears of it: if the bridge stops in between, whoever
+        // still holds it cannot come into what he was told nobody reaches.
+        let read = j.read_by_the_bridge().await;
+        let invitation = read
+            .into_iter()
+            .rev()
+            .find_map(|said| match said {
+                Dialogue::PairInvitation { invitation, .. } => Some(invitation),
+                _ => None,
+            })
+            .unwrap();
+        assert!(bridge.invitation_is_open(&invitation).await.unwrap());
+        let point = "bridge.pair.given_up";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let round = j.service.round().await;
+        rtk_env::failpoints::remove(point);
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert!(!report.waiting.is_empty() && report.refused.is_empty());
+        assert!(!bridge.invitation_is_open(&invitation).await.unwrap());
+        let unreachable = rtk_bridges::start::UNREACHABLE;
+        assert!(!j.told("U-dan").iter().any(|told| told == unreachable));
+        let round = j.service.round().await;
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert_eq!(report.refused, [Outcome::NotAdmitted]);
+        for _ in 0..2 {
+            let round = j.service.round().await;
+            let report = round.attachments[0].dialogue.as_ref().unwrap();
+            assert!(report.waiting.is_empty() && report.refused.is_empty());
+        }
+        let bob = j.s.bob.principal;
+        let inside = bridge.space_info(pair).await.unwrap();
+        assert!(!inside.members.contains(&bob));
+        assert_eq!(
+            j.told("U-dan").last().unwrap(),
+            rtk_bridges::start::UNREACHABLE
+        );
+        j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+        assert_eq!(j.joined(&j.s.bob).await, pair);
+    });
+}
+
+/// Bob agrees on one device, and that device leaves the space where it would find its Welcome. Dan
+/// is told that Bob is not reached. Once Dan asks again, the device is out of the pair, and Bob
+/// comes in on the one he has now.
+#[test]
+fn a_device_that_left_before_its_welcome_makes_room_for_another() {
+    world::on_large_stack(stranded_device_world);
+}
+
+async fn stranded_device_world() {
+    let _serial = SERIAL.lock().await;
+    let mut j = Journey::new().await;
+    let base = &mut j.s.base;
+    let mut phone = base.bob.link_device(&base.world.pki, 9403).await;
+    let identity = phone.endpoint.identity().await.unwrap();
+    let named = base.world.pki.kt_named(
+        identity.certificate.statement,
+        BOB_HANDLE,
+        rtk_kt::HandleStatus::Active,
+    );
+    phone.facts.kt.push(named);
+    let s = &j.s;
+    s.world.register(&s.bob).await;
+    let client = s.admits(&s.alice, s.space, &phone, &[]).await;
+    for member in [&s.bob, &s.carol, &s.member] {
+        until(&member.endpoint, || async {
+            let here = member.endpoint.space_info(s.space).await.unwrap();
+            here.devices.contains(&phone.device).then_some(())
+        })
+        .await;
+        world::acknowledge_pending(member, s.space).await;
+    }
+    j.talks("U-dan", BOB_HANDLE).await;
+    until(&s.bob.endpoint, || async {
+        j.counterpart(&s.bob).await.offered.pop()
+    })
+    .await;
+    j.read_by_the_bridge().await;
+    let pair = *j.invited_pairs().await.values().next().unwrap();
+    // The bridge has begun to admit the device that agreed when that device leaves.
+    let point = "bridge.pair.begun";
+    rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+    let round = j.service.round().await;
+    rtk_env::failpoints::remove(point);
+    let report = round.attachments[0].dialogue.as_ref().unwrap();
+    assert_eq!(report.waiting, [Outcome::JournalUnavailable]);
+    s.world
+        .remove((&s.alice, &s.a), s.space, s.bob.device)
+        .await;
+    let bridge = &s.member.endpoint;
+    until(bridge, || async {
+        let here = bridge.space_info(s.space).await.unwrap();
+        (!here.devices.contains(&s.bob.device)).then_some(())
+    })
+    .await;
+    until(bridge, || async {
+        j.service.round().await;
+        let told = j.told("U-dan");
+        (told.last().unwrap() == UNREACHABLE).then_some(())
+    })
+    .await;
+    let inside = bridge.space_info(pair).await.unwrap();
+    assert!(inside.devices.contains(&s.bob.device));
+
+    j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = BridgeStore::new(
+        rtk_store::EndpointStore::open(dir.path().join("phone.db")).unwrap(),
+        s.world.pki.pool.clone(),
+    );
+    let joined = until(&phone.endpoint, || async {
+        j.service.round().await;
+        let served = principal::serve_pairs(
+            &phone.endpoint,
+            &client,
+            &store,
+            s.space,
+            s.member.principal,
+        );
+        served.await.unwrap().joined.pop()
+    })
+    .await;
+    assert_eq!(joined, pair);
+    let inside = bridge.space_info(pair).await.unwrap();
+    assert_eq!(inside.devices, [s.member.device, phone.device].into());
+    until(bridge, || async {
+        j.service.round().await;
+        let told = j.told("U-dan");
+        (*told.last().unwrap() == HAS_JOINED.replace("{handle}", BOB_HANDLE)).then_some(())
+    })
+    .await;
+}
+
+/// The bridge stops after it made a pair's space and before it kept which one that is. The next try
+/// uses that space, and no empty one is left.
+#[test]
+fn a_pair_cut_off_while_it_was_made_leaves_no_empty_space() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        let bridge = &j.s.member.endpoint;
+        let before = bridge.spaces().await.unwrap().len();
+        let point = "bridge.pair.before_registration";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        j.talks("U-dan", BOB_HANDLE).await;
+        rtk_env::failpoints::remove(point);
+        assert_eq!(bridge.spaces().await.unwrap().len(), before + 1);
+        j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+        j.joined(&j.s.bob).await;
+        assert_eq!(bridge.spaces().await.unwrap().len(), before + 1);
+    });
+}
+
 /// A conversation that is over says nothing about the next one with the same person: Dan reads that
 /// Bob is not in yet, and then that he is.
 #[test]
@@ -684,10 +940,10 @@ async fn whose_name_world() {
     pki.kt_named(carol, BOB_HANDLE, Active);
     later().await;
     {
-        let shown = world::Shown::default();
-        let _guard = tracing::subscriber::set_default(shown.clone());
+        let lines = || shown::refusals(s.space, "somebody on the platform asked for a name");
+        assert_eq!(lines(), 0);
         assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
-        assert_eq!(shown.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(lines(), 1);
     }
     assert!(j.read_by_the_bridge().await.is_empty(), "nobody was asked");
     // Then it is hers alone.
@@ -1356,7 +1612,10 @@ async fn so_often_world() {
         hours: 3 * 24,
         ..Default::default()
     };
-    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let mut s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let decisions = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(decisions.clone()));
+    s.base.restart_bridge();
     let j = Journey::on(s).await;
     for blanks in 0..20 {
         let text = format!("nobody@test.example{}", " ".repeat(blanks));
@@ -1374,6 +1633,18 @@ async fn so_often_world() {
     j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
     j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
     assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
+    let mut starts = 0;
+    for record in decisions.take() {
+        if record.machine == rtk_bridges::trace::START {
+            assert!(record.digest_matches());
+            assert_eq!(
+                record.decision,
+                rtk_bridges::trace::replay(&record, Default::default()).unwrap()
+            );
+            starts += 1;
+        }
+    }
+    assert!(starts >= 23);
 }
 
 #[test]
@@ -1404,5 +1675,50 @@ fn retry_after_welcome_acceptance_does_not_send_it_twice() {
         let messages = j.read_by_the_bridge().await;
         assert_eq!(messages.iter().filter(|msg| matches!(msg, Dialogue::PairWelcome { registration, .. } if *registration == pair)).count(), 1);
         j.joined(&j.s.bob).await;
+    });
+}
+
+#[test]
+fn linking_after_join_offers_a_fresh_invitation_without_unlocking_the_old_pair() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-bob", CAROL_HANDLE).await;
+        let pair = j.joined(&j.s.carol).await;
+        let endpoint = &j.s.carol.endpoint;
+        let before = endpoint.space_info(pair).await.unwrap();
+        assert!(matches!(
+            before.kind,
+            rtk_sdk::SpaceKind::BridgedPair {
+                linked_principal: None,
+                ..
+            }
+        ));
+        let template = || j.s.world.pki.template(rtk_policy::SpaceTemplate::Direct);
+        assert!(
+            endpoint
+                .open_direct_from_bridged(pair, template())
+                .await
+                .is_err()
+        );
+        world::link_bob(&j.s).await;
+        let direct = until(endpoint, || async {
+            j.service.round().await;
+            endpoint
+                .open_direct_from_bridged(pair, template())
+                .await
+                .ok()
+        })
+        .await;
+        let rtk_sdk::DirectSpace::Proposed { space, invitation } = direct else {
+            panic!("fresh direct invitation")
+        };
+        assert_ne!(space, pair);
+        assert_eq!(invitation.statement.invitee, j.s.bob.principal);
+        assert!(endpoint.space_info(space).await.is_err());
+        let after = endpoint.space_info(pair).await.unwrap();
+        assert_eq!(after.kind, before.kind);
+        assert_eq!(after.members, before.members);
+        assert_eq!(after.epoch, before.epoch);
     });
 }

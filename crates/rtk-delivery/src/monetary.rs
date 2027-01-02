@@ -4,6 +4,13 @@ use crate::{BudgetId, BudgetMode, CostInput, CredentialControl, PriceTable, Rese
 use rtk_types::{RequestId, SpaceId};
 use serde::{Deserialize, Serialize};
 
+/// A tariff applies only to this adapter's generate operation and this exact model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModel {
+    pub adapter: String,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BudgetCommand {
     Create {
@@ -12,6 +19,20 @@ pub enum BudgetCommand {
         control: CredentialControl,
         ceiling: u64,
         concurrency: u32,
+    },
+    /// Allocate or resize a sequencer-owned slice. The child ID names the ledger in headers.
+    AllocateSpace {
+        parent: BudgetId,
+        child: BudgetId,
+        space: SpaceId,
+        amount: u64,
+        concurrency: u32,
+    },
+    /// Settle the signed fixed charge once the payer has received a fenced result.
+    SettleSpace {
+        space: SpaceId,
+        request: RequestId,
+        child: BudgetId,
     },
     Delegate {
         parent: BudgetId,
@@ -24,6 +45,16 @@ pub enum BudgetCommand {
         child: BudgetId,
         amount: u64,
     },
+    /// Bind a provider operation to its declared envelope and tariff (§14.3, §23.3 PC-20).
+    BindProvider {
+        ledger: BudgetId,
+        model: ProviderModel,
+        limits: CostInput,
+        /// Optional pinned public key of the provider's billing device.
+        report_key: Option<Box<rtk_crypto::VerifyingKey>>,
+        prices: Option<PriceTable>,
+    },
+    /// Prices for standalone reservations, never a fallback for provider calls.
     Prices {
         ledger: BudgetId,
         prices: PriceTable,
@@ -33,6 +64,12 @@ pub enum BudgetCommand {
         space: SpaceId,
         request: RequestId,
         input: CostInput,
+    },
+    /// A late signed report can only reconcile the matching disputed generation.
+    ReconcileProvider {
+        ledger: BudgetId,
+        request: RequestId,
+        report: rtk_proto::Signed<ProviderUsage>,
     },
     Ambiguous {
         ledger: BudgetId,
@@ -100,7 +137,32 @@ pub struct ModelCostBinding {
     pub request: RequestId,
     /// The request header's hiding commitment, never a plaintext hash.
     pub content: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ProviderModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_key: Option<rtk_crypto::VerifyingKey>,
     pub input: CostInput,
     pub prices: Option<PriceTable>,
     pub reservation: Option<Reservation>,
+}
+
+/// Final token counts from a billing device. The provider only sees an opaque reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub reference: [u8; 32],
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+impl rtk_proto::Statement for ProviderUsage {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.budget.provider-usage",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+impl ModelCostBinding {
+    pub fn usage_reference(&self) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        rtk_proto::tagged_digest("ratatoskr.budget.usage-reference", self)
+    }
 }

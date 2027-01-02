@@ -93,11 +93,13 @@ async fn sibling_revocation() {
     // session. Only changing an already remote session's provisioned URL replaces its client.
     let directory = alice.directory.path().join("broker");
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: "wss://127.0.0.1:1/v1/ws".into(),
         ca: std::fs::read(directory.join("tls.der")).unwrap(),
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),
         anchor: alice.runtime.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     let path = alice.directory.path().join("remote-broker.rce");
     std::fs::write(&path, rtk_codec::to_vec(&provision).unwrap()).unwrap();
@@ -306,6 +308,7 @@ async fn members() {
             .call::<ops::SpaceRemove>(&RemoveRequest {
                 space: space.space,
                 principal: bob.runtime.principal(),
+                since: None,
                 device: None,
             })
             .await,

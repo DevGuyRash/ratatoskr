@@ -25,7 +25,7 @@ pub(crate) fn scope(keys: &crate::BrokerKeys) -> BrokerResult<rtk_proto::Scope> 
     if !keys.cluster {
         return crate::kt::scope(keys);
     }
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.tenure", &keys.broker_id())?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.tenure", &keys.node_id())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(rtk_proto::Scope::Org(rtk_types::OrgId::from_bytes(id)))
@@ -80,40 +80,50 @@ pub(crate) fn require_last(directory: &Path, journaled: Generation) -> BrokerRes
 /// is done. A cluster grants a generation only by its majority, which no broker can wait for before
 /// it starts: [`watch`] then takes the generation once the majority is there. Nothing is journaled
 /// before that either.
-pub(crate) async fn begin<P, J>(shared: &Arc<Shared<P, J>>, restored: bool) -> BrokerResult<bool>
+pub(crate) async fn begin<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    restored: bool,
+) -> BrokerResult<(bool, Option<rtk_proto::JournalHead>)>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     match claim(shared, restored).await {
-        Ok(()) => Ok(true),
-        Err(BrokerError::Refused(Outcome::Fenced)) if shared.leases.is_cluster() => Ok(false),
+        Ok(head) => Ok((true, head)),
+        Err(BrokerError::Refused(Outcome::Fenced)) if shared.leases.is_cluster() => {
+            Ok((false, None))
+        }
         Err(error) => Err(error),
     }
 }
 
 /// Take the next generation. A `restored` broker goes past what the original may have noted without
 /// the journal knowing.
-async fn claim<P, J>(shared: &Arc<Shared<P, J>>, restored: bool) -> BrokerResult<()>
+async fn claim<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    restored: bool,
+) -> BrokerResult<Option<rtk_proto::JournalHead>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
     // It serves nothing but reads, and takes nobody's place.
     if shared.journals.mode() == ServingMode::FailClosed {
-        return Ok(());
+        return Ok(None);
     }
     let scope = scope(&shared.keys)?;
-    if restored {
-        let journaled = shared.journals.authority.head(scope).await?.generation;
-        let passed = journaled
+    let journaled = shared.journals.authority.head(scope).await?.generation;
+    let fenced = if restored {
+        journaled
             .next()
-            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
-        crate::authority::take(shared, scope, passed).await?;
+            .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
     } else {
-        crate::authority::scope_lease(shared, scope).await?;
-    }
-    Ok(())
+        require_last(&shared.state_directory, journaled)?;
+        journaled
+    };
+    crate::authority::take(shared, scope, fenced)
+        .await
+        .map(|(_, head)| head)
 }
 
 /// Close this broker, except for reads, once another one took over while it ran. Every session
@@ -165,7 +175,7 @@ pub(crate) fn watch<P, J>(
             if !begun {
                 begun = tokio::select! {
                     begun = begin(&owner, restored) => match begun {
-                        Ok(begun) => begun,
+                        Ok((begun,_)) => begun,
                         Err(error) => {
                             tracing::warn!(%error, "this broker did not take its next generation yet");
                             false

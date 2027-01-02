@@ -178,6 +178,7 @@ impl Life {
             self.api[0]
                 .call::<ops::SpaceUpdate>(&SpaceUpdateRequest {
                     register_writers: None,
+                    linked_ceiling: None,
                     space: self.space(),
                     if_generation: generation,
                     confidentiality: None,
@@ -220,6 +221,7 @@ impl Life {
         completed(
             self.api[0]
                 .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    existing_messages: None,
                     space: self.space(),
                     if_generation: current,
                     retention: RetentionClass::new(floor, Some(DurationMs::from_days(30))).unwrap(),
@@ -457,6 +459,7 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
             false,
             DurationMs::from_days(1),
             writer.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -633,6 +636,8 @@ async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
         completed(
             life.api[0]
                 .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    budget_claim: None,
+                    role: None,
                     independently_reproducible_evidence: false,
                     space: life.space(),
                     thread: life.f.members[0]
@@ -709,6 +714,8 @@ impl Life {
         completed(
             self.api[0]
                 .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    budget_claim: None,
+                    role: None,
                     independently_reproducible_evidence: false,
                     space: self.space(),
                     thread: self.thread().await,
@@ -1172,6 +1179,24 @@ async fn hide_until_floor_is_the_senders_choice_and_hides_without_deleting() {
         .await;
     let label = life.read(1, closed).await.unwrap().burn_label.unwrap();
     assert!(label.contains("deleted at the retention floor"), "{label}");
+    // Somebody who deletes their own copy is told that it is only hidden so far.
+    let chosen = life.message("hidden by choice", burn(BurnTrigger::OnSpaceClose, true));
+    let chosen = life.send(0, chosen).await;
+    let own = rtk_api::dto::BurnRequest {
+        message: chosen,
+        preserve_for_report: None,
+    };
+    let Reply::Reported {
+        outcome: Outcome::DurablyQueued,
+        reason: Some(reason),
+        ..
+    } = life.api[1].call::<ops::BurnOwnCopy>(&own).await.reply
+    else {
+        panic!("a hidden copy is reported as deleted");
+    };
+    assert!(reason.contains("not deleted yet"), "{reason}");
+    life.gone(1, chosen).await;
+    assert!(life.read(0, chosen).await.is_ok());
     assert_outcome(
         &life.api[1]
             .call::<ops::Ack>(&AckRequest {
@@ -1877,7 +1902,7 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
         held.is_some()
     })
     .await;
-    let target = held.unwrap().message;
+    let target = held.unwrap().message.unwrap();
     drop(life.api.remove(2));
     drop(life.f.members.remove(2));
 
@@ -2026,7 +2051,8 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         .await
         .unwrap()
         .unwrap()
-        .message;
+        .message
+        .unwrap();
     life.answer(parent, b"done").await;
     let owner = life.f.members[0].endpoint();
     for resolve in [false, true] {

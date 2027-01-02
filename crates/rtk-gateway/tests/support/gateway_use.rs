@@ -271,10 +271,12 @@ async fn seal(
         relay: onward.then(|| secrets::policy::RelayPolicy {
             targets: vec![rtk_proto::RelayTarget::Principal(recipient.principal)],
             maximum_depth: 1,
+            approvers: Default::default(),
         }),
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(uses),
             slices: vec![SliceGrant {
@@ -294,6 +296,7 @@ async fn seal(
         require_attested: false,
         q_l: None,
         carry_key: onward.then(|| Box::new(from.0.endpoint.device_key())),
+        leak_holders: None,
         revocation_freshness: if onward {
             WORD
         } else {
@@ -806,6 +809,37 @@ pub async fn journey(
         success["reply"]["result"]["attempt"]
     );
     answers.extend([success, again]);
+    let denied = post(config, &one, "secret.use", json!({
+        "space":space,"handle":first,"request":RequestId::from_bytes([7;16]),"use_name":USE,
+        "args":{"parameters":{"owner":"acme","repo":"widgets","run_id":101}},
+        "deadline":rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(DurationMs::from_mins(3))
+    })).await;
+    assert!(
+        denied["reply"]["outcome"]
+            .as_str()
+            .is_some_and(|o| o.starts_with("secret-use-denied"))
+    );
+    assert_eq!(destination.seen.lock().unwrap().len(), 1);
+    assert!(
+        remote
+            .peer
+            .ledger(first, 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| {
+                let record = &entry.statement;
+                record.on_behalf_of == Some(a)
+                    && record.use_name == USE
+                    && record.stamp.is_none()
+                    && record.attempt.is_none()
+                    && matches!(
+                        record.outcome,
+                        Some(rtk_types::Outcome::SecretUseDenied { .. })
+                    )
+            })
+    );
+    answers.push(denied);
     let inbox=post(config,&two,"inbox",json!({"page":{"space":space,"cursor":null,"limit":128},"wait":0,"mentioned":false,"replied_to":false})).await;
     assert_eq!(inbox["reply"]["status"], "completed");
     assert!(!inbox.to_string().contains(&first.to_string()));

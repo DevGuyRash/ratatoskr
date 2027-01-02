@@ -9,9 +9,23 @@ pub(super) const FENCED: &str = "Stop work. Check the device, generation and exp
 const BROKER_WAIT: Duration = Duration::from_secs(30);
 
 /// A request names one audience. Only an explicit wake asks to activate its members (§6.3).
-pub(super) fn routing(
+pub(super) async fn routing(
+    preview: Option<&rtk_sdk::Endpoint>,
     input: &rtk_api::dto::RequestSubmitRequest,
 ) -> Result<(Audience, WakeRequest)> {
+    if let Some(role) = &input.role {
+        if !input.targets.is_empty() {
+            return Err(Error::malformed("choose role or targets"));
+        }
+        // Submission resolves this inside the queue transaction, after the retry lookup.
+        return match preview {
+            Some(endpoint) => endpoint
+                .preview_role_request(input.space, role.clone(), input.wake)
+                .await
+                .map_err(domain),
+            None => Ok((Audience::ThreadSubscribers, WakeRequest::none())),
+        };
+    }
     let wake = if input.wake == WakeLevel::None {
         WakeRequest::none()
     } else {
@@ -57,7 +71,22 @@ pub(super) async fn dispatch(
                 input.wake,
                 &input.targets,
             );
-            let intent = if input.independently_reproducible_evidence {
+            let intent = if let Some(role) = &input.role {
+                super::message::intent_digest(
+                    operation,
+                    &(
+                        fields,
+                        role,
+                        input.independently_reproducible_evidence,
+                        &input.budget_claim,
+                    ),
+                )?
+            } else if let Some(claim) = &input.budget_claim {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, input.independently_reproducible_evidence, claim),
+                )?
+            } else if input.independently_reproducible_evidence {
                 super::message::intent_digest(
                     operation,
                     &(fields, "independently-reproducible-evidence"),
@@ -74,7 +103,7 @@ pub(super) async fn dispatch(
             let (outbox, request_id) = if let Some(previous) = previous {
                 previous
             } else {
-                let (audience, wake) = routing(&input)?;
+                let (audience, wake) = routing(None, &input).await?;
                 endpoint
                     .endpoint()
                     .check_acceptance_contract(
@@ -94,15 +123,18 @@ pub(super) async fn dispatch(
                         if input.deadline <= now {
                             return Err(Error::refused(Outcome::TimedOut, "request deadline"));
                         }
+                        let longest = endpoint
+                            .endpoint()
+                            .security_bounds()
+                            .await
+                            .map_err(domain)?
+                            .longest_token(true);
                         endpoint
                             .endpoint()
                             .request_capability(
                                 input.space,
                                 input.operation.clone(),
-                                input
-                                    .deadline
-                                    .saturating_since(now)
-                                    .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                                input.deadline.saturating_since(now).min(longest),
                             )
                             .await
                             .map_err(domain)?
@@ -114,7 +146,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .request_with_contract_idempotent(
+                    .request_addressed_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -130,16 +162,34 @@ pub(super) async fn dispatch(
                         Some(input.request),
                         input.idempotency_key,
                         intent,
-                        input.independently_reproducible_evidence,
+                        rtk_sdk::RequestTerms {
+                            independently_reproducible_evidence: input
+                                .independently_reproducible_evidence,
+                            role: input.role,
+                            budget: input.budget_claim.map(|claim| rtk_proto::BudgetClaim {
+                                ledger: claim.ledger,
+                                amount: claim.amount,
+                            }),
+                        },
                     )
                     .await
                     .map_err(domain)?
             };
-            let client = endpoint.sequencer().await?;
-            client
-                .wait_accepted(outbox, BROKER_WAIT)
-                .await
-                .map_err(domain)?;
+            let client = endpoint.sequencer_for(input.space).await?;
+            let remaining = input.deadline.saturating_since(endpoint.endpoint().now());
+            let wait = if previous.is_some() {
+                BROKER_WAIT
+            } else {
+                BROKER_WAIT.min(Duration::from_millis(remaining.as_millis()))
+            };
+            if let Err(error) = client.wait_accepted(outbox, wait).await {
+                if error.outcome() == Outcome::DurablyQueued
+                    && endpoint.endpoint().now() >= input.deadline
+                {
+                    return Err(Error::refused(Outcome::TimedOut, "request deadline"));
+                }
+                return Err(domain(error));
+            }
             let mut snapshot = endpoint
                 .endpoint()
                 .request_snapshot(input.space, request_id)
@@ -176,7 +226,10 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let request = Some(readable(&endpoint, snapshot.message).await?);
+            let request = match snapshot.message {
+                Some(message) => Some(readable(&endpoint, message).await?),
+                None => None,
+            };
             let result = match &snapshot.result {
                 Some((_, message)) => Some(readable(&endpoint, *message).await?),
                 None => None,
@@ -219,7 +272,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -250,7 +303,7 @@ pub(super) async fn dispatch(
                     }
                 })
                 .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
                     .claim_for(&client, input.space, input.request, generation, input.lease)
@@ -313,7 +366,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -361,7 +414,7 @@ pub(super) async fn dispatch(
                 }
                 result => result.map_err(domain)?,
             };
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -397,11 +450,34 @@ pub(super) async fn dispatch(
                     ));
                 }
             }
-            let view = endpoint
-                .endpoint()
-                .monetary_budget(command)
-                .await
-                .map_err(domain)?;
+            let view = match command {
+                rtk_delivery::BudgetCommand::AllocateSpace {
+                    parent,
+                    child,
+                    space,
+                    amount,
+                    concurrency,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .allocate_space_budget(&client, parent, child, space, amount, concurrency)
+                        .await
+                }
+                rtk_delivery::BudgetCommand::SettleSpace {
+                    space,
+                    request,
+                    child,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .settle_space_request(&client, space, request, child)
+                        .await
+                }
+                command => endpoint.endpoint().monetary_budget(command).await,
+            }
+            .map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,
@@ -461,7 +537,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -497,7 +573,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -531,7 +607,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::RequestForceClose, Request::RequestForceClose(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let report = endpoint
                 .endpoint()
                 .force_close_request(&client, input.space, input.request)
@@ -566,7 +642,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -611,7 +687,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -631,7 +707,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -665,7 +741,7 @@ pub(super) async fn dispatch(
                 Err(error) => return Err(domain(error)),
             };
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -697,7 +773,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -715,7 +791,7 @@ pub(super) async fn dispatch(
                 .action
                 .decode()
                 .map_err(|_| Error::malformed("floor action"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let result = endpoint
                 .endpoint()
                 .floor(&client, input.space, action)
@@ -731,7 +807,7 @@ pub(super) async fn dispatch(
                 .command
                 .decode()
                 .map_err(|_| Error::malformed("coordination command"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             if matches!(
                 &command,
                 rtk_delivery::CoordinationCommand::BeginStep { .. }
@@ -833,7 +909,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -882,7 +958,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -913,7 +989,7 @@ pub(super) async fn dispatch(
                 }
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(space).await?;
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             if input.attempt.is_some() {
                 // The attempt named may be known from the journal alone. One that cannot be read
@@ -996,7 +1072,7 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
     let result = snapshot.result.map(|(_, message)| message);
     let outcome = snapshot
         .outcome
-        .filter(|outcome| *outcome != Outcome::DurablyQueued);
+        .filter(|outcome| snapshot.message.is_none() || *outcome != Outcome::DurablyQueued);
     rtk_api::dto::RequestView {
         space: snapshot.space,
         request: snapshot.request,
@@ -1006,6 +1082,9 @@ pub(super) fn view(snapshot: RequestSnapshot) -> rtk_api::dto::RequestView {
         outcome,
         accepted,
         wake: None,
-        waiting: None,
+        waiting: (!snapshot.dispute_resolvers.is_empty()).then(|| {
+            let names = snapshot.dispute_resolvers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            format!("An open dispute holds the evidence. These principals can resolve it with `rtk request resolve` — {names}.")
+        }),
     }
 }

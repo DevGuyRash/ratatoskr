@@ -41,6 +41,17 @@ impl ClaimRecord {
         // A pre-upgrade claim has no proven broker deadline. Fence it until a sequenced renewal.
         self.expires_at.unwrap_or(self.at)
     }
+
+    /// Whether `principal` holds it with `device`. Two people can have the same device number.
+    pub fn held_by(self, principal: PrincipalId, device: DeviceId) -> bool {
+        self.principal == principal && self.device == device
+    }
+
+    /// Whether this device holds it.
+    pub fn is_own(self, ctx: &Ctx<'_>) -> bool {
+        ctx.principal()
+            .is_ok_and(|principal| self.held_by(principal, ctx.inner.device))
+    }
 }
 
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
@@ -61,7 +72,132 @@ pub(crate) struct RequestRecord {
     pub history_only: bool,
 }
 
+pub(crate) const FEEDBACK_KEY: &str = "rtk-sdk.consent-feedback";
+const FEEDBACK: &[u8] = b"ratatoskr.consent-feedback";
+const RULE: &str = "dispatch-refusal-rule";
+const PRIVATE_DENIAL: &str = "dispatch-private-denial";
+
+pub(crate) fn feedback_key(ctx: &mut Ctx<'_>) -> Result<rtk_crypto::X25519Public> {
+    let store = &ctx.inner.keystore;
+    if let Some(key) = store.agreement_key(FEEDBACK_KEY)? {
+        return Ok(key.public_key());
+    }
+    let key = rtk_crypto::X25519Secret::generate(ctx.rng);
+    store.put_agreement_key(FEEDBACK_KEY, &key)?;
+    Ok(key.public_key())
+}
+
+/// A refusal is durable even if a request carried an unusable feedback key.
+pub(crate) fn record_refusal_rule(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    payload: &RequestPayload,
+    result: &rtk_policy::ConsentResult,
+    record: &crate::space::SpaceRecord,
+    sender: PrincipalId,
+    thread: rtk_types::ThreadId,
+) -> Result<()> {
+    let rtk_policy::ConsentResult::Deny { revealed_rule } = result else {
+        return Ok(());
+    };
+    let Some(rule) = revealed_rule else {
+        let world = crate::receive::dispatch_world(ctx, record, sender, thread, &payload.op)?;
+        if let Some(manifest) = crate::consent::for_decision(ctx)?.manifest
+            && rtk_policy::withdraws(
+                ctx.now,
+                &manifest,
+                rtk_proto::ConsentAction::Dispatch,
+                &world,
+            )
+        {
+            // Keep only that a rule applied. Diagnostics can be copied to
+            // other readers, including by the recipient itself (§21.5).
+            ctx.tx.put(
+                PRIVATE_DENIAL,
+                &crate::store::seq_key(message.space, message.seq),
+                &(),
+            )?;
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Consent,
+                "request declined without published feedback",
+                outcome = Outcome::DeclinedByExecutor
+            );
+        }
+        return Ok(());
+    };
+    let aad = rtk_codec::to_vec(&message)?;
+    let bytes = rtk_codec::to_vec(rule)?;
+    let sealed = payload
+        .feedback_key
+        .and_then(|public| rtk_crypto::hpke_seal(&public, FEEDBACK, &aad, &bytes).ok());
+    ctx.tx.put(
+        RULE,
+        &crate::store::seq_key(message.space, message.seq),
+        &(rule, sealed),
+    )
+}
+
+type Disclosure = (rtk_policy::RuleRef, Option<rtk_crypto::HpkeEnvelope>);
+
+pub(crate) fn disclosure(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Disclosure>> {
+    tx.get(RULE, key)
+}
+
+/// An older endpoint also kept private rules in RULE. Without sealed
+/// feedback there is no evidence that the rule permitted disclosure.
+pub(crate) fn local_refusal(
+    tx: &Tx<'_>,
+    key: &[u8],
+) -> Result<(Option<rtk_policy::RuleRef>, bool)> {
+    if tx.exists(PRIVATE_DENIAL, key)? {
+        return Ok((None, true));
+    }
+    Ok(match disclosure(tx, key)? {
+        Some((rule, Some(_))) => (Some(rule), false),
+        Some((_, None)) => (None, true),
+        None => (None, false),
+    })
+}
+
+pub(crate) fn published_rule(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<Option<rtk_policy::RuleRef>> {
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(denial) = ctx.tx.get::<rtk_proto::Denial>(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    if denial.message != message || denial.outcome != Outcome::DeclinedByRecipientPolicy {
+        return Ok(None);
+    }
+    let (Some(sealed), Some(secret)) = (
+        denial.sealed_rule,
+        ctx.inner.keystore.agreement_key(FEEDBACK_KEY)?,
+    ) else {
+        return Ok(None);
+    };
+    // A server can forge a denial. Never trust it as authority or let it break diagnostics.
+    let aad = rtk_codec::to_vec(&message)?;
+    Ok(rtk_crypto::hpke_open(&secret, FEEDBACK, &aad, &sealed)
+        .ok()
+        .and_then(|bytes| rtk_codec::from_slice(&bytes).ok()))
+}
+
 impl RequestRecord {
+    pub(crate) fn owned_generation(&self, ctx: &Ctx<'_>) -> Result<Option<Generation>> {
+        match self.claim {
+            None => Ok(None),
+            Some(claim)
+                if claim.held_by(ctx.principal()?, ctx.inner.device)
+                    && claim.expires() > ctx.now =>
+            {
+                Ok(Some(claim.generation))
+            }
+            Some(_) => Err(Outcome::Fenced.into()),
+        }
+    }
+
     pub(crate) fn last_generation(&self, tx: &Tx<'_>) -> Result<Generation> {
         match self.claim {
             Some(claim) => Ok(claim.generation),
@@ -69,6 +205,22 @@ impl RequestRecord {
                 .get("released-generation", &key(self.space, self.request_id()))?
                 .unwrap_or(Generation(0))),
         }
+    }
+
+    pub(crate) fn dispatch_allowed(
+        &self,
+        ctx: &Ctx<'_>,
+        record: &crate::space::SpaceRecord,
+    ) -> Result<bool> {
+        Ok(crate::receive::dispatch_consent(
+            ctx,
+            record,
+            self.requester,
+            &self.header.statement,
+            &self.op,
+            self.message(),
+        )?
+        .is_allow())
     }
 
     pub fn message(&self) -> MessageRef {
@@ -99,6 +251,24 @@ pub(crate) fn key(space: SpaceId, request: RequestId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(request.as_bytes());
     key
+}
+
+/// Locate just this ID, including requests recorded before the index was added.
+/// The key is the 16-byte space followed by the request. The index confers no access.
+pub(crate) fn origins(tx: &Tx<'_>, request: RequestId) -> Result<Vec<SpaceId>> {
+    let mut query = tx.raw().prepare(
+        "SELECT substr(key,1,16) FROM sdk_records WHERE kind='request' AND substr(key,17)=?1",
+    )?;
+    let rows = query.query_map([request.as_bytes().as_slice()], |row| {
+        row.get::<_, Vec<u8>>(0)
+    })?;
+    rows.map(|row| {
+        Ok(SpaceId::from_bytes(crate::store::exact(
+            &row?,
+            "request space",
+        )?))
+    })
+    .collect()
 }
 
 pub(crate) fn load(
@@ -140,6 +310,7 @@ fn carried(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<rtk_proto:
 /// endpoint's own storage where they are missing without a burn recorded
 /// ([`crate::store::kept`]) or differ from the ones its message carries.
 pub(crate) fn args(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<Zeroizing<Vec<u8>>> {
+    require_readable(tx, space, request)?;
     let args = crate::store::kept(
         tx.get_secret(kind::REQUEST, &key(space, request))?,
         "request arguments",
@@ -160,6 +331,7 @@ pub(crate) fn effect_key(
     space: SpaceId,
     request: RequestId,
 ) -> Result<rtk_crypto::EffectKey> {
+    require_readable(tx, space, request)?;
     let bytes = crate::store::kept(
         tx.get_secret(kind::EFFECT_KEY, &key(space, request))?,
         "effect key",
@@ -231,10 +403,58 @@ pub(crate) fn record(
     )
 }
 
+/// Record a sequenced request that only this member's own rules refuse. Its claims, its workflow, its
+/// result and its cancellation count for the others, and so they are followed here as well (§6.6). Kept
+/// is what stays of one whose content burned, and nothing here carries it out ([`refused`]).
+pub(crate) fn record_refused(
+    ctx: &crate::endpoint::Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    requester: PrincipalId,
+    deadline: Timestamp,
+    history_only: bool,
+    parent_constraints: &[u8],
+) -> Result<()> {
+    let statement = &header.statement;
+    if load(ctx.tx, statement.space, statement.request_id)?.is_some() {
+        return Err(Outcome::CasConflict.into());
+    }
+    let record = RequestRecord {
+        space: statement.space,
+        header: header.clone(),
+        annotation: annotation.clone(),
+        requester,
+        op: String::new(),
+        deadline,
+        claim: None,
+        result: None,
+        history_only,
+    };
+    crate::request_lifecycle::submit(ctx.tx, &record)?;
+    store(ctx.tx, &record)?;
+    crate::safety::record_request(ctx, &record, parent_constraints)
+}
+
+/// Whether this member refused `held` when it came. It keeps no content of it then.
+pub(crate) fn refused(tx: &Tx<'_>, held: &RequestRecord) -> Result<bool> {
+    let message = held.message();
+    Ok(crate::receive::message(tx, message.space, message.seq)?
+        .is_some_and(|held| matches!(held.status, crate::receive::MessageStatus::Denied(_))))
+}
+/// `not-visible` for a request that [`refused`] names.
+fn require_readable(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if let Some(held) = load(tx, space, request)?
+        && refused(tx, &held)?
+    {
+        return Err(Outcome::NotVisible.into());
+    }
+    Ok(())
+}
+
 /// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the
 /// broker fenced it, so the sequence order decides which claim is current.
 pub(crate) fn apply_claim(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &Ctx<'_>,
     header: &PublicHeader,
     principal: PrincipalId,
     at: Timestamp,
@@ -243,7 +463,7 @@ pub(crate) fn apply_claim(
     let Some(change) = header.claimed_state_change else {
         return Ok(());
     };
-    let Some(mut held) = load(tx, header.space, header.request_id)? else {
+    let Some(mut held) = load(tx, header.space, header.subject_request())? else {
         return Ok(());
     };
     let expires = || {
@@ -265,14 +485,26 @@ pub(crate) fn apply_claim(
                 crate::quorum::observe(
                     ctx,
                     header.space,
-                    crate::QuorumTarget::Request(header.request_id),
+                    crate::QuorumTarget::Request(header.subject_request()),
                     principal,
                 )?;
+                if let Some(parent) = held
+                    .annotation
+                    .statement
+                    .local_parent(&held.header.statement)
+                {
+                    crate::quorum::observe(
+                        ctx,
+                        header.space,
+                        crate::QuorumTarget::Children(parent),
+                        principal,
+                    )?;
+                }
             }
         }
         StateChange::Renew | StateChange::RenewFor(_) => {
             if let Some(claim) = held.claim.as_mut()
-                && claim.device == header.sender_device
+                && claim.held_by(principal, header.sender_device)
                 && claim.generation == header.claim_generation
             {
                 claim.expires_at = Some(claim.expires().max(expires()?));
@@ -281,11 +513,12 @@ pub(crate) fn apply_claim(
         }
         StateChange::Decline => {
             if held.claim.is_some_and(|claim| {
-                claim.device == header.sender_device && claim.generation == header.claim_generation
+                claim.held_by(principal, header.sender_device)
+                    && claim.generation == header.claim_generation
             }) {
                 tx.put(
                     "released-generation",
-                    &key(header.space, header.request_id),
+                    &key(header.space, header.subject_request()),
                     &header.claim_generation,
                 )?;
                 held.claim = None;
@@ -294,7 +527,7 @@ pub(crate) fn apply_claim(
         _ => return Ok(()),
     }
     // Keep the existing request encoding. The deadline is written atomically with the claim.
-    let key = key(header.space, header.request_id);
+    let key = key(header.space, header.subject_request());
     if let Some(deadline) = held.claim.and_then(|claim| claim.expires_at) {
         tx.put("claim-deadline", &key, &deadline)?;
     } else {
@@ -305,11 +538,7 @@ pub(crate) fn apply_claim(
 
 /// The last eligible holder declined (§6.6). This header can arrive after the broker
 /// erased the progress body, so release the fence here even on header-only catch-up.
-pub(crate) fn exhausted(
-    ctx: &crate::endpoint::Ctx<'_>,
-    header: &PublicHeader,
-    at: Timestamp,
-) -> Result<()> {
+pub(crate) fn exhausted(ctx: &Ctx<'_>, header: &PublicHeader, at: Timestamp) -> Result<()> {
     let (space, request) = (header.space, header.subject_request());
     let Some(mut held) = load(ctx.tx, space, request)? else {
         return Ok(());
@@ -347,6 +576,7 @@ pub(crate) fn check_result(
     header: &PublicHeader,
     payload: &ResultPayload,
     message: MessageRef,
+    sender: PrincipalId,
 ) -> Result<()> {
     if header.parent_request != Some(payload.request)
         || header.claimed_state_change != Some(StateChange::Complete)
@@ -356,7 +586,7 @@ pub(crate) fn check_result(
     let held = load(tx, header.space, payload.request)?.ok_or(Outcome::PolicyDenied)?;
     crate::safety::boundary_for_result(tx, header.space, payload.request)?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
-    if claim.device != header.sender_device || claim.generation != header.claim_generation {
+    if !claim.held_by(sender, header.sender_device) || claim.generation != header.claim_generation {
         return Err(Outcome::Fenced.into());
     }
     match &held.result {
@@ -370,8 +600,15 @@ pub(crate) fn check_result(
 /// them to ask again. Asked again, an effect outside would be another one with another key, and whoever
 /// refused it cannot say what others did, so of such a request it says only that nothing is known
 /// (§10.3). A refusal is the word of one recipient, which need not know that: this device does.
-pub(crate) fn became(ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> Outcome {
-    if outcome == Outcome::EpochStale && crate::effect::acts_outside(ctx, held) {
+pub(crate) fn became(held: &RequestRecord, outcome: Outcome) -> Outcome {
+    // The registry can differ between readers. Even a reader who declined the
+    // body has the sequenced class, which governs the shared result (§6.5).
+    if outcome == Outcome::EpochStale
+        && matches!(
+            held.header.statement.effect_class,
+            Some(rtk_types::EffectClass::E2 | rtk_types::EffectClass::E3)
+        )
+    {
         return Outcome::OutcomeUnknown { reason: None };
     }
     outcome
@@ -380,14 +617,14 @@ pub(crate) fn became(ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> O
 pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId, result: &ResultPayload) -> Result<ResultStatus> {
     let status = result.status.clone();
     Ok(match load(ctx.tx, space, result.request)? {
-        Some(held) => ended(ctx, &held, status),
+        Some(held) => ended(&held, status),
         None => status,
     })
 }
 /// The same of a result.
-fn ended(ctx: &Ctx<'_>, held: &RequestRecord, status: ResultStatus) -> ResultStatus {
+fn ended(held: &RequestRecord, status: ResultStatus) -> ResultStatus {
     match status {
-        ResultStatus::Failed(outcome) => ResultStatus::Failed(became(ctx, held, outcome)),
+        ResultStatus::Failed(outcome) => ResultStatus::Failed(became(held, outcome)),
         ResultStatus::Completed => status,
     }
 }
@@ -398,11 +635,11 @@ pub(crate) fn close(
     ctx: &Ctx<'_>,
     header: &PublicHeader,
     payload: &ResultPayload,
-    message: MessageRef,
+    (message, sender): (MessageRef, PrincipalId),
     at: Timestamp,
 ) -> Result<()> {
     let tx = ctx.tx;
-    check_result(tx, header, payload, message)?;
+    check_result(tx, header, payload, message, sender)?;
     let mut held = require(tx, header.space, payload.request)?;
     if held.result.is_some() {
         return Ok(());
@@ -421,7 +658,7 @@ pub(crate) fn close(
     if state != RequestState::OperationallyClosed {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    let status = ended(ctx, &held, payload.status.clone());
+    let status = ended(&held, payload.status.clone());
     lifecycle.record_outcome(match &status {
         ResultStatus::Completed => Outcome::DurablyQueued,
         ResultStatus::Failed(outcome) => outcome.clone(),

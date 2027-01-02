@@ -155,6 +155,7 @@ fn view(
         Some((DelegateEnd::Expired, _)) => dto::DelegateState::Expired,
         Some((DelegateEnd::Revoked, _)) => dto::DelegateState::Revoked,
         Some((DelegateEnd::Stopped, _)) => dto::DelegateState::DaemonStopped,
+        Some((DelegateEnd::Halted, _)) => dto::DelegateState::WorkStopped,
     };
     dto::DelegateView {
         principal: delegate.principal,
@@ -173,6 +174,7 @@ fn view(
         started: delegate.class == DelegateClass::D1,
         isolation: crate::platform::delegate_isolation(delegate.class).into(),
         isolation_unavailable: live.and_then(|live| live.isolation_unavailable.clone()),
+        proof: None,
         exit: finished.as_ref().and_then(|finished| finished.exit),
         output: finished.map(|finished| finished.output),
     }
@@ -192,6 +194,12 @@ pub async fn serve(live: &Arc<Live>, request: Request) -> Result<Value> {
 async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
     let operation = request.operation();
     let context = &live.parent;
+    if !live.is_confined() {
+        context.unconfined_agent(
+            context.endpoint()?.principal(),
+            &live.delegate.principal.to_string(),
+        );
+    }
     // The daemon may have stopped the endpoint since this delegate was created.
     let endpoint = context.endpoint()?;
     let sdk = endpoint.endpoint();
@@ -288,6 +296,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             if input.wake != WakeLevel::None
                 || !input.targets.is_empty()
                 || input.capability_ref.is_some()
+                || input.budget_claim.is_some()
                 || input.independently_reproducible_evidence
             {
                 return Err(Error::refused(
@@ -324,7 +333,10 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             space(input.space)?;
             request_thread(live, input.request).await?;
             let snapshot = snapshot(live, input.request).await?;
-            let request = Some(readable(live, snapshot.message).await?);
+            let request = match snapshot.message {
+                Some(message) => Some(readable(live, message).await?),
+                None => None,
+            };
             let result = match &snapshot.result {
                 Some((_, message)) => Some(readable(live, *message).await?),
                 None => None,
@@ -457,7 +469,8 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
         Request::SecretUse(input) => {
             space(input.space)?;
             handed(live, input.handle)?;
-            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()));
+            let context = live.asking(context.clone());
+            let using = super::secret::use_secret(input, context.clone(), Some(live.clone()), None);
             context.delegates.carry_through(live, using).await
         }
         Request::Run(input) => {
@@ -648,6 +661,7 @@ async fn page(live: &Live, after: Seq, limit: usize) -> Result<dto::InboxPage> {
         consumed = reference.seq;
     }
     Ok(dto::InboxPage {
+        admission_notice: None,
         messages,
         next_cursor: Some(next.0.to_string()),
     })

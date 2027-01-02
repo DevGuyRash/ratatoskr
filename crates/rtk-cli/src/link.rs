@@ -34,9 +34,62 @@ pub fn parse_expiry(text: &str) -> Option<DurationMs> {
         .map(DurationMs::from_millis)
 }
 
-/// A generated passphrase of 96 bits (§3.9), shown to its owner once.
+/// A generated passphrase of the shipped strength (§3.9), shown to its owner once.
 pub fn generate_passphrase() -> Result<rtk_crypto::Passphrase, SurfaceError> {
-    rtk_crypto::Passphrase::generate(&mut rand_core::OsRng, 96).map_err(|_| SurfaceError::Malformed)
+    passphrase_of(rtk_types::defaults::PASSPHRASE_ENTROPY_BITS)
+}
+
+fn passphrase_of(bits: u32) -> Result<rtk_crypto::Passphrase, SurfaceError> {
+    rtk_crypto::Passphrase::generate(&mut rand_core::OsRng, bits)
+        .map_err(|_| SurfaceError::Malformed)
+}
+
+/// The strength that this deployment's configuration states for a generated passphrase (§3.9).
+/// A caller that may not read the configuration gets the most that one can state.
+async fn passphrase_bits(client: &SurfaceClient, timeout: Duration) -> u32 {
+    let stated = async {
+        let spec = rtk_api::OperationId::ConfigGet.spec();
+        let body = client.call(spec, b"{}", timeout).await.ok()?;
+        let value: Value = serde_json::from_slice(&body).ok()?;
+        let toml = value["reply"]["result"]["toml"].as_str()?;
+        let config = rtkd_core::config::DaemonConfig::from_toml(toml).ok()?;
+        Some(config.security_bounds().ok()?.passphrase_entropy())
+    };
+    stated
+        .await
+        .unwrap_or(rtk_types::defaults::PASSPHRASE_ENTROPY_CEILING)
+}
+
+/// Before anything is sent: replaces a passphrase generated for this call by one as strong as the
+/// deployment asks for.
+pub(crate) async fn strengthen(
+    client: &SurfaceClient,
+    invocation: &mut crate::Invocation,
+    timeout: Duration,
+) -> Result<(), SurfaceError> {
+    let Some(shipped) = &invocation.passphrase else {
+        return Ok(());
+    };
+    let bits = passphrase_bits(client, timeout).await;
+    if bits == rtk_types::defaults::PASSPHRASE_ENTROPY_BITS {
+        return Ok(());
+    }
+    let stronger = passphrase_of(bits)?;
+    let staged = invocation
+        .uploads
+        .iter_mut()
+        .find_map(|upload| match &mut upload.source {
+            crate::transfer::Source::Bytes(bytes)
+                if bytes.as_slice() == shipped.expose_secret().as_bytes() =>
+            {
+                Some(bytes)
+            }
+            _ => None,
+        })
+        .ok_or(SurfaceError::Malformed)?;
+    *staged = Zeroizing::new(stronger.expose_secret().as_bytes().to_vec());
+    invocation.passphrase = Some(stronger);
+    Ok(())
 }
 
 /// Replace the private handoff in a completed link or paste reply with the shareable URL.

@@ -490,6 +490,11 @@ pub fn guest_rights() -> BTreeSet<Right> {
     [Right::literal("send")].into_iter().collect()
 }
 
+/// The rights a space may let messages from linked platform accounts carry above the guest ceiling
+/// (§17.6). Nothing else such a message could ask for is a right it can carry: operations from a
+/// platform are always confirmed.
+pub const LINKED_CEILING: [&str; 1] = ["wake:normal"];
+
 /// Whether a guest whose join link names `threads` may send a message of `kind` in `thread`
 /// (§13.5): text in a named thread, and what a member's endpoint says for itself (its controls,
 /// receipts and checkpoints), each of which is judged where it applies. Every other kind needs a

@@ -159,7 +159,7 @@ async fn journey() {
     parties::confer(&b, &b, delivery, &["secret:use"]).await;
 
     let to = b.member.principal;
-    let mut metadata = parties::credential(source, value.value().len(), &[(to, 8)], &[to]);
+    let mut metadata = parties::credential(source, value.value().len(), &[(to, 1)], &[to]);
     metadata["policy"]["contained_uses"] = json!([]);
     metadata["policy"]["bound_uses"] = json!([{
         "adapter": "github-actions", "operation": "cancel_run", "charged": false, "twin": null,
@@ -185,6 +185,20 @@ async fn journey() {
         matches!(standing, SecretStanding::Stands { .. })
     })
     .await;
+
+    let panel = c
+        .daemon
+        .call::<ops::SecurityAnswer>(&SecurityQuestion::Secret { handle })
+        .await;
+    let Reply::Completed { result } = panel.reply else {
+        panic!("missing carrier answer")
+    };
+    assert!(
+        matches!(result.answer(), rtk_labels::TypedAnswer::CarriedSecret { handle: held, mode, .. }
+        if *held == handle && mode == "S1")
+    );
+    assert!(result.text().contains("cannot open"));
+    assert!(!result.not_established().is_empty());
 
     // ---- A space that keeps messages longer than the gift lasts takes none (§8.4) ----
     let strict = parties::team(&world, &b, &[&c]).await;
@@ -264,7 +278,7 @@ async fn journey() {
     assert_eq!(b.remaining(handle).await, None);
     a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
     eventually("custody once the giver is back", || async {
-        b.remaining(handle).await == Some(8)
+        b.remaining(handle).await == Some(1)
     })
     .await;
 
@@ -296,6 +310,71 @@ async fn journey() {
         args: json!({"parameters": {"owner": "acme", "repo": "widgets", "run_id": 42}}),
         deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
     };
+    let preview = async |call: &SecretUseRequest| {
+        let reply = b
+            .daemon
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::SecretUse(call.clone()),
+                cached_only: true,
+            })
+            .await
+            .reply;
+        let Reply::Completed { result } = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(result.secrets.len(), 1);
+        result.secrets[0].outcome.clone()
+    };
+    // A read-only observer sees every committed change to this database,
+    // including writes to unrelated tables and writes still in the WAL.
+    let observer = rusqlite::Connection::open_with_flags(
+        homes[1].path().join("custodian.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let version = |db: &rusqlite::Connection| {
+        db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = custody.explain(handle).await.unwrap();
+    let original = version(&observer);
+    for _ in 0..100 {
+        assert_eq!(preview(&request).await, None);
+    }
+    assert_eq!(
+        version(&observer),
+        original,
+        "preflight changed the custodian store"
+    );
+    assert_eq!(b.remaining(handle).await, Some(1));
+    let after = custody.explain(handle).await.unwrap();
+    assert_eq!(after.ledger, before.ledger);
+    assert_eq!(after.remaining_bits, before.remaining_bits);
+    // A refusal belongs to the receiving space even when the gift names an alias.
+    let invalid = SecretUseRequest {
+        request: RequestId::from_bytes([3; 16]),
+        use_name: "not-granted".into(),
+        ..request.clone()
+    };
+    let refused = b.daemon.call::<ops::SecretUse>(&invalid).await.reply;
+    assert!(matches!(
+        refused,
+        Reply::Reported {
+            outcome: Outcome::SecretUseDenied { .. },
+            ..
+        }
+    ));
+    let recorded = custody.explain(handle).await.unwrap();
+    assert!(recorded.ledger.iter().any(|entry| {
+        let row = &entry.statement;
+        row.seq > after.ledger.last().map_or(0, |e| e.statement.seq)
+            && matches!(row.outcome, Some(Outcome::SecretUseDenied { .. }))
+            && row
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope.space == delivery)
+    }));
+    assert_eq!(b.remaining(handle).await, Some(1));
     let used = b.daemon.call::<ops::SecretUse>(&request).await.reply;
     assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
     tokio::time::timeout(sdk::WAIT, server)
@@ -303,6 +382,12 @@ async fn journey() {
         .unwrap()
         .unwrap();
     assert!(!custody.explain(handle).await.unwrap().burned);
+    assert_eq!(b.remaining(handle).await, Some(0));
+    let next = SecretUseRequest {
+        request: RequestId::from_bytes([2; 16]),
+        ..request
+    };
+    assert_eq!(preview(&next).await, Some(Outcome::SecretBudgetExhausted));
 
     // ---- A carrier that lost its right still brings the burn, which deletes the envelope ----
     unshare(&a, &c, source).await;

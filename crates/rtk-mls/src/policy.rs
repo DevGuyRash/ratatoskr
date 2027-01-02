@@ -60,6 +60,9 @@ impl MembershipLock {
 /// are visible staged policy changes that the caller must authorize before merging.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupPolicy {
+    /// §4.6 step 4. Replace an existing leaf only with the same verified device.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
     pub profile: Profile,
     pub required: BTreeSet<CapabilityId>,
     /// §23.2: every member must prove these capabilities for its running build.
@@ -75,6 +78,7 @@ pub struct GroupPolicy {
 impl Default for GroupPolicy {
     fn default() -> Self {
         Self {
+            external_rejoin: false,
             profile: Profile::Standard,
             required: BTreeSet::new(),
             required_proven: BTreeSet::new(),
@@ -99,7 +103,7 @@ impl GroupPolicy {
         )?)
     }
     pub(crate) fn check(&self, supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {
-        self.profile.ciphersuite()?;
+        crate::suite_of(self.profile)?;
         check_mandatory(supported)?;
         if self.required.len() > 256 || self.witness_keys.len() > 256 {
             return Err(Error::Malformed);
@@ -178,7 +182,8 @@ impl GroupPolicy {
             .any(|id| id.as_str() == rtk_types::capabilities::SPACE_TRANSPARENT)
     }
     pub(crate) fn transition(&self, next: &Self) -> Result<(), Error> {
-        if self.profile != next.profile
+        if self.external_rejoin != next.external_rejoin
+            || self.profile != next.profile
             || self.membership != next.membership
             || self.is_transparent() != next.is_transparent()
             || !self.required.is_subset(&next.required)
@@ -215,21 +220,25 @@ pub(crate) fn check_leaf(leaf: &LeafNode, required: &BTreeSet<CapabilityId>) -> 
     if !leaf.capabilities().extensions().contains(&EXTENSION_TYPE) {
         return Err(Error::PolicyChanged);
     }
+    let supported = leaf_supports(leaf)?;
+    check_mandatory(&supported)?;
+    rtk_proto::check_requirements(&supported, required)?;
+    Ok(())
+}
+/// What the device of `leaf` says its build supports.
+pub(crate) fn leaf_supports(leaf: &LeafNode) -> Result<BTreeSet<CapabilityId>, Error> {
     let ext = leaf
         .extensions()
         .unknown(REQUIREMENTS_EXTENSION)
         .ok_or(Error::PolicyChanged)?;
-    let supported: BTreeSet<CapabilityId> = rtk_codec::from_slice_with_limits(
+    Ok(rtk_codec::from_slice_with_limits(
         &ext.0,
         rtk_codec::Limits {
             max_size: 64 * 1024,
             max_depth: 8,
             max_seq_len: 256,
         },
-    )?;
-    check_mandatory(&supported)?;
-    rtk_proto::check_requirements(&supported, required)?;
-    Ok(())
+    )?)
 }
 
 fn check_mandatory(supported: &BTreeSet<CapabilityId>) -> Result<(), Error> {

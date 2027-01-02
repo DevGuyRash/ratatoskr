@@ -9,6 +9,7 @@
 //! that asked for the ticket, and from the enrolling side back to the issuing device.
 
 use rtk_crypto::{X25519Public, X25519Secret};
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     EnrollmentAuthentication, EnrollmentMode, EnrollmentProof, EnrollmentTicket,
     EnrollmentTicketId, EnrollmentToken, FirstDeviceCeremony, LinkApproval, RecoverySignerBinding,
@@ -324,7 +325,8 @@ impl Endpoint {
             let mut lifetime = rtk_types::defaults::TICKET_LIFETIME;
             if applied != Some(true) {
                 lifetime = DurationMs::from_millis(
-                    rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+                    ctx.bounds()?
+                        .controller_objection_window()
                         .as_millis()
                         .saturating_add(lifetime.as_millis()),
                 );
@@ -492,7 +494,7 @@ fn reserved_for(
 
 /// Issue a ticket for a new principal of this endpoint's org, its bearer token sealed to
 /// `recipient`.
-fn issue(
+pub(crate) fn issue(
     ctx: &mut Ctx<'_>,
     recipient: X25519Public,
     principal_kind: PrincipalKind,
@@ -652,6 +654,12 @@ pub(crate) fn enrollable(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    // An expelled member brings in nobody with a ticket it got before.
+    if let TicketIssuer::Principal(parent) = ticket.issuer
+        && crate::departure::expelled(ctx.tx, &ctx.inner.trust, ctx.now, parent)?
+    {
+        return Err(not_usable());
+    }
     let key = claim_key(ctx)?;
     let token = rtk_crypto::hpke_open(
         &key,
@@ -666,7 +674,7 @@ pub(crate) fn enrollable(
         &token,
         presentation,
         rendering.as_deref(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
         at,
     )?;
     let principal = ticket.principal.ok_or_else(not_usable)?;
@@ -915,9 +923,24 @@ impl Endpoint {
                 None
             };
             let nonce = reserved.unwrap_or_else(|| opening(&ticket));
+            let added = match &reissue {
+                // Whose agent it is outlasts the loss of its keys.
+                Some((previous, _)) => crate::facts::load(ctx.tx, *previous)?
+                    .map(|facts| facts.credential.statement)
+                    .map(|held| crate::AddedAgent {
+                        agent_of: held.agent_of,
+                        may_add_agents: held.may_add_agents,
+                    })
+                    .unwrap_or_default(),
+                None => crate::parent_ticket::added(ctx, ticket.id)?,
+            };
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    agent_of: added.agent_of,
+                    may_add_agents: added.may_add_agents,
+                    recovery_receipts: Vec::new(),
+                    external_roles: Vec::new(),
                     enrollment_passkey: presentation
                         .authentication
                         .as_ref()
@@ -934,6 +957,10 @@ impl Endpoint {
                     org: identity.credential.statement.org,
                     handle: None,
                     controller_set: Some(presentation.controllers.clone()),
+                    objection_windows: rtk_proto::ObjectionWindows::issued(
+                        ctx.bounds()?.controller_objection_window(),
+                        ctx.now,
+                    ),
                     issued_at: ctx.now,
                     expiry: ctx
                         .now
@@ -958,6 +985,8 @@ impl Endpoint {
                 rotations: Vec::new(),
             };
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+            let from = reissue.as_ref().map(|(previous, _)| *previous);
+            crate::probation::inherit(ctx, principal, from.or(added.agent_of), &authority)?;
             let approval = LinkApproval {
                 certificate: presentation.certificate.clone(),
                 certificate_signer: enrolled.device_key,
@@ -971,7 +1000,14 @@ impl Endpoint {
             ctx.tx.put(kind::ENROLLMENT_TICKET, &id.0, &ticket)?;
             ctx.tx
                 .put(kind::TICKET_REDEEMED, &id.0, &(digest, approval.clone()))?;
-            tracing::info!(target: "rtk_sdk", %principal, "enrollment ticket redeemed");
+            note!(
+                Info,
+                Step::Enrollment,
+                "enrollment ticket redeemed",
+                principal,
+                device = presentation.certificate.statement.device,
+                reissue = reissue.is_some()
+            );
             Ok(approval)
         })
         .await

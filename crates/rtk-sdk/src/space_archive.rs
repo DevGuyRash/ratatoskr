@@ -403,6 +403,15 @@ pub(crate) fn sequenced(
     tx.put(LOG, &seq_key(space, seq), &(sender, position))
 }
 
+/// The sender and chain position noted by the sequenced delivery.
+pub(crate) fn sender_position(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+) -> Result<Option<(DeviceId, u64)>> {
+    tx.get(LOG, &seq_key(space, seq))
+}
+
 /// This device joins `space`, or returns to it, where the senders' chains stand at `heads`: what
 /// lies between them and the heads it knew is owed to it. Called before it takes the new heads.
 pub(crate) fn joined(
@@ -527,6 +536,98 @@ fn each_entry(
     }
 }
 
+/// What an entry holds, unless its time is over or it was taken out of the archive.
+fn open(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    archive: ArchiveId,
+    epoch: &AeadKey,
+    entry: &ArchivedCiphertext,
+) -> Result<Option<ArchivedMessage>> {
+    let message = entry.annotation.statement.message_ref();
+    let header = &entry.header.statement;
+    if entry.expires <= ctx.now
+        || tightened(record, message.seq, header)
+        || crate::facts::withdrawn(ctx, record.space, message.seq)?
+    {
+        return Ok(None);
+    }
+    let bytes = archive::entry_bytes(archive, epoch, entry)?;
+    let body = crate::store::stored_body(&bytes)?;
+    Ok(Some(ArchivedMessage {
+        message,
+        sender: crate::facts::sender(ctx.tx, &entry.header)?
+            .ok_or_else(|| crate::store::missing("archived author"))?,
+        on_behalf_of: crate::delegate::writer(ctx, header)?,
+        thread: header.thread,
+        kind: header.kind.clone(),
+        at: entry.annotation.statement.delivered_at,
+        host_readable: crate::transparent::travels(record, &header.kind)?,
+        body: crate::SealedBodyView::of(&body, None, None),
+    }))
+}
+
+/// This device's archive of the space with the key that opens it, where this person may read it.
+fn readable(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Option<(ArchiveId, AeadKey)>> {
+    let archive = archive_id(record.space)?;
+    if policy(record).is_none()
+        || !record.policy.holds_at(ctx.principal()?, "read", ctx.now)
+        || epoch_number(ctx, archive)?.is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((archive, archive::epoch_key(ctx.tx, archive)?)))
+}
+
+/// The archived message at `seq`, if this person can read it here.
+pub(crate) fn held(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    seq: Seq,
+) -> Result<Option<ArchivedMessage>> {
+    let Some((archive, epoch)) = readable(ctx, record)? else {
+        return Ok(None);
+    };
+    match ctx
+        .tx
+        .get::<ArchivedCiphertext>(ENTRY, &entry_after(archive, record.space, seq))?
+    {
+        Some(entry) => open(ctx, record, archive, &epoch, &entry),
+        None => Ok(None),
+    }
+}
+
+/// The archived message and its author's archived edits of it, oldest first (§6.10). An edit may
+/// name any earlier version.
+pub(crate) fn versions(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    first: MessageRef,
+    author: PrincipalId,
+) -> Result<Vec<MessageRef>> {
+    let mut versions = vec![first];
+    let Some((archive, epoch)) = readable(ctx, record)? else {
+        return Ok(versions);
+    };
+    let from = entry_after(archive, record.space, first.seq);
+    each_entry(ctx, archive, Some(from), |ctx, _, entry| {
+        let header = &entry.header.statement;
+        if header.kind == Kind::Text
+            && crate::facts::sender(ctx.tx, &entry.header)? == Some(author)
+            && let Some(edit) = open(ctx, record, archive, &epoch, &entry)?
+            && let Payload::Text(rtk_proto::TextPayload {
+                supersedes: Some(target),
+                ..
+            }) = &edit.body.payload
+            && versions.contains(target)
+        {
+            versions.push(edit.message);
+        }
+        Ok(true)
+    })?;
+    Ok(versions)
+}
+
 /// The key just before an entry at `after`, for a walk that starts behind it.
 fn entry_after(archive: ArchiveId, space: SpaceId, after: Seq) -> Vec<u8> {
     [archive.0.to_vec(), seq_key(space, after)].concat()
@@ -541,6 +642,12 @@ fn state(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<State> {
         rotated: ctx.now,
         disclosed: false,
     }))
+}
+
+/// Whether a confirmed retrospective time limit covers this message (§8.3). It takes the message
+/// out of every archive at once and keeps it out (§7.9). An ordinary new default never does.
+pub(crate) fn tightened(record: &SpaceRecord, seq: Seq, header: &rtk_proto::PublicHeader) -> bool {
+    rtk_retention::policy::timed_class(&record.policy.tightenings, seq, header) != header.burn_class
 }
 
 /// Archive what the space sequenced since the last pass.
@@ -611,7 +718,14 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         let Ok((bytes, body)) = receive::verdict(receive::held_opened(ctx.tx, &held))? else {
             continue;
         };
-        if !archive::eligible(header, &body, retention) {
+        if tightened(record, reference.seq, header)
+            || !archive::eligible(
+                header,
+                &body,
+                retention,
+                held.annotation.statement.delivered_at,
+            )
+        {
             continue;
         }
         archive::keep(
@@ -773,6 +887,7 @@ fn build_page(
     after: Seq,
     until: Seq,
 ) -> Result<Page> {
+    let record = space::load(ctx.tx, space)?;
     let epoch = match epoch_number(ctx, archive)? {
         Some(_) => Some(archive::epoch_key(ctx.tx, archive)?),
         None => None,
@@ -809,6 +924,7 @@ fn build_page(
         let mut message = None;
         if let Some((epoch, entry)) = entry
             && entry.expires > ctx.now
+            && !tightened(&record, seq, &entry.header.statement)
             && !crate::facts::withdrawn(ctx, space, seq)?
         {
             let body = archive::entry_bytes(archive, epoch, &entry)?.to_vec();
@@ -818,7 +934,7 @@ fn build_page(
             }
             messages += 1;
             size += body.len();
-            if let Some(author) = crate::facts::principal_of(ctx.tx, sender)?
+            if let Some(author) = crate::facts::sender(ctx.tx, &entry.header)?
                 && let std::collections::btree_map::Entry::Vacant(slot) = authors.entry(author)
                 && let Some(mut facts) = crate::facts::load(ctx.tx, author)?
             {
@@ -872,7 +988,7 @@ fn control<T: Serialize>(
     crate::outbox::queue(ctx, compose).map(|_| ())
 }
 
-/// The custodian devices that still have to answer this one: those that were there, and again one
+/// The custodian devices, by place, that still have to answer this one: those that were there, and again one
 /// that answered while it waited for another that has left since without answering here.
 fn unanswered(
     ctx: &mut Ctx<'_>,
@@ -882,12 +998,14 @@ fn unanswered(
     let Some(mut fetch) = ctx.tx.get::<Fetch>(FETCH, record.space.as_bytes())? else {
         return Ok(Vec::new()); // It was here from the start.
     };
-    let me = ctx.inner.device;
-    let mut there: Vec<(DeviceId, PrincipalId)> = space::roster(ctx, record.space)?
-        .into_iter()
-        .filter(|member| member.device != me && custodians.contains(&member.principal))
-        .map(|member| (member.device, member.principal))
-        .collect();
+    let me = crate::chain::own_slot(ctx, record.space)?;
+    let roster = space::roster(ctx, record.space)?;
+    let mut there: Vec<(DeviceId, PrincipalId)> =
+        crate::chain::placed(ctx.tx, record.space, &roster)?
+            .into_iter()
+            .filter(|member| member.device != me && custodians.contains(&member.principal))
+            .map(|member| (member.device, member.principal))
+            .collect();
     there.sort_unstable();
     if fetch.declared != custodians && record.state == SpaceState::Active {
         fetch.declared = custodians.to_vec();
@@ -996,13 +1114,13 @@ pub(crate) fn receive_request(
 ) -> Result<()> {
     let ask: ArchiveRequest = rtk_codec::from_slice(bytes)?;
     let me = ctx.principal()?;
-    if ask.custodian != ctx.inner.device
+    if ask.custodian != crate::chain::own_slot(ctx, record.space)?
         || !policy(record).is_some_and(|(custodians, _)| custodians.contains(&me))
     {
         return Ok(());
     }
     // One open request per device: a repeated one replaces it.
-    let key = [record.space.as_bytes().as_slice(), device.as_bytes()].concat();
+    let key = crate::chain::member_key(ctx.tx, record.space, principal, device)?;
     ctx.tx.put(
         ASKED,
         &key,
@@ -1023,6 +1141,10 @@ pub(crate) fn receive_page(
     bytes: &[u8],
 ) -> Result<()> {
     let space = record.space;
+    let sender = (
+        crate::chain::slot(ctx.tx, space, sender.1, sender.0)?,
+        sender.1,
+    );
     let control: PageControl = rtk_codec::from_slice(bytes)?;
     let (Some(mut fetch), Some((_, retention))) = (
         ctx.tx.get::<Fetch>(FETCH, space.as_bytes())?,
@@ -1082,8 +1204,13 @@ pub(crate) fn receive_page(
             }
             continue;
         };
-        let named = message.header.statement.sender_device == item.sender
-            && message.annotation.statement.seq == item.seq;
+        let device = message.header.statement.sender_device;
+        let author = crate::facts::sender(ctx.tx, &message.header)?;
+        let named = message.annotation.statement.seq == item.seq
+            && match author {
+                Some(author) => crate::chain::slot(ctx.tx, space, author, device)? == item.sender,
+                None => device == item.sender,
+            };
         match verdict(if named {
             import(ctx, record, retention, &epoch, message)
         } else {
@@ -1110,6 +1237,7 @@ pub(crate) fn receive_page(
             // Asked again, it no longer waits for whoever had left by then, whatever it says: so
             // each departure costs each custodian one more answer at most.
             let here = space::roster(ctx, space)?;
+            let here = crate::chain::placed(ctx.tx, space, &here)?;
             let before = fetch.answered.remove(&sender.0).unwrap_or_default();
             let mut waited = page.waiting;
             waited.retain(|device| {
@@ -1162,12 +1290,14 @@ fn import(
             header,
             &SealedBody::from_plaintext(&message.body)?,
             retention,
+            message.annotation.statement.delivered_at,
         )
     {
         return Err(Outcome::PolicyDenied.into());
     }
     let at = archive::entry_key(archive, source);
     if expires <= ctx.now
+        || tightened(record, source.seq, header)
         || ctx.tx.exists(ENTRY, &at)?
         || ctx.tx.exists(ERASED, &at)?
         || crate::facts::withdrawn(ctx, source.space, source.seq)?
@@ -1223,7 +1353,7 @@ impl Endpoint {
         for space in archived {
             for step in [Step::Archive, Step::Sweep, Step::Answer, Step::Fetch] {
                 let result = self
-                    .run(move |ctx| {
+                    .run_disclosing(move |ctx| {
                         let record = space::load(ctx.tx, space)?;
                         let held = policy(&record);
                         if matches!(step, Step::Sweep) {
@@ -1323,27 +1453,21 @@ impl Endpoint {
                 if messages.len() == limit {
                     return Ok(false);
                 }
-                let message = entry.annotation.statement.message_ref();
-                if entry.expires <= ctx.now || crate::facts::withdrawn(ctx, space, message.seq)? {
-                    return Ok(true);
-                }
-                let header = &entry.header.statement;
-                let bytes = archive::entry_bytes(archive, &epoch, &entry)?;
-                let body = crate::store::stored_body(&bytes)?;
-                messages.push(ArchivedMessage {
-                    message,
-                    sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
-                        .ok_or_else(|| crate::store::missing("archived author"))?,
-                    on_behalf_of: crate::delegate::writer(ctx, header)?,
-                    thread: header.thread,
-                    kind: header.kind.clone(),
-                    at: entry.annotation.statement.delivered_at,
-                    host_readable: crate::transparent::travels(&record, &header.kind)?,
-                    body: crate::SealedBodyView::of(&body, None, None),
-                });
+                messages.extend(open(ctx, &record, archive, &epoch, &entry)?);
                 Ok(true)
             })?;
             Ok(messages)
+        })
+        .await
+    }
+
+    /// One archived message, as [`Self::archived_messages`] shows it.
+    pub async fn archived_message(&self, message: MessageRef) -> Result<ArchivedMessage> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, message.space)?;
+            held(ctx, &record, message.seq)?
+                .filter(|held| held.message == message)
+                .ok_or_else(|| Outcome::NotFound.into())
         })
         .await
     }

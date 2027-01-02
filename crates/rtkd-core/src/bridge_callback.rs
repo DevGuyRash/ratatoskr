@@ -1,5 +1,6 @@
 //! The endpoint a platform calls (PRD §17.3 I-1, §17.6, §25 E3): GitHub, an SMS provider and the
-//! Bot Framework offer no connection the bridge could open itself. TLS ends in the bridge process,
+//! Bot Framework offer no connection the bridge could open itself, and an operator whose network
+//! allows none to Slack or Discord has them call here too (§25 E4). TLS ends in the bridge process,
 //! on a name the operator controls, and each delivery is authenticated there before it is stored.
 use crate::{
     Error, Result,
@@ -17,22 +18,23 @@ use axum::{
 };
 use rtk_bridges::{
     Platform,
-    callback::{Answer, GithubSecret, Receiver},
+    callback::{Answer, Receiver, SignatureSecret},
     transport::{CustodianPlatform, Gate},
 };
+use rtk_custodian::adapter::platform::PROPOSED;
 use rtk_types::{HasOutcome, Outcome};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type Transport<G> = CustodianPlatform<Arc<SecretUse<G>>, Arc<G>>;
-/// GitHub's secret is judged by the custodian; the other schemes need no shared secret.
+/// GitHub's and Slack's secrets are judged by the custodian; the other schemes need none.
 pub(crate) type Taking<G> = Receiver<Arc<Transport<G>>, Arc<SecretUse<G>>, Arc<G>, Secrets<G>>;
 
 /// The signing secret this bridge's platform shares with it, where it shares one.
 pub(crate) enum Secrets<G> {
-    Github(GithubSecret<Arc<SecretUse<G>>, Arc<G>>),
-    /// A Standard Webhooks `v1` secret, judged by the `webhook-verify` adapter.
-    Standard(Arc<SecretUse<G>>),
+    Platform(SignatureSecret<Arc<SecretUse<G>>, Arc<G>>),
+    /// The secret of a webhook's sender, judged by the `webhook-verify` adapter.
+    Sender(Arc<SecretUse<G>>),
     None(rtk_webhooks::signing::NoMac),
 }
 impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
@@ -54,46 +56,69 @@ impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
         tag: &[u8],
     ) -> rtk_webhooks::Result<bool> {
         match self {
-            Self::Github(secret) => secret.verify(handle, input, tag).await,
-            Self::Standard(uses) => standard(uses.as_ref(), handle, input, tag).await,
+            Self::Platform(secret) => secret.verify(handle, input, tag).await,
+            Self::Sender(uses) => of_sender(uses.as_ref(), handle, input, tag).await,
             Self::None(none) => none.verify(handle, input, tag).await,
         }
     }
 }
 
-/// The custodian's verdict on one Standard Webhooks `v1` signature (PRD §17.3, §7.11).
-async fn standard(
+/// The operation of `webhook-verify` that judges what `sender` signs. GitHub's is the bridge's own,
+/// which takes its large events.
+pub(crate) fn verdict_of(sender: rtk_webhooks::ingest::Sender) -> Option<&'static str> {
+    use rtk_webhooks::ingest::Sender;
+    match sender {
+        Sender::StandardSymmetric | Sender::Gitlab => Some("verify"),
+        Sender::Sentry | Sender::PagerDuty | Sender::Linear => Some("verify_body"),
+        Sender::Stripe => Some("verify_stripe"),
+        Sender::Github | Sender::Standard | Sender::Telnyx => None,
+    }
+}
+
+/// The custodian's verdict on one signature of a webhook's sender (PRD §17.3, §7.11).
+async fn of_sender(
     uses: &dyn Custody,
     handle: rtk_types::SecretHandleId,
     input: rtk_webhooks::signing::MacInput<'_>,
     tag: &[u8],
 ) -> rtk_webhooks::Result<bool> {
     use rtk_secrets::policy::Parameter;
+    use rtk_webhooks::signing::MacInput;
     let failed = |outcome| rtk_webhooks::Error::new(outcome, "webhook secret verdict");
-    let rtk_webhooks::signing::MacInput::Standard {
-        id,
-        timestamp,
-        body,
-    } = input
-    else {
-        return Err(failed(Outcome::Malformed));
+    let at = |timestamp| {
+        rtk_webhooks::signing::parse_timestamp(timestamp)
+            .map(|at| ("timestamp", Parameter::Integer(at)))
     };
-    let wanted = BoundUse::new(
-        "webhook-verify",
-        "verify",
-        [
-            ("msg_id", Parameter::Text(id.to_owned())),
-            (
-                "timestamp",
-                Parameter::Integer(rtk_webhooks::signing::parse_timestamp(timestamp)?),
-            ),
-            (
-                "signature",
-                Parameter::Text(format!("v1,{}", data_encoding::BASE64.encode(tag))),
-            ),
-        ],
-        body.to_vec(),
-    );
+    let hex = || {
+        (
+            "signature",
+            Parameter::Text(data_encoding::HEXLOWER.encode(tag)),
+        )
+    };
+    let (operation, parameters, body) = match input {
+        MacInput::Standard {
+            id,
+            timestamp,
+            body,
+        } => (
+            "verify",
+            vec![
+                ("msg_id", Parameter::Text(id.to_owned())),
+                at(timestamp)?,
+                (
+                    "signature",
+                    Parameter::Text(format!("v1,{}", data_encoding::BASE64.encode(tag))),
+                ),
+            ],
+            body,
+        ),
+        MacInput::Body { body } => ("verify_body", vec![hex()], body),
+        MacInput::Stripe { timestamp, body } => {
+            ("verify_stripe", vec![at(timestamp)?, hex()], body)
+        }
+        MacInput::Slack { .. } => return Err(failed(Outcome::Malformed)),
+    };
+    let wanted = BoundUse::new("webhook-verify", operation, parameters, body.to_vec());
     match uses.run(handle, wanted, None).await {
         Used::Done(output) => output
             .get("valid")
@@ -135,7 +160,7 @@ impl<G: Gate + 'static> Callback<G> {
         let path = config.path()?;
         let tls = Arc::new(RwLock::new(config.listener.tls()?));
         let receiver = Arc::new(RwLock::new(None));
-        let listener = tokio::net::TcpListener::bind(config.listener.listen).await?;
+        let listener = rtk_ipc::listen(config.listener.listen).await?;
         let router = Router::new()
             .route(&path, post(deliver::<G>))
             .route(
@@ -282,10 +307,20 @@ async fn deliver<G: Gate + 'static>(
         .receive(&headers, zeroize::Zeroizing::new(body.to_vec()))
         .await;
     match &answer {
-        Answer::Accepted | Answer::Proposed => shared.callers.found(caller, true),
+        Answer::Accepted | Answer::Proposed | Answer::Reply(_) => {
+            shared.callers.found(caller, true)
+        }
         Answer::Refused(Outcome::SignatureInvalid) => shared.callers.found(caller, false),
         _ => {}
     }
+    let json = |value: serde_json::Value| {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            value.to_string(),
+        )
+            .into_response()
+    };
     match answer {
         // Twilio reads the answer as instructions; an empty document gives none.
         Answer::Accepted if shared.platform == Platform::Sms => (
@@ -295,18 +330,20 @@ async fn deliver<G: Gate + 'static>(
         )
             .into_response(),
         Answer::Accepted => StatusCode::OK.into_response(),
+        Answer::Reply(words) => json(words),
+        // A message that only its sender sees.
+        Answer::Proposed if shared.platform == Platform::Slack => {
+            json(serde_json::json!({"response_type": "ephemeral", "text": PROPOSED}))
+        }
+        Answer::Proposed if shared.platform == Platform::Discord => {
+            json(serde_json::json!({"type": 4, "data": {"content": PROPOSED, "flags": 64}}))
+        }
         // The Bot Framework's answer to a card's button: a message its client shows the sender.
-        Answer::Proposed => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
+        Answer::Proposed => json(serde_json::json!({
                 "statusCode": 200,
                 "type": "application/vnd.microsoft.activity.message",
                 "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.",
-            })
-            .to_string(),
-        )
-            .into_response(),
+        })),
         Answer::Refused(outcome) => {
             tracing::info!(%outcome, "platform delivery refused");
             match outcome {

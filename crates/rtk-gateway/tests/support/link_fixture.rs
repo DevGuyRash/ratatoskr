@@ -52,7 +52,7 @@ pub async fn create<P: PrimaryStore, J: JournalStore>(
         .unwrap()
         .revocation_ids(root)
         .unwrap();
-    let plan = prepare(
+    let draft = resolve(
         CreateSpec {
             id: LinkId::from_bytes([n; 16]),
             creator: principal,
@@ -99,14 +99,17 @@ pub async fn create<P: PrimaryStore, J: JournalStore>(
             ceiling_at: None,
             locked: false,
             gateway_accepted: true,
-            approval_required: false,
             approved_scope: None,
             confirmed_scope: None,
         },
         now,
         &rtk_policy::OperationRegistry::core(),
+        &Default::default(),
     )
     .unwrap();
+    let confirmation = draft.declaration().confirmation_scope().unwrap();
+    let scope = draft.declaration().scope.digest().unwrap();
+    let plan = draft.authorize(Some(confirmation), Some(scope)).unwrap();
     let key = rtk_crypto::EffectKey::generate(&mut rtk_crypto::OsRng);
     let request = RequestId::from_bytes([n; 16]);
     let event = plan

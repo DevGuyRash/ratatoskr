@@ -1,8 +1,8 @@
 //! Signed member declarations, sequenced growth holds, and standing paths (PRD §7.5, §3.5).
 use crate::{Compose, Endpoint, OutboxId, Result, SdkError, endpoint::Ctx};
 use rtk_labels::inventory::{
-    DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation, Placement,
-    SequencedDeclaration,
+    Destination, DestinationId, DestinationKind, EgressDeclaration, OrgEgressAttestation,
+    OrgEvidence, Placement, SequencedDeclaration,
 };
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, HasOutcome, Outcome, Seq, SpaceId};
@@ -26,6 +26,9 @@ pub struct EgressGrowth {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandingPath {
+    /// A shortener receives click metadata. Keep it separate from plaintext destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortener: Option<String>,
     pub id: rtk_labels::ledger::ExportedObjectId,
     pub destination: Option<rtk_labels::inventory::Destination>,
     /// Always `None`, and ignored: a join link is part of the space's state
@@ -33,14 +36,13 @@ pub struct StandingPath {
     pub join: Option<rtk_labels::labels::JoinPath>,
     pub expires: rtk_types::Timestamp,
     pub revoked: bool,
+    pub shortened: bool,
     pub description: String,
 }
-/// Local diagnostic recipients are visible before the member signs (§7.5).
-pub(crate) fn with_diagnostics(
-    mut d: EgressDeclaration,
-    attested: bool,
-) -> Result<EgressDeclaration> {
-    use rtk_labels::inventory::Destination;
+/// What is true of every device that runs this program, whatever its caller wrote (§7.5): it hands
+/// notices to the machine's log, and its database holds the messages it opened, readable to
+/// whoever can read that file.
+pub(crate) fn with_diagnostics(mut d: EgressDeclaration) -> Result<EgressDeclaration> {
     let mut recipient = Destination {
         id: DestinationId([0; 16]),
         name: rtk_env::log::NOTICE.into(),
@@ -51,20 +53,35 @@ pub(crate) fn with_diagnostics(
     let declared = d.destinations.iter().any(|v| {
         v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
     });
-    // The organization signed the exact declaration, including persistence.
-    if attested && (!declared || (rtk_env::log::DEVELOPMENT && !d.persists_plaintext_to_disk)) {
-        return Err(Outcome::PolicyDenied.into());
-    }
     if !declared {
         d.destinations.push(recipient);
     }
-    d.persists_plaintext_to_disk |= rtk_env::log::DEVELOPMENT;
+    d.persists_plaintext_to_disk = true;
     Ok(d)
 }
 
 fn error(e: rtk_labels::Error) -> SdkError {
     e.outcome().into()
 }
+pub(crate) fn authorize(ctx: &Ctx<'_>, space: SpaceId, destination: DestinationId) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    crate::space::require_sendable(&record)?;
+    crate::facts::require_fresh_in(ctx, space)?;
+    let own = (ctx.principal()?, ctx.inner.device);
+    let declaration = declarations(ctx, space)?
+        .into_iter()
+        .find(|d| (d.declaration().member, d.declaration().device) == own)
+        .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+    declaration
+        .authorize_destination(
+            destination,
+            record.policy.generation,
+            ctx.now,
+            record.policy.labels.approved_destinations.as_ref(),
+        )
+        .map_err(error)
+}
+
 pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<SequencedDeclaration>> {
     let mut result = Vec::new();
     for (_, (seq, signed)) in ctx
@@ -81,39 +98,50 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             continue;
         };
         let key = device.certificate.statement.device_key;
-        // Assurance is recomputed from authenticated org posture, never from a stored label.
+        // Assurance is recomputed from what is known now, never from a stored label. The org vouches
+        // for the policy and for what is declared under it. Whether the device's agents are confined
+        // changes from one minute to the next, and only the device can say so (§7.5, §12.6).
         let org = member.credential.statement.org;
-        // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
-        // its own class does not establish one.
-        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
-            &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, d.member, d.device)?,
         )?;
-        let org_key = crate::trust::root(ctx, org)?.key();
-        let local = attestation
+        let class = match attestation {
+            Some(_) => crate::posture::enforced(ctx, d.member, d.device)?
+                .map(|posture| posture.declaration.enforcement),
+            None => None,
+        };
+        // Without a pinned root of the member's org nothing it signed counts here.
+        let org_key = match attestation {
+            Some(_) => crate::receive::verdict(crate::trust::root(ctx, org))?
+                .ok()
+                .map(|root| root.key()),
+            None => None,
+        };
+        let evidence = attestation
             .as_ref()
-            .zip(posture.as_ref())
-            .filter(|(_, p)| p.declaration.enforcement == rtk_types::EnforcementClass::X2)
-            .map(|(a, p)| {
-                (
-                    a,
-                    &org_key,
-                    p.declaration.enforcement,
-                    a.statement.org_managed_policy,
-                    &org,
-                )
+            .zip(org_key.as_ref())
+            .map(|(attestation, key)| OrgEvidence {
+                attestation,
+                org,
+                key,
+                class,
+                now: ctx.now,
             });
         // Cache only verified statements, keyed by every authenticated assurance input.
-        // Posture expiration changes `local`, so cached assurance cannot outlive its evidence.
         let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(
             seq,
             &signed,
             &key,
-            &attestation,
-            local
-                .as_ref()
-                .map(|(_, _, class, managed, org)| (*class, *managed, **org)),
+            evidence.as_ref().map(|e| {
+                (
+                    e.attestation,
+                    e.org,
+                    e.key,
+                    e.class,
+                    e.attestation.statement.expires <= e.now,
+                )
+            }),
         ))?);
         let cache_key = (space, d.device);
         let cached = ctx
@@ -129,7 +157,7 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
             None => {
                 tracing::trace!(target: "rtk_sdk::egress::verify", "verify declaration");
                 let value =
-                    SequencedDeclaration::verify(signed, &key, seq, local).map_err(error)?;
+                    SequencedDeclaration::verify(signed, &key, seq, evidence).map_err(error)?;
                 let mut cache = ctx
                     .inner
                     .verified_egress
@@ -149,13 +177,13 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
 pub(crate) fn last_issue(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    (member, device): (rtk_types::PrincipalId, DeviceId),
 ) -> Result<Option<rtk_types::Timestamp>> {
     Ok(ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>(
             "egress-sequenced",
-            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, member, device)?,
         )?
         .map(|(_, old)| old.statement.issued_at))
 }
@@ -179,7 +207,7 @@ pub(crate) fn check_publication(
     if let Some(approved) = &record.policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if last_issue(ctx, space, d.device)?.is_some_and(|old| old > d.issued_at) {
+    if last_issue(ctx, space, (d.member, d.device))?.is_some_and(|old| old > d.issued_at) {
         return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
@@ -198,7 +226,7 @@ pub(crate) fn applied(
     declaration: &Signed<EgressDeclaration>,
 ) -> Result<()> {
     let d = &declaration.statement;
-    let key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    let key = crate::chain::member_key(ctx.tx, space, d.member, d.device)?;
     let old = ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
@@ -216,10 +244,42 @@ pub(crate) fn applied(
             .map(|dest| (dest.id, dest.clone()))
             .collect(),
     };
-    if d.device != ctx.inner.device && (!event.added.is_empty() || !event.paths.is_empty()) {
+    if (d.device != ctx.inner.device || d.member != ctx.principal()?)
+        && (!event.added.is_empty() || !event.paths.is_empty())
+    {
         record_growth(ctx, space, event)?;
     }
     Ok(())
+}
+
+/// Whether `member` ever declared the sink of their egress webhook `registration` in `space`, which
+/// they do once it is registered. A removal takes the declaration back and does not undo this.
+pub(crate) fn webhook_declared(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: rtk_types::PrincipalId,
+    registration: rtk_types::RegistrationId,
+) -> Result<bool> {
+    let named = format!("webhook {registration} (");
+    let is_it = |dest: &Destination| {
+        dest.kind == DestinationKind::EgressWebhook && dest.name.starts_with(&named)
+    };
+    let grown: Vec<(Vec<u8>, EgressGrowth)> = ctx
+        .tx
+        .scan("egress-growth-notification", space.as_bytes())?;
+    if grown
+        .iter()
+        .any(|(_, event)| event.member == member && event.added.values().any(is_it))
+    {
+        return Ok(true);
+    }
+    // Whoever joined later was handed the declarations and not how they grew.
+    let declared = ctx
+        .tx
+        .scan::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", space.as_bytes())?;
+    Ok(declared.iter().any(|(_, (_, held))| {
+        held.statement.member == member && held.statement.destinations.iter().any(is_it)
+    }))
 }
 
 fn offer(a: &crate::BridgeAttachment) -> String {
@@ -311,41 +371,116 @@ impl EgressGrowth {
 
 /// Re-evaluate the active declarations so a withdrawal or an operator policy change
 /// takes effect even for drafts already waiting in the outbox.
-pub(crate) fn agent_allows(ctx: &mut Ctx<'_>, record: &crate::space::SpaceRecord) -> Result<bool> {
-    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+pub(crate) fn posture_allows(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    thread: Option<rtk_types::ThreadId>,
+) -> Result<bool> {
+    use rtk_proto::{ConsentAction::SpacePosture, ConsentDecision, ConsentSubject};
+    let rules = crate::consent::for_decision(ctx)?;
+    let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
+    let mut restrictions = rules
+        .manifest
+        .iter()
+        .flat_map(|m| &m.rules)
+        .filter(|r| r.action() == SpacePosture && r.decision() != ConsentDecision::Allow);
+    let personal = restrictions.clone().next().is_some();
+    if !agent && !personal {
         return Ok(true);
     }
-    let policy = crate::ops::consent_config(ctx.tx)?.1.unwrap_or_default();
-    let approved = &policy.approved_destinations;
-    for row in crate::bridge_approval::standing(ctx, record.space)? {
-        if !approved.contains(&row.attachment.platform) {
+    let space = record.space;
+    let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(space).info(p, v)?)
+    })?;
+    let roster = &snapshot.members;
+    let mut base = crate::consent::world(ctx, record, ctx.principal()?, thread)?;
+    base.notify_allowed = record.policy.policy.notify_allowed;
+    if agent
+        || restrictions
+            .clone()
+            .any(|r| matches!(r.subject(), ConsentSubject::LabelBelow(_)))
+    {
+        base.space_label = Some(
+            crate::space::earned_label(
+                ctx,
+                space,
+                &record.policy,
+                &record.group,
+                roster,
+                snapshot.epoch,
+            )?
+            .label,
+        );
+    }
+    let allows = |world: &rtk_policy::ConsentWorld| -> Result<bool> {
+        Ok(rules.evaluate(ctx, SpacePosture, world, true)?.is_allow())
+    };
+    if !allows(&base)? {
+        return Ok(false);
+    }
+    let check_class = restrictions.any(|r| matches!(r.subject(), ConsentSubject::PeerBelow(_)));
+    for member in roster.iter().filter(|_| personal) {
+        if member.principal == ctx.principal()? {
+            continue;
+        }
+        let mut peer = crate::consent::world(ctx, record, member.principal, thread)?;
+        if check_class {
+            peer.peer_enforcement = Some(
+                crate::posture::current(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    (member.principal, member.device),
+                    ctx.now,
+                )?
+                .map_or(rtk_types::EnforcementClass::X0, |p| {
+                    p.declaration.enforcement
+                }),
+            );
+        }
+        if !allows(&peer)? {
             return Ok(false);
         }
     }
-    let declarations = declarations(ctx, record.space)?;
-    if !declarations.is_empty() {
-        let roster = crate::space::roster(ctx, record.space)?;
-        for declaration in declarations {
-            let d = declaration.declaration();
-            if d.device == ctx.inner.device || !roster.iter().any(|m| m.device == d.device) {
-                continue;
+    let destination = |member, name: String, via_bridge, notify| -> Result<bool> {
+        let mut world = crate::consent::world(ctx, record, member, thread)?;
+        world.via_bridge = via_bridge;
+        world.peer_notify = notify && member != ctx.principal()?;
+        world.destination = Some(name);
+        allows(&world)
+    };
+    if let rtk_mls::MembershipLock::BridgedPair {
+        bridge, platform, ..
+    } = &record.group.membership
+        && !destination(*bridge, platform.clone(), true, false)?
+    {
+        return Ok(false);
+    }
+    for row in crate::bridge_approval::standing(ctx, space)? {
+        if !destination(row.attachment.bridge, row.attachment.platform, true, false)? {
+            return Ok(false);
+        }
+    }
+    for declaration in declarations(ctx, space)? {
+        let d = declaration.declaration();
+        if !roster
+            .iter()
+            .any(|m| m.device == d.device && m.principal == d.member)
+        {
+            continue;
+        }
+        for dest in &d.destinations {
+            let (name, bridge, notify) = match &dest.kind {
+                DestinationKind::Notify { platform, .. } => (platform, false, true),
+                DestinationKind::Bridge { platform, .. } => (platform, true, false),
+                _ => (&dest.name, false, false),
+            };
+            if !destination(d.member, name.clone(), bridge, notify)? {
+                return Ok(false);
             }
-            let mut world = crate::consent::world(ctx, record, d.member, None)?;
-            let names = d.destinations.iter().map(|dest| match &dest.kind {
-                DestinationKind::Notify { platform, .. }
-                | DestinationKind::Bridge { platform, .. } => platform.clone(),
-                _ => dest.name.clone(),
-            });
-            for name in names.chain(paths(d)) {
-                if !approved.contains(&name) {
-                    return Ok(false);
-                }
-                world.destination = Some(name);
-                if !crate::consent::evaluate(ctx, rtk_proto::ConsentAction::SpacePosture, &world)?
-                    .is_allow()
-                {
-                    return Ok(false);
-                }
+        }
+        for path in paths(d) {
+            if !destination(d.member, path, false, false)? {
+                return Ok(false);
             }
         }
     }
@@ -479,7 +614,7 @@ impl Endpoint {
         declaration: EgressDeclaration,
         org: Option<Signed<OrgEgressAttestation>>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
@@ -488,51 +623,26 @@ impl Endpoint {
             let host_parties = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
+                    let of = &inventory.statement.declaration.statement;
+                    (of.member, of.device) == (declaration.member, declaration.device)
                 })
                 .map(|inventory| inventory.statement.host_parties)
                 .unwrap_or_default();
-            crate::gateway_inventory::queue(ctx, declaration, host_parties, org)
+            crate::gateway_inventory::queue_whole(ctx, declaration, host_parties, org)
         })
         .await
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
-            crate::facts::require_fresh_in(ctx, space)?;
-            let mut draft =
-                crate::gateway_inventory::draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
-            draft.declaration.issued_at = ctx.now;
-            draft.declaration.policy_generation =
-                crate::space::load(ctx.tx, space)?.policy.generation;
-            // A changed declaration needs a new org signature to regain locally-enforced status.
-            draft.queue(ctx)
-        })
-        .await
+        self.declare_egress(space, None, Vec::new()).await
     }
     pub async fn authorize_egress_destination(
         &self,
         space: SpaceId,
         destination: DestinationId,
     ) -> Result<()> {
-        self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            crate::space::require_sendable(&record)?;
-            crate::facts::require_fresh_in(ctx, space)?;
-            let declaration = declarations(ctx, space)?
-                .into_iter()
-                .find(|d| d.declaration().device == ctx.inner.device)
-                .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
-            declaration
-                .authorize_destination(
-                    destination,
-                    record.policy.generation,
-                    ctx.now,
-                    record.policy.labels.approved_destinations.as_ref(),
-                )
-                .map_err(error)
-        })
-        .await
+        self.run(move |ctx| authorize(ctx, space, destination))
+            .await
     }
     pub async fn egress_growth(&self, space: SpaceId) -> Result<Vec<EgressGrowth>> {
         self.run(move |ctx| {
@@ -552,7 +662,14 @@ impl Endpoint {
     ) -> Result<rtk_types::ProposalId> {
         self.run_changed(move |ctx| hold_proposal(ctx, space)).await
     }
-    pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+    /// Vouch for a member's device after a comparison outside this program. Two members' devices can
+    /// have one number, and then `member` says whose was compared.
+    pub async fn reattest_admission(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        member: Option<rtk_types::PrincipalId>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -562,9 +679,26 @@ impl Endpoint {
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
                 Ok(rtk_mls::Group::from_space(space).info(p, v)?)
             })?;
-            if !snapshot.members.iter().any(|m| m.device == device) {
-                return Err(Outcome::NotFound.into());
+            // The statement names the place. A bare number would vouch for one of two on the strength
+            // of a comparison with the other.
+            let mut meant = Vec::new();
+            for m in &snapshot.members {
+                let place = crate::chain::slot(ctx.tx, space, m.principal, m.device)?;
+                if (m.device == device || place == device)
+                    && member.is_none_or(|member| member == m.principal)
+                {
+                    meant.push(place);
+                }
             }
+            let device = match meant.as_slice() {
+                [] => return Err(Outcome::NotFound.into()),
+                [one] => *one,
+                _ => {
+                    return Err(SdkError::Invalid(
+                        "two members' devices have this number, so name the person too",
+                    ));
+                }
+            };
             // This public method is a caller's explicit out-of-band verification assertion;
             // its signature identifies the inviter who made that assertion to every peer.
             let record_signed = Signed::sign(
@@ -644,7 +778,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let signed = Signed::sign(
-                crate::egress::with_diagnostics(declaration, false)?,
+                crate::egress::with_diagnostics(declaration)?,
                 ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(
@@ -679,11 +813,11 @@ impl Endpoint {
             {
                 return Ok(false);
             }
-            let device = ctx.inner.device;
+            let own = (ctx.principal()?, ctx.inner.device);
             let published = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .map(|inventory| inventory.statement.declaration.statement)
-                .find(|declaration| declaration.device == device);
+                .find(|declaration| (declaration.member, declaration.device) == own);
             let told = match published {
                 Some(declaration) => runs_at(&declaration, &placement),
                 None => prepared_at(ctx, space, &placement)?,
@@ -902,11 +1036,13 @@ pub(crate) fn record_link_declaration(
         return Err(Outcome::PolicyDenied.into());
     }
     let path = StandingPath {
+        shortener: declaration.shortener.clone(),
         id: rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
         destination,
         join: None,
         expires: declaration.expiry,
         revoked: false,
+        shortened: declaration.shortener.is_some(),
         description: format!("link {} reaches a host-operated gateway", declaration.link),
     };
     let object = rtk_codec::to_vec(&path.id)?;
@@ -922,6 +1058,7 @@ pub(crate) fn record_link_declaration(
         ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
     // Equal paths can carry different source selections for the same disclosure.
+    crate::links::receiving_declaration(ctx, &declaration)?;
     crate::links::note_declared(ctx, &declaration)
 }
 

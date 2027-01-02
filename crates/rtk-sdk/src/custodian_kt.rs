@@ -20,6 +20,9 @@ pub(crate) struct OwnCustodian {
     statement_key: VerifyingKey,
     earlier: Vec<X25519Public>,
     conformance: [u8; 32],
+    /// The custodian's word on where its installation's agents are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    apart: Option<Signed<rtk_identity::AgentsApart>>,
 }
 
 impl OwnCustodian {
@@ -39,6 +42,7 @@ impl OwnCustodian {
             statement_key: stated.statement_key,
             earlier: stated.earlier.clone(),
             conformance: stated.conformance,
+            apart: stated.apart.clone(),
         }
     }
 
@@ -52,6 +56,7 @@ impl OwnCustodian {
             statement_key: self.statement_key,
             earlier: self.earlier,
             conformance: self.conformance,
+            apart: self.apart,
         }
     }
 
@@ -62,7 +67,32 @@ impl OwnCustodian {
 }
 
 pub(crate) fn own(ctx: &crate::endpoint::Ctx<'_>) -> Result<Option<OwnCustodian>> {
-    ctx.tx.get(kind::SINGLETON, OWN)
+    let held = ctx.tx.get::<OwnCustodian>(kind::SINGLETON, OWN)?;
+    if let Some(own) = &held
+        && retired(ctx, own)?
+    {
+        return Ok(None);
+    }
+    Ok(held)
+}
+
+fn retired(ctx: &crate::endpoint::Ctx<'_>, own: &OwnCustodian) -> Result<bool> {
+    crate::secret_audit::revoked(
+        ctx.tx,
+        ctx.principal()?,
+        own.certificate.statement.custodian_key,
+        own.statement_key,
+    )
+}
+
+/// A custodian whose state was duplicated cannot use even another space's envelopes.
+pub(crate) fn require_current(ctx: &crate::endpoint::Ctx<'_>) -> Result<()> {
+    if let Some(own) = ctx.tx.get::<OwnCustodian>(kind::SINGLETON, OWN)?
+        && retired(ctx, &own)?
+    {
+        return Err(rtk_types::Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 /// Put this device's certified custodian in `entry`, in place of any earlier one of the same
@@ -113,6 +143,13 @@ impl Endpoint {
         conformance: [u8; 32],
     ) -> Result<()> {
         self.run_changed(move |ctx| {
+            if crate::secret_audit::revoked(ctx.tx, ctx.principal()?, custodian_key, statement_key)?
+            {
+                return Err(rtk_types::Outcome::PolicyDenied.into());
+            }
+            for key in &earlier {
+                crate::secret_audit::require_key(ctx, *key)?;
+            }
             let last = own(ctx)?;
             if last.as_ref().is_some_and(|held| {
                 held.statement_key == statement_key && held.earlier.contains(&custodian_key)
@@ -152,8 +189,31 @@ impl Endpoint {
                     statement_key,
                     earlier,
                     conformance,
+                    apart: None,
                 },
             )
+        })
+        .await
+    }
+
+    /// Take on what this device's certified custodian states of the agents of its installation
+    /// (§12.9, §25 B3), or that it states nothing. The next publication carries it.
+    pub async fn state_agents_apart(
+        &self,
+        apart: Option<Signed<rtk_identity::AgentsApart>>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let Some(mut held) = own(ctx)? else {
+                return Err(rtk_types::Outcome::PolicyInputStale.into());
+            };
+            if held.apart == apart {
+                return Ok(());
+            }
+            if let Some(apart) = &apart {
+                apart.verify(&held.statement_key)?;
+            }
+            held.apart = apart;
+            ctx.tx.put(kind::SINGLETON, OWN, &held)
         })
         .await
     }
@@ -167,6 +227,9 @@ impl Endpoint {
         class: CustodianClass,
     ) -> Result<[Signed<CustodianKeyCertificate>; 2]> {
         self.run(move |ctx| {
+            require_current(ctx)?;
+            crate::secret_audit::require_key(ctx, present)?;
+            crate::secret_audit::require_key(ctx, next)?;
             let certify = |custodian_key| {
                 Signed::sign(
                     CustodianKeyCertificate {

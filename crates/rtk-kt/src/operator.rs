@@ -152,12 +152,12 @@ impl std::fmt::Display for StorageDeclaration<'_> {
         match self.retention_ms {
             Some(ms) if ms.is_multiple_of(86_400_000) => write!(
                 f,
-                "broker backups may retain ciphertext for up to {} days after deletion.",
+                "broker backups may retain ciphertext and file associations for up to {} days after deletion.",
                 ms / 86_400_000
             ),
             Some(ms) => write!(
                 f,
-                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion."
+                "broker backups may retain ciphertext and file associations for up to {ms} milliseconds after deletion."
             ),
             None => f.write_str("backup retention after deletion: unknown."),
         }

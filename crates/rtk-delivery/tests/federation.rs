@@ -1,11 +1,12 @@
 mod common;
 use common::*;
 use rtk_delivery::*;
-use rtk_proto::{BrokerId, Signed};
+use rtk_proto::BrokerId;
 use rtk_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
     let statement = SuccessionStatement {
+        selection: None,
         space: s(1),
         new_broker: BrokerId([2; 32]),
         generation: Generation(2),
@@ -26,10 +27,17 @@ fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
                 verified_anchor: statement.anchor,
             },
         );
-        votes.push(SuccessionVote {
-            device: d(i),
-            statement: Signed::sign(statement.clone(), &key).unwrap(),
-        });
+        votes.push(
+            rtk_proto::Signed::sign(
+                rtk_delivery::BindingVote {
+                    retirement: None,
+                    device: d(i),
+                    decision: statement.clone(),
+                },
+                &key,
+            )
+            .unwrap(),
+        );
     }
     let policy = SuccessionPolicy {
         space: s(1),
@@ -48,10 +56,9 @@ fn succession_verifies_signatures_quorum_broker_generation_and_common_anchor() {
     let (statement, votes, policy) = setup();
     verify_succession(&statement, &votes, &policy).unwrap();
     let mut noisy = votes.clone();
-    noisy.push(SuccessionVote {
-        device: d(99),
-        statement: votes[0].statement.clone(),
-    });
+    let mut unknown = votes[0].clone();
+    unknown.statement.device = d(99);
+    noisy.push(unknown);
     verify_succession(&statement, &noisy, &policy).unwrap();
     assert!(verify_succession(&statement, &votes[..1], &policy).is_err());
     let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));
@@ -95,6 +102,32 @@ fn direct_and_bridged_pair_quorums_exclude_bridge_alone() {
     };
     assert!(verify_succession(&statement, &votes[2..], &policy).is_err());
     verify_succession(&statement, &votes[..2], &policy).unwrap();
+    assert!(verify_succession(&statement, &votes[..1], &policy).is_err());
+    assert!(verify_succession(&statement, &votes[1..], &policy).is_err());
+
+    policy.quorum = SuccessionQuorum::Bridged {
+        counterpart: p(1),
+        represented: None,
+        bridge: p(3),
+    };
+    verify_succession(&statement, &votes[..1], &policy).unwrap();
+    assert!(verify_succession(&statement, &votes[2..], &policy).is_err());
+
+    // No two of the three roles may collapse to the same voter, even
+    // when every available device signed the same checkpoint.
+    for (counterpart, represented) in [(1, 1), (1, 3), (3, 2)] {
+        policy.quorum = SuccessionQuorum::Bridged {
+            counterpart: p(counterpart),
+            represented: Some(p(represented)),
+            bridge: p(3),
+        };
+        assert_eq!(
+            verify_succession(&statement, &votes, &policy)
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyDenied
+        );
+    }
 }
 #[test]
 fn post_anchor_and_equivocation_decisions_preserve_evidence_and_stop_minority() {

@@ -18,6 +18,10 @@ use rtk_types::EffectClass;
 /// The request header carrying a journaled E2/E3 use's external idempotency key.
 pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
+/// The request header carrying the claim generation of such a use. A system that checks fences
+/// refuses whoever held an earlier claim (§10.4).
+pub const FENCING_TOKEN: &str = "fencing-token";
+
 /// Build an operation's request from its generated path and body.
 pub(crate) fn plan(
     input: &PlanInput<'_>,
@@ -43,6 +47,9 @@ pub(crate) fn plan(
         let value = HeaderValue::from_str(&data_encoding::HEXLOWER.encode(&key.0))
             .map_err(|_| outside())?;
         headers.push((HeaderName::from_static(IDEMPOTENCY_KEY), value));
+        if let Some(fence) = input.fence {
+            headers.push((HeaderName::from_static(FENCING_TOKEN), fence.0.into()));
+        }
     }
     Ok(Plan::Http(HttpPlan {
         method,
@@ -67,6 +74,40 @@ pub(crate) fn finish(
         }
         _ => Err(fixed_error()),
     }
+}
+
+/// Appendix G: an order lists at most fifty items. A longer list or anything else in it is refused
+/// whole, like every answer outside the reviewed projection.
+#[cfg(all(test, feature = "adapter-reference"))]
+#[test]
+fn an_orders_items_are_bounded() {
+    let project = |items: serde_json::Value| {
+        let order = serde_json::json!({
+            "id": "o1", "status": "paid", "total_cents": 1, "items": items, "request_id": "r1",
+        });
+        crate::adapter::schema::acme_http::project("get_order", &order)
+    };
+    let fifty = vec!["sku"; 50];
+    let accepted = project(fifty.clone().into()).unwrap();
+    assert_eq!(accepted.release(|name| name == "items"), {
+        serde_json::to_vec(&serde_json::json!({"items": fifty})).unwrap()
+    });
+    for refused in [
+        vec!["sku"; 51].into(),
+        vec!["s".repeat(33)].into(),
+        serde_json::json!([1]),
+        serde_json::json!("sku"),
+    ] {
+        assert!(project(refused).is_err());
+    }
+    // What two keys got is compared as a list, never as one joined text.
+    let list = |items: &[&str]| {
+        project(serde_json::json!(items))
+            .unwrap()
+            .canonical_fields()["items"]
+            .clone()
+    };
+    assert_ne!(list(&["a", "b"]), list(&["a\",\"b"]));
 }
 
 /// PRD §15.3 W8 component costs without the network, approval, or process startup.
@@ -108,7 +149,7 @@ fn w8_response_costs() {
         });
 
         let mut response = format!(
-            r#"{{"id":"w8-{bytes}","status":"paid","total_cents":4200,"request_id":"r1"}}"#
+            r#"{{"id":"w8-{bytes}","status":"paid","total_cents":4200,"items":["sku-1"],"request_id":"r1"}}"#
         )
         .into_bytes();
         response.resize(bytes, b' ');

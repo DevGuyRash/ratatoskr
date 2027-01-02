@@ -10,8 +10,10 @@
 //! refuses to journal a renewal for one that is revoked.
 
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{
     CredentialRenewal, IdentityEvent, IdentityRecord, renewal_due, replaces, to_renew,
+    window_differs,
 };
 use rtk_types::{HasOutcome, Outcome, PrincipalId, Timestamp};
 
@@ -26,6 +28,98 @@ const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
 
 /// When this device last took on a renewal of its own credential.
 const RENEWED_AT: &[u8] = b"credential-renewed-at";
+
+/// Refresh the public role snapshot only from binding evidence this issuer verified.
+fn with_roles(
+    ctx: &Ctx<'_>,
+    held: &rtk_proto::PrincipalCredential,
+) -> Result<rtk_proto::PrincipalCredential> {
+    let mut next = held.clone();
+    next.external_roles.clear();
+    for binding in crate::identity_bindings::live(ctx, held.principal_id)? {
+        if binding.revoked_at().is_none()
+            && binding.validity_start() <= ctx.now
+            && ctx.now < binding.expiry()
+        {
+            next.external_roles.push(rtk_proto::CredentialRole {
+                key: binding.key().id()?,
+                role: binding.role(),
+                valid_from: binding.validity_start(),
+                expires: binding.expiry(),
+            });
+        }
+    }
+    next.external_roles
+        .sort_by_key(|r| (r.key.0, r.role.kt_name(), r.valid_from));
+    Ok(next)
+}
+
+/// Use a fresh witnessed lookup to renew a contact already known to this
+/// device. A signature alone cannot replace the trusted history or the pinned root.
+pub(crate) fn from_lookup(ctx: &Ctx<'_>, facts: &mut crate::PrincipalFacts) -> Result<()> {
+    use rtk_kt::KtAttribute;
+    let principal = facts.principal();
+    if !ctx.tx.exists(kind::SINGLETON, IDENTITY)? || principal == ctx.principal()? {
+        return Ok(());
+    }
+    let Some(proof) = facts.newest_lookup() else {
+        return Ok(());
+    };
+    let entry = &proof.lookup.entry;
+    let [next] = entry.credentials.as_slice() else {
+        return Ok(());
+    };
+    if !replaces(&facts.credential.statement, next, ctx.now) {
+        return Ok(());
+    }
+    let Some(held) = crate::facts::load(ctx.tx, principal)? else {
+        return Ok(());
+    };
+    let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, held.credential.statement.org)?;
+    let Ok(entry) = crate::receive::verdict(log.principal_entry(ctx, principal, proof))? else {
+        return Ok(());
+    };
+    let mut signature = None;
+    let mut authority = None;
+    for attribute in &entry.attributes {
+        match attribute {
+            KtAttribute::CredentialSignature(sig) if signature.is_none() => signature = Some(*sig),
+            KtAttribute::CredentialIssuer(bytes) if authority.is_none() => {
+                let Ok(issuer) = rtk_codec::from_slice(bytes) else {
+                    return Ok(());
+                };
+                authority = Some(issuer);
+            }
+            KtAttribute::CredentialSignature(_) | KtAttribute::CredentialIssuer(_) => return Ok(()),
+            _ => {}
+        }
+    }
+    let (Some(signature), Some(authority)) = (signature, authority) else {
+        return Ok(());
+    };
+    let renewal = CredentialRenewal {
+        credential: rtk_proto::Signed {
+            statement: next.clone(),
+            signature,
+        },
+        authority,
+    };
+    let root = crate::trust::root(ctx, held.credential.statement.org)?;
+    if renewal
+        .verify(&held.credential.statement, &root, ctx.now)
+        .is_ok()
+    {
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "verified a contact renewal from a witnessed lookup and the pinned organization root",
+            principal
+        );
+        facts.credential = renewal.credential;
+        facts.authority = renewal.authority;
+    }
+    Ok(())
+}
 
 /// Take on `renewal` where it renews the credential held for its principal; `false` where it
 /// changes nothing or does not check.
@@ -46,7 +140,13 @@ fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
         ctx.now,
         facts,
     ))? {
-        tracing::info!(target: "rtk_sdk", %principal, %outcome, "a renewed credential did not check");
+        note!(
+            Refused,
+            Step::Admission,
+            "a renewed credential did not check; the one held stays",
+            principal,
+            outcome
+        );
         return Ok(false);
     }
     if ctx.tx.exists(kind::SINGLETON, IDENTITY)? {
@@ -177,7 +277,12 @@ impl Endpoint {
             let changed = certificate != &identity.authority;
             let certificate_due =
                 root.is_some() && to_renew(certificate.issued_at, certificate.expiry, ctx.now);
-            if !changed && !to_renew(held.issued_at, held.expiry, ctx.now) && !certificate_due {
+            let window = ctx.bounds()?.controller_objection_window();
+            if !changed
+                && !to_renew(held.issued_at, held.expiry, ctx.now)
+                && !window_differs(held, window, ctx.now)
+                && !certificate_due
+            {
                 return Ok(false);
             }
             let live = crate::trust::root(ctx, held.org)?;
@@ -202,7 +307,13 @@ impl Endpoint {
                 _ => certificate.clone(),
             };
             certificate.verify(&live, ctx.now)?;
-            let renewal = CredentialRenewal::sign(held, certificate, &authority, ctx.now)?;
+            let renewal = CredentialRenewal::sign(
+                &with_roles(ctx, held)?,
+                certificate,
+                &authority,
+                window,
+                ctx.now,
+            )?;
             if !adopt(ctx, &renewal)? {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -218,7 +329,13 @@ impl Endpoint {
                     ctx.tx.put(PAST_AUTHORITIES, &key, &past)?;
                 }
             }
-            tracing::info!(target: "rtk_sdk", "own credential renewed");
+            note!(
+                Info,
+                Step::Admission,
+                "own credential renewed",
+                principal = identity.certificate.statement.principal,
+                authority_changed = changed
+            );
             Ok(true)
         })
         .await
@@ -279,14 +396,30 @@ impl Endpoint {
             let facts = crate::facts::load(ctx.tx, principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let held = &facts.credential.statement;
-            if !to_renew(held.issued_at, held.expiry, ctx.now) || !renewable(ctx, principal)? {
+            let window = ctx.bounds()?.controller_objection_window();
+            let due = to_renew(held.issued_at, held.expiry, ctx.now)
+                || window_differs(held, window, ctx.now);
+            if !due || !renewable(ctx, principal)? {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;
-            match CredentialRenewal::sign(held, certificate, &authority, ctx.now) {
+            match CredentialRenewal::sign(
+                &with_roles(ctx, held)?,
+                certificate,
+                &authority,
+                window,
+                ctx.now,
+            ) {
                 Ok(renewal) => Ok(Some(IdentityRecord::Renewal(renewal))),
                 Err(error) => {
-                    tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a credential could not be renewed");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "a credential due for renewal could not be renewed",
+                        principal,
+                        expiry = held.expiry,
+                        outcome = error.outcome()
+                    );
                     Ok(None)
                 }
             }

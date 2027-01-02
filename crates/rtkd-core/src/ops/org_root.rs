@@ -39,6 +39,7 @@ pub(super) async fn dispatch(
             })?;
             let handles = endpoint.org_handles().await.map_err(domain)?;
             let names = crate::api::agent_names(&context.state_dir);
+            let probation = endpoint.members_on_probation().await.map_err(domain)?;
             let mut members = Vec::new();
             for (held, elsewhere) in [(records.issued, false), (records.strangers, true)] {
                 for member in held {
@@ -47,7 +48,12 @@ pub(super) async fn dispatch(
                         principal,
                         kind: crate::founded_root::kind(member.credential.kind).into(),
                         name: names.get(&principal).or_else(|| handles.get(&principal)).cloned().or(member.credential.handle),
+                        agent_of: member.credential.agent_of,
                         first_device: member.device,
+                        probation: probation.get(&principal).map(|since| rtk_api::dto::Probation {
+                            since: *since,
+                            note: format!("End it with `rtk enroll --end-probation {principal}`."),
+                        }),
                         warning: if elsewhere {
                             Some("This organization's key signed the credential but this daemon has no record of issuing it. Check the principal ID with the member.".into())
                         } else if member.altered {
@@ -88,6 +94,10 @@ pub(super) async fn dispatch(
                 .decode()
                 .map_err(|_| Error::malformed("org root statement"))?;
             let org = statement.org();
+            let current = endpoint.org_root(org).await.map_err(domain)?;
+            if let Some(covered) = current.covered_rotation(&statement, endpoint.now()) {
+                return Err(crate::org_root::covered(org, covered));
+            }
             endpoint
                 .publish_org_root(&*runtime.sequencer().await?, statement)
                 .await
@@ -105,6 +115,11 @@ pub(super) async fn dispatch(
             root: hex(&root.key()),
             generation: root.generation(),
             compromised_since: root.compromised_since(),
+            rotation_warning: endpoint
+                .covered_rotation(org)
+                .await
+                .map_err(domain)?
+                .map(|covered| crate::org_root::warning(org, covered)),
             signers: root
                 .signers()
                 .map(|signers| signers.keys.iter().map(hex).collect())

@@ -8,6 +8,7 @@
 //! `ceremony-required` and signs nothing; a confirmation it does sign binds the digest of the
 //! rendering this library produced.
 
+use rtk_env::log::{Step, note};
 use rtk_kt::{ReleaseSignerSet, ReleaseUpdate, TransparencyPublicKey, WitnessPolicy};
 use rtk_proto::Proposal;
 use rtk_types::{DurationMs, Outcome, Timestamp};
@@ -53,6 +54,7 @@ const CLIENT_RELEASE: &[u8] = b"ceremony-client-release";
 /// The binding check of [`Endpoint::confirm_proposal`]: this endpoint is a verified conforming
 /// ceremony client, or the decision stays `ceremony-required`.
 pub(crate) fn require_conforming_client(ctx: &Ctx<'_>, proposal: &Proposal) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, "ceremony.frontend")?;
     if !ctx.inner.ceremony_client.load(Ordering::Acquire) {
         return Err(SdkError::CeremonyRequired(proposal.id));
     }
@@ -88,7 +90,14 @@ impl Endpoint {
                 &trust.log_key,
             )
             .map_err(|error| {
-                tracing::warn!(target: "rtk_sdk", %error, "client release did not verify");
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "client release did not verify",
+                    installed,
+                    offered = update.artifact.version,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 SdkError::Outcome(Outcome::SignatureInvalid)
             })?;
             let verified = VerifiedRelease {
@@ -98,14 +107,16 @@ impl Endpoint {
             };
             ctx.tx.put(kind::SINGLETON, CLIENT_RELEASE, &verified)?;
             let conforms = trust.ceremony.is_some_and(|(config, manifest)| {
-                trust.signers.keys.iter().any(|key| {
-                    manifest
-                        .verify(key, &verified.digest, &config)
-                        .is_ok_and(|checked| {
-                            rtk_labels::require_capability("ceremony.frontend", Some(&checked))
-                                .is_ok()
-                        })
-                })
+                manifest
+                    .verify_threshold(
+                        &trust.signers.keys,
+                        usize::from(trust.signers.threshold),
+                        &verified.digest,
+                        &config,
+                    )
+                    .is_ok_and(|checked| {
+                        rtk_labels::require_capability("ceremony.frontend", Some(&checked)).is_ok()
+                    })
             });
             ctx.inner.ceremony_client.store(conforms, Ordering::Release);
             Ok(verified)

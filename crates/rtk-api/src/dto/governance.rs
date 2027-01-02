@@ -73,7 +73,7 @@ pub struct ClassReport {
     pub basis: ClassBasis,
     #[schemars(with = "Vec<Via<CapabilityId>>")]
     pub unavailable: Vec<CapabilityId>,
-    /// Platform guidance for a user installation that cannot provide S2 custody.
+    /// Why this installation gives no S2 custody, or what its custodian class does not cover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s2_guidance: Option<String>,
     /// Why X2 confinement is unavailable for this endpoint, even if a separate tool can run confined.
@@ -118,11 +118,24 @@ pub struct DeviceCheckpoint {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Native service process only. This supplies no agent execution class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<String>,
+    /// The installed custodian's own observation, when it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_confinement: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_checkpoint: Option<DeviceCheckpoint>,
+    /// The principal is on probation and may do less until that ends (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
+    /// What this device's server refuses since it was restored or lost part of its journals, and
+    /// who ends that (PRD §19). Absent while it serves everything, as far as it was last heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_restricted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.
@@ -159,6 +172,12 @@ pub struct DaemonStatus {
     /// written there waits on this device, and nobody can be let in. Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpublished: Vec<UnpublishedSpace>,
+    /// Spaces that stopped because evidence in them conflicts (PRD §7.7): those of this
+    /// installation until a person acknowledges it or goes on in a new space, and, where this is
+    /// the organization's identity authority, those that members' devices reported within the last
+    /// 30 days. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StoppedSpace>,
     /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,6 +190,9 @@ pub struct DaemonStatus {
     /// trusted. Absent while it counts, or none is installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partners_refused: Option<PartnersRefused>,
+    /// Why the custodian refused the partner list or could not confirm its status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_partners_refused: Option<PartnersRefused>,
     /// First recovery codes that the identity journal of an agent of this installation names and
     /// that were not made here (PRD §4.6, §7.6). `device.alerts` lists them too. Absent while there
     /// are none.
@@ -180,6 +202,24 @@ pub struct DaemonStatus {
     /// own and accepted one there (PRD §20.1). Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_codes: Vec<AcceptedRecoveryCode>,
+    /// What the key log says of an identity of this installation and no device here did, or two
+    /// versions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the
+    /// same. Absent while there is nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_alerts: Vec<IdentityWarning>,
+}
+
+/// A sign that somebody else acts for the identity `principal`, or that the key log lies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityWarning {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The name `device.accept-alerts` approves it by.
+    pub alert: String,
+    /// What was found.
+    pub description: String,
+    /// Who can do what, in words for a person.
+    pub remedy: String,
 }
 
 /// A first recovery code that this installation did not make for its identity `principal`, and that
@@ -223,6 +263,25 @@ pub struct UnpublishedSpace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     /// What happens next and what to do, in words for a person.
+    pub remedy: String,
+}
+
+/// A space that stopped because evidence in it conflicts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoppedSpace {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Its name; absent where another installation reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whose device found it.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The kind of evidence, as `space.recovery` names it.
+    pub evidence: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub found_at: Timestamp,
+    /// What it means and what to do, in words for a person.
     pub remedy: String,
 }
 
@@ -304,6 +363,9 @@ pub enum ExpiringThing {
     /// The time in which a device that was there before can object to a recovery of the principal
     /// with its recovery code (PRD §4.6).
     RecoveryObjection,
+    /// The time in which a device can object to a signed decision that waits: a change of who
+    /// decides for the principal, another key's role, or a secret to be shown (PRD §12.9).
+    StatementObjection,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own
@@ -376,6 +438,21 @@ pub struct TemplateRequest {
     pub template: CapabilityId,
 }
 
+/// Who vouches for a template (PRD §6.15).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "by", rename_all = "kebab-case")]
+pub enum TemplateSource {
+    /// Built into this program, whose release and its signers' signatures were verified here.
+    Release,
+    /// Built into this program, whose release was not verified here.
+    Program,
+    /// Signed by an organization's root key.
+    Organization {
+        #[schemars(with = "Via<OrgId>")]
+        org: OrgId,
+    },
+}
+
 /// Visible template parameters; additional policy remains signed in its own document.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TemplateView {
@@ -387,6 +464,7 @@ pub struct TemplateView {
     #[schemars(with = "Via<CapabilityId>")]
     pub id: CapabilityId,
     pub description: String,
+    pub publisher: TemplateSource,
     #[schemars(with = "Via<Confidentiality>")]
     pub confidentiality: Confidentiality,
     #[schemars(with = "Via<Discoverability>")]
@@ -411,7 +489,7 @@ pub struct JoinRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
-    /// Redeem a join link instead of asking (§13.5).
+    /// Supply an L0 handle to request admission or a guest ticket to redeem (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
     /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
@@ -465,7 +543,7 @@ pub struct JoinView {
 
 impl JoinView {
     pub fn next_step(state: &RequestStateView) -> Option<String> {
-        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details.".into())
+        (*state == RequestStateView::Submitted).then(|| "Keep the daemon running. Save space and request for request_get (rtk request get --args). Check status.waiting, status.outcome and status.accepted. Use join_get for pending comparison details. Once you are in, tell the members where what this device reads goes: rtk egress declare --space SPACE --model PROVIDER. Until then the space's label says that a member's declaration is missing.".into())
     }
 }
 
@@ -512,6 +590,9 @@ pub struct RemoveRequest {
     pub space: SpaceId,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
+    /// Admission position seen in `space.get`. Required with `device`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     /// Remove this device of the principal and leave its others in, as for one that `airlock.list`
     /// says is not known to have joined.
     #[schemars(with = "Option<Via<DeviceId>>")]
@@ -571,6 +652,8 @@ pub enum EnrollLink {
     /// On the daemon's machine: the text to carry to the person's second device
     /// (`rtkd device join`), which will hold the principal's controller keys (§12.9).
     InviteDevice,
+    /// Fetch the next page of the same handover using its opaque cursor.
+    HandoverPage { cursor: String },
     /// On the daemon's machine: link the second device that answered, change the controllers to
     /// the keys made on it and destroy the ones here. The result has the text to carry back.
     AdmitDevice {
@@ -605,6 +688,25 @@ pub enum EnrollLink {
     Expel {
         #[schemars(with = "Via<PrincipalId>")]
         principal: PrincipalId,
+        /// With all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
+        /// When the principal was stolen. The agents that came in through it since are expelled too.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<Via<Timestamp>>")]
+        stolen_since: Option<Timestamp>,
+        /// Expel these agents only. The principal stays, because its owner recovered it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_principal: bool,
+    },
+    /// At the org's identity authority: end the probation of a member that came in through an
+    /// invitation link, or was added by one that did (§13.3).
+    EndProbation {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        /// And that of all agents that came in through it, over all generations.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_agents: bool,
     },
     /// On the issuing device: cancel an invitation nobody used yet, so that nobody can.
     CancelTicket {
@@ -642,6 +744,9 @@ pub enum EnrollLink {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(with = "Option<Via<DurationMs>>")]
         lifetime: Option<DurationMs>,
+        /// For an agent: whether it may add agents of its own later (§4.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_add_agents: bool,
     },
     /// On the enrolling device: present the ticket with this device's locally generated key,
     /// as the first device of the principal it names. The native client seals the ticket's
@@ -885,9 +990,54 @@ pub struct EnrollmentResult {
     /// Text the person carries to the other device. It holds no private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// Fetch another page with this cursor and join the pages with dots before installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_next: Option<String>,
     /// What this step left the principal's controllers at, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// Limits on the out-of-band text, independent of a single API reply (§4.3, §4.6).
+pub const HANDOVER_PAGE: usize = 512 * 1024;
+pub const HANDOVER_PAGES: usize = 128;
+
+impl EnrollmentResult {
+    /// Collect the rest of a linked or recovered device's handover before displaying it.
+    pub async fn collect_handover<E>(
+        &mut self,
+        mut fetch: impl AsyncFnMut(EnrollRequest) -> Result<Self, E>,
+        malformed: impl Fn() -> E,
+    ) -> Result<(), E> {
+        let mut pages = 1;
+        while let Some(cursor) = self.handover_next.take() {
+            let text = self.handover.as_mut().ok_or_else(&malformed)?;
+            if pages >= HANDOVER_PAGES || text.len() != pages * (HANDOVER_PAGE + 1) - 1 {
+                return Err(malformed());
+            }
+            let next = fetch(EnrollRequest {
+                new_device: false,
+                principal: None,
+                display_name: String::new(),
+                org: None,
+                link: Some(EnrollLink::HandoverPage { cursor }),
+            })
+            .await?;
+            let page = next.handover.ok_or_else(&malformed)?;
+            if next.device != self.device
+                || page.is_empty()
+                || page.len() > HANDOVER_PAGE
+                || page.contains('.')
+            {
+                return Err(malformed());
+            }
+            text.push('.');
+            text.push_str(&page);
+            self.handover_next = next.handover_next;
+            pages += 1;
+        }
+        Ok(())
+    }
 }
 
 /// Canonical signed device certificate.
@@ -977,9 +1127,9 @@ pub struct ConfirmRequest {
     /// exact policy generation. They confer no authority without this separate confirmation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(
-        description = "Canonical RCE artifacts: Signed<ControllerGrant>. Verified against the current controller set and the confirmed secret policy."
+        description = "Canonical RCE controller grants signed with Ed25519 or a passkey. Verified against the current controller set and the confirmed secret policy."
     )]
-    pub secret_grants: Vec<Rce<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>,
+    pub secret_grants: Vec<Rce<rtk_secrets::policy::SignedGrant>>,
     #[schemars(
         description = "Canonical RCE artifact: Signed<CeremonyConfirmation>. Signatures and authority are verified by the executor."
     )]
@@ -995,6 +1145,10 @@ pub struct ApprovalAskView {
     /// A local controller question. Resolve by directed reply, never by signing an approval.
     #[serde(default)]
     pub reply_review: bool,
+    /// Restrictions from before a move that somebody brought late. Decide with the `take-missed`
+    /// step of `space.recover`, never by signing an approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later_changes: bool,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]
@@ -1017,14 +1171,54 @@ pub struct ApproveRequest {
     pub approval: Option<Rce<rtk_proto::Signed<rtk_proto::Approval>>>,
 }
 
-/// Canonical controller statement, whose signatures and threshold are verified downstream.
+/// Canonical controller statement, whose signatures and threshold are verified downstream. One that
+/// nobody signed asks for the decision: the answer is `ceremony-required` with a proposal ID.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerStatementRequest {
-    #[schemars(
-        description = "Canonical RCE artifact: SignedControllerStatement. Signatures and authority are verified by the executor."
-    )]
+    #[serde(deserialize_with = "controller_statement")]
+    #[schemars(with = "ControllerStatementInput")]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
+}
+
+/// What a controller signed, or what one is asked to sign.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+enum ControllerStatementInput {
+    /// Canonical RCE artifact: SignedControllerStatement, as `rtkd device sign` prints it. Signatures and authority are verified by the executor.
+    Signed(Rce<rtk_proto::SignedControllerStatement>),
+    /// A statement without signatures, to ask the principal's controllers for it.
+    Asked(Box<AskedStatement>),
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AskedStatement {
+    /// Whose controllers sign it.
+    #[schemars(with = "Via<PrincipalId>")]
+    principal: PrincipalId,
+    /// ControllerStatementBody: one object named after the kind of statement, for example `{"bridge-opt-in":{"target":…,"space":…,"expiry":…}}`.
+    #[schemars(with = "serde_json::Map<String, serde_json::Value>")]
+    body: rtk_proto::ControllerStatementBody,
+}
+
+fn controller_statement<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Rce<rtk_proto::SignedControllerStatement>, D::Error> {
+    let asked = match ControllerStatementInput::deserialize(input)? {
+        ControllerStatementInput::Signed(statement) => return Ok(statement),
+        ControllerStatementInput::Asked(asked) => *asked,
+    };
+    let AskedStatement { principal, body } = asked;
+    Rce::new(&rtk_proto::SignedControllerStatement {
+        statement: rtk_proto::ControllerStatement {
+            principal,
+            body,
+            signed_at: Timestamp::from_millis(0),
+        },
+        signatures: Vec::new(),
+    })
+    .map_err(serde::de::Error::custom)
 }
 
 /// Canonical controller set and pending proposals.
@@ -1203,11 +1397,17 @@ pub struct KeyRequest {
 #[serde(deny_unknown_fields)]
 pub struct KeyBindRequest {
     #[schemars(
-        description = "Canonical RCE artifact: SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor."
+        with = "ControllerStatementInput",
+        description = "SignedControllerStatement with a RoleBinding body. Signatures and threshold are verified by the executor. One that nobody signed asks the controllers for it."
     )]
+    #[serde(deserialize_with = "controller_statement")]
     pub statement: Rce<rtk_proto::SignedControllerStatement>,
     #[schemars(
-        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor."
+        description = "Canonical RCE artifact: BindingEvidence: the controller's and the external key's attestation signatures. Verified by the executor. Leave it out only where the statement is not signed yet."
+    )]
+    #[serde(
+        default = "Rce::<rtk_identity::BindingEvidence>::absent",
+        skip_serializing_if = "Rce::is_absent"
     )]
     pub evidence: Rce<rtk_identity::BindingEvidence>,
 }
@@ -1230,6 +1430,9 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    /// Claimed OpenPGP issuers. Only the space's exact named key may satisfy admission.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub certification_statements: Vec<String>,
     pub forge_advisories: Vec<String>,
     pub signer_disclosure: Option<String>,
     pub fingerprint: Option<String>,
@@ -1280,9 +1483,25 @@ pub struct OrgMember {
     pub principal: PrincipalId,
     pub kind: String,
     pub name: Option<String>,
+    /// The member that added this agent (§4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub agent_of: Option<PrincipalId>,
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub first_device: Option<DeviceId>,
+    /// The member is on probation (§13.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probation: Option<Probation>,
     pub warning: Option<String>,
+}
+
+/// A principal's probation (§13.3).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Probation {
+    #[schemars(with = "Via<Timestamp>")]
+    pub since: Timestamp,
+    /// What it means and who ends it.
+    pub note: String,
 }
 
 /// Name an org whose root this endpoint pins; the caller's own when absent.
@@ -1317,6 +1536,9 @@ pub struct OrgRootView {
     /// root is pinned by hand.
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub compromised_since: Option<Timestamp>,
+    /// A signed rotation covered by the declaration and how to recover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_warning: Option<String>,
     /// The signers a rotation needs beside the root, in hexadecimal.
     pub signers: Vec<String>,
     /// How many of them. None were pinned when this is 0, and the root changes only by hand.
@@ -1663,6 +1885,10 @@ pub struct DirectorySearchRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CardResult {
     pub name: String,
+    /// How this read hid the reader from the host: `direct-fetch`, `user-set` for a relay entered by
+    /// hand, or the condition under which a relay of a signed list does.
+    #[serde(default)]
+    pub fetch_protection: String,
     #[schemars(with = "Option<Via<PrincipalId>>")]
     pub principal: Option<PrincipalId>,
     pub declared_disclosure: Option<CardDisclosure>,
@@ -1743,11 +1969,31 @@ pub struct RunRequest {
     pub budget: Option<Rce<rtk_delivery::BudgetId>>,
 }
 
+/// Where a tool reads the placeholder of its credential.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecretPlacement {
+    #[default]
+    Environment,
+    File,
+    Stdin,
+}
+impl SecretPlacement {
+    fn is_environment(&self) -> bool {
+        *self == Self::Environment
+    }
+}
+
 /// A handle mounted only toward its declared adapter/origin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SecretMount {
+    /// The variable that holds the run's placeholder, or the path of the file that does.
     pub environment_name: String,
+    /// Where the tool reads its placeholder (§7.11 "Process forms"). A policy that grants a
+    /// variable, a file or the standard input decides it itself.
+    #[serde(default, skip_serializing_if = "SecretPlacement::is_environment")]
+    pub placement: SecretPlacement,
     #[schemars(with = "Via<SecretHandleId>")]
     pub handle: SecretHandleId,
     pub destination: String,
@@ -1766,6 +2012,11 @@ pub struct RunResult {
     /// The tool's stdout and stderr as one stream, with the value and its common encodings
     /// replaced by the handle, decoded as UTF-8 with replacement characters.
     pub output: String,
+    /// Why requests of the tool for the secret were refused before they became a use, each reason
+    /// once. The run completed because another request was admitted; empty when none was refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<Outcome>>")]
+    pub refusals: Vec<Outcome>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

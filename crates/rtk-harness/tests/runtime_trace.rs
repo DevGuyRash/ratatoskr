@@ -23,6 +23,24 @@ fn verify_each(records: &[rtk_env::TraceRecord], expected: &[&str]) -> Result<()
     Ok(())
 }
 
+fn about_devices(record: &rtk_env::TraceRecord) -> bool {
+    [
+        rtk_sdk::controller_trace::MACHINE,
+        rtk_broker::identity_trace::MACHINE,
+    ]
+    .contains(&record.machine.as_str())
+}
+
+/// The other records, once those about devices and controllers, which any step can need, replayed.
+fn without_devices(records: Vec<rtk_env::TraceRecord>) -> Vec<rtk_env::TraceRecord> {
+    let (about, others): (Vec<_>, Vec<_>) = records.into_iter().partition(about_devices);
+    if !about.is_empty() {
+        let expected: Vec<_> = about.iter().map(|record| record.machine.as_str()).collect();
+        verify_each(&about, &expected).unwrap();
+    }
+    others
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn private_posture_is_replayed_only_with_explicit_memory_capture() {
     let w = world::world().await;
@@ -132,7 +150,14 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
     // The burn ends the epoch (§8.1), and this device sends the commit for it by itself. Read only
     // once the broker has that commit, so that its attempt has one place in the record.
     let deadline = tokio::time::Instant::now() + WAIT;
-    while broker.records().len() < 4 {
+    let sequenced = || {
+        broker
+            .records()
+            .iter()
+            .filter(|r| !about_devices(r))
+            .count()
+    };
+    while sequenced() < 4 {
         assert!(tokio::time::Instant::now() < deadline, "the epoch's end");
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
@@ -143,8 +168,8 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
         .unwrap();
     assert_eq!(fallback.seq, writes[0].seq);
     assert_eq!(fallback.value, first);
-    let mut records = local.take();
-    let remote = broker.take();
+    let mut records = without_devices(local.take());
+    let remote = without_devices(broker.take());
     world::shutdown(w).await;
     for marker in [name.as_bytes(), first.as_slice(), last.as_slice()] {
         let canary = Canary::from_bytes(marker.to_vec()).unwrap();
@@ -197,6 +222,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
 async fn accepted_request_claim_and_strict_reservation_including_refusal() {
     let w = world::world().await;
     let space = world::bare_space(&w).await;
+    common::permit_spend(&w.alice, &w.client, space).await;
     let endpoint = &w.alice.endpoint;
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
     let capability = endpoint
@@ -275,7 +301,7 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
             assert_eq!(result.unwrap().reserved, 32);
         }
     }
-    let mut records = local.take();
+    let mut records = without_devices(local.take());
     let expected = [
         "runtime.burn",
         "runtime.maximum",
@@ -305,7 +331,7 @@ async fn accepted_request_claim_and_strict_reservation_including_refusal() {
         .claim(&w.client, space, request, Generation(1))
         .await
         .unwrap();
-    let records = broker.take();
+    let records = without_devices(broker.take());
     world::shutdown(w).await;
     verify_each(
         &records,
@@ -533,9 +559,77 @@ fn egress_record_replays_a_per_principal_burn_refusal() {
 proptest::proptest! {
     #[test]
     fn malformed_runtime_records_fail_closed(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(),0..1024)) {
-        for name in ["runtime.maximum", "runtime.consent.private", "runtime.activation", "runtime.bridge.live", "runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
+        for name in [rtk_adapters::activation::WakeBatch::MACHINE, rtk_adapters::pty::Injection::MACHINE, rtk_bridges::trace::GATE, rtk_bridges::trace::CROSSING, rtk_bridges::trace::START, rtk_bridges::trace::CHOICE, "runtime.maximum", "runtime.consent.private", "runtime.activation", "runtime.bridge.live", "runtime.wake.start", "runtime.wake", "runtime.burn", "runtime.register", "runtime.authorize.claim", "webhook.egress.authorize"] {
             let record = rtk_env::TraceRecord::new(name, bytes.clone(), vec![255], Timestamp::UNIX_EPOCH);
             proptest::prop_assert!(check_runtime_trace(&[record], &[name]).is_err());
         }
     }
+}
+
+#[path = "../../rtk-authority/tests/support/fixture.rs"]
+mod authority_fixture;
+
+/// §15.4. The separate authority changes a controller, then sees the
+/// same journal through the deployment's binding evaluator.
+#[tokio::test]
+async fn authority_controller_history_replays_from_signed_changes() {
+    use rtk_env::Clock;
+    use rtk_identity::{IdentityEvent, JournaledIdentity};
+    use rtk_proto::{
+        ControllerSetChange, ControllerStatement, ControllerStatementBody, KeyMaterial,
+        PrincipalKind, SignedControllerStatement,
+    };
+    let mut fixture = authority_fixture::Fixture::new();
+    let service = fixture
+        .open(
+            Arc::new(rtk_store::SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(rtk_store::SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (person, _) = fixture.enroll(&service, 2, PrincipalKind::Human).await;
+    let principal = person.credential.statement.principal_id;
+    let initial = person.credential.statement.controller_set.unwrap();
+    let old = fixture.controllers.remove(&principal).unwrap();
+    let next = rtk_crypto::SigningKey::generate(&mut fixture.rng, rtk_crypto::KeyClass::Controller);
+    let new = KeyMaterial::Ed25519(next.verifying_key());
+    let now = fixture.clock.now();
+    let change = ControllerStatement {
+        principal,
+        signed_at: now,
+        body: ControllerStatementBody::ControllerChange {
+            base_version: initial.version(),
+            proposed_at: now,
+            change: ControllerSetChange::ReplaceKey {
+                old: KeyMaterial::Ed25519(old[0].verifying_key()).id().unwrap(),
+                new: new.clone(),
+            },
+        },
+    };
+    let signed = SignedControllerStatement::sign_ed25519(change, &[&old[0], &old[1]]).unwrap();
+    let journal = [JournaledIdentity {
+        position: 1,
+        sequenced_at: now,
+        event: IdentityEvent::Statement(signed),
+    }];
+    let sink = Arc::new(MemorySink::new());
+    assert!(service.trace_decisions(sink.clone()));
+    let standing = service
+        .follow_journal(principal, &journal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(standing.controllers.unwrap().keys().contains(&new));
+    service
+        .follow_journal_with(principal, &journal, |entries, context, at| {
+            rtk_sdk::replay_authority(entries, context, at)
+                .map_err(|e| rtk_authority::Error::Refused(e.outcome()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let mut records = sink.take();
+    let expected = [rtk_authority::CONTROLLER_MACHINE; 2];
+    check_runtime_trace(&records, &expected).unwrap();
+    records[1].decision.clear();
+    assert!(check_runtime_trace(&records, &expected).is_err());
 }

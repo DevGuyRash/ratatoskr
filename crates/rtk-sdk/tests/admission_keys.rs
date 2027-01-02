@@ -57,6 +57,18 @@ where
             .any(|window| window == b"sealed note that must not reach the broker"),
         "join notes are sealed to the admission key"
     );
+    let window = rtk_types::DurationMs::from_days(21);
+    for member in [&alice, &bob, &carol] {
+        member
+            .endpoint
+            .configure_operational_defaults(rtk_types::OperationalDefaults {
+                airlock_window: window,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let earliest = pki.now().saturating_add(window);
     let request = carol
         .endpoint
         .seal_join_request(
@@ -66,6 +78,15 @@ where
         )
         .await
         .unwrap();
+    assert!(
+        alice
+            .endpoint
+            .open_join_request(request.clone())
+            .await
+            .unwrap()
+            .expires
+            >= earliest
+    );
     assert_eq!(
         alice
             .endpoint
@@ -107,23 +128,10 @@ where
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // Bob was not online with his new right yet. The space can be asked meanwhile.
     assert_eq!(
-        alice
-            .endpoint
-            .admission_public_key(space)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
-    );
-    assert_eq!(
-        alice
-            .endpoint
-            .rotate_admission_key(space)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::PolicyInputStale
+        alice.endpoint.admission_public_key(space).await.unwrap(),
+        first
     );
     let id = bob
         .endpoint
@@ -411,6 +419,7 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
             retention_class: Default::default(),
             effect_class: None,
             idempotency_key: rtk_proto::IdempotencyKey([generation as u8; 16]),
+            file_commitment: None,
             content_commitment: rtk_crypto::ContentCommitment([0; 32]),
             policy_generation: info.policy_generation,
             capability_ref: None,
@@ -441,6 +450,7 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
     assert_eq!(
         report.denial,
         Some(rtk_proto::Denial {
+            sealed_rule: None,
             message,
             outcome: Outcome::PolicyInputStale,
         }),

@@ -1044,10 +1044,41 @@ async fn link_order_an_earlier_revocation_is_not_an_automatic_ending() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_frees_the_reservation_for_another_guest_without_a_creator_decision() {
+    let _turn = turn().await;
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = room(&world).await;
+    let (carol, client) = stranger(&world, 429).await;
+    let alice = &world.alice.endpoint;
+    let (link, url) = create(&world, request(&world, space, &[thread], true)).await;
+    let first = redeem(&world, &carol, &url).await.unwrap();
+    drive(
+        &[(&carol.endpoint, &client), (alice, &world.client)],
+        "the redemption",
+        || async { !alice.link_redeemers(link).await.unwrap().is_empty() },
+    )
+    .await;
+    carol
+        .endpoint
+        .cancel_redemption(space, first.request)
+        .await
+        .unwrap()
+        .unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert!(alice.link_redeemers(link).await.unwrap().is_empty());
+    let (dave, waiting) = stranger(&world, 430).await;
+    admit(&world, link, &url, &dave, &waiting).await;
+    for client in [client, waiting, bob_client] {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
 /// The person cancels while the server's answer to the redemption is under way. The cancel holds: the
-/// answer does not undo it, nor a restart, nor an invitation of the creator, who knows of no cancel.
-/// Opening the link anew is a new redemption, and it comes in although the creator still says yes to
-/// the first one.
+/// answer does not undo it, nor a restart. The creator hears the cancellation even if an
+/// invitation crossed it. Opening the link anew starts a new redemption.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_holds_against_an_answer_that_is_under_way() {
     let _turn = turn().await;
@@ -1086,7 +1117,12 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
         let now = status(&carol.endpoint, &first).await;
         assert_eq!(now, JoinStatus::NotAdmitted);
     }
-    assert_eq!(status(alice, &first).await, JoinStatus::Pending);
+    drive(
+        &[(alice, &world.client)],
+        "the cancellation arrives",
+        || async { status(alice, &first).await == JoinStatus::NotAdmitted },
+    )
+    .await;
 
     // Set back, so that this one would look like the earlier one.
     clock.set(-30_000);
@@ -1102,7 +1138,7 @@ async fn a_cancel_holds_against_an_answer_that_is_under_way() {
 }
 
 /// The same for the creator: it takes its yes back while the server's answer about the use of the
-/// ticket is under way. The use is spent, and nobody comes in.
+/// ticket is under way. The next guest can use the same link.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_no_holds_against_a_use_that_is_under_way() {
     let _turn = turn().await;
@@ -1142,6 +1178,9 @@ async fn a_no_holds_against_a_use_that_is_under_way() {
     .await;
     let members = alice.space_info(space).await.unwrap().members;
     assert!(!members.contains(&carol.principal));
+    let (other, waiting) = stranger(&world, 432).await;
+    admit(&world, link, &url, &other, &waiting).await;
+    waiting.stop().await.ok();
     for client in [client, bob_client] {
         client.stop().await.ok();
     }
@@ -1800,7 +1839,14 @@ async fn end_invitations_bars_a_lapsed_guest_still_being_told() {
     withdrawn(Withdrawal::AfterLapse).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_return_without_the_withdrawal_still_bars_the_guest() {
+    let _turn = turn().await;
+    withdrawn(Withdrawal::Return).await;
+}
+
 enum Withdrawal {
+    Return,
     Here,
     HereAfterRestart,
     Elsewhere,
@@ -1811,7 +1857,7 @@ enum Withdrawal {
 
 async fn withdrawn(when: Withdrawal) {
     let away = !matches!(when, Withdrawal::Here);
-    let withheld = matches!(when, Withdrawal::Withheld);
+    let withheld = matches!(when, Withdrawal::Withheld | Withdrawal::Return);
     let elsewhere = withheld || matches!(when, Withdrawal::Elsewhere | Withdrawal::Removal);
     let clock = common::OffClock::new(if away { -90_000_000 } else { 0 });
     let mut world = clocked_world(&clock).await;
@@ -1858,7 +1904,7 @@ async fn withdrawn(when: Withdrawal) {
             .unwrap();
         Some(bob_client.wait_accepted(removed, WAIT).await.unwrap())
     } else if elsewhere {
-        empower(&world, space, &bob, &["space:admin"]).await;
+        empower(&world, space, &bob, &["space:admin", "invite"]).await;
         common::stopped(&world.client).await;
         let sent = bob
             .endpoint
@@ -1942,8 +1988,28 @@ async fn withdrawn(when: Withdrawal) {
                 alice.drive_pending_joins(&world.client).await.unwrap();
             }
             *of.lock().unwrap() = None;
-            let asked = alice.request_state_confirmations().await.unwrap();
-            assert!(!asked.is_empty());
+            if matches!(when, Withdrawal::Return) {
+                let (other, connection) = stranger(&world, 457).await;
+                common::introduce(&bob, &other).await;
+                common::introduce(&world.alice, &other).await;
+                common::join(&world.pki, &bob, &bob_client, &other, space).await;
+                common::eventually(alice, || async {
+                    alice.rejoin_request(space, bob.principal).await.is_ok()
+                })
+                .await;
+                let request = alice.rejoin_request(space, bob.principal).await.unwrap();
+                let pending = bob.endpoint.readmit(request).await.unwrap();
+                bob_client
+                    .wait_accepted(pending.commit, WAIT)
+                    .await
+                    .unwrap();
+                let welcome = bob.endpoint.welcome(pending).await.unwrap();
+                alice.accept_welcome(welcome).await.unwrap();
+                connection.stop().await.ok();
+            } else {
+                let asked = alice.request_state_confirmations().await.unwrap();
+                assert!(!asked.is_empty());
+            }
             common::eventually(alice, || async { !held().await }).await;
         }
     }
@@ -2566,9 +2632,9 @@ async fn one_join(
     if meaning != Meaning::LinkEnded {
         let info = world.client.link_get(space, link, world.origin()).await;
         let info = info.unwrap();
-        assert_eq!(info.redemptions, if is_in { 1 } else { used }, "{case}");
+        assert_eq!(info.redemptions, u32::from(is_in), "{case}");
         // Unless its last use is spent, the link is still there.
-        let stands = !is_in && used < uses;
+        let stands = !is_in;
         if stands && meaning == Meaning::No {
             stays_out(world, link, &url, (&carol, &client)).await;
         }
@@ -3009,8 +3075,14 @@ async fn another_admin_can_decline_the_guests_other_device() {
     common::eventually(alice, || async {
         let _ = bob.endpoint.maintain_admission_keys(&bob_client).await;
         let _ = alice.maintain_admission_keys(&world.client).await;
-        alice.admission_public_key(space).await.is_ok()
-            && bob.endpoint.admission_public_key(space).await.is_ok()
+        // The first key can be hers alone.
+        let Ok(key) = alice.admission_public_key(space).await else {
+            return false;
+        };
+        let package = rtk_proto::KeyPackageRef([47; 32]);
+        let probe = phone.endpoint.seal_join_request(key, package, "".into());
+        let probe = probe.await.unwrap();
+        bob.endpoint.open_join_request(probe).await.is_ok()
     })
     .await;
     let key = alice.admission_public_key(space).await.unwrap();
@@ -3045,6 +3117,65 @@ async fn another_admin_can_decline_the_guests_other_device() {
         vec![carol.principal]
     );
     for session in [mobile, client, bob_client] {
+        session.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// §13.9: everybody who can read the requests stays away. Whoever came after the key was shared
+/// makes the next one after an hour, and gets the earlier requests once somebody is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_makes_the_key_when_nobody_answers() {
+    let _turn = turn().await;
+    let clock = common::OffClock::new(-90_000_000);
+    let mut world = clocked_world(&clock).await;
+    let (space, _, bob, bob_client) = open_room(&world).await;
+    common::eventually(&world.alice.endpoint, || async {
+        let alice = &world.alice.endpoint;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        alice.space_listing(space).await.unwrap().card.is_some()
+    })
+    .await;
+    let (carol, client) = stranger(&world, 478).await;
+    let id = rtk_types::RequestId::from_bytes([48; 16]);
+    let key = world.alice.endpoint.admission_public_key(space).await;
+    let sealed = carol
+        .endpoint
+        .prepare_join_request_with_key(space, id, key.unwrap(), "please".into())
+        .await
+        .unwrap();
+    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    common::eventually(&world.alice.endpoint, || async {
+        let listed = world.alice.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == id)
+    })
+    .await;
+
+    let (dave, mut daves) = world::second_member(&world, space, 479).await;
+    empower(&world, space, &dave, &["invite"]).await;
+    for _ in 0..20 {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let early = dave.endpoint.admission_public_key(space).await;
+    assert_eq!(early.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let away = DurationMs::from_hours(1).saturating_add(DurationMs::from_secs(60));
+    away_for(&mut world, &clock, &bob, (&dave, &mut daves), away).await;
+    common::eventually(&dave.endpoint, || async {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        dave.endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+
+    common::eventually(&dave.endpoint, || async {
+        let alice = &world.alice.endpoint;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        let listed = dave.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == id)
+    })
+    .await;
+    for session in [client, daves, bob_client] {
         session.stop().await.ok();
     }
     shutdown(world).await;

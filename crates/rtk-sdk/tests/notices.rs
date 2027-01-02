@@ -93,7 +93,10 @@ impl<T: FrameTransport> FrameTransport for InjectTransport<T> {
 fn notice(pki: &common::Pki, space: SpaceId, seq: u64, notice: Notice) -> Frame {
     let annotation = Signed::sign(
         DeliveryAnnotation {
+            wake_window: None,
             readmitted: None,
+            proven_parent: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: Seq(seq),
@@ -188,12 +191,13 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
         .apply_initial_broker_notice(initial)
         .await
         .unwrap();
+    let request = RequestId::from_bytes([169; 16]);
     let stale: NoticeDeliver = notice(
         &pki,
         space,
         2,
         Notice::BudgetSettled {
-            request: RequestId::from_bytes([169; 16]),
+            request,
             ledger: "generation-fence".into(),
             settlement: rtk_broker::budget::Settlement::Usage { actual: 0 },
         },
@@ -216,16 +220,72 @@ async fn notices_authenticate_initial_policy_epoch_and_sequencer_generation() {
     let mut current = stale;
     current.annotation.statement.generation = Generation(8);
     current.annotation = Signed::sign(current.annotation.statement, &pki.broker).unwrap();
-    member
+    // §5.1, §18.4. The carrier can sign an old stamp or alter the notice
+    // inside its own signed bundle. Neither supplies the missing position.
+    let signed = member
         .endpoint
-        .apply_initial_broker_notice(current)
+        .export_bundle(space, Seq(1), rtk_proto::MAX_BUNDLE_LEN, 100)
         .await
         .unwrap();
+    let stamp = rtk_proto::UnverifiedBundle::decode(&signed[0])
+        .unwrap()
+        .verify(&member.endpoint.device_key())
+        .unwrap()
+        .manifest()
+        .stamp;
+    let exporter = member
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    let file = |item: &NoticeDeliver, generation| {
+        let stamp = rtk_proto::FreshnessStamp {
+            sequencer_generation: Generation(generation),
+            ..stamp
+        };
+        let item = rtk_proto::BundleItem::BrokerNotice(rtk_codec::to_vec(item).unwrap());
+        rtk_proto::Bundle::seal(&exporter, member.device, space, stamp, 1, 1, vec![item])
+            .unwrap()
+            .encode()
+            .unwrap()
+    };
+    let mut forged = current.clone();
+    let Notice::BudgetSettled { ledger, .. } = &mut forged.notice else {
+        unreachable!()
+    };
+    ledger.push('!');
+    for (bytes, expected) in [
+        (file(&current, 6), Outcome::BundleStale),
+        (file(&forged, 8), Outcome::SignatureInvalid),
+    ] {
+        let report = member.endpoint.import_bundle(bytes).await.unwrap();
+        assert_eq!(report.items[0].outcome, Some(expected));
+        assert_eq!(
+            member.endpoint.space_info(space).await.unwrap().cursor,
+            Seq(1)
+        );
+        assert_eq!(
+            member
+                .endpoint
+                .request_budget_settlement(space, request)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let genuine = file(&current, 8);
+    for _ in 0..2 {
+        let report = member
+            .endpoint
+            .import_bundle(genuine.clone())
+            .await
+            .unwrap();
+        assert_eq!(report.items[0].outcome, None);
+    }
     assert_eq!(
         member.endpoint.space_info(space).await.unwrap().cursor,
         Seq(2)
     );
-    let request = RequestId::from_bytes([169; 16]);
     let key = [space.as_bytes().as_slice(), request.as_bytes().as_slice()].concat();
     let expected = member
         .endpoint
@@ -1771,6 +1831,7 @@ fn feed_page(
     let sign = |statement| Signed::sign(statement, &pki.broker).unwrap();
     rtk_broker::burn_feed::Page {
         query: rtk_broker::burn_feed::Query {
+            witnessed: None,
             space,
             after: 0,
             nonce: [0; 32],
@@ -1793,6 +1854,7 @@ fn feed_page(
             prev_hash: entry.prev_hash(),
             notice: Some(notice),
             proof,
+            compacted: None,
         })],
     }
 }
@@ -2475,6 +2537,33 @@ async fn nothing_passes_a_hidden_message_that_left_already() {
     let sent = common::exported_messages(&ahead.bob, ahead.space).await;
     assert!(sent.is_empty());
     ahead.a.close().await;
+}
+
+/// Bob deletes something for himself while a burn ahead of the log holds back what he wrote. The keys
+/// that sealed what he deleted are renewed at once (§8.1), whether or not the text was sealed already,
+/// and the text keeps waiting. It would otherwise hold the renewal up for as long as a day.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keys_are_renewed_ahead_of_a_hidden_message() {
+    for (seed, sealed) in [(232, true), (234, false)] {
+        let ahead = Ahead::new(seed).await;
+        let endpoint = &ahead.bob.endpoint;
+        let made = ahead.write("made of it", true, false).await;
+        if sealed {
+            ahead.seal().await;
+        }
+        ahead.burn().await;
+        assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+        endpoint.burn_local(ahead.own).await.unwrap();
+        endpoint.outbox_batch(16).await.unwrap();
+        let exported = common::exported_items(&ahead.bob, ahead.space).await;
+        assert!(matches!(
+            &exported[..],
+            [rtk_proto::BundleItem::SignedCommit(_)]
+        ));
+        let status = endpoint.outbox_status(made).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
+        ahead.a.close().await;
+    }
 }
 
 /// Bob quotes a message and then closes the space, while a burn of that message is ahead of the log. The

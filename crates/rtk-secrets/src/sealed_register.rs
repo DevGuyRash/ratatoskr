@@ -102,6 +102,26 @@ impl SealedSpendLog {
     pub fn winner(&self, command: &[u8; 32]) -> Option<&WonReservation> {
         self.winners.get(command)
     }
+    /// Which previously accepted reservations are absent from an authenticated
+    /// projection of the same policy (§18.4). Neither log is changed and
+    /// the caller learns no command, use name or value.
+    pub fn excluded(&self, selected: &Self) -> Result<Vec<Seq>> {
+        if self.policy != selected.policy || self.space != selected.space {
+            return Err(Error::policy("spend recovery scope"));
+        }
+        let mut positions = Vec::new();
+        for (command, winner) in &self.winners {
+            let stamp = winner.stamp();
+            if selected.winner(command).map(WonReservation::stamp) != Some(stamp)
+                && let crate::budget::SpendStamp::Sequenced { seq, .. } = stamp
+            {
+                positions.push(seq);
+            }
+        }
+        positions.sort_unstable();
+        Ok(positions)
+    }
+
     pub fn proposal(
         &self,
         custodian: CustodianId,
@@ -205,26 +225,8 @@ impl SealedSpendLog {
                         "state opening unavailable",
                     )
                 })?;
-                if plaintext.len() > 1024 * 1024
-                    || plaintext.len() as u64 != u64::from(header.size_bucket.0)
-                {
-                    return Err(Error::malformed("state opening size"));
-                }
-                let body = rtk_proto::SealedBody::from_plaintext(plaintext)
-                    .map_err(|_| Error::malformed("state opening"))?;
-                let encoded = body
-                    .encode()
-                    .map_err(|_| Error::malformed("state encoding"))?;
-                let context = header
-                    .commitment_input()
-                    .map_err(|_| Error::malformed("state commitment header"))?;
-                rtk_crypto::verify_opening(
-                    &header.content_commitment,
-                    &body.franking_key,
-                    &context,
-                    &encoded,
-                )
-                .map_err(|_| Error::new(Outcome::SignatureInvalid, "state commitment opening"))?;
+                let body = rtk_proto::custody::open_body(header, plaintext)
+                    .map_err(|outcome| Error::new(outcome, "state opening"))?;
                 let Payload::State(write) = body.payload else {
                     return Err(Error::malformed("state kind mismatch"));
                 };

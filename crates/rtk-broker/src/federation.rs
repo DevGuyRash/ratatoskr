@@ -31,8 +31,9 @@
 //!   peer pinned to speak for the device's org, and a sequencer serves a relayed device only for
 //!   a peer pinned to speak for its org.
 //! - **Revocation first.** Revocations of a broker's homed principals go to every peer on a
-//!   priority lane that the link always drains before ordinary traffic, and again in full when a
-//!   link comes up after a partition. Each carries the principal's credential, so a peer checks
+//!   priority lane. After local confirmation only a frame already taken may finish first.
+//!   Each pass follows the applied index to a fixed tail so other nodes cannot keep extending it.
+//!   A reconnect replays from the peer's checkpoints. Each event carries the principal's credential, so a peer checks
 //!   under the org's pinned root that the principal belongs to an org the sender speaks for; it
 //!   then commits the revocation journal-first to its own authority journal, enforces it like
 //!   its own (§18.6), and sends it from that journal to its other peers, so a
@@ -43,6 +44,13 @@
 //!   Space-scoped secret ends use signed member notices on their own
 //!   bounded lane behind revocations. They replay by member cursor before ordinary
 //!   items, without giving a nonmember peer a copy of the journal.
+//! - **Replacements.** The members of a space can appoint another server of its sequencer's org
+//!   (§18.4). The operator of each partner pins it beside the lost one and says which one it
+//!   `replaces`. It homes nobody: it answers for the spaces it was appointed to, and passes on the
+//!   revocations of the org that its stores hold. Its link asks for no fresh head of the org's log,
+//!   which may have been lost with the home. Every admission still does. A peer's device goes
+//!   through its home to it like to any sequencer, and decides itself, by the votes, whether it
+//!   takes what comes from there.
 //! - **Handles.** A handle of a domain a peer hosts resolves through that peer's KT, by exact
 //!   match, and an unknown name gets the same not-found as any other (§18.1, §13.9).
 //! - **Introductions.** A sender's requests about an introduction to a principal of a peer's org go
@@ -88,6 +96,7 @@ use tokio_util::sync::CancellationToken;
 use crate::authority::Foreign;
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
+use crate::partner_keys::PartnerKeys;
 use crate::router::Router;
 use crate::session::{Session, Sessions};
 use crate::unproven::ForeignRevocation;
@@ -122,6 +131,8 @@ const IN_FLIGHT: usize = 256;
 /// What else a link runs at once, for the agreement of an own cluster. The asker holds back everything
 /// else at [`IN_FLIGHT`], so nothing takes this room.
 const AGREEMENT: usize = 64;
+/// Devices that one message from a partner can wake.
+const WOKEN: usize = 256;
 /// Questions, of those [`IN_FLIGHT`], other than where a space is that this broker has open at one peer.
 /// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
 /// answer nobody hears that a space does not exist.
@@ -155,7 +166,7 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// Its broker ID.
+    /// Its broker ID, by the key it is pinned with.
     pub fn id(&self) -> BrokerId {
         BrokerId::from_key(&self.key)
     }
@@ -186,11 +197,42 @@ pub struct PeerHello {
     pub exporter: [u8; 32],
     /// When it was sent.
     pub at: Timestamp,
+    /// The sender's signed key changes ([`crate::KeyNews`]), for a receiver that still pins an
+    /// older key (§7.6). They prove themselves, so the receiver reads them before it can check
+    /// this greeting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub key_changes: Vec<u8>,
 }
 
 impl Statement for PeerHello {
     fn statement_class(&self) -> StatementClass {
         PEER_HELLO
+    }
+}
+
+/// The recipient's home asks the named sequencer about one shared space
+/// after declining an introduction (§12.9). No introduction content travels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMembership {
+    home: BrokerId,
+    sequencer: BrokerId,
+    space: SpaceId,
+    sender: DeviceAddress,
+    key: VerifyingKey,
+    recipient: rtk_types::PrincipalId,
+    nonce: [u8; 32],
+}
+
+/// A fresh roster attestation and the recipient's consent to this sequencer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipProof {
+    attestation: Signed<SharedMembership>,
+    admission: Signed<rtk_proto::admission::AdmissionReceipt>,
+}
+
+impl Statement for SharedMembership {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.federation.shared-membership/1", KeyClass::Broker)
     }
 }
 
@@ -324,6 +366,21 @@ pub enum PeerMessage {
         /// The device's frame.
         frame: Frame,
     },
+    /// The sequencer established visibility for this exact request (§13.9).
+    /// This only changes the wait for the answer. It grants no access.
+    Visible {
+        id: u64,
+    },
+    /// Check the present roster as the sequencer (§12.9).
+    CheckMembership {
+        id: u64,
+        question: Box<SharedMembership>,
+    },
+    /// A live answer and the admission binding the recipient to this sequencer.
+    MembershipChecked {
+        id: u64,
+        proof: Option<Box<MembershipProof>>,
+    },
     /// The answer to a request.
     Response {
         /// The request.
@@ -349,10 +406,19 @@ pub enum PeerMessage {
         /// The device's session at its home broker.
         session: SessionId,
     },
+    /// The sender sequenced something for these devices, which the receiver homes and which have no
+    /// session there. Content-free, like the ping it leads to (§5, §11.4).
+    Wake {
+        /// The devices.
+        devices: Vec<DeviceAddress>,
+    },
     /// An authority event about a principal the sender homes (revocations, priority lane).
     Authority {
         /// Its route.
         route: Route,
+        /// Revocation evidence only. Never install this key for admissions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<Box<rtk_identity::IdentityAuthorityKeyCertificate>>,
         /// The principal's credential, naming its org.
         credential: Box<Signed<PrincipalCredential>>,
         /// The event.
@@ -462,6 +528,31 @@ pub enum PeerMessage {
         last: bool,
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
+    },
+    /// A courier brought a send from a member homed at this peer (§5.1, §18.1).
+    /// Check only the presented device and credential. No space or message travels here.
+    CheckRelay {
+        id: u64,
+        certificate: Box<Signed<DeviceCertificate>>,
+        credential: Box<Signed<PrincipalCredential>>,
+    },
+    /// The current home restriction, or no standing for that exact pair.
+    RelayChecked {
+        id: u64,
+        probationary: Option<bool>,
+    },
+    /// The home broker of a webhook's owner asks the space's sequencer what it must know to serve it
+    /// (§17.3, §18.7).
+    HookQuestion {
+        id: u64,
+        route: Route,
+        space: SpaceId,
+        origin: Box<Origin>,
+        question: crate::partner_hook::HookQuestion,
+    },
+    HookAnswer {
+        id: u64,
+        answer: Result<Box<crate::partner_hook::HookFacts>, rtk_types::Outcome>,
     },
 }
 
@@ -635,19 +726,48 @@ struct Observed {
     spaces: BTreeMap<SpaceId, BTreeSet<BrokerId>>,
 }
 
+struct Pending {
+    peer: BrokerId,
+    reply: oneshot::Sender<PeerMessage>,
+    visibility: Option<crate::session::Visibility>,
+}
+
+/// A single progress indication on the same authenticated link as the question.
+#[derive(Clone)]
+pub(crate) struct VisibilityReport {
+    link: mpsc::Sender<PeerMessage>,
+    id: u64,
+}
+
+impl VisibilityReport {
+    pub(crate) fn send(&self) {
+        let _ = self.link.try_send(PeerMessage::Visible { id: self.id });
+    }
+}
+
 /// The federation state of one broker.
 pub(crate) struct Federation {
-    own_statement: crate::wire::Forwarder,
+    pub(crate) own_statement: crate::wire::Forwarder,
     // Retain one statement per forwarder, shared across the spaces it serves.
     observed: Mutex<Observed>,
     id: BrokerId,
+    /// This server's name towards the other nodes of its cluster. It differs from `id` where they
+    /// share the key their members appointed (§18.4).
+    node: BrokerId,
     clock: Arc<dyn rtk_env::Clock>,
     peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
     /// Where the log of each peer's org is read while this broker runs.
     logs: Vec<(BrokerId, OrgId, crate::LogSource, rtk_net::Network)>,
+    /// By the name each one keeps here ([`crate::partner_keys`]). So is everything below that is
+    /// filed by peer.
     peers: BTreeMap<BrokerId, Peer>,
+    /// The peers that stand in for another one whose spaces moved to them, with that one's name.
+    stand_ins: BTreeMap<BrokerId, BrokerId>,
+    /// The key changes of those peers.
+    followed: Arc<PartnerKeys>,
     server: Arc<rustls::ServerConfig>,
-    network: rtk_net::Network,
+    /// How to reach each peer. A replacement can use the lost server's name at another address.
+    networks: BTreeMap<BrokerId, rtk_net::Network>,
     listen: SocketAddr,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) router: Arc<Router>,
@@ -656,7 +776,7 @@ pub(crate) struct Federation {
     /// The questions waiting for an answer, with the peer asked. An entry leaves when its
     /// answer arrives, when its asker stops waiting (whatever the reason), or when the link to
     /// that peer goes down.
-    pending: Mutex<HashMap<u64, (BrokerId, oneshot::Sender<PeerMessage>)>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     rooms: BTreeMap<BrokerId, Room>,
     /// Located spaces: the next broker toward each one's sequencer, and the forwarding brokers
     /// beyond it.
@@ -679,18 +799,21 @@ pub(crate) struct Federation {
     /// The other members of this broker's cluster. They share its store, so none has a space that it
     /// does not know.
     cluster: OnceLock<BTreeSet<BrokerId>>,
+    /// While a return from a partner waits for the majority: only the members of the own cluster
+    /// link, and nothing passes but their agreement (§18.3, §19 step 4).
+    members_only: std::sync::atomic::AtomicBool,
     enrollment_turn: AtomicU64,
 }
 
 /// Resolves only the configured peers' names, to their pinned addresses.
-struct PeerDns(BTreeMap<String, IpAddr>);
+struct PeerDns(String, IpAddr);
 
 impl rtk_net::Dns for PeerDns {
     fn resolve<'a>(
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>, rtk_net::Error>> + Send + 'a>> {
-        let answer = self.0.get(host).copied();
+        let answer = (self.0 == host).then_some(self.1);
         Box::pin(async move {
             answer
                 .map(|address| vec![address])
@@ -715,6 +838,29 @@ impl Federation {
     #[cfg(feature = "raft")]
     pub(crate) fn is_pinned(&self, peer: BrokerId) -> bool {
         self.peers.contains_key(&peer)
+    }
+
+    fn is_member(&self, peer: BrokerId) -> bool {
+        self.cluster.get().is_some_and(|all| all.contains(&peer))
+    }
+
+    fn members_only(&self) -> bool {
+        self.members_only.load(Ordering::Acquire)
+    }
+
+    /// Whether the links to `peer` carry the cluster's agreement and nothing else. Of the nodes that
+    /// share a key only one serves, and the others know nothing that it does not.
+    fn only_agrees(&self, peer: BrokerId) -> bool {
+        self.node != self.id && self.is_member(peer)
+    }
+
+    /// The name this server has towards `peer`.
+    fn own_id(&self, peer: BrokerId) -> BrokerId {
+        if self.only_agrees(peer) {
+            self.node
+        } else {
+            self.id
+        }
     }
 
     /// Whether this broker peers with any other than the members of its own cluster.
@@ -749,42 +895,48 @@ impl Federation {
             _ => None,
         }
     }
-    /// Federation over `settings`, for the broker `id`.
+    /// Federation over `settings`, for the broker that signed `own_statement`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        id: BrokerId,
         settings: FederationSettings,
         clock: Arc<dyn rtk_env::Clock>,
+        kt_max_staleness: DurationMs,
         sessions: Arc<Sessions>,
         router: Arc<Router>,
         own_statement: crate::wire::Forwarder,
+        node: BrokerId,
+        followed: Arc<PartnerKeys>,
+        replaces: &[(VerifyingKey, VerifyingKey)],
     ) -> BrokerResult<Self> {
+        let id = BrokerId::from_key(&own_statement.key);
         let config = |what: &str| BrokerError::Config(format!("federation: {what}"));
         let mut roots = Vec::new();
-        let mut policy = rtk_net::NetworkPolicy::default();
-        let mut names = BTreeMap::new();
+        let mut routes = BTreeMap::new();
         let mut peers = BTreeMap::new();
         let mut peer_heads = BTreeMap::new();
         let mut logs = Vec::new();
         for peer in settings.peers {
-            if peer.id() == id {
+            if [id, node].contains(&peer.id()) {
                 return Err(config("a broker cannot peer with itself"));
             }
+            let name = followed.with(|known| known.name(&peer.key));
             for org in &peer.orgs {
                 let kt = peer
                     .kt
                     .get(org)
                     .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?;
-                if let Some(head) = kt.starting(clock.now())? {
-                    peer_heads.insert((peer.id(), *org), head);
+                if let Some(head) = kt.starting(clock.now(), kt_max_staleness)? {
+                    peer_heads.insert((name, *org), head);
                 }
                 if let Some(source) = &kt.source {
                     let network = source.network(clock.clone())?;
-                    logs.push((peer.id(), *org, source.clone(), network));
+                    logs.push((name, *org, source.clone(), network));
                 }
             }
             roots.extend(peer.roots.iter().cloned());
             let destination = rtk_net::Destination::parse(&peer.url())
                 .map_err(|_| config("unusable peer name"))?;
+            let mut policy = rtk_net::NetworkPolicy::default();
             policy
                 .allowed_ports
                 .insert((rtk_net::Protocol::Wss, peer.address.port()));
@@ -794,11 +946,34 @@ impl Federation {
                     origin: destination.origin().clone(),
                     addresses: [peer.address.ip()].into(),
                 });
-            names.insert(peer.name.clone(), peer.address.ip());
-            peers.insert(peer.id(), peer);
+            routes.insert(
+                name,
+                (policy, PeerDns(peer.name.clone(), peer.address.ip())),
+            );
+            if peers.insert(name, peer).is_some() {
+                return Err(config("two entries name the same server"));
+            }
         }
         if roots.is_empty() {
             return Err(config("no peer CA configured"));
+        }
+        let mut stand_ins = BTreeMap::new();
+        for (new, lost) in replaces {
+            let [new, lost] = [new, lost].map(|key| followed.with(|known| known.name(key)));
+            if !peers
+                .get(&new)
+                .is_some_and(|peer| peer.orgs.is_empty() && peer.handle_domains.is_empty())
+            {
+                return Err(config(
+                    "a replacement homes nobody, so its entry names no orgs and no handle domains",
+                ));
+            }
+            if new == lost || !peers.get(&lost).is_some_and(|peer| !peer.orgs.is_empty()) {
+                return Err(config(
+                    "`replaces` has to name the key of the lost server, whose entry stays",
+                ));
+            }
+            stand_ins.insert(new, lost);
         }
         let server = rtk_net::tls::server_config(
             &settings.identity,
@@ -813,17 +988,27 @@ impl Federation {
             clock.clone(),
         )
         .map_err(|_| config("unusable TLS identity or peer CA"))?;
+        let networks = routes
+            .into_iter()
+            .map(|(peer, (policy, dns))| {
+                let network = rtk_net::Network::new(policy, Arc::new(dns), client.clone());
+                (peer, network)
+            })
+            .collect();
         let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
+            node,
             clock,
             own_statement,
             observed: Mutex::default(),
             peer_heads: Mutex::new(peer_heads),
             logs,
             peers,
+            stand_ins,
+            followed,
             server,
-            network: rtk_net::Network::new(policy, Arc::new(PeerDns(names)), client),
+            networks,
             listen: settings.listen,
             sessions,
             router,
@@ -841,16 +1026,46 @@ impl Federation {
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
             cluster: OnceLock::new(),
+            members_only: Default::default(),
             enrollment_turn: AtomicU64::new(0),
         })
     }
 
     /// Whether `peer` is pinned to speak for `org` (it homes the org's principals, or relays
-    /// for the broker that does).
-    fn speaks_for(&self, peer: BrokerId, org: OrgId) -> bool {
-        self.peers
-            .get(&peer)
-            .is_some_and(|pinned| pinned.orgs.contains(&org))
+    /// for the broker that does, or took over spaces from it).
+    pub(crate) fn speaks_for(&self, peer: BrokerId, org: OrgId) -> bool {
+        let speaks = |peer| {
+            self.peers
+                .get(peer)
+                .is_some_and(|pinned| pinned.orgs.contains(&org))
+        };
+        speaks(&peer) || self.stand_ins.get(&peer).is_some_and(speaks)
+    }
+
+    /// The keys that a completed admission can carry when `peer` shows it: its own, and those of
+    /// the server whose spaces moved to it (§18.4). An admission outlives the move.
+    pub(crate) fn admission_keys(&self, peer: BrokerId) -> Vec<VerifyingKey> {
+        let mut keys = self.peer_line(peer);
+        // A replacement can have been replaced itself, so the others count as well.
+        if let Some(lost) = self.stand_ins.get(&peer) {
+            for (other, _) in self.stand_ins.iter().filter(|(_, of)| *of == lost) {
+                if *other != peer {
+                    keys.extend(self.peer_line(*other));
+                }
+            }
+            keys.extend(self.peer_line(*lost));
+        }
+        keys
+    }
+
+    /// Whether `org` is a partner's and no peer that speaks for it is linked.
+    pub(crate) fn is_cut_off(&self, org: OrgId) -> bool {
+        let peers = self.peers.keys();
+        let mut links = peers
+            .filter(|peer| self.speaks_for(**peer, org))
+            .map(|peer| self.is_linked(*peer))
+            .peekable();
+        links.peek().is_some() && !links.any(|linked| linked)
     }
 
     /// The peer that homes `org`, if any.
@@ -890,12 +1105,81 @@ impl Federation {
     }
 
     pub(crate) fn peer_key(&self, peer: BrokerId) -> Option<VerifyingKey> {
-        self.peers.get(&peer).map(|peer| peer.key)
+        let pinned = self.peers.get(&peer)?.key;
+        Some(self.followed.with(|known| known.newest(pinned)))
     }
 
     /// Every pinned peer's signing key (for verifying their annotations).
-    pub(crate) fn peer_keys(&self) -> impl Iterator<Item = &VerifyingKey> {
-        self.peers.values().map(|peer| &peer.key)
+    pub(crate) fn peer_keys(&self) -> impl Iterator<Item = VerifyingKey> + '_ {
+        self.peers.keys().filter_map(|peer| self.peer_key(*peer))
+    }
+
+    /// The change that retired `key`, if a pinned peer once signed with it.
+    pub(crate) fn change_from(&self, key: &VerifyingKey) -> Option<crate::keys::KeyChange> {
+        let of_a_peer = self
+            .peers
+            .keys()
+            .any(|peer| self.peer_line(*peer).contains(key));
+        of_a_peer
+            .then(|| self.followed.with(|known| known.change_from(key)))
+            .flatten()
+    }
+
+    /// Every key `peer` was known by here, the one in use now last. For what the peer shows or
+    /// kept from before its change, on its own authenticated link.
+    pub(crate) fn peer_line(&self, peer: BrokerId) -> Vec<VerifyingKey> {
+        self.peers.get(&peer).map_or_else(Vec::new, |pinned| {
+            self.followed.with(|known| known.line(pinned.key))
+        })
+    }
+
+    /// The ID that `peer` signs and is addressed with now.
+    pub(crate) fn present_id(&self, peer: BrokerId) -> BrokerId {
+        self.peer_key(peer)
+            .map_or(peer, |key| BrokerId::from_key(&key))
+    }
+
+    /// The peer that uses the key `id` stands for now.
+    pub(crate) fn named(&self, id: BrokerId) -> Option<BrokerId> {
+        self.peers
+            .keys()
+            .copied()
+            .find(|peer| self.present_id(*peer) == id)
+    }
+
+    /// Whether `id` names `peer`, by a key it uses or replaced.
+    pub(crate) fn stands_for(&self, id: &BrokerId, peer: BrokerId) -> bool {
+        *id == peer
+            || self
+                .peer_line(peer)
+                .iter()
+                .any(|key| BrokerId::from_key(key) == *id)
+    }
+
+    /// Follow what a partner showed of its key changes. The members of the own cluster are left
+    /// out: their operator changes them together and names each step in `key_changes` of their entry
+    /// (`rotate-node-keys`).
+    pub(crate) async fn follow<P, J>(
+        self: &Arc<Self>,
+        shared: &Shared<P, J>,
+        news: crate::KeyNews,
+    ) -> BrokerResult<bool>
+    where
+        P: PrimaryStore + JournalApplier + Clone + 'static,
+        J: JournalStore + Clone + 'static,
+    {
+        let federation = self.clone();
+        let (now, staleness) = (shared.now(), shared.bounds.kt_max_staleness());
+        crate::space::run_compute(shared, move || {
+            let partners: Vec<_> = federation
+                .peers
+                .iter()
+                .filter(|(name, _)| !federation.is_member(**name))
+                .map(|(_, peer)| peer)
+                .collect();
+            federation.followed.follow(&news, &partners, now, staleness)
+        })
+        .await
     }
 
     fn link(&self, peer: BrokerId) -> Option<Link> {
@@ -909,14 +1193,14 @@ impl Federation {
     }
 
     pub(crate) fn require_trust(&self, peer: BrokerId) -> BrokerResult<()> {
-        let peer = self
+        let pinned = self
             .peers
             .get(&peer)
             .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
         let heads = self.peer_heads.lock().unwrap_or_else(|e| e.into_inner());
-        for org in &peer.orgs {
+        for org in &pinned.orgs {
             heads
-                .get(&(peer.id(), *org))
+                .get(&(peer, *org))
                 .ok_or_else(|| BrokerError::refused(Outcome::PolicyInputStale))?
                 .require_current(self.clock.now())
                 .map_err(|_| BrokerError::refused(Outcome::PolicyInputStale))?;
@@ -929,12 +1213,15 @@ impl Federation {
         peer: BrokerId,
         org: OrgId,
     ) -> BrokerResult<(crate::PeerKt, rtk_kt::CheckpointNote)> {
-        let pinned = self
+        let mut pinned = self
             .peers
             .get(&peer)
             .and_then(|peer| peer.kt.get(&org))
             .cloned()
             .ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))?;
+        pinned.log_key = self
+            .followed
+            .with(|known| known.newest_log(&pinned.log_key));
         let old = self
             .peer_heads
             .lock()
@@ -975,6 +1262,12 @@ impl Federation {
     }
 
     /// Whether a link to `peer` is up.
+    /// Whether a link to `peer` is up, also one that is still catching up.
+    fn has_link(&self, peer: BrokerId) -> bool {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        links.contains_key(&peer)
+    }
+
     pub(crate) fn is_linked(&self, peer: BrokerId) -> bool {
         self.link(peer).is_some()
     }
@@ -1013,12 +1306,34 @@ impl Federation {
         }
     }
 
+    /// Tell the server that homes `org` that something waits for `devices`. Best effort: each finds
+    /// it when it connects next (§16).
+    pub(crate) fn wake(&self, org: OrgId, devices: Vec<DeviceAddress>) {
+        for peer in self.homes(org) {
+            self.notify(
+                peer,
+                PeerMessage::Wake {
+                    devices: devices.clone(),
+                },
+            );
+        }
+    }
+
     /// Ask `peer` and wait for the answer: within one deadline for finding room, queueing the
     /// question and waiting for its answer. An error when there is no answer by then or the link goes
     /// down. It says whether the question may have left.
     async fn ask(
         &self,
         peer: BrokerId,
+        build: impl FnOnce(u64) -> PeerMessage,
+    ) -> Result<PeerMessage, Silence> {
+        self.ask_with_visibility(peer, None, build).await
+    }
+
+    async fn ask_with_visibility(
+        &self,
+        peer: BrokerId,
+        visibility: Option<crate::session::Visibility>,
         build: impl FnOnce(u64) -> PeerMessage,
     ) -> Result<PeerMessage, Silence> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -1045,7 +1360,14 @@ impl Federation {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, (peer, reply));
+            .insert(
+                id,
+                Pending {
+                    peer,
+                    reply,
+                    visibility,
+                },
+            );
         // Forget the question however this ends, including when the asker is cancelled.
         let _forget = Forget {
             federation: self,
@@ -1066,10 +1388,8 @@ impl Federation {
 
     fn answer(&self, peer: BrokerId, id: u64, message: PeerMessage) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending
-            .get(&id)
-            .is_some_and(|(expected, _)| *expected == peer)
-            && let Some((_, reply)) = pending.remove(&id)
+        if pending.get(&id).is_some_and(|waiting| waiting.peer == peer)
+            && let Some(Pending { reply, .. }) = pending.remove(&id)
         {
             let _ = reply.send(message);
         }
@@ -1105,8 +1425,12 @@ impl Federation {
             .unwrap_or_else(|e| e.into_inner())
             .get(&space)
             .copied();
+        // A lost server that comes back with an old copy of its stores still says that it has the
+        // spaces that moved (§18.4). Where the one that stands in for it has them too, that one is meant.
+        let replaced = |peer: BrokerId| self.stand_ins.values().any(|lost| *lost == peer);
         if let Some((peer, relays)) = known
-            && !path.contains(&peer)
+            && !replaced(peer)
+            && !path.iter().any(|id| self.stands_for(id, peer))
             && self.is_linked(peer)
         {
             return (Some((peer, relays)), true);
@@ -1117,7 +1441,8 @@ impl Federation {
             .peers
             .keys()
             .copied()
-            .filter(|peer| !path.contains(peer))
+            .filter(|peer| !self.only_agrees(*peer))
+            .filter(|peer| !path.iter().any(|id| self.stands_for(id, *peer)))
             .map(|peer| {
                 let shares = self.cluster.get().is_some_and(|all| all.contains(&peer));
                 let path = asked.clone();
@@ -1145,10 +1470,10 @@ impl Federation {
                 found = found
                     .into_iter()
                     .chain([way])
-                    .min_by_key(|(_, relays)| *relays);
+                    .min_by_key(|(peer, relays)| (*relays, replaced(*peer)));
             }
             // No way is shorter, so the others need not be waited for.
-            if matches!(found, Some((_, 0))) {
+            if found.is_some_and(|(peer, relays)| relays == 0 && !replaced(peer)) {
                 break;
             }
         }
@@ -1172,8 +1497,56 @@ impl Federation {
         }
     }
 
+    /// Ask `space`'s sequencer about a webhook, for a question that already passed through `path`.
+    pub(crate) async fn ask_hook(
+        &self,
+        space: SpaceId,
+        path: &[BrokerId],
+        route: Route,
+        origin: Origin,
+        question: crate::partner_hook::HookQuestion,
+    ) -> BrokerResult<crate::partner_hook::HookFacts> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        let (next, _) = self.locate_from(space, path, nested_wait(path)).await;
+        // Each forwarding broker beyond the next one must get a hop to spend.
+        let next = next
+            .filter(|(_, relays)| *relays < route.hops_left)
+            .map(|(next, _)| next)
+            .ok_or_else(unavailable)?;
+        self.require_trust(next).map_err(|_| unavailable())?;
+        let origin = Box::new(origin);
+        let asked = self
+            .ask(next, |id| PeerMessage::HookQuestion {
+                id,
+                route,
+                space,
+                origin,
+                question,
+            })
+            .await;
+        match asked {
+            Ok(PeerMessage::HookAnswer {
+                answer: Ok(facts), ..
+            }) => Ok(*facts),
+            Ok(PeerMessage::HookAnswer {
+                answer: Err(outcome),
+                ..
+            }) => {
+                if outcome == Outcome::TargetUnavailable {
+                    self.forget_route(space, next);
+                }
+                Err(BrokerError::refused(outcome))
+            }
+            _ => {
+                self.forget_route(space, next);
+                Err(unavailable())
+            }
+        }
+    }
+
     /// Forward a frame of `session`'s device for `space` to `peer`, the next broker toward the
     /// space's sequencer; its answer.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn forward(
         &self,
         peer: BrokerId,
@@ -1182,6 +1555,7 @@ impl Federation {
         frame: Frame,
         probationary: bool,
         authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+        visibility: crate::session::Visibility,
     ) -> BrokerResult<Vec<Frame>> {
         // This says nothing about an earlier try of the same request, which the peer may have taken.
         self.require_trust(peer)
@@ -1215,7 +1589,7 @@ impl Federation {
             .insert(peer, session.id);
         let query = query_only(&frame);
         match self
-            .ask(peer, |id| PeerMessage::Request {
+            .ask_with_visibility(peer, Some(visibility), |id| PeerMessage::Request {
                 id,
                 route,
                 space,
@@ -1391,7 +1765,12 @@ impl Federation {
 
     // Only relay statements may extend the disclosure. They never extend
     // the peer trust set. The home broker is already named by the roster.
-    fn observe(&self, space: SpaceId, route: &Route, via: &[crate::wire::Forwarder]) -> bool {
+    pub(crate) fn observe(
+        &self,
+        space: SpaceId,
+        route: &Route,
+        via: &[crate::wire::Forwarder],
+    ) -> bool {
         if via.len() + 1 != route.path.len()
             || via
                 .iter()
@@ -1445,8 +1824,9 @@ impl Federation {
             peers: self
                 .peers
                 .values()
-                .map(|peer| crate::wire::PeerKey {
-                    key: peer.key,
+                .zip(self.peer_keys())
+                .map(|(peer, key)| crate::wire::PeerKey {
+                    key,
                     orgs: peer.orgs.iter().copied().collect(),
                 })
                 .collect(),
@@ -1488,6 +1868,85 @@ impl Federation {
             }) => Err(BrokerError::refused(outcome)),
             _ => Err(unavailable()),
         }
+    }
+
+    /// The home must confirm the sender as for a proxied session. Only a
+    /// correlated answer on the authenticated link to that home counts.
+    pub(crate) async fn check_relay(
+        &self,
+        certificate: Signed<DeviceCertificate>,
+        credential: Signed<PrincipalCredential>,
+    ) -> BrokerResult<bool> {
+        let peer = self
+            .unique_route(|peer| peer.orgs.contains(&credential.statement.org))?
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+        match self
+            .ask(peer, |id| PeerMessage::CheckRelay {
+                id,
+                certificate: Box::new(certificate),
+                credential: Box::new(credential),
+            })
+            .await
+        {
+            Ok(PeerMessage::RelayChecked { probationary, .. }) => {
+                probationary.ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
+            }
+            _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+        }
+    }
+
+    pub(crate) async fn shared_membership(
+        &self,
+        peer: BrokerId,
+        space: SpaceId,
+        caller: &crate::Caller,
+        recipient: rtk_types::PrincipalId,
+        home: &[VerifyingKey],
+    ) -> BrokerResult<()> {
+        // The device names the sequencer by a key it may have replaced since.
+        let peer = self
+            .pinned()
+            .find(|pinned| self.stands_for(&peer, *pinned))
+            .ok_or_else(BrokerError::not_found)?;
+        let question = SharedMembership {
+            home: self.id,
+            sequencer: self.present_id(peer),
+            space,
+            sender: caller.address(),
+            key: caller.key,
+            recipient,
+            nonce: crate::session::random(),
+        };
+        let denied = BrokerError::not_found;
+        let key = self.peer_key(peer).ok_or_else(denied)?;
+        let answer = self
+            .ask(peer, |id| PeerMessage::CheckMembership {
+                id,
+                question: Box::new(question.clone()),
+            })
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+        let PeerMessage::MembershipChecked {
+            proof: Some(proof), ..
+        } = answer
+        else {
+            return Err(denied());
+        };
+        self.require_trust(peer)?;
+        let MembershipProof {
+            attestation,
+            admission,
+        } = *proof;
+        if attestation.verify(&key)? != &question {
+            return Err(denied());
+        }
+        crate::identity_admission::permits(
+            &admission,
+            home,
+            &self.admission_keys(peer),
+            recipient,
+            space,
+        )
     }
 
     pub(crate) async fn validate_admission(
@@ -1534,7 +1993,8 @@ impl Federation {
             }) if &validation.statement.certificate == certificate
                 && &validation.statement.permission == permission =>
             {
-                validation.verify(&self.peers[&peer].key)?.check_home(org)?;
+                let key = self.peer_key(peer).ok_or_else(BrokerError::not_found)?;
+                validation.verify(&key)?.check_home(org)?;
                 Ok(*validation)
             }
             Ok(_) => Err(BrokerError::not_found()),
@@ -1552,7 +2012,7 @@ impl Federation {
     ) -> BrokerResult<Vec<crate::wire::EnrollmentRequest>> {
         use crate::enrollment_relay::{MAX_BODY, PAGE};
         let org = exchange.access.authority.org;
-        let Some(cluster) = self.cluster.get() else {
+        let Some(cluster) = self.cluster.get().filter(|_| self.node == self.id) else {
             return relay.exchange(self.id, org, exchange.answers, PAGE);
         };
         if exchange.answers.len() > PAGE
@@ -1716,27 +2176,62 @@ async fn send_or_reset(
     }
 }
 
-/// Wait until as many revocations are `caught` as were `confirmed`.
-async fn level(caught: &mut watch::Receiver<u64>, confirmed: &watch::Sender<u64>) {
-    loop {
-        let queued = *caught.borrow_and_update();
-        if queued >= *confirmed.borrow() {
-            return;
-        }
-        if caught.changed().await.is_err() {
-            // The worker ended, and the link with it.
-            std::future::pending::<()>().await;
-        }
+/// A local marker in the same FIFO as the frames it covers. Only frames go on the wire.
+#[allow(clippy::large_enum_variant)] // Keep the bounded queue's frames inline.
+pub(crate) enum Priority {
+    Frame(PeerMessage),
+    Through(u64),
+}
+
+struct Outbound {
+    authority: mpsc::Receiver<Priority>,
+    ends: mpsc::Receiver<PeerMessage>,
+    normal: mpsc::Receiver<PeerMessage>,
+    mirror: mpsc::Receiver<PeerMessage>,
+    through: u64,
+}
+
+impl Outbound {
+    /// One poll chooses at most one frame. A marker gives waiting traffic a turn
+    /// before another node's next pass, unless a local confirmation still waits.
+    async fn next(&mut self, confirmed: &watch::Sender<u64>, ready: bool) -> Option<PeerMessage> {
+        use std::task::Poll::{Pending, Ready};
+        std::future::poll_fn(|cx| {
+            let marker = match self.authority.poll_recv(cx) {
+                Ready(Some(Priority::Frame(frame))) => return Ready(Some(frame)),
+                Ready(Some(Priority::Through(count))) => {
+                    self.through = count;
+                    true
+                }
+                _ => false,
+            };
+            // Linearize taking the frame with confirmation. Nothing is held
+            // across a wait, encoding, or the socket write.
+            let count = confirmed.borrow();
+            if ready && self.through >= *count {
+                for lane in [&mut self.ends, &mut self.normal, &mut self.mirror] {
+                    if let Ready(Some(frame)) = lane.poll_recv(cx) {
+                        return Ready(Some(frame));
+                    }
+                }
+            }
+            // After consuming a marker poll the FIFO again, even if no lane was ready.
+            if marker { Ready(None) } else { Pending }
+        })
+        .await
     }
 }
 
 /// Check a route header of a message `from` a peer: it names the peer last, has hops left,
 /// never already passed through this broker, and is not over-long.
-fn route_ok(route: &Route, from: BrokerId, here: BrokerId) -> bool {
+fn route_ok(federation: &Federation, route: &Route, from: BrokerId) -> bool {
     route.hops_left > 0
-        && route.path.last() == Some(&from)
+        && route
+            .path
+            .last()
+            .is_some_and(|last| federation.stands_for(last, from))
         && route.path.len() <= MAX_PATH
-        && !route.path.contains(&here)
+        && !route.path.contains(&federation.id)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1799,19 +2294,17 @@ fn link_limits() -> rtk_net::Limits {
 /// Bind the peer listener (before any broker task starts).
 pub(crate) async fn bind(
     federation: &Federation,
-) -> BrokerResult<(tokio::net::TcpListener, SocketAddr)> {
-    let listener = tokio::net::TcpListener::bind(federation.listen)
+) -> BrokerResult<(rtk_ipc::Listening, SocketAddr)> {
+    let listener = rtk_ipc::listen(federation.listen)
         .await
         .map_err(|e| BrokerError::Config(format!("cannot listen for peers: {e}")))?;
-    let local = listener
-        .local_addr()
-        .map_err(|e| BrokerError::Config(e.to_string()))?;
+    let local = listener.address;
     Ok((listener, local))
 }
 
-/// Serve the peer listener and start the dialers (this broker dials each peer with a higher
-/// ID).
-pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+/// Link the members of the own cluster for their agreement alone, before this broker serves.
+/// [`start`] opens the links for everything else.
+pub(crate) fn link_members<P, J>(shared: &Arc<Shared<P, J>>, listener: rtk_ipc::Listening)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1819,7 +2312,57 @@ where
     let Some(federation) = shared.federation.clone() else {
         return;
     };
+    federation.members_only.store(true, Ordering::Release);
     shared.tracker.spawn(accept(shared.clone(), listener));
+    dial_higher(shared, &federation, |peer| federation.is_member(peer));
+}
+
+/// This broker dials each peer with a higher ID.
+fn dial_higher<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    federation: &Federation,
+    chosen: impl Fn(BrokerId) -> bool,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    // Who dials goes by the IDs in both configurations. A server that changed its keys has an ID
+    // that its partner may not know yet, so it dials whoever has not dialed it ([`dial`]).
+    let changed = !shared.keys.line().is_empty();
+    for (peer, pinned) in &federation.peers {
+        let changed = changed && !federation.only_agrees(*peer);
+        if (changed || federation.own_id(*peer) < pinned.id()) && chosen(*peer) {
+            shared.tracker.spawn(dial(shared.clone(), *peer));
+        }
+    }
+}
+
+/// Serve the peer listener and start the dialers. No `listener`: [`link_members`] has it.
+pub(crate) fn start<P, J>(shared: &Arc<Shared<P, J>>, listener: Option<rtk_ipc::Listening>)
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let Some(federation) = shared.federation.clone() else {
+        return;
+    };
+    let linked = listener.is_none();
+    if let Some(listener) = listener {
+        shared.tracker.spawn(accept(shared.clone(), listener));
+    } else {
+        federation.members_only.store(false, Ordering::Release);
+        // What came meanwhile was passed over, so each link begins anew.
+        for (_, room) in federation
+            .rooms
+            .iter()
+            .filter(|(peer, _)| federation.is_member(**peer) && !federation.only_agrees(**peer))
+        {
+            room.latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel();
+        }
+    }
     for peer in federation.pinned() {
         shared.tracker.spawn(crate::unproven::run(
             shared.clone(),
@@ -1836,11 +2379,9 @@ where
             network.clone(),
         ));
     }
-    for peer in federation.peers.keys() {
-        if federation.id < *peer {
-            shared.tracker.spawn(dial(shared.clone(), *peer));
-        }
-    }
+    dial_higher(shared, &federation, |peer| {
+        !linked || !federation.is_member(peer)
+    });
 }
 
 /// Inbound connections the peer listener holds at once for each pinned peer: its link, plus
@@ -1848,7 +2389,7 @@ where
 /// work and keeps it for its life; past the bound a connection is closed at once.
 const INBOUND_PER_PEER: usize = 4;
 
-async fn accept<P, J>(shared: Arc<Shared<P, J>>, listener: tokio::net::TcpListener)
+async fn accept<P, J>(shared: Arc<Shared<P, J>>, listener: rtk_ipc::Listening)
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1860,7 +2401,7 @@ where
     let permits = Arc::new(Semaphore::new(INBOUND_PER_PEER * peers.max(1)));
     loop {
         let accepted = tokio::select! {
-            accepted = listener.accept() => accepted,
+            accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => return,
         };
         let Ok((tcp, _)) = accepted else { continue };
@@ -1912,7 +2453,7 @@ where
                     .headers()
                     .get(http::header::SEC_WEBSOCKET_KEY)
                     .cloned();
-                let response = match (request.uri().path(), key) {
+                let mut response = match (request.uri().path(), key) {
                     ("/v1/federation", Some(key)) => {
                         let upgrade = hyper::upgrade::on(&mut request);
                         if let Some(tx) =
@@ -1948,6 +2489,13 @@ where
                         response
                     }
                 };
+                rtk_net::tls::insert_hsts(response.headers_mut());
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Network,
+                    "applied strict transport security to peer response",
+                    upgraded = response.status() == http::StatusCode::SWITCHING_PROTOCOLS
+                );
                 Ok::<_, std::convert::Infallible>(response)
             }
         });
@@ -1985,9 +2533,14 @@ where
         Some((PeerMessage::FetchJournals(hello), _)) => (hello, true),
         _ => return Err(BrokerError::refused(Outcome::SignatureInvalid)),
     };
-    let peer = hello.statement.from;
-    check_hello(&shared, &federation, &hello, exporter)?;
-    let reply = PeerMessage::Hello(sign_hello(&shared, peer, exporter)?);
+    let peer = check_hello(&shared, &federation, &hello, exporter).await?;
+    if federation.members_only() && (fetch || !federation.is_member(peer)) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    if fetch && federation.only_agrees(peer) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    let reply = PeerMessage::Hello(sign_hello(&shared, &federation, peer, exporter)?);
     if fetch {
         let room = federation
             .rooms
@@ -2030,69 +2583,125 @@ async fn within<T>(
 
 fn sign_hello<P, J>(
     shared: &Shared<P, J>,
-    to: BrokerId,
+    federation: &Federation,
+    peer: BrokerId,
     exporter: [u8; 32],
 ) -> BrokerResult<Signed<PeerHello>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let (key, key_changes) = if federation.only_agrees(peer) {
+        (shared.keys.node_signing(), Vec::new())
+    } else {
+        (shared.keys.signing(), crate::KeyNews::of(shared)?)
+    };
     Ok(Signed::sign(
         PeerHello {
-            from: shared.broker_id(),
-            to,
+            from: federation.own_id(peer),
+            to: federation.present_id(peer),
             exporter,
             at: shared.now(),
+            key_changes,
         },
-        shared.keys.signing(),
+        key,
     )?)
 }
 
-/// A hello is from a pinned peer, signed with its key, for this broker, on this connection,
-/// and recent.
-fn check_hello<P, J>(
+/// The peer that a hello is from, by its name here. It signs with the key it uses now, on this
+/// connection, for this broker, and recently. One that uses a newer key than this broker knows has
+/// to show that both keys signed the change.
+async fn check_hello<P, J>(
     shared: &Shared<P, J>,
-    federation: &Federation,
+    federation: &Arc<Federation>,
     hello: &Signed<PeerHello>,
     exporter: [u8; 32],
-) -> BrokerResult<()>
+) -> BrokerResult<BrokerId>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    verify_hello(
+    let news = verify_hello(
         federation,
         hello,
         exporter,
-        shared.broker_id(),
+        &shared.keys,
         shared.now(),
         shared.limits.replay_window_ms,
-    )
+    )?;
+    if let Some(news) = news {
+        federation.follow(shared, news).await?;
+    }
+    named_and_trusted(federation, hello)
 }
+
+fn named_and_trusted(federation: &Federation, hello: &Signed<PeerHello>) -> BrokerResult<BrokerId> {
+    let peer = federation
+        .named(hello.statement.from)
+        .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))?;
+    federation.require_trust(peer)?;
+    Ok(peer)
+}
+
+/// Check everything about a hello but whom its key belongs to, where this broker does not know
+/// that key yet. Then the changes that have to lead there are the answer.
 fn verify_hello(
     federation: &Federation,
     hello: &Signed<PeerHello>,
     exporter: [u8; 32],
-    local: BrokerId,
+    own: &crate::BrokerKeys,
     now: rtk_types::Timestamp,
     window: u64,
-) -> BrokerResult<()> {
+) -> BrokerResult<Option<crate::KeyNews>> {
     let refused = || BrokerError::refused(Outcome::SignatureInvalid);
-    let peer = federation
-        .peers
-        .get(&hello.statement.from)
-        .ok_or_else(refused)?;
-    let statement = hello.verify(&peer.key).map_err(|_| refused())?;
+    let from = hello.statement.from;
+    let (key, news) = match federation.named(from) {
+        Some(peer) => (federation.peer_key(peer).ok_or_else(refused)?, None),
+        None if hello.statement.key_changes.is_empty() => {
+            if federation
+                .peers
+                .keys()
+                .any(|peer| federation.stands_for(&from, *peer))
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Broker,
+                    "refused a partner server under a key it had replaced, it needs its present broker.seed back"
+                );
+            }
+            return Err(refused());
+        }
+        None => {
+            let news = crate::KeyNews::decode(&hello.statement.key_changes)?;
+            let key = news
+                .line
+                .last()
+                .filter(|key| BrokerId::from_key(key) == from)
+                .ok_or_else(refused)?;
+            (key, Some(news))
+        }
+    };
+    let statement = hello.verify(&key).map_err(|_| refused())?;
     let skew = if statement.at > now {
         statement.at.saturating_since(now)
     } else {
         now.saturating_since(statement.at)
     };
-    if statement.to != local || statement.exporter != exporter || skew.as_millis() > window {
+    let addressed = match federation.named(from) {
+        Some(peer) if federation.only_agrees(peer) => statement.to == federation.node,
+        // The sender may know this broker by a key it replaced.
+        _ => own.is_own_id(&statement.to),
+    };
+    if !addressed || statement.exporter != exporter || skew.as_millis() > window {
         return Err(refused());
     }
-    federation.require_trust(hello.statement.from)
+    Ok(news)
 }
+
+/// How long a server that changed its keys waits before it dials a partner that is not linked. Of
+/// two that changed theirs the one with the higher ID waits longer, so that they don't replace each
+/// other's links.
+const LATE_DIAL: Duration = Duration::from_secs(2);
 
 /// Keep a link to `peer` up, reconnecting with backoff.
 async fn dial<P, J>(shared: Arc<Shared<P, J>>, peer: BrokerId)
@@ -2107,11 +2716,30 @@ where
         return;
     };
     let mut backoff = Duration::from_millis(200);
+    let changed = !shared.keys.line().is_empty() && !federation.only_agrees(peer);
+    let late = changed.then(|| {
+        LATE_DIAL
+            * if federation.id < federation.present_id(peer) {
+                1
+            } else {
+                3
+            }
+    });
     loop {
+        if let Some(late) = late {
+            tokio::select! {
+                () = tokio::time::sleep(late) => {}
+                () = shared.cancel.cancelled() => return,
+            }
+            if federation.has_link(peer) {
+                continue;
+            }
+        }
         let connected = async {
             let destination = rtk_net::Destination::parse(&url).ok()?;
             let ws = federation
-                .network
+                .networks
+                .get(&peer)?
                 .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
                 .await
                 .ok()?;
@@ -2120,15 +2748,19 @@ where
                 .ok()?;
             let mut wire = Wire::Out(Box::new(ws));
             wire.send(&PeerMessage::Hello(
-                sign_hello(&shared, peer, exporter).ok()?,
+                sign_hello(&shared, &federation, peer, exporter).ok()?,
             ))
             .await
             .ok()?;
-            let Some((PeerMessage::Hello(hello), _)) = wire.recv().await else {
+            let Some((PeerMessage::Hello(hello), _)) =
+                tokio::time::timeout(HEARTBEAT, wire.recv()).await.ok()?
+            else {
                 return None;
             };
-            (hello.statement.from == peer).then_some(())?;
-            check_hello(&shared, &federation, &hello, exporter).ok()?;
+            let answered = check_hello(&shared, &federation, &hello, exporter)
+                .await
+                .ok()?;
+            (answered == peer).then_some(())?;
             Some(wire)
         };
         let wire = tokio::select! {
@@ -2211,7 +2843,13 @@ where
             return Ok(Foreign::Ignored);
         }
     }
-    crate::authority::prove_foreign(shared, &entry.credential, &entry.event).await
+    crate::authority::prove_foreign(
+        shared,
+        &entry.credential,
+        &entry.event,
+        entry.issuer.as_deref(),
+    )
+    .await
 }
 
 /// Serve an authenticated link until it ends: the authority first, then secret ends and ordinary
@@ -2232,29 +2870,41 @@ where
     };
     let checkpoint_prefix = message_id(
         "ratatoskr.federation.replay-checkpoint-v2",
-        &[shared.broker_id().as_bytes(), peer.as_bytes(), &orgs],
+        &[shared.keys.original_id().as_bytes(), peer.as_bytes(), &orgs],
     );
+    let checkpoint_key = move |scope: rtk_proto::Scope| -> BrokerResult<_> {
+        Ok(crate::wire::state_key(
+            "replay-position",
+            &crate::wire::encode(&(checkpoint_prefix, scope))?,
+        ))
+    };
+    use crate::authority::timely;
     let loaded = async {
         let mut positions = BTreeMap::new();
-        // Each encoded scope/position/hash is smaller than 256 bytes. Bound the resume
-        // message even on huge deployments; omitted scopes safely replay from the start.
-        for scope in shared.journals.authority.scopes().await? {
-            let key = crate::wire::state_key(
-                "replay-position",
-                &crate::wire::encode(&(checkpoint_prefix, scope))?,
-            );
-            if let Some(bytes) = shared
-                .journals
-                .primary
-                .state(JournalKind::Authority, rtk_proto::Scope::Deployment, key)
-                .await?
-            {
+        let mut scopes = timely(shared.journals.authority.scopes()).await?;
+        scopes.retain(|scope| matches!(scope, rtk_proto::Scope::Principal(_)));
+        // Keep database round trips bounded while the peer waits for our resume.
+        for batch in scopes.chunks(1_000) {
+            let keys = batch
+                .iter()
+                .copied()
+                .map(checkpoint_key)
+                .collect::<BrokerResult<Vec<_>>>()?;
+            let values = timely(shared.journals.primary.states(
+                JournalKind::Authority,
+                rtk_proto::Scope::Deployment,
+                &keys,
+            ))
+            .await?;
+            for (&scope, value) in batch.iter().zip(values) {
+                let Some(bytes) = value else { continue };
                 positions.insert(
                     scope,
                     crate::wire::decode::<(u64, rtk_proto::EntryHash)>(&bytes)?,
                 );
+                // Each encoded tuple fits in 256 bytes. Omitted scopes replay from the start.
                 if positions.len() == MAX_MESSAGE / 256 {
-                    break;
+                    return Ok(positions);
                 }
             }
         }
@@ -2268,11 +2918,18 @@ where
             return;
         }
     };
-    let (priority, mut priority_rx) = mpsc::channel(LANE);
-    // How many of the confirmed revocations went into that lane, or were there before this link.
-    let (caught_up, mut caught) = watch::channel(*federation.revocations.borrow());
-    let (ends, mut ends_rx) = mpsc::channel(LANE);
-    let (normal, mut normal_rx) = mpsc::channel(LANE);
+    let (priority, authority) = mpsc::channel(LANE);
+    let (ends, ends_rx) = mpsc::channel(LANE);
+    let (normal, normal_rx) = mpsc::channel(LANE);
+    let (out, mirror) = mpsc::channel(1);
+    let mut outbound = Outbound {
+        authority,
+        ends: ends_rx,
+        normal: normal_rx,
+        mirror,
+        // All earlier confirmations are part of the mandatory startup snapshot.
+        through: *federation.revocations.borrow(),
+    };
     // Retire the previous owner before exposing a new link. A third arrival
     // also cancels a replacement that is still waiting for the old cleanup.
     let Some(room) = federation.rooms.get(&peer) else {
@@ -2304,9 +2961,7 @@ where
         );
     tracing::info!(?peer, "peer link up");
     if priority
-        .send(PeerMessage::AuthorityResume {
-            positions: positions.clone(),
-        })
+        .send(Priority::Frame(PeerMessage::AuthorityResume { positions }))
         .await
         .is_err()
     {
@@ -2316,21 +2971,23 @@ where
     let mut resume_tx = Some(resume_tx);
     // Reconnect at the receiver's last applied batch, bound to journal content and pinned orgs.
     let replay = shared.clone();
-    let excluded = federation
-        .peers
-        .get(&peer)
-        .map(|pinned| pinned.orgs.clone())
-        .unwrap_or_default();
+    let excluded = pinned.orgs.clone();
     let replay_reset = reset.clone();
     let source = federation.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
         let positions = tokio::select! {
-            result = resume_rx => match result { Ok(positions) => positions, Err(_) => return },
+            result = tokio::time::timeout(HEARTBEAT, resume_rx) => match result {
+                Ok(Ok(positions)) => positions,
+                _ => {
+                    replay_reset.cancel();
+                    return;
+                }
+            },
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, (&source.revocations, &caught_up), &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, &source.revocations, &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
         if let Err(error) = replayed {
@@ -2371,10 +3028,7 @@ where
                             .begin_apply(JournalKind::Authority, rtk_proto::Scope::Deployment, None)
                             .await?;
                         for (scope, position) in positions {
-                            let key = crate::wire::state_key(
-                                "replay-position",
-                                &crate::wire::encode(&(checkpoint_prefix, scope))?,
-                            );
+                            let key = checkpoint_key(scope)?;
                             tx.put(key, crate::wire::encode(&position)?).await?;
                         }
                         tx.commit().await?;
@@ -2391,7 +3045,7 @@ where
                 Some(ForeignEvent::Synced) => {
                     worker_ready.incoming.store(true, Ordering::Release);
                     if worker_priority
-                        .send(PeerMessage::AuthorityReady)
+                        .send(Priority::Frame(PeerMessage::AuthorityReady))
                         .await
                         .is_err()
                     {
@@ -2425,7 +3079,6 @@ where
     let (mirror_tx, mirror_rx) = mpsc::channel(2 + RESERVED);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
-    let (out, mut mirrored) = mpsc::channel(1);
     let broker = shared.clone();
     let links = federation.clone();
     let stop = reset.clone();
@@ -2441,50 +3094,60 @@ where
         }
     });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
-    let mut heartbeat = tokio::time::interval(HEARTBEAT);
-    // The next message of the lower lanes, or of the journal mirror (then true). A confirmed revocation
-    // may still be on its way to its lane. Neither its confirmation nor its reader waits for the mirror.
-    let mut held = None;
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut synced = false;
+    let mut pending: Option<(u64, tokio::time::Instant)> = None;
     let mut last_heard = tokio::time::Instant::now();
     loop {
+        // New confirmations cannot move an earlier one's deadline. Bound
+        // even a long sequence of individually successful reads and writes.
+        if pending.is_some_and(|(count, _)| outbound.through >= count) {
+            pending = None;
+        }
+        let count = *federation.revocations.borrow();
+        if synced && count > outbound.through {
+            let (_, since) = pending.get_or_insert_with(|| (count, tokio::time::Instant::now()));
+            if since.elapsed() >= HEARTBEAT * 4 {
+                break;
+            }
+        }
+        // Give inbound frames a turn even while a large replay fills the writer.
         tokio::select! {
-            biased;
             () = reset.cancelled() => break,
-            Some(message) = priority_rx.recv() => {
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
+            _ = heartbeat.tick() => {
+                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
+                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
+                {
+                    break;
+                }
             }
-            () = level(&mut caught, &federation.revocations), if held.is_some() => {
-                // What the worker queued before it was level goes first.
-                let message = match priority_rx.try_recv() {
-                    Ok(ahead) => ahead,
-                    Err(_) => {
-                        let Some((message, copy)) = held.take() else { continue };
-                        if copy && federation.require_trust(peer).is_err() { break }
-                        // Cursor recovery uses solicited responses. No live content may leave a
-                        // fail-closed sequencer or forwarding broker, even if it was already queued.
-                        if matches!(message, PeerMessage::Deliver { .. })
-                            && shared.journals.require_not_fail_closed().is_err()
-                        {
-                            continue;
-                        }
-                        message
-                    }
-                };
+            next = outbound.next(&federation.revocations, ready.outgoing.load(Ordering::Acquire)) => {
+                let Some(message) = next else { continue };
+                if federation.require_trust(peer).is_err() { break }
+                // Cursor recovery uses solicited responses. No live content may leave a
+                // fail-closed sequencer or forwarding broker, even if it was already queued.
+                if matches!(message, PeerMessage::Deliver { .. })
+                    && shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
+                if matches!(message, PeerMessage::AuthoritySynced) {
+                    synced = true;
+                }
             }
-            // A full end queue can stall its own delivery pumps, but never
-            // consumes the last slot needed by an authority event (§18.6).
-            Some(message) = ends_rx.recv(), if held.is_none() => held = Some((message, false)),
-            Some(message) = normal_rx.recv(), if held.is_none() => held = Some((message, false)),
             message = wire.recv() => {
                 let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
+                if matches!(message, PeerMessage::AuthorityReady) && !synced { break; }
                 if let PeerMessage::AuthorityResume { positions } = message {
                     let Some(sender) = resume_tx.take() else { break; };
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
+                if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) { break; }
                 if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
                     if first {
                         parts = crate::mirror::Parts::default();
@@ -2532,14 +3195,6 @@ where
                     break;
                 }
             }
-            Some(message) = mirrored.recv(), if held.is_none() => held = Some((message, true)),
-            _ = heartbeat.tick() => {
-                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
-                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
-                {
-                    break;
-                }
-            }
         }
     }
     reset.cancel();
@@ -2553,7 +3208,7 @@ where
         .pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, (asked, _)| *asked != peer);
+        .retain(|_, waiting| waiting.peer != peer);
     let homes = federation
         .homes
         .lock()
@@ -2607,6 +3262,19 @@ where
     tracing::info!(?peer, "peer link down");
 }
 
+/// Whether `message` belongs to the agreement of a cluster, or to the link that carries it.
+fn for_agreement(message: &PeerMessage) -> bool {
+    match message {
+        PeerMessage::Hello(_)
+        | PeerMessage::Ping
+        | PeerMessage::AuthoritySynced
+        | PeerMessage::AuthorityReady => true,
+        #[cfg(feature = "raft")]
+        PeerMessage::RaftRequest { .. } | PeerMessage::RaftAnswer { .. } => true,
+        _ => false,
+    }
+}
+
 /// Handle one incoming message; slow work runs in its own task, at most [`IN_FLIGHT`] at once.
 /// False when the link must be reset.
 async fn handle<P, J>(
@@ -2634,6 +3302,17 @@ where
         )
     {
         return false;
+    }
+    if !shared.appointed.is_empty() && asks_a_home(&message) {
+        // The log in these stores ended with the lost server. No answer is no word about anybody.
+        if let PeerMessage::Lookup { id, .. } = message {
+            federation.notify(peer, PeerMessage::LookupUnavailable { id });
+        }
+        return true;
+    }
+    if (federation.members_only() || federation.only_agrees(peer)) && !for_agreement(&message) {
+        // Unanswered. The link begins anew once this broker serves, unless only one node does.
+        return true;
     }
     match message {
         PeerMessage::FetchJournals(_)
@@ -2718,15 +3397,32 @@ where
         | PeerMessage::JournalNext { .. }
         | PeerMessage::JournalPart { .. } => return false,
         PeerMessage::Hello(_) | PeerMessage::Ping => {}
+        PeerMessage::Visible { id } => {
+            let report = federation
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&id)
+                .filter(|waiting| waiting.peer == peer)
+                .and_then(|waiting| waiting.visibility.take());
+            if let Some(visibility) = report {
+                visibility.confirm();
+            }
+        }
         PeerMessage::Located { id, .. }
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
         | PeerMessage::LookupUnavailable { id }
+        | PeerMessage::RelayChecked { id, .. }
+        | PeerMessage::HookAnswer { id, .. }
+        | PeerMessage::MembershipChecked { id, .. }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
             // A query along a looping or over-long path is not answered or passed on.
-            if path.last() != Some(&peer)
+            if !path
+                .last()
+                .is_some_and(|last| federation.stands_for(last, peer))
                 || path.len() > usize::from(MAX_HOPS)
                 || path.contains(&federation.id)
             {
@@ -2743,6 +3439,8 @@ where
                 let Ok(here) = crate::space::exists(&shared, space).await else {
                     return;
                 };
+                // The stores of a replacement hold more than what moved to it.
+                let here = here && !shared.elsewhere(space);
                 let relays = if here {
                     Some(0)
                 } else if path.len() < usize::from(MAX_HOPS) {
@@ -2767,7 +3465,7 @@ where
             origin,
             frame,
         } => {
-            if !route_ok(&route, peer, federation.id) {
+            if !route_ok(federation, &route, peer) {
                 tracing::debug!(?peer, "refused a looping or spent route");
                 return true;
             }
@@ -2832,6 +3530,10 @@ where
                         let crosses = crate::introduction::crosses(&frame);
                         #[cfg(feature = "gateway-links")]
                         let crosses = crosses || crate::links::is_redemption(&frame);
+                        let report = VisibilityReport {
+                            link: reply.normal.clone(),
+                            id,
+                        };
                         let frames = if crosses
                             || crate::space::exists(&shared, space).await.unwrap_or(false)
                         {
@@ -2846,6 +3548,7 @@ where
                                 &route,
                                 &origin,
                                 frame,
+                                report,
                             )
                             .await
                         } else {
@@ -2859,6 +3562,7 @@ where
                                 &over,
                                 origin,
                                 frame,
+                                report,
                             )
                             .await
                         };
@@ -2889,7 +3593,7 @@ where
             // the device's requests to this peer; once per message ID.
             let session = federation.forwarded_session(device, peer);
             let relay = federation.relay_of(peer, device);
-            if (session.is_none() && relay.is_none()) || !route_ok(&route, peer, federation.id) {
+            if (session.is_none() && relay.is_none()) || !route_ok(federation, &route, peer) {
                 return true;
             }
             let duplicate = federation
@@ -2952,6 +3656,22 @@ where
                 (None, None) => {}
             }
         }
+        PeerMessage::Wake { devices } => {
+            let now = shared.now();
+            // One principal's devices. Only those that registered here are known here, and a false
+            // wake costs such a device one fetch.
+            let registered = devices
+                .into_iter()
+                .take(WOKEN)
+                .filter(|device| crate::push::ping(shared, *device, now))
+                .count();
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Broker,
+                "a partner's server has something for devices that are registered here",
+                registered
+            );
+        }
         PeerMessage::Ended { device, session } => {
             // Cancel lookups before draining relays. Registration checks this token under
             // the same homes lock, so a late lookup cannot put the relay back.
@@ -2984,10 +3704,11 @@ where
         }
         PeerMessage::Authority {
             route,
+            issuer,
             credential,
             event,
         } => {
-            if !route_ok(&route, peer, federation.id)
+            if !route_ok(federation, &route, peer)
                 || !federation.speaks_for(peer, credential.statement.org)
             {
                 // A peer replays every revocation it holds, including those of orgs it is not
@@ -3012,7 +3733,11 @@ where
             }
             return authority
                 .enqueue(
-                    ForeignEvent::Change(ForeignRevocation { credential, event }),
+                    ForeignEvent::Change(ForeignRevocation {
+                        credential,
+                        event,
+                        issuer,
+                    }),
                     size,
                 )
                 .await;
@@ -3027,6 +3752,97 @@ where
                     refused: Some(Outcome::NotFound),
                 },
             );
+        }
+        PeerMessage::CheckRelay {
+            id,
+            certificate,
+            credential,
+        } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let _permit = permit;
+                let checked = async {
+                    shared.journals.require_not_fail_closed()?;
+                    let sender = crate::session::verify_origin(
+                        &shared,
+                        &certificate,
+                        &credential,
+                        shared.now(),
+                        false,
+                    )
+                    .await?;
+                    if sender != credential.statement {
+                        return Err(BrokerError::refused(Outcome::NotAdmitted));
+                    }
+                    shared.probationary(sender.org, sender.principal_id).await
+                }
+                .await;
+                let probationary = match checked {
+                    Ok(value) => Some(value),
+                    Err(BrokerError::Refused(_)) => None,
+                    Err(_) => return,
+                };
+                federation.notify(peer, PeerMessage::RelayChecked { id, probationary });
+            });
+        }
+        PeerMessage::CheckMembership { id, question } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let check = async {
+                    shared.journals.require_not_fail_closed()?;
+                    let home = federation.peer_line(peer);
+                    let key = shared.sequencer_keys();
+                    if !federation.stands_for(&question.home, peer)
+                        || question.sequencer != shared.broker_id()
+                    {
+                        return Err(BrokerError::not_found());
+                    }
+                    let (entries, _) = crate::identity::co_member_key(
+                        &shared,
+                        question.sender,
+                        question.key,
+                        question.space,
+                        question.recipient,
+                    )
+                    .await?;
+                    let signer = shared.keys.signing().clone();
+                    crate::space::run_compute(&shared, move || {
+                        let admission = entries
+                            .iter()
+                            .find(|entry| {
+                                crate::identity_admission::permits(
+                                    entry,
+                                    &home,
+                                    &key,
+                                    question.recipient,
+                                    question.space,
+                                )
+                                .is_ok()
+                            })
+                            .cloned()
+                            .ok_or_else(BrokerError::not_found)?;
+                        Ok(Box::new(MembershipProof {
+                            attestation: Signed::sign((*question).clone(), &signer)?,
+                            admission,
+                        }))
+                    })
+                    .await
+                };
+                let proof = tokio::time::timeout(ANSWER_WAIT, check)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                federation.notify(peer, PeerMessage::MembershipChecked { id, proof });
+                drop(permit);
+            });
         }
         PeerMessage::ValidateAdmission {
             id,
@@ -3082,6 +3898,39 @@ where
                 drop(permit);
             });
         }
+        PeerMessage::HookQuestion {
+            id,
+            route,
+            space,
+            origin,
+            question,
+        } => {
+            if !route_ok(federation, &route, peer) {
+                return true;
+            }
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                let answer = Err(Outcome::TargetUnavailable);
+                federation.notify(peer, PeerMessage::HookAnswer { id, answer });
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let answer = crate::partner_hook::answer_peer(
+                    &shared,
+                    &federation,
+                    peer,
+                    route,
+                    space,
+                    *origin,
+                    question,
+                )
+                .await
+                .map(Box::new);
+                federation.notify(peer, PeerMessage::HookAnswer { id, answer });
+                drop(permit);
+            });
+        }
         PeerMessage::Lookup { id, identifier } => {
             let Ok(permit) = budget.clone().try_acquire_owned() else {
                 federation.notify(peer, PeerMessage::LookupUnavailable { id });
@@ -3100,6 +3949,17 @@ where
         }
     }
     true
+}
+
+/// Whether only the home of a person can answer `message`, which a replacement is not (§18.4).
+fn asks_a_home(message: &PeerMessage) -> bool {
+    matches!(
+        message,
+        PeerMessage::CheckRelay { .. }
+            | PeerMessage::ValidateAdmission { .. }
+            | PeerMessage::AdmittedJournalRead { .. }
+            | PeerMessage::Lookup { .. }
+    )
 }
 
 /// What a peer's device hears when its request was refused with `error` before anything began. What
@@ -3131,6 +3991,7 @@ async fn relay_request<P, J>(
     over: &CancellationToken,
     origin: Box<Origin>,
     frame: Frame,
+    report: VisibilityReport,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3208,14 +4069,18 @@ where
     let query = query_only(&frame);
     let mut origin = origin;
     origin.forwarders.push(federation.own_statement.clone());
-    let asked = federation.ask(next, |id| PeerMessage::Request {
-        id,
-        route: onward,
-        space,
-        session: home,
-        origin,
-        frame,
-    });
+    let asked = federation.ask_with_visibility(
+        next,
+        Some(crate::session::Visibility::relaying(report)),
+        |id| PeerMessage::Request {
+            id,
+            route: onward,
+            space,
+            session: home,
+            origin,
+            frame,
+        },
+    );
     let answer = tokio::select! {
         biased;
         () = over.cancelled() => return refused(unanswered(Some(Silence::NoAnswer), query)),
@@ -3277,6 +4142,7 @@ async fn serve_request<P, J>(
     route: &Route,
     origin: &Origin,
     frame: Frame,
+    report: VisibilityReport,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -3310,6 +4176,8 @@ where
         &federation.router,
         &session,
         frame,
+        None,
+        Some(report),
     )
     .await
 }
@@ -3689,7 +4557,9 @@ where
     {
         return Ok(());
     }
-    let mut replica = mirror::Replica::new(&shared.mirror_directory, pin.key);
+    // The link came up under the key the partner uses now, so nothing changes while it lasts.
+    let known = federation.followed.known();
+    let mut replica = mirror::Replica::new(&shared.mirror_directory, pin.key, known.clone());
     let mut offered = BTreeMap::new();
     let mut waiting = None;
 
@@ -3824,10 +4694,9 @@ where
             }
             Some(PeerMessage::JournalHeads(heads)) => {
                 if !gate.incoming.load(Ordering::Acquire)
-                    || !pin
-                        .kt
-                        .values()
-                        .any(|p| p.log_key == heads.log_key && p.witnesses == heads.policy)
+                    || !pin.kt.values().any(|p| {
+                        known.log_leads(&p.log_key, &heads.log_key) && p.witnesses == heads.policy
+                    })
                 {
                     let _ = out
                         .send(replica.progress(Some(mirror::Problem::Checkpoint)))
@@ -3900,8 +4769,18 @@ where
                     }
                     head = entry.head();
                     let keys = shared.keys.clone();
-                    let bytes =
-                        mirror_work(&shared, move || mirror::seal(&keys, evidence, &entry)).await?;
+                    let proof = match crate::compact::name_of(&entry).filter(|_| !evidence) {
+                        Some(name) => match journal.beside(head.scope, vec![name]).await {
+                            Ok(found) => found.into_iter().next().flatten(),
+                            // A copy without it would pass for one whose members agreed.
+                            Err(_) => break,
+                        },
+                        None => None,
+                    };
+                    let bytes = mirror_work(&shared, move || {
+                        mirror::seal(&keys, evidence, &entry, proof)
+                    })
+                    .await?;
                     if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
                         break;
                     }
@@ -4013,13 +4892,14 @@ impl Fetch {
                 "name one pinned federation partner".into(),
             ));
         };
-        let peer = pin.id();
+        let pinned = pin.key;
         let url = pin.url();
         let clock = Arc::new(rtk_env::SystemClock);
+        let max_staleness = config.security_bounds()?.kt_max_staleness();
         let links = Federation::new(
-            keys.broker_id(),
             settings,
             clock.clone(),
+            max_staleness,
             Arc::new(Sessions::new(1)),
             Arc::new(Router::default()),
             crate::wire::Forwarder {
@@ -4029,13 +4909,19 @@ impl Fetch {
                     keys.signing(),
                 )?,
             },
+            keys.node_id(),
+            Arc::new(PartnerKeys::open(
+                &config.state.dir.join(crate::mirror::DIRECTORY),
+            )?),
+            &[],
         )?;
+        let peer = links.followed.with(|known| known.name(&pinned));
         if links.require_trust(peer).is_err() {
             for (_, org, source, network) in &links.logs {
                 let (mut pin, old) = links.checkpoint_input(peer, *org)?;
                 let (note, proof) = source.head_after(network, old.head()).await?;
                 pin.checkpoint = note;
-                let fresh = pin.verify(Some(&old), &proof, clock.now())?;
+                let fresh = pin.verify(Some(&old), &proof, clock.now(), max_staleness)?;
                 links.update_checkpoint(peer, *org, &old, fresh)?;
             }
             links.require_trust(peer)?;
@@ -4043,7 +4929,9 @@ impl Fetch {
         let destination =
             rtk_net::Destination::parse(&url).map_err(|_| BrokerError::Failed("mirror address"))?;
         let ws = links
-            .network
+            .networks
+            .get(&peer)
+            .ok_or(BrokerError::Failed("mirror address"))?
             .connect_websocket(destination, link_limits(), rtk_net::SendProgress::default())
             .await
             .map_err(|_| BrokerError::Failed("mirror connection"))?;
@@ -4053,9 +4941,10 @@ impl Fetch {
         let mut wire = Wire::Out(Box::new(ws));
         let hello = PeerHello {
             from: keys.broker_id(),
-            to: peer,
+            to: links.present_id(peer),
             exporter,
             at: clock.now(),
+            key_changes: crate::KeyNews::offline(keys, crate::launch::KT_ORIGIN)?,
         };
         wire.send(&PeerMessage::FetchJournals(Signed::sign(
             hello,
@@ -4065,14 +4954,21 @@ impl Fetch {
         let Some((PeerMessage::Hello(reply), _)) = wire.recv().await else {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         };
-        verify_hello(
+        let news = verify_hello(
             &links,
             &reply,
             exporter,
-            keys.broker_id(),
+            keys,
             clock.now(),
             config.limits.replay_window_ms,
         )?;
+        if let Some(news) = news {
+            let partners: Vec<_> = links.peers.values().collect();
+            links
+                .followed
+                .follow(&news, &partners, clock.now(), max_staleness)?;
+        }
+        named_and_trusted(&links, &reply)?;
         let mut reader = Self(wire);
         let bytes = reader.parts(true).await?;
         let Some((PeerMessage::JournalCoverage(coverage), _)) = reader.0.recv().await else {

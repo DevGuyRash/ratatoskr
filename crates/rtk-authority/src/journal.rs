@@ -10,6 +10,7 @@
 //!
 //! A recovery is not learned here. Only this authority admits one
 //! ([`Authority::recover_device`]), so one it did not admit itself is passed over.
+mod trace;
 use crate::{
     Authority, PrincipalRecord, Result,
     error::{denied, missing},
@@ -27,6 +28,7 @@ use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+pub use trace::{MACHINE as CONTROLLER_MACHINE, replay as replay_controllers};
 
 /// The changes of a principal's device set that its journal holds, beside the certificates in its
 /// [`PrincipalRecord`]: what an authority needs to build the set again.
@@ -78,6 +80,8 @@ pub struct JournalStanding {
     pub controllers: Option<ControllerSet>,
     /// Where they are, as the devices state it, and the custodians of theirs that KT carries.
     pub custody: CustodyRecords,
+    /// The reveals one controller key signed and nobody objected to in time (§12.9).
+    pub settled: Vec<rtk_identity::SettledReveal>,
 }
 
 /// A device set under construction, in the order of a journal.
@@ -182,7 +186,20 @@ fn walk(
         certificate: first.clone(),
     };
     let mut contested = rtk_identity::ContestedDevices::default();
-    let mut history = History::new(initial, base, now, false, &index).follow(
+    let mut history = History::new(
+        initial,
+        base,
+        record
+            .enrollment
+            .credential
+            .statement
+            .objection_windows
+            .clone(),
+        now,
+        false,
+        &index,
+    )
+    .follow(
         &journal,
         &mut contested,
         record
@@ -266,6 +283,77 @@ fn walk(
     })
 }
 
+/// A service without an endpoint verifier still authenticates detached
+/// two-way grants before it starts monitoring their keys (§4.11).
+fn replay_grants(
+    entries: &[JournaledIdentity],
+    context: &IdentityContext<'_>,
+    now: rtk_types::Timestamp,
+) -> Result<rtk_identity::IdentityState> {
+    use rtk_identity::{JournalPoint, StatementState};
+    use rtk_proto::{BindingRole, ControllerStatementBody};
+    let state = rtk_identity::replay_identity(entries, context, now)?;
+    let mut bindings = Vec::new();
+    for grant in &state.statements {
+        let ControllerStatementBody::RoleBinding(role) = &grant.statement.statement.body else {
+            continue;
+        };
+        if !matches!(grant.state, StatementState::Applied { .. })
+            || !matches!(
+                role.role,
+                BindingRole::Controller | BindingRole::RecoverySigner
+            )
+        {
+            continue;
+        }
+        let point = JournalPoint {
+            position: grant.position,
+            at: grant.sequenced_at,
+        };
+        let Some(set) = state
+            .history
+            .iter()
+            .rev()
+            .find(|version| version.point < point)
+        else {
+            continue;
+        };
+        for entry in entries
+            .iter()
+            .take_while(|entry| entry.position < grant.position)
+        {
+            if let IdentityEvent::Record(IdentityRecord::BindingEvidence {
+                principal,
+                statement,
+                evidence,
+            }) = &entry.event
+                && *principal == context.owner
+                && *statement == grant.digest
+                && let Ok(binding) = rtk_identity::RecoveryRoleUse::verified_grant(
+                    &grant.statement,
+                    evidence,
+                    &set.set,
+                    role.role,
+                )
+            {
+                bindings.push(binding.effective_from(point));
+                break;
+            }
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(state);
+    }
+    Ok(rtk_identity::replay_identity(
+        entries,
+        &IdentityContext {
+            bindings: &bindings,
+            ..*context
+        },
+        now,
+    )?)
+}
+
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
     /// What this authority learned from `principal`'s journal about its device set.
     pub async fn device_history(&self, principal: PrincipalId) -> Result<DeviceHistory> {
@@ -284,10 +372,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         principal: PrincipalId,
         entries: &[JournaledIdentity],
     ) -> Result<Option<JournalStanding>> {
-        self.follow_journal_with(principal, entries, |entries, context, now| {
-            rtk_identity::replay_identity(entries, context, now).map_err(Into::into)
-        })
-        .await
+        self.follow_controllers(principal, entries, false, None, replay_grants)
+            .await
+    }
+
+    /// Opt into controller decision replay before following any journals.
+    pub fn trace_decisions(&self, sink: std::sync::Arc<dyn rtk_env::TraceSink>) -> bool {
+        self.trace.set(sink).is_ok()
     }
 
     /// The deployment supplies the evidence and authenticator checks it shares with
@@ -296,6 +387,39 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         &self,
         principal: PrincipalId,
         entries: &[JournaledIdentity],
+        replay: impl FnOnce(
+            &[JournaledIdentity],
+            &IdentityContext<'_>,
+            rtk_types::Timestamp,
+        ) -> Result<rtk_identity::IdentityState>,
+    ) -> Result<Option<JournalStanding>> {
+        self.follow_controllers(principal, entries, true, None, replay)
+            .await
+    }
+
+    /// The deployment supplies the evidence and authenticator checks it shares with
+    /// endpoints. The service owns the device history and the resulting KT update.
+    pub async fn follow_journal_verified(
+        &self,
+        principal: PrincipalId,
+        entries: &[JournaledIdentity],
+        verifier: &(dyn rtk_identity::WebAuthnVerifier + Sync),
+        replay: impl FnOnce(
+            &[JournaledIdentity],
+            &IdentityContext<'_>,
+            rtk_types::Timestamp,
+        ) -> Result<rtk_identity::IdentityState>,
+    ) -> Result<Option<JournalStanding>> {
+        self.follow_controllers(principal, entries, true, Some(verifier), replay)
+            .await
+    }
+
+    async fn follow_controllers(
+        &self,
+        principal: PrincipalId,
+        entries: &[JournaledIdentity],
+        deployment: bool,
+        verifier: Option<&(dyn rtk_identity::WebAuthnVerifier + Sync)>,
         replay: impl FnOnce(
             &[JournaledIdentity],
             &IdentityContext<'_>,
@@ -319,22 +443,23 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let journal_binding =
             rtk_identity::history::first_binding(entries, &held.enrollment.certificate.statement)
                 .and_then(|(_, binding, alone)| alone.then(|| binding.clone()));
-        let Some(initial) = self.initial_set(&held, first_code).await? else {
+        let sponsor = self.sponsor(&held).await?;
+        let Some(initial) =
+            crate::authority::initial_devices(&held, first_code, &self.root, sponsor.as_ref())?
+        else {
             return Ok(None);
         };
-        // The broker dates an entry after the one before it, and may be a little ahead.
-        let now = entries.last().map_or(self.clock.now(), |last| {
-            last.sequenced_at.max(self.clock.now())
-        });
-        let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
+        let now = self.clock.now();
+        let windows = &held.enrollment.credential.statement.objection_windows;
         let others = self.devices_of_others(principal, entries).await?;
+        let initial = initial.with_enrolled_controllers(&held.enrollment.credential.statement)?;
         let walked = walk(initial, &held, entries, &others, &self.root, now)?;
         let mut custody = rtk_identity::replay_custody(
             entries,
             principal,
             &walked.set,
             Some(&self.root),
-            window,
+            windows,
             now,
         )?;
         let managed: Option<ControllerSet> =
@@ -343,20 +468,55 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let state = set
             .filter(|_| managed.is_none())
             .map(|initial_set| {
-                let context = IdentityContext {
-                    owner: principal,
+                use rtk_identity::WebAuthnVerifier;
+                use rtk_identity::controller_trace::{Listening, encode};
+                let verifier = verifier.map(|v| v as &dyn WebAuthnVerifier);
+                let listening = self.trace.get().and(verifier).map(Listening::new);
+                let context = trace::context(
+                    &held,
+                    &self.root,
+                    &walked.set,
                     initial_set,
-                    device_set: &walked.set,
-                    root: Some(&self.root),
-                    bindings: &[],
-                    kt_head_at: now,
-                    kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
-                    window,
-                    suspect: &[],
-                    recorded: &[],
-                    verifier: None,
-                };
-                replay(entries, &context, now)
+                    now,
+                    listening
+                        .as_ref()
+                        .map(|v| v as &dyn WebAuthnVerifier)
+                        .or(verifier),
+                );
+                let result = replay(entries, &context, now);
+                if let Some(sink) = self.trace.get() {
+                    let recorded = entries
+                        .iter()
+                        .map(JournaledIdentity::recorded)
+                        .collect::<std::result::Result<Vec<_>, _>>();
+                    if let (Ok(entries), Ok(decision)) = (recorded, encode(&result))
+                        && let Ok(input) = rtk_codec::to_vec(&trace::Input {
+                            record: held.clone(),
+                            root: self.root.clone(),
+                            code: first_code,
+                            sponsor,
+                            others,
+                            entries,
+                            deployment,
+                            assertions: listening.map(Listening::heard),
+                        })
+                    {
+                        sink.record(rtk_env::TraceRecord::new(
+                            trace::MACHINE,
+                            input,
+                            decision,
+                            now,
+                        ));
+                    } else {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Journal,
+                            "could not record controller decision",
+                            principal
+                        );
+                    }
+                }
+                result
             })
             .transpose()?;
 
@@ -399,10 +559,19 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .active_devices()
             .filter(|device| !record.revoked_devices.contains(device))
             .collect();
-        let controllers = state.and_then(|state| state.controller_set);
+        let settled = state.as_ref().map_or_else(Vec::new, |state| {
+            rtk_identity::SettledReveal::among(&state.statements, now)
+        });
+        let controllers = state
+            .as_ref()
+            .and_then(|state| state.controller_set.clone());
 
         let current = self.kt_entry(&held).await?;
         let mut entry = current.clone();
+        if let Some(state) = state {
+            self.follow_grants(&mut tx, &mut record, &mut entry, &state.bindings)
+                .await?;
+        }
         entry.devices = record
             .devices
             .iter()
@@ -416,9 +585,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if let Some(set) = &controllers {
             entry.controller_set = Some(set.clone());
         }
-        entry.set_deciding_devices(|device, set| {
-            controllers.as_ref() == Some(set) && custody.decides(device, set, &active)
-        });
+        entry.set_deciding_devices(
+            |device, set| {
+                controllers.as_ref() == Some(set) && custody.decides(device, set, &active)
+            },
+            |device| custody.touch_separation(device) != rtk_types::ControllerSeparation::Cc3,
+        );
         custody
             .custodians
             .retain(|_, stated| entry.custodian_keys.contains(&stated.certificate.statement));
@@ -428,6 +600,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             active,
             controllers,
             custody,
+            settled,
         };
         if standing.record == held && next == history && standing.entry == current {
             return Ok(Some(standing));

@@ -47,7 +47,7 @@ pub struct BackupMetadata {
     pub(crate) blocks: Vec<crate::blocks::Refusal>,
     pub consent_generation: u64,
     pub policy_generation: rtk_types::Generation,
-    /// The last checkpoint each peer device was compared at, in every space.
+    /// Every retained peer comparison in every space.
     pub verification: Vec<rtk_kt::ComparisonArtifacts>,
     pub at: Timestamp,
     /// The SDK has no secret-value or custody-key access. Custodian key backups use the
@@ -76,6 +76,8 @@ pub enum BackupOmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceContents {
     pub space: SpaceId,
+    /// The author's sequenced copy generation here, separate from the private manifest version.
+    pub copy_generation: u64,
     pub name: String,
     pub messages: u64,
     pub omitted: Vec<(BackupOmission, u64)>,
@@ -151,7 +153,9 @@ type Described = (
 /// What a backup may carry of one space's history: its plan travels in the request that journals
 /// the backup.
 pub const MAX_BACKUP_HISTORY: usize = 1024;
-/// What it may name over all spaces; its content is bounded to 16 MiB besides.
+const MAX_CIPHERTEXT: usize = 16 * 1024 * 1024;
+const MAX_PLAINTEXT: usize = MAX_CIPHERTEXT - rtk_crypto::AEAD_TAG_LEN;
+/// What a backup may name over all spaces, subject to the encrypted size limit.
 const MAX_BACKUP_MESSAGES: usize = 1 << 16;
 
 /// What [`Endpoint::restore_backup`] took from a backup.
@@ -222,7 +226,7 @@ fn plaintext(
     if envelope.expires() <= now {
         return Err(Outcome::TargetBurned.into());
     }
-    if envelope.ciphertext.len() > 16 * 1024 * 1024 {
+    if envelope.ciphertext.len() > MAX_CIPHERTEXT {
         return Err(Outcome::Malformed.into());
     }
     let key = AeadKey::from_bytes(Zeroizing::new(
@@ -377,10 +381,20 @@ fn counted(
     }))
 }
 /// Why no backup may carry this message, whatever was asked for (§7.9).
-fn never(held: &crate::receive::MessageRecord) -> Option<BackupOmission> {
+fn never(
+    held: &crate::receive::MessageRecord,
+    record: &crate::space::SpaceRecord,
+) -> Option<BackupOmission> {
     if held.header.statement.kind == Kind::Secret {
         Some(BackupOmission::Secret)
-    } else if !held.header.statement.burn_class.triggers.is_none() {
+    } else if !rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        held.reference().seq,
+        &held.header.statement,
+    )
+    .triggers
+    .is_none()
+    {
         Some(BackupOmission::BurnClass)
     } else if !held.has_content() {
         Some(BackupOmission::Gone)
@@ -411,7 +425,9 @@ impl Endpoint {
         prf: Option<AeadKey>,
         at_authority: bool,
     ) -> Result<CreatedBackup> {
-        self.run_changed(move |ctx| {
+        let wrapping = std::sync::Arc::new((passphrase, prf));
+        self.change_disclosing(move |ctx| {
+            let (passphrase, prf) = wrapping.as_ref();
             check(&plan, ctx.now)?;
             if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
             {
@@ -511,6 +527,7 @@ impl Endpoint {
     ) -> Result<BackupEnvelope> {
         let principal = self.identity().await?.credential.statement.principal_id;
         let now = self.now();
+        let cost = rtk_crypto::Argon2Params::chosen(&self.security_bounds().await?);
         self.pool
             .submit(move || {
                 if phrase.is_some() != envelope.passphrase_wrap.is_some()
@@ -550,6 +567,7 @@ impl Endpoint {
                     &mut rtk_crypto::OsRng,
                     envelope.plan,
                     new_phrase.or(phrase).as_ref(),
+                    cost,
                     new_prf.or(prf).as_ref(),
                     &bytes,
                 )
@@ -611,6 +629,7 @@ impl Endpoint {
             let messages = came.values().sum::<u64>() as usize;
             let mut spaces = metadata.contents;
             for space in &mut spaces {
+                crate::derivation::restored(ctx, space.space, space.copy_generation)?;
                 let got = came.get(&space.space).copied().unwrap_or(0);
                 if got < space.messages {
                     let lost = space.messages - got;
@@ -652,7 +671,7 @@ impl Endpoint {
                 let statement = &header.statement;
                 messages.push(RestoredMessage {
                     message: annotation.statement.message_ref(),
-                    sender: crate::facts::principal_of(ctx.tx, statement.sender_device)?
+                    sender: crate::facts::sender(ctx.tx, &header)?
                         .ok_or_else(|| crate::store::missing("restored author"))?,
                     on_behalf_of: crate::delegate::writer(ctx, statement)?,
                     thread: statement.thread,
@@ -695,7 +714,7 @@ impl Endpoint {
                     && before.0 > 0
                 {
                     if let Some(held) = counted(ctx.tx, record.space, before)?
-                        && never(&held).is_none()
+                        && never(&held, &record).is_none()
                     {
                         history.push(held.reference());
                         taken += 1;
@@ -727,8 +746,32 @@ const EXPIRY: &str = "backup-expiry";
 /// Messages held only from a restored backup, by position.
 const HISTORY: &str = "backup-history";
 
-/// A burn reaches a restored copy as it does any other this endpoint holds; the backup itself
-/// keeps its own until it expires (§8.10).
+/// Restored copies can exist without a chat row on this device (§7.9).
+pub(crate) fn tighten(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &[rtk_retention::policy::Tightening],
+) -> Result<()> {
+    for (key, (_, header, annotation)) in
+        tx.scan::<(Timestamp, SignedHeader, SignedAnnotation)>(HISTORY, space.as_bytes())?
+    {
+        let seq = annotation.statement.seq;
+        if !rtk_retention::policy::timed_class(rules, seq, &header.statement)
+            .triggers
+            .is_none()
+        {
+            tx.delete(HISTORY, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a copy of `message` was restored here.
+pub(crate) fn holds(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<bool> {
+    tx.exists(HISTORY, &seq_key(message.space, message.seq))
+}
+
+/// A burn reaches restored copies. The original backup keeps its own expiry (§8.10).
 pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(HISTORY, &seq_key(message.space, message.seq))
 }
@@ -782,7 +825,7 @@ fn restore_consent(
     let kind = ctx.identity()?.credential.statement.kind;
     let restored = rtk_policy::restrictions_of(held.as_ref(), &manifest, kind, seen, ctx.now)?;
     if let Some(restored) = &restored {
-        crate::governance::publish_narrowing(ctx, held.as_ref(), restored)?;
+        crate::consent::changing(ctx)?;
         crate::consent_review::denied_here(ctx, held.as_ref(), restored)?;
         ctx.tx
             .put(crate::store::kind::SINGLETON, b"consent-manifest", restored)?;
@@ -820,7 +863,7 @@ fn verify_history(ctx: &crate::endpoint::Ctx<'_>, held: &BackedUpMessage) -> Res
     let signer = crate::evidence::historical_signer(ctx, header.statement.sender_device, header)?;
     rtk_proto::UnvalidatedMessage::new(held.annotation.clone(), header.clone(), Vec::new())
         .open_redacted(
-            &crate::sequencer::key(ctx, held.source.space)?,
+            &crate::sequencer::kept_key(ctx, header.statement.space, &held.annotation)?,
             &signer,
             &header.aad()?,
             &held.body,
@@ -850,6 +893,15 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
+            || crate::space::find(ctx.tx, source.space)?.is_some_and(|space| {
+                !rtk_retention::policy::timed_class(
+                    &space.policy.tightenings,
+                    source.seq,
+                    statement,
+                )
+                .triggers
+                .is_none()
+            })
             || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
@@ -938,9 +990,19 @@ fn build(
         return Err(Outcome::Overloaded.into());
     }
     let (consent, _) = crate::ops::consent_config(ctx.tx)?;
+    // Claims are bounded per device and space, not per contact. Bound the
+    // complete scan by the encoded bytes before allocating the records.
+    let bytes: i64 = ctx.tx.raw().query_row(
+        "SELECT coalesce(sum(length(value)),0) FROM sdk_records WHERE kind=?1",
+        [crate::verification::PEER],
+        |row| row.get(0),
+    )?;
+    if bytes > MAX_PLAINTEXT as i64 {
+        return Err(Outcome::Overloaded.into());
+    }
     let verification = ctx
         .tx
-        .scan_after::<rtk_kt::ComparisonArtifacts>("peer-checkpoint", &[], None, 4096)?
+        .scan::<rtk_kt::ComparisonArtifacts>(crate::verification::PEER, &[])?
         .into_iter()
         .map(|(_, v)| v)
         .collect();
@@ -963,21 +1025,22 @@ fn build(
         contents: Vec::new(),
     };
     // The metadata, which says what follows it, is written before the history: leave it room.
-    let room = (16 * 1024 * 1024usize)
+    let room = MAX_PLAINTEXT
         .checked_sub(rtk_codec::to_vec(&metadata)?.len() + records.len() * 512)
         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
-    let mut entries = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    let mut entries = Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT));
     let (mut carried, mut too_big) = (BTreeSet::new(), BTreeSet::new());
     let mut timed = BTreeSet::new();
     for reference in &plan.history {
         let held = counted(ctx.tx, reference.space, reference.seq)?
-            .filter(|m| m.reference() == *reference && never(m).is_none());
+            .filter(|m| m.reference() == *reference);
         let record = records
             .get(&reference.space)
             .filter(|record| may_back_up(record, me, ctx.now));
         let kept = match (held, record) {
             (Some(held), Some(record))
-                if crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
+                if never(&held, record).is_none()
+                    && crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
             {
                 // A body this endpoint kept and cannot return fails the backup; it is not left
                 // out of it, as if the message had been excluded.
@@ -1048,7 +1111,7 @@ fn build(
                 messages += 1;
                 continue;
             }
-            let why = never(&held).unwrap_or(if !allowed {
+            let why = never(&held, record).unwrap_or(if !allowed {
                 BackupOmission::NotMember
             } else if timed.contains(&reference) {
                 BackupOmission::BurnClass
@@ -1063,7 +1126,10 @@ fn build(
             });
             *omitted.entry(why).or_default() += 1;
         }
+        let copy_generation =
+            crate::derivation::last_published(ctx, record.space, me)?.map_or(0, |held| held.cg);
         metadata.contents.push(SpaceContents {
+            copy_generation,
             space: record.space,
             name: if record.policy.name.is_empty() {
                 record.policy.template.id().to_owned()
@@ -1074,13 +1140,14 @@ fn build(
             omitted: omitted.into_iter().collect(),
         });
     }
-    let mut output = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    let mut output = Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT));
     rtk_codec::write_bytes(&mut output, &rtk_codec::to_vec(&metadata)?);
     output.extend_from_slice(&entries);
-    if output.len() > 16 * 1024 * 1024 {
+    if output.len() > MAX_PLAINTEXT {
         return Err(Outcome::Overloaded.into());
     }
-    let envelope = seal_backup(ctx.rng, plan, passphrase, prf, &output)?;
+    let cost = rtk_crypto::Argon2Params::chosen(&ctx.bounds()?);
+    let envelope = seal_backup(ctx.rng, plan, passphrase, cost, prf, &output)?;
     Ok((envelope, metadata.contents))
 }
 
@@ -1088,6 +1155,7 @@ fn seal_backup(
     rng: &mut dyn rtk_crypto::Rng,
     plan: BackupPlan,
     passphrase: Option<&Passphrase>,
+    cost: rtk_crypto::Argon2Params,
     prf: Option<&AeadKey>,
     output: &[u8],
 ) -> Result<BackupEnvelope> {
@@ -1106,15 +1174,7 @@ fn seal_backup(
         })
         .transpose()?;
     let passphrase_wrap = passphrase
-        .map(|p| {
-            rtk_crypto::wrap_with_passphrase(
-                rng,
-                p,
-                rtk_crypto::Argon2Params::DEFAULT,
-                &aad,
-                key.expose_secret(),
-            )
-        })
+        .map(|p| rtk_crypto::wrap_with_passphrase(rng, p, cost, &aad, key.expose_secret()))
         .transpose()?;
     let prf_wrap = prf
         .map(|p| {

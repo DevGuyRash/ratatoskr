@@ -14,7 +14,15 @@ use zeroize::Zeroizing;
 
 pub const LOSS_OF_CONTROL: &str =
     "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
-pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled.";
+pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled. A burn during delivery can expose bytes for up to the burn feed staleness bound plus transmission time.";
+/// What a sink can do with a ping (PRD §17.3 "Ping webhook").
+pub const PING_NOTICE: &str = "A ping is a signal and authorizes nothing: whoever reads the space after it needs their own access, through a gateway their own delegate capability.";
+/// The least time for which a sink keeps the event IDs it has seen (PRD §17.3 "Replay inside the
+/// window"). One that is redriven comes under its old ID later than that.
+pub const SINK_KEEPS_IDS: rtk_types::DurationMs = rtk_types::DurationMs::from_millis(
+    rtk_types::defaults::RETRY_HORIZON.as_millis()
+        + rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis(),
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
@@ -56,6 +64,11 @@ impl EffectScope {
 pub enum Stance {
     #[default]
     AtMostOnce,
+    /// E3 at-most-once, retaining the reason for approval and Explain (§10.2).
+    ShortWindow {
+        offered: DurationMs,
+        horizon: DurationMs,
+    },
     DuplicateTolerant,
     E2 {
         lookup_url: String,
@@ -85,6 +98,31 @@ pub struct Config {
     pub infrastructure: Option<OperatingParty>,
 }
 impl Config {
+    /// Insert this destination into the member's signed `EgressDeclaration`. Who runs the sink, its
+    /// scope and the registration's identity are visible in the plaintext inventory; the full URL
+    /// stays in the sealed declaration/local registration, not a broker-visible effect record.
+    pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
+        if self.kind != Kind::Egress {
+            return Err(Error::policy("only egress is a plaintext recipient"));
+        }
+        let mut destination = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "webhook {} ({}), effect scope {:?}",
+                self.id,
+                self.recipient(),
+                self.scope
+            ),
+            kind: DestinationKind::EgressWebhook,
+            placement: self.placement(),
+        };
+        destination.id = destination
+            .expected_id()
+            .map_err(|_| Error::malformed("inventory destination"))?;
+        Ok(destination)
+    }
+
     /// Where an egress sink stands to the host. It is outside the member's own trust domain
     /// whoever runs it.
     pub fn placement(&self) -> rtk_labels::inventory::Placement {
@@ -128,7 +166,13 @@ impl Config {
             text.push_str(" this sink may treat deliveries as authority");
         }
         match &self.stance {
-            Stance::AtMostOnce => {}
+            Stance::AtMostOnce => text.push_str(" E3 at-most-once."),
+            Stance::ShortWindow { .. } => {
+                if let Some(reason) = self.stance.downgrade_reason() {
+                    text.push(' ');
+                    text.push_str(&reason);
+                }
+            }
             Stance::DuplicateTolerant => text.push_str(" duplicates possible"),
             Stance::E2 {
                 lookup_url,
@@ -255,6 +299,33 @@ pub(crate) fn retention_horizons(
         settings.redrive_window.max(defaults::REDRIVE_WINDOW),
     )
 }
+impl Stance {
+    pub fn qualified(self, settings: &rtk_types::OperationalDefaults) -> Self {
+        let (retry, redrive) = retention_horizons(settings);
+        let horizon = retry.saturating_add(redrive);
+        match self {
+            Self::E2 {
+                idempotency_window, ..
+            } if idempotency_window <= horizon => Self::ShortWindow {
+                offered: idempotency_window,
+                horizon,
+            },
+            stance => stance,
+        }
+    }
+
+    pub fn downgrade_reason(&self) -> Option<String> {
+        let Self::ShortWindow { offered, horizon } = self else {
+            return None;
+        };
+        Some(format!(
+            "E3 at-most-once because the E2 key window ({} ms) must exceed retry and redrive ({} ms). An ambiguous delivery needs reconciliation.",
+            offered.as_millis(),
+            horizon.as_millis()
+        ))
+    }
+}
+
 impl Registration {
     pub async fn propose(
         config: Config,
@@ -293,12 +364,11 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
-        let (retry_horizon, redrive_window) = retention_horizons(&operational);
-        if matches!(&config.stance, Stance::E2 { idempotency_window, .. }
-            if *idempotency_window <= retry_horizon.saturating_add(redrive_window))
-        {
-            config.stance = Stance::AtMostOnce;
+        if let Stance::E2 { lookup_url, .. } = &config.stance {
+            https_with_defaults(lookup_url, &operational)?;
         }
+        let (retry_horizon, redrive_window) = retention_horizons(&operational);
+        config.stance = config.stance.qualified(&operational);
         if config.kind == Kind::Egress {
             checks
                 .standing_approval
@@ -308,7 +378,12 @@ impl Registration {
                     .scope_right_and_approval
                     .map_err(|o| Error::new(o, "effect scope authority"))?;
             }
-            if config.scope == EffectScope::Unknown && config.stance != Stance::AtMostOnce {
+            if config.scope == EffectScope::Unknown
+                && !matches!(
+                    config.stance,
+                    Stance::AtMostOnce | Stance::ShortWindow { .. }
+                )
+            {
                 return Err(Error::policy("unknown scope is at-most-once"));
             }
         }
@@ -398,25 +473,7 @@ impl Registration {
     /// scope and the registration's identity are visible in the plaintext inventory; the full URL
     /// stays in the sealed declaration/local registration, not a broker-visible effect record.
     pub fn inventory_destination(&self) -> Result<rtk_labels::inventory::Destination> {
-        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind};
-        if self.config.kind != Kind::Egress {
-            return Err(Error::policy("only egress is a plaintext recipient"));
-        }
-        let mut destination = Destination {
-            id: DestinationId([0; 16]),
-            name: format!(
-                "webhook {} ({}), effect scope {:?}",
-                self.config.id,
-                self.config.recipient(),
-                self.config.scope
-            ),
-            kind: DestinationKind::EgressWebhook,
-            placement: self.config.placement(),
-        };
-        destination.id = destination
-            .expected_id()
-            .map_err(|_| Error::malformed("inventory destination"))?;
-        Ok(destination)
+        self.config.inventory_destination()
     }
     pub fn approval_text(&self) -> Result<String> {
         self.config.approval_text()
@@ -499,10 +556,14 @@ impl Registration {
         self.pending = None;
     }
     /// Returns a signed, nonce-bound token for the origin administrator to serve. An echo at a
-    /// caller-controlled path cannot satisfy this challenge; GET never sends the token.
+    /// caller-controlled path cannot satisfy this challenge; GET never sends the token. It names the
+    /// Ed25519 key that signs deliveries from now on, so an origin that serves the token after a
+    /// rotation was given the new key with it (PRD §17.3 "Key rotation"). A shared secret is not named:
+    /// anybody can read the token.
     pub fn challenge(
         &mut self,
         signer: &SigningKey,
+        signing_key: Option<[u8; 32]>,
         rng: &mut dyn Rng,
         now: Timestamp,
     ) -> Result<&Challenge> {
@@ -520,6 +581,7 @@ impl Registration {
             issued: now,
             nonce,
             broker: self.config.kind != Kind::Egress,
+            signing_key,
         };
         let signed =
             Signed::sign(statement, signer).map_err(|_| Error::policy("challenge signer class"))?;
@@ -552,7 +614,7 @@ impl Registration {
             return Err(Error::signature("challenge expired"));
         }
         let destination = https_with_defaults(&challenge.url(), &self.operational)?;
-        let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
+        let permit = workers.acquire_sink(&self.config, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
@@ -561,7 +623,11 @@ impl Registration {
             )
             .await;
         let now = clock.now();
-        if let Some(healthy) = crate::workers::sink_health(&response) {
+        // A missing challenge file says nothing about the health of other
+        // registrations that share this origin.
+        if !response.as_ref().is_ok_and(|r| r.status.is_client_error())
+            && let Some(healthy) = crate::workers::sink_health(&response)
+        {
             permit.complete(healthy, now);
         }
         let response = response?;
@@ -661,6 +727,8 @@ pub struct ChallengeStatement {
     pub issued: Timestamp,
     pub nonce: [u8; 32],
     pub broker: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<[u8; 32]>,
 }
 impl Statement for ChallengeStatement {
     fn statement_class(&self) -> StatementClass {
@@ -685,6 +753,27 @@ pub(crate) fn https_with_defaults(
     url: &str,
     settings: &rtk_types::OperationalDefaults,
 ) -> Result<Destination> {
+    // PC-54. Only plain route segments belong here. Reject query strings and
+    // encoded segments before normalization, including on the approval surface.
+    if url.contains(['?', '%', '='])
+        || url.split('/').skip(3).any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "token"
+                    | "secret"
+                    | "credential"
+                    | "password"
+                    | "key"
+                    | "api-key"
+                    | "api_key"
+                    | "access_token"
+                    | "bearer"
+                    | "authorization"
+            )
+        })
+    {
+        return Err(Error::policy("credentials are not allowed in webhook URLs"));
+    }
     let d = Destination::parse_with_defaults(url, settings)?;
     if d.protocol() != Protocol::Https {
         return Err(Error::policy("HTTPS required"));

@@ -105,13 +105,55 @@ async fn members_and_a_newcomer_that_never_met_authenticate_each_other() {
     }
 }
 
-/// Somebody who never met anybody asks to join a space whose members' cards do not fit the Welcome.
-/// The approver learns who asks from the request. The newcomer learns who everybody is once it
-/// joined, from what the approver left at the broker, and without the approver.
+/// A snapshot predating a received commit is old even if the device
+/// never sent a message under the new epoch (§4.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
+async fn a_received_commit_is_registered_without_a_later_send() {
     let world = world().await;
-    let space = bare_space_of(&world, SpaceTemplate::Community).await;
+    let space = bare_space(&world).await;
+    let (bob, b) = second_member(&world, space, 9_706).await;
+    b.register_endpoint_state().await.unwrap();
+    let before = bob.endpoint.startup_challenge().await.unwrap();
+    let generation = before.local.statement.generation;
+    let (carol, c) = second_member(&world, space, 9_707).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&carol.device)
+    })
+    .await;
+    assert!(
+        bob.endpoint
+            .device_state()
+            .await
+            .unwrap()
+            .statement
+            .generation
+            > generation
+    );
+    eventually(&bob.endpoint, || async {
+        let cap = rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap();
+        let reply = b
+            .domain_request(cap, "endpoint.startup".into(), before.clone())
+            .await
+            .unwrap();
+        let evidence: rtk_proto::Signed<rtk_sdk::StartupEvidence> =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        let seen = evidence.verify(&world.pki.broker.verifying_key()).unwrap();
+        assert_eq!(seen.nonce, before.nonce);
+        seen.generation > generation
+    })
+    .await;
+    b.close().await;
+    c.close().await;
+    shutdown(world).await;
+}
+
+async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>) {
+    let space = bare_space_of(world, SpaceTemplate::Community).await;
     let mut members = Vec::new();
     for seed in 9711..9720 {
         members.push(Member::enroll(&world.pki, seed, PrincipalKind::Human).await);
@@ -123,7 +165,7 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         for other in &members[index + 1..] {
             introduce(member, other).await;
         }
-        clients.push(session(&world, member).await);
+        clients.push(session(world, member).await);
         join(&world.pki, alice, &world.client, member, space).await;
     }
     // Nobody is added with a card of more than 64 KiB, but what the log holds of a member grows. Now
@@ -148,6 +190,125 @@ async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
         .map(|member| rtk_codec::to_vec(&member.facts).unwrap().len())
         .sum();
     assert!(size > 900 * 1024, "one frame does not carry {size}");
+    (space, members, clients)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stored_cards_outlive_the_message_ceiling() {
+    use rtk_types::{DurationMs, RetentionClass};
+    let clock = std::sync::Arc::new(common::OffClock::default());
+    let pki = broker_pki_at(clock.clone());
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    let mut world = connect_world(pki, alice).await;
+    let (space, members, clients) = large_space(&world).await;
+    let alice = &world.alice;
+    let generation = alice
+        .endpoint
+        .managed_policy(space)
+        .await
+        .unwrap()
+        .generation;
+    let (id, _) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                retention: RetentionClass::new(
+                    DurationMs::from_hours(1),
+                    Some(DurationMs::from_days(1)),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .endpoint
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    let carol = Member::enroll(&world.pki, 9771, PrincipalKind::Human).await;
+    introduce(alice, &carol).await;
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        _ => common::accept_from_airlock(&carol, space).await,
+    };
+    alice
+        .endpoint
+        .prepare_introductions(&world.client, None, space, carol.principal)
+        .await
+        .unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    assert!(welcome.stored.is_some());
+    let files = world
+        ._dir
+        .path()
+        .join("state/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
+    let count = || std::fs::read_dir(&files).unwrap().count();
+    alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 1);
+    world.client.stop().await.unwrap();
+    world.alice.reopen(&world.pki).await;
+    clock.advance(DurationMs::from_hours(2));
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    world
+        .alice
+        .endpoint
+        .drive_pending_joins(&world.client)
+        .await
+        .unwrap();
+    assert_eq!(count(), 1);
+    clock.advance(DurationMs::from_hours(24));
+    let client = session(&world, &carol).await;
+    carol
+        .endpoint
+        .meet_members(&welcome, &client, None)
+        .await
+        .unwrap();
+    carol.endpoint.accept_welcome(welcome).await.unwrap();
+    for member in &members {
+        assert!(
+            carol
+                .endpoint
+                .identity_facts(member.principal)
+                .await
+                .is_ok()
+        );
+    }
+    for client in clients.into_iter().chain([client]) {
+        client.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// Somebody who never met anybody asks to join a space whose members' cards do not fit the Welcome.
+/// The approver learns who asks from the request. The newcomer learns who everybody is once it
+/// joined, from what the approver left at the broker, and without the approver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stranger_asks_to_join_a_space_too_large_for_one_welcome() {
+    let world = world().await;
+    let (space, members, clients) = large_space(&world).await;
+    let alice = &world.alice;
     eventually(&alice.endpoint, || async {
         let upkeep = alice.endpoint.maintain_admission_keys(&world.client).await;
         upkeep.is_ok() && alice.endpoint.admission_public_key(space).await.is_ok()
@@ -438,6 +599,7 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         after_certificates: 3,
         removal: rtk_proto::Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: frank.principal,
                 device: removed,
                 removed_at: pki.now(),
@@ -1164,4 +1326,105 @@ async fn an_invitation_and_its_answer_introduce_the_two_who_made_them() {
         .await
         .unwrap();
     alice.endpoint.admit(offer).await.unwrap();
+}
+
+/// A returning endpoint missed two complete epochs. The native sequencer
+/// supplies the remaining member's public tree, even after its session ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_uses_a_member_signed_checkpoint_from_the_sequencer() {
+    use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
+    use rtk_proto::{RejoinPoint, Signed};
+    let world = world().await;
+    let alice = &world.alice;
+    let pki = &world.pki;
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "return".into(),
+        policy: None,
+        confidentiality: rtk_types::Confidentiality::Sealed,
+        discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
+        retention: None,
+        group: rtk_mls::GroupPolicy {
+            external_rejoin: true,
+            ..Default::default()
+        },
+        witness_k: None,
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = alice
+        .endpoint
+        .create_named_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            options,
+        )
+        .await
+        .unwrap();
+
+    alice
+        .endpoint
+        .publish_space(&world.client, space)
+        .await
+        .unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let (mut bob, b) = second_member(&world, space, 9812).await;
+    let snapshot = bob.snapshot();
+    let (other, c) = second_member(&world, space, 9813).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .devices
+            .contains(&other.device)
+    })
+    .await;
+    let remove = alice
+        .endpoint
+        .remove_device(space, other.device)
+        .await
+        .unwrap();
+    world.client.wait_accepted(remove, WAIT).await.unwrap();
+    let current = alice.endpoint.space_info(space).await.unwrap().epoch;
+    c.close().await;
+    b.close().await;
+    bob.restore(pki, &snapshot).await;
+    assert_eq!(
+        bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let b = connect(&world, &bob);
+    b.connected(WAIT).await.unwrap();
+    let query = |point| {
+        b.domain_request(
+            rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            REJOIN_POINT.into(),
+            RejoinQuery { space, point },
+        )
+    };
+    eventually(&bob.endpoint, || async {
+        let reply = query(None).await.unwrap();
+        let (epoch, point): (u64, Option<Signed<RejoinPoint>>) =
+            rtk_codec::from_slice(&reply.body).unwrap();
+        epoch == current && point.is_some()
+    })
+    .await;
+    let reply = query(None).await.unwrap();
+    let (_, point): (u64, Option<Signed<RejoinPoint>>) =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    let mut forged = point.unwrap();
+    forged.statement.epoch += 1;
+    assert!(query(Some(forged)).await.is_err());
+    world.client.stop().await.unwrap();
+    bob.endpoint.drive_rejoin(&b).await.unwrap();
+    b.flush();
+    eventually(&bob.endpoint, || async {
+        let info = bob.endpoint.space_info(space).await.unwrap();
+        info.state == rtk_sdk::SpaceState::Active && info.epoch == current + 1
+    })
+    .await;
+    b.close().await;
+    world.broker.shutdown().await;
 }

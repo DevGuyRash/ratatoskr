@@ -8,7 +8,6 @@ use crate::{
 use rtk_crypto::{KeyClass, SigningKey, StatementClass, VerifyingKey};
 use rtk_types::{DurationMs, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 const CURATION: StatementClass =
     StatementClass::new("ratatoskr.kt.pool-curation", KeyClass::ReleaseSigner);
@@ -50,6 +49,22 @@ impl CuratedPoolMember {
     fn verify(&self, pool: &WitnessPool, now: Timestamp) -> Result<(), KtError> {
         pool.release_signers
             .verify(CURATION, &self.digest()?, &self.signatures)?;
+        self.check(
+            &pool.release_signers.keys,
+            &pool.release_origin,
+            &pool.log_key,
+            now,
+        )
+    }
+    /// Everything a program can check about this review, whoever signed it so far. A signer calls
+    /// this before signing.
+    pub fn check(
+        &self,
+        release_signers: &[VerifyingKey],
+        release_origin: &str,
+        log_key: &TransparencyPublicKey,
+        now: Timestamp,
+    ) -> Result<(), KtError> {
         self.witness.verify_declaration()?;
         let statement = self.operator_statement.verify(&self.operator_key)?;
         if self.identity_review_record.trim().is_empty()
@@ -64,21 +79,21 @@ impl CuratedPoolMember {
                     || key == self.operator_key
                     || key == self.witness.declaration_key
                     || key.to_bytes() == self.witness.public_key.to_bytes()
-                    || key.to_bytes() == pool.log_key.to_bytes()
-                    || pool.release_signers.keys.contains(&key)
+                    || key.to_bytes() == log_key.to_bytes()
+                    || release_signers.contains(&key)
             })
             || statement.roles.contains(&OperatorRole::ReleaseSigner)
             || statement.roles.contains(&OperatorRole::ReleaseLogOperator)
-            || self.witness.public_key.to_bytes() == pool.log_key.to_bytes()
-            || pool.release_signers.keys.contains(&self.operator_key)
+            || self.witness.public_key.to_bytes() == log_key.to_bytes()
+            || release_signers.contains(&self.operator_key)
         {
             return Err(KtError::PoolRegistrationDenied);
         }
         for note in &self.release_history {
-            if note.head().origin != pool.release_origin {
+            if note.head().origin != release_origin {
                 return Err(KtError::PoolRegistrationDenied);
             }
-            note.verify_log_signature(&pool.log_key)?;
+            note.verify_log_signature(log_key)?;
         }
         verify_consistency(
             self.release_history[0].head(),
@@ -123,15 +138,14 @@ pub fn sign_pool_curation(
     })
 }
 
-/// A locally pinned release-channel pool. Removal requires conflicting authenticated witness
-/// artifacts; the next logged list applies it to clients. Old lists still verify old heads.
+/// A locally pinned release-channel pool. The next logged list takes a witness out of it, for
+/// [`WitnessRecord::proves_equivocation`] or any other reason. Old lists still verify old heads.
 #[derive(Clone, Debug)]
 pub struct WitnessPool {
     members: Vec<CuratedPoolMember>,
     pub(crate) release_signers: ReleaseSignerSet,
     release_origin: String,
     log_key: TransparencyPublicKey,
-    removed: BTreeSet<String>,
 }
 impl WitnessPool {
     pub fn new(
@@ -146,15 +160,12 @@ impl WitnessPool {
             release_signers,
             release_origin: release_origin.into(),
             log_key,
-            removed: BTreeSet::new(),
         })
     }
     pub fn eligible(&self, now: Timestamp) -> Vec<&CuratedPoolMember> {
         self.members
             .iter()
-            .filter(|member| {
-                !self.removed.contains(&member.witness.name) && member.verify(self, now).is_ok()
-            })
+            .filter(|member| member.verify(self, now).is_ok())
             .collect()
     }
     /// Each required record must match a reviewed member in full, including its
@@ -198,36 +209,5 @@ impl WitnessPool {
                 .collect::<Vec<IndependenceStatement>>(),
             &[],
         )
-    }
-    pub fn remove_equivocator(
-        &mut self,
-        witness: &str,
-        left: &CheckpointNote,
-        right: &CheckpointNote,
-    ) -> Result<(), KtError> {
-        let member = self
-            .members
-            .iter()
-            .find(|member| member.witness.name == witness)
-            .ok_or(KtError::PoolRegistrationDenied)?;
-        if left.head().origin != right.head().origin
-            || left.head().size != right.head().size
-            || left.head().root == right.head().root
-        {
-            return Err(KtError::PoolRegistrationDenied);
-        }
-        for note in [left, right] {
-            if !note
-                .signatures()
-                .iter()
-                .filter(|sig| sig.key_id == member.witness.public_key.key_id_with_type(4))
-                .filter_map(|sig| Cosignature::from_note_signature(sig).ok())
-                .any(|sig| sig.verify(note.text(), &member.witness.public_key))
-            {
-                return Err(KtError::SignatureInvalid);
-            }
-        }
-        self.removed.insert(witness.to_owned());
-        Ok(())
     }
 }

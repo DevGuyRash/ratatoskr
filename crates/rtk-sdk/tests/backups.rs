@@ -109,6 +109,25 @@ async fn backups<P, J>(
         rtk_types::Outcome::PolicyDenied
     );
     let passphrase_copy = Passphrase::new(passphrase.expose_secret().to_owned());
+    // PRD §3.9: the deployment's own cost for what a passphrase wraps.
+    let mut costly = rtk_types::SecurityBounds::default();
+    for (parameter, value) in [
+        (
+            rtk_types::Param::Argon2idMemory,
+            rtk_types::defaults::Value::Bytes(64 << 20),
+        ),
+        (
+            rtk_types::Param::Argon2idPasses,
+            rtk_types::defaults::Value::Count(4),
+        ),
+    ] {
+        costly.set(parameter, value).unwrap();
+    }
+    alice
+        .endpoint
+        .configure_security_bounds(costly)
+        .await
+        .unwrap();
     let system = alice
         .endpoint
         .backup_system(plan.clone())
@@ -237,6 +256,8 @@ async fn backups<P, J>(
         restored.metadata.identity.credential.statement.principal_id,
         alice.principal
     );
+    let wrap = envelope.passphrase_wrap.as_ref().unwrap();
+    assert_eq!((wrap.params.memory_kib, wrap.params.passes), (64 * 1024, 4));
     let by_passphrase = alice
         .endpoint
         .open_backup_with_passphrase(envelope.clone(), passphrase_copy)
@@ -698,6 +719,9 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
         expires: pki.now().saturating_add(DurationMs::from_days(20)),
     };
     let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+    assert!(broker.evidence_entries(space).await.iter().any(|entry| {
+        matches!(rtk_proto::EvidenceEvent::from_body(entry.body()), Ok(rtk_proto::EvidenceEvent::Attempt(event)) if event.disclosure().is_some_and(|d| d.statement.path == rtk_proto::DisclosurePath::Backup))
+    }));
     let second = alice.link_device(&pki, 6345).await;
     let opened = second
         .endpoint
@@ -733,4 +757,243 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
         );
     }
     a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_keeps_a_peer_after_a_full_page_of_comparisons() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4301, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4302, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor
+            == bob.endpoint.space_info(space).await.unwrap().cursor
+    })
+    .await;
+    let peer = bob.endpoint.comparison(space).await.unwrap();
+    alice.endpoint.compare_peer(peer.clone()).await.unwrap();
+    // Fill the earlier page with a different signed view without enrolling thousands of peers.
+    let filler = rtk_codec::to_vec(&alice.endpoint.comparison(space).await.unwrap()).unwrap();
+    {
+        let mut db = rusqlite::Connection::open(&alice.db).unwrap();
+        let tx = db.transaction().unwrap();
+        for index in 0..4096_u64 {
+            tx.execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES ('peer-checkpoint',?1,?2)",
+                rusqlite::params![index.to_be_bytes().as_slice(), &filler],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let recovery = X25519Secret::generate(&mut SeededRng::from_u64(6302));
+    let plan = BackupPlan {
+        space,
+        history: vec![],
+        recovery: Some(recovery.public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(2)),
+    };
+    let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+    let opened = alice
+        .endpoint
+        .open_backup(backup.envelope, recovery)
+        .await
+        .unwrap();
+    assert!(opened.metadata.verification.contains(&peer));
+    alice.endpoint.restore_backup(opened).await.unwrap();
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restoring_an_older_backup_republishes_the_learned_copy_ban_above_its_generation() {
+    use common::consent::online;
+    use rtk_proto::DerivativeValue;
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 6411, PrincipalKind::Human).await;
+    let mut author = Member::enroll(&pki, 6412, PrincipalKind::Human).await;
+    common::introduce(&owner, &author).await;
+    let a = online(&broker, &owner).await;
+    let b = online(&broker, &author).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &author, space).await;
+    let recovery = X25519Secret::generate(&mut SeededRng::from_u64(6413));
+    let plan = BackupPlan {
+        space,
+        history: Vec::new(),
+        recovery: Some(recovery.public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(1)),
+    };
+    let backup = author.endpoint.create_backup(plan, None).await.unwrap();
+    for (_, id) in backup.disclosed {
+        b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    for value in [DerivativeValue::WithinSpace, DerivativeValue::Deny] {
+        let id = author
+            .endpoint
+            .publish_derivative_consent(space, value)
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let replacement = author.link_device(&pki, 6414).await;
+    common::introduce(&owner, &replacement).await;
+    let endpoint = &replacement.endpoint;
+    let opened = endpoint
+        .open_backup(backup.envelope, recovery)
+        .await
+        .unwrap();
+    endpoint.restore_backup(opened).await.unwrap();
+    let c = online(&broker, &replacement).await;
+    common::confirm_growth(&owner, space).await;
+    common::join(&pki, &owner, &a, &replacement, space).await;
+    common::eventually(&owner.endpoint, || async {
+        let held = owner
+            .endpoint
+            .consent_projections(space, [author.principal].into())
+            .await
+            .unwrap();
+        held.fresh(author.principal, space, pki.now(), DurationMs::from_days(1))
+            .is_some_and(|p| {
+                p.cg == 3 && p.value == DerivativeValue::Deny && p.bridge_attachments.is_empty()
+            })
+    })
+    .await;
+    a.close().await;
+    b.close().await;
+    c.close().await;
+}
+
+/// PRD §7.9 and §8.3. A backup has no MLS state. Its restored history may be
+/// here before the first Welcome carries the signed policy, or arrive later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_timer_reaches_restored_text_on_either_side_of_the_first_welcome() {
+    use rtk_env::Clock;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 6351, PrincipalKind::Human).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let other = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let say = async |space, text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let target = say(space, "before the timer").await;
+    let control = say(other, "keep this").await;
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(6354));
+    let backup = alice
+        .endpoint
+        .create_backup(
+            BackupPlan {
+                space,
+                history: vec![target, control],
+                recovery: Some(recovery().public_key()),
+                expires: pki.now().saturating_add(DurationMs::from_days(20)),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .envelope;
+    let after = DurationMs::from_hours(1);
+    let before = alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            before,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(HeaderBurnClass {
+                    triggers: BurnClass::new([BurnTrigger::AfterDuration { after }]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == generation
+    })
+    .await;
+    let mut replacements = Vec::new();
+    for (seed, restore_first) in [(6352, true), (6353, false)] {
+        let phone = alice.link_device(&pki, seed).await;
+        let client = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let opened = phone
+            .endpoint
+            .open_backup(backup.clone(), recovery())
+            .await
+            .unwrap();
+        if restore_first {
+            assert_eq!(
+                phone
+                    .endpoint
+                    .restore_backup(opened)
+                    .await
+                    .unwrap()
+                    .messages,
+                2
+            );
+            common::join(&pki, &alice, &a, &phone, space).await;
+        } else {
+            common::join(&pki, &alice, &a, &phone, space).await;
+            phone.endpoint.restore_backup(opened).await.unwrap();
+        }
+        client.close().await;
+        replacements.push(phone);
+    }
+    a.close().await;
+    clock.advance(DurationMs::from_hours(2));
+    for phone in replacements {
+        let held = phone.endpoint.restored_messages(None, 16).await.unwrap();
+        assert_eq!(
+            held.iter().map(|m| m.message).collect::<Vec<_>>(),
+            [control]
+        );
+    }
 }

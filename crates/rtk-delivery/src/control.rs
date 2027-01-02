@@ -45,6 +45,9 @@ pub struct Cancellation {
     /// Local observation on safety.get only. Absent without a local reservation record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_generation: Option<GenerationStop>,
+    /// Unfinished steps at or past their deadlines, as of this endpoint's observation (§14.4).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub overdue_cleanup: BTreeSet<RequestId>,
     request: RequestId,
     state: CancellationState,
     cleanup: Vec<CleanupStep>,
@@ -56,6 +59,7 @@ impl Cancellation {
         Self {
             request,
             local_generation: None,
+            overdue_cleanup: BTreeSet::new(),
             state: CancellationState::Requested,
             cleanup,
             unknown_attempts: BTreeSet::new(),
@@ -86,6 +90,7 @@ impl Cancellation {
             .iter_mut()
             .find(|s| s.request == request)
             .ok_or(Outcome::NotFound)?;
+        self.overdue_cleanup.remove(&request);
         if *s.completed_at.get_or_insert(now) >= s.deadline {
             return Err(Outcome::TimedOut.into());
         }
@@ -97,6 +102,10 @@ impl Cancellation {
         self.cleanup
             .iter()
             .filter(move |step| step.completed_at.is_none() && now >= step.deadline)
+    }
+    /// A deadline can expire without another report. Never infer a stop or completion.
+    pub fn observe_cleanup(&mut self, now: Timestamp) {
+        self.overdue_cleanup = self.expired_cleanup(now).map(|step| step.request).collect();
     }
     pub fn cleanup(&mut self, now: Timestamp) -> Result<()> {
         if self.state != CancellationState::Stopped {
@@ -489,7 +498,6 @@ pub struct Notice {
     pub payload: NoticePayload,
     pub author: PrincipalId,
     pub pin: bool,
-    pub safety: bool,
     pub burn: BurnClass,
     pub retention: RetentionClass,
 }
@@ -500,6 +508,11 @@ pub struct NoticeBoard {
     expiries: BTreeSet<(Timestamp, MessageRef)>,
 }
 impl NoticeBoard {
+    /// A safety-class post requires both rights, including when replacing a pin.
+    pub fn may_post(payload: &NoticePayload, post_right: bool, admin: bool) -> bool {
+        post_right && (!payload.safety || admin)
+    }
+
     pub fn add(
         &mut self,
         notice: Notice,
@@ -520,7 +533,7 @@ impl NoticeBoard {
         if self.notices.len() >= 65_536 {
             return Err(Outcome::Overloaded.into());
         }
-        if !post_right || (notice.safety && !admin) {
+        if !Self::may_post(&notice.payload, post_right, admin) {
             return Err(Outcome::PolicyDenied.into());
         }
         if notice.payload.expiry <= now {

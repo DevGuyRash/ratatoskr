@@ -135,11 +135,13 @@ async fn exercise(scenario: Scenario) {
 
     let endpoint = format!("wss://{NAME}:{port}/v1/ws");
     daemon.provision_remote(&rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: endpoint.clone(),
         ca: env.ca.cert_der().to_vec(),
         broker: broker_key,
         anchor: bootstrap.anchor.clone(),
         addresses: vec![(if moving { "::1" } else { "192.0.2.1" }).parse().unwrap()],
+        behind_proxy: false,
     });
     let client = env.ca.issue_client("laptop");
     std::fs::write(

@@ -3,8 +3,9 @@
 //! The trusted Rust host supplies SDK configuration, key stores and network policy through
 //! [`prepare`], [`prepare_existing`], [`prepare_connector`] and [`prepare_enrollment_token`].
 //! C receives opaque integer handles only. See `include/rtk.h` and `README.md` for the C
-//! ownership, threading, UTF-8, error and callback contracts. No exported function accepts
-//! or returns a private key, credential value, recovery code or custodian secret value.
+//! ownership, threading, UTF-8, error and callback contracts. No exported function returns
+//! a private key, credential value, recovery code or custodian secret value, and only
+//! [`rtk_client_secret`] accepts one, which it passes to the custodian's ingest API alone.
 //!
 //! Synchronous C calls must run outside Tokio runtime contexts. They serialize mutations
 //! per client with fail-fast `overloaded` admission. Event callbacks run on the polling
@@ -283,11 +284,15 @@ struct WssProvision {
     endpoint: String,
     ca: Vec<u8>,
     addresses: Vec<std::net::IpAddr>,
+    /// As the broker's connection file says (§4.9).
+    #[serde(default)]
+    behind_proxy: bool,
 }
 
 #[cfg(any(unix, windows))]
 fn provisioned_connector(config: WssProvision) -> Result<WssConnector, Outcome> {
     rtkd_core::endpoint::remote_connector(&config.endpoint, config.ca, config.addresses)
+        .map(|connector| connector.behind_proxy(config.behind_proxy))
         .map_err(|error| error.outcome())
 }
 
@@ -507,6 +512,7 @@ pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usiz
         let session = session.as_mut().ok_or(Outcome::TargetUnavailable)?;
         let endpoint = session.endpoint()?;
         let slot = handles::Reservation::new()?;
+        let ping = matches!(request, operations::Request::ReceivePushPing {});
         let result = client.runtime.block_on(operations::execute(
             endpoint,
             session
@@ -516,7 +522,7 @@ pub unsafe extern "C" fn rtk_client_call(client: u64, data: *const u8, len: usiz
             request,
         ));
         // SDK flush is a bounded, nonblocking hint. Outbox persistence is the authority.
-        if let Some(broker) = &session.broker {
+        if !ping && let Some(broker) = &session.broker {
             broker.flush();
         }
         match result {

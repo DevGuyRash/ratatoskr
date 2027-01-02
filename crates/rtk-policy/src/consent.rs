@@ -85,7 +85,6 @@ impl ConsentResult {
                     reason: Some(rtk_types::WakeReason::RecipientPolicy),
                 },
                 ConsentAction::Mention => rtk_types::Outcome::NotNotifiedRecipientPolicy,
-                ConsentAction::Dispatch => rtk_types::Outcome::DeclinedByExecutor,
                 _ => rtk_types::Outcome::DeclinedByRecipientPolicy,
             }),
             Self::Unknown => Some(rtk_types::Outcome::Unknown),
@@ -123,6 +122,10 @@ pub struct ConsentWorld {
     pub secret_class: Option<String>,
     /// Whether the requested secret use is contained (`env`, `file`, or `stdin`).
     pub secret_contained: bool,
+    /// One use under consideration. Every use must be accepted.
+    pub secret_use: Option<(String, rtk_types::UseClass)>,
+    /// Whether the offer or delivery is a relay.
+    pub relayed: bool,
     /// Whether the sender and recipient share a space for secret defaults.
     pub shared_space: bool,
     /// Rights held by the sender for admission decisions.
@@ -131,6 +134,14 @@ pub struct ConsentWorld {
     pub space_confidentiality: Option<Confidentiality>,
     /// Destination named by a space-posture request.
     pub destination: Option<String>,
+    /// Whether the space permits notice registrations.
+    pub notify_allowed: bool,
+    /// Whether the destination is a peer's notice registration.
+    pub peer_notify: bool,
+    /// Effective enforcement of a peer device, absent for a space-wide fact.
+    pub peer_enforcement: Option<rtk_types::EnforcementClass>,
+    /// Current earned label when available.
+    pub space_label: Option<rtk_types::ConfidentialityLabel>,
     /// Window and prior-request count from the broker's atomic rate-limit counter.
     pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
     /// Effect class supplied by the operation registry for dispatch.
@@ -142,6 +153,9 @@ pub struct ConsentWorld {
 pub struct AgentConsentPolicy {
     /// Organization the agent belongs to.
     pub own_org: Option<OrgId>,
+    /// Include an explicit direct-introduction opt-in in the first version for review.
+    #[serde(default)]
+    pub initial_direct_introductions: bool,
     /// Roles in which another principal's membership is trusted for contact/admission: a role
     /// name in a space, or [`org_role`], the role an org gives a principal by its credential.
     pub allowed_org_roles: BTreeSet<(OrgId, String)>,
@@ -151,6 +165,18 @@ pub struct AgentConsentPolicy {
     pub operation_allow_list: BTreeSet<String>,
     /// Approved egress destinations for space posture.
     pub approved_destinations: BTreeSet<String>,
+    /// The highest level at which anybody may wake the agent, whatever its controller allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_ceiling: Option<WakeLevel>,
+    /// What the agent's controller can allow nobody.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub refused: BTreeSet<ConsentAction>,
+    /// The most the agent may decide for derivatives of its messages, apart from bridges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derivatives: Option<DerivativeValue>,
+    /// The only platforms whose bridges the agent may opt in to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_platforms: Option<BTreeSet<String>>,
 }
 
 const KINDS: [PrincipalKind; 4] = [
@@ -171,6 +197,29 @@ pub fn org_role(kind: PrincipalKind) -> &'static str {
 }
 
 impl AgentConsentPolicy {
+    /// Whether the operator lets nobody do this to the agent, whatever its controller allows.
+    pub fn refuses(&self, action: ConsentAction) -> bool {
+        self.refused.contains(&action)
+    }
+
+    /// The widest decision about derivatives of its messages that counts for the agent.
+    pub fn derivative_ceiling(&self) -> DerivativeValue {
+        if self.refuses(ConsentAction::Derivatives) {
+            DerivativeValue::Deny
+        } else {
+            self.derivatives.unwrap_or(DerivativeValue::Allow)
+        }
+    }
+
+    /// Whether the agent may opt in to a bridge to `platform`, or to one whose platform is unknown.
+    pub fn allows_bridge(&self, platform: Option<&str>) -> bool {
+        !self.refuses(ConsentAction::Derivatives)
+            && self
+                .bridge_platforms
+                .as_ref()
+                .is_none_or(|allowed| platform.is_some_and(|platform| allowed.contains(platform)))
+    }
+
     /// Whether the operator lists a role the sender holds in its org. A role in a space that
     /// somebody named like a kind of principal says nothing about the kind its org certified.
     fn lists(&self, world: &ConsentWorld) -> bool {
@@ -251,21 +300,21 @@ struct BrokerProjection {
     wake_ceiling: Option<WakeLevel>,
 }
 fn broker_projection(manifest: &ConsentManifest) -> Result<BrokerProjection, PolicyError> {
-    if manifest
-        .rules
-        .iter()
-        .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
-    {
+    if manifest.rules.iter().any(|rule| {
+        rule.bridge().is_some()
+            || rule.derivative().is_some()
+            || matches!(
+                rule.subject(),
+                ConsentSubject::Operation { .. }
+                    | ConsentSubject::Secret { .. }
+                    | ConsentSubject::DirectIntroduction { .. }
+            )
+    }) {
         return Err(PolicyError::PolicyDenied);
     }
     Ok(BrokerProjection {
         actions: manifest.rules.iter().map(ConsentRule::action).collect(),
-        closed_to_introductions: manifest.rules.iter().any(|rule| {
-            rule.action() == ConsentAction::Contact
-                && *rule.subject() == ConsentSubject::Anyone
-                && rule.scope() == ConsentScope::Global
-                && rule.decision() == ConsentDecision::Deny
-        }),
+        closed_to_introductions: manifest.rules.iter().any(closes_introductions),
         wake_ceiling: manifest
             .rules
             .iter()
@@ -489,8 +538,22 @@ impl BrokerConsentFilter {
             Err(PolicyError::PolicyDenied) => return Ok(false),
             Err(error) => return Err(error),
         }
-        let action_rules: Vec<_> = self
-            .manifest
+        // The broker has checked both memberships. A blanket closure to
+        // introductions concerns strangers. Named refusals and rates still apply.
+        let mut member_rules;
+        let manifest = if action == ConsentAction::Contact
+            && world.shared_space
+            && self.closed_to_introductions
+        {
+            member_rules = self.manifest.clone();
+            member_rules
+                .rules
+                .retain(|rule| !closes_introductions(rule));
+            &member_rules
+        } else {
+            &self.manifest
+        };
+        let action_rules: Vec<_> = manifest
             .rules
             .iter()
             .filter(|rule| rule.action() == action)
@@ -521,7 +584,7 @@ impl BrokerConsentFilter {
         Ok(
             match evaluate_private_consent(
                 now,
-                Some(&self.manifest),
+                Some(manifest),
                 action,
                 world,
                 PrincipalKind::Human,
@@ -569,10 +632,30 @@ pub fn evaluate_consent(
     let Some(published) = published else {
         return ConsentResult::Unknown;
     };
-    published
+    // F3 is a ceiling on agent egress, including an explicit blanket allowance.
+    if action == ConsentAction::SpacePosture
+        && principal_kind == PrincipalKind::Agent
+        && !approved_destination(world, policy)
+    {
+        return ConsentResult::Deny {
+            revealed_rule: None,
+        };
+    }
+    let accepted = published
         .0
         .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
-        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy))
+        .unwrap_or_else(|| default_consent(action, principal_kind, world, policy));
+    // An organization's ceiling on the agents it operates only lowers what they accept (§12.9).
+    match (accepted, policy.and_then(|policy| policy.wake_ceiling)) {
+        (ConsentResult::Allow { ceiling }, Some(most))
+            if matches!(action, ConsentAction::Wake | ConsentAction::Mention) =>
+        {
+            ConsentResult::Allow {
+                ceiling: Some(ceiling.map_or(most, |ceiling| ceiling.min(most))),
+            }
+        }
+        (accepted, _) => accepted,
+    }
 }
 
 /// What the rules of `manifest` say. `None` when none of them decides this and the default does.
@@ -584,6 +667,11 @@ pub fn ruled_consent(
     principal_kind: PrincipalKind,
     policy: Option<&AgentConsentPolicy>,
 ) -> Option<ConsentResult> {
+    if policy.is_some_and(|policy| policy.refuses(action)) {
+        return Some(ConsentResult::Deny {
+            revealed_rule: None,
+        });
+    }
     let mut deny = false;
     let mut ask = false;
     let mut allow = false;
@@ -593,6 +681,13 @@ pub fn ruled_consent(
         if rule.action() != action
             || !scope_matches(rule.scope(), world)
             || !subject_matches(rule.subject(), world)
+        {
+            continue;
+        }
+        if principal_kind == PrincipalKind::Agent
+            && rule.decision() == ConsentDecision::Allow
+            && matches!(action, ConsentAction::Dispatch | ConsentAction::Secrets)
+            && !default_consent(action, principal_kind, world, policy).is_allow()
         {
             continue;
         }
@@ -658,6 +753,13 @@ pub fn evaluate_private_consent(
     )
 }
 
+fn approved_destination(world: &ConsentWorld, policy: Option<&AgentConsentPolicy>) -> bool {
+    world
+        .destination
+        .as_ref()
+        .is_none_or(|name| policy.is_some_and(|p| p.approved_destinations.contains(name)))
+}
+
 // F3 operator policy gates live allowances; it must not itself grant an expired allowance.
 fn agent_allow_matches(
     action: ConsentAction,
@@ -693,6 +795,11 @@ pub fn default_consent(
     world: &ConsentWorld,
     policy: Option<&AgentConsentPolicy>,
 ) -> ConsentResult {
+    if policy.is_some_and(|policy| policy.refuses(action)) {
+        return ConsentResult::Deny {
+            revealed_rule: None,
+        };
+    }
     let agent = principal_kind == PrincipalKind::Agent;
     let sender_is_own_org = policy
         .and_then(|p| p.own_org)
@@ -786,11 +893,12 @@ pub fn default_consent(
             ceiling: Some(WakeLevel::None),
         },
         ConsentAction::SpacePosture => {
-            let label_ok = world.space_confidentiality == Some(Confidentiality::Sealed);
-            let destination_ok = world.destination.as_ref().is_none_or(|destination| {
-                policy.is_some_and(|p| p.approved_destinations.contains(destination))
-            });
-            if label_ok && destination_ok {
+            if !agent
+                || world.space_label.map_or(
+                    world.space_confidentiality == Some(Confidentiality::Sealed),
+                    |label| label <= rtk_types::ConfidentialityLabel::Sealed,
+                ) && approved_destination(world, policy)
+            {
                 ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Deny {
@@ -818,7 +926,18 @@ pub fn withdraws(
     action: ConsentAction,
     world: &ConsentWorld,
 ) -> bool {
-    manifest.rules.iter().any(|rule| {
+    denial_rule(now, manifest, action, world).is_some()
+}
+
+/// A matching denial for the recipient's private record. Only the rule selected
+/// by `ConsentResult::Deny` may be disclosed to a sender.
+pub fn denial_rule<'a>(
+    now: Timestamp,
+    manifest: &'a ConsentManifest,
+    action: ConsentAction,
+    world: &ConsentWorld,
+) -> Option<&'a ConsentRule> {
+    manifest.rules.iter().find(|rule| {
         rule.action() == action
             && rule.decision() == ConsentDecision::Deny
             && rule_live(rule, now)
@@ -847,10 +966,56 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
         ConsentSubject::Anyone => true,
         ConsentSubject::ViaBridge => world.via_bridge,
         ConsentSubject::Unknown => world.unknown_sender || world.sender.is_none(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            principal.is_none_or(|p| world.sender == Some(p))
+                && sealed.is_none_or(|yes| {
+                    world.secret_class.as_deref() == Some(if yes { "S2" } else { "S1" })
+                })
+                && relay.is_none_or(|yes| world.relayed == yes)
+                && class.is_none_or(|c| {
+                    world
+                        .secret_use
+                        .as_ref()
+                        .is_some_and(|(_, used)| c == *used)
+                })
+                && name
+                    .as_ref()
+                    .is_none_or(|n| world.secret_use.as_ref().is_some_and(|(used, _)| n == used))
+        }
+        ConsentSubject::Operation { name, principal } => {
+            world.operation.as_ref() == Some(name)
+                && principal.is_none_or(|p| world.sender == Some(p))
+        }
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            !world.via_bridge
+                && !world.shared_space
+                && world.sender_org == Some(*org)
+                && world
+                    .sender
+                    .is_some_and(|sender| principal.is_none_or(|named| named == sender))
+        }
+        ConsentSubject::NotifyAllowed => world.notify_allowed,
+        ConsentSubject::PeerNotify => world.peer_notify,
+        ConsentSubject::DestinationOutside(list) => world
+            .destination
+            .as_ref()
+            .is_some_and(|name| !list.contains(name)),
+        ConsentSubject::PeerBelow(floor) => {
+            world.peer_enforcement.is_some_and(|class| class < *floor)
+        }
+        // Confidentiality labels are ordered strongest first.
+        ConsentSubject::LabelBelow(floor) => world.space_label.is_some_and(|label| label > *floor),
     }
 }
 
-fn format_subject(subject: &ConsentSubject) -> String {
+/// Text identifying a rule subject, including the limits of a posture restriction.
+pub fn format_subject(subject: &ConsentSubject) -> String {
     match subject {
         ConsentSubject::Principal(principal) => principal.to_string(),
         ConsentSubject::Role { space, role } => format!("role:{space}:{role}"),
@@ -858,6 +1023,44 @@ fn format_subject(subject: &ConsentSubject) -> String {
         ConsentSubject::Anyone => "anyone".to_owned(),
         ConsentSubject::ViaBridge => "via-bridge".to_owned(),
         ConsentSubject::Unknown => "unknown".to_owned(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            let mut text = String::from("secrets");
+            if let Some(p) = principal {
+                text.push_str(&format!(" from {p}"));
+            }
+            if let Some(yes) = sealed {
+                text.push_str(if *yes { " S2" } else { " S1" });
+            }
+            if let Some(yes) = relay {
+                text.push_str(if *yes { " relayed" } else { " direct" });
+            }
+            if let Some(class) = class {
+                text.push_str(&format!(" {class}"));
+            }
+            if let Some(name) = name {
+                text.push_str(&format!(" use {name:?}"));
+            }
+            text
+        }
+        ConsentSubject::Operation { name, principal } => format!(
+            "operation {name:?} from {}",
+            principal.map_or_else(|| "anyone".into(), |p| p.to_string())
+        ),
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            let who = principal.map_or_else(|| "listed members".to_owned(), |p| p.to_string());
+            format!("accept direct introductions from {who} of {org} without asking")
+        }
+        ConsentSubject::NotifyAllowed => "spaces permitting notify".into(),
+        ConsentSubject::PeerNotify => "peers with notify registrations".into(),
+        ConsentSubject::DestinationOutside(list) => format!("destinations outside {list:?}"),
+        ConsentSubject::PeerBelow(class) => format!("peers below {class}"),
+        ConsentSubject::LabelBelow(label) => format!("spaces below {label}"),
     }
 }
 
@@ -1580,7 +1783,10 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
         return true;
     }
     match old {
-        ConsentSubject::Anyone => true,
+        ConsentSubject::Anyone => !matches!(new, ConsentSubject::DirectIntroduction { .. }),
+        ConsentSubject::Principal(p) => {
+            matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } | ConsentSubject::Secret { principal: Some(sender), .. } if p == sender)
+        }
         ConsentSubject::Unknown => matches!(new, ConsentSubject::Unknown),
         _ => false,
     }
@@ -1714,23 +1920,93 @@ pub struct ConsentProjection {
     pub cg: u64,
     /// Projection decision.
     pub value: DerivativeValue,
-    /// Attachments explicitly allowed.
+    /// Attachments explicitly allowed, in every thread that `bridge_threads` does not name.
     pub bridge_attachments: BTreeSet<RegistrationId>,
     /// Publication time.
     pub published_at: Timestamp,
+    /// The attachments allowed in each thread whose decision differs (PRD §12.9: "per scope and per
+    /// attachment"). A thread is listed with its whole set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bridge_threads: BTreeMap<ThreadId, BTreeSet<RegistrationId>>,
 }
 
 impl ConsentProjection {
+    /// The attachments allowed in `thread`, or in every thread without a decision of its own.
+    pub fn bridges_in(&self, thread: Option<ThreadId>) -> &BTreeSet<RegistrationId> {
+        thread
+            .and_then(|thread| self.bridge_threads.get(&thread))
+            .unwrap_or(&self.bridge_attachments)
+    }
+
+    /// Whether any attachment is allowed in any thread.
+    pub fn names_a_bridge(&self) -> bool {
+        self.bridge_scopes()
+            .any(|scope| !self.bridges_in(scope).is_empty())
+    }
+
+    /// Whether there is no thread in which this allows an attachment that `other` does not.
+    pub fn names_no_bridge_beyond(&self, other: &Self) -> bool {
+        self.bridge_scopes()
+            .chain(other.bridge_scopes())
+            .all(|scope| self.bridges_in(scope).is_subset(other.bridges_in(scope)))
+    }
+
+    /// Every scope with a set of its own: the space, and each listed thread.
+    pub fn bridge_scopes(&self) -> impl Iterator<Item = Option<ThreadId>> + '_ {
+        std::iter::once(None).chain(self.bridge_threads.keys().copied().map(Some))
+    }
+
+    /// Allow the attachments `named` gives for the space, and for each of `threads`.
+    pub fn name_bridges(
+        &mut self,
+        threads: impl IntoIterator<Item = ThreadId>,
+        named: impl Fn(Option<ThreadId>) -> BTreeSet<RegistrationId>,
+    ) {
+        let whole = named(None);
+        self.bridge_threads = threads
+            .into_iter()
+            .map(|thread| (thread, named(Some(thread))))
+            .filter(|(_, set)| *set != whole)
+            .collect();
+        self.bridge_attachments = whole;
+    }
+
+    /// Take back every attachment that `other` does not allow, thread by thread.
+    pub fn keep_bridges_of(&mut self, other: &Self) {
+        let held = self.clone();
+        let threads = held.bridge_scopes().chain(other.bridge_scopes()).flatten();
+        self.name_bridges(threads, |scope| {
+            held.bridges_in(scope)
+                .intersection(other.bridges_in(scope))
+                .copied()
+                .collect()
+        });
+    }
+
+    /// Take back every attachment, everywhere.
+    pub fn withdraw_bridges(&mut self) {
+        self.bridge_attachments.clear();
+        self.bridge_threads.clear();
+    }
+
     /// Whether this decision, which the members took, still counts at `now` (§3.9, §12.9). It counts
     /// from when it was taken. Its date may lie ahead by [`SIGNER_LEAD`](rtk_types::defaults::SIGNER_LEAD),
     /// and the sequencer's clock, by which that was judged, ahead of the reader's by
     /// [`CLOCK_LEAD`](rtk_types::defaults::CLOCK_LEAD).
     pub fn is_fresh(&self, now: Timestamp, freshness: rtk_types::DurationMs) -> bool {
-        let latest = now
-            .saturating_add(rtk_types::defaults::SIGNER_LEAD)
-            .saturating_add(rtk_types::defaults::CLOCK_LEAD);
-        self.published_at <= latest && now.saturating_since(self.published_at) <= freshness
+        projection_fresh(self.published_at, now, freshness)
     }
+}
+
+fn projection_fresh(
+    published: Timestamp,
+    now: Timestamp,
+    freshness: rtk_types::DurationMs,
+) -> bool {
+    let latest = now
+        .saturating_add(rtk_types::defaults::SIGNER_LEAD)
+        .saturating_add(rtk_types::defaults::CLOCK_LEAD);
+    published <= latest && now.saturating_since(published) <= freshness
 }
 
 /// Highest-generation memory for projections at a deriving endpoint.
@@ -1815,7 +2091,11 @@ pub enum DerivativeKind {
     Snapshot,
     Webhook,
     Project,
-    Bridge { platform: String },
+    /// To `platform`, from `thread`. Without a thread, the decision for the space counts.
+    Bridge {
+        platform: String,
+        thread: Option<ThreadId>,
+    },
 }
 
 /// Evaluate a selected derivative class and, for bridges, the target platform.
@@ -1830,14 +2110,20 @@ pub fn evaluate_derivative_export_kind(
     attachment: Option<RegistrationId>,
     freshness: rtk_types::DurationMs,
 ) -> Result<DerivativeExportDecision, PolicyError> {
-    if rtk_types::Param::ConsentFreshness
-        .check(rtk_types::defaults::Value::Duration(freshness))
-        .is_err()
-    {
-        return Err(PolicyError::BoundViolated(
-            rtk_types::Param::ConsentFreshness,
-        ));
+    if let DerivativeKind::Bridge { platform, thread } = &kind {
+        return BridgeConsent::read(
+            projection_store,
+            author,
+            space,
+            message_policy,
+            platform,
+            *thread,
+            attachment,
+            freshness,
+        )
+        .decide(now);
     }
+    check_freshness(freshness)?;
     let Some(projection) = projection_store.fresh(author, space, now, freshness) else {
         return Err(PolicyError::PolicyStaleSyncRequired);
     };
@@ -1849,26 +2135,76 @@ pub fn evaluate_derivative_export_kind(
         DerivativeKind::Project => message_policy.project,
         DerivativeKind::Bridge { .. } => message_policy.cross_post,
     };
-    // A bridge is its own decision (§12.9): the author's general derivative decision neither
-    // grants nor denies it. The platforms the message names and the attachment the author's
-    // manifest names grant it together, below; `within-space` says nothing of bridges, and only a
-    // message that forbids cross-posts outright forbids them too. Every other kind answers to the
-    // general decision alone.
-    let general = match (&kind, message_value) {
-        (DerivativeKind::Bridge { .. }, DerivativeValue::WithinSpace) => DerivativeValue::Allow,
-        (DerivativeKind::Bridge { .. }, value) => value,
-        (_, value) => stricter_derivative(value, projection.value),
-    };
-    if general != DerivativeValue::Allow {
+    if stricter_derivative(message_value, projection.value) != DerivativeValue::Allow {
         return Ok(DerivativeExportDecision::Denied);
     }
-    if let DerivativeKind::Bridge { platform } = kind
-        && (attachment.is_none_or(|id| !projection.bridge_attachments.contains(&id))
-            || !message_policy.bridge_platforms.contains(&platform))
-    {
-        return Ok(DerivativeExportDecision::Withheld);
-    }
     Ok(DerivativeExportDecision::Allowed)
+}
+
+fn check_freshness(freshness: rtk_types::DurationMs) -> Result<(), PolicyError> {
+    if rtk_types::Param::ConsentFreshness
+        .check(rtk_types::defaults::Value::Duration(freshness))
+        .is_err()
+    {
+        return Err(PolicyError::BoundViolated(
+            rtk_types::Param::ConsentFreshness,
+        ));
+    }
+    Ok(())
+}
+
+/// Per-attachment and thread opt-in facts (§12.9). Replay needs neither the other
+/// attachments in the projection nor any author, thread or platform names.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct BridgeConsent {
+    published: Option<Timestamp>,
+    freshness: rtk_types::DurationMs,
+    cross_post: DerivativeValue,
+    platform: bool,
+    attachment: bool,
+}
+
+impl BridgeConsent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn read(
+        store: &ProjectionStore,
+        author: PrincipalId,
+        space: SpaceId,
+        policy: &DerivativePolicy,
+        platform: &str,
+        thread: Option<ThreadId>,
+        attachment: Option<RegistrationId>,
+        freshness: rtk_types::DurationMs,
+    ) -> Self {
+        let projection = store.entries.get(&(author, space));
+        Self {
+            published: projection.map(|p| p.published_at),
+            freshness,
+            cross_post: policy.cross_post,
+            platform: policy.bridge_platforms.contains(platform),
+            attachment: projection
+                .is_some_and(|p| attachment.is_some_and(|id| p.bridges_in(thread).contains(&id))),
+        }
+    }
+
+    pub fn decide(self, now: Timestamp) -> Result<DerivativeExportDecision, PolicyError> {
+        check_freshness(self.freshness)?;
+        if !self
+            .published
+            .is_some_and(|at| projection_fresh(at, now, self.freshness))
+        {
+            return Err(PolicyError::PolicyStaleSyncRequired);
+        }
+        // General derivative consent does not grant or deny a bridge. Only
+        // an outright message prohibition overrides the two specific opt-ins.
+        Ok(if self.cross_post == DerivativeValue::Deny {
+            DerivativeExportDecision::Denied
+        } else if !self.attachment || !self.platform {
+            DerivativeExportDecision::Withheld
+        } else {
+            DerivativeExportDecision::Allowed
+        })
+    }
 }
 
 /// An in-group derivative may use either `within-space` or `allow`; an export still requires `allow` (§6.6, §8.8, §12.9).
@@ -1956,6 +2292,13 @@ pub fn org_reissue(
         signed_at: at,
         body: rtk_proto::ControllerStatementBody::ConsentReplace(next),
     })
+}
+
+fn closes_introductions(rule: &ConsentRule) -> bool {
+    rule.action() == ConsentAction::Contact
+        && *rule.subject() == ConsentSubject::Anyone
+        && rule.scope() == ConsentScope::Global
+        && rule.decision() == ConsentDecision::Deny
 }
 
 #[cfg(test)]

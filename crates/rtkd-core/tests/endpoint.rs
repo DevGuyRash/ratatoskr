@@ -44,11 +44,13 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     std::fs::write(
         state.path().join("remote-broker.rce"),
         rtk_codec::to_vec(&RemoteBrokerProvision {
+            server_rotations: Vec::new(),
             endpoint: endpoint.clone(),
             ca: ca.clone(),
             broker: rtk_sdk::local_broker::key(broker_state.path()).unwrap(),
             anchor: bootstrap.anchor.clone(),
             addresses: vec![address.ip()],
+            behind_proxy: false,
         })
         .unwrap(),
     )
@@ -57,9 +59,7 @@ async fn remote_enrollment_and_display_publication_use_the_pinned_broker() {
     let direct = first
         .endpoint()
         .create_space(
-            first
-                .release_template(rtk_policy::SpaceTemplate::Direct)
-                .unwrap(),
+            rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct),
             rtk_sdk::SpaceKind::Direct {
                 peer: rtk_types::PrincipalId::from_bytes([96; 16]),
             },
@@ -401,10 +401,10 @@ impl MadeOffline {
         let runtime = std::sync::Arc::new(EndpointRuntime::open(state.path()).await.unwrap());
         let (address, broker) = api::provision_broker(&state, &runtime).await;
         let (solo, _) = runtime.ensure_solo().await.unwrap();
-        let template = runtime.release_template(rtk_policy::SpaceTemplate::Direct);
+        let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct);
         let peer = rtk_types::PrincipalId::from_bytes([96; 16]);
         let kind = rtk_sdk::SpaceKind::Direct { peer };
-        let direct = runtime.endpoint().create_space(template.unwrap(), kind);
+        let direct = runtime.endpoint().create_space(template, kind);
         let direct = direct.await.unwrap();
         let up = rtk_api::dto::UpRequest {
             broker: Some(address),
@@ -502,14 +502,10 @@ async fn a_space_the_server_refuses_for_good_waits_alone_and_is_shown() {
         let other = EndpointRuntime::open_agent(&directory, owner, None);
         let other = other.await.unwrap();
         other.attach_with(owner).await.unwrap();
-        let template = owner.release_template(rtk_policy::SpaceTemplate::Direct);
+        let template = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Direct);
         let peer = rtk_types::PrincipalId::from_bytes([97; 16]);
         let kind = rtk_sdk::SpaceKind::Direct { peer };
-        let refused = owner
-            .endpoint()
-            .create_space(template.unwrap(), kind)
-            .await
-            .unwrap();
+        let refused = owner.endpoint().create_space(template, kind).await.unwrap();
         // Another identity has a space of this name there already.
         let taken = rtk_broker::wire::SpaceCreate {
             space: refused,

@@ -226,7 +226,7 @@ pub struct RecoveredOutcome {
     pub binding: SignerBinding,
 }
 /// A device identity and the verifying key admitted for that device.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignerBinding {
     pub device: DeviceId,
     pub key: VerifyingKey,
@@ -329,6 +329,9 @@ impl EffectMachine {
     }
     pub const fn has_evidence_gap(&self) -> bool {
         self.evidence_gap
+    }
+    pub fn effect(&self) -> EffectId {
+        self.effect
     }
     pub fn record(&self) -> Option<&Signed<AttemptRecord>> {
         self.record.as_ref()

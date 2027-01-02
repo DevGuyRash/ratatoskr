@@ -5,6 +5,7 @@
 //! sealed statements or authenticated transitions whose bodies are gone. The sequencer sees only the state changes that signed headers claim, so
 //! a tombstone is checked against those and signed force-close notices. Members with the
 //! full request also require the local lifecycle to agree on dispute closure.
+use rtk_env::log::{self, note};
 use rtk_proto::{HeaderBurnClass, PublicHeader, SignedAnnotation, SignedHeader, Tombstone};
 use rtk_retention::integrity::RequestClosure;
 use rtk_retention::request::{Author, RequestParties, RequestTimeline};
@@ -300,12 +301,15 @@ fn take(
     let parties = ctx.tx.get::<RequestParties>(PARTIES, &key)?;
     if statement.kind == Kind::Request && parties.is_none() {
         ctx.tx.put(ACTIVE, &key, &())?;
-        if let Some(parent) = statement.parent_request
+        if let Some(parent) = annotated.local_parent(statement)
             && active(ctx.tx, space, parent)?
         {
             child(ctx.tx, space, parent, request)?;
         }
         ctx.tx.put(PARTIES, &key, &RequestParties::new(author))?;
+        if let Some(timeline) = RequestTimeline::submitted(statement.claimed_state_change) {
+            ctx.tx.put(TIMELINE, &key, &timeline)?;
+        }
     }
     let (Some(change), Some(mut parties)) = (statement.claimed_state_change, parties) else {
         return Ok(());
@@ -322,7 +326,17 @@ fn take(
         return ctx.tx.put(PARTIES, &key, &parties);
     }
     if !counts {
-        tracing::warn!(target: "rtk_sdk", %space, position = annotated.seq.0, "a change of a request by somebody who may not make it counts for nothing");
+        note!(
+            Refused,
+            log::Step::Message,
+            "a change of a request by somebody who may not make it counts for nothing",
+            space,
+            request,
+            principal = author.principal,
+            device = author.device,
+            may_claim = author.may_claim,
+            seq = annotated.seq
+        );
         return Ok(());
     }
     // Header-only replay never restores a note or evidence. All signers

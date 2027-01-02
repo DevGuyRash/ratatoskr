@@ -6,18 +6,28 @@
     clippy::duplicate_mod,
     reason = "both support files bring the same key transparency fixture"
 )]
+#[path = "support/agreed_opening.rs"]
+mod agreed_opening;
 #[allow(dead_code)]
 #[path = "support/authority.rs"]
 mod authority;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[allow(dead_code)]
+#[path = "support/dropbox.rs"]
+mod dropbox;
 #[path = "support/home.rs"]
 mod homes;
 #[path = "support/org_commands.rs"]
 mod org_commands;
 #[path = "support/provisioned.rs"]
 mod provisioned;
+#[allow(dead_code)]
+#[path = "support/succession.rs"]
+mod succession;
 mod support;
+#[path = "across_brokers/two_histories.rs"]
+mod two_histories;
 
 use common::peers::PeerCa;
 use common::{Backend, Env};
@@ -106,7 +116,6 @@ impl Org {
             .arg(&list)
             .args(partners)
             .env_clear()
-            .env("RTK_E2E_PARTNERS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -343,12 +352,6 @@ impl Site {
 
     /// Have it serve at its old address, trust the other's org, and peer with its broker.
     fn peer_with(&self, other: &Site, ca: &PeerCa) {
-        let cert = ca.issue(self.name);
-        common::private_file(&self.state.join("peer-key.pem"), cert.key_pem().as_bytes());
-        let write =
-            |name: &str, bytes: &[u8]| std::fs::write(self.state.join(name), bytes).unwrap();
-        write("peer-cert.pem", cert.cert_pem.as_bytes());
-        write("peer-ca.pem", ca.root_pem().as_bytes());
         // Its log took the operator's first entries when it started, and its people have written
         // newer ones of themselves since. A broker does not start over such a difference.
         let config: String = std::fs::read_to_string(&self.config)
@@ -366,13 +369,43 @@ impl Site {
             .replacen("[state]\n", "[state]\nmember_operated_log = true\n", 1);
         assert!(replaced.contains("member_operated_log"));
         assert_ne!(config, replaced);
+        std::fs::write(&self.config, replaced).unwrap();
+        self.federate(ca);
+        self.add_peer(other);
+    }
+
+    /// Have it answer other servers, with a certificate of `ca`.
+    fn federate(&self, ca: &PeerCa) {
+        let cert = ca.issue(self.name);
+        common::private_file(&self.state.join("peer-key.pem"), cert.key_pem().as_bytes());
+        let write =
+            |name: &str, bytes: &[u8]| std::fs::write(self.state.join(name), bytes).unwrap();
+        write("peer-cert.pem", cert.cert_pem.as_bytes());
+        write("peer-ca.pem", ca.root_pem().as_bytes());
         let peering = format!(
             "\n[federation]\nlisten = \"127.0.0.1:{}\"\n\
              tls_cert = \"peer-cert.pem\"\ntls_key = \"peer-key.pem\"\n",
             self.peer_port,
         );
-        std::fs::write(&self.config, replaced + &peering).unwrap();
-        self.add_peer(other);
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        std::fs::write(&self.config, config + &peering).unwrap();
+    }
+
+    /// Name `new`, which answers with a certificate of `ca`, beside `lost`, whose place its members
+    /// gave it (§18.4).
+    fn add_replacement(&self, lost: &Site, new: &Site, ca: &PeerCa) {
+        std::fs::write(self.state.join("replacement-ca.pem"), ca.root_pem()).unwrap();
+        let hex = |key: &rtk_crypto::VerifyingKey| data_encoding::HEXLOWER.encode(&key.to_bytes());
+        let entry = format!(
+            "[[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\naddress = \"127.0.0.1:{}\"\n\
+             ca = \"replacement-ca.pem\"\norgs = []\nreplaces = \"{}\"\n",
+            hex(&new.key),
+            new.name,
+            new.peer_port,
+            hex(&lost.key),
+        );
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        std::fs::write(&self.config, config + &entry).unwrap();
     }
 
     fn add_peer(&self, other: &Site) {
@@ -410,8 +443,11 @@ impl Site {
 
 /// Two ordinary deployments, whose operators then peer their brokers.
 async fn orgs() -> (Org, Org) {
+    orgs_on(Backend::Sqlite).await
+}
+async fn orgs_on(backend: Backend) -> (Org, Org) {
     let (mut orgs, _) = deployments(
-        Backend::Sqlite,
+        backend,
         &[("a.peers.test", true), ("b.peers.test", false)],
         None,
     )
@@ -463,11 +499,13 @@ async fn at_authority(env: &Env, org: &authority::Org, site: &Site) -> (Daemon, 
     let host = org_commands::host(org).await;
     let state = tempfile::tempdir().unwrap();
     let remote = RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: format!("wss://{}/v1/ws", site.address),
         ca: env.ca.cert_der().to_vec(),
         broker: site.key,
         anchor: site.anchor.clone(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),
@@ -557,7 +595,6 @@ async fn deployments(
             device: rtk_types::DeviceId::from_bytes([0; 16]),
             apart: None,
         };
-        org.daemon.enable_partner_test().await;
         if supervised {
             org.start_daemon().await;
         } else {
@@ -594,6 +631,7 @@ async fn two_partners(backend: Backend) {
     let mut alice = orgs.pop().unwrap();
     let host = host.unwrap();
     bob.apart = Some(provisioned::device_key(&mut bob.daemon).await);
+    carol.apart = Some(provisioned::device_key(&mut carol.daemon).await);
     let (org, person, number) = homes::home(alice.daemon.state.path());
     assert_eq!(org, service.org);
     assert_eq!(person.to_string(), alice.principal);
@@ -663,6 +701,15 @@ async fn two_partners(backend: Backend) {
         "{waiting}"
     );
     assert_eq!(carol.done(&["airlock", "list"]).await["held"], json!([]));
+    // Each partner publishes exactly what its operator installed. The third
+    // organization can now enter the same MLS group through the ordinary CLI.
+    for org in [&alice, &bob, &carol] {
+        std::fs::copy(
+            org.daemon.state.path().join(rtkd_core::partners::FILE),
+            org.site.state.join(rtk_broker::config::PUBLIC_PARTNERS),
+        )
+        .unwrap();
+    }
     bob.start().await;
     // No second dm command. Maintenance retries the original request.
     let direct = bob.accepts(&alice, None).await;
@@ -705,6 +752,16 @@ async fn two_partners(backend: Backend) {
         other.says(group, message).await;
         alice.hears(message).await;
     }
+    eventually("mutual partner pins permit a third home", || async {
+        let reply = bob.reply(&["invite", &east, &carol.principal]).await;
+        (reply["status"] == "completed").then_some(())
+    })
+    .await;
+    carol.accepts(&bob, Some(&east)).await;
+    carol.is_in(&east, &bob).await;
+    carol.says(&east, "one group across three homes").await;
+    alice.hears("one group across three homes").await;
+    bob.hears("one group across three homes").await;
     let live = service.kt_entry(&host, person).await.unwrap();
     assert!(
         live.credentials
@@ -732,7 +789,10 @@ async fn two_partners_postgres() {
 
 /// [`orgs`], where each trusts the other.
 async fn partners() -> (Org, Org) {
-    let (mut alice, mut bob) = orgs().await;
+    partners_on(Backend::Sqlite).await
+}
+async fn partners_on(backend: Backend) -> (Org, Org) {
+    let (mut alice, mut bob) = orgs_on(backend).await;
     let (a, b) = (alice.connection_file(), bob.connection_file());
     alice.trusts(&[&b]).await;
     bob.trusts(&[&a]).await;
@@ -748,6 +808,7 @@ async fn open_space(org: &Org) -> SpaceId {
     // Bob says yes in a shell of the machine he works at.
     policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
     let space = SpaceCreateRequest {
+        external_rejoin: false,
         name: "team".into(),
         template: "template.team".parse().unwrap(),
         confidentiality: Confidentiality::Sealed,
@@ -833,6 +894,10 @@ async fn starts_without_partners(
     let status = alice.done(&["daemon", "status"]).await;
     serves_its_own(&status);
     assert_eq!(status["partners_refused"]["outcome"], outcome, "{status}");
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], outcome,
+        "{status}"
+    );
     assert!(status["partners"].is_null(), "{status}");
     alice
         .says(&alice.solo.to_string(), "a note meanwhile")
@@ -871,7 +936,8 @@ async fn a_list_dated_ahead_stops_only_the_partners_and_only_until_the_clock_is_
     tokio::time::sleep(Duration::from_secs(60)).await;
     let status = eventually("the partners count again", || async {
         let status = alice.done(&["daemon", "status"]).await;
-        status["partners_refused"].is_null().then_some(status)
+        (status["partners_refused"].is_null() && status["custodian_partners_refused"].is_null())
+            .then_some(status)
     })
     .await;
     assert_eq!(status["partners"][0]["org"], bob.org.as_str(), "{status}");
@@ -895,6 +961,24 @@ async fn a_list_dated_ahead_that_was_replaced_meanwhile_never_counts() {
     assert!(status["partners"].is_null(), "{status}");
     assert!(status["partners_refused"].is_null(), "{status}");
     serves_its_own(&status);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_partner_list_is_reported_by_the_custodian() {
+    let (mut alice, _bob) = orgs().await;
+    drop(alice.daemon.process.take());
+    std::fs::write(
+        alice.daemon.state.path().join(rtkd_core::partners::FILE),
+        b"unreadable",
+    )
+    .unwrap();
+    alice.start_daemon().await;
+    let status = alice.done(&["daemon", "status"]).await;
+    serves_its_own(&status);
+    assert_eq!(
+        status["custodian_partners_refused"]["outcome"], "malformed",
+        "{status}"
+    );
 }
 
 /// The organization's root was replaced after it signed the installed list.
@@ -1098,7 +1182,11 @@ async fn a_partners_link_is_redeemed_only_after_the_person_agreed() {
     let refused = bob.reply(&join).await;
     assert_eq!(refused["outcome"], "ceremony-required", "{refused}");
     let reason = refused["reason"].as_str().unwrap();
-    for told in ["network address", "cleartext", "--accept-disclosure"] {
+    for told in [
+        "network address",
+        "sealed to the issuing server",
+        "--accept-disclosure",
+    ] {
         assert!(reason.contains(told), "{reason}");
     }
     for answer in [Some(&b"no\n"[..]), None] {
@@ -1148,4 +1236,125 @@ async fn rejected_partner_list_leaves_local_custody_running() {
     assert!(status["partners"].is_null() || status["partners"] == json!([]));
     let refused = asks_to_join(&home, open_space(&other).await).await;
     assert_eq!(refused["outcome"], "not-admitted", "{refused}");
+}
+
+/// The server that ordered a conversation between two organizations is gone with its disk. Both
+/// people go on at the one that they had named. The partner stays at the own server, which passes
+/// everything on. The lost server comes back from a copy, and nobody goes back to it (PRD §18.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_organizations_go_on_without_the_lost_servers_stores() {
+    use agreed_opening::{agree_and_open, elsewhere, operator, take_report};
+    let names = [("a.peers.test", true), ("b.peers.test", true)];
+    let (mut orgs, _) = deployments(Backend::Sqlite, &names, None).await;
+    let mut bob = orgs.pop().unwrap();
+    let mut alice = orgs.pop().unwrap();
+    let ka = provisioned::device_key(&mut alice.daemon).await;
+    let kb = provisioned::device_key(&mut bob.daemon).await;
+    bob.apart = Some(provisioned::device_key(&mut bob.daemon).await);
+    let (a, b) = (alice.connection_file(), bob.connection_file());
+    alice.trusts(&[&b]).await;
+    bob.trusts(&[&a]).await;
+    alice.reply(&["dm", &bob.principal]).await;
+    let name = bob.accepts(&alice, None).await;
+    bob.is_in(&name, &alice).await;
+    eventually("the direct space opens for Alice", || async {
+        let reply = alice.reply(&["dm", &bob.principal]).await;
+        (reply["status"] == "completed").then_some(())
+    })
+    .await;
+
+    // The operators prepare the other server, and both people learn that it may take over.
+    let config = elsewhere(&alice.env, &alice.site.state, &alice.remote).await;
+    let state = config.parent().unwrap().to_owned();
+    let path = config.to_str().unwrap().to_owned();
+    let (ca, log) = (PeerCa::new(), alice.site.log.clone());
+    let candidate = operator(&alice.daemon, &["succession", "--config", &path]).await;
+    let keys = rtk_broker::BrokerKeys::load_or_create(&state, "rtk.broker.kt").unwrap();
+    let key = keys.verifying_key();
+    drop(keys);
+    let new = Site {
+        name: "c.peers.test",
+        config,
+        key,
+        anchor: alice.site.anchor.clone(),
+        log,
+        address: alice.site.address,
+        peer_port: rtk_testkit::free_port(),
+        state,
+    };
+    new.federate(&ca);
+    // It pins the authority that signed the partner's certificate, as the lost server did.
+    std::fs::copy(
+        bob.site.state.join("peer-ca.pem"),
+        new.state.join("peer-ca.pem"),
+    )
+    .unwrap();
+    new.add_peer(&bob.site);
+    let id = candidate["broker"].as_str().unwrap();
+    alice
+        .done(&["space", "successors", &name, "--name", id])
+        .await;
+    eventually("both know the plan", || async {
+        for person in [&alice, &bob] {
+            let plan = person.reply(&["space", "successors", &name]).await;
+            let listed = plan["result"]["successors"].as_array()?;
+            listed.iter().find(|s| s["broker"] == id)?;
+        }
+        Some(())
+    })
+    .await;
+    succession::send_after_growth(&alice.daemon, &ka, alice.device, &name, "agreed stretch").await;
+    bob.hears("agreed stretch").await;
+    let space: SpaceId = name.parse().unwrap();
+    let agreed = dropbox::search(&bob.daemon, space, "agreed stretch").await[0].message;
+
+    drop(alice.broker.take());
+    let stores = common::Stores::main(&alice.env);
+    let copies = alice.env.path("copies");
+    std::fs::create_dir(&copies).unwrap();
+    let lost = [
+        alice.env.path(&stores.primary),
+        alice.env.path(&stores.evidence),
+        alice.env.path(&stores.authority),
+        alice.site.state.join("broker.seed"),
+    ];
+    for file in &lost {
+        std::fs::rename(file, copies.join(file.file_name().unwrap())).unwrap();
+    }
+    bob.site.add_replacement(&alice.site, &new, &ca);
+    bob.restart().await;
+
+    let offer = take_report(&alice.env, &path, &alice.daemon, space, &candidate["key"]).await;
+    let pair = [
+        (&alice.daemon, &ka, alice.device),
+        (&bob.daemon, &kb, bob.device),
+    ];
+    let (next, _new) =
+        agree_and_open(&alice.env, &path, &pair, &name, &offer, agreed.seq, false).await;
+    succession::send_after_growth(&alice.daemon, &ka, alice.device, &next, "on the new server")
+        .await;
+    bob.hears("on the new server").await;
+    succession::send_after_growth(&bob.daemon, &kb, bob.device, &next, "through my own").await;
+    alice.hears("through my own").await;
+
+    // It serves again beside the partner's server, at another address for its own people.
+    for file in &lost {
+        std::fs::rename(copies.join(file.file_name().unwrap()), file).unwrap();
+    }
+    let again = std::fs::read_to_string(&alice.site.config).unwrap();
+    let moved = again.replace(&alice.site.address.to_string(), "127.0.0.1:0");
+    assert_ne!(again, moved);
+    std::fs::write(&alice.site.config, moved).unwrap();
+    let captures = alice.env.path("returned-captures");
+    let (_returned, _, mode) = Process::broker(&alice.site.config, &captures, None, false).await;
+    assert_eq!(mode, "Serving");
+    alice.says(&next, "still on the new server").await;
+    bob.hears("still on the new server").await;
+    for person in [&alice, &bob] {
+        let blocked = person
+            .reply(&["send", "--space", &name, "--text", "to the old one"])
+            .await;
+        assert_eq!(blocked["status"], "reported", "{blocked}");
+        assert!(!person.has("to the old one").await);
+    }
 }

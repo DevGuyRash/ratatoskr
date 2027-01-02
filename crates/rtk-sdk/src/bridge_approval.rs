@@ -96,6 +96,10 @@ impl BridgeAttachment {
     fn render(&self, space: SpaceId) -> Result<String> {
         let (platform, _) = platform(&self.platform)?;
         let (mode, statement) = match self.mode {
+            BridgeMode::RelaySealed if self.platform == "matrix" => (
+                "relay-sealed",
+                rtk_labels::guarantees::MATRIX_RELAY_LABEL.to_owned(),
+            ),
             BridgeMode::RelaySealed => (
                 "relay-sealed",
                 format!("{RELAY_LABEL} Visible to mail providers: {UNPROTECTED_FIELDS}."),
@@ -106,6 +110,7 @@ impl BridgeAttachment {
                     kept.push(' ');
                     kept.push_str(files);
                 }
+                kept.push_str(COUNTS);
                 ("mirror", kept)
             }
             // Notify attaches no bridge to a space.
@@ -121,14 +126,55 @@ impl BridgeAttachment {
         Ok(format!(
             "Attach bridge {} to space {space} in {mode} mode, for principal {}, whose attachment it \
              is. Platform: {platform}. Operator: {}. Infrastructure: {}. Effect stance: {}. \
-             {statement} This attaches the bridge; it does not opt any author in. Until the \
+             {statement} What comes in: {}. {ONCE} This attaches the bridge; it does not opt any author in. Until the \
              bridge's declaration is sequenced and acknowledged, nothing crosses it.\n",
             self.bridge,
             self.attacher,
             party(&self.operator),
             party(&self.infrastructure),
             self.stance,
+            inbound(&self.platform),
         ))
+    }
+}
+/// What whoever has only the platform can have the bridge add there (PRD §17.6 "See updates").
+const COUNTS: &str =
+    " People there can ask for summaries that count new people, new messages and open requests.";
+/// How long an event counts once, and with it the oldest one a bridge takes (PRD §25 E4).
+const ONCE: &str = "Each event is taken once, and a copy is known for 30 days; none says when its platform stops sending again.";
+/// How a bridge judges what its platform sends: the verifier, who holds the secret, what identifies
+/// an event and how old it may be (PRD §17.3 "Third-party ingest").
+fn inbound(platform: &str) -> &'static str {
+    match platform {
+        "email" => {
+            "mail the bridge reads from its own mailbox over TLS, with the password in the bridge's custody. Anyone can write to that address: a sender counts only by a signature with a key bound to them. Event ID: the mailbox's number for the mail. Mail from before the attachment is not taken"
+        }
+        "slack" => {
+            "events over a connection the bridge opens with a token in its custody (Socket Mode) or, where its operator set up HTTP mode, requests with an HMAC-SHA256 signature. Slack and the bridge's custody hold that secret, and whoever holds it could forge. Event ID: `event_id`, or the digest of a signed command. A signature is valid for five minutes, an event over the connection for 30 days"
+        }
+        "discord" => {
+            "events over a connection the bridge opens with a token in its custody (the Gateway) or, where its operator set up HTTP mode, commands and buttons alone with an Ed25519 signature whose key only Discord holds. Event ID: `id`. A signature is valid for five minutes, an event over the connection for 30 days"
+        }
+        "github" => {
+            "webhook requests with an HMAC-SHA256 signature. GitHub and the bridge's custody hold that secret, and whoever holds it could forge. Event ID: the digest of the signed body. GitHub signs no time, so only that digest stops a replay"
+        }
+        "sms" => {
+            "webhook requests with an Ed25519 signature whose key only Telnyx holds, valid for five minutes (event ID: `data.id`), or with an HMAC-SHA1 signature over Twilio's auth token, which Twilio and the bridge's custody hold. Twilio signs no time, so the bridge reads the message back from Twilio's API and takes none older than 30 days (event ID: `MessageSid`)"
+        }
+        "teams" => {
+            "requests with a token that the Bot Framework signs and only it can, valid until the time it names. Event ID: the activity's `id`"
+        }
+        "voice" => {
+            "webhook requests with an Ed25519 signature whose key only Telnyx holds, valid for five minutes. Event ID: `data.id`"
+        }
+        "matrix" => {
+            "events the bridge fetches from its homeserver with a token in its custody. Event ID: `event_id`. None older than 30 days is taken"
+        }
+        "telegram" => {
+            "events the bridge fetches from Telegram with a token in its custody. Event ID: `update_id`. None older than 30 days is taken"
+        }
+        // `platform` refuses every other name first.
+        _ => "nothing this version knows",
     }
 }
 
@@ -137,7 +183,7 @@ pub const MIRROR_APPROVAL: &str = "this platform keeps what it receives.";
 /// What a relay-sealed bridge protects, and from whom it does not (PRD §17.6).
 pub const RELAY_LABEL: &str =
     "encrypted from the bridge to your key; the bridge operator can read it,";
-pub const UNPROTECTED_FIELDS: &str = "envelope and header sender and recipient addresses; Date; message size; outer MIME structure (one encrypted part); Message-ID; In-Reply-To; References; transport path; timing";
+pub use rtk_labels::inventory::UNPROTECTED_FIELDS;
 
 /// A platform a bridge can carry a space to, by its registered name: the name a person is shown,
 /// and what kind of effect a post there is (PRD §10.6). An unknown one is refused, not repeated.
@@ -152,13 +198,21 @@ fn platform(name: &str) -> Result<(&'static str, OutboundKind)> {
         "teams" => ("Microsoft Teams", BridgeChat),
         // A call is heard by whoever carries it, and the label names them (§6.14).
         "voice" => (
-            "Phone calls through Telnyx and the telephone carriers",
+            "Phone calls through Telnyx and the telephone carriers, or Twilio and the telephone carriers",
             BridgePhone,
         ),
         "matrix" => ("Matrix", BridgeChat),
         "telegram" => ("Telegram", BridgeChat),
         _ => return Err(Outcome::CapabilityAbsent.into()),
     })
+}
+/// What a member's build has to support to know the platform registered as `name`. A platform added
+/// later gets an identifier of its own.
+pub(crate) fn platform_capability(name: &str) -> Result<rtk_types::CapabilityId> {
+    platform(name)?;
+    rtk_types::capabilities::BRIDGE_PLATFORMS
+        .parse()
+        .map_err(|_| crate::store::corrupt("platform capability"))
 }
 /// The name a person is shown for the platform registered as `name`.
 pub fn platform_display(name: &str) -> Result<&'static str> {
@@ -257,6 +311,15 @@ pub(crate) fn render_standing(
     let (stated, text) = if op == OP {
         let attachment: BridgeAttachment = rtk_codec::from_slice(args)?;
         (attachment.scope(space), attachment.render(space)?)
+    } else if op == RELAY_OP {
+        let relay: SecretRelayAsk = rtk_codec::from_slice(args)?;
+        (relay.scope(space), relay.render(space))
+    } else if op == TOP_UP_OP {
+        let top_up: SecretTopUpAsk = rtk_codec::from_slice(args)?;
+        (top_up.scope(space), top_up.render(space))
+    } else if op == CHANGE_OP {
+        let change: SecretChangeAsk = rtk_codec::from_slice(args)?;
+        (change.scope(space), change.render(space))
     } else {
         let webhook: EgressWebhook = rtk_codec::from_slice(args)?;
         (webhook.scope(space), webhook.render(space)?)
@@ -275,6 +338,16 @@ pub(crate) trait Standing: Serialize + Clone + Send + Sync + 'static {
     fn scope(&self, space: SpaceId) -> ApprovalScope;
     /// The requester (PRD §6.9), and anyone the registration itself admits.
     fn excluded(&self) -> Vec<PrincipalId>;
+    /// Whether `who` is the one who asks for this.
+    fn asked_by(&self, who: PrincipalId) -> bool {
+        self.excluded().contains(&who)
+    }
+    /// Whether one approver decides, and not as many as the space asks for.
+    const ONE_DECIDES: bool = false;
+    /// Whether the approval of `who`, whom the space names as an approver, counts for this.
+    fn admits(&self, _record: &SpaceRecord, _who: PrincipalId, _now: Timestamp) -> bool {
+        true
+    }
     /// The request every approval of this registration names: one registration, one request.
     fn request_id(&self) -> RequestId {
         RequestId::from_bytes(*self.registration().as_bytes())
@@ -296,11 +369,34 @@ impl Standing for BridgeAttachment {
     }
 }
 
-/// Whether `asked` covers future messages: a registration the whole space decides about, with no
-/// request behind it (§6.9).
+/// Whether `asked` states itself: a registration that covers future messages, or the passing on of
+/// a secret, which the space's approvers decide about with no request behind it (§6.9).
 pub(crate) fn is_standing(asked: &ApprovalRequestPayload) -> bool {
-    matches!(asked.op.as_str(), OP | EGRESS_OP)
-        && matches!(asked.scope, ApprovalScope::Standing { .. })
+    matches!(
+        asked.op.as_str(),
+        OP | EGRESS_OP | RELAY_OP | TOP_UP_OP | CHANGE_OP
+    ) && matches!(asked.scope, ApprovalScope::Standing { .. })
+}
+
+/// Who hears the question `asked` and its answers, where that is not the whole space: this device's
+/// principal and whoever can say yes.
+pub(crate) fn told(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    asked: &ApprovalRequestPayload,
+) -> Result<Option<BTreeSet<PrincipalId>>> {
+    if asked.op != CHANGE_OP {
+        return Ok(None);
+    }
+    let change: SecretChangeAsk = rtk_codec::from_slice(&asked.args)?;
+    let record = space::load(ctx.tx, space)?;
+    let mut told = approval::named_people(ctx, &record, &change.excluded())?;
+    told.retain(|who| change.admits(&record, *who, ctx.now));
+    if told.is_empty() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    told.insert(ctx.principal()?);
+    Ok(Some(told))
 }
 
 /// Whether `asked` is what its own arguments state, for a registration whose approval no request
@@ -315,6 +411,9 @@ pub(crate) fn states_itself(
     let named = match asked.op.as_str() {
         OP => named::<BridgeAttachment>(requester, asked),
         EGRESS_OP => named::<EgressWebhook>(requester, asked),
+        RELAY_OP => named::<SecretRelayAsk>(requester, asked),
+        TOP_UP_OP => named::<SecretTopUpAsk>(requester, asked),
+        CHANGE_OP => named::<SecretChangeAsk>(requester, asked),
         _ => return None,
     };
     Some(
@@ -330,7 +429,7 @@ fn named<S: Standing + serde::de::DeserializeOwned>(
     asked: &ApprovalRequestPayload,
 ) -> bool {
     rtk_codec::from_slice::<S>(&asked.args).is_ok_and(|standing| {
-        standing.request_id() == asked.request_id && standing.excluded().contains(&requester)
+        standing.request_id() == asked.request_id && standing.asked_by(requester)
     })
 }
 
@@ -409,6 +508,13 @@ fn decision<'a, S: Standing>(
     args: &'a [u8],
     schema: &'a str,
 ) -> Result<Decision<'a>> {
+    let mut named = approval::named_approvers(record, &attachment.excluded(), ctx.now);
+    named.retain(|approver| attachment.admits(record, *approver, ctx.now));
+    let threshold = if S::ONE_DECIDES {
+        1
+    } else {
+        record.policy.approval_threshold.max(1)
+    };
     Ok(Decision {
         space: record.space,
         generation: record.policy.generation,
@@ -419,8 +525,8 @@ fn decision<'a, S: Standing>(
         request: attachment.request_id(),
         // The attacher is the requester, as for every other request, and the bridge being
         // attached approves nothing.
-        named: approval::named_approvers(record, &attachment.excluded(), ctx.now),
-        threshold: record.policy.approval_threshold.max(1),
+        named,
+        threshold,
         human_required: true,
         at: ctx.now,
         standing_fresh: approval::standing_fresh(ctx, record.space)?,
@@ -442,14 +548,16 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
     ask: &ApprovalRequest,
     requester: PrincipalId,
     member: PrincipalId,
+    record: &SpaceRecord,
     now: Timestamp,
 ) -> bool {
     rtk_codec::from_slice::<S>(&ask.args).is_ok_and(|standing| {
         let excluded = standing.excluded();
         ask.request == standing.request_id()
             && matches!(ask.scope, ApprovalScope::Standing { expiry, .. } if now < expiry)
-            && excluded.contains(&requester)
+            && standing.asked_by(requester)
             && !excluded.contains(&member)
+            && standing.admits(record, member, now)
     })
 }
 
@@ -483,16 +591,26 @@ pub(crate) fn can_answer(
         return Ok(false);
     }
     let space = request.space;
+    let record = space::load(ctx.tx, space)?;
     Ok(match request.op.as_str() {
         OP => {
             let made = RegistrationId::from_bytes(*request.request.as_bytes());
-            decidable::<BridgeAttachment>(request, asker, member, ctx.now)
+            decidable::<BridgeAttachment>(request, asker, member, &record, ctx.now)
                 && !ctx.tx.exists(ANNOUNCED, &row_key(space, made))?
         }
-        EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
+        EGRESS_OP => {
+            let made = RegistrationId::from_bytes(*request.request.as_bytes());
+            decidable::<EgressWebhook>(request, asker, member, &record, ctx.now)
+                && !crate::egress::webhook_declared(ctx, space, asker, made)?
+        }
+        RELAY_OP => decidable::<SecretRelayAsk>(request, asker, member, &record, ctx.now),
+        TOP_UP_OP => decidable::<SecretTopUpAsk>(request, asker, member, &record, ctx.now),
+        CHANGE_OP => decidable::<SecretChangeAsk>(request, asker, member, &record, ctx.now),
         _ => match crate::request::load(ctx.tx, space, request.request)? {
             Some(held) => {
-                held.requester != member && held.result.is_none() && ctx.now < held.deadline
+                approval::excluded_requester(&record, &held) != Some(member)
+                    && held.result.is_none()
+                    && ctx.now < held.deadline
             }
             None => {
                 crate::safety::header_record(ctx, space, request.request)?
@@ -644,7 +762,320 @@ impl Standing for EgressWebhook {
     }
 }
 
+/// The registry operation that passing on a secret is where its policy names who approves that.
+pub const RELAY_OP: &str = "secret:relay-approval";
+
+/// A secret one of its holders wants to pass on (PRD §6.9 "secret relays where the policy names an
+/// approver"). It is the whole relay, so an approval of it counts for no other one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRelayAsk {
+    pub handle: rtk_types::SecretHandleId,
+    pub generation: Generation,
+    pub relayer: PrincipalId,
+    pub to: PrincipalId,
+    /// The device whose custodian gets it.
+    pub device: DeviceId,
+    pub uses: Option<u64>,
+    /// Until when the recipient may use it.
+    pub expires: Timestamp,
+    /// Whom the secret's policy names.
+    pub approvers: BTreeSet<PrincipalId>,
+    /// SHA-256 of the relay as it was asked for, with what it narrows.
+    pub relay: [u8; 32],
+    pub request: RequestId,
+}
+impl SecretRelayAsk {
+    fn render(&self, space: SpaceId) -> String {
+        let uses = match self.uses {
+            Some(uses) => format!("{uses} of the uses left to {}", self.relayer),
+            None => "no count of uses".to_owned(),
+        };
+        format!(
+            "Let {} pass secret {} (policy generation {}) of space {space} on to {}, device {}, with {uses}, until {}. Its value stays sealed to the custodian of that device. Taking the secret back later stops new uses there, and undoes none.\n",
+            self.relayer,
+            self.handle,
+            self.generation.0,
+            self.to,
+            self.device,
+            self.expires.rfc3339()
+        )
+    }
+}
+impl Standing for SecretRelayAsk {
+    const OP: &'static str = RELAY_OP;
+    fn registration(&self) -> RegistrationId {
+        RegistrationId::from_bytes(*self.request.as_bytes())
+    }
+    fn scope(&self, _: SpaceId) -> ApprovalScope {
+        ApprovalScope::Standing {
+            selector: format!("the relay of secret {} to {}", self.handle, self.to),
+            reach_bound: 1,
+            expiry: self.expires,
+        }
+    }
+    fn excluded(&self) -> Vec<PrincipalId> {
+        vec![self.relayer, self.to]
+    }
+    const ONE_DECIDES: bool = true;
+    fn admits(&self, _: &SpaceRecord, who: PrincipalId, _: Timestamp) -> bool {
+        self.approvers.contains(&who)
+    }
+}
+
+/// The registry operation that the second signature under a large top-up is.
+pub const TOP_UP_OP: &str = "secret:top-up-approval";
+
+/// Uses somebody wants to add to a secret of theirs, more than one signature is enough for (PRD
+/// §7.11 "two-signer for large use-count top-ups").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretTopUpAsk {
+    pub handle: rtk_types::SecretHandleId,
+    /// The generation that brings them.
+    pub generation: Generation,
+    pub creator: PrincipalId,
+    /// How many uses the secret was first given.
+    pub first: u64,
+    pub added: u64,
+    /// The count with them.
+    pub count: u64,
+    /// The creator's proposal, which this is the second signature under.
+    pub proposal: rtk_types::ProposalId,
+    pub expires: Timestamp,
+}
+impl SecretTopUpAsk {
+    fn render(&self, space: SpaceId) -> String {
+        format!(
+            "Let {} add {} uses to secret {} of space {space}, with policy generation {}. It was first given {} uses and may then be used {} times in all, less what is spent. The limit on what it may leak stays.\n",
+            self.creator, self.added, self.handle, self.generation.0, self.first, self.count
+        )
+    }
+}
+impl Standing for SecretTopUpAsk {
+    const OP: &'static str = TOP_UP_OP;
+    const ONE_DECIDES: bool = true;
+    fn registration(&self) -> RegistrationId {
+        RegistrationId::from_bytes(*self.proposal.as_bytes())
+    }
+    fn scope(&self, _: SpaceId) -> ApprovalScope {
+        ApprovalScope::Standing {
+            selector: format!("generation {} of secret {}", self.generation.0, self.handle),
+            reach_bound: 1,
+            expiry: self.expires,
+        }
+    }
+    fn excluded(&self) -> Vec<PrincipalId> {
+        vec![self.creator]
+    }
+    fn admits(&self, record: &SpaceRecord, who: PrincipalId, now: Timestamp) -> bool {
+        record.policy.holds_at(who, "secret:share", now)
+    }
+}
+
+/// The registry operation that confirming one [`SecretChangeAsk`] is.
+pub const CHANGE_OP: &str = "secret:change-approval";
+
+/// One request that somebody's tool wants to make with a secret, and that changes who may do what at
+/// its destination (PRD §7.11 ORP (b), AF1 to AF5). It is the whole request, so a yes to it counts for
+/// no other one, and for this one once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretChangeAsk {
+    pub handle: rtk_types::SecretHandleId,
+    pub generation: Generation,
+    pub creator: PrincipalId,
+    pub requester: PrincipalId,
+    /// The agent whose tool asks through `requester`.
+    pub on_behalf_of: Option<PrincipalId>,
+    pub origin: String,
+    pub change: rtk_custodian::protocol::AuthorityChange,
+    /// The journaled request that makes it.
+    pub request: RequestId,
+    pub expires: Timestamp,
+}
+impl SecretChangeAsk {
+    /// Everything of the tool's own is shown escaped, so none of it can pass for this text.
+    fn render(&self, space: SpaceId) -> String {
+        use std::fmt::Write as _;
+        let mut text = format!(
+            "Let {} make this one request to {} with secret {} (policy generation {}) of space {space}. It changes who may do what there, for longer than this request lasts, and nothing here takes it back.\n",
+            self.requester, self.origin, self.handle, self.generation.0
+        );
+        if let Some(agent) = self.on_behalf_of {
+            let _ = writeln!(text, "It is asked for by the agent {agent}.");
+        }
+        let change = &self.change;
+        let _ = writeln!(
+            text,
+            "Operation: {}\nRequest: {} {}",
+            change.operation.escape_debug(),
+            change.method.escape_debug(),
+            change.path.escape_debug()
+        );
+        for (name, value) in &change.headers {
+            let _ = writeln!(
+                text,
+                "Header: {}: {}",
+                name.escape_debug(),
+                value.escape_debug()
+            );
+        }
+        if change.body.is_empty() {
+            text.push_str("It has no body.\n");
+        } else {
+            text.push_str("Body:\n");
+            for line in change.body.split('\n') {
+                let _ = writeln!(text, "  | {}", line.escape_debug());
+            }
+        }
+        text
+    }
+}
+impl Standing for SecretChangeAsk {
+    const OP: &'static str = CHANGE_OP;
+    const ONE_DECIDES: bool = true;
+    fn registration(&self) -> RegistrationId {
+        // Not the journaled request's own ID: an approval that the space wants of every use is
+        // given under that one, and is no answer to this.
+        let digest = rtk_crypto::sha256(
+            &[
+                &b"ratatoskr.secret.change-ask/1"[..],
+                self.request.as_bytes(),
+            ]
+            .concat(),
+        );
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        RegistrationId::from_bytes(id)
+    }
+    fn scope(&self, _: SpaceId) -> ApprovalScope {
+        ApprovalScope::Standing {
+            selector: format!("one request with secret {} to {}", self.handle, self.origin),
+            reach_bound: 1,
+            expiry: self.expires,
+        }
+    }
+    /// Whoever's tool asks does not confirm it, unless the credential is their own: then it is the
+    /// same person at a device that asks for them.
+    fn excluded(&self) -> Vec<PrincipalId> {
+        (self.requester != self.creator)
+            .then_some(self.requester)
+            .into_iter()
+            .chain(self.on_behalf_of)
+            .collect()
+    }
+    fn asked_by(&self, who: PrincipalId) -> bool {
+        who == self.requester
+    }
+    fn admits(&self, record: &SpaceRecord, who: PrincipalId, now: Timestamp) -> bool {
+        who == self.creator || record.policy.holds_at(who, "secret:share", now)
+    }
+}
+
+/// Where something about a secret that needs an approval stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretApproval {
+    /// By whom, spent on this.
+    Approved(PrincipalId),
+    /// The approvers were asked, now or before.
+    Asked,
+}
+
 impl Endpoint {
+    /// Ask those `relay` names to approve it, once, or spend their approval at its commit point. A
+    /// retry finds the approval spent by the same relay.
+    pub async fn secret_relay_approval(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        relay: SecretRelayAsk,
+        wait: std::time::Duration,
+    ) -> Result<SecretApproval> {
+        let relayer = relay.relayer;
+        self.secret_approval(client, space, relayer, relay, wait)
+            .await
+    }
+
+    /// As [`Self::secret_relay_approval`], of the people who may share secrets in `space`.
+    pub async fn secret_top_up_approval(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        top_up: SecretTopUpAsk,
+        wait: std::time::Duration,
+    ) -> Result<SecretApproval> {
+        let creator = top_up.creator;
+        self.secret_approval(client, space, creator, top_up, wait)
+            .await
+    }
+
+    /// As [`Self::secret_relay_approval`], of the secret's creator and the people who may share
+    /// secrets in `space`. `policy-denied` where there is nobody to ask.
+    pub async fn secret_change_approval(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        change: SecretChangeAsk,
+        wait: std::time::Duration,
+    ) -> Result<SecretApproval> {
+        let requester = change.requester;
+        self.secret_approval(client, space, requester, change, wait)
+            .await
+    }
+
+    /// Whether somebody besides `creator` could sign a large top-up in `space`.
+    pub async fn can_second_top_up(&self, space: SpaceId, creator: PrincipalId) -> Result<bool> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            Ok(approval::named_people(ctx, &record, &[creator])?
+                .into_iter()
+                .any(|who| record.policy.holds_at(who, "secret:share", ctx.now)))
+        })
+        .await
+    }
+
+    async fn secret_approval<S: Standing>(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+        me: PrincipalId,
+        relay: S,
+        wait: std::time::Duration,
+    ) -> Result<SecretApproval> {
+        match self.standing_approval(space, &relay).await {
+            Ok(standing) => {
+                let by = standing
+                    .approvers()
+                    .into_iter()
+                    .next()
+                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+                self.consume_standing(space, &relay, &standing).await?;
+                Ok(SecretApproval::Approved(by))
+            }
+            Err(SdkError::Outcome(Outcome::CeremonyRequired)) => {
+                let request = self.standing_request(space, &relay).await?;
+                let this = request.payload();
+                let asked = self
+                    .run(move |ctx| {
+                        let asks: Vec<(Vec<u8>, Ask)> = ctx
+                            .tx
+                            .scan(kind::APPROVAL_ASK, &ask_key(space, this.request_id))?;
+                        for (_, ask) in asks.iter().filter(|(_, ask)| ask.requester == me) {
+                            if read_question(ctx, ask.message)?.1.payload() == this {
+                                return Ok(true);
+                            }
+                        }
+                        Ok(false)
+                    })
+                    .await?;
+                if !asked {
+                    let ask = self.request_approval(request).await?;
+                    client.wait_accepted(ask, wait).await?;
+                }
+                Ok(SecretApproval::Asked)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// The request that asks the space to approve `webhook`, as for a bridge attachment.
     pub async fn egress_webhook_request(
         &self,
@@ -839,6 +1270,27 @@ impl Endpoint {
         self.run(move |ctx| {
             space::load(ctx.tx, space)?;
             standing(ctx, space)
+        })
+        .await
+    }
+
+    /// Attachments that could have carried this message, including those
+    /// since detached. For burn disclosure only, never for authorization.
+    pub async fn bridges_at_send(&self, message: MessageRef) -> Result<Vec<BridgeAttachment>> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let at = held.annotation.statement.delivered_at;
+            let mut rows = ctx
+                .tx
+                .scan::<HeldAttachment>(ANNOUNCED, message.space.as_bytes())?;
+            rows.extend(ctx.tx.scan(PAST, message.space.as_bytes())?);
+            Ok(rows
+                .into_iter()
+                .filter(|(_, row)| row.covers(message, at))
+                .map(|(_, row)| row.attachment)
+                .collect())
         })
         .await
     }
@@ -1137,7 +1589,12 @@ pub(crate) fn ended_for(
     space: SpaceId,
     member: &DeviceCertificate,
 ) -> Result<bool> {
-    let let_in = crate::let_in::of(ctx.tx, space, member.device)?;
+    let let_in = crate::let_in::of(
+        ctx.tx,
+        space,
+        crate::chain::slot_of(ctx.tx, space, member)?,
+        ctx.now,
+    )?;
     let Some((registration, mut over)) =
         let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
     else {
@@ -1320,7 +1777,11 @@ fn judge_in_space(
     let mut asked = None;
     for carried in &standing.approvals {
         // An approver that is not in the group any more does not count, nor one that is no human.
-        let Ok(signer) = Author::of(roster, carried.device) else {
+        let Ok(signer) = Author::of(
+            roster,
+            carried.approval.statement.approver_principal,
+            carried.device,
+        ) else {
             continue;
         };
         let Some(devices) =
@@ -1331,6 +1792,7 @@ fn judge_in_space(
         verify_posture(ctx, carried, signer.principal, ctx.now, judgment)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
+                ctx,
                 evidence,
                 &carried.approval,
                 &devices,
@@ -1646,7 +2108,7 @@ fn carry(
                 Some(evidence) => crate::posture::signed(
                     ctx.tx,
                     &ctx.inner.trust,
-                    evidence.confirmation.statement.device,
+                    (approval.principal, evidence.confirmation.statement.device),
                     ctx.now,
                 )?,
                 None => None,

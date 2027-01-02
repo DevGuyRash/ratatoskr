@@ -6,7 +6,7 @@ use openmls::prelude::tls_codec::Deserialize as _;
 use openmls::prelude::*;
 use openmls_traits::storage::StorageProvider as _;
 use rtk_proto::{DeviceCertificate, KeyPackageRef, SignedHeader};
-use rtk_types::{DeviceId, DurationMs, Outcome, SpaceId};
+use rtk_types::{CapabilityId, DeviceId, DurationMs, Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use zeroize::Zeroizing;
@@ -62,6 +62,8 @@ impl CommitSummary {
     }
 }
 
+pub use rtk_proto::RejoinPoint;
+
 /// Cannot be serialized, cloned or moved beyond the provider borrow. Only merge consumes it.
 pub struct StagedCommit<'tx> {
     inner: openmls::prelude::StagedCommit,
@@ -89,7 +91,7 @@ pub enum Processed<'tx> {
     Commit(Box<StagedCommit<'tx>>),
 }
 /// Publish only after the transaction commits and the broker accepts/sequences the commit.
-/// No GroupInfo/ExternalPub is ever returned.
+/// A Welcome is independent of the optional local rejoin checkpoint.
 pub struct AddMessages {
     /// Deliver to current members as member-encrypted admission data so they can reverify it.
     pub consent: rtk_proto::Signed<rtk_proto::JoinConsent>,
@@ -349,7 +351,7 @@ impl Group {
         for leaf in group.export_ratchet_tree().leaves() {
             policy::check_leaf(leaf, &policy.required)?;
             let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
-            if !devices.insert(cert.device) {
+            if !devices.insert((cert.principal, cert.device)) {
                 return Err(Error::Credential);
             }
         }
@@ -392,6 +394,23 @@ impl Group {
             members,
             active: group.is_active() && !state.is_some_and(|s| s.blocked || s.retired.is_some()),
         })
+    }
+    /// The members' devices whose build does not say that it supports `capability`.
+    pub fn devices_without<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        v: &Validation<'_>,
+        capability: &CapabilityId,
+    ) -> Result<Vec<DeviceCertificate>, Error> {
+        let group = self.load(p)?;
+        let mut without = Vec::new();
+        for leaf in group.export_ratchet_tree().leaves() {
+            if !policy::leaf_supports(leaf)?.contains(capability) {
+                let key = leaf.signature_key().as_slice();
+                without.push(v.recorded_credential(leaf.credential(), key)?);
+            }
+        }
+        Ok(without)
     }
     fn own(
         &self,
@@ -486,11 +505,15 @@ impl Group {
             let existing = v.recorded_credential(&member.credential, &member.signature_key)?;
             if replace && existing.device == cert.device && existing.principal == cert.principal {
                 old = Some(member.index);
-            } else if existing.device == cert.device || existing.device_key == cert.device_key {
+            } else if (existing.device == cert.device && existing.principal == cert.principal)
+                || existing.device_key == cert.device_key
+            {
                 return Err(Error::Credential);
             }
         }
-        if replace && (old.is_none() || cert.device == own.device) {
+        if replace
+            && (old.is_none() || (cert.device == own.device && cert.principal == own.principal))
+        {
             return Err(Error::Refused(Outcome::NotFound));
         }
         admit(&cert)?;
@@ -524,15 +547,28 @@ impl Group {
         device: DeviceId,
         v: &Validation<'_>,
     ) -> Result<Vec<u8>, Error> {
+        self.remove_leaf(p, signer, header, (None, device), v)
+    }
+
+    /// A device number is scoped to its principal across homes (§18.1).
+    pub fn remove_leaf<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        header: &SignedHeader,
+        (principal, device): (Option<rtk_types::PrincipalId>, DeviceId),
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
         let mut group = self.operational(p, v)?;
         let own = self.own(&group, signer, v)?;
         let mut target = None;
         for member in group.members() {
-            if v.recorded_credential(&member.credential, &member.signature_key)?
-                .device
-                == device
+            let cert = v.recorded_credential(&member.credential, &member.signature_key)?;
+            if principal.is_none_or(|id| id == cert.principal)
+                && cert.device == device
+                && target.replace(member.index).is_some()
             {
-                target = Some(member.index)
+                return Err(Error::Refused(Outcome::PolicyDenied));
             }
         }
         let target = target.ok_or(Error::Refused(Outcome::NotFound))?;
@@ -652,6 +688,144 @@ impl Group {
             .to_bytes()
             .map_err(|_| Error::Malformed)
     }
+    /// Save only public state while the group is current. Never load the old secrets on restore.
+    pub fn rejoin_point<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        v: &Validation<'_>,
+    ) -> Result<rtk_proto::Signed<RejoinPoint>, Error> {
+        let group = self.operational(p, v)?;
+        if !self.validate_policy(&group, v)?.external_rejoin {
+            return Err(Error::ExternalCommit);
+        }
+        let certificate = self.own(&group, signer, v)?;
+        let info = group
+            .export_group_info(p.crypto(), signer, true)
+            .map_err(|_| Error::Protocol("export group info"))?
+            .to_bytes()
+            .map_err(|_| Error::Malformed)?;
+        signer.sign_statement(RejoinPoint {
+            space: self.space,
+            certificate,
+            epoch: group.epoch().as_u64(),
+            members: self.info(p, v)?.members,
+            info,
+        })
+    }
+
+    /// Create a new leaf from a previously authenticated public snapshot. OpenMLS finalizes
+    /// this commit immediately. The endpoint must keep the resulting group offline until sequenced.
+    pub fn external_rejoin<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        point: &rtk_proto::Signed<RejoinPoint>,
+        header: &SignedHeader,
+        expected: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let local = point
+            .verify(&signer.verifying_key()?)
+            .map_err(|_| Error::Credential)?;
+        self.external_rejoin_from(p, signer, &local.certificate, point, header, expected, v)
+    }
+
+    /// The caller supplies a known member from its own authenticated roster.
+    /// The device signing this replacement must also appear in the signed roster.
+    #[allow(clippy::too_many_arguments)]
+    pub fn external_rejoin_from<K: MlsKv>(
+        &self,
+        p: &Provider<'_, K>,
+        signer: &DeviceSigner,
+        witness: &DeviceCertificate,
+        current: &rtk_proto::Signed<RejoinPoint>,
+        header: &SignedHeader,
+        expected: &GroupPolicy,
+        v: &Validation<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let own = signer.verifying_key()?;
+        if witness != &current.statement.certificate {
+            return Err(Error::Credential);
+        }
+        let point = current
+            .verify(&witness.device_key)
+            .map_err(|_| Error::Credential)?;
+        let cert = point
+            .members
+            .iter()
+            .find(|m| m.device == header.statement.sender_device && m.device_key == own)
+            .ok_or(Error::Credential)?;
+        if !point.members.contains(witness) {
+            return Err(Error::ExternalCommit);
+        }
+        for member in &point.members {
+            Self::check_creation(member, expected, v)?;
+        }
+        if !expected.external_rejoin
+            || point.space != self.space
+            || MlsGroup::load(p.storage(), &self.id())?.is_some()
+        {
+            return Err(Error::ExternalCommit);
+        }
+        let MlsMessageBodyIn::GroupInfo(info) = decode_message(&point.info)?.extract() else {
+            return Err(Error::Malformed);
+        };
+        let params = LeafNodeParameters::builder()
+            .with_capabilities(policy::capabilities())
+            .with_extensions(policy::leaf_extensions(v.supported)?)
+            .build();
+        let config = MlsGroupJoinConfig::builder()
+            .max_past_epochs(0)
+            .number_of_resumption_psks(0)
+            .sender_ratchet_configuration(SenderRatchetConfiguration::new(0, 1000))
+            .use_ratchet_tree_extension(true)
+            .build();
+        let (group, bundle) = MlsGroup::external_commit_builder()
+            .with_config(config)
+            .with_aad(self.header(header, cert)?)
+            .skip_lifetime_validation()
+            .build_group(p, info, signer.credential(cert)?)
+            .map_err(|_| Error::ExternalCommit)?
+            .leaf_node_parameters(params)
+            .load_psks(p.storage())
+            .map_err(|_| Error::ExternalCommit)?
+            .build(p.rand(), p.crypto(), signer, |_| true)
+            .map_err(|_| Error::ExternalCommit)?
+            .finalize(p)
+            .map_err(|_| Error::ExternalCommit)?;
+        let mut members = group
+            .members()
+            .map(|m| v.recorded_credential(&m.credential, &m.signature_key))
+            .collect::<Result<Vec<_>, _>>()?;
+        members.sort_by_key(|m| (m.device, m.principal));
+        let mut claimed = point.members.clone();
+        claimed.sort_by_key(|m| (m.device, m.principal));
+        if members != claimed
+            || members.windows(2).any(|pair| {
+                pair[0].device == pair[1].device && pair[0].principal == pair[1].principal
+            })
+            || group.group_id() != &self.id()
+            || point.epoch.checked_add(1) != Some(group.epoch().as_u64())
+            || self.validate_policy(&group, v)? != *expected
+            || self.own(&group, signer, v)? != *cert
+        {
+            return Err(Error::ExternalCommit);
+        }
+        p.storage().write(
+            "local-state",
+            &self.space,
+            &LocalState {
+                blocked: false,
+                retired: None,
+            },
+        )?;
+        bundle
+            .into_commit()
+            .to_bytes()
+            .map_err(|_| Error::Malformed)
+    }
+
     pub fn process<'tx, K: MlsKv>(
         &self,
         p: &'tx Provider<'_, K>,
@@ -662,9 +836,7 @@ impl Group {
         let protocol = decode_message(message)?
             .try_into_protocol_message()
             .map_err(|_| Error::Malformed)?;
-        if protocol.is_external() {
-            return Err(Error::ExternalCommit);
-        }
+        let external = protocol.is_external();
         if protocol.group_id() != &self.id() {
             return Err(Error::AadMismatch);
         }
@@ -673,6 +845,9 @@ impl Group {
             return Err(Error::Inactive);
         }
         let loaded = self.load(p)?;
+        if external && !self.validate_policy(&loaded, v)?.external_rejoin {
+            return Err(Error::ExternalCommit);
+        }
         if protocol.epoch() < loaded.epoch() {
             return Err(Error::EpochStale);
         }
@@ -682,17 +857,26 @@ impl Group {
         let mut group = self.check_operational(p, loaded, v)?;
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
         let processed = group.process_message(p, protocol).map_err(Error::from)?;
-        let Sender::Member(index) = processed.sender() else {
-            return Err(Error::ExternalCommit);
+        let cert = match processed.sender() {
+            Sender::Member(index) if !external => {
+                let member = group.member_at(*index).ok_or(Error::Credential)?;
+                v.recorded_credential(processed.credential(), &member.signature_key)?
+            }
+            Sender::NewMemberCommit if external => {
+                let member = group
+                    .members()
+                    .find(|m| &m.credential == processed.credential())
+                    .ok_or(Error::ExternalCommit)?;
+                v.credential(processed.credential(), &member.signature_key)?
+            }
+            _ => return Err(Error::ExternalCommit),
         };
-        let member = group.member_at(*index).ok_or(Error::Credential)?;
-        let cert = v.recorded_credential(processed.credential(), &member.signature_key)?;
         let expected = self.header(header, &cert)?;
         if processed.aad() != expected {
             return Err(Error::AadMismatch);
         }
         match processed.into_content() {
-            ProcessedMessageContent::ApplicationMessage(message) => {
+            ProcessedMessageContent::ApplicationMessage(message) if !external => {
                 Ok(Processed::Application(Box::new(ApplicationMessage {
                     plaintext: Zeroizing::new(message.into_bytes()),
                     aad: expected,
@@ -701,6 +885,13 @@ impl Group {
                 })))
             }
             ProcessedMessageContent::StagedCommitMessage(staged) => {
+                if external
+                    != staged
+                        .queued_proposals()
+                        .any(|q| matches!(q.proposal(), Proposal::ExternalInit(_)))
+                {
+                    return Err(Error::ExternalCommit);
+                }
                 let summary = self.summarize(p, &group, &staged, cert, v)?;
                 Ok(Processed::Commit(Box::new(StagedCommit {
                     inner: *staged,
@@ -734,16 +925,25 @@ impl Group {
         // This is the exact set OpenMLS asks applications to authenticate. Bind every one to
         // its leaf key, including the commit's update-path leaf, not only Add credentials.
         let mut changed_leaves = Vec::new();
+        let mut external = false;
         for proposal in staged.queued_proposals() {
             match proposal.proposal() {
                 Proposal::Add(add) => changed_leaves.push(add.key_package().leaf_node()),
                 Proposal::Update(update) => changed_leaves.push(update.leaf_node()),
                 Proposal::Remove(_) | Proposal::GroupContextExtensions(_) => {}
-                _ => return Err(Error::PolicyChanged), // ReInit/ExternalInit/PSK have no Ratatoskr admission path.
+                Proposal::ExternalInit(_) if old.external_rejoin && !external => external = true,
+                _ => return Err(Error::PolicyChanged),
             }
         }
         if let Some(leaf) = staged.update_path_leaf_node() {
             changed_leaves.push(leaf);
+        }
+        // The group already authenticated this commit and its author. The fixed
+        // lock needs no directory lookup. Check every changed leaf before a missing
+        // admission proof for any of them can defer or obscure a lock violation.
+        for leaf in &changed_leaves {
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            old.membership.check(&cert)?;
         }
         let verify_update = |leaf: &LeafNode| -> Result<DeviceCertificate, Error> {
             policy::check_leaf(leaf, &next.required)?;
@@ -756,7 +956,6 @@ impl Group {
             }) {
                 v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
             }
-            next.membership.check(&cert)?;
             Ok(cert)
         };
         for credential in staged.credentials_to_verify() {
@@ -774,7 +973,6 @@ impl Group {
         for proposal in staged.add_proposals() {
             let kp = proposal.add_proposal().key_package();
             let certificate = v.leaf(kp.leaf_node(), &next.required)?;
-            next.membership.check(&certificate)?;
             let reference = kp.hash_ref(p.crypto()).map_err(|_| Error::Malformed)?;
             adds.push(AddedMember {
                 certificate,
@@ -808,10 +1006,27 @@ impl Group {
                 let cert =
                     v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
                 next.membership.check(&cert)?;
-                if !devices.insert(cert.device) {
+                if !devices.insert((cert.principal, cert.device)) {
                     return Err(Error::Credential);
                 }
             }
+        }
+        if external {
+            // The only authorized change is a fresh HPKE leaf for the exact member removed.
+            let leaf = staged
+                .update_path_leaf_node()
+                .ok_or(Error::ExternalCommit)?;
+            if old != next
+                || staged.queued_proposals().count() != 2
+                || !adds.is_empty()
+                || removes.as_slice() != std::slice::from_ref(&committer)
+                || updates.as_slice() != std::slice::from_ref(&committer)
+                || v.credential(leaf.credential(), leaf.signature_key().as_slice())? != committer
+            {
+                return Err(Error::ExternalCommit);
+            }
+            // This is a self update to the application. The replaced instance is still evicted.
+            removes.clear();
         }
         Ok(CommitSummary {
             space: self.space,

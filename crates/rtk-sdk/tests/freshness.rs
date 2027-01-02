@@ -49,6 +49,7 @@ async fn complete_resync_waits_for_every_failed_burn_feed_to_synchronize() {
         space,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: [0; 32],
@@ -224,6 +225,8 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
     );
     let rotation = rtk_proto::Signed::sign(
         rtk_identity::RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: alice.principal,
             new_key: replacement.verifying_key(),
@@ -512,6 +515,14 @@ async fn guarantee_failures_follow_posture_and_each_feed_deadline() {
         assert!(current.parameters[&parameter], "{parameter}");
         clock.advance(DurationMs::from_millis(1));
         let stale = endpoint.checked_conditions(space).await.unwrap();
+        let basis = &stale.bases[&format!("bound:{parameter}")];
+        assert_eq!(basis.at, Some(enrolled), "{parameter}: {basis}");
+        assert_eq!(
+            basis.age,
+            Some(DurationMs::from_mins(minutes).saturating_add(DurationMs::from_millis(1))),
+            "{parameter}"
+        );
+        assert!(basis.bound.is_some(), "{parameter}");
         for &id in ids {
             let view = stale.view(id, None).unwrap();
             assert_eq!(
@@ -560,6 +571,7 @@ fn offer_head(
                 prev_hash: EntryHash::GENESIS,
                 notice: None,
                 proof: None,
+                compacted: None,
             }));
             2
         }
@@ -573,6 +585,7 @@ fn offer_head(
         space,
         Ok(rtk_broker::burn_feed::Page {
             query: rtk_broker::burn_feed::Query {
+                witnessed: None,
                 space,
                 after: 0,
                 nonce: [0; 32],
@@ -1019,4 +1032,129 @@ async fn a_space_the_server_closed_is_its_loss_and_opens_with_its_record() {
     );
     client.wait_accepted(waiting, common::WAIT).await.unwrap();
     client.close().await;
+}
+
+/// §3.9, §19. What a server signs of its journals is what the answer rests on: only from the
+/// pinned server, never an older report over a newer one, and only while it is fresh.
+#[tokio::test]
+async fn an_answer_about_journals_rests_on_the_servers_newest_signed_report() {
+    use rtk_broker::{JournalReport, JournalSeen, ServingMode};
+    use rtk_labels::basis::JOURNAL_DURABLE;
+    use rtk_store::{IndependentKind, Qualification};
+
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 3522, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let report = |store, at| {
+        let seen = JournalSeen {
+            store,
+            reachable: true,
+        };
+        JournalReport {
+            authority: seen,
+            evidence: seen,
+            mode: ServingMode::Serving,
+            dedup_retention: None,
+            at,
+        }
+    };
+    let independent = Qualification::Independent {
+        kind: IndependentKind::ObjectStore,
+    };
+    let start = clock.now();
+
+    let before = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(before.conditions.get(JOURNAL_DURABLE), None);
+
+    let forged = rtk_proto::Signed::sign(report(independent, start), &pki.root).unwrap();
+    endpoint.record_journal_report(forged).await.unwrap_err();
+    let forged = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(forged.conditions.get(JOURNAL_DURABLE), None);
+
+    clock.advance(DurationMs::from_mins(1));
+    let newest = report(Qualification::LocalOnly, clock.now());
+    for signed in [newest, report(independent, start)] {
+        endpoint
+            .record_journal_report(rtk_proto::Signed::sign(signed, &pki.broker).unwrap())
+            .await
+            .unwrap();
+        let held = endpoint.checked_conditions(space).await.unwrap();
+        assert_eq!(held.conditions.get(JOURNAL_DURABLE), Some(&false));
+        assert_eq!(held.bases[JOURNAL_DURABLE].at, Some(clock.now()));
+    }
+
+    // §19, §20. A server that takes nothing since a restore says so by itself: a member's
+    // message only waits, and no refusal ever tells why.
+    assert_eq!(endpoint.server_restriction().await.unwrap(), None);
+    for (mode, stopped) in [
+        (ServingMode::FailClosed, "takes no message"),
+        (ServingMode::EvidenceGap, "Messages still pass"),
+    ] {
+        clock.advance(DurationMs::from_mins(1));
+        let restricted = JournalReport {
+            mode,
+            ..report(independent, clock.now())
+        };
+        endpoint
+            .record_journal_report(rtk_proto::Signed::sign(restricted, &pki.broker).unwrap())
+            .await
+            .unwrap();
+        let told = endpoint.server_restriction().await.unwrap().unwrap();
+        assert!(told.contains(stopped), "{told}");
+        assert!(told.contains("whoever runs the server"), "{told}");
+    }
+
+    clock.advance(DurationMs::from_mins(1));
+    let parameter = rtk_types::Param::DedupRetention;
+    assert_eq!(
+        endpoint
+            .checked_conditions(space)
+            .await
+            .unwrap()
+            .parameters
+            .get(&parameter),
+        None
+    );
+    let mut moved = report(independent, clock.now());
+    moved.dedup_retention = Some(DurationMs::from_days(60));
+    endpoint
+        .record_journal_report(rtk_proto::Signed::sign(moved, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(endpoint.server_restriction().await.unwrap(), None);
+    let held = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(held.conditions.get(JOURNAL_DURABLE), Some(&true));
+    assert_eq!(held.parameters.get(&parameter), Some(&true));
+    assert!(
+        held.bases["bound:dedup-retention"]
+            .seen
+            .contains("5184000000ms")
+    );
+    clock.advance(DurationMs::from_mins(1));
+    let mut short = report(independent, clock.now());
+    short.dedup_retention = Some(DurationMs::from_days(1));
+    endpoint
+        .record_journal_report(rtk_proto::Signed::sign(short, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .checked_conditions(space)
+            .await
+            .unwrap()
+            .parameters
+            .get(&parameter),
+        Some(&false)
+    );
+
+    clock.advance(DurationMs::from_hours(25));
+    let old = endpoint.checked_conditions(space).await.unwrap();
+    assert_eq!(old.conditions.get(JOURNAL_DURABLE), None);
+    assert_eq!(old.parameters.get(&parameter), None);
+    assert!(old.bases[JOURNAL_DURABLE].age.is_some());
 }

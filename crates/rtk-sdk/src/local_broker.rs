@@ -3,6 +3,7 @@
 use crate::{BrokerClient, Endpoint, Result, SdkError, WssConnector};
 use rtk_crypto::VerifyingKey;
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -15,16 +16,28 @@ fn domain(error: impl HasOutcome) -> SdkError {
     error.outcome().into()
 }
 
-/// A refusal of what the owner configured, with its reason in the log: the outcome alone does
-/// not say which setting is wrong.
+/// A refusal of what the owner configured, said in the log: the outcome alone goes to the caller.
+#[track_caller]
 fn refused(error: rtk_broker::BrokerError) -> SdkError {
-    // Shown without `RUST_LOG` too: the caller gets the outcome only.
-    tracing::error!(target: "rtk_service", %error, "the local broker does not start");
+    note!(
+        Error,
+        Step::Broker,
+        "the local broker does not start",
+        outcome = error.outcome(),
+        development_detail = rtk_env::log::causes(&error)
+    );
     domain(error)
 }
 
+#[track_caller]
 fn io(error: std::io::Error) -> SdkError {
-    let _ = error;
+    note!(
+        Error,
+        Step::Storage,
+        "a file of the local broker is not usable",
+        os_error = error.raw_os_error().unwrap_or_default(),
+        development_detail = rtk_env::log::causes(&error)
+    );
     Outcome::TargetUnavailable.into()
 }
 
@@ -72,6 +85,57 @@ pub fn independent_journals(directory: &Path) -> bool {
     directory.join(JOURNAL).is_file()
 }
 
+/// The identity the broker serves with, and the one its clients already accept in its place (§4.9).
+const TLS: &str = "tls";
+const NEXT_TLS: &str = "tls-next";
+/// The files of an identity. The private key the broker reads comes last: while it is missing, the
+/// identity is not finished.
+const TLS_FILES: [&str; 4] = [".der", ".pem", "-key.der", "-key.pem"];
+
+/// Keep two TLS identities in the directory. Removing `tls-key.pem` retires the first: the second
+/// takes its place at the next start, and another is made to follow it.
+fn tls_identities(directory: &Path) -> Result<()> {
+    let present = |name: String| directory.join(name).try_exists().map_err(io);
+    if !present(format!("{TLS}-key.pem"))? {
+        if present(format!("{NEXT_TLS}-key.pem"))? {
+            for file in TLS_FILES {
+                let next = directory.join(format!("{NEXT_TLS}{file}"));
+                // Moved already, where the last start ended in between.
+                if next.try_exists().map_err(io)? {
+                    std::fs::rename(next, directory.join(format!("{TLS}{file}"))).map_err(io)?;
+                }
+            }
+        } else {
+            new_identity(directory, TLS)?;
+        }
+    }
+    if !present(format!("{TLS}.der"))? || !present(format!("{TLS}.pem"))? {
+        return Err(Outcome::TargetUnavailable.into());
+    }
+    if !present(format!("{NEXT_TLS}-key.pem"))? {
+        new_identity(directory, NEXT_TLS)?;
+    }
+    Ok(())
+}
+
+fn new_identity(directory: &Path, name: &str) -> Result<()> {
+    let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
+        .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
+    let pem_key = zeroize::Zeroizing::new(generated.signing_key.serialize_pem());
+    let der_key = zeroize::Zeroizing::new(generated.signing_key.serialize_der());
+    let [der, pem, key_der, key_pem] =
+        TLS_FILES.map(|file| directory.join(format!("{name}{file}")));
+    std::fs::write(der, generated.cert.der()).map_err(io)?;
+    std::fs::write(pem, generated.cert.pem()).map_err(io)?;
+    // Left by a start that ended before the identity was finished.
+    match std::fs::remove_file(&key_der) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(io(error)),
+        _ => {}
+    }
+    private_write(&key_der, &der_key)?;
+    private_write(&key_pem, pem_key.as_bytes())
+}
+
 /// Prepare a private, persistent TLS identity and the ordinary broker configuration. The
 /// caller launches the existing broker binary/role; no service logic is duplicated here.
 pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
@@ -79,22 +143,7 @@ pub fn prepare(directory: &Path, anchor: TrustAnchor, port: u16) -> Result<()> {
         return Err(Outcome::Malformed.into());
     }
     key(directory)?;
-    let cert = directory.join("tls.der");
-    let pem = directory.join("tls.pem");
-    let private = directory.join("tls-key.pem");
-    if !cert.try_exists().map_err(io)? {
-        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])
-            .map_err(|_| SdkError::Outcome(Outcome::Failed))?;
-        let pem_key = zeroize::Zeroizing::new(generated.signing_key.serialize_pem());
-        let der_key = zeroize::Zeroizing::new(generated.signing_key.serialize_der());
-        private_write(&private, pem_key.as_bytes())?;
-        private_write(&directory.join("tls-key.der"), &der_key)?;
-        std::fs::write(&pem, generated.cert.pem()).map_err(io)?;
-        std::fs::write(&cert, generated.cert.der()).map_err(io)?;
-    }
-    if !private.try_exists().map_err(io)? || !pem.try_exists().map_err(io)? {
-        return Err(Outcome::TargetUnavailable.into());
-    }
+    tls_identities(directory)?;
     std::fs::write(directory.join("trust.rce"), rtk_codec::to_vec(&anchor)?).map_err(io)?;
     let path = toml::Value::String(
         directory
@@ -279,7 +328,7 @@ fn private_write(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all().map_err(io)
 }
 
-/// Dial only this locally provisioned broker, with its private certificate trust and an
+/// Dial only this locally provisioned broker, pinned to its key and the one that follows it, and an
 /// exact internal-destination allowlist. No public-CA fallback or redirect is possible.
 pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<WssConnector> {
     let destination = rtk_net::Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws"))?;
@@ -296,10 +345,16 @@ pub fn connector(directory: &Path, port: u16, clock: Arc<dyn Clock>) -> Result<W
                 addresses: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
             });
     }
-    let certificate = std::fs::read(directory.join("tls.der")).map_err(io)?;
+    let [active, next] = [TLS, NEXT_TLS]
+        .map(|name| std::fs::read(directory.join(format!("{name}{}", TLS_FILES[0]))).map_err(io));
+    let (active, next) = (active?, next?);
+    let pins = rtk_net::tls::SpkiPins::new(
+        rtk_net::tls::SpkiPin::from_certificate(&active)?,
+        vec![rtk_net::tls::SpkiPin::from_certificate(&next)?],
+    )?;
     let tls = rtk_net::tls::ClientTls::new(
-        rtk_net::tls::TrustRoots::Private(vec![certificate.into()]),
-        None,
+        rtk_net::tls::TrustRoots::Private(vec![active.into(), next.into()]),
+        Some(pins),
         None,
         clock,
     )?;
@@ -372,17 +427,21 @@ impl Endpoint {
         if elsewhere {
             return self.activate_published_space(space).await;
         }
-        let request = self
+        let (request, recovery) = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
+                let recovery = record.policy.recovery.as_ref().map(|plan| plan.source);
                 let info = crate::space::info(ctx, space)?;
                 let policy = initial_policy(ctx, &record)?;
-                Ok(rtk_broker::wire::SpaceCreate {
-                    space,
-                    epoch: info.epoch,
-                    policy,
-                    retention: Some(record.policy.envelope()?.retention),
-                })
+                Ok((
+                    rtk_broker::wire::SpaceCreate {
+                        space,
+                        epoch: info.epoch,
+                        policy,
+                        retention: Some(record.policy.envelope()?.retention),
+                    },
+                    recovery,
+                ))
             })
             .await?;
         rtk_env::failpoint!(&format!("endpoint.publish.{space}"))?;
@@ -391,6 +450,10 @@ impl Endpoint {
         // (§18.3). Creating the same space again is idempotent, so wait for the election.
         let electing = tokio::time::Instant::now() + ELECTION_WAIT;
         loop {
+            if let Some(source) = recovery {
+                self.run(move |ctx| crate::contradiction::require_consistent_broker(ctx, source))
+                    .await?;
+            }
             let created: Result<rtk_broker::wire::SpaceCreated> =
                 client.request(&request, Duration::from_secs(10)).await;
             match created {
@@ -410,6 +473,9 @@ impl Endpoint {
         // invitation that this sequencer counts its policies itself: a newcomer who does not goes
         // on by the sealed policy's number, and is refused for good once that one changes.
         self.run_changed(move |ctx| {
+            if let Some(source) = recovery {
+                crate::contradiction::require_consistent_broker(ctx, source)?;
+            }
             if crate::space::broker_generation(ctx.tx, space)?.is_some() {
                 return Ok(());
             }
@@ -440,15 +506,7 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
-    // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
-    // intersects these broker rights with the stricter MLS policy.
-    policy
-        .roles
-        .get_mut("owner")
-        .ok_or(Outcome::PolicyDenied)?
-        .extend(broker_rights(&crate::space::rights(
-            &crate::space::LINK_RIGHTS,
-        )));
+    policy.external_rejoin = record.group.external_rejoin;
     policy.lock = crate::space::admission_lock(&record.group);
     let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.
@@ -461,6 +519,12 @@ pub(crate) fn initial_policy(
     }
     policy.confidentiality = record.policy.policy.confidentiality;
     policy.webhooks = record.policy.policy.webhooks_allowed;
+    policy.only_thread = record
+        .policy
+        .policy
+        .single_thread
+        .then_some(record.main_thread);
+    policy.succession = record.policy.succession.clone();
     policy.generation = record.policy.generation;
     Ok(policy)
 }
@@ -474,13 +538,8 @@ pub(crate) fn broker_rights<'a>(
     use rtk_broker::policy::rights;
     let mut result: Vec<_> = rights::ALL
         .into_iter()
+        .chain(rights::LINKS)
         .chain(rights::TOLD)
-        .chain([
-            "link:create:L0",
-            "link:create:L1",
-            "link:create:L2",
-            "link:create:L3",
-        ])
         .filter_map(|name| rtk_policy::Right::new(name).ok())
         .filter(|right| grants.into_iter().any(|g| g.covers(right)))
         .collect();
@@ -505,11 +564,45 @@ pub(crate) fn project_rights(
     use rtk_broker::policy::{Departure, rights};
     let mut departures = BTreeMap::new();
     let mut expires = BTreeMap::new();
+    let mut wake_limits = BTreeMap::new();
     for principal in record.policy.rights.keys() {
         let expected = crate::space::expected_rights(&record.policy, *principal);
-        let ceiling = crate::authority::wake_restriction(record, *principal, ctx.now);
+        let limits = crate::authority::wake_schedule(record, *principal, ctx.now);
+        if !limits.is_empty() {
+            wake_limits.insert(*principal, limits);
+        }
         let mut departure = Departure::default();
-        for name in rights::ALL.into_iter().chain(rights::TOLD) {
+        for name in rights::ALL
+            .into_iter()
+            .chain(rights::LINKS)
+            .chain(rights::TOLD)
+        {
+            if name == rights::SPEND && !base.budgets.is_empty() {
+                // Drop even the broker owner's broad default. Preserve each permitted ledger
+                // separately so a stopped member cannot consume another slice at the sequencer.
+                departure.withheld.insert(rtk_policy::Right::new(name)?);
+                for ledger in base.budgets.keys() {
+                    if crate::receive::verdict(crate::budget::spend(
+                        ctx, record, *principal, None, None, None, ledger,
+                    ))?
+                    .is_ok()
+                    {
+                        let right = rtk_policy::Right::new(format!("spend:{ledger}"))?;
+                        if let Some(end) =
+                            record
+                                .policy
+                                .runs_out(*principal, &[right.as_str()], ctx.now)
+                        {
+                            expires
+                                .entry(*principal)
+                                .or_insert_with(BTreeMap::new)
+                                .insert(right.clone(), end);
+                        }
+                        departure.conferred.insert(right);
+                    }
+                }
+                continue;
+            }
             // The header names the interrupt right by its wake level.
             let (names, level): (&[&str], _) = match name {
                 rights::WAKE_INTERRUPT => (&[name, "interrupt"], rtk_types::WakeLevel::Interrupt),
@@ -521,20 +614,19 @@ pub(crate) fn project_rights(
             };
             let mut may = false;
             for name in names {
-                may |= level <= ceiling
-                    && crate::authority::may(
-                        ctx,
-                        record,
-                        *principal,
-                        &rtk_policy::Right::new(*name)?,
-                    )?;
+                may |= crate::authority::may(
+                    ctx,
+                    record,
+                    *principal,
+                    &rtk_policy::Right::new(*name)?,
+                )?;
             }
             if may
-                && matches!(
+                && (matches!(
                     name,
                     rights::BURN | rights::ADMIN | rights::SEND | rights::ROLE_EDIT
-                )
-                && let Some(end) = record.policy.runs_out(*principal, name, ctx.now)
+                ) || level != rtk_types::WakeLevel::None)
+                && let Some(end) = record.policy.runs_out(*principal, names, ctx.now)
             {
                 expires
                     .entry(*principal)
@@ -561,9 +653,50 @@ pub(crate) fn project_rights(
         }
     }
     let mut policy = base.with_departures(&departures);
+    if !policy.budgets.is_empty() {
+        let applied = ctx
+            .tx
+            .get::<rtk_types::Seq>(SPENDING_CHANGE, record.space.as_bytes())?;
+        if applied > policy.spend_through {
+            if crate::missed::lacks_a_withdrawal(ctx.tx, record.space)? {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            policy.spend_through = applied;
+        }
+    }
     policy.expires = expires;
+    policy.wake_limits = wake_limits;
     Ok(policy)
 }
+
+impl BrokerClient {
+    /// Tell the sequencer of every space of this session what a role, a grant or its expiry changed
+    /// in the rights it enforces, where this member may (§11.3, §12.2). A device that has not read a
+    /// space to its end knows no better than the sequencer, and leaves it to a later call.
+    pub async fn align_rights(&self) {
+        for space in self.endpoint.spaces().await.unwrap_or_default() {
+            if self.successor_space.is_some_and(|own| own != space)
+                || !self.endpoint.inner.read_to_end.contains(&space, None)
+            {
+                continue;
+            }
+            if let Err(error) = self.endpoint.align_broker_rights(self, space).await
+                && !matches!(error, SdkError::PublisherNeeded)
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Policy,
+                    "broker rights update pending",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+            }
+        }
+    }
+}
+
+/// High-water mark for a projection, never the cursor of an unrelated later message.
+pub(crate) const SPENDING_CHANGE: &str = "spending-authority-change";
 
 impl Endpoint {
     /// Bring the rights the space's sequencer enforces from the header in line with what the
@@ -580,25 +713,40 @@ impl Endpoint {
                     .tx
                     .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
                 else {
-                    return Ok(None);
+                    return Err(Outcome::PolicyInputStale.into());
                 };
                 let mut policy = project_rights(ctx, &record, &held)?;
-                let mine = held.rights_of(ctx.principal()?);
-                if policy == held
-                    || !record.is_operational()
-                    || !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT))
-                {
-                    return Ok(None);
+                crate::custody_evidence::anchor(ctx, &record, &mut policy)?;
+                if policy == held {
+                    return Ok((None, false));
+                }
+                if !record.is_operational() {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let mine = held.rights_at(ctx.principal()?, ctx.now);
+                if !(holds(&mine, rights::ADMIN) || holds(&mine, rights::ROLE_EDIT)) {
+                    return Err(SdkError::PublisherNeeded);
+                }
+                let pending =
+                    !holds(&mine, rights::ADMIN) && policy.retain_wake_limits(&held, ctx.now);
+                if policy == held {
+                    return Ok((None, pending));
                 }
                 policy.generation = held.generation.next().ok_or(Outcome::PolicyDenied)?;
-                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
+                Ok((
+                    Some(rtk_broker::wire::PolicyChange { space, policy }),
+                    pending,
+                ))
             })
             .await?;
-        let Some(change) = change else {
-            return Ok(false);
-        };
-        let _: rtk_broker::wire::AuthorityAck =
-            client.request(&change, Duration::from_secs(10)).await?;
-        Ok(true)
+        let (change, pending) = change;
+        if let Some(change) = &change {
+            let _: rtk_broker::wire::AuthorityAck =
+                client.request(change, Duration::from_secs(10)).await?;
+        }
+        if pending {
+            return Err(SdkError::AdministratorNeeded);
+        }
+        Ok(change.is_some())
     }
 }

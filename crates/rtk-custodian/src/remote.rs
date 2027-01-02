@@ -8,6 +8,10 @@
 //! independent custody. The shipped service checks a signed physical control declaration before
 //! claiming SC-1 and the client checks its pinned declaration against the live installation.
 //! Each class-dependent call also needs the exact statement published in KT (§25 F2).
+mod entry;
+pub(crate) use entry::Entries;
+pub use entry::serve_entries;
+
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_env::Clock;
@@ -39,6 +43,9 @@ struct Greeting {
     identity: CustodianIdentity,
     placement: Option<crate::Placement>,
     checks_keys: bool,
+    /// The one bridge it serves, if its operator named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<PrincipalId>,
     statement: Signed<crate::ConformanceStatement>,
     host: HostMark,
     now: Timestamp,
@@ -57,6 +64,8 @@ pub struct Seen {
     ownership_checked: bool,
     /// Whether the service has independent pins to check a named recipient.
     pub checks_keys: bool,
+    /// The bridge principal whose credentials alone the service takes (§17.6).
+    pub bridge: Option<PrincipalId>,
     pub statement: Signed<crate::ConformanceStatement>,
     /// Whether the custodian's machine is another one: marks that cannot be compared prove
     /// nothing.
@@ -193,6 +202,7 @@ impl RemoteClient {
                 identity,
                 placement,
                 checks_keys,
+                bridge,
                 statement,
                 host,
                 now,
@@ -217,6 +227,7 @@ impl RemoteClient {
                 identity,
                 ownership_checked: placement.is_some() && placement == self.ownership,
                 checks_keys,
+                bridge,
                 statement,
                 separate: self.host.same_machine(&host) == Some(false),
                 clocks_apart: apart(now, self.clock.now()),
@@ -310,7 +321,7 @@ pub async fn serve_managed(
                         let statement = custodian.statement()?;
                         let digest = statement.statement.digest()?;
                         let identity=custodian.identity();
-                        let greeting = rtk_codec::to_vec(&Greeting { identity, placement, checks_keys, statement, host: own, now: custodian.now() })?;
+                        let greeting = rtk_codec::to_vec(&Greeting { identity, placement, checks_keys, bridge: custodian.served_bridge().map(|bridge| bridge.principal), statement, host: own, now: custodian.now() })?;
                         rtk_ipc::write_frame(&mut stream, &greeting, MAX_CALL_BYTES).await?;
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_CALL_BYTES).await?;
                         let Call { published, call } = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
@@ -404,5 +415,5 @@ async fn authorized(
         };
         return result.unwrap_or_else(|e| GateAnswer::Refused(e.outcome));
     }
-    crate::serve::answer_gate(custodian, call).await
+    entry::answer(custodian, call).await
 }

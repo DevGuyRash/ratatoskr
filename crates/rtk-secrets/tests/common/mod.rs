@@ -58,10 +58,12 @@ pub fn policy() -> UsePolicy {
         relay: Some(RelayPolicy {
             targets: vec![rtk_proto::RelayTarget::Principal(principal(3))],
             maximum_depth: 3,
+            approvers: Default::default(),
         }),
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
+            grown: None,
             mode: BudgetMode::Partitioned,
             count: Some(100),
             slices: vec![SliceGrant {
@@ -81,6 +83,7 @@ pub fn policy() -> UsePolicy {
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }
@@ -135,6 +138,7 @@ pub fn context<'a>(dest: &'a Destination, a: &'a AdapterAdmission<'a>) -> UseCon
         revocation_as_of: now(),
         grant: None,
         veiled_cell_available: true,
+        surface_reviewed: false,
         count_slice: SliceId([1; 16]),
         register: None,
         count_epoch: 0,

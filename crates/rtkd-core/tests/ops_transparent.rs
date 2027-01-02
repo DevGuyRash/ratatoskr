@@ -101,6 +101,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
     let upkeep = tokio::spawn(a.context().run_admission());
     let forum = completed(
         a.call::<ops::SpaceCreate>(&SpaceCreateRequest {
+            external_rejoin: false,
             name: "Open Forum".into(),
             template: "template.forum".parse().unwrap(),
             confidentiality: Confidentiality::Transparent,

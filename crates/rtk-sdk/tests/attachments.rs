@@ -206,17 +206,14 @@ where
             .await
             .is_err()
     );
-    assert_eq!(
-        bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
-        1
-    );
     assert!(
         bob.endpoint
             .read_attachment_range(message, 0, 0, 1, &blobs)
             .await
             .is_err()
     );
-    assert!(!blobs.contains(space, info.ciphertext_hash));
+    // Applying the burn never exports an association to a transfer adapter.
+    assert!(blobs.contains(space, info.ciphertext_hash));
     let other = alice
         .endpoint
         .create_space(
@@ -262,6 +259,7 @@ where
                 supersedes: None,
             }),
         );
+        let hash = attachment.info().ciphertext_hash;
         compose.attachments.push(attachment);
         compose.burn = Some(rtk_proto::HeaderBurnClass {
             triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
@@ -274,7 +272,20 @@ where
             bob.endpoint.inbox_entry(message).await.unwrap().is_some()
         })
         .await;
+        let request = bob.endpoint.request_read_claim(message).await.unwrap();
+        bob.endpoint
+            .apply_read_claim(broker.read_claim(request).await.unwrap())
+            .await
+            .unwrap();
         if attachment_first {
+            blobs.corrupt(space, hash, 0);
+            assert!(
+                bob.endpoint
+                    .read_attachment(message, 0, 64, &blobs)
+                    .await
+                    .is_err()
+            );
+            blobs.corrupt(space, hash, 0);
             assert_eq!(
                 bob.endpoint
                     .read_attachment(message, 0, 64, &blobs)
@@ -324,15 +335,19 @@ where
     a.close().await;
     b.close().await;
 }
+fn frozen() -> Pki {
+    let now = common::system_pki().now();
+    Pki::new(std::sync::Arc::new(rtk_env::ManualClock::new(now)))
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_sqlite() {
-    let pki = common::system_pki();
+    let pki = frozen();
     let broker = pki.sqlite_broker();
     attachments(&pki, &broker).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_postgresql() {
-    let pki = common::system_pki();
+    let pki = frozen();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
@@ -353,6 +368,12 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
         release: Notify,
     }
     impl BlobTransport for RacingBlobHost<'_> {
+        async fn publication(
+            &self,
+            space: SpaceId,
+        ) -> rtk_sdk::Result<rtk_proto::Signed<rtk_proto::files::SequencerKey>> {
+            self.inner.publication(space).await
+        }
         async fn put(
             &self,
             space: SpaceId,
@@ -364,6 +385,14 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
         }
         async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
             self.inner.seal(space, hash, chunks).await
+        }
+        async fn get_for(
+            &self,
+            message: MessageRef,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            self.get(message.space, hash, index).await
         }
         async fn get(
             &self,
@@ -378,14 +407,6 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
                 bytes[0] ^= 1;
             }
             Ok(bytes)
-        }
-        async fn delete(
-            &self,
-            space: SpaceId,
-            hash: [u8; 32],
-            message: MessageRef,
-        ) -> rtk_sdk::Result<()> {
-            self.inner.delete(space, hash, message).await
         }
     }
 
@@ -478,6 +499,12 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
         stored: std::sync::Mutex<usize>,
     }
     impl BlobTransport for Measured<'_> {
+        async fn publication(
+            &self,
+            space: SpaceId,
+        ) -> rtk_sdk::Result<rtk_proto::Signed<rtk_proto::files::SequencerKey>> {
+            self.inner.publication(space).await
+        }
         async fn put(
             &self,
             space: SpaceId,
@@ -491,6 +518,14 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
         async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
             self.inner.seal(space, hash, chunks).await
         }
+        async fn get_for(
+            &self,
+            message: MessageRef,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            self.get(message.space, hash, index).await
+        }
         async fn get(
             &self,
             space: SpaceId,
@@ -498,14 +533,6 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
             index: u32,
         ) -> rtk_sdk::Result<Vec<u8>> {
             self.inner.get(space, hash, index).await
-        }
-        async fn delete(
-            &self,
-            space: SpaceId,
-            hash: [u8; 32],
-            message: MessageRef,
-        ) -> rtk_sdk::Result<()> {
-            self.inner.delete(space, hash, message).await
         }
     }
 

@@ -1,5 +1,6 @@
 //! PRD §21.4/§23.2: publish actual capability-bound results for exact artifact/configuration
 //! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
+pub mod components;
 pub mod reach;
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
 use rtk_labels::evidence::{
@@ -149,6 +150,26 @@ pub fn publish(
         output,
     )
 }
+/// The configuration every release program of this platform is built in.
+pub fn release_envelope() -> String {
+    format!(
+        "release;{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
+}
+/// The configuration a release program's evidence is bound to. The gateway has a release line of its
+/// own, so its evidence names the broker and the endpoint build it was rehearsed against (§25 B2):
+/// `rtkd` beside it, which is both in the gateway journeys of `rtk-e2e`.
+pub fn release_configuration(base: &str, binary: &Path) -> Result<String, String> {
+    let endpoint = binary.with_file_name(format!("rtkd{}", std::env::consts::EXE_SUFFIX));
+    if binary.file_stem().is_none_or(|name| name != "rtk-gateway") || !endpoint.is_file() {
+        return Ok(base.to_owned());
+    }
+    let build = std::fs::read(&endpoint).map_err(|e| format!("{}: {e}", endpoint.display()))?;
+    let build = crate::supply::digest(&build);
+    Ok(format!("{base};broker=rtkd:{build};endpoint=rtkd:{build}"))
+}
 /// Publish every actual test/runtime artifact and the requested release binaries. Only exact
 /// build/configuration matches contribute records to a requested binary; absent matches remain
 /// explicitly unproven. Publication also runs after failure, preserving that primary failure.
@@ -202,10 +223,11 @@ pub fn publish_builds(
                 .and_then(|v| v.to_str())
                 .ok_or("non UTF-8 binary name")?;
             let build = rtk_crypto::sha256(&std::fs::read(binary).map_err(|e| e.to_string())?);
-            let key = (build, configuration.to_owned());
+            let configuration = release_configuration(configuration, binary)?;
+            let key = (build, configuration);
             let manifest = match actual.get(&key) {
                 Some(manifest) => manifest.clone(),
-                None => sign_records(build, configuration, Vec::new(), &signer)?,
+                None => sign_records(build, &key.1, Vec::new(), &signer)?,
             };
             save(
                 &manifest,
@@ -254,9 +276,54 @@ const PEERS: &[(&str, &str, &str, &str)] = &[
         "curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext",
         "interop.tls",
     ),
+    (
+        "rtk-crypto",
+        "external_signers",
+        "sshsig::stock_ssh_keygen_signs_what_this_crate_verifies",
+        "interop.ssh-signatures",
+    ),
+    (
+        "rtk-crypto",
+        "webauthn",
+        "an_assertion_made_with_user_verification_verifies",
+        "interop.webauthn",
+    ),
+    (
+        "rtk-webhooks",
+        "signatures",
+        "published_standard_webhooks_vectors_and_custodial_hmac",
+        "interop.standard-webhooks",
+    ),
+    (
+        "rtk-bridges",
+        "email",
+        "gnupg_opens_protected_mail_and_signs_what_the_bridge_verifies",
+        "interop.openpgp-hp",
+    ),
 ];
 
+/// The independent implementation that the [`PEERS`] of a protocol run against.
+fn peer(target: &str) -> Option<&'static str> {
+    Some(match target {
+        "interop.age" => "Go age",
+        "interop.tls" => "curl",
+        "interop.ssh-signatures" => "OpenSSH",
+        // Published output of another implementation, not a program that runs.
+        "interop.webauthn" => "W3C WebAuthn Level 3 test vectors",
+        "interop.standard-webhooks" => "Standard Webhooks and Svix published vectors",
+        "interop.openpgp-hp" => "GnuPG",
+        _ => return None,
+    })
+}
+
 const CASES: &[(&str, &str, &str, &str)] = &[
+    // §25 B4: speaking and silent senders leave identical traces at the forwarder.
+    (
+        "rtk-calls",
+        "transport",
+        "hidden_speaking_and_silence_have_identical_forwarder_traces",
+        "call.sframe",
+    ),
     (
         "rtk-types",
         "bounds",
@@ -301,6 +368,16 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "NG-19",
     ),
 ];
+
+/// The runner records these test executables independently of Cargo's artifact stream.
+pub(crate) fn tracked(program: &crate::ci::Program) -> bool {
+    reach::tracked(&program.id())
+        || (program.kind == "test"
+            && program.features == crate::ci::Features::Workspace
+            && CASES
+                .iter()
+                .any(|&(package, suite, _, _)| program.package == package && program.name == suite))
+}
 
 // §21.4. Keep these separate from implementation cases, including when a
 // topology test also covers a named group. Never transfer a drill to another build.
@@ -518,22 +595,15 @@ fn write_test_result(
     target: &str,
     outcome: RunOutcome,
 ) -> Result<(), String> {
-    let hash_text = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let config_hash = rtk_crypto::sha256(configuration.as_bytes());
-    let config_text = config_hash
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let hash_text = crate::supply::hex(&hash);
+    let config_text = crate::supply::digest(configuration.as_bytes());
     let scope = results
         .join("capability-runs")
         .join(format!("{hash_text}-{config_text}"));
     std::fs::create_dir_all(&scope).map_err(|e| e.to_string())?;
     let bytes = test_result(hash, configuration, case, target, outcome)?;
     // Rust module paths contain colons, which cannot name a file on Windows.
-    let result_hash = rtk_crypto::sha256(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let result_hash = crate::supply::digest(&bytes);
     std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
 }
 
@@ -567,12 +637,7 @@ fn test_result(
             u64::try_from(completed_at).map_err(|e| e.to_string())?,
         ),
         target: case_target(target)?,
-        kind: if matches!(target, "interop.age" | "interop.tls") {
-            let peer = if target == "interop.age" {
-                "Go age"
-            } else {
-                "curl"
-            };
+        kind: if let Some(peer) = peer(target) {
             EvidenceKind::Interoperability {
                 implementations: [peer.into()].into(),
                 required_implementations: Default::default(),
@@ -675,15 +740,19 @@ pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
     ] {
         log_passed(program, case)?;
     }
-    let mut pending = std::collections::BTreeSet::new();
+    let mut pending = BTreeMap::new();
     for &(package, suite, case, target) in CASES {
         let key = (case.to_owned(), case_target(target)?);
         if suite == "ops_identity_controller" && os == "windows" {
             excluded.insert(key);
             continue;
         }
-        log_passed(&format!("{package}.test.{suite}"), case)?;
-        pending.insert(key);
+        let program = format!("{package}.test.{suite}");
+        log_passed(&program, case)?;
+        let path = results.join("programs").join(format!("{program}.sha256"));
+        let digest =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        pending.insert(key, digest);
     }
     for entry in std::fs::read_dir(results.join("capability-runs")).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
@@ -702,7 +771,11 @@ pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
                     .configuration
                     .split(';')
                     .any(|part| part == "test-executable")
-                && run.configuration.ends_with(&format!("-{os}"))
+                && run
+                    .configuration
+                    .ends_with(&format!(";{}-{os}", std::env::consts::ARCH))
+                && let Some(digest) = pending.get(&key)
+                && *digest == crate::supply::hex(&run.build_hash)
             {
                 pending.remove(&key);
             }

@@ -91,6 +91,8 @@ impl Device {
     ) -> IdentityRecord {
         let recovered = &certificate.statement;
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: recovered.principal,
             new_key: next.verifying_key(),
@@ -163,6 +165,7 @@ pub fn objection(
     )
     .unwrap();
     let veto = DeviceControllerVeto {
+        signer: signer.verifying_key(),
         principal: recovered.principal,
         change: event.digest().unwrap(),
     };

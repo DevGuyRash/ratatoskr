@@ -11,6 +11,10 @@ fn office(runtime: &Path) -> Office {
         dns: None,
     }
 }
+/// The second process's side, for a test that starts the one that asks.
+pub(crate) async fn answer(channel: UnixStream, runtime: std::path::PathBuf) -> Result<()> {
+    serve(channel, Arc::new(office(&runtime))).await
+}
 fn both(runtime: &Path) -> (&'static Outside, tokio::task::JoinHandle<Result<()>>) {
     let (near, far) = UnixStream::pair().unwrap();
     let serving = tokio::spawn(serve(far, Arc::new(office(runtime))));
@@ -94,6 +98,17 @@ async fn only_what_the_custodian_needs_is_answered() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    // Everything the administrator can change while the custodian serves.
+    for kind in [
+        "broker",
+        "kt-trust",
+        "partner-orgs",
+        "backup-key",
+        "import-device",
+    ] {
+        let answer = tokio::task::spawn_blocking(move || outside.configured(kind)).await;
+        assert!(answer.unwrap().is_ok(), "{kind}");
+    }
     assert_eq!(
         outside.whole().await.unwrap_err().outcome(),
         Outcome::CapabilityAbsent

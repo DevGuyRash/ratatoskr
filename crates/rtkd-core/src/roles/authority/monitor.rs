@@ -9,6 +9,7 @@ use crate::{Error, Result};
 use rtk_authority::{Authority, MonitorPage};
 use rtk_crypto::FileKeyStore;
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_proto::ControllerKeyId;
 use rtk_store::{JournalApplier, JournalStore};
 use rtk_types::{DurationMs, HasOutcome, Outcome, PrincipalId, Timestamp};
@@ -160,7 +161,7 @@ pub(super) async fn drive<P, J>(
                     None => { backoff.remove(&target); }
                     Some(outcome) => {
                         let next = Backoff::after(backoff.get(&target), clock.now());
-                        tracing::warn!(%outcome, failures = next.failures, "authority external status poll failed");
+                        note!(Warn, Step::Policy, "a status poll of the authority failed", failures = next.failures, retry_at = next.retry_at, outcome);
                         backoff.insert(target, next);
                     }
                 }
@@ -172,7 +173,7 @@ pub(super) async fn drive<P, J>(
                     let page = match service.monitor_page(cursor, PAGE).await {
                         Ok(page) => page,
                         Err(error) => {
-                            tracing::warn!(outcome = %error.outcome(), "authority monitor page failed");
+                            note!(Warn, Step::Policy, "a page of the authority's monitored bindings was not read; tried again next tick", outcome = error.outcome());
                             continue;
                         }
                     };
@@ -180,7 +181,7 @@ pub(super) async fn drive<P, J>(
                     cursor = next_cursor;
                     if now_skipped != skipped {
                         skipped = now_skipped;
-                        tracing::warn!(skipped, "authority monitor skipped unreadable registrations");
+                        note!(Warn, Step::Policy, "the authority's monitor skips registrations it cannot read", skipped);
                     }
                     for target in due {
                         if !queue.contains(&target) && !running.values().any(|active| *active == target) {

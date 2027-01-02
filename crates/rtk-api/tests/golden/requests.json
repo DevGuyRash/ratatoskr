@@ -936,6 +936,7 @@
   "report.offer": {
     "expires": 1000,
     "host_operated": false,
+    "onward_policy": "no onward disclosure",
     "retention": 86400000,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
@@ -1285,6 +1286,15 @@
     "limit": 1,
     "cursor": null
   },
+  "space.succession": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "name": null,
+    "quorum": null,
+    "follow": false,
+    "offers": [],
+    "votes": [],
+    "approve": false
+  },
   "space.update": {
     "archive_custodians": null,
     "confidentiality": null,
@@ -1322,6 +1332,10 @@
     "after": null,
     "limit": 1,
     "register": "",
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "state.result": {
+    "entry": "00000000000000000000000000000000",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
   "state.write": {

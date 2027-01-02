@@ -93,12 +93,12 @@ impl Installation {
             .state_standing(
                 client,
                 rtk_sdk::services::custodian::host_mark(principal),
-                rtk_sdk::services::identity::DeviceClasses {
+                Some(rtk_sdk::services::identity::DeviceClasses {
                     device: self.endpoint.device(),
                     enforcement: rtk_sdk::services::types::EnforcementClass::X1,
                     unmediated_paths: [rtk_sdk::GATEWAY_UNMEDIATED_PATH.to_owned()].into(),
                     wake_tier: rtk_sdk::services::types::WakeTier::E,
-                },
+                }),
                 keys,
             )
             .await?;

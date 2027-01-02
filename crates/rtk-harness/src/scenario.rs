@@ -141,13 +141,17 @@ pub struct Report {
     pub failures: Vec<RunFailure>,
     pub trace_digest: [u8; 32],
 }
-fn report(seed: u64, schedules: impl IntoIterator<Item = FaultSchedule>) -> Report {
+fn report<B: crate::store::PrimaryFixture>(
+    seed: u64,
+    schedules: impl IntoIterator<Item = FaultSchedule>,
+    mut fresh: impl FnMut() -> Result<B, Error>,
+) -> Report {
     use rtk_types::HasOutcome;
     let mut cases = Vec::new();
     let mut failures = Vec::new();
     let mut digest = rtk_crypto::sha256(b"rtk.canonical.report/1");
     for schedule in schedules {
-        match canonical::run(seed, schedule) {
+        match fresh().and_then(|db| canonical::run_on(seed, schedule, db)) {
             Ok(case) => {
                 digest =
                     rtk_crypto::sha256(&[digest.as_slice(), case.trace_digest.as_slice()].concat());
@@ -182,6 +186,14 @@ pub fn canonical_scenario() -> Report {
     canonical_scenario_with_seed(0)
 }
 pub fn canonical_scenario_with_seed(seed: u64) -> Report {
+    canonical_scenario_on(seed, canonical::sqlite)
+}
+
+/// Run the same §21.3 matrix with a fresh primary for each schedule.
+pub fn canonical_scenario_on<B: crate::store::PrimaryFixture>(
+    seed: u64,
+    fresh: impl FnMut() -> Result<B, Error>,
+) -> Report {
     let mut schedules = Vec::new();
     for boundary in PersistenceBoundary::ALL {
         for stance in [E3Stance::AtMostOnce, E3Stance::AtLeastOnce] {
@@ -234,7 +246,7 @@ pub fn canonical_scenario_with_seed(seed: u64) -> Report {
             }
         }
     }
-    report(seed, schedules)
+    report(seed, schedules, fresh)
 }
 /// Execute one saved schedule, retaining all recorded inputs and observations.
 pub fn run_case(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Error> {
@@ -246,26 +258,39 @@ pub fn check_case_trace(case: &CaseReport) -> Result<crate::TraceCheck, Error> {
     canonical::check_case(case)
 }
 
-/// Thousands of independent sampled schedules. Uses at most the available CPU count (capped at
-/// 32), joins every worker even on failure, and returns SQLite runs in input-seed order.
+/// Thousands of independent sampled schedules, in parallel and returned in input-seed order.
 /// `canonical_scenario` separately runs the exhaustive boundary matrix.
 pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Error> {
     let seeds: Vec<_> = seeds.into_iter().collect();
-    if seeds.is_empty() {
-        return Ok(Vec::new());
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(32)
-        .min(seeds.len());
+    in_parallel(&seeds, cpus().min(32), |seed| {
+        report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite)
+    })
+}
+
+/// What a worker may put on its stack. The catalogue drives nested service futures on a
+/// current-thread runtime, so callers get the same room whatever their own thread has.
+const WORKER_STACK: usize = 16 * 1024 * 1024;
+
+pub(crate) fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// `run` once for each seed on at most `workers` threads, with the results in the order of `seeds`
+/// (PRD §15.1: many seeds run in parallel, and each is deterministic).
+pub(crate) fn in_parallel<T: Send>(
+    seeds: &[u64],
+    workers: usize,
+    run: impl Fn(u64) -> T + Sync,
+) -> Result<Vec<T>, Error> {
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut failed = false;
-        for _ in 0..workers {
-            let (seeds, next) = (&seeds, &next);
+        for _ in 0..workers.min(seeds.len()) {
+            let (next, run) = (&next, &run);
             match std::thread::Builder::new()
                 .name("rtk-rehearse".into())
+                .stack_size(WORKER_STACK)
                 .spawn_scoped(scope, move || {
                     let mut completed = Vec::new();
                     loop {
@@ -273,7 +298,7 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
                         let Some(seed) = seeds.get(index).copied() else {
                             break;
                         };
-                        completed.push((index, report(seed, [FaultSchedule::for_seed(seed)])));
+                        completed.push((index, run(seed)));
                     }
                     completed
                 }) {
@@ -295,6 +320,27 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
             return Err(Error::Worker);
         }
         completed.sort_by_key(|(index, _)| *index);
-        Ok(completed.into_iter().map(|(_, report)| report).collect())
+        Ok(completed.into_iter().map(|(_, made)| made).collect())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    /// The first seed ends only once the second has begun, so one after the other never ends well.
+    #[test]
+    fn seeds_run_beside_each_other_and_answer_in_their_order() {
+        let (begun, others) = mpsc::channel();
+        let others = std::sync::Mutex::new(others);
+        let met = super::in_parallel(&[7, 3], 2, |seed| {
+            if seed == 3 {
+                begun.send(()).unwrap();
+                return (seed, true);
+            }
+            let waiting = others.lock().unwrap();
+            (seed, waiting.recv_timeout(Duration::from_secs(30)).is_ok())
+        });
+        assert_eq!(met.unwrap(), [(7, true), (3, true)]);
+    }
 }

@@ -33,6 +33,21 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
             break;
         }
     }
+    // §6.6: whoever chooses this template reads what many readers cost, and what serves them better.
+    let announce = templates
+        .iter()
+        .find(|template| template.id.as_str() == "template.announce")
+        .unwrap();
+    for said in [
+        "MLS cost grows with the number of readers",
+        "listed transparent space with a feed",
+    ] {
+        assert!(
+            announce.description.contains(said),
+            "{}",
+            announce.description
+        );
+    }
     let ids = templates
         .iter()
         .map(|template| template.id.as_str())
@@ -57,7 +72,18 @@ async fn templates_spaces_and_supported_creation_round_trip_and_survive_restart(
     let mut expected = rtk_policy::SpaceTemplate::Solo.policy();
     expected.notify_allowed = false;
     expected.history_none = true;
+    // §6.15: a value that is no choice is shown as it is, and an amount nothing would hold is refused.
+    expected.anycast = false;
     edited.policy = Some(expected.clone());
+    expected.anycast = true;
+    let mut amount = edited.clone();
+    amount.policy.as_mut().unwrap().swarm_budget = Some(500);
+    let refused = daemon.call::<SpaceCreate>(&amount).await.reply;
+    assert!(
+        matches!(&refused, Reply::Reported { outcome: Outcome::PolicyDenied, reason: Some(why), .. }
+            if why.contains("rtk budget apply")),
+        "{refused:?}"
+    );
     // The explicit group history wins over the policy field.
     edited.history_policy = HistoryPolicy::ReShare;
     expected.history_none = false;
@@ -281,4 +307,37 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn incident_evidence_cannot_start_with_a_zero_floor() {
+    let daemon = Daemon::start().await;
+    daemon.up().await;
+    let mut incident = SpaceCreateRequest {
+        external_rejoin: false,
+        template: "template.incident".parse().unwrap(),
+        name: "incident evidence".into(),
+        retention: rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, None),
+        ..solo()
+    };
+    outcome(
+        daemon.call::<SpaceCreate>(&incident).await,
+        Outcome::Malformed,
+    );
+    outcome(
+        daemon
+            .call::<TemplateApply>(&TemplateApplyRequest {
+                create: incident.clone(),
+            })
+            .await,
+        Outcome::Malformed,
+    );
+    assert_eq!(
+        completed(daemon.call::<SpaceList>(&page(None, 10)).await)
+            .items
+            .len(),
+        1
+    );
+    incident.retention = None;
+    completed(daemon.call::<SpaceCreate>(&incident).await);
 }

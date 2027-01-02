@@ -8,9 +8,7 @@ use rtk_custodian::{
 };
 use rtk_proto::{Signed, UseRequest};
 use rtk_secrets::policy::{Parameter, PolicyCredential, UseClause, UsePolicy};
-use rtk_types::{
-    DurationMs, EnforcementClass, MraClass, PrincipalId, RequestId, SpaceId, Timestamp, UseClass,
-};
+use rtk_types::{DurationMs, EnforcementClass, PrincipalId, RequestId, SpaceId, Timestamp};
 use std::collections::BTreeSet;
 
 pub const CELL_LIFETIME: DurationMs = DurationMs::from_mins(15);
@@ -22,6 +20,16 @@ pub fn charges(operation: &OperationManifest) -> bool {
         .any(|param| param.name == "reservation_sha256")
 }
 
+/// What an attempt commits to when it uses `handle` this way ([`crate::ExternalSystem::uses`]).
+/// Parameters that have no encoding are refused by the use itself.
+pub fn uses(
+    handle: rtk_types::SecretHandleId,
+    name: &str,
+    parameters: &ParamMap,
+) -> Option<[u8; 32]> {
+    rtk_custodian::adapter::use_digest(handle, name, parameters).ok()
+}
+
 pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     if let Some(content) = content {
         parameters.insert(
@@ -31,8 +39,8 @@ pub fn sign_content(parameters: &mut ParamMap, content: Option<&[u8]>) {
     }
 }
 
-pub fn needs_grant(clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
-    clause.class == UseClass::Mediated(MraClass::Mra4) && grant.is_none()
+pub fn needs_grant(policy: &UsePolicy, clause: &UseClause, grant: Option<&GrantFacts>) -> bool {
+    policy.needed_grant(clause).is_some() && grant.is_none()
 }
 
 pub fn received_token(
@@ -41,6 +49,7 @@ pub fn received_token(
     issuer: &rtk_policy::CapabilityIssuer,
     holder: [u8; 32],
     now: Timestamp,
+    longest: rtk_types::DurationMs,
 ) -> Result<Vec<u8>> {
     let credential = PolicyCredential::mint_received(
         policy.clone(),
@@ -48,9 +57,7 @@ pub fn received_token(
         issuer,
         holder,
         now,
-        policy
-            .expires
-            .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME)),
+        policy.expires.min(now.saturating_add(longest)),
         &mut rtk_crypto::OsRng,
     )
     .map_err(domain)?;
@@ -68,6 +75,7 @@ pub fn signed_call(
     grant: Option<GrantFacts>,
     token: Vec<u8>,
     content: Option<Vec<u8>>,
+    attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
 ) -> Result<UseCall> {
     let passport = Signed::sign(request, key).map_err(domain)?;
     Ok(UseCall {
@@ -83,9 +91,12 @@ pub fn signed_call(
             revoked: [state.revoked, revoked].concat(),
             revocation_as_of: state.revocation_as_of,
             grant,
+            confirmed: None,
         },
         content: content.map(Into::into),
         register: None,
+        attempt,
+        taken_in: None,
     })
 }
 
@@ -123,7 +134,7 @@ pub async fn submit(
                     "secret.use".into(),
                     deadline
                         .saturating_since(endpoint.now())
-                        .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                        .min(endpoint.security_bounds().await?.longest_token(true)),
                 )
                 .await?;
             endpoint
@@ -171,6 +182,74 @@ pub async fn approved(
         }
     }
     Ok(ready)
+}
+
+/// Requests that a person was asked to approve and nobody claimed yet, by what they are for and
+/// their identity. A cancelled run and a restarted daemon leave them behind, and the same run finds
+/// the answer there.
+const ASKED: &str = "secret-approval-asked";
+
+fn asked_key(purpose: &[u8; 32], request: RequestId) -> [u8; 48] {
+    let mut key = [0; 48];
+    key[..32].copy_from_slice(purpose);
+    key[32..].copy_from_slice(request.as_bytes());
+    key
+}
+
+/// Keep `request` for whoever asks for the same `purpose` again before its deadline.
+pub async fn keep_asked(
+    endpoint: &Endpoint,
+    purpose: [u8; 32],
+    request: RequestId,
+    deadline: Timestamp,
+) -> Result<()> {
+    endpoint
+        .run(move |ctx| {
+            ctx.tx
+                .put(ASKED, &asked_key(&purpose, request), &(request, deadline))
+        })
+        .await
+}
+
+/// `request` is about to be claimed: it serves this once.
+pub async fn forget_asked(
+    endpoint: &Endpoint,
+    purpose: [u8; 32],
+    request: RequestId,
+) -> Result<()> {
+    endpoint
+        .run(move |ctx| ctx.tx.delete(ASKED, &asked_key(&purpose, request)))
+        .await
+}
+
+/// The requests kept for `purpose`. Those past their deadline go, whatever they were for.
+pub async fn asked(endpoint: &Endpoint, purpose: [u8; 32]) -> Result<Vec<(RequestId, Timestamp)>> {
+    endpoint
+        .run(move |ctx| {
+            let now = ctx.now;
+            let mut kept = Vec::new();
+            for (key, (request, deadline)) in ctx.tx.scan::<(RequestId, Timestamp)>(ASKED, &[])? {
+                if deadline <= now {
+                    ctx.tx.delete(ASKED, &key)?;
+                } else if key.starts_with(&purpose) {
+                    kept.push((request, deadline));
+                }
+            }
+            Ok(kept)
+        })
+        .await
+}
+
+/// Whether every use in `space` needs an approval of its own (§6.9), and with it a request of its own.
+pub async fn asks_approval(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
+    endpoint
+        .run(move |ctx| {
+            Ok(crate::space::load(ctx.tx, space)?
+                .policy
+                .policy
+                .approvals_on_e3)
+        })
+        .await
 }
 
 /// Having lost contact with a running journal is never permission for a fresh call.
@@ -271,12 +350,24 @@ pub fn refusal(response: &crate::ExternalResponse) -> rtk_types::Outcome {
         .unwrap_or(rtk_types::Outcome::Failed)
 }
 
-/// Every adapter destination has the at-most-once contract (§10.2).
+/// An adapter alone declares no key that its destination keeps and no lookup, so its uses are at
+/// most once (§10.2).
 pub fn declaration() -> crate::ExternalDeclaration {
     crate::ExternalDeclaration {
         durable_external_keys: false,
         external_lookup: false,
         external_retention: DurationMs::ZERO,
+        duplicate_tolerant: false,
+    }
+}
+
+/// The custodian itself keeps a charged release under its key for as long as it keeps the secret
+/// (PRD §7.11 CI-4′), so the same call gets the same bytes.
+pub fn kept_declaration() -> crate::ExternalDeclaration {
+    crate::ExternalDeclaration {
+        durable_external_keys: true,
+        external_lookup: true,
+        external_retention: DurationMs::from_millis(u64::MAX),
         duplicate_tolerant: false,
     }
 }
@@ -330,4 +421,66 @@ pub fn preflight(answer: rtk_custodian::protocol::GateAnswer) -> Result<Prefligh
         GateAnswer::Refused(outcome) => Err(outcome.into()),
         _ => Err(rtk_types::Outcome::Malformed.into()),
     }
+}
+
+/// Record a use refused before submission. The cell signs no parameters, token
+/// or journal claim and this call can only add a refusal to the use ledger.
+pub async fn record_denial(
+    endpoint: &Endpoint,
+    gate: &impl super::Gate,
+    (space, handle): (SpaceId, rtk_types::SecretHandleId),
+    name: &str,
+    request_id: RequestId,
+    on_behalf_of: Option<PrincipalId>,
+) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    use rtk_types::Outcome;
+
+    let principal = endpoint.identity().await?.certificate.statement.principal;
+    let key = SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Session);
+    let nonce = endpoint.run(|ctx| Ok(ctx.random::<32>())).await?;
+    let answer = gate
+        .ask(GateCall::RegisterCell {
+            kind: rtk_custodian::CellKind::Execution,
+            principal,
+            key: key.verifying_key(),
+            valid_until: endpoint.now().saturating_add(CELL_LIFETIME),
+            need_bits: 0,
+        })
+        .await?;
+    let GateAnswer::Cell { cell, attestation } = answer else {
+        return Err(match answer {
+            GateAnswer::Refused(outcome) => outcome,
+            _ => Outcome::Malformed,
+        }
+        .into());
+    };
+    let request = UseRequest {
+        handle,
+        use_name: name.to_owned(),
+        parameters: Vec::new(),
+        space,
+        request_id,
+        effect: rtk_proto::UseEffect::Internal,
+        clause: name.to_owned(),
+        nonce,
+        cell_key: key.verifying_key(),
+        attestation,
+        on_behalf_of,
+    };
+    let result = async {
+        let passport = Signed::sign(request, &key).map_err(domain)?;
+        gate.ask(GateCall::RecordDenial(Box::new(passport))).await
+    }
+    .await;
+    let _ = gate.ask(GateCall::DestroyCell { cell }).await;
+    let entries = match result? {
+        GateAnswer::Ledger(entries) => entries,
+        GateAnswer::Refused(outcome) => return Err(outcome.into()),
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    let [entry] = entries.as_slice() else {
+        return Err(Outcome::Malformed.into());
+    };
+    super::queue_ledger(endpoint, space, entry).await.map(drop)
 }

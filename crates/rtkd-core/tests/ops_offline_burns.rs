@@ -75,6 +75,7 @@ impl Away {
         let set = api::completed(
             owner
                 .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    existing_messages: None,
                     space,
                     if_generation: generation(0).await,
                     retention: RetentionClass::new(DurationMs::ZERO, ceiling).unwrap(),
@@ -374,6 +375,7 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
         .unwrap()
         .policy_generation;
     let mut envelope = EnvelopeRequest {
+        existing_messages: None,
         space,
         if_generation: generation,
         retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap(),
@@ -1232,7 +1234,7 @@ async fn nobody_burns_a_request_to_leave_or_a_certificate() {
 async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
     let mut away = Away::of_three().await;
     let (owner, template) = (&away.f.members[0], rtk_policy::SpaceTemplate::Team);
-    let template = owner.release_template(template).unwrap();
+    let template = rtk_policy::TemplateDocument::builtin(template);
     let mut policy = template.policy.clone();
     policy.andon_pre_wired = true;
     let ceiling = DurationMs::from_secs(20);
@@ -1302,6 +1304,96 @@ async fn a_lowered_ceiling_ends_controls_that_name_none() {
     for message in [before, after] {
         away.dropped(message).await;
     }
+    owner.close().await;
+    away.f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn existing_messages_take_a_time_trigger_only_after_an_explicit_confirmation() {
+    let away = Away::new().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let space = away.f.space;
+    let message = away.send(away.compose("already here").await).await;
+    away.reads(1, message).await;
+    let mut edit = EnvelopeRequest {
+        existing_messages: None,
+        space,
+        if_generation: away
+            .endpoint(0)
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap(),
+        allowed_triggers: vec![BurnTriggerKind::AfterDuration],
+        default_burn: Some(BurnTrigger::AfterDuration {
+            after: DurationMs::from_secs(1),
+        }),
+        compact_tombstones: false,
+        force_mls_update: true,
+        reporting: true,
+        auditor: None,
+    };
+    let first = api::completed(owner.call::<ops::SpacePolicySetEnvelope>(&edit).await);
+    edit.if_generation = first.generation;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    away.reads(1, message).await;
+    let mut json = serde_json::to_value(&edit).unwrap();
+    json["existing_messages"] = "preview".into();
+    let preview = owner
+        .call::<ops::SpacePolicySetEnvelope>(&serde_json::from_value(json.clone()).unwrap())
+        .await;
+    assert!(format!("{:?}", preview.reply).contains("cannot be undone"));
+    away.reads(1, message).await;
+    json["existing_messages"] = "confirm-irreversible".into();
+    let changed = api::completed(
+        owner
+            .call::<ops::SpacePolicySetEnvelope>(&serde_json::from_value(json).unwrap())
+            .await,
+    );
+    away.burned(message).await;
+    until(async || away.status(1, message).await == Some(HistoryStatus::Burned)).await;
+    for member in 0..2 {
+        let info = away.endpoint(member).space_info(space).await.unwrap();
+        assert_eq!(info.policy_generation, changed.generation);
+        assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+        assert!(
+            !away
+                .endpoint(member)
+                .message_tombstones(message)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    owner.close().await;
+    away.f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_member_sees_each_retention_change_and_the_current_agreement() {
+    let away = Away::new().await;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let space = away.f.space;
+    away.ceiling(&owner, 3600, 0..2).await;
+    away.ceiling(&owner, 7200, 0..2).await;
+    let view = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let view = serde_json::to_value(view).unwrap();
+    assert_eq!(
+        view["retention"],
+        serde_json::to_value(
+            RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(2))).unwrap()
+        )
+        .unwrap()
+    );
+    assert!(view.get("auditor").unwrap().is_null());
+    assert_eq!(view["default_burn"], serde_json::json!([]));
+    let changes = view["retention_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(changes[0].as_str().unwrap().contains("3600000"));
+    assert!(changes[1].as_str().unwrap().contains("7200000"));
+    member.close().await;
     owner.close().await;
     away.f.close().await;
 }

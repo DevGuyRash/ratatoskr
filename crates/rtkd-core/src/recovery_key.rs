@@ -49,18 +49,22 @@ struct SealedCode {
     sealed: String,
 }
 
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     data_encoding::BASE64.encode(bytes)
 }
 
-fn random<const N: usize>() -> [u8; N] {
+pub(crate) fn random<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
     bytes
 }
 
 /// What libfido2's `program` prints on `input`. It asks for the PIN on the terminal itself.
-fn ask(program: &str, arguments: &[&str], input: &[String]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn ask(
+    program: &str,
+    arguments: &[&str],
+    input: &[String],
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::piped())
@@ -86,7 +90,7 @@ fn ask(program: &str, arguments: &[&str], input: &[String]) -> Result<Zeroizing<
 }
 
 /// The value in line `index` of what a program printed.
-fn value(said: &[u8], index: usize) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn value(said: &[u8], index: usize) -> Result<Zeroizing<Vec<u8>>> {
     said.split(|byte| *byte == b'\n')
         .nth(index)
         .map(<[u8]>::trim_ascii)
@@ -96,17 +100,22 @@ fn value(said: &[u8], index: usize) -> Result<Zeroizing<Vec<u8>>> {
         .ok_or_else(|| Error::refused(Outcome::CapabilityAbsent, NO_ANSWER))
 }
 
+/// The security keys that are plugged in.
+pub(crate) fn plugged() -> Result<Vec<String>> {
+    let said = ask("fido2-token", &["-L"], &[])?;
+    Ok(String::from_utf8_lossy(&said)
+        .lines()
+        .filter_map(|line| line.split_once(": vendor="))
+        .map(|(device, _)| device.to_owned())
+        .collect())
+}
+
 /// The key that is plugged in, or the one named `device`.
 fn key_device(device: Option<&str>) -> Result<String> {
     if let Some(device) = device {
         return Ok(device.to_owned());
     }
-    let said = ask("fido2-token", &["-L"], &[])?;
-    let said = String::from_utf8_lossy(&said);
-    let mut found = said
-        .lines()
-        .filter_map(|line| line.split_once(": vendor="))
-        .map(|(device, _)| device.to_owned());
+    let mut found = plugged()?.into_iter();
     match (found.next(), found.next()) {
         (Some(device), None) => Ok(device),
         (None, _) => Err(Error::refused(
@@ -176,7 +185,7 @@ pub async fn seal(principal: PrincipalId, kept: &Sealed) -> Result<()> {
         unrecoverable: [UnrecoverableAsset::Identity].into_iter().collect(),
     };
     input
-        .confirmed_by_human(tokio::time::Instant::now() + recovery::PERSON, |confirm| {
+        .confirmed_by_human(None, |confirm| {
             recovery::print(&serde_json::json!({
                 "rendered": format!(
                     "{} It opens the code only together with the file {}. Confirm that you understood this.",

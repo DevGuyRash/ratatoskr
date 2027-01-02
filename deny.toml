@@ -23,7 +23,6 @@ allow = [
     "ISC",
     "Zlib",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "CC0-1.0",
     "Unlicense",
     # 0BSD is public-domain-equivalent (the "public domain" class of §22.1).
@@ -34,6 +33,16 @@ confidence-threshold = 0.9
 # HPKE provider crates (§22.6 predicted "may be MPL-2.0"); Ratatoskr does not modify them,
 # and every artifact carries their license and source location (decision B1).
 exceptions = [
+    # §22.1 MIT without the attribution condition, via jsonschema in the SDK.
+    { allow = ["MIT-0"], crate = "borrow-or-share@0.2.4" },
+    # Unmodified SDK dependencies, with notices and source locations (§22.1).
+    { allow = ["MPL-2.0"], crate = "as_variant@1.3.0" },
+    { allow = ["MPL-2.0"], crate = "eyeball@0.8.8" },
+    { allow = ["MPL-2.0"], crate = "eyeball-im@0.9.1" },
+    { allow = ["MPL-2.0"], crate = "imbl@7.1.0" },
+    { allow = ["MPL-2.0"], crate = "imbl-sized-chunks@0.2.0" },
+    { allow = ["MPL-2.0"], crate = "readlock@0.1.11" },
+
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
@@ -82,23 +91,24 @@ deny = [
     { crate = "curve25519-dalek:>=5.0.0-0, <5.1.0", reason = "affected by RUSTSEC-2026-0620; 5.0.0 on stable compilers too" },
 ]
 skip = [
+    { crate = "itertools@0.15.0", reason = "Matrix SDK requires 0.15, prost-derive uses 0.14" },
+    { crate = "toml@1.1.6", reason = "Ruma macros require toml 1, workspace uses 0.9" },
+    { crate = "toml_datetime@1.1.2", reason = "follows toml 1 under Ruma macros; the workspace and ohttp use toml 0.9 with toml_datetime 0.7" },
     # The reviewed broker Raft implementation and the adopted OpenPGP stack require
     # incompatible derive-helper majors; skip only the exact older pair.
     { crate = "derive_more@1.0.0", reason = "openraft 0.9.25 requires derive_more 1.0; pgp 0.23 requires derive_more 2" },
     { crate = "derive_more-impl@1.0.0", reason = "proc-macro companion pinned exactly by derive_more 1.0 under openraft 0.9.25; pgp 0.23 requires derive_more 2" },
-    # rtkd-core's reviewed mDNS dependency fixes older socket and Windows API generations.
-    { crate = "socket2@0.5.10", reason = "mdns-sd 0.13 requires socket2 0.5; tokio and hyper-util require socket2 0.6" },
-    { crate = "windows-sys@0.52.0", reason = "socket2 0.5 under mdns-sd 0.13 requires windows-sys 0.52; tokio and socket2 0.6 use windows-sys 0.61" },
-    { crate = "windows-sys@0.59.0", reason = "if-addrs 0.13 under mdns-sd 0.13 requires windows-sys 0.59; tokio and socket2 0.6 use windows-sys 0.61" },
     { crate = "rustc-hash@1.1.0", reason = "age 0.11.5 requires i18n-embed and fluent-bundle 0.15 with rustc-hash 1 beside the workspace's rustc-hash 2" },
     { crate = "toml@0.5.11", reason = "build-time only: age 0.11.5 requires i18n-embed's find-crate 0.6 with toml 0.5 beside the workspace's toml 0.9" },
     # The adopted native SSH transport fixes a newer key-format/crypto generation.
     { crate = "ed25519@2.2.3", reason = "rtk-crypto ed25519-dalek 2 requires ed25519 2; russh ssh-key 0.7 uses ed25519-dalek 3" },
     { crate = "ed25519-dalek@2.2.0", reason = "rtk-crypto fixes ed25519-dalek 2; russh 0.66 ssh-key 0.7 requires ed25519-dalek 3" },
-    { crate = "nix@0.30.1", reason = "rtk-ipc peer credential APIs use nix 0.30; russh 0.66 requires nix 0.31" },
     { crate = "pbkdf2@0.12.2", reason = "age 0.11 scrypt requires pbkdf2 0.12; custodian SCRAM and ssh-key 0.7 require pbkdf2 0.13" },
     { crate = "pem-rfc7468@0.7.0", reason = "der 0.7 and ssh-key 0.6 require pem-rfc7468 0.7; ssh-key 0.7 requires 1.0" },
     { crate = "ssh-cipher@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-cipher 0.2; russh ssh-key 0.7 requires 0.4-rc" },
+    { crate = "block-padding@0.3.3", reason = "ssh-key 0.6 encryption uses cipher 0.4 with inout 0.1 and block-padding 0.3. The newer cipher family uses block-padding 0.4." },
+    { crate = "blowfish@0.9.1", reason = "bcrypt-pbkdf 0.10 under ssh-key 0.6 requires blowfish 0.9; pgp requires 0.10" },
+    { crate = "cbc@0.1.2", reason = "ssh-cipher 0.2 under ssh-key 0.6 requires cbc 0.1; the newer cipher generation requires 0.2" },
     { crate = "ssh-encoding@0.2.0", reason = "rtk-crypto ssh-key 0.6 requires ssh-encoding 0.2; russh 0.66 and ssh-key 0.7 require 0.4-rc" },
     { crate = "ssh-key@0.6.7", reason = "rtk-crypto controller signature verification requires ssh-key 0.6; russh 0.66 requires 0.7.0-rc.13" },
     # str0m 0.24's dimpl 0.7 and sctp-proto 0.10 fix rand 0.9; the MLS provider
@@ -118,20 +128,18 @@ skip = [
     # rand_core 0.6). The newer one: hkdf 0.13, hmac 0.13 and sha2 0.11 (digest 0.11), hpke-rs-crypto and
     # hpke-rs-rust-crypto 0.7 (the MLS provider's HPKE, on rand 0.10), and postgres-protocol's md-5 0.11.
     # The older version of each pair is skipped, so a third version still fails.
-    { crate = "argon2@0.5.3", reason = "argon2 0.5.3 required by rtk-crypto; argon2 0.6.0 required by pgp" },
-    { crate = "blake2@0.10.6", reason = "argon2 0.5 requires blake2 0.10 and pgp’s argon2 0.6 requires blake2 0.11" },
     { crate = "k256@0.13.4", reason = "k256 0.13.4 required by hpke-rs-rust-crypto; k256 0.14.0 required by pgp" },
-    { crate = "digest@0.10.7", reason = "digest 0.10.7 required by blake2, curve25519-dalek, ecdsa; digest 0.11.3 required by blake2, cmac, ct-merkle" },
+    { crate = "digest@0.10.7", reason = "digest 0.10.7 required by curve25519-dalek, ecdsa; digest 0.11.3 required by blake2, cmac, ct-merkle" },
     { crate = "block-buffer@0.10.4", reason = "follows digest 0.10 beside digest 0.11" },
     { crate = "crypto-common@0.1.7", reason = "follows digest 0.10 beside digest 0.11" },
     { crate = "const-oid@0.9.6", reason = "const-oid 0.9.6 required by cms, der, digest; const-oid 0.10.2 required by aes-kw, der, digest" },
-    { crate = "cpufeatures@0.2.17", reason = "argon2 0.5, chacha20 0.9, curve25519-dalek 4 and sha2 0.10 use cpufeatures 0.2; chacha20 0.10 and sha2 0.11 use 0.3" },
+    { crate = "cpufeatures@0.2.17", reason = "chacha20 0.9, curve25519-dalek 4 and sha2 0.10 use cpufeatures 0.2; chacha20 0.10 and sha2 0.11 use 0.3" },
     { crate = "hkdf@0.12.4", reason = "hkdf 0.12.4 required by age-core, elliptic-curve, opaque-ke; hkdf 0.13.0 required by elliptic-curve, hpke, hpke-rs-rust-crypto" },
     { crate = "hmac@0.12.1", reason = "hmac 0.12.1 required by age, hkdf, opaque-ke; hmac 0.13.0 required by hkdf, openmls_rust_crypto, pbkdf2" },
-    { crate = "sha2@0.10.9", reason = "sha2 0.10.9 required by age, age-core, cranelift-codegen; sha2 0.11.0 required by bp256, bp384, dsa" },
+    { crate = "sha2@0.10.9", reason = "sha2 0.10.9 required by age, age-core, cranelift-codegen; sha2 0.11.3 required by bp256, bp384, dsa" },
     { crate = "ecdsa@0.16.9", reason = "ecdsa 0.16.9 required by p256, p384; ecdsa 0.17.1 required by bp256, bp384, k256" },
     { crate = "rfc6979@0.4.0", reason = "ecdsa 0.16 requires rfc6979 0.4 alongside ecdsa 0.17's 0.6." },
-    { crate = "rand@0.8.8", reason = "rand 0.8.8 required by age, age-core, opaque-ke; rand 0.9.5 required by dimpl, proptest, rust_decimal; rand 0.10.3 required by biscuit-auth, core-models, hickory-net" },
+    { crate = "rand@0.8.8", reason = "rand 0.8.8 required by age, age-core, opaque-ke; rand 0.9.5 required by dimpl, proptest, rust_decimal; rand 0.10.4 required by biscuit-auth, core-models, hickory-net" },
     { crate = "rand_core@0.6.4", reason = "rtk-crypto's generator interface is rand_core 0.6 as ed25519-dalek 2, x25519-dalek 2 and opaque-ke 3 fix it; hpke-rs-rust-crypto 0.7 uses 0.10" },
     { crate = "rand_chacha@0.3.1", reason = "follows rand 0.8 and rand_core 0.6 beside rand 0.10" },
     { crate = "getrandom@0.2.17", reason = "rand_core 0.6 uses getrandom 0.2; rand 0.10 uses getrandom 0.4" },
@@ -142,7 +150,7 @@ skip = [
     # `ssh-key` 0.6, `hpke-rs-rust-crypto` 0.7 and `rtk-crypto` fix; `ohttp` itself takes aead 0.6, aes-gcm 0.11
     # and chacha20poly1305 0.11. The older version of each pair is skipped, so a third version still fails.
     { crate = "aead@0.5.2", reason = "aead 0.5.2 required by aes-gcm, ccm, chacha20poly1305; aead 0.6.1 required by aes-gcm, chacha20poly1305, eax" },
-    { crate = "aes@0.8.4", reason = "aes 0.8.4 required by aes-gcm, dimpl; aes 0.9.3 required by aes-gcm, aes-kw, pgp" },
+    { crate = "aes@0.8.4", reason = "aes 0.8.4 required by aes-gcm, dimpl; aes 0.9.4 required by aes-gcm, aes-kw, pgp" },
     { crate = "aes-gcm@0.10.3", reason = "aes-gcm 0.10.3 required by hpke-rs-rust-crypto, openmls_rust_crypto; aes-gcm 0.11.1 required by hpke, ohttp, pgp" },
     { crate = "base16ct@0.2.0", reason = "base16ct 0.2.0 required by elliptic-curve, sec1; base16ct 1.0.0 required by elliptic-curve, p521, pageant" },
     { crate = "chacha20poly1305@0.10.1", reason = "rtk-crypto and hpke-rs-rust-crypto 0.7 use chacha20poly1305 0.10; hpke 0.14 and ohttp use chacha20poly1305 0.11" },
@@ -155,6 +163,7 @@ skip = [
     { crate = "ff@0.13.1", reason = "elliptic-curve 0.13 and group 0.13 use ff 0.13; elliptic-curve 0.14 and group 0.14 use ff 0.14, as does vrf-rfc9381 0.0.7's curve25519-dalek 5 (under rtk-kt)" },
     { crate = "ghash@0.5.1", reason = "aes-gcm 0.10 uses ghash 0.5; aes-gcm 0.11 uses ghash 0.6" },
     { crate = "group@0.13.0", reason = "elliptic-curve 0.13 uses group 0.13; elliptic-curve 0.14 and vrf-rfc9381 0.0.7's curve25519-dalek 5 (under rtk-kt) use group 0.14" },
+    { crate = "hpke@0.14.1", reason = "ohttp 0.8 requires hpke 0.14; vodozemac 0.12 under the Matrix SDK requires hpke 0.15" },
     { crate = "inout@0.1.4", reason = "cipher 0.4 uses inout 0.1; cipher 0.5 and aead 0.6 use inout 0.2" },
     { crate = "p256@0.13.2", reason = "p256 0.13.2 required by hpke-rs-rust-crypto, openmls_rust_crypto, passkey-auth; p256 0.14.0 required by biscuit-auth, hpke, pgp" },
     { crate = "p384@0.13.1", reason = "p384 0.13.1 required by hpke-rs-rust-crypto, openmls_rust_crypto; p384 0.14.0 required by biscuit-auth, hpke, pgp" },
@@ -187,15 +196,19 @@ skip = [
     { crate = "wasmparser@0.228.0", reason = "wasmi 2 and rtk-wasm's matching admission validator require wasmparser 0.228; Wasmtime 51 requires 0.263" },
     # rtk-adapters' optional `pty` feature: portable-pty 0.9 and its WezTerm dependencies pin
     # these older majors. Only the older version of each pair is skipped.
-    { crate = "nix@0.28.0", reason = "portable-pty 0.9's cross-platform PTY implementation fixes nix 0.28, while Ratatoskr's local IPC and sandbox crates use nix 0.30" },
+    { crate = "nix@0.28.0", reason = "portable-pty 0.9's cross-platform PTY implementation fixes nix 0.28, while Ratatoskr's local IPC and sandbox crates use nix 0.31" },
     { crate = "bitflags@1.3.2", reason = "portable-pty 0.9 fixes bitflags 1, while the workspace's nix and storage graph uses bitflags 2" },
-    { crate = "cfg_aliases@0.1.1", reason = "portable-pty 0.9's nix 0.28 build script fixes cfg_aliases 0.1, while Ratatoskr's nix 0.30 uses cfg_aliases 0.2" },
+    { crate = "cfg_aliases@0.1.1", reason = "portable-pty 0.9's nix 0.28 build script fixes cfg_aliases 0.1, while Ratatoskr's nix 0.31 uses cfg_aliases 0.2" },
 ]
 # GPL-family, AGPL, SSPL, BSL and use-restricting licenses never enter the tree
 # (they are not in the allow list, so cargo-deny rejects them).
 
 [advisories]
 yanked = "deny"
+# `cargo xtask supply` passes these to `cargo audit bin` as well, which reads what each built program
+# lists. The two tools see different packages: `cargo deny` reports unmaintained packages only where
+# a workspace crate names them itself, and leaves out what no feature enables. So it says of 0173,
+# 0330, 0331 and 0374 that it did not encounter them.
 ignore = [
     { id = "RUSTSEC-2026-0374", reason = "Unmaintained basic-toml 0.1.10 is a build-time dependency of age 0.11.5 through its mandatory i18n-embed-fl and i18n-embed-impl macros and i18n-config 0.4.8. No patched basic-toml or newer i18n-config release exists. It parses dependency-owned localization configuration during compilation, not network input. Remove this maintenance-only exception when i18n-config replaces basic-toml; see docs/DEPENDENCIES.md." },
     { id = "RUSTSEC-2026-0173", reason = "Unmaintained proc-macro-error2 2.0.1 is a build-time dependency of age 0.11.5 through mandatory i18n-embed-fl 0.9.4 (even with age defaults disabled). No patched release exists and it is not linked into the shipped runtime. Remove this exception when age updates this path; see docs/DEPENDENCIES.md." },

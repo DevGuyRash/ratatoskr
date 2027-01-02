@@ -10,6 +10,8 @@
 
 #[cfg(any(unix, windows))]
 pub mod agent;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod agent_services;
 #[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(any(unix, windows))]
@@ -28,6 +30,7 @@ pub mod config;
 pub mod connection;
 #[cfg(any(unix, windows))]
 pub mod consent;
+mod contradictions;
 #[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(any(unix, windows))]
@@ -42,6 +45,8 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
 #[cfg(any(unix, windows))]
+mod external_signing;
+#[cfg(any(unix, windows))]
 pub mod first_device;
 pub mod forms;
 #[cfg(any(unix, windows))]
@@ -53,6 +58,7 @@ pub mod identity;
 mod identity_authority;
 #[cfg(any(unix, windows))]
 pub mod inbound_https;
+pub mod kept_small;
 pub mod lan;
 #[cfg(any(unix, windows))]
 pub mod link_duties;
@@ -73,12 +79,15 @@ pub mod org_root;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 pub mod outside;
+mod parent_ticket;
 #[cfg(any(unix, windows))]
 pub mod partners;
 #[cfg(all(unix, feature = "voice"))]
 mod phone;
 pub mod platform;
 pub mod process;
+#[cfg(any(unix, windows))]
+mod provider;
 #[cfg(any(
     all(any(unix, windows), feature = "notify"),
     all(any(unix, windows), feature = "egress-proxy")
@@ -113,14 +122,18 @@ pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
-#[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]
 pub(crate) mod secret_use;
 #[cfg(any(unix, windows))]
+pub mod security_key;
+#[cfg(any(unix, windows))]
 pub mod server;
 pub mod service;
+pub mod succession;
 pub mod supervisor;
+#[cfg(any(unix, windows))]
+mod templates;
 #[cfg(any(unix, windows))]
 pub mod user_service;
 #[cfg(all(any(unix, windows), feature = "notify"))]

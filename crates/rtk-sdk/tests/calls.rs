@@ -5,6 +5,8 @@ use common::{Member, WAIT, eventually, join_beside_a_change};
 #[path = "common/calls.rs"]
 mod fixture;
 use fixture::{Team, start_command};
+#[path = "common/world.rs"]
+mod world;
 use rtk_calls::{
     machine::{Bandwidth, CallId, SpeakingMode, StreamInstance},
     signaling::Sdp,
@@ -342,6 +344,26 @@ async fn moderation_and_explicit_speaking_policy_are_authorized_and_labelled() {
             .space_inventories(t.space)
             .await
             .unwrap()
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.to_string() == "LR-17")
+    );
+    let preview =
+        t.b.endpoint
+            .evaluate_preflight(
+                t.space,
+                rtk_policy::OperationRequest::new("send", rtk_codec::to_vec(&"hello").unwrap()),
+                rtk_explain::preflight::ActionKind::Send(
+                    rtk_wake::WakeRequest::new(rtk_types::WakeLevel::None, []).unwrap(),
+                ),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+    assert!(
+        preview
             .combinations
             .reductions
             .iter()
@@ -1685,6 +1707,7 @@ async fn a_recording_confirmed_on_a_device_not_everybody_knows_is_shown_to_every
         .await
         .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: t.a.principal,
         device: tablet.device,
         removed_at: t.pki.now(),
@@ -1822,6 +1845,57 @@ fn call_policy_control_has_a_pinned_canonical_layout() {
     assert_eq!(rtk_codec::to_vec(&decoded).unwrap(), bytes);
 }
 
+#[tokio::test]
+async fn a_speaker_goes_quiet_while_a_mute_is_missing() {
+    use rtk_sdk::calls::CallStanding;
+    let t = Team::new().await;
+    let announcement = t.start().await;
+    t.rights(t.b.principal, false, true).await;
+    t.command(&t.b, &t.bc, t.join_command(&t.b, announcement).await)
+        .await;
+    let standing = async || t.b.endpoint.call_standing(announcement).await.unwrap();
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.gate_b.hold();
+    let mute = |muted| CallCommand::Mute {
+        announcement,
+        device: t.b.device,
+        muted,
+    };
+    let sent =
+        t.a.endpoint
+            .call_command(t.space, t.thread, mute(true))
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(sent, WAIT).await.unwrap();
+    let cursor = t.b.endpoint.space_info(t.space).await.unwrap().cursor;
+    for mut item in t._broker.log(t.space).await {
+        if item.annotation.statement.seq > cursor {
+            if item.annotation.statement.seq == seq {
+                item.mls.clear();
+            }
+            t.b.endpoint.process_delivery(item).await.unwrap();
+        }
+    }
+    assert_eq!(
+        standing().await,
+        CallStanding::Listening {
+            outcome: Outcome::PolicyInputStale,
+            proposal: None
+        }
+    );
+    let media = t.b.endpoint.prepare_call_media(announcement).await;
+    assert_eq!(media.err().unwrap().outcome(), Outcome::PolicyInputStale);
+    t.gate_b.release();
+    t.b.endpoint.request_state_confirmations().await.unwrap();
+    eventually(&t.b.endpoint, || async {
+        standing().await == CallStanding::Muted
+    })
+    .await;
+    t.command(&t.a, &t.ac, mute(false)).await;
+    assert_eq!(standing().await, CallStanding::Speaking);
+    t.close().await;
+}
+
 /// An administrator mutes B. B does not unmute itself, and comes back muted when it leaves and joins
 /// again, until the administrator lets it speak. A mute of its own B lifts itself.
 #[tokio::test]
@@ -1933,6 +2007,7 @@ async fn a_start_given_up_on_rings_nowhere_later() {
     let start = start.await.unwrap();
     assert!(t.b.endpoint.withdraw_call_start(start).await.unwrap());
     assert!(!t.b.endpoint.withdraw_call_start(start).await.unwrap());
+    t.b.reopen(&t.pki).await;
     let back = BrokerClient::start(t.b.endpoint.clone(), t._broker.connector());
     t.bc = std::sync::Arc::new(back);
     let said = t.b.endpoint.send_text(space, thread, "hello".into()).await;
@@ -1958,7 +2033,22 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
     else {
         unreachable!()
     };
-    *forwarded_by = Some(operator.clone());
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let settings = rtk_calls::service::Settings {
+        operator: operator.clone(),
+        address: "127.0.0.1".parse().unwrap(),
+        bind: "127.0.0.1".parse().unwrap(),
+        port: 41001,
+        media_ports: None,
+    };
+    rtk_calls::service::init(dir.path(), &settings).unwrap();
+    let grant = rtk_calls::service::grant(dir.path(), "owner").unwrap();
+    *forwarded_by = Some(Box::new(
+        rtk_calls::service::Access::parse(&grant)
+            .unwrap()
+            .logging()
+            .clone(),
+    ));
     let nonce = *id;
     let endpoint = &t.a.endpoint;
     let db = rusqlite::Connection::open(&t.a.db).unwrap();
@@ -1994,6 +2084,9 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
         .unwrap();
     let before = endpoint.disclosures(t.space, None, 10).await.unwrap();
     assert_eq!(before.len(), 1);
+    assert!(t._broker.evidence_entries(t.space).await.iter().any(|entry| {
+        matches!(rtk_proto::EvidenceEvent::from_body(entry.body()), Ok(rtk_proto::EvidenceEvent::Attempt(event)) if event.disclosure() == Some(&before[0].intent))
+    }));
     assert_eq!(
         before[0].intent.statement.path,
         rtk_proto::DisclosurePath::CallForwarding(nonce.0)
@@ -2013,4 +2106,187 @@ async fn external_forwarding_requires_a_durable_disclosure_before_connection() {
     })
     .await;
     t.close().await;
+}
+
+/// Reopening the database loses the process that owned the forwarder.
+/// Neither an unsent start nor one whose export has an unknown outcome
+/// may be sent by the new process. Only the former may be unlinked.
+#[tokio::test]
+async fn reopening_an_endpoint_never_redials_a_lost_forwarder() {
+    use rtk_sdk::OutboxStatus;
+    use rtk_types::WakeLevel;
+    use std::sync::Arc;
+
+    for exported in [false, true] {
+        let mut t = Team::new().await;
+        t.rights(t.b.principal, true, true).await;
+        let away = std::mem::replace(&mut t.bc, t.ac.clone());
+        let Ok(away) = Arc::try_unwrap(away) else {
+            panic!("client still shared")
+        };
+        away.close().await;
+        let before = t.sequenced_by(t.b.device).await.len();
+        let id =
+            t.b.endpoint
+                .call_start(
+                    t.space,
+                    t.thread,
+                    start_command(),
+                    WakeLevel::Normal,
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        if exported {
+            assert!(
+                t.b.endpoint
+                    .outbox_batch(128)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(at, _)| *at == id)
+            );
+        }
+        // No clean shutdown, cancellation or flush before reopening.
+        t.b.reopen(&t.pki).await;
+        let expected = if exported {
+            Outcome::OutcomeUnknown { reason: None }
+        } else {
+            Outcome::TimedOut
+        };
+        assert_eq!(
+            t.b.endpoint.outbox_status(id).await.unwrap(),
+            OutboxStatus::Failed(expected.clone())
+        );
+        assert!(
+            !t.b.endpoint
+                .outbox_batch(128)
+                .await
+                .unwrap()
+                .iter()
+                .any(|(at, _)| *at == id)
+        );
+        t.bc = Arc::new(BrokerClient::start(
+            t.b.endpoint.clone(),
+            t._broker.connector(),
+        ));
+        t.bc.connected(WAIT).await.unwrap();
+        assert_eq!(
+            t.bc.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
+            expected
+        );
+        if !exported {
+            let next =
+                t.b.endpoint
+                    .send_text(t.space, t.thread, "still connected".into())
+                    .await
+                    .unwrap();
+            t.bc.wait_accepted(next, WAIT).await.unwrap();
+        }
+        t.settled().await;
+        assert_eq!(
+            t.sequenced_by(t.b.device).await.len(),
+            before + usize::from(!exported)
+        );
+        assert!(t.a.endpoint.call_sessions().await.unwrap().is_empty());
+        t.close().await;
+    }
+}
+
+/// §6.14, §4.1. Two people whose devices have one number are two participants of a call. With one
+/// place in it they would send under the same keys, and the end of one would be the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_people_with_one_device_number_are_two_participants() {
+    let mut world = world::world().await;
+    let alice = world.alice.endpoint.clone();
+    let space = alice
+        .create_named_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            rtk_sdk::SpaceKind::Group,
+            fixture::calls_space("calls"),
+        )
+        .await
+        .unwrap();
+    alice.publish_space(&world.client, space).await.unwrap();
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    world.pki.same_number = Some([65; 16]);
+    let (first, first_client) = world::second_member(&world, space, 15_640).await;
+    let (second, second_client) = world::second_member(&world, space, 15_641).await;
+    assert_eq!(first.device, second.device);
+    let all_read = async |seq| {
+        for member in [&world.alice, &first, &second] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+    };
+    for member in [&world.alice, &first, &second] {
+        let held = alice.authority_view(space, member.principal).await.unwrap();
+        let mut rights = held.rights;
+        for right in ["call:start", "call:join"] {
+            rights.insert(rtk_policy::Right::new(right).unwrap());
+        }
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights),
+            ..Default::default()
+        };
+        let given = alice.publish_authority(space, member.principal, rules);
+        let given = world.client.wait_accepted(given.await.unwrap(), WAIT).await;
+        all_read(given.unwrap()).await;
+    }
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let started = alice.call_command(space, thread, start_command()).await;
+    let started = started.unwrap();
+    let seq = world.client.wait_accepted(started, WAIT).await.unwrap();
+    all_read(seq).await;
+    let call = alice.sent_ref(started).await.unwrap();
+
+    for (member, client) in [(&first, &first_client), (&second, &second_client)] {
+        let join = fixture::join_command(member, call).await;
+        let joined = member.endpoint.call_command(space, thread, join).await;
+        let seq = client.wait_accepted(joined.unwrap(), WAIT).await.unwrap();
+        all_read(seq).await;
+    }
+    let places = [
+        first.device,
+        rtk_proto::qualified_device(second.principal, second.device),
+    ];
+    for member in [&world.alice, &first, &second] {
+        let seen = member.endpoint.call_session(call).await.unwrap();
+        let participants: Vec<_> = seen.call.participants().keys().copied().collect();
+        let mut expected = places.to_vec();
+        expected.sort();
+        assert_eq!(participants, expected);
+    }
+    for (member, client, place) in [
+        (&first, &first_client, places[0]),
+        (&second, &second_client, places[1]),
+    ] {
+        let seen = member.endpoint.call_session(call).await.unwrap();
+        assert_eq!(seen.own_place(), Some(place));
+        assert!(!seen.is_own(if place == places[0] {
+            places[1]
+        } else {
+            places[0]
+        }));
+        let keys = member.endpoint.prepare_call_media(call).await.unwrap();
+        assert_eq!(keys.context().own_device, place);
+        assert_eq!(keys.context().members.len(), 3);
+        // The one who leaves is gone from it, and the other goes on.
+        if place == places[0] {
+            let leave = CallCommand::Leave { announcement: call };
+            let left = member.endpoint.call_command(space, thread, leave).await;
+            let seq = client.wait_accepted(left.unwrap(), WAIT).await.unwrap();
+            all_read(seq).await;
+            let seen = alice.call_session(call).await.unwrap();
+            let still: Vec<_> = seen.call.participants().keys().copied().collect();
+            assert_eq!(still, [places[1]]);
+        }
+    }
+    for client in [first_client, second_client] {
+        client.stop().await.unwrap();
+    }
+    world::shutdown(world).await;
 }

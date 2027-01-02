@@ -39,6 +39,7 @@ pub enum ContradictionKind {
     BrokerSequence,
     EpochAuthenticator,
     SenderCheckpoint,
+    BurnFeed,
     KtInconsistency,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -225,6 +226,12 @@ pub fn compare_views(
     };
     let kind = if a.epoch == b.epoch && a.epoch_authenticator != b.epoch_authenticator {
         Some(ContradictionKind::EpochAuthenticator)
+    } else if a
+        .burns
+        .zip(b.burns)
+        .is_some_and(|(left, right)| left.position == right.position && left.hash != right.hash)
+    {
+        Some(ContradictionKind::BurnFeed)
     } else if a.position == b.position && chains(a) != chains(b) {
         Some(ContradictionKind::SenderCheckpoint)
     } else {
@@ -311,6 +318,17 @@ pub fn gate_send(
 /// succession driver. This plan never attributes an MLS or KT divergence to a broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForkResponse {
+    /// A single custodian signed two debits for one ordinal (§7.7).
+    CustodianRevoked {
+        creator: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+        custodian: rtk_crypto::X25519Public,
+    },
+    /// Winning reservations overlap without a broker-signed fork proof.
+    ConflictingReservations {
+        creator: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+    },
     /// Reinitialize without this principal; the driver must agree on a checkpoint no later
     /// than this pre-fork limit before carrying state forward (E-7.7-9/11).
     MemberReinitialize {
@@ -375,7 +393,7 @@ pub fn respond_to_fork(
         || confirmation.class != proposal.class
         || confirmation.decision != CeremonyDecision::Confirm
         || confirmation.device != owner.device
-        || confirmation.channel == CeremonyChannel::SharedShell
+        || confirmation.channel != CeremonyChannel::SeparateDevice
         || confirmation.confirmed_at < proposal.created_at
         || confirmation.confirmed_at >= proposal.expiry
         || confirmation.confirmed_at > now

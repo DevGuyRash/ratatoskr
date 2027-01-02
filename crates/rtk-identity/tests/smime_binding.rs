@@ -119,7 +119,7 @@ impl Holder {
 }
 
 #[test]
-fn an_smime_key_is_bound_to_sign_mail_and_nothing_else() {
+fn an_smime_key_is_bound_to_mail_and_nothing_else() {
     let holder = Holder::new();
     let mail = MailKey::new("member@example.test");
     let key = KeyMaterial::X509 { spki: mail.spki() };
@@ -129,9 +129,14 @@ fn an_smime_key_is_bound_to_sign_mail_and_nothing_else() {
         .unwrap();
     assert_eq!(binding.key(), &key);
     assert_eq!(binding.role(), BindingRole::MailSigning);
+    // Mail is encrypted to it as well, under a binding of its own.
+    let read = holder
+        .bind(&mail, &key, BindingRole::MailEncryption, soon)
+        .unwrap();
+    assert_eq!(read.role(), BindingRole::MailEncryption);
     for role in [
         BindingRole::Controller,
-        BindingRole::MailEncryption,
+        BindingRole::IdentityAttestation,
         BindingRole::RecoverySigner,
     ] {
         assert!(holder.bind(&mail, &key, role, soon).is_err(), "{role:?}");
@@ -144,6 +149,15 @@ fn an_smime_key_is_bound_to_sign_mail_and_nothing_else() {
             .unwrap_err(),
         IdentityError::SignatureInvalid
     );
+    // A separate certificate can hold the reading role for this same principal.
+    let encryption = KeyMaterial::X509 { spki: other.spki() };
+    let separate = holder
+        .bind(&other, &encryption, BindingRole::MailEncryption, soon)
+        .unwrap();
+    assert_eq!(separate.key(), &encryption);
+    assert_ne!(binding.key(), separate.key());
+    assert_eq!(binding.role(), BindingRole::MailSigning);
+    assert_eq!(separate.role(), BindingRole::MailEncryption);
     // The certificate lasts 20 days, and the binding no longer than that.
     assert_eq!(
         holder

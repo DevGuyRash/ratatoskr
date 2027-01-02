@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_policy::{CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, Right};
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, ThreadId, Timestamp};
@@ -69,6 +70,22 @@ impl Issuer {
 
 fn own(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Own>> {
     ctx.tx.get(OWN, space.as_bytes())
+}
+
+/// Open a request credential at every boundary, including passive projection.
+/// Only a signed session presentation can replace the authenticated device key.
+pub(crate) fn request_token(
+    capability: &rtk_proto::CapabilityRef,
+    device: DeviceId,
+) -> Result<(Option<VerifyingKey>, CapabilityToken)> {
+    let (holder, bytes) = match capability
+        .presentation(device)
+        .map_err(|_| Outcome::PolicyDenied)?
+    {
+        Some((key, token)) => (Some(key), token.0),
+        None => (None, capability.0.clone()),
+    };
+    Ok((holder, CapabilityToken::from_bytes(bytes)?))
 }
 
 /// Which key the space's members know `token` verifies under: the space's root or a key a member
@@ -194,6 +211,7 @@ pub(crate) fn mint(
             (own_issuer(ctx, record)?, issuer_name(ctx.inner.device))
         }
     };
+    require_lifetime(ctx, &what.rights, ctx.now, what.expires)?;
     let mut claims = CapabilityClaims::new(
         name,
         audience,
@@ -209,6 +227,38 @@ pub(crate) fn mint(
     claims.authority_generation = record.policy.authority_generation();
     let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
     Ok((token, issuer.root()?))
+}
+
+/// Refuse a token that lives longer than this deployment lets one with its rights live (§3.9),
+/// whoever issued it: a revocation reaches its holder that much later.
+pub(crate) fn require_lifetime(
+    ctx: &Ctx<'_>,
+    rights: &BTreeSet<Right>,
+    issued: Timestamp,
+    expires: Timestamp,
+) -> Result<()> {
+    let sensitive = rtk_policy::sensitive_lifetime(&ctx.inner.registry, rights);
+    let limit = ctx.bounds()?.longest_token(sensitive);
+    let lifetime = expires.saturating_since(issued);
+    if lifetime > limit {
+        note!(
+            Refused,
+            Step::Policy,
+            "a capability lives longer than this deployment allows",
+            lifetime,
+            limit,
+            sensitive
+        );
+        return Err(Outcome::BoundViolated {
+            parameter: if sensitive {
+                rtk_types::Param::CapabilityTokenLifetimeSensitive
+            } else {
+                rtk_types::Param::CapabilityTokenLifetime
+            },
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// The scopes of a token for `space`, narrowed to the named threads where there are any.
@@ -241,14 +291,16 @@ fn open(ctx: &Ctx<'_>, space: SpaceId, sealed: &SealedLocal) -> Result<Capabilit
 fn own_issuer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<CapabilityIssuer> {
     let space = record.space;
     let held = own(ctx, space)?;
-    let sequenced = record.policy.issuers.get(&ctx.inner.device);
+    let me = (ctx.principal()?, ctx.inner.device);
+    let sequenced = record.policy.issuer(me.0, me.1).map(|(_, signed)| signed);
     if let Some(held) = held {
         // A stay in the space that ended took the certificate with it, and somebody may have
         // certified the key as its own since: a certificate the members refused, or would refuse,
         // is given up for a new key.
         let root = held.certificate.statement.root;
         let taken = record.policy.issuers.values().any(|other| {
-            other.statement.device != ctx.inner.device && other.statement.root == root
+            (other.statement.principal, other.statement.device) != me
+                && other.statement.root == root
         });
         let certifying = certifying(ctx, space)?;
         let current = match sequenced {
@@ -330,8 +382,16 @@ fn certified_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 /// Where this device accepted the certificate of the key `device` issues under in `space`.
-pub(crate) fn certified_at(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
-    tx.get(CERTIFIED, &certified_key(space, device))
+pub(crate) fn certified_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+    (principal, device): (PrincipalId, DeviceId),
+) -> Result<Option<Seq>> {
+    match policy.issuer(principal, device) {
+        Some((place, _)) => tx.get(CERTIFIED, &certified_key(space, place)),
+        None => Ok(None),
+    }
 }
 /// This device was handed the certificates in `record` with the state at `commit`.
 pub(crate) fn handed(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
@@ -358,8 +418,8 @@ pub(crate) fn receive(
         return Err(Outcome::PolicyDenied.into());
     }
     let mut record = crate::space::load(ctx.tx, space)?;
-    match record.policy.issuers.get(&device) {
-        Some(held) if *held == signed => return Ok(()),
+    match record.policy.issuer(principal, device) {
+        Some((_, held)) if *held == signed => return Ok(()),
         Some(_) => return Err(Outcome::CasConflict.into()),
         None => {}
     }
@@ -374,7 +434,13 @@ pub(crate) fn receive(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    record.policy.issuers.insert(device, signed);
-    ctx.tx.put(CERTIFIED, &certified_key(space, device), &seq)?;
+    // Somebody else can have certified a key under this device number.
+    let place = if record.policy.issuers.contains_key(&device) {
+        rtk_proto::qualified_device(principal, device)
+    } else {
+        device
+    };
+    record.policy.issuers.insert(place, signed);
+    ctx.tx.put(CERTIFIED, &certified_key(space, place), &seq)?;
     crate::space::store(ctx.tx, &record)
 }

@@ -45,7 +45,11 @@ pub struct BurnFeedRecord {
     pub head: JournalHead,
     pub prev_hash: rtk_proto::EntryHash,
     pub notice: Option<rtk_proto::BurnNotice>,
+    /// What shows that the burn was authorized. None once its tombstone was reduced.
     pub proof: Option<(Signed<rtk_proto::Tombstone>, rtk_proto::SignedAnnotation)>,
+    /// The tombstones of a range were reduced here, on the word of every device of the space (§8.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<Box<(rtk_proto::Compaction, Vec<rtk_proto::CompactSigner>)>>,
 }
 impl Statement for BurnFeedRecord {
     fn statement_class(&self) -> StatementClass {
@@ -100,6 +104,9 @@ pub struct BurnFeed {
     needs_sync: bool,
     burned: BTreeMap<MessageRef, rtk_proto::BurnNotice>,
     latest_burn: Option<Timestamp>,
+    /// One prefix per deletion, regardless of the number of other authority events.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    prefixes: BTreeMap<u64, [u8; 32]>,
 }
 impl BurnFeed {
     pub fn new(space: SpaceId) -> Self {
@@ -110,6 +117,7 @@ impl BurnFeed {
             needs_sync: true,
             burned: BTreeMap::new(),
             latest_burn: None,
+            prefixes: BTreeMap::new(),
         }
     }
     pub fn space(&self) -> SpaceId {
@@ -143,6 +151,34 @@ impl BurnFeed {
         self.needs_sync = true;
         Ok(())
     }
+    /// Compare the same prefix even if this member has advanced further. An
+    /// old local snapshot without the positions cannot attest a historical prefix.
+    pub fn burn_checkpoint(&self, position: u64) -> Option<FeedHead> {
+        if position > self.head.position || self.prefixes.len() != self.burned.len() {
+            return None;
+        }
+        let hash = self
+            .prefixes
+            .range(..=position)
+            .next_back()
+            .map_or([0; 32], |(_, h)| *h);
+        Some(FeedHead { position, hash })
+    }
+
+    fn remember(
+        &mut self,
+        position: u64,
+        target: MessageRef,
+        notice: rtk_proto::BurnNotice,
+    ) -> Result<(), Error> {
+        let previous = self.prefixes.last_key_value().map_or([0; 32], |(_, h)| *h);
+        let next =
+            rtk_proto::tagged_digest("ratatoskr.burn-prefix/1", &(previous, position, &notice))?;
+        self.prefixes.insert(position, next);
+        self.burned.insert(target, notice);
+        Ok(())
+    }
+
     pub fn notice(&self, target: &MessageRef) -> Option<&rtk_proto::BurnNotice> {
         self.burned.get(target)
     }
@@ -199,7 +235,7 @@ impl BurnFeed {
             } else {
                 None
             };
-            self.burned.insert(target, notice);
+            self.remember(next.position, target, notice)?;
             effects
         } else {
             require(tombstone.is_none(), "tombstone without burn entry")?;
@@ -256,7 +292,7 @@ impl BurnFeed {
                     }
                     None => None,
                 };
-                self.burned.insert(target, notice.clone());
+                self.remember(record.head.position, target, notice.clone())?;
                 effects
             }
             None => {

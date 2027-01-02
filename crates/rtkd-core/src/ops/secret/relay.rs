@@ -12,7 +12,7 @@ use rtk_sdk::SecretRecipient;
 use rtk_secrets::policy::RelayPolicy;
 use rtk_types::{PrincipalId, RequestId, Seq};
 
-const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
+pub(super) const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn denied(reason: &'static str) -> Error {
     Error::refused(Outcome::PolicyDenied, reason)
@@ -102,7 +102,10 @@ fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) ->
                     .intersection(also)
                     .ok_or_else(|| denied("the narrowing leaves a parameter no value"))?;
             }
-            clause.charged |= named.charged;
+            if named.charged && !clause.charged {
+                clause.charged = true;
+                clause.response_alphabet = named.response_alphabet;
+            }
             clause.rate = match (clause.rate, named.rate) {
                 (Some(a), Some(b)) if a.per == b.per => Some(Rate {
                     count: a.count.min(b.count),
@@ -141,6 +144,7 @@ fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) ->
         (!targets.is_empty()).then_some(RelayPolicy {
             targets,
             maximum_depth: relay.maximum_depth.min(narrowing.max_relay_depth),
+            approvers: relay.approvers,
         })
     });
     Ok(())
@@ -167,7 +171,7 @@ fn child(
         narrow(&mut child, narrowing)?;
         use rtk_api::dto::SecretBudgetInput;
         let ceiling = match &narrowing.budget {
-            SecretBudgetInput::Carry {} => return Err(denied("only rotation carries a count")),
+            SecretBudgetInput::Carry { .. } => return Err(denied("only rotation carries a count")),
             SecretBudgetInput::None {} => None,
             SecretBudgetInput::Sequenced { uses } => Some(*uses),
             SecretBudgetInput::Partitioned { uses, slices } => {
@@ -193,7 +197,7 @@ fn child(
             .ok_or_else(|| Error::refused(Outcome::CeremonyRequired, "secret activation"))?;
         let bundle = rtk_custodian::PolicyBundle::decode(&payload.policy).map_err(domain)?;
         child.uses.retain(|clause| {
-            clause.class != UseClass::Mediated(MraClass::Mra4)
+            bundle.policy.needed_grant(clause).is_none()
                 || bundle.grants.iter().any(|grant| {
                     grant.statement.recipient == recipient.principal
                         && grant.statement.use_name == clause.name
@@ -202,7 +206,7 @@ fn child(
         if child.uses.is_empty() {
             return Err(Error::refused(
                 Outcome::CeremonyRequired,
-                "the creator's controllers granted this recipient no pass-through use",
+                "the creator's controllers granted this recipient no use",
             ));
         }
     }
@@ -212,6 +216,7 @@ fn child(
             count: None,
             slices: Vec::new(),
             carry: None,
+            grown: None,
         },
         (BudgetMode::None, Some(_)) => {
             return Err(denied("an uncounted secret has no uses to transfer"));
@@ -230,6 +235,7 @@ fn child(
                 size: u64::from(uses),
             }],
             carry: None,
+            grown: None,
         },
     };
     Ok(child)
@@ -245,6 +251,31 @@ fn slice(handle: SecretHandleId, to: PrincipalId, request: RequestId) -> Result<
             .try_into()
             .map_err(|_| Error::malformed("relayed slice"))?,
     ))
+}
+
+/// What a wait may have changed for one relay: this device's right, the secret's standing and the
+/// recipient's yes. It is asked after each one, right before uses are reserved or the value is
+/// sealed.
+struct Allowed<'a> {
+    agreed: recipients::Agreed,
+    endpoint: &'a rtk_sdk::Endpoint,
+    gift: rtk_sdk::SecretGift,
+}
+impl Allowed<'_> {
+    async fn still(&self) -> Result<rtk_sdk::SecretGateState> {
+        self.agreed.stands(self.endpoint).await?;
+        let state = self
+            .endpoint
+            .secret_gate_state(self.gift.space, "secret:share".into())
+            .await
+            .map_err(domain)?;
+        state.require().map_err(domain)?;
+        self.endpoint
+            .require_secret_standing(self.gift)
+            .await
+            .map_err(domain)?;
+        Ok(state)
+    }
 }
 
 /// The relaying custodian's view of the creating space, for one relay's reservation.
@@ -295,7 +326,12 @@ impl Register<'_> {
         }
     }
     /// Win the transferred uses before the custodian relays them (§7.11 `sequenced`, "Relay").
-    async fn reserve(&self, client: &rtk_sdk::BrokerClient, call: &RelayCall) -> Result<()> {
+    async fn reserve(
+        &self,
+        client: &rtk_sdk::BrokerClient,
+        call: &RelayCall,
+        allowed: &Allowed<'_>,
+    ) -> Result<()> {
         for _ in 0..crate::secret_register::ROUNDS {
             let held = self
                 .endpoint
@@ -316,6 +352,7 @@ impl Register<'_> {
                 }
                 _ => return Err(Error::malformed("spend-register reservation")),
             };
+            allowed.still().await?;
             let sequenced =
                 crate::secret_register::publish(self.endpoint, client, self.space, &proposal)
                     .await?;
@@ -437,11 +474,7 @@ pub(super) async fn relay(
     child.validate(sdk.now()).map_err(domain)?;
     // A creator's endpoint hands its own secret over here where no use did yet. For one the
     // custodian holds already this changes nothing.
-    match peer
-        .gate(GateCall::Accept {
-            payload,
-            facts: held.facts.clone(),
-        })
+    match crate::secret_reception::take_in(&context, &endpoint, peer, payload, held.facts.clone())
         .await?
     {
         GateAnswer::Accepted(_) => {}
@@ -450,7 +483,7 @@ pub(super) async fn relay(
         }
         _ => return Err(Error::malformed("relaying custodian reply")),
     }
-    crate::secret_reception::carry_feed(&endpoint, peer, input.handle, None).await?;
+    crate::secret_reception::carry_feed(&endpoint, peer, held.space, input.handle, None).await?;
     // Asked last: a yes holds the recipient to this one relay for as long as it stands, so one
     // that its own custodian would refuse for want of uses does not ask.
     if held.policy.budget.mode == BudgetMode::Partitioned {
@@ -473,11 +506,42 @@ pub(super) async fn relay(
             ));
         }
     }
+    // Before the recipient is asked: its yes holds for this one relay only as long as it stands.
+    let approvers = held.policy.relay.as_ref().map(|relay| &relay.approvers);
+    let approved_by = match approvers {
+        Some(approvers) if !approvers.is_empty() => {
+            let ask = rtk_sdk::SecretRelayAsk {
+                handle: input.handle,
+                generation: held.policy.generation,
+                relayer: me,
+                to: principal,
+                device: recipient.device,
+                uses: input.uses.map(u64::from),
+                expires: child.expires,
+                approvers: approvers.clone(),
+                relay: intent,
+                request: input.request_id,
+            };
+            match sdk
+                .secret_relay_approval(&client, held.space, ask, ACCEPTANCE)
+                .await
+                .map_err(domain)?
+            {
+                rtk_sdk::SecretApproval::Approved(by) => Some(by),
+                rtk_sdk::SecretApproval::Asked => {
+                    return Err(denied(
+                        "whoever the secret's policy names has to approve this relay and was asked. Repeat the same request once they have",
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
     let burn = sdk
         .secret_burn(held.space, child.expires)
         .await
         .map_err(domain)?;
-    let evidence = recipients::relay_evidence(
+    let (evidence, agreed) = recipients::relay_evidence(
         &endpoint,
         peer,
         &client,
@@ -491,18 +555,17 @@ pub(super) async fn relay(
         .refresh_secret_authority(held.space)
         .await
         .map_err(crate::secret_reception::feed_error)?;
-    let state = sdk
-        .secret_gate_state(held.space, "secret:share".into())
-        .await
-        .map_err(domain)?;
-    state.require().map_err(domain)?;
-    sdk.require_secret_standing(held.gift)
-        .await
-        .map_err(domain)?;
+    let allowed = Allowed {
+        agreed,
+        endpoint: sdk,
+        gift: held.gift,
+    };
+    let state = allowed.still().await?;
     let info = sdk.space_info(held.space).await.map_err(domain)?;
     let holder = sdk.device_key().to_bytes();
-    let call = RelayCall {
+    let mut call = RelayCall {
         intent,
+        approved_by,
         after: info.cursor,
         evidence,
         request: RelayRequest {
@@ -526,6 +589,10 @@ pub(super) async fn relay(
             me,
             holder,
             sdk.now(),
+            sdk.security_bounds()
+                .await
+                .map_err(domain)?
+                .longest_token(true),
         )?,
         holder,
         facts: GateFacts {
@@ -542,6 +609,7 @@ pub(super) async fn relay(
             .concat(),
             revocation_as_of: state.revocation_as_of,
             grant: None,
+            confirmed: None,
         },
         consent: true,
         role_membership_verified: matches!(permitted, RelayTarget::Role { .. }),
@@ -558,9 +626,15 @@ pub(super) async fn relay(
             handle: input.handle,
             child: child.digest().map_err(domain)?,
         }
-        .reserve(&client, &call)
+        .reserve(&client, &call, &allowed)
         .await?;
+        rtk_env::failpoints::rendezvous("secret.relay.reserved").await;
+        let ended = endpoint.revoked_among(held.sources.clone()).await?;
+        call.facts.revoked.extend(ended);
     }
+    let state = allowed.still().await?;
+    call.facts.revocation_as_of = state.revocation_as_of;
+    call.facts.revoked.extend(state.revoked);
     let (relayed, ledger) = match peer.gate(GateCall::Relay(Box::new(call))).await? {
         GateAnswer::Relayed { child, ledger, .. } => (child, ledger),
         GateAnswer::Refused(outcome) => {

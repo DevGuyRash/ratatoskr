@@ -59,6 +59,8 @@ pub enum CustodianConstruction {
     /// A virtual service account of its own under the Windows service manager.
     WindowsServiceAccount,
     LinuxConfinement,
+    /// A container of its own, apart from the endpoint's.
+    LinuxContainer,
     Absent,
 }
 /// The construction of [`CustodianConstruction::LinuxIdentity`], as reports and the release
@@ -70,6 +72,9 @@ pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
 pub const FREEBSD_SERVICE_IDENTITY: &str = "freebsd-system-service-identity";
 /// The same for [`CustodianConstruction::WindowsServiceAccount`].
 pub const WINDOWS_SERVICE_ACCOUNT: &str = "windows-virtual-service-account";
+
+/// The same for [`CustodianConstruction::LinuxContainer`].
+pub const LINUX_CONTAINER: &str = "linux-separate-container";
 
 /// Namespaces, Landlock and a system-call filter on Linux.
 pub const LINUX_CONFINEMENT: &str = "linux-userns-landlock-seccomp";
@@ -88,9 +93,16 @@ pub struct PlatformRow {
     pub custodian: CustodianConstruction,
     /// The confinement this build has for agents there (X2), as reports name it.
     pub sandbox: Option<&'static str>,
+    /// The platform's own system services. Never an agent execution class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_confinement: Option<&'static str>,
+    /// Whether such an installation can keep a person's account out of their agents' reach, so that
+    /// the touch of a security key there counts as CC-2 (§25 B3). Elsewhere it never does.
+    pub person_apart: bool,
 }
-/// This table describes constructions actually shipped by this build, not hypothetical VMs,
-/// jails or sibling containers. Remote use-API custody is orthogonal to these local rows.
+/// This table describes constructions actually shipped by this build, not hypothetical VMs or jails.
+/// In the container row `sandbox` is what the launcher nests there; an agent that the service has
+/// started in a container of its own is confined by that container (`rtkd_core::agent::starter`). Remote use-API custody is orthogonal to these local rows.
 pub const PLATFORM_TABLE: &[PlatformRow] = &[
     PlatformRow {
         platform: Platform::Linux,
@@ -98,6 +110,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::LinuxConfinement,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Linux,
@@ -105,13 +119,17 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::LinuxIdentity,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
+        person_apart: true,
     },
     PlatformRow {
         platform: Platform::Linux,
         install: InstallType::Container,
         tier_one: true,
-        custodian: CustodianConstruction::Absent,
+        custodian: CustodianConstruction::LinuxContainer,
         sandbox: Some(LINUX_CONFINEMENT),
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -119,6 +137,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: Some(MACOS_MACHINE),
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -126,6 +146,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::MacOsIdentity,
         sandbox: Some(MACOS_MACHINE),
+        service_confinement: Some("App Sandbox (signed service roles)"),
+        person_apart: true,
     },
     PlatformRow {
         platform: Platform::MacOs,
@@ -133,6 +155,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -140,6 +164,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -147,6 +173,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::WindowsServiceAccount,
         sandbox: Some(WINDOWS_MACHINE),
+        service_confinement: Some("AppContainer and restricted service SID (service roles)"),
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Windows,
@@ -154,6 +182,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: true,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -161,6 +191,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -168,6 +200,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::FreeBsdIdentity,
         sandbox: Some(FREEBSD_JAIL),
+        service_confinement: None,
+        person_apart: true,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -175,6 +209,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -182,6 +218,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -189,6 +227,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
     PlatformRow {
         platform: Platform::Other,
@@ -196,6 +236,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::Absent,
         sandbox: None,
+        service_confinement: None,
+        person_apart: false,
     },
 ];
 
@@ -225,12 +267,19 @@ pub struct Unconfined {
 /// PRD §12.6. A hook does not confer confinement on the rest of an agent.
 pub const X1_SCOPE: &str = "Enforcement covers mediated paths only. Secrets are used only on those paths. A hook can gate specific tools, leaving other tools and the declared unmediated paths outside its control.";
 
+const NO_CUSTODY: &str = "secret custody: none";
+
+/// PRD §7.11: what a member's card says of a custodian whose keys its own agent can read.
+pub fn custody_warning(class: CustodianClass) -> Option<&'static str> {
+    (class == CustodianClass::Sc3).then_some(NO_CUSTODY)
+}
+
 pub fn unconfined(platform: Platform, install: InstallType) -> Unconfined {
     Unconfined {
         row: PLATFORM_TABLE
             .iter()
             .find(|r| r.platform == platform && r.install == install),
-        sc: reported(CustodianClass::Sc3, "secret custody: none", "none"),
+        sc: reported(CustodianClass::Sc3, NO_CUSTODY, "none"),
         x: reported(EnforcementClass::X1, X1_SCOPE, "local-api-gate"),
         cc: reported(
             ControllerSeparation::Cc3,
@@ -270,6 +319,9 @@ pub fn classify(
         Some(CustodianConstruction::LinuxConfinement) => (confinement.is_some(), LINUX_CONFINEMENT),
         Some(CustodianConstruction::LinuxIdentity) => {
             (custody == CustodianClass::Sc2, LINUX_SERVICE_IDENTITY)
+        }
+        Some(CustodianConstruction::LinuxContainer) => {
+            (custody == CustodianClass::Sc2, LINUX_CONTAINER)
         }
         Some(CustodianConstruction::MacOsIdentity) => {
             (custody == CustodianClass::Sc2, MACOS_SERVICE_IDENTITY)

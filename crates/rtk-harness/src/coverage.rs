@@ -221,6 +221,8 @@ pub struct PairServices<'a> {
     pub archive: fn(&tokio::runtime::Runtime) -> bool,
     pub promotion: fn(&tokio::runtime::Runtime) -> bool,
     pub media: fn(&PairSession<'_>) -> Result<[u8; 32], Error>,
+    /// Certificate renewal, which the shipped CLI has no use for either.
+    pub renewal: fn() -> Result<(), Error>,
 }
 
 /// Run the complete matrix with the native service driver in the coverage example.
@@ -255,7 +257,7 @@ fn report(
         network: crate::network::NetworkFaults::ALL,
     };
     let case = run_case(seed, schedule)?;
-    let suite = crate::suite::run(seed)?;
+    let suite = crate::suite::run(seed, true)?;
     let intact = run_case(
         seed,
         FaultSchedule {

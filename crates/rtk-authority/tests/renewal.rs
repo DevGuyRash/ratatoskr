@@ -41,6 +41,31 @@ async fn a_credential_is_renewed_when_due_and_says_what_it_said() {
     };
     assert_eq!(lookup.entry.credentials, vec![next]);
 
+    // PRD §3.9: the objection window the deployment chose since reaches the principal before its
+    // credential is due, and stands for what is sequenced from then on.
+    let mut chosen = rtk_types::SecurityBounds::default();
+    let window = DurationMs::from_hours(24);
+    chosen
+        .set(
+            rtk_types::defaults::Param::ControllerObjectionWindow,
+            rtk_types::defaults::Value::Duration(window),
+        )
+        .unwrap();
+    let a = a.held_to(chosen);
+    f.clock.advance(DurationMs::from_days(1));
+    let changed = a.renew_credential(principal).await.unwrap();
+    let windows = &changed.enrollment.credential.statement.objection_windows;
+    let now = f.clock.now();
+    assert_eq!(windows.at(now), window);
+    assert_eq!(
+        windows.at(now.checked_sub(DurationMs::from_millis(1)).unwrap()),
+        rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
+    );
+    let again = a.renew_credential(principal).await.unwrap();
+    assert_eq!(again.enrollment.credential, changed.enrollment.credential);
+    let (new, _) = f.enroll(&a, 8, PrincipalKind::Agent).await;
+    assert_eq!(new.credential.statement.objection_windows.at(now), window);
+
     // One that lapsed while nobody asked is renewed as well: its principal did nothing wrong.
     f.clock.advance(DurationMs::from_days(60));
     let late = a.renew_credential(principal).await.unwrap();

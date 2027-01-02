@@ -38,8 +38,18 @@ pub enum IdentityDecision {
     RotateDevice { device: DeviceId },
     /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
     RemoveDevice { device: DeviceId },
-    /// As the org's identity authority, expel another member for good (§4.7).
-    Expel { member: PrincipalId },
+    /// As the org's identity authority, expel another member for good (§4.7), and with it the
+    /// `agents` that came in through it.
+    Expel {
+        member: PrincipalId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<PrincipalId>,
+        /// Only the agents go: whoever added them has recovered its own identity.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays: bool,
+    },
+    /// As the org's identity authority, end the probation of members (§13.3).
+    EndProbation { members: Vec<PrincipalId> },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -75,28 +85,61 @@ impl IdentityDecision {
             | Self::RotateDevice { .. }
             | Self::AcceptAlerts { .. }
             | Self::RemoveDevice { .. }
-            | Self::Expel { .. } => CeremonyClass::DeviceLinking,
+            | Self::Expel { .. }
+            | Self::EndProbation { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::AcknowledgeReissue { .. } => CeremonyClass::AcknowledgeReissue,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
     }
 
-    pub(crate) fn render(&self, owner: PrincipalId) -> Result<String> {
+    pub(crate) fn render(&self, owner: PrincipalId, expiry: Timestamp) -> Result<String> {
         Ok(match self {
             Self::LinkDevice { invitation, offer } => format!(
-                "Admit device {} to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
+                "Admit device {} ({}) to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
                 offer.statement.device,
+                match offer.statement.client_class {
+                    rtk_types::ClientClass::Native =>
+                        "native, confirm only for an installed client",
+                    rtk_types::ClientClass::HostTrusting =>
+                        "host-trusting browser, its host can read sealed content",
+                },
                 invitation.approving_device,
                 rtk_identity::link_comparison(invitation, &offer.statement),
             ),
             Self::RotateDevice { device } => format!(
                 "Rotate the key of device {device} of principal {owner}. Its current key signs the new one, which replaces it in every space the device belongs to and in key transparency. Members see the rotation: the old key's signature proves the same holder, not that the rotation is legitimate.\n"
             ),
-            Self::RemoveDevice { device } => rtk_identity::render_device_removal(owner, *device),
-            Self::Expel { member } => format!(
-                "Expel {member} from the organization that {owner} runs. The server takes nothing from it and gives it nothing any more, and it leaves every space. This cannot be taken back: to return, it enrolls with a new invitation, as somebody new.\n"
-            ),
+            Self::RemoveDevice { device } => {
+                rtk_identity::render_device_removal(owner, *device, expiry)
+            }
+            Self::Expel {
+                member,
+                agents,
+                stays,
+            } => {
+                let ids: Vec<_> = agents.iter().map(ToString::to_string).collect();
+                let whom = match (stays, ids.is_empty()) {
+                    (_, true) => member.to_string(),
+                    (true, _) => format!("the agents that came in through {member}, which stays"),
+                    (false, _) => format!("{member} and the agents that came in through it"),
+                };
+                let list = if ids.is_empty() {
+                    String::new()
+                } else {
+                    format!("Agents: {}.\n", ids.join(", "))
+                };
+                format!(
+                    "Expel {whom} from the organization that {owner} runs. The server takes nothing from whoever is expelled and gives them nothing any more, and they leave every space. This cannot be taken back: to return, they enroll with a new invitation, as somebody new.\n{list}"
+                )
+            }
+            Self::EndProbation { members } => {
+                let ids: Vec<_> = members.iter().map(ToString::to_string).collect();
+                format!(
+                    "End the probation of {} in the organization that {owner} runs. They came in through an invitation link or were added by somebody who did. From then on they may give secrets to people of other organizations and introduce themselves to them, wake several members at once, be listed and attach bridges, at the usual limits. This cannot be taken back short of expelling them, so check first that each of them is who you think.\n",
+                    ids.join(", ")
+                )
+            }
             Self::Recover {
                 principal,
                 lost_devices,
@@ -115,7 +158,7 @@ impl IdentityDecision {
                     return Err(Outcome::Malformed.into());
                 };
                 format!(
-                    "Bind external key {:?} as {:?} for principal {owner}, valid from {} until {} milliseconds since the epoch. The external key and controller set must both sign the binding, which takes effect only when recorded in fresh key transparency.\n",
+                    "Bind external key {:?} as {:?} for principal {owner}, valid from {} until {} milliseconds since the epoch. The external key and controller set must both sign the binding, which takes effect only when recorded in fresh key transparency. An OpenPGP identity attestation shares its public certificate and user IDs when joining a space that requires its certifier.\n",
                     binding.key.id()?,
                     binding.role,
                     binding.validity_start.as_millis(),
@@ -247,11 +290,14 @@ impl Endpoint {
     /// waits for nothing any more, so one that was cut off is finished by asking again.
     pub async fn removal_needs_decision(&self, device: DeviceId) -> Result<bool> {
         self.run(move |ctx| {
-            if ctx
-                .tx
-                .exists(crate::identity_confirm::REMOVAL_DECIDED, device.as_bytes())?
-            {
-                return Ok(false);
+            let key = device.as_bytes();
+            let store = crate::identity_confirm::REMOVAL_DECIDED;
+            if let Some(ground) = ctx.tx.get::<rtk_broker::wire::RemovalGround>(store, key)? {
+                if !matches!(ground, rtk_broker::wire::RemovalGround::Confirmed { expiry, .. } if ctx.now >= expiry) {
+                    return Ok(false);
+                }
+                rtk_env::log::note!(Refused, rtk_env::log::Step::Deadline, "device removal needs a new confirmation after expiry", device);
+                ctx.tx.delete(store, key)?;
             }
             let principal = ctx.principal()?;
             let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set
@@ -339,6 +385,10 @@ impl Endpoint {
     ) -> Result<Signed<rtk_identity::DeviceSetRemoval>> {
         self.run(move |ctx| {
             let principal = ctx.principal()?;
+            let ground = ctx.tx.get::<rtk_identity::RemovalGround>(
+                crate::identity_confirm::REMOVAL_DECIDED,
+                device.as_bytes(),
+            )?;
             let mut begun = false;
             if let Some(removal) = ctx
                 .tx
@@ -359,7 +409,8 @@ impl Endpoint {
                 let done = ctx.tx.exists(REMOVED, device.as_bytes())?
                     && !does_not_count(ctx, &facts, &removal);
                 if done
-                    || (ctx.now.saturating_since(at) < REMOVAL_TAKEN
+                    || (removal.statement.ground == ground
+                        && ctx.now.saturating_since(at) < REMOVAL_TAKEN
                         && removal.verify(&ctx.inner.keys().verifying_key()).is_ok()
                         && (applied || at >= facts.next_change_at(Timestamp::from_millis(0))))
                 {
@@ -367,9 +418,7 @@ impl Endpoint {
                 }
                 begun = applied;
             }
-            if device == ctx.inner.device
-                || crate::facts::principal_of(ctx.tx, device)? != Some(principal)
-            {
+            if device == ctx.inner.device || !crate::facts::has_device(ctx.tx, principal, device)? {
                 return Err(Outcome::PolicyDenied.into());
             }
             let facts = crate::facts::load(ctx.tx, principal)?.ok_or(Outcome::NotFound)?;
@@ -383,6 +432,7 @@ impl Endpoint {
             }
             let removal = Signed::sign(
                 rtk_identity::DeviceSetRemoval {
+                    ground,
                     principal,
                     device,
                     removed_at: facts.next_change_at(ctx.now),
@@ -500,7 +550,7 @@ impl Endpoint {
                 if space.is_operational()
                     && crate::space::roster(ctx, space.space)?
                         .iter()
-                        .any(|member| member.device == device)
+                        .any(|member| (member.principal, member.device) == (principal, device))
                 {
                     spaces.push(space.space);
                 }
@@ -586,7 +636,7 @@ impl Endpoint {
                 &[],
                 &trust.witnesses,
                 ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
+                ctx.bounds()?.kt_max_staleness(),
                 &trust.origin,
                 &trust.log_key,
             )?;
@@ -775,28 +825,44 @@ impl Endpoint {
                     }
                     let mut all = *target == principal;
                     for device in lost_devices {
-                        all &= crate::facts::principal_of(ctx.tx, *device)? == Some(principal);
+                        all &= crate::facts::has_device(ctx.tx, principal, *device)?;
                     }
                     all
                 }
                 IdentityDecision::RemoveDevice { device } => {
                     *device != ctx.inner.device
-                        && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
+                        && crate::facts::has_device(ctx.tx, principal, *device)?
                 }
-                IdentityDecision::Expel { member } => {
-                    if crate::facts::load(ctx.tx, *member)?.is_none()
-                        && ctx
-                            .tx
-                            .get::<PrincipalId>(crate::resumption::UNMET, member.as_bytes())?
-                            .is_none()
-                    {
+                IdentityDecision::Expel {
+                    member,
+                    agents,
+                    stays,
+                } => {
+                    if *stays && agents.is_empty() {
                         return Err(Outcome::NotFound.into());
                     }
-                    *member != principal
+                    for who in std::iter::once(member).chain(agents) {
+                        if crate::facts::load(ctx.tx, *who)?.is_none()
+                            && ctx
+                                .tx
+                                .get::<PrincipalId>(crate::resumption::UNMET, who.as_bytes())?
+                                .is_none()
+                        {
+                            return Err(Outcome::NotFound.into());
+                        }
+                    }
+                    (*stays || *member != principal) && !agents.contains(&principal)
+                }
+                IdentityDecision::EndProbation { members } => {
+                    let mut may = !members.is_empty();
+                    for who in members {
+                        may &= crate::probation::may_end(ctx, *who)?;
+                    }
+                    may
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device
-                        && crate::facts::principal_of(ctx.tx, *device)? == Some(principal)
+                        && crate::facts::has_device(ctx.tx, principal, *device)?
                 }
                 IdentityDecision::BindKey { statement, .. } => {
                     statement.statement.principal == principal

@@ -92,6 +92,13 @@ impl Loopback {
     }
 
     pub async fn redirect(&self, expected: &str, destination: &str) -> Result<(), Error> {
+        let reply = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nCache-Control: max-age=600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        self.respond(expected, &reply).await
+    }
+
+    async fn respond(&self, expected: &str, reply: &str) -> Result<(), Error> {
         let (socket, _) = self.listener.accept().await.map_err(|_| Error::Worker)?;
         let mut stream = self
             .acceptor
@@ -105,9 +112,6 @@ impl Loopback {
         if request.split(|c| *c == b'\r').next() != Some(expected.as_bytes()) {
             return Err(Error::Malformed);
         }
-        let reply = format!(
-            "HTTP/1.1 307 Temporary Redirect\r\nLocation: {destination}\r\nCache-Control: max-age=600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
         stream
             .write_all(reply.as_bytes())
             .await
@@ -147,7 +151,10 @@ pub(super) async fn redirects(
     .await?;
     let inventory = Inventory::default();
     registration.publish(&inventory, now).await?;
-    registration.challenge(signer, rng, now)?;
+    let token = registration
+        .challenge(signer, None, rng, now)?
+        .token()
+        .to_owned();
     let workers = Workers::new(WorkerLimits {
         total: 2,
         per_sink: 1,
@@ -164,7 +171,16 @@ pub(super) async fn redirects(
         ] {
             server.redirect(&expected, "/unexpected").await?;
         }
-        Ok::<(), Error>(())
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token}",
+            token.len()
+        );
+        server
+            .respond(
+                &format!("GET /.well-known/ratatoskr-sink/{id} HTTP/1.1"),
+                &answer,
+            )
+            .await
     };
     let client = async {
         let post = network
@@ -184,6 +200,9 @@ pub(super) async fn redirects(
             }) && verify.is_err()
                 && registration.may_deliver(now).is_err(),
         ));
+        registration
+            .verify_challenge(network, &workers, clock.as_ref())
+            .await?;
         Ok(())
     };
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -191,5 +210,20 @@ pub(super) async fn redirects(
     })
     .await
     .map_err(|_| Error::Worker)??;
+    let checks = results.entry("H-REST-1").or_default();
+    let live = registration.may_deliver(now).is_ok();
+    let event = super::recovery::removal(
+        checks,
+        now,
+        registration.config().space,
+        id,
+        rtk_proto::RegistrationKind::Webhook,
+    )
+    .await?;
+    registration.apply_authority(&event);
+    checks.push(check(
+        "webhook removal stops delivery after rollback",
+        live && refused(registration.may_deliver(now), Outcome::PolicyDenied),
+    ));
     Ok(())
 }

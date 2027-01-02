@@ -21,6 +21,8 @@ pub struct ReportOfferRequest {
     /// report is then a disclosure the host can read, and marks the space for good.
     #[serde(default)]
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
 }
 
 /// Declare who receives a space's reports, or turn reporting off.
@@ -61,6 +63,8 @@ pub struct ReportRecipientView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
     #[schemars(with = "Via<DurationMs>")]
     pub retention: DurationMs,
     #[schemars(with = "Via<Timestamp>")]
@@ -99,6 +103,14 @@ pub struct ReportView {
     pub limits: String,
 }
 
+/// How the moderator verified acceptance of this message (§9.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReportEvidence {
+    TagChecked,
+    FormerServerSignedDeliveryTagNotRechecked,
+}
+
 /// One message of a report.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ReportedMessageView {
@@ -108,11 +120,15 @@ pub struct ReportedMessageView {
     pub context: bool,
     /// Whether its sender's signature, the broker's acceptance and its content were proved.
     pub verified: bool,
+    pub evidence: Option<ReportEvidence>,
     /// The device that sent it, once verified.
     #[schemars(with = "Option<Via<DeviceId>>")]
     pub sender_device: Option<DeviceId>,
     /// What it says, once verified; absent when what was sent is not a readable message.
     pub content: Option<MessageView>,
+    /// The use policy as reported, without the capability token or envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_policy: Option<serde_json::Value>,
     /// Why it was not verified. Nothing in it can be held against anybody.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub refused: Option<Outcome>,

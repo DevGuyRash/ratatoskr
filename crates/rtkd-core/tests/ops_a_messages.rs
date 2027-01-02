@@ -101,6 +101,55 @@ async fn burn_returns_the_broker_sequence_and_erases_the_initiators_copy() {
     );
 }
 
+/// PRD §5.1: a file sent without a server stays on this device and goes out with its message once
+/// the server is there.
+#[tokio::test]
+async fn a_file_sent_offline_goes_out_when_the_sequencer_is_there() {
+    let daemon = Daemon::start().await;
+    let space = completed(daemon.call::<SpaceCreate>(&support::solo()).await).space;
+    let bytes = b"written on the way ".repeat(8000);
+    let mut request = send(space);
+    request.attachments = vec![AttachmentInput {
+        source: AttachmentSource::Inline {
+            data: bytes.clone(),
+        },
+        name: "notes.txt".into(),
+        media_type: "text/plain".into(),
+        expires_at: None,
+        expires_after: None,
+    }];
+    outcome(
+        daemon.call::<MessageSend>(&request).await,
+        Outcome::DurablyQueued,
+    );
+    daemon.up().await;
+    let search = SearchRequest {
+        space: Some(space),
+        query: request.text.clone(),
+        page: page(Some(space), 10),
+    };
+    let message = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let found = completed(daemon.call::<MessageSearch>(&search).await).items;
+            if let Some(message) = found.into_iter().next() {
+                break message;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the file is uploaded and its message sent");
+    assert_eq!(message.attachments[0].name, "notes.txt");
+    let read = AttachmentReadRequest {
+        message: message.message,
+        index: 0,
+        offset: 0,
+        length: bytes.len() as u32,
+    };
+    let read = completed(daemon.call::<AttachmentRead>(&read).await);
+    assert_eq!(read.data, bytes);
+}
+
 #[tokio::test]
 async fn offline_send_is_idempotent_across_restart_and_inbox_stream_rereads() {
     let mut daemon = Daemon::start().await;
@@ -339,6 +388,7 @@ async fn native_attachment_and_retention_controls_queue_and_incomplete_quotes_re
     let up = daemon.up().await;
     let mut request = send(up.solo.space);
     request.attachments = vec![AttachmentInput {
+        expires_after: None,
         expires_at: None,
         name: "input.txt".into(),
         media_type: "text/plain".into(),

@@ -32,7 +32,7 @@ pub use identity::{
 };
 pub use openmls_rust_crypto::RustCrypto;
 pub use policy::{GroupPolicy, MembershipLock, REQUIREMENTS_EXTENSION};
-pub use profile::{ApprovedProfiles, Profile, ProfileRegistry, SuiteApproval};
+pub use profile::{ApprovedProfiles, Profile, ProfileRegistry, SuiteApproval, suite_of};
 pub use provider::{InjectedRand, Provider};
 pub use replacement::{ReplacementLink, ReplacementMessage};
 pub use storage::{KvError, KvStorage, MlsKv};

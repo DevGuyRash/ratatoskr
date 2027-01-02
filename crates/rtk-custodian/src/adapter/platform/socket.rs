@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::slack_sockets;
+use rtk_env::log::{Step, note};
 use rtk_net::{HttpRequest, Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
@@ -190,10 +191,6 @@ async fn open_discord(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     Ok(interval)
 }
-/// What a person who used a Discord command or button is told, at once and alone. It is true
-/// whatever becomes of the event: this session knows neither the conversations a bridge serves nor
-/// whose account it is.
-const PROPOSED: &str = "If this conversation is bridged to a Ratatoskr space, this is now a proposal there. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.";
 /// Discord shows a command as failed unless it is answered within three seconds, over its API and
 /// not its gateway. The interaction's own short-lived token authorizes the answer, so the bot's
 /// credential takes no part. It carries fixed words about the sender's own action and nothing of a
@@ -242,7 +239,7 @@ impl Answers {
     /// before, or its three seconds are over.
     async fn send(self, destination: rtk_net::Destination, body: Vec<u8>) {
         let answer = async {
-            for _ in 0..2 {
+            for attempt in 1..=2_u32 {
                 let mut request = HttpRequest::new(
                     http::Method::POST,
                     destination.clone(),
@@ -262,18 +259,51 @@ impl Answers {
                         if response.status.is_server_error()
                             || response.status == http::StatusCode::TOO_MANY_REQUESTS =>
                     {
+                        note!(
+                            Warn,
+                            Step::Bridge,
+                            "Discord took no answer to an interaction now",
+                            attempt,
+                            status = response.status.as_u16()
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     }
                     Ok(response) => {
-                        tracing::debug!(status = %response.status, "interaction answer refused");
+                        note!(
+                            Refused,
+                            Step::Bridge,
+                            "Discord refused the answer to an interaction",
+                            attempt,
+                            status = response.status.as_u16()
+                        );
                         return;
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Bridge,
+                            "the answer to a Discord interaction did not go out",
+                            attempt,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
             }
-            tracing::warn!("a Discord interaction was not answered");
+            note!(
+                Error,
+                Step::Bridge,
+                "a Discord interaction was not answered; its sender sees it as failed"
+            );
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), answer).await;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+        if tokio::time::timeout(LIMIT, answer).await.is_err() {
+            note!(
+                Error,
+                Step::Bridge,
+                "a Discord interaction was not answered in time",
+                limit = LIMIT
+            );
+        }
     }
 }
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;

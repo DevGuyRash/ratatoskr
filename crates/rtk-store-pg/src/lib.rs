@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod pooled;
+mod writers;
 
 use deadpool_postgres::Pool;
 use pooled::Pooled;
@@ -121,6 +122,55 @@ impl Drop for TransactionClient {
     }
 }
 
+/// What a running server says of itself, for the inventory of a deployment (§22.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ServerDescription {
+    /// `server_version`, with the distributor's suffix.
+    pub version: String,
+    /// Every setting this role may read, as the server runs it. One that can carry a credential
+    /// is named without its value.
+    pub settings: std::collections::BTreeMap<String, String>,
+}
+
+/// Stands for the value of a setting that can carry a credential.
+pub const WITHHELD: &str = "withheld";
+
+/// Whether the value may hold a password: connection strings, commands, and what an extension
+/// this program does not know keeps there.
+fn may_hold_a_credential(name: &str) -> bool {
+    name.contains("conninfo") || name.ends_with("_command") || name.contains('.')
+}
+
+/// Ask the server behind `pool` for its version and settings.
+pub async fn describe_server(pool: &Pool) -> StoreResult<ServerDescription> {
+    let client = checked_client(pool).await?;
+    // `reset_val`: this session has changed some for itself.
+    let rows = client
+        .query(
+            "SELECT name, COALESCE(reset_val, setting, '') FROM pg_settings",
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let settings = rows
+        .iter()
+        .map(|row| {
+            let (name, value) = (row.get::<_, String>(0), row.get::<_, String>(1));
+            let value = if may_hold_a_credential(&name) && !value.is_empty() {
+                WITHHELD.to_owned()
+            } else {
+                value
+            };
+            (name, value)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let version = settings
+        .get("server_version")
+        .cloned()
+        .ok_or_else(|| StoreError::Invalid("PostgreSQL did not say its version".into()))?;
+    Ok(ServerDescription { version, settings })
+}
+
 /// A topology observation used during startup checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
@@ -130,11 +180,17 @@ pub struct Topology {
     pub synchronous_commit: String,
     /// `synchronous_standby_names` setting.
     pub synchronous_standby_names: String,
+    /// Whether the server writes through to its disk: `fsync` and `full_page_writes` are on.
+    /// Without them a power cut can take back what it acknowledged, or damage it.
+    pub flushes: bool,
 }
 
 impl Topology {
     /// Whether the observed settings meet C3's durability gate.
     pub fn durability(&self) -> Durability {
+        if !self.flushes {
+            return Durability::Unflushed;
+        }
         let sync = matches!(self.synchronous_commit.as_str(), "on" | "remote_apply");
         if self.server_major >= 17
             && sync
@@ -150,6 +206,7 @@ impl Topology {
 /// PostgreSQL primary backend. The pool also serves concurrent cursor readers.
 #[derive(Clone)]
 pub struct PostgresPrimaryStore {
+    writers: std::sync::Arc<writers::Writers>,
     pool: Pool,
     durability: Durability,
     cluster_id: String,
@@ -167,11 +224,20 @@ impl PostgresPrimaryStore {
     /// Uses a pool assembled with the deployment's TLS connector by rtk-broker/rtk-net.
     /// Startup observes server version, synchronous settings and cluster identity.
     pub async fn from_pool(pool: Pool) -> StoreResult<Self> {
+        Self::with_weights(pool, Default::default()).await
+    }
+
+    /// Weight each space's share of sequenced writes when the pool is busy (§15.2).
+    pub async fn with_weights(
+        pool: Pool,
+        weights: std::collections::BTreeMap<SpaceId, std::num::NonZeroU16>,
+    ) -> StoreResult<Self> {
         let client = checked_client(&pool).await?;
-        topology(&client).await?; // Reject unsupported versions before migration.
+        warn_unflushed(&topology(&client).await?); // Reject unsupported versions before migration.
         let cluster_id = cluster_id(&client).await?;
         let durability = Self::migrate(client).await?;
         Ok(Self {
+            writers: writers::Writers::new(pool.status().max_size, weights),
             pool,
             durability,
             cluster_id,
@@ -223,6 +289,21 @@ impl PostgresPrimaryStore {
             )
             .await
             .map_err(pg_error)?;
+        let blocked = client
+            .query_opt(
+                "SELECT 1 FROM registers WHERE space_id=$1 AND (key=$2 OR (key=$3 AND value<>$4)) LIMIT 1",
+                &[
+                    &space_bytes(space),
+                    &rtk_store::pending_transfer().0.as_slice(),
+                    &rtk_store::designated_broker().0.as_slice(),
+                    &holder.as_bytes().as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        if blocked.is_some() {
+            return Err(StoreError::Fenced);
+        }
         if let Some(row) = row {
             let current = Generation(i64_u64(row.get::<_, i64>(0), "generation")?);
             let current_holder: Vec<u8> = row.get(1);
@@ -362,7 +443,9 @@ async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
     let row = client
         .query_one(
             "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'),
-                current_setting('synchronous_standby_names'), replication_seen,
+                current_setting('synchronous_standby_names'),
+                current_setting('fsync')='on' AND current_setting('full_page_writes')='on',
+                replication_seen,
                 EXISTS (SELECT FROM pg_stat_replication) OR
                 EXISTS (SELECT FROM pg_replication_slots WHERE slot_type = 'physical')
          FROM restore_gate WHERE id = 1",
@@ -371,9 +454,9 @@ async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
         .await
         .map_err(pg_error)?;
     let topology = parse_topology(&row)?;
-    let seen: bool = row.get(3);
-    let replicated = row.get::<_, bool>(4) || !topology.synchronous_standby_names.trim().is_empty();
-    let durability = if seen || replicated {
+    let seen: bool = row.get(4);
+    let replicated = row.get::<_, bool>(5) || !topology.synchronous_standby_names.trim().is_empty();
+    let durability = if seen || replicated || !topology.flushes {
         topology.durability()
     } else {
         Durability::Standalone
@@ -497,6 +580,7 @@ impl PrimaryStore for PostgresPrimaryStore {
     }
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        let turn = self.writers.enter(space).await?;
         let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;
         let Some(row) = row else {
@@ -508,8 +592,23 @@ impl PrimaryStore for PostgresPrimaryStore {
             let _ = client.batch_execute("ROLLBACK").await;
             return Err(StoreError::Fenced);
         }
+        if client
+            .query_opt(
+                "SELECT 1 FROM registers WHERE space_id=$1 AND key=$2",
+                &[
+                    &space_bytes(space),
+                    &rtk_store::pending_transfer().0.as_slice(),
+                ],
+            )
+            .await
+            .map_err(pg_error)?
+            .is_some()
+        {
+            return Err(StoreError::Fenced);
+        }
         check_restore(&client, false).await?;
         Ok(PgSequencedTxn {
+            _turn: turn,
             require_e1: false,
             client: Some(client),
             space,
@@ -526,8 +625,75 @@ pub struct PgSequencedTxn {
     space: SpaceId,
     lease: SequencerLease,
     items: Vec<SequencedItem>,
+    _turn: writers::Turn,
 }
+async fn clear_pointer(
+    slot: &mut Option<TransactionClient>,
+    space: SpaceId,
+    recipient: DeviceId,
+    seq: Seq,
+) -> StoreResult<()> {
+    let seq = u64_i64(seq.0, "sequence")?;
+    let client = slot.take().ok_or(StoreError::Backend(
+        "primary transaction unavailable".into(),
+    ))?;
+    let result = client
+        .execute(
+            "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
+            &[&space_bytes(space), &recipient.as_bytes().as_slice(), &seq],
+        )
+        .await
+        .map_err(pg_error);
+    client.finish(slot, result).map(|_| ())
+}
+
 impl SequencedTxn for PgSequencedTxn {
+    async fn transfer_space(
+        mut self,
+        holder: BrokerId,
+        next: Seq,
+        appointment: Vec<u8>,
+    ) -> StoreResult<()> {
+        // Changing the writer is an E1 decision even without a message.
+        self.require_e1().await?;
+        let generation = self.lease.generation.next().ok_or(StoreError::Fenced)?;
+        if !self.items.is_empty() || self.lease.holder == holder {
+            return Err(StoreError::Fenced);
+        }
+        self.put(
+            StateTable::Registers,
+            rtk_store::pending_transfer(),
+            appointment,
+        )
+        .await?;
+        self.put(
+            StateTable::Registers,
+            rtk_store::designated_broker(),
+            holder.as_bytes().to_vec(),
+        )
+        .await?;
+        let space = self.space;
+        let client = self.client.as_ref().ok_or(StoreError::Fenced)?;
+        check_restore(client, true).await?;
+        let changed = client
+            .execute(
+                "UPDATE sequencer SET generation=$2, holder_id=$3 WHERE space_id=$1 AND next_seq=$4",
+                &[
+                    &space_bytes(space),
+                    &u64_i64(generation.0, "generation")?,
+                    &holder.as_bytes().as_slice(),
+                    &u64_i64(next.0, "sequence")?,
+                ],
+            )
+            .await
+            .map_err(pg_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        self.lease = SequencerLease::new(generation, holder);
+        self.commit().await.map(|_| ())
+    }
+
     async fn journal_values(
         &mut self,
         kind: JournalKind,
@@ -656,22 +822,7 @@ impl SequencedTxn for PgSequencedTxn {
         client.finish(&mut self.client, result)
     }
     async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
-        let seq = u64_i64(seq.0, "sequence")?;
-        let client = self.client.take().ok_or(StoreError::Backend(
-            "primary transaction unavailable".into(),
-        ))?;
-        let result = client
-            .execute(
-                "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
-                &[
-                    &space_bytes(self.space),
-                    &recipient.as_bytes().as_slice(),
-                    &seq,
-                ],
-            )
-            .await
-            .map_err(pg_error);
-        client.finish(&mut self.client, result).map(|_| ())
+        clear_pointer(&mut self.client, self.space, recipient, seq).await
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let client = self.client.take().ok_or(StoreError::Backend(
@@ -871,6 +1022,7 @@ impl PostgresJournalStore {
     pub async fn from_pool(pool: Pool, primary: &PostgresPrimaryStore) -> StoreResult<Self> {
         let client = checked_client(&pool).await.map_err(journal_failure)?;
         let observed = topology(&client).await.map_err(journal_failure)?;
+        warn_unflushed(&observed);
         let separate = cluster_id(&client).await.map_err(journal_failure)? != primary.cluster_id;
         let qualification = if separate && observed.durability() == Durability::SynchronousQuorum {
             Qualification::Independent {
@@ -887,6 +1039,14 @@ impl PostgresJournalStore {
         store.migrate().await?;
         Ok(store)
     }
+    /// The journal of a server that is gone, for reading alone. Nothing is created in it, and it
+    /// qualifies for nothing, since its primary store is not there to compare with.
+    pub fn of_lost_server(pool: Pool) -> Self {
+        Self {
+            pool,
+            qualification: Qualification::LocalOnly,
+        }
+    }
     async fn migrate(&self) -> StoreResult<()> {
         let client =
             TransactionClient::begin(checked_client(&self.pool).await.map_err(journal_failure)?)
@@ -896,7 +1056,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key)); CREATE TABLE IF NOT EXISTS journal_beside(scope BYTEA NOT NULL,dedup_key BYTEA NOT NULL,digest BYTEA NOT NULL,body BYTEA NOT NULL,PRIMARY KEY(scope,dedup_key,digest));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<Pooled> {
@@ -935,6 +1095,13 @@ impl PostgresJournalStore {
         })
         .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
     }
+}
+
+fn beside_names(names: &[rtk_store::Beside]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    names
+        .iter()
+        .map(|name| (name.entry.0.to_vec(), name.digest.to_vec()))
+        .unzip()
 }
 
 impl JournalStore for PostgresJournalStore {
@@ -1208,6 +1375,61 @@ impl JournalStore for PostgresJournalStore {
         client.commit().await.map_err(journal_failure)?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
+    async fn put_beside(
+        &self,
+        scope: Scope,
+        name: rtk_store::Beside,
+        bytes: Vec<u8>,
+    ) -> StoreResult<()> {
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO journal_beside VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+                &[
+                    &scope_bytes(scope)?,
+                    &name.entry.0.as_slice(),
+                    &name.digest.as_slice(),
+                    &bytes,
+                ],
+            )
+            .await
+            .map(drop)
+            .map_err(journal_error)
+    }
+    async fn beside(
+        &self,
+        scope: Scope,
+        names: Vec<rtk_store::Beside>,
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        let (entries, digests) = beside_names(&names);
+        Ok(self
+            .client()
+            .await?
+            .query(
+                "SELECT b.body FROM unnest($2::bytea[],$3::bytea[]) WITH ORDINALITY AS n(entry,digest,at)
+                 LEFT JOIN journal_beside b ON b.scope=$1 AND b.dedup_key=n.entry AND b.digest=n.digest
+                 ORDER BY n.at",
+                &[&scope_bytes(scope)?, &entries, &digests],
+            )
+            .await
+            .map_err(journal_error)?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect())
+    }
+    async fn forget_beside(&self, scope: Scope, names: Vec<rtk_store::Beside>) -> StoreResult<()> {
+        let (entries, digests) = beside_names(&names);
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM journal_beside b USING unnest($2::bytea[],$3::bytea[]) AS n(entry,digest)
+                 WHERE b.scope=$1 AND b.dedup_key=n.entry AND b.digest=n.digest",
+                &[&scope_bytes(scope)?, &entries, &digests],
+            )
+            .await
+            .map(drop)
+            .map_err(journal_error)
+    }
     fn qualification(&self) -> Qualification {
         self.qualification
     }
@@ -1272,6 +1494,7 @@ impl rtk_store::ObjectJournalIndex for PostgresObjectIndex {
 }
 
 pub struct PgApplyTxn {
+    require_e1: bool,
     client: Option<TransactionClient>,
     next_ping: tokio::time::Instant,
     kind: JournalKind,
@@ -1367,6 +1590,7 @@ impl JournalApplier for PostgresPrimaryStore {
             check_restore(&client, true).await?;
         }
         Ok(PgApplyTxn {
+            require_e1: false,
             client: Some(client),
             next_ping: tokio::time::Instant::now() + PING_INTERVAL,
             kind,
@@ -1500,7 +1724,9 @@ impl ApplyTxn for PgApplyTxn {
     }
 
     async fn require_e1(&mut self) -> StoreResult<()> {
-        TransactionClient::require_e1(&mut self.client).await
+        TransactionClient::require_e1(&mut self.client).await?;
+        self.require_e1 = true;
+        Ok(())
     }
 
     async fn apply_sequenced(
@@ -1757,6 +1983,35 @@ impl ApplyTxn for PgApplyTxn {
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
         read_ciphertext(&mut self.client, space_scope(self.head.scope)?, seq).await
     }
+    async fn replace_ciphertext(&mut self, seq: Seq, item: Vec<u8>) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            let space = space_scope(self.head.scope)?;
+            let seq = u64_i64(seq.0, "log sequence")?;
+            client
+                .execute(
+                    "UPDATE space_log SET ciphertext=$3 WHERE space_id=$1 AND seq=$2 AND NOT burned",
+                    &[&space_bytes(space), &seq, &item],
+                )
+                .await
+                .map(drop)
+                .map_err(pg_error)
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        clear_pointer(
+            &mut self.client,
+            space_scope(self.head.scope)?,
+            recipient,
+            seq,
+        )
+        .await
+    }
+
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
@@ -1837,7 +2092,7 @@ impl ApplyTxn for PgApplyTxn {
             .ok_or(StoreError::Backend(
                 "primary transaction unavailable".into(),
             ))?
-            .commit()
+            .commit_sequenced(self.require_e1)
             .await
     }
 }
@@ -1979,14 +2234,19 @@ async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
     }
     client
         .batch_execute(
-            "SET synchronous_commit=on; SET default_transaction_isolation='read committed'",
+            // §25 C3: a stuck transaction holds its space's row lock. The role's own limit counts;
+            // where it has none, this one does. An older server has no such setting and is refused
+            // for its version.
+            "SET synchronous_commit=on; SET default_transaction_isolation='read committed';
+             SELECT set_config('transaction_timeout', '10min', false)
+             WHERE current_setting('transaction_timeout', true) = '0'",
         )
         .await
         .map_err(pg_error)?;
     Ok(client)
 }
 async fn topology(client: &Pooled) -> StoreResult<Topology> {
-    let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
+    let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names'), current_setting('fsync')='on' AND current_setting('full_page_writes')='on'", &[]).await.map_err(pg_error)?;
     parse_topology(&row)
 }
 
@@ -2005,7 +2265,20 @@ fn parse_topology(row: &Row) -> StoreResult<Topology> {
         server_major,
         synchronous_commit: row.get(1),
         synchronous_standby_names: row.get(2),
+        flushes: row.get(3),
     })
+}
+
+/// §19. A commit that a power cut can take back is no commit point, and only the operator can
+/// change these settings.
+fn warn_unflushed(topology: &Topology) {
+    if !topology.flushes {
+        rtk_env::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "this PostgreSQL server runs with fsync or full_page_writes off: acknowledged writes may be lost on a crash. Neither E1 on this primary nor independent journals on this server qualify. Turn both on"
+        );
+    }
 }
 async fn cluster_id(client: &Pooled) -> StoreResult<String> {
     Ok(client

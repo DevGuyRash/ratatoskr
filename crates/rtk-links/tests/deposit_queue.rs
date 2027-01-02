@@ -323,7 +323,7 @@ both_backends!(
             );
             let redeemed = |landed| Standing::Redeemed {
                 redemption: 1,
-                receipt: receipt.clone(),
+                receipt: (*receipt).clone(),
                 landed,
             };
             assert_eq!(
@@ -345,7 +345,10 @@ both_backends!(
             let land = async |header: rtk_proto::PublicHeader| {
                 let header = Signed::sign(header, &signer()).unwrap();
                 let annotation = rtk_proto::DeliveryAnnotation {
+                    wake_window: None,
                     readmitted: None,
+                    proven_parent: None,
+                    request_hop_limit: None,
                     claim_exhausted: false,
                     space: space(),
                     seq: Seq(9),
@@ -358,7 +361,13 @@ both_backends!(
                 };
                 let annotation = Signed::sign(annotation, broker.key).unwrap();
                 store
-                    .land_deposit(id, &receiver, &header, annotation.clone(), &broker)
+                    .land_deposit(
+                        id,
+                        &receiver,
+                        &header,
+                        annotation.clone(),
+                        &broker.key.verifying_key(),
+                    )
                     .await
                     .map(|()| annotation)
             };

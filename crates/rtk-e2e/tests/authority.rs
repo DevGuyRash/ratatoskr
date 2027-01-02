@@ -148,6 +148,22 @@ async fn tickets_enroll_a_human_and_an_agent_once_and_publish_both_in_kt() {
         org.kt_devices(&daemon, human.principal).await,
         vec![result.certificate.statement.clone()]
     );
+    let alert = rtk_sdk::ContradictionNotice {
+        principal: human.principal,
+        device: human.device,
+        space: rtk_types::SpaceId::from_bytes([42; 16]),
+        kind: "sender-chain-gap".into(),
+        evidence: [1; 32],
+        found_at: SystemClock.now(),
+    };
+    let mut notice = Signed::sign(alert, &human.device_key).unwrap();
+    let report = |notice| AuthorityRequest::Contradiction(Box::new(notice));
+    assert!(matches!(
+        daemon.call(report(notice.clone())).await,
+        Ok((AuthorityResponse::Done, None))
+    ));
+    notice.statement.space = rtk_types::SpaceId::from_bytes([43; 16]);
+    assert!(daemon.call(report(notice)).await.is_err());
     // The invitation is single use, and only its own bearer opens it.
     for bearer in [
         redemption.bearer.as_bytes().to_vec(),
@@ -291,7 +307,7 @@ async fn enrollment_endpoint(
                 rtk_crypto::ComputePool::new(2.try_into().unwrap(), 32.try_into().unwrap())
                     .unwrap(),
             ),
-            profiles: rtkd_core::endpoint::approved_profiles(&release).unwrap(),
+            profiles: rtk_mls::ApprovedProfiles::of_this_build(),
             trust: rtk_sdk::TrustAnchors {
                 kt,
                 org_roots: vec![rtk_identity::OrgRoot::new(org.org, org.configuration.root)],
@@ -1428,6 +1444,21 @@ async fn register_opaque(
         &human.device_key,
     )
     .unwrap();
+    let backup = if let Some(bytes) = backup.filter(|b| b.len() > rtk_authority::BACKUP_PART) {
+        let mut offset = 0;
+        for part in bytes.chunks(rtk_authority::BACKUP_PART) {
+            let step = OpaqueOperation::StageBackup {
+                authorization: authorization.clone(),
+                offset,
+                bytes: part.to_vec(),
+            };
+            daemon.call(AuthorityRequest::Opaque(step)).await?;
+            offset += part.len() as u32;
+        }
+        None
+    } else {
+        backup
+    };
     daemon
         .call_with(
             AuthorityRequest::Opaque(OpaqueOperation::Upload {
@@ -2017,23 +2048,44 @@ async fn fetch_backup(
     else {
         panic!("a login response")
     };
-    let (finalization, _, _) = client.finish(passphrase, &response).unwrap();
-    let (
-        AuthorityResponse::OpaqueAccess {
-            encrypted_backup, ..
-        },
-        _,
-    ) = daemon
+    let (finalization, session, _) = client.finish(passphrase, &response).unwrap();
+    let mut reply = daemon
         .call_with(
             AuthorityRequest::Opaque(OpaqueOperation::Finish(id)),
             Some(&finalization),
         )
         .await
         .unwrap()
-    else {
-        panic!("an access")
-    };
-    encrypted_backup.expect("the stored backup")
+        .0;
+    let mut read = Vec::new();
+    loop {
+        match reply {
+            AuthorityResponse::OpaqueAccess {
+                encrypted_backup: Some(bytes),
+                ..
+            } => return bytes,
+            AuthorityResponse::BackupPart {
+                principal,
+                total,
+                digest,
+                bytes,
+            } => {
+                assert_eq!(principal, human.principal);
+                read.extend_from_slice(&bytes);
+                if read.len() == total as usize {
+                    assert_eq!(rtk_crypto::sha256(&read), digest);
+                    return read;
+                }
+                let offset = read.len() as u32;
+                let next =
+                    || AuthorityRequest::Opaque(OpaqueOperation::ReadBackup { login: id, offset });
+                assert!(daemon.call(next()).await.is_err());
+                let proof = id.part_proof(&session, offset);
+                reply = daemon.call_with(next(), Some(&proof)).await.unwrap().0;
+            }
+            _ => panic!("expected an encrypted backup"),
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2060,6 +2112,43 @@ async fn backups_up_to_the_declared_limit_come_back_whole_and_larger_ones_are_re
         );
         stored = backup;
     }
+    // A staged prefix is not a replacement. A premature finalization fails
+    // the signed whole-file digest and leaves the original readable.
+    let partial = Signed::sign(
+        rtk_authority::OpaqueRegistrationUpload {
+            purpose: rtk_authority::OpaquePurpose::BackupRetrieval,
+            principal: human.principal,
+            device: human.device,
+            previous: 2,
+            record_digest: rtk_crypto::sha256(&[1]),
+            backup_digest: Some(rtk_crypto::sha256(&stored)),
+            nonce: [4; 16],
+            expiry: SystemClock.now().saturating_add(DurationMs::from_mins(4)),
+        },
+        &human.device_key,
+    )
+    .unwrap();
+    use rtkd_core::roles::OpaqueOperation;
+    daemon
+        .call(AuthorityRequest::Opaque(OpaqueOperation::StageBackup {
+            authorization: partial.clone(),
+            offset: 0,
+            bytes: stored[..128].to_vec(),
+        }))
+        .await
+        .unwrap();
+    let refused = daemon
+        .call_with(
+            AuthorityRequest::Opaque(OpaqueOperation::Upload {
+                authorization: partial,
+                encrypted_backup: None,
+            }),
+            Some(&[1]),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
     // One byte more is the service's refusal, not a malformed frame, and replaces nothing.
     let too_big = vec![1; MAX_ENCRYPTED_BACKUP + 1];
     let refusal = store_backup(&daemon, &mut org, &human, &passphrase, &too_big, 3)
@@ -3983,24 +4072,24 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let secret = creator.path().join("bearer");
     std::fs::write(&secret, bearer.as_bytes()).unwrap();
     std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let args = json!({
-        "space": space["result"]["space"], "level": "L1", "verb": "enroll", "mode": "once",
-        "messages": [], "rights": [], "gateway": null, "approval": null, "shortener": null,
-        "expiry": SystemClock.now().saturating_add(DurationMs::from_mins(30)),
-        "enroll": {
-            "principal": "agent", "approve_on_redeem": true,
-            "org_ticket": {"ticket": rtk_api::dto::Rce::new(&ticket).unwrap()},
-        },
-    });
+    let held = creator.path().join("ticket");
+    let text = serde_json::to_string(&rtk_api::dto::Rce::new(&ticket).unwrap()).unwrap();
+    std::fs::write(&held, text).unwrap();
     let created = at(&[
-        "link",
-        "create",
+        "invite",
+        space["result"]["space"].as_str().unwrap(),
+        "--link",
+        "--enroll",
+        "agent",
+        "--org-ticket",
+        held.to_str().unwrap(),
         "--org-ticket-bearer-file",
         secret.to_str().unwrap(),
-        "--args",
-        &args.to_string(),
     ]);
     assert_eq!(created["status"], "completed", "{created}");
+    // The ticket ends in an hour, and no link outlives what it hands over.
+    let ends = serde_json::from_value(created["result"]["expiry"].clone()).unwrap();
+    assert!(ticket.expiry >= ends, "{created}");
 
     let url = agents.path().join("url");
     std::fs::write(&url, created["result"]["share_url"].as_str().unwrap()).unwrap();
@@ -4118,8 +4207,143 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
         )
     };
     assert!(paste()["result"]["share_url"].is_string());
-    assert_eq!(paste()["outcome"], "overloaded");
+    let refused = paste();
+    assert_eq!(refused["outcome"], "overloaded");
+    let reason = refused["reason"].as_str().unwrap();
+    assert!(reason.contains("org-root end-probation"), "{reason}");
+    // The org's operator ends it at the authority. The broker and the machine hear of it there.
+    let end = org.command(rtk_authority::EndProbation { principal: agent });
+    let (AuthorityResponse::ProbationEnded(ended), _) = service
+        .call(AuthorityRequest::EndProbation(end))
+        .await
+        .unwrap()
+    else {
+        panic!("the end of the probation")
+    };
+    assert!(!ended.statement.probationary);
+    wait_for(|| async { paste()["result"]["share_url"].is_string().then_some(()) }).await;
     for daemon in [new, host, service] {
         daemon.stop().await;
     }
+}
+
+#[path = "support/security_key.rs"]
+mod security_key;
+
+/// §§4.2, 20.1. Use the real CLI, the daemon's owner route and the
+/// provisioned authority. A valid touch alone cannot admit the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_security_key_approves_a_device_code_only_in_a_separated_session() {
+    use rtk_crypto::{KeyClass, SigningKey, X25519Public};
+    use rtkd_core::endpoint::EndpointRuntime;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::Arc,
+    };
+    let mut org = Org::new();
+    let (provision, kt) = org.enrollment_broker();
+    let service = start_enrollment_host(&org).await;
+    let machine = || {
+        let state = tempfile::tempdir().unwrap();
+        let file = state.path().join("remote-broker.rce");
+        std::fs::write(file, rtk_codec::to_vec(&provision).unwrap()).unwrap();
+        let file = state.path().join("kt-trust.rce");
+        std::fs::write(file, rtk_codec::to_vec(&kt).unwrap()).unwrap();
+        state
+    };
+    let creator = machine();
+    let human = enroll_approver(&mut org, &service, creator.path()).await;
+    support::keep_controllers(creator.path(), &human);
+    let runtime = Arc::new(EndpointRuntime::open(creator.path()).await.unwrap());
+    runtime
+        .start_remote_broker(&provision.endpoint)
+        .await
+        .unwrap();
+    rtkd_core::identity::maintain(&runtime).await.unwrap();
+    let local = api::Api::start(creator.path(), runtime.clone()).await;
+    let key = security_key::SigningKey::new(creator.path().join("key"));
+    let with_key = |args: &[&str], code: &str| {
+        let mut child = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+            .env_clear()
+            .current_dir(creator.path())
+            .env("PATH", key.path())
+            .env("RTK_API_SOCKET", creator.path().join("api.sock"))
+            .env("RTK_API_TOKEN", local.owner.as_str())
+            .args(["--json", "enroll", "--security-key"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if !code.is_empty() {
+            writeln!(child.stdin.take().unwrap(), "{code}").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        reply["reply"].clone()
+    };
+    let enrolled = with_key(&[], "");
+    assert_eq!(enrolled["status"], "completed", "{enrolled}");
+    let agent_state = machine();
+    let agent = Daemon::start(agent_state.path()).await;
+    let workspace = tempfile::tempdir().unwrap();
+    let start = ask(&agent, workspace.path(), &["enroll", "--device-code"]);
+    let pending = &start["result"]["pending_device_code"];
+    let ticket = pending["ticket"].as_str().unwrap();
+    let code = start["result"]["code"].as_str().unwrap();
+    let controllers = org.controllers();
+    let mut plan = org.agent_plan(5, controllers);
+    plan.principal = serde_json::from_value(pending["principal"].clone()).unwrap();
+    let selection = serde_json::json!({"device":start["result"]["device"],"plan":plan}).to_string();
+    let args = ["--approve-device-code", ticket, "--args", &selection];
+    let before = key.touches();
+    let refused = with_key(&args, code);
+    assert_eq!(refused["outcome"], "separation-required", "{refused}");
+    assert_eq!(key.touches(), before);
+    let signer = SigningKey::generate(&mut rtk_crypto::OsRng, KeyClass::Device);
+    let custodian = X25519Public::from_bytes([84; 32]);
+    let endpoint = runtime.endpoint();
+    endpoint
+        .certify_custodian(
+            custodian,
+            signer.verifying_key(),
+            Vec::new(),
+            rtk_types::CustodianClass::Sc2,
+            [9; 32],
+        )
+        .await
+        .unwrap();
+    endpoint
+        .state_agents_apart(Some(
+            Signed::sign(rtk_identity::AgentsApart { custodian }, &signer).unwrap(),
+        ))
+        .await
+        .unwrap();
+    wait_for(|| async {
+        rtkd_core::identity::maintain(&runtime).await.ok()?;
+        let entry = org.kt_entry(&service, human.principal).await?;
+        (entry
+            .attributes
+            .contains(&rtk_kt::KtAttribute::TouchDevice(human.device))
+            && entry
+                .attributes
+                .iter()
+                .any(|attribute| matches!(attribute, rtk_kt::KtAttribute::ExternalKeyRole(_))))
+        .then_some(())
+    })
+    .await;
+    let approved = with_key(&args, code);
+    assert_eq!(approved["status"], "completed", "{approved}");
+    assert_eq!(key.touches(), before + 1);
+    let installed = ask(
+        &agent,
+        workspace.path(),
+        &["enroll", "--poll-device-code", ticket],
+    );
+    assert!(installed["result"]["credential"].is_string(), "{installed}");
+    agent.stop().await;
+    local.close().await;
+    service.stop().await;
 }

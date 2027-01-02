@@ -288,6 +288,7 @@ where
 {
     let bytes = match &request.step {
         IntroductionStep::FromMember { sealed: bytes, .. }
+        | IntroductionStep::FromPartnerSpace { sealed: bytes, .. }
         | IntroductionStep::Introduce(bytes)
         | IntroductionStep::Answer(bytes)
         | IntroductionStep::Refuse(bytes)
@@ -301,28 +302,57 @@ where
         IntroductionStep::FromMember {
             shared_space,
             sealed,
-        } => (IntroductionStep::Introduce(sealed), Some(shared_space)),
+        } => (
+            IntroductionStep::Introduce(sealed),
+            Some((shared_space, shared.broker_id())),
+        ),
+        IntroductionStep::FromPartnerSpace {
+            shared_space,
+            sequencer,
+            sealed,
+        } => (
+            IntroductionStep::Introduce(sealed),
+            Some((shared_space, sequencer)),
+        ),
         step => (step, None),
     };
-    if matches!(step, IntroductionStep::Introduce(_)) {
-        // A probationary identity introduces itself to nobody (§13.3).
-        if caller.probationary && request.recipient != caller.principal {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        if request.recipient != caller.principal
-            && shared
-                .consent_filter(request.recipient)
-                .await?
-                .is_some_and(|filter| filter.closed_to_introductions)
-        {
-            // Never trust a sender-supplied classification. Check both parties on a
-            // roster we sequence, before taking the recipient's mailbox lock.
-            let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
-            let uniform = |error: BrokerError| match error.outcome() {
-                Outcome::NotFound => closed(),
-                _ => error,
-            };
-            let space = common.ok_or_else(closed)?;
+    let introducing = matches!(step, IntroductionStep::Introduce(_));
+    let mut verified_member = false;
+    if introducing
+        && let Some((space, sequencer)) = common
+        && request.recipient != caller.principal
+        && shared
+            .consent_filter(request.recipient)
+            .await?
+            .is_some_and(|filter| filter.closed_to_introductions)
+    {
+        // Never trust a sender-supplied classification. Check both parties on a
+        // current roster before taking the recipient's mailbox lock.
+        let closed = || BrokerError::refused(Outcome::DeclinedByRecipientPolicy);
+        let uniform = |error: BrokerError| match error.outcome() {
+            Outcome::NotFound => closed(),
+            _ => error,
+        };
+
+        if !shared.keys.is_own_id(&sequencer) {
+            let federation = shared.federation.as_ref().ok_or_else(closed)?;
+            federation
+                .shared_membership(
+                    sequencer,
+                    space,
+                    caller,
+                    request.recipient,
+                    &shared.keys.own_line(),
+                )
+                .await
+                .map_err(uniform)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Introductions,
+                "sequencer confirmed both members for a closed recipient",
+                space
+            );
+        } else {
             let (evidence, required) =
                 crate::identity::co_member(shared, caller, space, request.recipient)
                     .await
@@ -337,11 +367,17 @@ where
             .await
             .map_err(uniform)?;
         }
+        verified_member = true;
     }
-    let now = shared.now();
     let scope = Scope::Principal(request.recipient);
     let lock = shared.scope_lock(scope);
     let _guard = lock.lock().await;
+    let filter = if introducing {
+        shared.consent_filter(request.recipient).await?
+    } else {
+        None
+    };
+    let now = shared.now();
     let mut txn = shared
         .journals
         .primary
@@ -374,6 +410,16 @@ where
             return Ok(());
         }
         (None, IntroductionStep::Introduce(bytes)) => {
+            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
+            // On probation it introduces itself to no stranger (§13.3): to nobody of another
+            // organization, nor to a principal this broker knows nothing of, which the refusal
+            // doesn't tell apart.
+            if caller.probationary
+                && request.recipient != caller.principal
+                && org != Some(caller.org)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
             // A principal that publishes no card here cannot be reached here (§13.9: uniform).
             if read::<Vec<DeviceId>, _>(&mut txn, cards_key())
                 .await?
@@ -381,7 +427,24 @@ where
             {
                 return Err(BrokerError::not_found());
             }
-            let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
+            // Count only a new submission. Retrying an accepted step does not
+            // spend another slot, and answers to it are never introductions.
+            if let Some(filter) = filter {
+                let world = rtk_policy::ConsentWorld {
+                    shared_space: verified_member,
+                    sender: Some(caller.principal),
+                    sender_org: Some(caller.org),
+                    sender_kind: Some(caller.credential.statement.kind),
+                    ..Default::default()
+                };
+                if shared
+                    .consent_ceiling(filter, now, rtk_proto::ConsentAction::Contact, world)
+                    .await?
+                    .is_none()
+                {
+                    return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+                }
+            }
             let (category, rate) = if org == Some(caller.org) {
                 ("introduction-in-org", shared.rates.introductions_in_org)
             } else {

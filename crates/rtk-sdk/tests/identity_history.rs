@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 use common::broker::JournalPage;
 use common::recovery::{Device, device_key, journaled, objection, signed, with_code};
@@ -21,49 +21,22 @@ use rtk_sdk::{
     BackupRecipient, BrokerClient, ChainEntry, Compose, DeviceSetNotice, Endpoint, IdentityNotice,
     PrincipalFacts, SpaceKind,
 };
+use rtk_testkit::logged;
 use rtk_types::{
     ControllerSeparation, DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId,
     Timestamp,
 };
-use tracing_subscriber::prelude::*;
 
-/// What the program logged in this process, from the first call on.
-fn logged() -> &'static Mutex<Vec<u8>> {
-    struct Log;
-    impl std::io::Write for Log {
-        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-            logged().lock().unwrap().write(line)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    static LOGGED: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    LOGGED.get_or_init(|| {
-        let only = tracing_subscriber::filter::Targets::new()
-            .with_default(tracing::Level::WARN)
-            .with_target("rtk_sdk::device_history", tracing::Level::DEBUG);
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(|| Log)
-            .finish()
-            .with(only)
-            .init();
-        Mutex::default()
-    })
-}
-
-/// The lines that say that a recovery of `principal` on `device` is ignored, and why.
+/// The sentences that say that a recovery of `principal` on `device` is ignored, and why.
 fn ignored(principal: PrincipalId, device: DeviceId) -> Vec<String> {
-    let log = String::from_utf8(logged().lock().unwrap().clone()).unwrap();
-    let names = [
-        "a recovery of an identity is ignored".to_owned(),
-        principal.to_string(),
-        device.to_string(),
-    ];
-    log.lines()
-        .filter(|line| names.iter().all(|name| line.contains(name)))
+    logged()
+        .iter()
+        .filter(|row| {
+            row["fields"]["principal"] == principal.to_string()
+                && row["fields"]["device"] == device.to_string()
+        })
+        .filter_map(|row| row["sentence"].as_str())
+        .filter(|sentence| sentence.starts_with("a recovery of an identity is ignored"))
         .map(str::to_owned)
         .collect()
 }
@@ -216,6 +189,7 @@ async fn a_code_that_was_objected_to_gets_no_backup() {
         .unwrap();
     let veto = objection(&certificate, recovered_at, &signer);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: thief.id,
         removed_at: pki.now().saturating_add(DurationMs::from_mins(1)),
@@ -409,6 +383,8 @@ async fn a_code_hands_over_to_the_next_one() {
     let (next, last) = (fresh(8), fresh(9));
     let rotation = |to: &RecoveryCode, by: &RecoveryCode, rotated_at| {
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal,
             new_key: to.verifying_key(),
@@ -478,6 +454,48 @@ async fn a_code_hands_over_to_the_next_one() {
             .len(),
         2
     );
+    // A device and the current code can also rotate to a non-exportable signer.
+    let token = rtk_crypto::SigningKey::generate(
+        &mut SeededRng::from_u64(879),
+        rtk_crypto::KeyClass::RecoverySigner,
+    );
+    let token_key = token.verifying_key();
+    let change = signed(
+        RecoveryKeyRotation {
+            role: None,
+            controllers: None,
+            backup_key: None,
+            principal,
+            new_key: token_key,
+            old_key: Some(last.verifying_key()),
+            rotated_at: in_force().await.not_before,
+        },
+        &last,
+    );
+    alice
+        .endpoint
+        .change_recovery_code(&client, change)
+        .await
+        .unwrap();
+    let asked = in_force().await;
+    assert_eq!(asked.signer, token_key);
+    let replacement = fresh(33);
+    let request = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
+        backup_key: None,
+        principal,
+        new_key: replacement.verifying_key(),
+        old_key: Some(token_key),
+        rotated_at: asked.not_before,
+    };
+    let authorized = rtk_proto::Signed::sign(request, &token).unwrap();
+    alice
+        .endpoint
+        .change_recovery_code(&client, authorized)
+        .await
+        .unwrap();
+    assert_eq!(in_force().await.signer, replacement.verifying_key());
     client.close().await;
 }
 
@@ -505,6 +523,8 @@ async fn the_first_of_two_changes_of_a_code_counts_on_every_device() {
         assert_eq!(asked.signer, code.verifying_key());
         let next = RecoveryCode::generate(&mut SeededRng::from_u64(20 + index as u64));
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal,
             new_key: next.verifying_key(),
@@ -975,6 +995,8 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             Some(recovery(&code).await)
         };
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal,
             new_key: next.verifying_key(),
@@ -989,6 +1011,7 @@ async fn whoever_reads_the_journal_knows_the_same_whatever_they_heard_before() {
             signer: key.verifying_key(),
         });
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal,
             device: phone.device,
             removed_at: now().await,
@@ -1053,11 +1076,14 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
     };
     let (key, _) = met.first_device();
     let consent = rtk_identity::DeviceSetRecoveryRemoval {
+        role: None,
         principal,
         device: phone.device,
         removed_at: now().await,
     };
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),
@@ -1065,6 +1091,7 @@ async fn a_removal_heard_of_before_its_settlement_does_not_keep_the_old_code() {
         old_key: Some(code.verifying_key()),
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.device,
         removed_at: now().await,
@@ -1153,6 +1180,8 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
     let certificate = new.recovered(principal, &code, now().await);
     let recovery = new.announcement(&certificate, &code);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: other_code(9_763).verifying_key(),
@@ -1167,6 +1196,7 @@ async fn a_recovery_read_late_brings_no_removed_device_back() {
         signer: key.verifying_key(),
     };
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: phone.id,
         removed_at: now().await,
@@ -1391,6 +1421,7 @@ async fn revocation_takes_the_only_administrator_and_a_direct_peer_out() {
         .unwrap()
         .unwrap();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: met.alice.device,
         removed_at: met.pki.now(),
@@ -1453,6 +1484,7 @@ async fn a_thiefs_late_code_is_refused_by_every_member() {
     assert_eq!(met.read_by(0).await.recovery_key, None);
     let signer = rtk_crypto::KeyStore::signing_key(&*phone.keystore, rtk_sdk::DEVICE_KEY);
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: met.alice.device,
         removed_at: met.pki.now(),
@@ -1548,6 +1580,55 @@ async fn a_first_code_that_somebody_else_made_is_shown_to_the_person() {
     assert!(journaled.unwrap());
 }
 
+/// A rotation can name the locally generated public key again. That does
+/// not mean the owner has accepted the first signer in this history (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotation_back_to_the_local_key_does_not_clear_the_first_code_alert() {
+    let mut met = Met::new([9_601]).await;
+    let (key, since) = met.first_device();
+    let local = with_code(&mut met.alice).await;
+    let foreign = other_code(9_602);
+    met.bind(&foreign, &key, since).await;
+    let endpoint = &met.alice.endpoint;
+    endpoint.sync_identity(&met.a).await.unwrap();
+    let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
+        backup_key: None,
+        principal: met.alice.principal,
+        new_key: local.verifying_key(),
+        rotated_at: met
+            .pki
+            .now()
+            .max(since.saturating_add(DurationMs::from_millis(1))),
+        old_key: Some(foreign.verifying_key()),
+    };
+    met.submit(IdentityRecord::DeviceSet(
+        DeviceSetChange::RecoveryRotated {
+            device_signature: key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: signed(rotation, &foreign),
+            signer: key.verifying_key(),
+        },
+    ))
+    .await;
+    endpoint.sync_identity(&met.a).await.unwrap();
+    assert_eq!(
+        endpoint.recovery_signer().await.unwrap(),
+        Some(local.verifying_key())
+    );
+    assert!(endpoint.foreign_first_code().await.unwrap().is_some());
+    assert!(endpoint.unsaved_recovery_code().await.unwrap().is_none());
+    assert!(endpoint.prepare_recovery_handoff().await.unwrap().is_none());
+    assert!(
+        !endpoint
+            .replace_unreleased_code(&met.a, other_code(9_603).verifying_key(), None)
+            .await
+            .unwrap()
+    );
+}
+
 /// §4.6: somebody recovers with the code of theirs that Alice's journal goes by, while her computer
 /// keeps the one it made. The others take the device on. She sees the recovery all the same, and her
 /// objection counts for them.
@@ -1631,6 +1712,7 @@ async fn a_separate_device_that_is_gone_still_counts() {
     assert!(had(&met).await);
     let (key, _) = met.first_device();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device: phone.device,
         removed_at: met.pki.now().saturating_add(DurationMs::from_millis(1)),
@@ -1727,6 +1809,34 @@ async fn a_key_change_that_was_never_journaled_does_not_hide_the_code() {
     assert!(devices(&held).contains(&new.id));
 }
 
+/// A pending rotation is already in the journal. The device still uses
+/// its installed key until a session opens with the next one (§4.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_ceremony_uses_the_installed_key_until_the_switch() {
+    let met = Met::new([9_654]).await;
+    let alice = &met.alice;
+    let endpoint = &alice.endpoint;
+    let setup = endpoint.prepare_recovery_handoff().await.unwrap().unwrap();
+    assert!(endpoint.journal_first_code(&met.a).await.unwrap());
+    let rotate = rtk_sdk::identity_ops::IdentityDecision::RotateDevice {
+        device: alice.device,
+    };
+    let proposal = endpoint.prepare_identity_decision(rotate).await.unwrap();
+    let confirmation = common::confirmed(alice, proposal).await;
+    endpoint
+        .confirm_identity(&met.a, proposal, confirmation)
+        .await
+        .unwrap();
+    let changes = endpoint.device_rotations(alice.principal).await.unwrap();
+    assert_eq!(changes[0].old_key, endpoint.device_key());
+    let confirmation = common::confirmed(alice, setup).await;
+    let code = endpoint.take_recovery_handoff(confirmation).await.unwrap();
+    assert_eq!(
+        RecoveryCode::from_bytes(&code).unwrap().verifying_key(),
+        endpoint.recovery_signer().await.unwrap().unwrap()
+    );
+}
+
 /// §4.6: a server that takes the first code and does not show it in the journal has not recorded it.
 /// Nobody would ever accept that code, so no further device is let in on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1764,6 +1874,8 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
         let (key, _) = met.first_device();
         let second = other_code(seed + 4);
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal,
             new_key: second.verifying_key(),
@@ -1782,6 +1894,7 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
         met.read_by(0).await;
         if removed {
             let removal = rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal,
                 device: phone.device,
                 removed_at: met.pki.now().saturating_add(DurationMs::from_millis(1)),
@@ -1959,6 +2072,7 @@ async fn removed_by(
     // A change is dated after what it builds on.
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: gone.principal,
         device: gone.device,
         removed_at: pki.now(),
@@ -1984,6 +2098,15 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
         stolen.round().await;
         stolen.hear(&[removal]).await;
         assert!(stolen.is_removed().await);
+        assert!(
+            stolen
+                .bob
+                .endpoint
+                .departures(stolen.spaces[0])
+                .await
+                .unwrap()
+                .is_empty()
+        );
         stolen.round().await;
         assert_eq!(stolen.is_in().await, 1, "for what her journal does not say");
 
@@ -1997,6 +2120,25 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
         assert_eq!(stolen.is_removed().await, !objected);
         stolen.close().await;
     }
+}
+
+/// The caller can name every space whose membership change did not land (§4.7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unconfirmed_removals_name_each_remaining_space() {
+    let stolen = Stolen::from_spaces(2).await;
+    stolen.broker.keep(&[stolen.alice.device]);
+    let targets = stolen.spaces.iter().map(|s| (*s, stolen.alice.device));
+    let result = stolen
+        .bob
+        .endpoint
+        .take_out_revoked(&stolen.b, targets)
+        .await;
+    assert_eq!(
+        result.left,
+        stolen.spaces.iter().copied().collect::<BTreeSet<_>>()
+    );
+    assert_eq!(stolen.is_in().await, 2);
+    stolen.close().await;
 }
 
 /// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her
@@ -2285,6 +2427,7 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
         };
         let removed = |device, key: &SigningKey, removed_at| {
             let removal = rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal,
                 device,
                 removed_at,
@@ -2317,6 +2460,8 @@ async fn what_was_heard_of_first_does_not_change_what_the_journal_says() {
         let changes = match case {
             SpentCode => {
                 let rotation = RecoveryKeyRotation {
+                    role: None,
+                    controllers: None,
                     backup_key: None,
                     principal,
                     new_key: other_code(9_851).verifying_key(),
@@ -2780,6 +2925,7 @@ impl Journal {
 
     fn removed(&self, device: &Device, by: &SigningKey, at: i64) -> DeviceSetChange {
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal: self.met.alice.principal,
             device: device.id,
             removed_at: self.at(at),
@@ -2806,6 +2952,8 @@ impl Journal {
 
     fn recoded(&self, from: &RecoveryCode, to: u64, by: &SigningKey, at: i64) -> DeviceSetChange {
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal: self.met.alice.principal,
             new_key: other_code(to).verifying_key(),
@@ -3110,6 +3258,7 @@ async fn a_new_key_counts_again_once_the_removal_does_not() {
     let recovered_at = recovered.receipt.statement.sequenced_at;
     let objected = entry(objection(&certificate, recovered_at, &key));
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal,
         device: tablet.id,
         removed_at: pki.now(),
@@ -3151,6 +3300,7 @@ async fn a_removed_device_does_not_start_a_new_key() {
     let device = phone.device;
     let (key, _) = met.first_device();
     let removal = rtk_identity::DeviceSetRemoval {
+        ground: None,
         principal: met.alice.principal,
         device,
         removed_at: met.pki.now(),
@@ -3765,16 +3915,20 @@ impl Journal {
         let (principal, device) = (self.met.alice.principal, device.id);
         let (removed_at, rotated_at) = (self.at(at), self.at(at));
         let consent = rtk_identity::DeviceSetRecoveryRemoval {
+            role: None,
             principal,
             device,
             removed_at,
         };
         let removal = rtk_identity::DeviceSetRemoval {
+            ground: None,
             principal,
             device,
             removed_at,
         };
         let rotation = RecoveryKeyRotation {
+            role: None,
+            controllers: None,
             backup_key: None,
             principal,
             new_key: other_code(to).verifying_key(),
@@ -3805,17 +3959,17 @@ impl Journal {
     /// How many entries about Alice's devices there were, and how many steps Bob took, each time that
     /// he derived her devices since the caller's snapshot. Other readers keep their lines.
     fn derived_since(&self, offset: usize) -> Vec<(f64, f64)> {
-        let log = logged().lock().unwrap()[offset..].to_vec();
-        let log = String::from_utf8(log).unwrap();
         let principal = self.met.alice.principal.to_string();
-        let number = |line: &str, name: &str| -> f64 {
-            let (_, rest) = line.split_once(name).unwrap();
-            let end = rest.find(' ').unwrap_or(rest.len());
-            rest[..end].trim().parse().unwrap()
-        };
-        log.lines()
-            .filter(|line| line.contains("derived the devices") && line.contains(&principal))
-            .map(|line| (number(line, "entries="), number(line, "steps=")))
+        logged()[offset..]
+            .iter()
+            .filter(|row| {
+                row["sentence"] == "derived the devices of an identity"
+                    && row["fields"]["principal"] == principal.as_str()
+            })
+            .map(|row| {
+                let number = |name: &str| row["fields"][name].as_f64().unwrap();
+                (number("entries"), number("steps"))
+            })
             .collect()
     }
 
@@ -4052,12 +4206,11 @@ async fn only_so_many_recoveries_count() {
     assert_eq!(gone(&read), [journal.phone.id]);
 }
 
-/// §4.6: a recovery to which somebody journals thousands of objections that no device signed counts as
-/// objected to, because nobody goes on checking them for ever: what its device links behind them counts
-/// for nothing. A few of them change nothing.
+/// §4.6: neither an invalid objection nor thousands of them count. A real
+/// objection behind them still prevents the recovered device from linking.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_flood_of_objections_ends_what_a_recovery_may_do() {
-    for (seed, objections, links) in [(20_080, 5, true), (20_090, 2_800, false)] {
+async fn only_signed_objections_end_what_a_recovery_may_do() {
+    for (seed, links) in [(20_080, true), (20_090, false)] {
         let journal = Journal::new(seed, |_| Vec::new()).await;
         let pki = &journal.met.pki;
         let recovered = Device::new(104);
@@ -4066,10 +4219,13 @@ async fn a_flood_of_objections_ends_what_a_recovery_may_do() {
             recovered.recovered(journal.met.alice.principal, &journal.code, journal.at(20));
         let mut entries = journal.listed(vec![recovered.announcement(&certificate, &journal.code)]);
         let at = entries.last().unwrap().receipt.statement.sequenced_at;
-        let nobody =
-            (0..objections).map(|number| objection(&certificate, at, &one_of_many(number)));
+        let nobody = (0..2_800).map(|number| objection(&certificate, at, &one_of_many(number)));
+        let valid = (!links).then(|| objection(&certificate, at, &journal.key));
         let linked = journal.linked(&desk, (recovered.id, &recovered.key), 30);
-        for record in nobody.chain([IdentityRecord::DeviceSet(admitted(linked))]) {
+        for record in nobody
+            .chain(valid)
+            .chain([IdentityRecord::DeviceSet(admitted(linked))])
+        {
             entries.push(journaled(pki, entries.len() as u64 + 1, pki.now(), record));
         }
         journal.met.broker.keep_journal(entries);
@@ -4186,7 +4342,7 @@ async fn the_pages_of_a_journal_are_taken_on_together() {
     let journal = Journal::new(20_120, |_| Vec::new()).await;
     let records = journal.many_keys(&journal.phone, 1_000);
     journal.met.broker.keep_journal(journal.listed(records));
-    let offset = logged().lock().unwrap().len();
+    let offset = logged().len();
     assert_eq!(journal.met.read_by(0).await.rotations.len(), 1_000);
     let entries: Vec<_> = journal
         .derived_since(offset)
@@ -4236,6 +4392,8 @@ async fn a_pending_grant_yields_only_to_a_recorded_spend() {
     );
     let next = other_code(10_013);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal,
         new_key: next.verifying_key(),
@@ -4435,6 +4593,7 @@ async fn review_full_code_list_is_checked_before_settlement() {
     let proof = rtk_identity::SettlementProof {
         consent: signed(
             rtk_identity::DeviceSetRecoveryRemoval {
+                role: None,
                 principal,
                 device: j.phone.id,
                 removed_at: request.not_before,
@@ -4443,6 +4602,8 @@ async fn review_full_code_list_is_checked_before_settlement() {
         ),
         rotation: signed(
             RecoveryKeyRotation {
+                role: None,
+                controllers: None,
                 backup_key: None,
                 principal,
                 new_key: other_code(57_000).verifying_key(),
@@ -4562,7 +4723,7 @@ async fn code_history_work_is_bounded_per_entry_in_each_derivation() {
     for changes in [64, 256, 257] {
         let count = changes + 2;
         j.met.broker.keep_journal(entries[..count].to_vec());
-        let offset = logged().lock().unwrap().len();
+        let offset = logged().len();
         let read = j.met.read_by(0).await;
         assert_eq!(read.recovery_changes.len(), changes);
         let work = j.derived_since(offset);
@@ -5158,6 +5319,8 @@ async fn order_review_legacy_change_does_not_wait_for_an_unnamed_code() {
     let mut j = Journal::new(31_170, |_| vec![]).await;
     let a = other_code(31_171);
     let rotation = RecoveryKeyRotation {
+        role: None,
+        controllers: None,
         backup_key: None,
         principal: j.met.alice.principal,
         old_key: None,
@@ -5303,4 +5466,166 @@ async fn filling_a_gap_preserves_the_first_report_of_a_repeated_code() {
         let alerts = endpoint.transparency_status().await.unwrap().alerts;
         assert_eq!(alerts.as_slice(), std::slice::from_ref(&report));
     }
+}
+
+/// §4.6. A broker receipt is no substitute for the deciding device's confirmation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_require_the_deciding_devices_own_removal_confirmation() {
+    use rtk_proto::{
+        CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
+    };
+    let mut j = Journal::new(31_080, |_| vec![]).await;
+    let principal = j.met.alice.principal;
+    let device = j.phone.id;
+    let expiry = j.at(100);
+    let proposal = Proposal {
+        id: rtk_types::ProposalId::from_bytes([8; 16]),
+        class: CeremonyClass::DeviceLinking,
+        principal,
+        decision: Vec::new(),
+        created_at: j.at(6),
+        expiry,
+    };
+    let shown = rtk_identity::render_device_removal(principal, device, expiry);
+    let confirmation = CeremonyConfirmation {
+        proposal: proposal.id,
+        class: proposal.class,
+        decision: CeremonyDecision::Confirm,
+        rendered: rtk_proto::rendered_digest(&proposal, &shown).unwrap(),
+        channel: CeremonyChannel::SeparateDevice,
+        device,
+        confirmed_at: j.at(6),
+    };
+    let approved = |signer: &SigningKey| {
+        Some(rtk_identity::RemovalGround::Confirmed {
+            confirmation: Box::new(Signed::sign(confirmation.clone(), signer).unwrap()),
+            expiry,
+        })
+    };
+    let remove = |ground, time| {
+        IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+            removal: Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal,
+                    device,
+                    ground,
+                    removed_at: j.at(time),
+                },
+                &j.tablet.key,
+            )
+            .unwrap(),
+            signer: j.tablet.key.verifying_key(),
+        })
+    };
+    let entries = j.taken_at(vec![
+        (5, j.decides(&j.phone)),
+        (6, remove(None, 6)),
+        (
+            7,
+            remove(Some(rtk_identity::RemovalGround::Administrator), 7),
+        ),
+        (8, remove(approved(&j.tablet.key), 8)),
+        (100, remove(approved(&j.phone.key), 9)),
+        (10, remove(approved(&j.phone.key), 10)),
+    ]);
+    // The authority can disclose this one fact without a device's host
+    // marks or the identities of any other device.
+    let status = rtk_identity::ControllerStatus {
+        principal,
+        deciding: Some(device),
+        set: common::controllers(principal),
+        authority: j.met.pki.authority_cert.clone(),
+        at: j.at(5),
+    };
+    let signed = Signed::sign(status, &j.met.pki.authority).unwrap();
+    let mut forged = signed.clone();
+    forged.statement.deciding = Some(j.tablet.id);
+    let root = rtk_identity::OrgRoot::new(j.met.pki.org, j.met.pki.root.verifying_key());
+    assert!(rtk_identity::ControllerStatus::verify(&forged, principal, &root, j.at(5)).is_err());
+    let mut limited = entries.clone();
+    let index = limited.len() - 6;
+    limited[index] = journaled(
+        &j.met.pki,
+        limited[index].receipt.statement.position,
+        j.at(5),
+        IdentityRecord::Posture {
+            principal,
+            status: Some(Box::new(signed)),
+            declaration: Vec::new(),
+        },
+    );
+    assert!(
+        j.agreed(&limited[..limited.len() - 1], &[])
+            .await
+            .0
+            .contains(&device)
+    );
+    assert!(!j.agreed(&limited, &[]).await.0.contains(&device));
+    let before = j.agreed(&entries[..entries.len() - 1], &[]).await;
+    assert!(before.0.contains(&device));
+    let after = j.agreed(&entries, &[]).await;
+    assert!(!after.0.contains(&device));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_threshold_replaces_a_lost_code_and_the_chain_replays_alone() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.serve_journal_pages(JournalPage::Kept);
+    let mut alice = Member::enroll(&pki, 9_581, PrincipalKind::Agent).await;
+    let principal = alice.principal;
+    let previous = with_code(&mut alice).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let state = alice.endpoint.identity_state().await.unwrap();
+    let request = alice.endpoint.code_change_request().await.unwrap();
+    let [first, second] = common::controller_keys(principal);
+    let next = RecoveryCode::generate(&mut SeededRng::from_u64(482));
+    let propose = |keys: &[&SigningKey]| {
+        rtk_identity::ControllerHandover::propose(&request, &state, &next, keys)
+    };
+    assert!(propose(&[&first, &first]).is_err());
+    let change = propose(&[&first, &second]).unwrap();
+    assert!(change.verify(&previous.verifying_key()).is_err());
+    alice
+        .endpoint
+        .change_recovery_code(&client, change)
+        .await
+        .unwrap();
+    let facts = alice.endpoint.identity_facts(principal).await.unwrap();
+    let base = &facts.chain[0];
+    let mut set = rtk_identity::DeviceSet::from_initial(
+        base.certificate.clone(),
+        &base.signer,
+        Some(previous.verifying_key()),
+    )
+    .unwrap()
+    .with_enrolled_controllers(&facts.credential.statement)
+    .unwrap();
+    let held = &facts.recovery_changes[0];
+    set.rotate_recovery_key(held.rotation.clone(), held.device_signature, &held.signer)
+        .unwrap();
+    assert_eq!(set.recovery_key(), Some(next.verifying_key()));
+    assert!(
+        set.rotate_recovery_key(held.rotation.clone(), held.device_signature, &held.signer)
+            .is_err()
+    );
+    client.close().await;
+}
+
+/// A signed settlement trying to reinstate the first signer consumes no
+/// authorization. Only the second settlement takes effect (§4.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settlement_cannot_remove_a_device_without_retiring_the_code() {
+    let j = Journal::new(31_601, |_| vec![]).await;
+    let current = other_code(31_602);
+    let entries = j.listed(vec![
+        IdentityRecord::DeviceSet(j.recoded(&j.code, 31_602, &j.key, 10)),
+        j.settled(&j.phone, &j.key, (&current, 9_921), 20),
+        j.settled(&j.tablet, &j.key, (&current, 31_603), 30),
+    ]);
+    j.met.broker.keep_journal(entries);
+    let held = j.met.read_by(0).await;
+    assert_eq!(gone(&held), [j.tablet.id]);
+    assert_eq!(counting(&held).1, Some(other_code(31_603).verifying_key()));
 }

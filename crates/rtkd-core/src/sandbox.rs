@@ -6,6 +6,7 @@
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
+use rtk_env::log::{Step, note};
 #[cfg(target_os = "linux")]
 use rtk_types::HasOutcome;
 use rtk_types::Outcome;
@@ -94,7 +95,7 @@ impl SandboxRequest {
 }
 
 /// One plain path component, so a name can never lead out of the directory it is made in.
-fn valid_file_name(name: &str) -> bool {
+pub(crate) fn valid_file_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
         && name
@@ -184,6 +185,9 @@ pub struct ToolBootstrap {
     pub environment: BTreeMap<String, String>,
     /// Files the program finds at /tmp/<name>.
     pub files: BTreeMap<String, String>,
+    /// What the program reads from its standard input, in place of the gate.
+    #[serde(default)]
+    pub input: Option<String>,
 }
 impl ToolBootstrap {
     /// Release the program waiting at the other end of `gate`.
@@ -207,6 +211,65 @@ struct Reply {
     outcome: Option<Outcome>,
     landlock_abi: Option<u32>,
     host_pid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use guest::no_way_out;
+
+/// The cores this process may run on, without `excluded`.
+#[cfg(target_os = "linux")]
+fn cores_besides(excluded: &[usize]) -> Result<Vec<usize>> {
+    let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
+        .map_err(|_| Error::absent("E-cell cores"))?;
+    Ok((0..nix::sched::CpuSet::count())
+        .filter(|cpu| allowed.is_set(*cpu).unwrap_or(false) && !excluded.contains(cpu))
+        .collect())
+}
+
+/// Keep this thread, and what it starts, on `cores`.
+#[cfg(target_os = "linux")]
+fn run_on(cores: &[usize]) -> Result<()> {
+    let mut set = nix::sched::CpuSet::new();
+    cores
+        .iter()
+        .try_for_each(|core| set.set(*core))
+        .and_then(|()| nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set))
+        .map_err(|_| Error::absent("E-cell cores"))
+}
+
+/// Start the program of `request` as the account `user` in this container, which the agent has for
+/// itself (PRD §17.5 "Containers"; [`crate::service::container::agent_apart`] checks that it does).
+/// It gets no privilege, the system-call filter of the nested construction, and `gate` as its input
+/// and output, on which it waits for its [`ToolBootstrap`].
+#[cfg(target_os = "linux")]
+pub(crate) fn start_in_container(
+    request: &SandboxRequest,
+    gate: std::os::unix::net::UnixStream,
+    excluded: &[usize],
+    user: (u32, u32),
+) -> Result<std::process::Child> {
+    use std::{
+        os::{fd::OwnedFd, unix::process::CommandExt},
+        process::{Command, Stdio},
+    };
+    request.validate_content()?;
+    if !excluded.is_empty() {
+        run_on(&cores_besides(excluded)?)?;
+    }
+    Ok(Command::new(crate::process::program()?)
+        .args(["sandbox", "guest-program"])
+        .env_clear()
+        .env(
+            "RTK_GUEST_REQUEST",
+            serde_json::to_string(request).map_err(|_| Error::malformed("sandbox plan"))?,
+        )
+        .stdin(Stdio::from(OwnedFd::from(gate)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .gid(user.1)
+        .uid(user.0)
+        .process_group(0)
+        .spawn()?)
 }
 
 /// The binary calls this first in main. Ordinary roles return None. Sandbox invocations always
@@ -459,7 +522,16 @@ mod linux_or_unix {
                     Ok(response) => {
                         let _ = child.kill();
                         child.wait()?;
-                        tracing::warn!(target: "rtk_service", layer = %response.layer, "sandbox setup");
+                        note!(
+                            Warn,
+                            Step::CellPrepare,
+                            "sandbox setup failed before the program started",
+                            submount = response.layer.starts_with(SUBMOUNT),
+                            outcome = response
+                                .outcome
+                                .as_ref()
+                                .unwrap_or(&Outcome::CapabilityAbsent)
+                        );
                         let reason = if response.layer.starts_with(SUBMOUNT) {
                             SUBMOUNT
                         } else {
@@ -488,15 +560,7 @@ mod linux_or_unix {
             if self.excluded.is_empty() {
                 return Ok(None);
             }
-            let allowed = nix::sched::sched_getaffinity(nix::unistd::Pid::from_raw(0))
-                .map_err(|_| Error::absent("E-cell cores"))?;
-            Ok(Some(
-                (0..nix::sched::CpuSet::count())
-                    .filter(|cpu| {
-                        allowed.is_set(*cpu).unwrap_or(false) && !self.excluded.contains(cpu)
-                    })
-                    .collect(),
-            ))
+            super::cores_besides(&self.excluded).map(Some)
         }
     }
     #[cfg(target_os = "linux")]
@@ -609,14 +673,7 @@ mod linux {
         // Off the L cells' cores before anything of the cell exists: init, the program and
         // every process they start inherit this set, and seccomp forbids changing it.
         if let Some(cores) = &plan.cores {
-            let mut set = nix::sched::CpuSet::new();
-            for core in cores {
-                layer(set.set(*core), "E-cell cores")?;
-            }
-            layer(
-                nix::sched::sched_setaffinity(unistd::Pid::from_raw(0), &set),
-                "E-cell cores",
-            )?;
+            run_on(cores)?;
         }
         let executable = crate::process::program()?;
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
@@ -819,10 +876,11 @@ mod linux {
             return Ok(0);
         };
         let mut environment = request.environment.clone();
+        let mut input = None;
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            environment = program::take_bootstrap(request)?;
+            (environment, input) = program::take_bootstrap(request)?;
         }
         let directory = if writable { "/workspace" } else { "/tmp" };
         program::become_program(
@@ -830,6 +888,7 @@ mod linux {
             &request.args,
             &environment,
             directory,
+            input,
         )
     }
     fn bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {

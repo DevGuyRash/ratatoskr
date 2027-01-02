@@ -102,6 +102,15 @@ pub mod rights {
         ROLE_EDIT,
         REPORT,
     ];
+    /// Create a link of a level, and revoke one that somebody else made (§13.8). The broker checks
+    /// it when a link is made or revoked. Whether a request to make one is answered at all is the
+    /// endpoint's to judge from the sealed grants, so [`enforces`](super::enforces) leaves it out.
+    pub const LINKS: [&str; 4] = [
+        "link:create:L0",
+        "link:create:L1",
+        "link:create:L2",
+        "link:create:L3",
+    ];
     /// Rights the broker is told of and does not enforce.
     pub const TOLD: [&str; 2] = [ROLE_CREATE, GRANT_ISSUE];
 }
@@ -133,11 +142,17 @@ const OWNER: &str = "owner";
 
 /// The broker-enforced policy of one space.
 ///
-/// Its last two fields came later. Each is left out while it says what a policy without it meant, so
+/// Optional fields are left out while they say what a policy without them meant, so
 /// a policy stored before them is read, and written again as it was (§19).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
+    /// §4.6. Members of this group permit self-replacement by external commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub external_rejoin: bool,
+    /// Confirmed time limits for already sequenced messages (§8.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tightenings: Vec<rtk_retention::policy::Tightening>,
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
     /// Roles by name, with the rights each grants.
@@ -161,14 +176,29 @@ pub struct SpacePolicy {
     pub max_hops: u32,
     /// Monetary slices. A signed header budget claim reserves its maximum before acceptance.
     pub budgets: BTreeMap<String, crate::budget::BudgetSlice>,
+    /// Position through which the publisher applied sealed spending restrictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_through: Option<rtk_types::Seq>,
     /// Whether the space allows webhooks (§17.3). Where it does not, no role grants one.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks: bool,
+    /// Fixed at creation when the members choose one public thread ID (§24 T30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only_thread: Option<rtk_types::ThreadId>,
     /// The space's own policy says Listed, and the space is Unlisted here only until its card can
     /// carry an admission key (§13.9). What is said in a transparent space from then on is meant
     /// for everyone, and becomes readable with the card.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_card: bool,
+    /// Effective restrictions, without the sealed role names (§11.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wake_limits: BTreeMap<PrincipalId, BTreeMap<Timestamp, WakeLimits>>,
+    /// Opaque commitment to the private grants for custody (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<Signed<rtk_proto::custody::GrantAnchor>>,
+    /// Eligible replacements and the electorate (§18.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub succession: Option<crate::succession::Plan>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -215,6 +245,12 @@ impl SpacePolicy {
             rights::RECONCILE,
         ]
         .into_iter()
+        // A web link's plaintext is readable at a gateway, so L3 is granted on its own.
+        .chain(
+            rights::LINKS
+                .into_iter()
+                .filter(|right| !right.ends_with("L3")),
+        )
         .filter_map(|right| Right::new(right).ok())
         .collect();
         let member: BTreeSet<Right> = [
@@ -228,6 +264,8 @@ impl SpacePolicy {
         .filter_map(|right| Right::new(right).ok())
         .collect();
         Self {
+            external_rejoin: false,
+            tightenings: Vec::new(),
             generation: Generation(1),
             roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
             assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
@@ -237,11 +275,16 @@ impl SpacePolicy {
             confidentiality: Confidentiality::Sealed,
             join_mode: JoinMode::InviteOnly,
             card: None,
-            max_hops: 8,
+            max_hops: crate::config::DEFAULT_MAX_HOPS,
             budgets: BTreeMap::new(),
+            spend_through: None,
             webhooks: true,
+            only_thread: None,
             awaiting_card: false,
+            custody: None,
+            succession: None,
             expires: BTreeMap::new(),
+            wake_limits: BTreeMap::new(),
         }
     }
 
@@ -272,6 +315,15 @@ impl SpacePolicy {
         let mut held = self.rights_of(principal);
         held.retain(|right| self.end(principal, right).is_none_or(|end| at < end));
         held
+    }
+
+    /// Each change point includes the limits in force from that instant (§11.3).
+    pub fn wake_limits_at(&self, principal: PrincipalId, at: Timestamp) -> Option<&WakeLimits> {
+        self.wake_limits
+            .get(&principal)?
+            .range(..=at)
+            .next_back()
+            .map(|(_, limits)| limits)
     }
 
     fn end(&self, principal: PrincipalId, right: &Right) -> Option<Timestamp> {
@@ -322,6 +374,7 @@ impl SpacePolicy {
     pub fn assigned(&self) -> Self {
         let mut policy = self.clone();
         policy.expires.clear();
+        policy.wake_limits.clear();
         policy.assignments = self
             .assignments
             .iter()
@@ -366,9 +419,104 @@ impl SpacePolicy {
         policy
     }
 
+    /// Keep only the part of an editor's projection that does not relax a live limit.
+    /// Return true if the rest needs an administrator (§11.3). Check both schedules
+    /// so moving an expiry cannot arrange a future relaxation.
+    pub fn retain_wake_limits(&mut self, current: &SpacePolicy, at: Timestamp) -> bool {
+        let mut pending = false;
+        for (&principal, before) in &current.wake_limits {
+            let proposed = self.wake_limits.get(&principal);
+            let times: BTreeSet<_> = std::iter::once(at)
+                .chain(before.keys().copied())
+                .chain(proposed.into_iter().flat_map(|steps| steps.keys().copied()))
+                .filter(|time| *time >= at)
+                .collect();
+            let mut steps = BTreeMap::new();
+            let mut changed = false;
+            for time in times {
+                let mut limits = self
+                    .wake_limits_at(principal, time)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(old) = current.wake_limits_at(principal, time) {
+                    if !limits.direct.tightens(&old.direct) {
+                        limits.direct.intersect(&old.direct);
+                        changed = true;
+                    }
+                    let rights = wake_rights(&self.rights_at(principal, time), false);
+                    for (&level, sources) in &old.borrowed {
+                        let available = match level {
+                            WakeLevel::Interrupt => rights.interrupt,
+                            _ => rights.ceiling >= level,
+                        };
+                        if !available {
+                            continue;
+                        }
+                        let Some(new) = limits.borrowed.get_mut(&level) else {
+                            // The holder can keep exercising its own right after a loan ends.
+                            if !sources.direct {
+                                limits.borrowed.insert(level, sources.clone());
+                                changed = true;
+                            }
+                            continue;
+                        };
+                        if new.direct && !sources.direct {
+                            new.direct = false;
+                            changed = true;
+                        }
+                        // A replacement ID must not reset a live cap. A withdrawal simply
+                        // removes that source, even when another loan covers the same level.
+                        new.loans.retain_mut(|loan| {
+                            if let Some(prior) = sources.loans.iter().find(|p| p.id == loan.id) {
+                                if !loan.bounds.tightens(&prior.bounds)
+                                    || loan.expiry > prior.expiry
+                                {
+                                    loan.bounds.intersect(&prior.bounds);
+                                    loan.expiry = loan.expiry.min(prior.expiry);
+                                    changed = true;
+                                }
+                                return true;
+                            }
+                            let covered = sources.loans.iter().any(|prior| {
+                                prior.bounds.maximum.is_none()
+                                    && loan.bounds.tightens(&prior.bounds)
+                            });
+                            changed |= !covered;
+                            covered
+                        });
+                    }
+                }
+                if steps
+                    .last_key_value()
+                    .is_none_or(|(_, last)| *last != limits)
+                {
+                    steps.insert(
+                        if time == at {
+                            Timestamp::from_millis(0)
+                        } else {
+                            time
+                        },
+                        limits,
+                    );
+                }
+            }
+            if changed {
+                pending = true;
+                self.wake_limits.insert(principal, steps);
+            }
+        }
+        pending
+    }
+
     /// Editors may confer only rights they hold for at least as long, withdraw
     /// earlier departures and tighten wake ceilings (§11.3, §12.2).
-    fn realigns(&self, current: &SpacePolicy, editor: PrincipalId, held: &BTreeSet<Right>) -> bool {
+    fn realigns(
+        &self,
+        current: &SpacePolicy,
+        editor: PrincipalId,
+        held: &BTreeSet<Right>,
+        at: Timestamp,
+    ) -> bool {
         let may_confer = |recipient: PrincipalId, added: &Right| {
             held.iter().any(|right| {
                 right.covers(added)
@@ -380,8 +528,12 @@ impl SpacePolicy {
         let assigned = current.assigned();
         let mut unchanged = assigned.clone();
         unchanged.generation = self.generation;
+        unchanged.spend_through = self.spend_through;
+        // Whoever aligns the rights signs the grants a custodian judges by as well (§7.11).
+        unchanged.custody.clone_from(&self.custody);
         // Extending a deadline confers authority just as adding the right does.
         self.assigned() == unchanged
+            && !self.clone().retain_wake_limits(current, at)
             && current.expires.iter().all(|(principal, ends)| {
                 ends.iter().all(|(right, end)| {
                     self.expires
@@ -396,6 +548,10 @@ impl SpacePolicy {
                 ends.iter().all(|(right, end)| {
                     current.expires.get(principal).and_then(|e| e.get(right)) == Some(end)
                         || !holds(&assigned.rights_of(*principal), right.as_str())
+                        // An editor may already withdraw an assigned wake. Adding
+                        // an end only shortens it. Extensions are checked above,
+                        // and restoring a withheld right is an addition below.
+                        || matches!(right.as_str(), rights::WAKE_NORMAL | rights::WAKE_URGENT | rights::WAKE_INTERRUPT)
                 })
             })
             && self
@@ -467,6 +623,9 @@ impl SpacePolicy {
 
     /// Check the policy's own invariants against the space it governs.
     pub fn validate(&self, space: SpaceId) -> BrokerResult<()> {
+        if let Some(plan) = &self.succession {
+            plan.validate(&self.lock)?;
+        }
         let listed = self.visibility == Discoverability::Listed;
         let card_ok = match &self.card {
             None => !listed,
@@ -481,7 +640,8 @@ impl SpacePolicy {
             }
         };
         let locked = self.locked();
-        if !card_ok
+        if self.tightenings.iter().any(|r| !r.valid())
+            || !card_ok
             || (self.awaiting_card
                 && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
@@ -522,13 +682,23 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_at(principal, at);
+        if !self.tightenings.starts_with(&current.tightenings)
+            || (self.tightenings != current.tightenings && !holds(&held, rights::ADMIN))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         // Whether the space is transparent is fixed with its MLS group (§6.2).
-        if self.lock != current.lock || self.confidentiality != current.confidentiality {
+        if self.external_rejoin != current.external_rejoin
+            || self.lock != current.lock
+            || self.confidentiality != current.confidentiality
+            || self.only_thread != current.only_thread
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         // An editor of named roles may bring the rights enforced here in line with them, and
         // change nothing else.
-        let realigns = holds(&held, rights::ROLE_EDIT) && self.realigns(current, principal, &held);
+        let realigns =
+            holds(&held, rights::ROLE_EDIT) && self.realigns(current, principal, &held, at);
         let lists = holds(&held, rights::LIST) && self.only_lists(current);
         if !holds(&held, rights::ADMIN) && !realigns && !lists {
             // Request/yield may update only the separately authenticated floor state,
@@ -612,6 +782,33 @@ pub fn authorize(
     }
 }
 
+/// The intersection of a member's live role restrictions (§11.3).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeLimits {
+    pub direct: rtk_wake::WakeBounds,
+    pub borrowed: BTreeMap<WakeLevel, rtk_wake::WakeSources>,
+}
+
+impl WakeLimits {
+    /// Only the direct role sets the interval in the delivery annotation.
+    pub fn window(&self) -> rtk_types::DurationMs {
+        self.direct.window.unwrap_or(rtk_wake::ROLE_WINDOW)
+    }
+
+    pub fn apply(&self, rights: &mut WakeRights) {
+        if let Some(ceiling) = self.direct.ceiling {
+            rights.ceiling = rights.ceiling.min(ceiling);
+            rights.interrupt &= ceiling == WakeLevel::Interrupt;
+        }
+        if let Some(allowed) = &self.direct.targets {
+            rights.targets = WakeTargetScope::AllowList(allowed.clone());
+        }
+        rights.sender_limit = self.direct.maximum;
+        rights.sender_duration = self.direct.window;
+        rights.borrowed.clone_from(&self.borrowed);
+    }
+}
+
 /// The wake rights a principal's roles give it (§11.3): `wake:normal` and `wake:urgent` set the
 /// ordinary ceiling, `wake:interrupt` is its own right, `wake:multicast` wakes a whole role, and
 /// a probationary identity never multicasts (§13.3).
@@ -628,6 +825,9 @@ pub fn wake_rights(role_rights: &BTreeSet<Right>, probationary: bool) -> WakeRig
         interrupt: holds(role_rights, rights::WAKE_INTERRUPT),
         multicast: !probationary && holds(role_rights, rights::WAKE_MULTICAST),
         targets: WakeTargetScope::Any,
+        sender_limit: None,
+        sender_duration: None,
+        borrowed: Default::default(),
         valid_from: None,
         valid_until: None,
     }

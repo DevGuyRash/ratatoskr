@@ -20,6 +20,7 @@ use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind};
 use crate::{BrokerClient, Endpoint, OutboxId, OutboxStatus, Result};
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
@@ -31,7 +32,7 @@ use tokio::sync::mpsc;
 /// settled native order concerns just its own space.
 pub(crate) type Affected = std::sync::Arc<[SpaceId]>;
 
-/// When this device first knew that a device has to leave a space, by `space ‖ device`.
+/// When this device first knew that a device has to leave a space, by space and scoped device slot.
 const KNOWN: &str = "departure-known";
 /// The expulsions an org signed again when its root was replaced, by principal.
 const REISSUED: &str = "expulsion-reissued";
@@ -212,17 +213,40 @@ fn removal_of(
     let named = facts
         .removals
         .iter()
-        .map(|removal| &removal.removal.statement)
-        .find(|removal| removal.device == device);
+        .find(|held| held.removal.statement.device == device);
     // Rebuilding the set checks every signature in it, so only where it can matter.
     let Some(removal) = named else {
         return Ok(None);
     };
-    let removed = facts
-        .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?
-        .device(device)
-        .is_some_and(|device| !device.is_active());
-    Ok(removed.then_some(removal.removed_at))
+    let set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    let removed = set.device(device).is_some_and(|device| !device.is_active());
+    // A recovered signer or its descendant may already have lost its
+    // authority. This also guards evidence supplied outside the turn loop.
+    if removed
+        && facts.chain.iter().any(|entry| {
+            let id = entry.certificate.statement.device;
+            set.had(id, &removal.signer) && set.recovered_through(id).is_some()
+        })
+        && !read_removal(ctx, &removal.removal)?
+    {
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Journal,
+            "waiting for the journal through a recovered device's removal",
+            device
+        );
+        return Ok(None);
+    }
+    if removed && !decision_read(ctx, facts, &removal.removal)? {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "deciding device removal lacks journaled authorization",
+            device
+        );
+        return Ok(None);
+    }
+    Ok(removed.then_some(removal.removal.statement.removed_at))
 }
 
 /// When what descends from `device` of `principal` ended with it (§4.7): where the identity journal
@@ -342,7 +366,7 @@ pub(crate) fn announce(
     Ok(())
 }
 
-fn proof_key(space: SpaceId, sender: DeviceId) -> Vec<u8> {
+fn device_key(space: SpaceId, sender: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), sender.as_bytes().as_slice()].concat()
 }
 
@@ -389,7 +413,7 @@ pub(crate) fn receive(
     }
     ctx.tx.put(
         PROVED,
-        &proof_key(record.space, sender),
+        &device_key(record.space, sender),
         &(
             record.joined_at,
             record.membership_generation,
@@ -416,7 +440,18 @@ pub(crate) fn proved(
         member.principal,
         member.device,
     );
-    Ok(tx.get(PROVED, &proof_key(record.space, summary.committer.device))? == Some(expected))
+    Ok(tx.get(
+        PROVED,
+        &device_key(
+            record.space,
+            crate::chain::slot(
+                tx,
+                record.space,
+                summary.committer.principal,
+                summary.committer.device,
+            )?,
+        ),
+    )? == Some(expected))
 }
 
 /// The place of this device among the members of `roster` that may remove `target`, if it is one.
@@ -430,7 +465,10 @@ fn turn(
 ) -> Result<Option<u64>> {
     let mut before = 0u64;
     for member in roster {
-        if leaving.iter().any(|other| other.device == member.device) {
+        if leaving
+            .iter()
+            .any(|other| other.principal == member.principal && other.device == member.device)
+        {
             continue;
         }
         if target.reason == DepartureReason::AttachmentEnded
@@ -444,7 +482,7 @@ fn turn(
         {
             continue;
         }
-        if member.device == ctx.inner.device {
+        if member.principal == ctx.principal()? && member.device == ctx.inner.device {
             // A bridge still reads new messages until it is out. Do not wait minutes for
             // an earlier administrator that may be offline.
             return Ok(Some(if target.reason == DepartureReason::AttachmentEnded {
@@ -478,12 +516,82 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
     if word.is_some() {
         return Ok(true);
     }
-    let through = crate::identity_journal::read_through(ctx, principal)?;
-    let journal =
-        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
         return Ok(false);
     };
+    let Some(held) = facts
+        .removals
+        .iter()
+        .find(|held| held.removal.statement.device == departure.device)
+    else {
+        return Ok(false);
+    };
+    read_removal(ctx, &held.removal)
+}
+
+/// A history carried as evidence can contain a device signature which the journal rejected.
+/// Require the precise decision in the replayed prefix whenever the target has claimed custody.
+pub(crate) fn decision_read(
+    ctx: &Ctx<'_>,
+    facts: &crate::PrincipalFacts,
+    removal: &Signed<rtk_identity::DeviceSetRemoval>,
+) -> Result<bool> {
+    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+        return Ok(true);
+    };
+    let principal = removal.statement.principal;
+    let device = removal.statement.device;
+    let mut entries =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
+    if removal.statement.ground.is_none()
+        && !entries.iter().any(|entry| match &entry.event {
+            IdentityEvent::Record(IdentityRecord::Posture {
+                status: Some(status),
+                ..
+            }) => status.statement.deciding == Some(device),
+            IdentityEvent::Record(IdentityRecord::DeviceStanding(s)) => {
+                s.statement.device == device && !s.statement.controllers.is_empty()
+            }
+            IdentityEvent::Record(IdentityRecord::Recovery {
+                controllers: Some(c),
+                ..
+            }) => c.standing.statement.device == device,
+            _ => false,
+        })
+    {
+        return Ok(true);
+    }
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    entries.retain(|entry| entry.position <= through);
+    let first = facts.chain.first().ok_or(rtk_types::Outcome::NotAdmitted)?;
+    let root = crate::trust::root(ctx, facts.credential.statement.org)?;
+    let index = rtk_identity::JournalIndex::of(&entries);
+    let history = rtk_identity::history::History::listed(
+        &first.certificate,
+        facts.recovery_key,
+        facts.credential.statement.objection_windows.clone(),
+        ctx.now,
+        &index,
+    )?
+    .with_credential(&facts.credential.statement)?
+    .follow(
+        &entries,
+        &mut rtk_identity::ContestedDevices::default(),
+        Some(initial),
+        Some(&root),
+    )?;
+    Ok(history
+        .facts
+        .removals
+        .iter()
+        .any(|held| &held.removal == removal))
+}
+
+fn read_removal(ctx: &Ctx<'_>, expected: &Signed<rtk_identity::DeviceSetRemoval>) -> Result<bool> {
+    let principal = expected.statement.principal;
+    let through = crate::identity_journal::read_through(ctx, principal)?;
+    let journal =
+        crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
     for entry in journal {
         if entry.position > through {
             break;
@@ -495,9 +603,7 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
             IdentityEvent::Record(IdentityRecord::Settlement(settlement)) => settlement.removal,
             _ => continue,
         };
-        if removal.statement.device == departure.device
-            && facts.removals.iter().any(|held| held.removal == removal)
-        {
+        if &removal == expected {
             return Ok(true);
         }
     }
@@ -517,22 +623,23 @@ fn turns(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(Option<Departure>, Option
     let roster = space::roster(ctx, space)?;
     let leaving = departures(ctx, space, &roster)?;
     // Whoever is out or stays after all is forgotten, so that a later departure waits anew.
+    let keys = leaving
+        .iter()
+        .map(|gone| {
+            let slot = crate::chain::slot(ctx.tx, space, gone.principal, gone.device)?;
+            Ok(device_key(space, slot))
+        })
+        .collect::<Result<Vec<_>>>()?;
     for (key, _) in ctx.tx.scan::<Timestamp>(KNOWN, space.as_bytes())? {
-        let device = &key[space.as_bytes().len()..];
-        if !leaving.iter().any(|gone| gone.device.as_bytes() == device) {
+        if !keys.contains(&key) {
             ctx.tx.delete(KNOWN, &key)?;
         }
     }
     let (mut due, mut soonest) = (None, None);
-    for departure in &leaving {
+    for (departure, key) in leaving.iter().zip(keys) {
         let Some(turn) = turn(ctx, &record, &roster, &leaving, departure)? else {
             continue;
         };
-        let key = [
-            space.as_bytes().as_slice(),
-            departure.device.as_bytes().as_slice(),
-        ]
-        .concat();
         let known = match ctx.tx.get::<Timestamp>(KNOWN, &key)? {
             Some(known) => known,
             None => {
@@ -586,7 +693,13 @@ impl Endpoint {
     ) -> Result<Option<crate::OutboxId>> {
         self.run_changed(move |ctx| {
             let members = space::roster(ctx, space)?;
-            let Some(member) = members.iter().find(|member| member.device == device) else {
+            let Some(owner) = space::unique_owner(ctx, space, device)? else {
+                return Ok(None);
+            };
+            let Some(member) = members
+                .iter()
+                .find(|member| member.device == device && member.principal == owner)
+            else {
                 return Ok(None);
             };
             if reason(ctx, space, member)? != Some(DepartureReason::AttachmentEnded) {
@@ -597,7 +710,7 @@ impl Endpoint {
             if crate::newcomer::confirmation(ctx, space)? != crate::StateConfirmation::Confirmed {
                 return Err(rtk_types::Outcome::PolicyInputStale.into());
             }
-            crate::space_management::queue_removal(ctx, space, device).map(Some)
+            crate::space_management::queue_removal(ctx, space, member.principal, device).map(Some)
         })
         .await
     }
@@ -617,6 +730,48 @@ impl Endpoint {
             soonest = soonest.into_iter().chain(turn).min();
         }
         Ok(soonest.map(|left| Duration::from_millis(left.as_millis())))
+    }
+
+    /// After a maintenance pass, recheck each removal due before the next pass (§4.7).
+    pub async fn take_departure_turns(&self, client: &BrokerClient, interval: Duration) {
+        let until = tokio::time::Instant::now() + interval;
+        loop {
+            let left = match self.next_departure_turn().await {
+                Ok(Some(left)) => left,
+                Ok(None) => return,
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Enrollment,
+                        "could not determine the next removal turn",
+                        outcome = error.outcome()
+                    );
+                    return;
+                }
+            };
+            let began = tokio::time::Instant::now();
+            if left > until.saturating_duration_since(began) || left.is_zero() {
+                return;
+            }
+            tokio::time::sleep_until(began + left).await;
+            note!(
+                Wait,
+                Step::Enrollment,
+                "next eligible member removal",
+                limit = left,
+                elapsed = began.elapsed()
+            );
+            if let Err(error) = self.remove_departed(client).await {
+                note!(
+                    Warn,
+                    Step::Enrollment,
+                    "member removal pass failed",
+                    outcome = error.outcome()
+                );
+            }
+            // This pass can change both the roster and our place in another removal.
+            // Recompute through the end of this interval, even after a refusal.
+        }
     }
 
     /// One daemon pass (§4.7). A second trigger shares the ongoing work. The
@@ -643,9 +798,16 @@ impl Endpoint {
 
     /// Only this space's pending commit excludes its next departure. Recheck
     /// rights, roster, evidence and turn in the same transaction as queueing.
-    async fn queue_departure(&self, space: SpaceId) -> Result<Option<OutboxId>> {
+    async fn queue_departure(
+        &self,
+        space: SpaceId,
+        only: Option<SpaceId>,
+    ) -> Result<Option<OutboxId>> {
         let queued = self
             .run(move |ctx| {
+                if !crate::succession::maintains(ctx.tx, only, space)? {
+                    return Ok(None);
+                }
                 let (Some(departure), _) = turns(ctx, space)? else {
                     return Ok(None);
                 };
@@ -655,7 +817,7 @@ impl Endpoint {
                 {
                     return Err(rtk_types::Outcome::PolicyInputStale.into());
                 }
-                space::remove_device(ctx, space, departure.device).map(Some)
+                space::remove_device(ctx, space, departure.principal, departure.device).map(Some)
             })
             .await?;
         if queued.is_some() {
@@ -681,14 +843,21 @@ impl Endpoint {
                 if active.contains_key(&space) {
                     continue;
                 }
-                match self.queue_departure(space).await {
+                match self.queue_departure(space, client.successor_space).await {
                     Ok(Some(id)) => {
                         active.insert(space, id);
                         client.flush();
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "could not queue a departure")
+                        note!(
+                            Warn,
+                            Step::Policy,
+                            "could not queue a departure; tried again when the space changes or the next sweep comes",
+                            space,
+                            sweep = turn_wait,
+                            outcome = error.outcome()
+                        )
                     }
                 }
             }
@@ -721,8 +890,8 @@ impl Endpoint {
                         match self.outbox_status(id).await {
                             Ok(OutboxStatus::Accepted { .. }) => check.push(space),
                             Ok(OutboxStatus::Queued | OutboxStatus::Held(_)) => { waiting.insert(space, id); }
-                            Ok(OutboxStatus::Failed(outcome)) => tracing::debug!(target: "rtk_sdk", %space, %outcome, "departure refused"),
-                            Err(error) => tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "departure status unavailable"),
+                            Ok(OutboxStatus::Failed(outcome)) => note!(Refused, Step::Policy, "departure refused; the next sweep looks again", space, outcome),
+                            Err(error) => note!(Warn, Step::Policy, "departure status unavailable; the next sweep looks again", space, outcome = error.outcome()),
                         }
                     }
                     active = waiting;

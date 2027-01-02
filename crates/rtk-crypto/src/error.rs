@@ -64,6 +64,9 @@ pub enum CryptoError {
     /// An external key whose algorithm or size is not on the allowed list (§4.11).
     #[error("key algorithm or size not allowed")]
     UnsupportedAlgorithm,
+    /// The selected non-exportable signer is offline or refused the operation.
+    #[error("external signer unavailable")]
+    SignerUnavailable,
 }
 
 impl HasOutcome for CryptoError {
@@ -81,6 +84,7 @@ impl HasOutcome for CryptoError {
     /// - whatever the RCE error maps to, for an encoding error.
     fn outcome(&self) -> Outcome {
         match self {
+            CryptoError::SignerUnavailable => Outcome::TargetUnavailable,
             CryptoError::VerificationFailed
             | CryptoError::OpenPgpUnassignedRevocation
             | CryptoError::OpenPgpDigestTooShort => Outcome::SignatureInvalid,

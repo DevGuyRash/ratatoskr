@@ -26,7 +26,9 @@ mod error;
 mod federation;
 mod handling;
 mod monetary;
-pub use monetary::{BudgetCommand, BudgetView, GenerationEnded, ModelCostBinding};
+pub use monetary::{
+    BudgetCommand, BudgetView, GenerationEnded, ModelCostBinding, ProviderModel, ProviderUsage,
+};
 mod outbound;
 mod patterns;
 mod register;
@@ -65,10 +67,10 @@ pub use effect::{
 };
 pub use error::{DeliveryError, Result};
 pub use federation::{
-    Anchor, AnchorReconciliation, EquivocationDetector, EquivocationEvidence, EquivocationResult,
-    SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
-    SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
-    verify_succession,
+    Anchor, AnchorReconciliation, BindingVote, EquivocationDetector, EquivocationEvidence,
+    EquivocationResult, Retirement, SequenceStamp, SequencerView, SuccessionPolicy,
+    SuccessionQuorum, SuccessionSigner, SuccessionStatement, SuccessionVote, VoterSelection,
+    decode_succession, opened_space, reconcile_after_anchor, valid_stamp, verify_succession,
 };
 pub use handling::{
     DeadLetterEntry, DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState,
@@ -78,6 +80,7 @@ pub use outbound::{
     AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
     NotifyAuthorization, OutboundKind, OutboundMachine, OutboundQuarantineEntry, OutboundState,
     RedriveMode, authorize_egress, authorize_notify, bridge_route, outbound_event_id,
+    webhook_refusal,
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,

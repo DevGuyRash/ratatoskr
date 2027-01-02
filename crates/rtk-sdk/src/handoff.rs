@@ -8,6 +8,8 @@ use rtk_types::{DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId
 use serde::{Deserialize, Serialize};
 
 const ROUTE: &str = "ingest-route";
+// Bridge adapters share ROUTE, but only I-2 has the host terminate the webhook.
+const HOST_WEBHOOK: &str = "host-ingest-webhook";
 const EVENT: &str = "ingest-event";
 const ACCEPTED: &str = "ingest-accepted";
 /// The operator-configured verifier for one ingest registration. The verifier signs only after
@@ -28,6 +30,10 @@ pub struct IngestEvent {
     pub received_at: Timestamp,
     #[serde(with = "serde_bytes")]
     pub content: Vec<u8>,
+    /// A thread of the route's space other than the route's own. The verifier signs it with the
+    /// rest, and it exists already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
 }
 impl Statement for IngestEvent {
     fn statement_class(&self) -> StatementClass {
@@ -122,7 +128,8 @@ impl Endpoint {
         signed: Signed<IngestAttachments>,
         attachments: Vec<crate::PreparedAttachment>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        let attachments = std::sync::Arc::new(attachments);
+        self.change_disclosing(move |ctx| {
             let value = &signed.statement.event;
             let route: IngestRoute = ctx
                 .tx
@@ -146,7 +153,10 @@ impl Endpoint {
                 route,
                 value,
                 digest,
-                attachments,
+                attachments
+                    .iter()
+                    .map(crate::attachment::copy_prepared)
+                    .collect(),
                 signed.statement.mentions.clone(),
             )
         })
@@ -156,7 +166,7 @@ impl Endpoint {
     /// current authority and `webhook:register:ingest` (PRD §17.3) or space administration; a
     /// host-confidential space refuses a host-operated verifier.
     pub async fn register_ingest_route(&self, route: IngestRoute) -> Result<()> {
-        self.run(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, route.space)?;
             crate::recovery_evidence::require_ready(ctx)?;
             let record = crate::space::load(ctx.tx, route.space)?;
@@ -177,6 +187,16 @@ impl Endpoint {
             if ctx.tx.exists(ROUTE, route.registration.as_bytes())? {
                 return Err(Outcome::CasConflict.into());
             }
+            if route.host_operated {
+                disclose_ingest(
+                    ctx,
+                    &route,
+                    rtk_proto::DisclosurePath::HostEnlistment(rtk_proto::HostService::Ingest),
+                    &route.registration,
+                )?;
+                ctx.tx
+                    .put(HOST_WEBHOOK, route.registration.as_bytes(), &())?;
+            }
             ctx.tx.put(ROUTE, route.registration.as_bytes(), &route)
         })
         .await
@@ -184,7 +204,7 @@ impl Endpoint {
     /// Verify an event and commit its deduplication record and sealed-message draft together.
     /// Replays return the same outbox ID; conflicting bytes under an event ID are refused.
     pub async fn ingest_event(&self, event: Signed<IngestEvent>) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let route: IngestRoute = ctx
                 .tx
                 .get(ROUTE, event.statement.registration.as_bytes())?
@@ -220,6 +240,28 @@ impl Endpoint {
         Ok(secret)
     }
 }
+fn disclose_ingest(
+    ctx: &mut Ctx<'_>,
+    route: &IngestRoute,
+    path: rtk_proto::DisclosurePath,
+    args: &impl Serialize,
+) -> Result<()> {
+    crate::derivation::disclose_locally(
+        ctx,
+        crate::derivation::LocalDisclosure {
+            space: route.space,
+            path,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: true,
+            expiry: None,
+            operation: "webhook.ingest",
+        },
+        args,
+        &route.registration,
+    )?;
+    Ok(())
+}
+
 fn queue_ingest(
     ctx: &mut Ctx<'_>,
     route: IngestRoute,
@@ -243,6 +285,15 @@ fn queue_ingest(
             Err(Outcome::TargetMismatch.into())
         };
     }
+    let thread = value.thread.unwrap_or(route.thread);
+    if thread != route.thread
+        && !ctx.tx.exists(
+            crate::store::kind::THREAD,
+            &crate::space::thread_key(route.space, thread),
+        )?
+    {
+        return Err(Outcome::TargetUnavailable.into());
+    }
     if mentions.len() > 32 {
         return Err(Outcome::Overloaded.into());
     }
@@ -253,21 +304,20 @@ fn queue_ingest(
         };
         let content = std::str::from_utf8(&value.content)
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-        if mention.start >= mention.end
-            || !content.is_char_boundary(mention.start as usize)
-            || !content.is_char_boundary(mention.end as usize)
-        {
-            return Err(Outcome::Malformed.into());
-        }
-        if crate::mention::scoped(ctx, route.space, &[route.thread].into(), principal)?
+        crate::mention::check_range(content, mention.start, mention.end)?;
+        if crate::mention::scoped(ctx, route.space, &[route.thread, thread].into(), principal)?
             == crate::MentionResult::Valid
         {
             resolved.push(mention);
         }
     }
+    if route.host_operated && ctx.tx.exists(HOST_WEBHOOK, route.registration.as_bytes())? {
+        crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, route.space)?)?;
+        disclose_ingest(ctx, &route, rtk_proto::DisclosurePath::HostIngest, &digest)?;
+    }
     let mut compose = Compose::new(
         route.space,
-        route.thread,
+        thread,
         Payload::External(ExternalPayload {
             source: route.source,
             event_id: value.event_id.clone(),
@@ -277,6 +327,26 @@ fn queue_ingest(
     );
     compose.attachments = attachments;
     compose.mentions = resolved;
+    // Only what a linked account says wakes anybody, and only where the space allows it and both
+    // the person and this bridge may wake here (§17.6). Every reader checks the first two again.
+    let policy = &crate::space::load(ctx.tx, route.space)?.policy;
+    if let Payload::External(payload) = &compose.payload
+        && crate::external::names_bridge(payload)
+        && crate::external::may_wake(policy, payload, ctx.now)
+        && policy.holds_at(ctx.principal()?, "wake:normal", ctx.now)
+    {
+        compose.wake_targets = compose
+            .mentions
+            .iter()
+            .filter_map(|mention| match mention.target {
+                rtk_proto::MentionTarget::Principal(principal) => Some(principal),
+                rtk_proto::MentionTarget::Role { .. } => None,
+            })
+            .collect();
+        if !compose.wake_targets.is_empty() {
+            compose.wake = rtk_types::WakeLevel::Normal;
+        }
+    }
     let id = crate::outbox::queue(ctx, compose)?;
     ctx.tx.put(EVENT, &key, &(digest, id))?;
     let history_key = rtk_codec::to_vec(&(route.space, value.registration))?;
@@ -291,6 +361,8 @@ fn secret(
     message: MessageRef,
     custodian: X25519Public,
 ) -> Result<(VerifiedSecret, bool)> {
+    crate::custodian_kt::require_current(ctx)?;
+    crate::secret_audit::require_key(ctx, custodian)?;
     let record = crate::space::load(ctx.tx, message.space)?;
     let validated =
         crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
@@ -367,7 +439,12 @@ impl Endpoint {
     pub async fn require_secret_enforcement(&self, space: rtk_types::SpaceId) -> Result<()> {
         self.run(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            check_minimum(ctx, record.policy.policy.min_s2_enforcement)
+            check_minimum(
+                ctx,
+                record.policy.policy.min_s2_enforcement,
+                ctx.principal()?,
+                ctx.inner.device,
+            )
         })
         .await
     }
@@ -409,19 +486,29 @@ pub(crate) fn check_secret_constraints(
     uses: &[(String, rtk_types::UseClass)],
 ) -> Result<()> {
     let limits = constraints(ctx, record)?;
-    check_minimum(ctx, limits.minimum_enforcement)?;
+    check_minimum(
+        ctx,
+        limits.minimum_enforcement,
+        ctx.principal()?,
+        ctx.inner.device,
+    )?;
     if uses.iter().any(|(name, class)| !limits.names(name, *class)) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok(())
 }
-/// Whether this member may hold S2 secrets where the space asks for `minimum`: the class its device
-/// declares counts (§12.6), whatever single uses of it would reach.
-fn check_minimum(ctx: &Ctx<'_>, minimum: Option<rtk_types::EnforcementClass>) -> Result<()> {
+/// Whether `principal` may hold S2 secrets on `device` where the space asks for `minimum`: the class
+/// the device declares now counts (§12.6), whatever single uses of it would reach.
+pub(crate) fn check_minimum(
+    ctx: &Ctx<'_>,
+    minimum: Option<rtk_types::EnforcementClass>,
+    principal: rtk_types::PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<()> {
     let Some(minimum) = minimum else {
         return Ok(());
     };
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
+    let posture = crate::posture::enforced(ctx, principal, device)?
         .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
     if posture.declaration.enforcement < minimum
         || posture.declaration.custodian == rtk_types::CustodianClass::Sc3

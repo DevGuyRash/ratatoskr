@@ -178,3 +178,37 @@ async fn a_listener_for_several_users_admits_only_them() {
         }
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_directory_junction_reaches_the_same_local_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("state");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&real).unwrap();
+    // A junction works without developer mode or the privilege to make symbolic links.
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(dir.path())
+        .args(["/d", "/c", "mklink", "/J", "alias", "state"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    assert_eq!(real.canonicalize().unwrap(), alias.canonicalize().unwrap());
+    // Keep each direction independent of when Windows releases the first pipe.
+    for (server, client) in [
+        (real.join("one"), alias.join("one")),
+        (alias.join("two"), real.join("two")),
+    ] {
+        let listener = PeerListener::bind(server.join("api.sock"), current_user_id())
+            .await
+            .unwrap();
+        let (accepted, connected) = timeout(Duration::from_secs(8), async {
+            tokio::try_join!(listener.accept(), connect_stream(client.join("api.sock")))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(accepted.1.uid, current_user_id());
+        assert_eq!(peer_credentials(&connected).unwrap().uid, current_user_id());
+    }
+}

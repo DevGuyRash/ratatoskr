@@ -75,16 +75,57 @@ fn lowering_h_pauses_until_reservations_resolve_and_slices_shrink() {
             parameter: Param::QL
         }
     );
-    let caps = BTreeMap::from([(SliceId([1; 16]), 20)]);
-    assert!(l.reconcile_slices(&caps).is_err());
+    assert_eq!(l.status(), LedgerStatus::Paused);
     l.cancel_unobserved(ReleaseId([2; 16])).unwrap();
-    l.reconcile_slices(&caps).unwrap();
+    // The last open reservation ends the pause, and the slice has shrunk with the cap.
     assert_eq!(l.status(), LedgerStatus::Active);
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(20));
+    let (slice, owner) = (SliceId([1; 16]), CustodianId([1; 32]));
+    l.can_reserve(slice, owner, Charge::bits(10).unwrap())
+        .unwrap();
+    assert!(
+        l.can_reserve(slice, owner, Charge::bits(11).unwrap())
+            .is_err()
+    );
     l.revise_entropy_down(85).unwrap();
     assert_eq!(l.status(), LedgerStatus::Unavailable);
     assert_eq!(l.spent_bits(), 10.0);
     assert_eq!(l.recovery_probability(), 2f64.powi(-75));
-    assert!(l.reconcile_slices(&caps).is_err());
+    assert!(
+        l.can_reserve(slice, owner, Charge::bits(1).unwrap())
+            .is_err()
+    );
+}
+#[test]
+fn a_lowered_cap_resolves_what_was_open_and_leaves_relayed_bits_alone() {
+    let (own, owner) = (SliceId([1; 16]), CustodianId([1; 32]));
+    let mut l = ledger();
+    l.transfer(own, owner, SliceId([2; 16]), CustodianId([2; 32]), 12)
+        .unwrap();
+    let small = ReleaseId([1; 16]);
+    let large = ReleaseId([2; 16]);
+    l.reserve(small, own, owner, Charge::bits(2).unwrap())
+        .unwrap();
+    l.reserve(large, own, owner, Charge::bits(20).unwrap())
+        .unwrap();
+    l.lower_cap(16).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Paused);
+    l.consume(small).unwrap();
+    assert!(l.consume(large).is_err());
+    // Its observation is kept back; the charge takes what is left and the pause ends.
+    l.settle(large).unwrap();
+    assert_eq!(l.spent_bits(), 16.0);
+    assert!(l.can_reserve(own, owner, Charge::bits(1).unwrap()).is_err());
+
+    let mut l = ledger();
+    l.transfer(own, owner, SliceId([2; 16]), CustodianId([2; 32]), 12)
+        .unwrap();
+    l.lower_cap(16).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Active);
+    assert_eq!(l.slice_cap(SliceId([2; 16])), Some(12));
+    assert_eq!(l.slice_cap(own), Some(4));
+    l.lower_cap(10).unwrap();
+    assert_eq!(l.status(), LedgerStatus::Paused);
 }
 #[test]
 fn rotation_and_cap_can_never_mint_budget() {
@@ -119,9 +160,9 @@ fn tier_l_and_zero_budget_refusals() {
         l.require_veiled().unwrap_err().outcome(),
         Outcome::SecretBudgetZeroVeiledRefused
     );
-    // N_try = 5: four comparisons; the fifth unit is the final unassisted guess's, so the
-    // recovery bound stays 5 · 2^-H.
-    for _ in 0..4 {
+    // N_try = 5: five comparisons, each of one candidate, and the sixth is refused. Using them up
+    // does not end them: the fifth, once admitted, is still made.
+    for _ in 0..5 {
         l.candidate_comparison().unwrap();
     }
     assert!(!l.candidate_comparisons_ended());
@@ -164,6 +205,7 @@ fn counted(mode: BudgetMode) -> CountBudget {
     CountBudget::new(
         &BudgetPolicy {
             carry: None,
+            grown: None,
             mode,
             count: Some(4),
             slices: if mode == BudgetMode::Partitioned {
@@ -180,6 +222,57 @@ fn counted(mode: BudgetMode) -> CountBudget {
     )
     .unwrap()
 }
+/// §7.11 zero-trust table, "two-signer for large use-count top-ups": what one signature added since
+/// the last addition with two never comes to more than the secret was first given.
+#[test]
+fn small_additions_sum_up_to_one_that_needs_a_second_signature() {
+    let custodian = CustodianId([1; 32]);
+    let mut budget = BudgetPolicy {
+        mode: BudgetMode::Partitioned,
+        count: Some(10),
+        slices: vec![SliceGrant {
+            id: SliceId([1; 16]),
+            custodian,
+            size: 10,
+        }],
+        carry: None,
+        grown: None,
+    };
+    let recipients = BTreeSet::from([custodian]);
+    // Added, then the uses one signature added since, and those that need a second.
+    for (added, alone, seconded) in [
+        (6, 6, 0),
+        (4, 10, 0),
+        (0, 10, 0),
+        (1, 0, 1),
+        (10, 10, 0),
+        (11, 0, 11),
+    ] {
+        let before = budget.clone();
+        budget.carry = Some(BTreeMap::from([(SliceId([1; 16]), before.slices[0].size)]));
+        budget.count = before.count.map(|count| count + added);
+        budget.slices[0].size += added;
+        budget.grown = before.grow(added).unwrap();
+        let grown = budget.grown.unwrap();
+        assert_eq!(
+            (grown.first, grown.alone, grown.seconded),
+            (10, alone, seconded)
+        );
+        budget.validate(&recipients).unwrap();
+        budget.follows(&before).unwrap();
+        if added != 0 {
+            let mut hidden = budget.clone();
+            hidden.grown = before.grown;
+            assert!(hidden.follows(&before).is_err());
+        }
+    }
+    budget.carry = None;
+    assert!(
+        budget.validate(&recipients).is_err(),
+        "a fresh count adds nothing"
+    );
+}
+
 #[test]
 fn partitioned_transfer_exact_decrements_and_restore() {
     let mut b = counted(BudgetMode::Partitioned);
@@ -220,6 +313,7 @@ fn invalid_recipient_and_nonadvancing_sequence_preserve_the_spend_register() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(3),
         slices: vec![],
@@ -259,6 +353,7 @@ fn sequenced_cas_last_slot_offline_and_duplicate_evidence() {
     let mut p = common::policy();
     p.budget = BudgetPolicy {
         carry: None,
+        grown: None,
         mode: BudgetMode::Sequenced,
         count: Some(4),
         slices: vec![],
@@ -301,6 +396,20 @@ fn sliding_rates_and_revocation_freshness() {
         per: DurationMs::from_mins(1),
     };
     assert_eq!(rate.aggregate(3).unwrap().count, 6);
+    // Two uses a minute and five an hour, at three custodians: 125 an hour each.
+    let hourly = Rate {
+        count: 5,
+        per: DurationMs::from_hours(1),
+    };
+    assert_eq!(
+        Rate::total([Some(rate), Some(hourly)], 3).unwrap(),
+        Some(Rate {
+            count: 375,
+            per: DurationMs::from_hours(1),
+        })
+    );
+    assert_eq!(Rate::total([Some(rate), None], 3).unwrap(), None);
+    assert_eq!(Rate::total([], 3).unwrap(), None);
     let mut w = RateWindow::default();
     w.admit(rate, Timestamp::from_millis(0)).unwrap();
     w.admit(rate, Timestamp::from_millis(1)).unwrap();
@@ -371,9 +480,6 @@ proptest! {
             let mut id=[0;16]; id[..8].copy_from_slice(&(i as u64).to_le_bytes());
             if which==2 {
                 let _=l.lower_cap(bits+24);
-                if l.status()==LedgerStatus::Paused {
-                    let _=l.reconcile_slices(&BTreeMap::from([(SliceId([1;16]),12),(SliceId([2;16]),12)]));
-                }
             } else if l.reserve(ReleaseId(id),SliceId([c;16]),CustodianId([c;32]),Charge::bits(bits).unwrap()).is_ok() {let _=l.consume(ReleaseId(id));}
             prop_assert!(l.cap()<=old_cap); old_cap=l.cap();
             prop_assert!(l.spent_factor() as u128 * l.reserved_factor() as u128 <= 1u128<<l.cap());
@@ -438,8 +544,7 @@ fn lowering_cap_while_paused_preserves_creator_limit_and_terminality() {
     l.lower_cap(10).unwrap();
     l.register_non_independent(110).unwrap();
     assert_eq!(l.cap(), 10);
-    l.reconcile_slices(&BTreeMap::from([(SliceId([1; 16]), 10)]))
-        .unwrap();
+    assert_eq!(l.slice_cap(SliceId([1; 16])), Some(10));
     assert!(
         l.can_reserve(
             SliceId([1; 16]),

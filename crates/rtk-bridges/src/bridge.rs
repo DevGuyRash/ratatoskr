@@ -13,9 +13,10 @@ use crate::registration::{ATTACHMENT, Attachment, Declaration, Local, Registrati
 use crate::store::{BridgeStore, get, key, put};
 use crate::{Error, Platform, Result};
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_proto::{AuthorityEvent, RegistrationKind};
 use rtk_sdk::{BrokerClient, Endpoint, IngestRoute};
-use rtk_types::{Outcome, PrincipalId, RegistrationId, Seq, SpaceId};
+use rtk_types::{Outcome, PrincipalId, RegistrationId, Seq, SpaceId, Timestamp};
 use rtk_webhooks::workers::Workers;
 use std::{sync::Arc, time::Duration};
 
@@ -31,7 +32,12 @@ pub struct Provision {
     pub private_repository: bool,
 }
 
+/// The daemon owns the sessions and their maintenance for the life of the endpoint.
+pub type PairSessions =
+    Arc<tokio::sync::Mutex<std::collections::BTreeMap<SpaceId, Arc<BrokerClient>>>>;
+
 pub struct Bridge<T> {
+    pairs: Option<PairSessions>,
     pub(crate) endpoint: Endpoint,
     pub(crate) client: Arc<BrokerClient>,
     pub(crate) store: BridgeStore,
@@ -47,6 +53,8 @@ pub struct Bridge<T> {
     pub(crate) kt: Option<rtk_sdk::KtSource>,
     /// Where a provider that takes no files fetches them from this bridge.
     pub(crate) media: Option<String>,
+    /// What people call the workspace, where that is not its ID.
+    pub(crate) workspace: Option<String>,
 }
 
 /// What serving one space's admission handoffs did.
@@ -83,7 +91,9 @@ impl<T> Bridge<T> {
         signer: Arc<SigningKey>,
         milestones: Milestones,
     ) -> Self {
+        let store = store.for_endpoint(&endpoint);
         Self {
+            pairs: None,
             endpoint,
             client,
             store,
@@ -96,12 +106,68 @@ impl<T> Bridge<T> {
             milestones,
             kt: None,
             media: None,
+            workspace: None,
         }
+    }
+    /// Supply the daemon's space-scoped sessions. Carrier work always stays on home.
+    pub fn with_pair_sessions(mut self, pairs: PairSessions) -> Self {
+        self.pairs = Some(pairs);
+        self
+    }
+
+    pub(crate) async fn client_for(&self, space: SpaceId) -> Result<Arc<BrokerClient>> {
+        if self
+            .endpoint
+            .pair_service(space)
+            .await
+            .map_err(mapped)?
+            .is_none()
+        {
+            return Ok(self.client.clone());
+        }
+        let pairs = self
+            .pairs
+            .as_ref()
+            .ok_or(Error(Outcome::TargetUnavailable))?;
+        // The endpoint just created this space. Its change wakes the daemon
+        // that starts the session. Never fall back to sending it over home.
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let active = pairs.lock().await.get(&space).cloned();
+                if let Some(client) = active {
+                    client.connected(WAIT).await.map_err(mapped)?;
+                    return Ok(client);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error(Outcome::TargetUnavailable))?
     }
     /// Read attachers' key-transparency lookups from `kt` when the ones held are stale.
     pub fn with_kt(mut self, kt: Option<rtk_sdk::KtSource>) -> Self {
         self.kt = kt;
         self
+    }
+    /// Name the workspace as people know it, beside its ID.
+    pub fn with_workspace_name(mut self, name: Option<String>) -> Self {
+        self.workspace = name;
+        self
+    }
+    /// `destination` under the name of the workspace, repository, mailbox or number that content
+    /// really reaches (PRD §17.6 "content here reaches Slack workspace ⟨name⟩"). Whoever attaches a
+    /// bridge knows its platform alone; the bridge knows the rest.
+    fn in_workspace(
+        &self,
+        mut destination: rtk_labels::inventory::Destination,
+    ) -> Result<rtk_labels::inventory::Destination> {
+        let id = &self.provision.local.namespace;
+        destination.name = match &self.workspace {
+            Some(name) if name != id => format!("{name} ({id})"),
+            _ => id.clone(),
+        };
+        destination.id = destination.expected_id().map_err(mapped)?;
+        Ok(destination)
     }
     pub fn identities(&self) -> Identities {
         Identities::new(self.store.clone())
@@ -141,7 +207,7 @@ impl<T> Bridge<T> {
             .map_err(mapped)
     }
 
-    /// Attachments this bridge holds, adopted and not yet detached.
+    /// Attachments this bridge holds, including ended ones with outstanding deletion watches.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         self.store.attachments().await
     }
@@ -197,7 +263,14 @@ impl<T> Bridge<T> {
                             break;
                         }
                         Err(error) => {
-                            tracing::debug!(outcome = %error.0, "attachment declaration refused");
+                            note!(
+                                Refused,
+                                Step::Bridge,
+                                "attachment declaration refused and passed over",
+                                space,
+                                registration,
+                                outcome = error.0
+                            );
                         }
                     }
                 }
@@ -228,7 +301,14 @@ impl<T> Bridge<T> {
             })
             .await?;
         if changed {
-            tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment waiting for retry");
+            note!(
+                Warn,
+                Step::Bridge,
+                "attachment scan stops at this declaration until it can be read",
+                space,
+                registration,
+                outcome
+            );
         }
         Ok(())
     }
@@ -359,7 +439,14 @@ impl<T> Bridge<T> {
         {
             Ok(()) => Ok(Some(Adoption::Adopted(id))),
             Err(error) => {
-                tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "attachment adopted but not ready; retried next pass",
+                    space,
+                    registration = id,
+                    outcome = error.0
+                );
                 Ok(None)
             }
         }
@@ -370,13 +457,32 @@ impl<T> Bridge<T> {
     /// stops another, the scan or the daemon.
     async fn resume_pending(&self) -> Vec<Adoption> {
         let mut finished = Vec::new();
-        let Ok(held) = self.attachments().await else {
-            return finished;
+        let held = match self.attachments().await {
+            Ok(held) => held,
+            Err(error) => {
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "held attachments not readable; none is finished this pass",
+                    outcome = error.0
+                );
+                return finished;
+            }
         };
         let now = self.clock.now();
         for id in held {
-            let Ok(registration) = Registration::open(self.store.clone(), id).await else {
-                continue;
+            let registration = match Registration::open(self.store.clone(), id).await {
+                Ok(registration) => registration,
+                Err(error) => {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "held attachment cannot be opened",
+                        registration = id,
+                        outcome = error.0
+                    );
+                    continue;
+                }
             };
             if !registration.is_live(now).await || self.ready(id).await.unwrap_or(true) {
                 continue;
@@ -387,7 +493,13 @@ impl<T> Bridge<T> {
             match self.make_ready(&registration, destination).await {
                 Ok(()) => finished.push(Adoption::Adopted(id)),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.0, "attachment not yet ready; retried next pass");
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "held attachment still not ready; retried next pass",
+                        registration = id,
+                        outcome = error.0
+                    );
                 }
             }
         }
@@ -402,6 +514,7 @@ impl<T> Bridge<T> {
         destination: rtk_labels::inventory::Destination,
     ) -> Result<()> {
         let config = registration.config();
+        let destination = self.in_workspace(destination)?;
         let info = self
             .endpoint
             .space_info(config.space)
@@ -536,15 +649,27 @@ impl<T> Bridge<T> {
     /// §4.3), and join the space once the attacher has admitted it. The bridge's manifest
     /// decides; an invitation it declines is left unanswered. An invitation or a Welcome that
     /// fails never holds up the others: a fault that may clear is returned after the pass.
-    pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
+    pub async fn serve_handoffs(&self, served: &crate::service::Served) -> Result<Handoffs> {
+        let space = served.id;
         let read = rtk_broker::wire::BridgeHandoffRead { space };
         let handoffs: rtk_broker::wire::BridgeHandoffs =
             match self.client.request(&read, WAIT).await.map_err(mapped) {
-                // A nonmember can get this while the invitation scan is still undecided
-                // (§13.9). Only a list can withdraw questions before their airlock expiry.
-                Err(crate::Error(Outcome::NotFound)) => return Ok(Handoffs::default()),
+                // A nonmember gets this where nothing waits for it, and also while the scan for its
+                // invitations is undecided (§13.9).
+                Err(crate::Error(Outcome::NotFound)) => {
+                    self.nothing_listed(space).await?;
+                    return Ok(Handoffs::default());
+                }
                 handoffs => handoffs?,
             };
+        if self
+            .store
+            .get::<Timestamp>(key(UNLISTED, &space)?)
+            .await?
+            .is_some()
+        {
+            self.store.delete(key(UNLISTED, &space)?).await?;
+        }
         let mut report = Handoffs::default();
         let mut waits = None;
         let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);
@@ -573,10 +698,18 @@ impl<T> Bridge<T> {
             .await
             .map_err(mapped)?;
         for (registration, bytes) in invitations {
+            if let Ok(rtk_sdk::JoinHandoff::Invitation(invitation, _)) =
+                rtk_codec::from_slice(&bytes)
+                && invitation.statement.policy.creator != served.creator
+            {
+                self.tell_refusal(space, registration, &bytes, Refusal::Creator)
+                    .await?;
+                continue;
+            }
             match self.answer(space, registration, &bytes).await {
                 Ok(()) => report.answered.push(registration),
                 Err(error) => {
-                    self.tell_refusal(space, registration, &bytes, &error.0)
+                    self.tell_refusal(space, registration, &bytes, Refusal::Of(&error.0))
                         .await?;
                     if transient(&error.0) {
                         waits.get_or_insert(error);
@@ -584,40 +717,71 @@ impl<T> Bridge<T> {
                 }
             }
         }
+        // An attachment that failed while this bridge was off left its Welcome. The bridge was let in
+        // again since, so only the last Welcome leads to where the space is.
+        let mut last: Option<(RegistrationId, Vec<u8>, rtk_sdk::Welcome)> = None;
         for (registration, bytes) in handoffs.welcomes {
-            // A welcome is applied once: a bridge that is already in the space has it, and one that
-            // was taken out again waits for the next.
-            if inside().await {
-                break;
-            }
-            let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;
-            if brought == Some(registration) {
+            let Ok(welcome) = rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) else {
+                self.tell_refusal(
+                    space,
+                    registration,
+                    &bytes,
+                    Refusal::Of(&Outcome::Malformed),
+                )
+                .await?;
                 continue;
-            }
-            let joined = match rtk_codec::from_slice::<rtk_sdk::Welcome>(&bytes) {
-                Ok(welcome) => self.accept_welcome(space, welcome).await,
-                Err(_) => Err(crate::Error(Outcome::Malformed)),
             };
-            match joined {
-                Ok(_) => {
-                    report.joined = true;
-                    let joined_by = key("joined-by", &space)?;
-                    self.store.put(joined_by, registration).await?;
-                    let me = self.endpoint.identity().await.map_err(mapped)?;
-                    let me = me.certificate.statement.principal;
-                    let noted = self.endpoint.note_let_in(space, registration, me).await;
-                    noted.map_err(mapped)?;
+            let seq = welcome.commit.statement.seq;
+            if last
+                .as_ref()
+                .is_none_or(|(_, _, held)| held.commit.statement.seq < seq)
+            {
+                last = Some((registration, bytes.into_vec(), welcome));
+            }
+        }
+        let brought: Option<RegistrationId> = self.store.get(key("joined-by", &space)?).await?;
+        // A welcome is applied once: a bridge that is already in the space has it, and one that
+        // was taken out again waits for the next.
+        if let Some((registration, bytes, welcome)) = last
+            && brought != Some(registration)
+            && !inside().await
+        {
+            // The invitation it answers may be older than what the operator names now.
+            if welcome.invitation.statement.policy.creator != served.creator {
+                self.tell_refusal(space, registration, &bytes, Refusal::Creator)
+                    .await?;
+            } else if let Err(error) = self.accept_welcome(space, welcome).await {
+                self.tell_refusal(space, registration, &bytes, Refusal::Of(&error.0))
+                    .await?;
+                if transient(&error.0) {
+                    waits.get_or_insert(error);
                 }
-                Err(error) => {
-                    self.tell_refusal(space, registration, &bytes, &error.0)
-                        .await?;
-                    if transient(&error.0) {
-                        waits.get_or_insert(error);
-                    }
-                }
+            } else {
+                report.joined = true;
+                let joined_by = key("joined-by", &space)?;
+                self.store.put(joined_by, registration).await?;
+                let me = self.endpoint.identity().await.map_err(mapped)?;
+                let me = me.certificate.statement.principal;
+                let noted = self.endpoint.note_let_in(space, registration, me).await;
+                noted.map_err(mapped)?;
             }
         }
         waits.map_or(Ok(report), Err)
+    }
+
+    /// The broker lists nothing for this bridge in `space`. No scan stays undecided for
+    /// [`WITHDRAWN_AFTER`], so by then whoever invited it took that back, and nobody is asked about it.
+    async fn nothing_listed(&self, space: SpaceId) -> Result<()> {
+        let now = self.clock.now();
+        let since = key(UNLISTED, &space)?;
+        match self.store.get::<Timestamp>(since.clone()).await? {
+            None => self.store.put(since, now).await,
+            Some(at) if now < at.saturating_add(WITHDRAWN_AFTER) => Ok(()),
+            Some(_) => {
+                let withdrawn = self.endpoint.keep_named_questions(space, Vec::new());
+                withdrawn.await.map_err(mapped)
+            }
+        }
     }
 
     /// Say why this bridge does not join a space it was invited to: to whoever attached it the
@@ -628,10 +792,13 @@ impl<T> Bridge<T> {
         space: SpaceId,
         registration: RegistrationId,
         handed: &[u8],
-        outcome: &Outcome,
+        refusal: Refusal<'_>,
     ) -> Result<()> {
         let digest = rtk_crypto::sha256(handed);
-        let reason = outcome.to_string();
+        let (outcome, reason) = match refusal {
+            Refusal::Creator => (&Outcome::PolicyDenied, "another creator".to_owned()),
+            Refusal::Of(outcome) => (outcome, outcome.to_string()),
+        };
         let said = reason.clone();
         let anew = self
             .store
@@ -650,10 +817,33 @@ impl<T> Bridge<T> {
                 Ok(true)
             })
             .await?;
-        if anew && *outcome == Outcome::Malformed {
-            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it: what was left for it cannot be read here, as when the daemon of whoever attached it or this service runs an older version. Update both, then attach the bridge again");
+        if anew && matches!(refusal, Refusal::Creator) {
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and does not join it: `spaces` in bridge.toml names another creator than the one who signed that space's policy; ask the space's creator for both IDs",
+                space,
+                registration,
+                outcome
+            );
+        } else if anew && *outcome == Outcome::Malformed {
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and has not joined it: what was left for it cannot be read here, as when the daemon of whoever attached it or this service runs an older version; update both, then attach the bridge again",
+                space,
+                registration,
+                outcome
+            );
         } else if anew {
-            tracing::warn!(target: "rtk_service", %space, %registration, outcome = %reason, "this bridge was attached to a space and has not joined it");
+            note!(
+                Refused,
+                Step::Bridge,
+                "this bridge was attached to a space and has not joined it",
+                space,
+                registration,
+                outcome
+            );
         }
         Ok(())
     }
@@ -698,7 +888,7 @@ impl<T> Bridge<T> {
         let rtk_types::KeyCustody::OperatedBy(operator) = certificate.key_custody else {
             return Ok(());
         };
-        let mut destination = Destination {
+        let destination = self.in_workspace(Destination {
             id: DestinationId([0; 16]),
             name: self.provision.platform.display_name().into(),
             kind: DestinationKind::Bridge {
@@ -710,8 +900,7 @@ impl<T> Bridge<T> {
                 // Not in the bridge's own configuration, so it does not claim to know it.
                 infrastructure: None,
             },
-        };
-        destination.id = destination.expected_id().map_err(mapped)?;
+        })?;
         self.endpoint
             .prepare_join_egress(EgressDeclaration {
                 space,
@@ -779,12 +968,25 @@ impl<T> Bridge<T> {
     }
 }
 
+/// When the broker began to list nothing for this bridge in a space.
+const UNLISTED: &str = "handoffs-unlisted";
+/// How long the broker lists nothing before an invitation counts as withdrawn.
+const WITHDRAWN_AFTER: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+
+/// Why a bridge does not join a space it was attached to.
+#[derive(Clone, Copy)]
+enum Refusal<'a> {
+    /// Another principal signed the space's policy than the operator names.
+    Creator,
+    Of(&'a Outcome),
+}
+
 /// Whether the declaration attaches relay-sealed mail.
 fn declaration_mode_relay(declaration: &Declaration) -> bool {
     matches!(
         &declaration.destination.kind,
-        rtk_labels::inventory::DestinationKind::Bridge { mode, .. }
-            if *mode == rtk_proto::BridgeMode::RelaySealed
+        rtk_labels::inventory::DestinationKind::Bridge { mode, platform }
+            if platform=="email" && *mode == rtk_proto::BridgeMode::RelaySealed
     )
 }
 

@@ -43,10 +43,6 @@ pub(crate) const TREE: usize = 1024;
 const MAX_STORED: u64 = 64 * 1024 * 1024;
 /// The most cards an invitation brings: one for each signer [`for_invitation`] names.
 const MAX_INVITATION: usize = 3;
-/// How long an exchange can take (§12.9), so how long a Welcome may wait for its reader.
-const EXCHANGE: DurationMs = DurationMs::from_days(14);
-/// How long cards stay at the broker: a Welcome of the first half of that time can name them.
-const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
 const SNAPSHOT: &str = "introduction-card-snapshot";
@@ -96,7 +92,7 @@ impl IdentityCard {
             postures.extend(crate::posture::signed(
                 ctx.tx,
                 &ctx.inner.trust,
-                device,
+                (facts.principal(), device),
                 ctx.now,
             )?);
         }
@@ -319,6 +315,8 @@ pub(crate) struct Introductions {
 /// joined since, or has something new to show, is introduced beside them.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
+    newcomer: PrincipalId,
+    devices: BTreeSet<rtk_types::DeviceId>,
     place: StoredIntroductions,
     members: BTreeMap<PrincipalId, [u8; 32]>,
     until: Timestamp,
@@ -355,14 +353,35 @@ fn size(cards: &[IdentityCard]) -> Result<usize> {
     Ok(rtk_codec::to_vec(cards)?.len())
 }
 
-/// Who the Welcome of `newcomer` introduces, and how. `cas-conflict` when the cards do not fit it and
-/// those at the broker, if any, are out of date: they have to be left there first
-/// ([`Endpoint::prepare_introductions`]).
+/// Prefer a confirmed snapshot. Without one, carry every card inline
+/// if the actual Welcome can fit them (checked by require_carried).
 pub(crate) fn introductions(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     newcomer: PrincipalId,
 ) -> Result<Introductions> {
+    match prepared(ctx, space, newcomer) {
+        Err(error) if error.outcome() == Outcome::CasConflict => {
+            let cards = members(ctx, space, newcomer)?;
+            if size(&cards)? > MAX_WELCOME {
+                return Err(SdkError::CardsPending);
+            }
+            Ok(Introductions {
+                cards,
+                stored: None,
+            })
+        }
+        result => result,
+    }
+}
+
+fn invitees(ctx: &Ctx<'_>, newcomer: PrincipalId) -> Result<BTreeSet<rtk_types::DeviceId>> {
+    let facts = facts::load(ctx.tx, newcomer)?.ok_or(Outcome::PolicyInputStale)?;
+    let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    Ok(devices.active_devices().collect())
+}
+
+fn prepared(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Introductions> {
     let cards = members(ctx, space, newcomer)?;
     if size(&cards)? <= MAX_INLINE {
         return Ok(Introductions {
@@ -374,7 +393,12 @@ pub(crate) fn introductions(
         .tx
         .get(STORED, space.as_bytes())?
         .ok_or(Outcome::CasConflict)?;
-    if stored.until < ctx.now.saturating_add(EXCHANGE)
+    if stored.newcomer != newcomer
+        || stored.devices != invitees(ctx, newcomer)?
+        || stored.until
+            < ctx.now.saturating_add(rtk_broker::blob::card_window(
+                ctx.operational()?.airlock_window,
+            ))
         || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
     {
         return Err(Outcome::CasConflict.into());
@@ -459,6 +483,11 @@ pub(crate) fn require_carried(
         + rtk_codec::to_vec(introductions)?.len()
         + ENVELOPE;
     if size > MAX_WELCOME {
+        if introductions.stored.is_none()
+            && rtk_codec::to_vec(&introductions.cards)?.len() > MAX_INLINE
+        {
+            return Err(SdkError::CardsPending);
+        }
         return Err(TOO_LARGE.into());
     }
     Ok(())
@@ -495,7 +524,11 @@ pub(crate) fn for_invitation(
     let mut signers = BTreeSet::from([invitation.inviter, invitation.policy.creator]);
     if invitation.link.is_none() {
         let author = invitation.policy_statement.statement.creator_device;
-        signers.extend(facts::principal_of(ctx.tx, author)?);
+        signers.extend(facts::signed_by(
+            ctx.tx,
+            author,
+            &invitation.policy_statement,
+        )?);
     }
     signers
         .into_iter()
@@ -689,8 +722,7 @@ impl Endpoint {
         if welcome.invitation.statement.space != space {
             return Err(Outcome::NotAdmitted.into());
         }
-        self.run_changed(move |ctx| crate::space::accept_named_welcome(ctx, welcome))
-            .await
+        self.take_welcome(welcome, true).await
     }
 
     /// Get ready to admit `newcomer` to `space`: read from `kt` what the log has to show of it and
@@ -721,7 +753,7 @@ impl Endpoint {
                 if crate::space::find(ctx.tx, space)?.is_none() {
                     return Ok(None);
                 }
-                match introductions(ctx, space, newcomer) {
+                match prepared(ctx, space, newcomer) {
                     Ok(_) => return Ok(None),
                     Err(error) if error.outcome() == Outcome::CasConflict => {}
                     Err(error) => return Err(error),
@@ -731,20 +763,45 @@ impl Endpoint {
                     .iter()
                     .map(|card| Ok((card.principal(), digest(card)?)))
                     .collect::<Result<BTreeMap<_, _>>>()?;
-                Ok(Some((rtk_codec::to_vec(&cards)?, digests)))
+                Ok(Some((
+                    rtk_codec::to_vec(&cards)?,
+                    digests,
+                    invitees(ctx, newcomer)?,
+                )))
             })
             .await?;
-        let Some((cards, members)) = large else {
+        let Some((cards, members, devices)) = large else {
             return Ok(());
         };
+        // Count from before the upload so the reusable interval never
+        // includes time spent transferring or confirming the snapshot.
+        // Allow a day for upload and reuse. The broker allows a further
+        // day of clock difference, without extending this stored deadline.
+        let window =
+            rtk_broker::blob::card_window(self.operational_defaults().await?.airlock_window);
+        let until = self
+            .now()
+            .saturating_add(window)
+            .saturating_add(DurationMs::from_days(1));
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Introductions,
+            "keeping member cards through the exchange and Welcome delivery window",
+            space,
+            until
+        );
         let blob = self
-            .prepare_attachment(
+            .prepare_upload(
                 space,
                 std::io::Cursor::new(cards.clone()),
                 "introductions".into(),
                 "application/octet-stream".into(),
                 MAX_STORED,
                 client,
+                Some(rtk_broker::blob::CardPackage {
+                    devices: devices.clone(),
+                    until,
+                }),
             )
             .await?
             .attachment;
@@ -753,18 +810,6 @@ impl Endpoint {
             hash: blob.sealed.ciphertext_hash,
             size: blob.size,
         };
-        let until = self.now().saturating_add(KEPT);
-        // The broker deletes them then, whatever became of this device. An older one keeps them until
-        // this device takes them back.
-        let expiry = rtk_broker::blob::BlobExpire {
-            space,
-            blob: place.hash,
-            until,
-        };
-        let expiry: Result<rtk_broker::wire::Accepted> = client.request(&expiry, WAIT).await;
-        if let Err(error) = expiry {
-            tracing::debug!(outcome = %error.outcome(), "stored introductions have no expiry at the broker");
-        }
         self.run(move |ctx| {
             ctx.tx
                 .put(SNAPSHOT, &place.hash, serde_bytes::Bytes::new(&cards))?;
@@ -777,6 +822,8 @@ impl Endpoint {
                 STORED,
                 space.as_bytes(),
                 &Stored {
+                    newcomer,
+                    devices,
                     place,
                     members,
                     until,
@@ -790,21 +837,22 @@ impl Endpoint {
     pub(crate) async fn discard_introductions(&self, client: &BrokerClient) -> Result<()> {
         let lapsed = self
             .run(|ctx| {
-                Ok(ctx
-                    .tx
-                    .scan::<Stored>(STORED, &[])?
-                    .into_iter()
-                    .filter(|(_, stored)| stored.until <= ctx.now)
-                    .map(|(key, stored)| (key, stored.place.hash))
-                    .collect::<Vec<_>>())
+                let mut due = Vec::new();
+                for (key, stored) in ctx.tx.scan::<Stored>(STORED, &[])? {
+                    let hash = stored.place.hash;
+                    if stored.until <= ctx.now && crate::attachment::deletion_due(ctx, &hash)? {
+                        let space = SpaceId::from_bytes(crate::store::exact(
+                            key.get(..16).unwrap_or_default(),
+                            "stored introductions key",
+                        )?);
+                        due.push((key, space, hash));
+                    }
+                }
+                Ok(due)
             })
             .await?;
         let mut failure = None;
-        for (key, hash) in lapsed {
-            let space = SpaceId::from_bytes(crate::store::exact(
-                key.get(..16).unwrap_or_default(),
-                "stored introductions key",
-            )?);
+        for (key, space, hash) in lapsed {
             let gone: Result<rtk_broker::wire::Accepted> = client
                 .request(&rtk_broker::blob::BlobDelete { space, blob: hash }, WAIT)
                 .await;
@@ -812,10 +860,13 @@ impl Endpoint {
             if let Err(error) = gone
                 && !matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied)
             {
+                self.run(move |ctx| crate::attachment::defer_deletion(ctx, &hash))
+                    .await?;
                 failure.get_or_insert(error);
                 continue;
             }
             self.run(move |ctx| {
+                crate::attachment::clear_deletion_retry(ctx, &hash)?;
                 ctx.tx.delete(SNAPSHOT, &hash)?;
                 if ctx
                     .tx
@@ -926,7 +977,9 @@ impl Endpoint {
             key: rtk_crypto::AttachmentKey::from_bytes(*place.key),
             ciphertext_hash: place.hash,
         };
-        let cards = self.fetch_sealed(space, &sealed, place.size, blobs).await?;
+        let cards = self
+            .fetch_sealed(space, None, &sealed, place.size, blobs)
+            .await?;
         Ok(rtk_codec::from_slice_with_limits(
             &cards,
             rtk_codec::Limits {

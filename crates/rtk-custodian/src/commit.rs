@@ -12,6 +12,7 @@ use crate::keys::CustodianKeys;
 use crate::state::*;
 use crate::store::{HeadRecord, Write};
 use rtk_crypto::{AeadNonce, Rng};
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 use rtk_secrets::epoch::{AnchorGuard, Authorization, QuorumEvidence, VerifierSet, VerifierState};
 use rtk_secrets::passport::PassportBook;
@@ -605,6 +606,9 @@ impl crate::Custodian {
     }
 }
 
+/// Why nothing can be decided while a prepared write waits for its verifiers.
+pub(crate) const AWAITING_VERIFIERS: &str = "prepared commit awaiting verifier quorum";
+
 /// The durable custodian: committed state, record digests, anchor and bootstrap V.
 pub(crate) struct Durable {
     pub state: State,
@@ -732,6 +736,38 @@ impl Durable {
         }
     }
 
+    /// Whether neither the committed state nor the write that still waits in `head` for the
+    /// verifiers holds anything of this use. Then no call was made for it, and none will be.
+    pub(crate) fn never_began(
+        &self,
+        keys: &CustodianKeys,
+        mut head: HeadRecord,
+        request: &rtk_proto::UseRequest,
+        attempt: Option<[u8; 32]>,
+    ) -> Result<bool> {
+        let pending = head.pending.take();
+        if head != self.head_record() {
+            return Ok(false);
+        }
+        let known = |state: &State| {
+            state.passports.holds(request)
+                || attempt.is_some_and(|key| state.attempts.contains_key(&key))
+        };
+        if known(&self.state) {
+            return Ok(false);
+        }
+        let Some(sealed) = pending else {
+            return Ok(true);
+        };
+        let (write, _): (Write, Signed<crate::verifier::AuthorizeRequest>) =
+            unseal(keys, INTENT, &sealed)?;
+        let mut next = self.state.clone();
+        for (name, sealed) in &write.puts {
+            Self::decode_into(keys, &mut next, name, sealed)?;
+        }
+        Ok(!known(&next))
+    }
+
     /// A fresh custodian's first state: genesis head at sequence 0, fencing token 1.
     pub(crate) fn genesis(
         keys: &CustodianKeys,
@@ -794,7 +830,13 @@ impl Durable {
             ..head.anchored.clone()
         };
         let halted = anchor.verify_restore(&stored).err().map(|e| {
-            tracing::error!("custodian records do not match the anchored head; halting");
+            note!(
+                Error,
+                Step::Custodian,
+                "custodian records do not match the anchored head; halting",
+                records = digests.len(),
+                outcome = e.outcome
+            );
             e.outcome
         });
         Ok(Self {
@@ -1074,7 +1116,12 @@ impl Durable {
                 self.uncertain = true;
             }
             if e.outcome == Outcome::Fenced {
-                tracing::warn!("custodian fenced off: another custodian holds the anchored head");
+                note!(
+                    Error,
+                    Step::Custodian,
+                    "custodian fenced off: another custodian holds the anchored head; halting",
+                    outcome = Outcome::Fenced
+                );
                 self.halted = Some(Outcome::Fenced);
             }
             return Err(e);
@@ -1100,8 +1147,30 @@ impl Durable {
         if let Some(v) = changes.registry {
             state.registry = v;
         }
+        // Warn on growth, never evict evidence. Neither attestation expiry nor
+        // a restart prevents the same key and nonce from naming the same release.
+        const INTERVAL: usize = 16_384;
         if let Some(v) = changes.passports {
+            if v.retained_nonces() / INTERVAL > state.passports.retained_nonces() / INTERVAL {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "passport replay history grew by another 16384 entries, retaining it to prevent nonce reuse"
+                );
+            }
             state.passports = v;
+        }
+        for (id, gate) in &changes.twins {
+            if let Some(gate) = gate
+                && gate.completed_releases() / INTERVAL
+                    > state.twins.get(id).map_or(0, TwinGate::completed_releases) / INTERVAL
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "twin replay history grew by another 16384 entries, retaining it to prevent release reuse"
+                );
+            }
         }
         if let Some(v) = changes.releases {
             state.releases = v;

@@ -1,6 +1,6 @@
 //! What a message carries, for a program to read (PRD §6.3–§6.9, §6.13, §14.5–§14.8, §17.2).
 //!
-//! Everything here except the reference, author, thread, kind, time and state is what the sender
+//! Everything here except the reference, author, thread, kind, time, disclosures and state is what the sender
 //! sealed. It is data: no text, argument, mention, reply or register value grants authority (§6.4,
 //! P9). A field this endpoint checked says so in its own state.
 use super::*;
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 /// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MessageView {
+    /// §7.10. Evidence known to the reading member. A copy or a restricted
+    /// view without this field makes no assertion about prior disclosures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<Box<rtk_labels::ux::DisclosureAnswer>>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]
@@ -51,6 +55,9 @@ pub struct MessageView {
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."
     )]
     pub refs: Vec<Rce<rtk_proto::Locator>>,
+    /// Native links for the sealed refs, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     pub attachments: Vec<AttachmentInfo>,
     /// The earlier text of the same author that this one replaces (an edit, §6.10). Absent where
     /// this endpoint does not hold that text as this author's own.
@@ -65,6 +72,11 @@ pub struct MessageView {
     /// (PRD §3.5). Absent where the endpoint cannot tell: a snapshot opened from a link, or a
     /// restored message of a space it has not joined again.
     pub host_readable: Option<bool>,
+    /// Who else reads the conversation this message is in, where it goes through a bridge
+    /// (PRD §6.11). Absent for every other space, and in a link's snapshot, which says nothing of
+    /// the space it was taken from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
     /// Set for a message a member shared with a newcomer (PRD §7.3). Everything shown is then the
     /// original's, and `author` is the member who shared it.
     pub shared: Option<SharedFrom>,
@@ -123,6 +135,8 @@ pub enum MessageStateView {
     AwaitingView,
     /// A permitted view was taken and never acknowledged. It is not shown again (§8.4).
     ViewConsumedUnconfirmed,
+    /// Imported offline and awaiting synchronization of authoritative feeds (§5.1).
+    OfflineStale,
 }
 
 /// Provenance, lowest first (§14.8).
@@ -207,6 +221,7 @@ pub enum MessageContent {
     /// Where and until when the notice applies; the notice is the message's text. Its author had
     /// the right to post it, or to cancel the notice it names.
     Notice {
+        safety: bool,
         scope: String,
         #[schemars(with = "Via<Timestamp>")]
         expiry: Timestamp,
@@ -371,8 +386,7 @@ pub enum ControlView {
         reason: String,
     },
     Andon {
-        #[schemars(with = "Via<rtk_proto::AndonScope>")]
-        scope: rtk_proto::AndonScope,
+        scope: AndonScope,
         #[schemars(with = "Via<rtk_proto::AndonControl>")]
         control: rtk_proto::AndonControl,
         raised: bool,
@@ -445,6 +459,7 @@ pub enum ReportedMessage {
     /// The sender's signed header commits to exactly this content, and the broker's signed
     /// annotation sequenced that header (§9.4). Only the broker can also check its franking tag.
     Verified {
+        evidence: ReportEvidence,
         #[schemars(with = "Via<MessageRef>")]
         source: MessageRef,
         #[schemars(with = "Via<DeviceId>")]
@@ -456,6 +471,9 @@ pub enum ReportedMessage {
         #[schemars(
             description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
         )]
+        /// The use policy as reported, without the capability token or envelopes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        use_policy: Option<serde_json::Value>,
         secret: Option<Rce<SecretHandle>>,
     },
     /// Sealed to another device, expired, or not verifiable here. Nothing is claimed about it.
@@ -504,8 +522,12 @@ pub enum QuoteView {
 
 /// A mention with the bytes of the text it covers (§6.8). It says who was meant, not that they
 /// agree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MentionView {
+    /// Verified home organization of a resolved principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
     #[schemars(with = "Via<rtk_proto::MentionTarget>")]
     pub target: rtk_proto::MentionTarget,
     pub start: u32,
@@ -532,7 +554,7 @@ pub struct RequestDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claim: Option<ClaimView>,
     pub status: RequestView,
-    /// Absent for a request to join, which is not a message (§13.9).
+    /// Absent before sequencing (§6.5) and for a request to join (§13.9).
     pub request: Option<ReadableMessage>,
     pub result: Option<ReadableMessage>,
 }

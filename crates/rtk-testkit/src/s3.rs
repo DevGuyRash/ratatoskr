@@ -64,6 +64,19 @@ impl FakeStore {
         copy(&self.last_modified, paths);
     }
 
+    /// Hold what `other` holds now, with its versions, locks and dates, as a copied bucket would.
+    pub fn copy_from(&self, other: &Self) {
+        fn copy<T: Clone>(to: &Mutex<T>, from: &Mutex<T>) {
+            let value = from.lock().unwrap().clone();
+            *to.lock().unwrap() = value;
+        }
+        copy(&self.objects, &other.objects);
+        copy(&self.next_tag, &other.next_tag);
+        copy(&self.retention, &other.retention);
+        copy(&self.requested_retention, &other.requested_retention);
+        copy(&self.last_modified, &other.last_modified);
+    }
+
     pub fn retention_dates(&self) -> Vec<String> {
         self.retention
             .lock()
@@ -319,6 +332,19 @@ pub async fn serve_s3(
                                 }
                                 tag = Some(new_tag);
                                 "200 OK"
+                            }
+                        }
+                        // Only the one version there is, by its number, and only without a lock.
+                        "DELETE" => {
+                            let (path, version) = path.split_once("?versionId=").unwrap_or((&path, ""));
+                            let named = objects.get(path).is_some_and(|(_, tag)| {
+                                version.is_empty() || version == tag.trim_matches('"')
+                            });
+                            if state.retention.lock().unwrap().contains_key(path) || !named {
+                                "403 Forbidden"
+                            } else {
+                                objects.remove(path);
+                                "204 No Content"
                             }
                         }
                         _ => "405 Method Not Allowed",

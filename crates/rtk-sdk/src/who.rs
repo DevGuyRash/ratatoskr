@@ -21,6 +21,17 @@ pub struct Who {
     /// Whether that is the reader's org too.
     pub same_org: bool,
     pub name: Name,
+    /// The member that added this agent (§4.2), by its credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_of: Option<AgentOf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentOf {
+    /// The reader, on another device.
+    Reader,
+    /// Somebody else, with the name the key-transparency log confirmed, if it did.
+    Member(PrincipalId, Option<String>),
 }
 
 /// What somebody is called, and on whose word.
@@ -40,6 +51,24 @@ pub enum Name {
 
 impl Who {
     pub(crate) fn of(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
+        let mut who = Self::alone(ctx, principal)?;
+        if let Some(parent) = crate::facts::load(ctx.tx, principal)?
+            .and_then(|facts| facts.credential.statement.agent_of)
+        {
+            who.agent_of = Some(if ctx.principal().is_ok_and(|me| me == parent) {
+                AgentOf::Reader
+            } else {
+                let name = match Self::alone(ctx, parent)?.name {
+                    Name::Logged(name, _) | Name::OwnAgent(name) => Some(name),
+                    _ => None,
+                };
+                AgentOf::Member(parent, name)
+            });
+        }
+        Ok(who)
+    }
+
+    fn alone(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Self> {
         let known = facts::load(ctx.tx, principal)?;
         // A device that is still to be enrolled is nobody, and nobody is its own (§4.2).
         let own = match ctx.principal() {
@@ -84,9 +113,10 @@ impl Who {
             }
             None => None,
         };
+        let bound = ctx.bounds()?.kt_max_staleness();
         let logged = known
             .as_ref()
-            .and_then(|facts| facts.logged_handle(ctx.now, log.as_ref().map(|log| &log.kt)))
+            .and_then(|facts| facts.logged_handle(ctx.now, bound, log.as_ref().map(|log| &log.kt)))
             .and_then(|(raw, at)| Some((handle(raw)?, at)));
         let same_org = credential
             .zip(own.as_ref())
@@ -115,7 +145,18 @@ impl Who {
             credential: credential.map(|held| (held.kind, held.org)),
             same_org,
             name,
+            agent_of: None,
         })
+    }
+}
+
+impl std::fmt::Display for AgentOf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Reader => f.write_str("you added it"),
+            Self::Member(parent, Some(name)) => write!(f, "added by `{name}` ({parent})"),
+            Self::Member(parent, None) => write!(f, "added by {parent}"),
+        }
     }
 }
 
@@ -123,7 +164,14 @@ impl std::fmt::Display for Who {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let principal = self.principal;
         match &self.name {
-            Name::OwnAgent(name) => return write!(f, "your own agent `{name}` ({principal})"),
+            Name::OwnAgent(name) => {
+                write!(f, "your own agent `{name}` ({principal})")?;
+                // The person at this device reads whose it is where another agent of theirs added it.
+                return match &self.agent_of {
+                    Some(parent @ AgentOf::Member(..)) => write!(f, "; {parent}"),
+                    _ => Ok(()),
+                };
+            }
             Name::Admitted => {
                 return write!(
                     f,
@@ -148,6 +196,9 @@ impl std::fmt::Display for Who {
                 }
             }
             None => f.write_str("of an organization this device does not know")?,
+        }
+        if let Some(parent) = &self.agent_of {
+            write!(f, "; {parent}")?;
         }
         match &self.name {
             Name::Logged(_, at) => write!(

@@ -11,7 +11,7 @@ pub(super) struct Draft {
     pub compose: Compose,
     pub intent: [u8; 32],
     pub deadlines: Vec<rtk_types::Timestamp>,
-    pub copies: Vec<(rtk_types::MessageRef, usize)>,
+    pub copies: Vec<(rtk_types::MessageRef, usize, bool)>,
     pub has_attachments: bool,
 }
 
@@ -62,8 +62,17 @@ pub(super) async fn draft(
     compose.automatic = automatic;
     compose.quote = excerpt.map(quote).transpose()?;
     compose.retention = retention;
-    if attachments.len() > MAX_ATTACHMENTS {
+    if attachments.len() > rtk_proto::MAX_ATTACHMENTS {
         return Err(Error::malformed("attachments"));
+    }
+    compose.multicast = role_mentions.iter().any(|m| m.multicast);
+    if compose.multicast
+        && (role_mentions.len() != 1
+            || direct
+                .iter()
+                .any(|m| matches!(m.target, rtk_proto::MentionTarget::Role { .. })))
+    {
+        return Err(Error::malformed("multicast names one role"));
     }
     compose.mentions = mentions(direct, role_mentions);
     compose.refs = refs
@@ -75,7 +84,7 @@ pub(super) async fn draft(
     compose.derivative_policy = match derivative_policy {
         Some(stated) => stated,
         None => endpoint
-            .default_derivative_policy(space)
+            .default_derivative_policy(space, Some(compose.thread))
             .await
             .map_err(domain)?,
     };
@@ -109,7 +118,12 @@ pub(super) async fn draft(
 
     let has_attachments = !attachments.is_empty();
     let blobs = if !preview && has_attachments {
-        Some(runtime.sequencer().await?)
+        match runtime.sequencer_for(input.space).await {
+            Ok(client) => Some(client),
+            // Local files wait on this device until it is back (§5.1).
+            Err(error) if error.outcome() == Outcome::TargetUnavailable => None,
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
@@ -118,30 +132,42 @@ pub(super) async fn draft(
     for attachment in attachments {
         rtk_sdk::validate_attachment_metadata(&attachment.name, &attachment.media_type)
             .map_err(domain)?;
+        if attachment.expires_at.is_some() && attachment.expires_after.is_some() {
+            return Err(Error::malformed("attachments"));
+        }
         deadlines.extend(attachment.expires_at);
+        deadlines.extend(
+            attachment
+                .expires_after
+                .map(|life| endpoint.now().saturating_add(life)),
+        );
         let prepared = match attachment.source {
             source @ (rtk_api::dto::AttachmentSource::Inline { .. }
             | rtk_api::dto::AttachmentSource::Staged { .. }) => {
                 let reader = super::transfer::reader(context, source, MAX_ATTACHMENT_BYTES).await?;
-                let Some(blobs) = blobs.as_deref() else {
+                if preview {
                     continue;
-                };
+                }
                 endpoint
-                    .prepare_attachment(
+                    .prepare_or_queue_attachment(
                         space,
                         reader,
                         attachment.name,
                         attachment.media_type,
                         MAX_ATTACHMENT_BYTES,
-                        blobs,
+                        blobs.as_deref(),
                     )
                     .await
             }
             rtk_api::dto::AttachmentSource::Stored { message, index } => {
-                let Some(blobs) = blobs.as_deref() else {
-                    copies.push((message, index as usize));
+                if preview {
+                    let sets_end =
+                        attachment.expires_at.is_some() || attachment.expires_after.is_some();
+                    copies.push((message, index as usize, sets_end));
                     continue;
-                };
+                }
+                // Its bytes have to come from the server first.
+                let blobs = runtime.sequencer_for(space).await?;
                 endpoint
                     .copy_stored_attachment(
                         message,
@@ -150,7 +176,7 @@ pub(super) async fn draft(
                         attachment.name,
                         attachment.media_type,
                         MAX_ATTACHMENT_BYTES,
-                        blobs,
+                        blobs.as_ref(),
                     )
                     .await
             }
@@ -158,9 +184,10 @@ pub(super) async fn draft(
         let prepared = prepared.map_err(domain)?;
         compose
             .attachments
-            .push(match (attachment.expires_at, blobs.as_deref()) {
-                (Some(at), Some(blobs)) => prepared.expire_at(at, blobs).await.map_err(domain)?,
-                _ => prepared,
+            .push(match (attachment.expires_at, attachment.expires_after) {
+                (Some(at), _) => prepared.expire_at(at).map_err(domain)?,
+                (None, Some(life)) => prepared.expire_after(life).map_err(domain)?,
+                (None, None) => prepared,
             });
     }
     Ok(Submission::New(Box::new(Draft {
@@ -266,11 +293,13 @@ pub(super) async fn dispatch(
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
-            let status = endpoint.broker_status().await;
-            let reached = status.is_some_and(|status| status.in_session());
+            let route = endpoint.sequencer_for(space).await;
+            let reached = route
+                .as_ref()
+                .is_ok_and(|client| client.status().borrow().in_session());
             if let Ok(id) = &queued_send
                 && (must_hear || reached)
-                && let Ok(client) = endpoint.sequencer().await
+                && let Ok(client) = route
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
@@ -298,6 +327,7 @@ pub(super) async fn dispatch(
             Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
+            let missing = super::security::synchronize(&endpoint, &[input.message.space]).await;
             let mut view = read_for_view(&endpoint, input.message).await?;
             if view.kind == rtk_types::Kind::External
                 && let Ok(client) = endpoint.sequencer().await
@@ -309,22 +339,19 @@ pub(super) async fn dispatch(
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
                 rtk_api::dto::MessageStateView::AwaitingView => {
-                    if endpoint
+                    let client = if endpoint
                         .endpoint()
                         .view_shared(input.message)
                         .await
                         .map_err(domain)?
                     {
-                        endpoint
-                            .sequencer()
-                            .await?
-                            .claim_view(input.message)
-                            .await
-                            .map_err(domain)?;
-                    }
+                        Some(endpoint.retention_client(input.message.space).await?)
+                    } else {
+                        None
+                    };
                     view = endpoint
                         .endpoint()
-                        .take_view(input.message)
+                        .take_inbox_view(input.message, client.as_deref())
                         .await
                         .map_err(domain)?;
                     context
@@ -335,6 +362,9 @@ pub(super) async fn dispatch(
                     return Err(unconfirmed_view());
                 }
                 _ => {}
+            }
+            if let Some(answer) = &mut view.disclosures {
+                answer.limits.extend(missing);
             }
             crate::api::completed(operation, view)
         }
@@ -377,7 +407,7 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
-            endpoint
+            let hidden = endpoint
                 .endpoint()
                 .burn_own_copy(input.message)
                 .await
@@ -385,6 +415,18 @@ pub(super) async fn dispatch(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            // Hidden is not deleted, and the answer may not claim it is (§8.1).
+            if let Some(until) = hidden {
+                return crate::api::reported(
+                    operation,
+                    Outcome::DurablyQueued,
+                    None,
+                    Some(&format!(
+                        "This copy is hidden from now on, and not deleted yet: the space keeps messages until {}. It is deleted then.",
+                        until.rfc3339()
+                    )),
+                );
+            }
             crate::api::completed(
                 operation,
                 rtk_api::dto::MessageRequest {
@@ -393,7 +435,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = endpoint.sequencer().await?;
+            let blobs = endpoint.retention_client(input.message.space).await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
@@ -401,7 +443,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageModerate, Request::MessageModerate(input)) => {
             endpoint
-                .sequencer()
+                .sequencer_for(input.message.space)
                 .await?
                 .moderate_post(input.message, input.hidden)
                 .await
@@ -417,6 +459,7 @@ pub(super) async fn dispatch(
             loop {
                 let page = inbox_page(&endpoint, &input).await?;
                 if operation == OperationId::InboxWatch
+                    || page.admission_notice.is_some()
                     || !page.messages.is_empty()
                     || input.wait == rtk_types::DurationMs::ZERO
                     || tokio::time::Instant::now() >= deadline
@@ -446,15 +489,32 @@ pub(super) async fn dispatch(
             {
                 return Ok(answer);
             }
-            if input.acted_upon {
-                endpoint.endpoint().acted_upon(input.message).await
+            let local = if input.acted_upon {
+                endpoint
+                    .endpoint()
+                    .acted_upon(input.message)
+                    .await
+                    .map_err(domain)?;
+                None
             } else {
-                endpoint.endpoint().acknowledge(input.message).await
-            }
-            .map_err(domain)?;
+                endpoint
+                    .endpoint()
+                    .acknowledge_read(input.message)
+                    .await
+                    .map_err(domain)?
+            };
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
+            if let Some(generation) = local {
+                return crate::api::completed(
+                    operation,
+                    rtk_api::dto::Committed {
+                        generation,
+                        seq: input.message.seq,
+                    },
+                );
+            }
             crate::api::reported(operation, Outcome::DurablyQueued, None, None)
         }
         (OperationId::ReactionSend, Request::ReactionSend(input)) => {
@@ -495,9 +555,11 @@ pub(super) async fn dispatch(
                 None => local.spaces().await.map_err(domain)?,
             };
             for space in spaces {
+                items.extend(super::recovery::waiting(local, space).await?);
                 let asks = local.approval_asks(space).await.map_err(domain)?;
                 items.extend(asks.into_iter().map(|ask| rtk_api::dto::ApprovalAskView {
                     reply_review: false,
+                    later_changes: false,
                     message: ask.message,
                     requester: ask.requester,
                     operation: ask.request.op,
@@ -527,7 +589,7 @@ pub(super) async fn dispatch(
                     for message in agent.endpoint().reply_reviews().await.map_err(domain)? {
                         if page.space.is_none_or(|space| space == message.space) {
                             items.push(rtk_api::dto::ApprovalAskView {
-                                reply_review: true, message, requester: agent.principal(),
+                                reply_review: true, later_changes: false, message, requester: agent.principal(),
                                 operation: "reply-review".into(),
                                 rendered: "Automatic replies stopped. Inspect the message and send a directed reply as this principal to continue. To dismiss by deleting your local copy, use rtk burn-own-copy.".into(),
                             });
@@ -579,7 +641,7 @@ pub(super) async fn dispatch(
                     outcome @ (Outcome::SeparationRequired | Outcome::PolicyDenied) => {
                         Error::refused(
                             outcome,
-                            "a person has to decide this who holds `approval:sign` in this space and did not ask for it",
+                            "Choose a person with `approval:sign` in this space. When an independent decision is required, the original requester cannot approve. Another member may have asked on their behalf.",
                         )
                     }
                     _ => domain(error),
@@ -612,7 +674,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.message.space).await?;
             let stopped = endpoint
                 .endpoint()
                 .revoke_approval(input.message, &client)
@@ -666,7 +728,7 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.retention_client(input.message.space).await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             // Only a verified burn ends a gift. If the answer is lost, the same
             // journal notice drives secret_ends::settle_created on replay.
@@ -735,8 +797,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// The most attachments one message carries.
-const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -811,6 +871,10 @@ async fn reshare(
             .map_err(domain)?;
         messages.push(announcement);
     }
+    let space = messages
+        .first()
+        .ok_or_else(|| Error::malformed("reshare messages"))?
+        .space;
     let queued = endpoint
         .endpoint()
         .reshare(
@@ -832,7 +896,7 @@ async fn reshare(
             Some("the copies are queued; they are sent when the broker is reachable"),
         )
     };
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return pending();
     };
     client.flush();
@@ -863,11 +927,17 @@ async fn cross_post(
     runtime: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let source = input
+        .sources
+        .first()
+        .ok_or_else(|| Error::malformed("cross-post sources"))?
+        .space;
+    let client = runtime.sequencer_for(source).await?;
     cross_post_endpoint(
         operation,
         input,
         runtime.endpoint(),
-        runtime.sequencer().await?,
+        client,
         &context.changes,
     )
     .await
@@ -895,6 +965,7 @@ async fn cross_post_endpoint(
         .await
         .map_err(domain)?;
     let selection = rtk_sdk::ExportSelection {
+        separate_export: input.separate_export,
         sources: input.sources,
         destination: input.destination,
         thread: input.thread.unwrap_or(destination.main_thread),
@@ -1104,9 +1175,14 @@ pub(super) async fn queued_changes(
     match result {
         Ok(id) => {
             changes.send_modify(|value| *value = value.wrapping_add(1));
-            if let rtk_sdk::OutboxStatus::Held(outcome) =
-                endpoint.outbox_status(id).await.map_err(domain)?
-            {
+            let status = endpoint.outbox_status(id).await.map_err(domain)?;
+            if let rtk_sdk::OutboxStatus::Failed(outcome) = &status {
+                let refusal = endpoint.send_refusal(id, outcome.clone()).await;
+                if refusal.explanation().is_some() {
+                    return Err(domain(refusal));
+                }
+            }
+            if let rtk_sdk::OutboxStatus::Held(outcome) = status {
                 return crate::api::reported(
                     operation,
                     outcome,
@@ -1201,6 +1277,24 @@ async fn read_for_view(
     }
 }
 
+/// Messages from an archive or a restored backup. One of a conversation through a bridge says who
+/// else read it, as a live one does (PRD §6.11).
+pub(super) async fn archived<M: Into<rtk_sdk::HistoricalMessage>>(
+    endpoint: &rtk_sdk::Endpoint,
+    held: Vec<M>,
+) -> Result<Vec<rtk_api::dto::MessageView>> {
+    let mut views = Vec::with_capacity(held.len());
+    for message in held {
+        let mut view = endpoint.archived_view(message.into()).map_err(domain)?;
+        view.conversation = endpoint
+            .bridged_statement(view.message.space)
+            .await
+            .map_err(domain)?;
+        views.push(view);
+    }
+    Ok(views)
+}
+
 pub(super) async fn read(
     endpoint: &EndpointRuntime,
     message: rtk_types::MessageRef,
@@ -1260,7 +1354,17 @@ async fn inbox_page(
         }
         messages.push(message);
     }
+    let admission_notice = if offset == 0 && !input.mentioned && !input.replied_to {
+        endpoint
+            .endpoint()
+            .admission_notice(input.page.space)
+            .await
+            .map_err(domain)?
+    } else {
+        None
+    };
     Ok(rtk_api::dto::InboxPage {
+        admission_notice,
         messages,
         next_cursor: more.then(|| seen.to_string()),
     })
@@ -1294,7 +1398,19 @@ async fn search(
         .as_deref()
         .map(|cursor| serde_json::from_str(cursor).map_err(|_| Error::malformed("search cursor")))
         .transpose()?;
-    let selected = input.space.or(input.page.space);
+    // Resolve an explicitly selected archive only. Search cursors and
+    // results continue to name the source and retain its view accounting.
+    let (selected, through) = match input.space.or(input.page.space) {
+        Some(id) => {
+            let (source, through) = endpoint
+                .endpoint()
+                .recovery_prefix(id)
+                .await
+                .map_err(domain)?;
+            (Some(source), through)
+        }
+        None => (None, None),
+    };
     if selected
         .zip(cursor)
         .is_some_and(|(space, cursor)| space != cursor.space)
@@ -1314,7 +1430,7 @@ async fn search(
         let mut after = cursor
             .filter(|cursor| cursor.space == space)
             .map(|cursor| cursor.seq);
-        loop {
+        'pages: loop {
             let found = endpoint
                 .endpoint()
                 .search_after(space, input.query.clone(), after, 256)
@@ -1324,6 +1440,9 @@ async fn search(
                 break;
             }
             for reference in found {
+                if through.is_some_and(|end| reference.seq > end) {
+                    break 'pages;
+                }
                 after = Some(reference.seq);
                 let message = match read(endpoint, reference).await {
                     Ok(message) => message,

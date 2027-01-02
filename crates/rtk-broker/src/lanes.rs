@@ -13,7 +13,7 @@ use rtk_proto::{BrokerId, Frame, caps, ops as core_ops};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{DurationMs, OrgId, PrincipalId, SpaceId};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot};
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinSet};
 
 use crate::config::Limits;
 use crate::error::{BrokerError, BrokerResult};
@@ -132,15 +132,34 @@ struct Request {
     post: Option<oneshot::Sender<Vec<Frame>>>,
 }
 
-#[derive(Default)]
+pub(crate) type Progress = tokio::sync::mpsc::Sender<(Id, SpaceId)>;
+
 pub(crate) struct Lanes {
-    active: HashSet<Lane>,
+    active: HashMap<Lane, Id>,
+    progress: Progress,
+    released: tokio::sync::mpsc::Receiver<(Id, SpaceId)>,
     waiting: VecDeque<Request>,
     queued: HashSet<Lane>,
     waiting_bytes: usize,
     running: JoinSet<(Vec<Lane>, Vec<Frame>)>,
     /// The bytes of the answers that were not taken yet.
     answered: Arc<AtomicUsize>,
+}
+
+impl Default for Lanes {
+    fn default() -> Self {
+        let (progress, released) = tokio::sync::mpsc::channel(RUNNING);
+        Self {
+            active: HashMap::new(),
+            progress,
+            released,
+            waiting: VecDeque::new(),
+            queued: HashSet::new(),
+            waiting_bytes: 0,
+            running: JoinSet::new(),
+            answered: Arc::default(),
+        }
+    }
 }
 
 impl Lanes {
@@ -197,7 +216,7 @@ impl Lanes {
         self.running.len() < RUNNING
             && lanes
                 .iter()
-                .all(|key| !self.active.contains(key) && !self.queued.contains(key))
+                .all(|key| !self.active.contains_key(key) && !self.queued.contains(key))
     }
 
     /// The answers to the next request that is done, whose lane then goes on; `None` while nothing is
@@ -211,12 +230,22 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        let Ok((lanes, answers)) = self.running.join_next().await? else {
-            return Some(Err(BrokerError::Failed("a request's task")));
+        let (owner, lanes, answers) = tokio::select! {
+            Some((owner, space)) = self.released.recv() => (owner, vec![Lane::Space(space)], Vec::new()),
+            done = self.running.join_next_with_id() => {
+                let Ok((owner, (lanes, answers))) = done? else {
+                    return Some(Err(BrokerError::Failed("a request's task")));
+                };
+                (owner, lanes, answers)
+            }
         };
         self.answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
         for lane in lanes {
-            self.active.remove(&lane);
+            // A group's last answer can arrive after another request has
+            // already taken a space this group finished earlier.
+            if self.active.get(&lane) == Some(&owner) {
+                self.active.remove(&lane);
+            }
         }
         // A resume, receipt batch or feed may touch several spaces. Reserve
         // all of them in arrival order, including while waiting for another
@@ -244,10 +273,12 @@ impl Lanes {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
-        self.active.extend(request.keys.iter().copied());
+        let keys = request.keys.clone();
+        let progress = (keys.len() > 1).then(|| self.progress.clone());
         let (server, session) = (server.clone(), session.clone());
         let answered = self.answered.clone();
-        self.running
+        let task = self
+            .running
             .spawn(rtk_env::log::Context::incoming(None).scope(async move {
                 let Server {
                     shared,
@@ -265,7 +296,8 @@ impl Lanes {
                     return (lanes, Vec::new());
                 }
                 let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
-                let mut answers = dispatch(shared, sessions, router, &session, frame).await;
+                let mut answers =
+                    dispatch(shared, sessions, router, &session, frame, progress, None).await;
                 if let Some(reply) = post {
                     // Synchronous responses use the POST's own byte budget.
                     let _ = reply.send(answers);
@@ -281,6 +313,8 @@ impl Lanes {
                 }
                 (lanes, answers)
             }));
+        self.active
+            .extend(keys.into_iter().map(|key| (key, task.id())));
     }
 }
 

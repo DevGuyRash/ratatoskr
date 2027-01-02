@@ -103,8 +103,102 @@ fn fault_criteria_read_persisted_requests_results_and_restored_dedup() {
 }
 #[test]
 fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
-    let sqlite = canonical_scenario();
-    for c in sqlite.cases.iter().filter(|c| !c.passed()) {
+    check_matrix(canonical_scenario());
+}
+
+#[path = "../../rtk-store-pg/tests/support/mod.rs"]
+mod tls;
+
+struct Postgres {
+    admin: deadpool_postgres::Pool,
+    primary: deadpool_postgres::Pool,
+}
+
+impl Postgres {
+    // The test owns a temporary cluster. Close all primary connections before
+    // copying a database so no connection or cached statement crosses rollback.
+    fn commands(&self, runtime: &tokio::runtime::Runtime, commands: &[&str]) {
+        drop(self.primary.retain(|_, _| false));
+        runtime.block_on(async {
+            let admin = self.admin.get().await.unwrap();
+            for sql in commands {
+                admin.batch_execute(sql).await.unwrap();
+            }
+        });
+    }
+}
+
+impl rtk_harness::store::PrimaryFixture for Postgres {
+    type Primary = rtk_store_pg::PostgresPrimaryStore;
+    type Snapshot = ();
+
+    fn open(&self, runtime: &tokio::runtime::Runtime) -> Result<Self::Primary, rtk_harness::Error> {
+        self.commands(
+            runtime,
+            &[
+                "DROP DATABASE IF EXISTS canonical_live",
+                "DROP DATABASE IF EXISTS canonical_backup",
+                "CREATE DATABASE canonical_live",
+            ],
+        );
+        Ok(runtime.block_on(Self::Primary::from_pool(self.primary.clone()))?)
+    }
+
+    fn backup(&self, runtime: &tokio::runtime::Runtime) -> Result<(), rtk_harness::Error> {
+        self.commands(
+            runtime,
+            &["CREATE DATABASE canonical_backup TEMPLATE canonical_live"],
+        );
+        Ok(())
+    }
+
+    fn restore(&self, runtime: &tokio::runtime::Runtime, _: &()) -> Result<(), rtk_harness::Error> {
+        self.commands(
+            runtime,
+            &[
+                "DROP DATABASE canonical_live",
+                "CREATE DATABASE canonical_live TEMPLATE canonical_backup",
+            ],
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn canonical_whole_path_matrix_on_postgresql() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut cluster = match runtime.block_on(rtk_testkit::PgCluster::start()) {
+        Ok(cluster) => cluster,
+        Err(skip) => {
+            skip.report();
+            return;
+        }
+    };
+    let pools = runtime.block_on(tls::TlsPools::configure(&mut cluster));
+    let files = rtk_harness::file_scenario_on(
+        0,
+        Postgres {
+            admin: pools.pool(cluster.config("postgres"), 1),
+            primary: pools.pool(cluster.config("canonical_live"), 4),
+        },
+    )
+    .unwrap();
+    assert_eq!(files.len(), 6);
+    assert!(files.iter().all(|(_, ok)| *ok), "{files:?}");
+    let report = rtk_harness::scenario::canonical_scenario_on(0, || {
+        Ok(Postgres {
+            admin: pools.pool(cluster.config("postgres"), 1),
+            primary: pools.pool(cluster.config("canonical_live"), 4),
+        })
+    });
+    check_matrix(report);
+}
+
+fn check_matrix(report: rtk_harness::Report) {
+    for c in report.cases.iter().filter(|c| !c.passed()) {
         eprintln!(
             "{:?}: {:?}",
             c.schedule,
@@ -116,23 +210,23 @@ fn canonical_whole_path_matrix_drives_real_store_and_all_crashes() {
         );
     }
     assert!(
-        sqlite.passed,
+        report.passed,
         "{:?}; failed criteria: {:?}",
-        sqlite.failures,
-        sqlite
+        report.failures,
+        report
             .cases
             .iter()
             .flat_map(|c| c.criteria.iter().filter(|(_, ok)| !**ok))
             .collect::<Vec<_>>()
     );
-    assert_eq!(sqlite.evidence, EvidenceStatus::ImplementedUnproven);
-    assert!(sqlite.cases.iter().all(|c| {
+    assert_eq!(report.evidence, EvidenceStatus::ImplementedUnproven);
+    assert!(report.cases.iter().all(|c| {
         c.missing
             .iter()
-            .any(|gap| gap.contains("W5") && gap.contains("bound-use") && gap.contains("relay"))
+            .any(|gap| gap.contains("first green run") && gap.contains("bound-use"))
     }));
-    assert_eq!(sqlite.cases.len(), 56);
-    for case in &sqlite.cases {
+    assert_eq!(report.cases.len(), 56);
+    for case in &report.cases {
         assert_eq!(case.e1_commits, 1);
         assert_eq!(
             case.effects[0].observed_duplicates,

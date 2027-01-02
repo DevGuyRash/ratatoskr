@@ -110,6 +110,7 @@ fn rule(rule: &ConsentRule) -> String {
         ConsentSubject::Anyone => "anyone".into(),
         ConsentSubject::ViaBridge => "anyone through a bridge".into(),
         ConsentSubject::Unknown => "an unknown party".into(),
+        other => crate::format_consent_subject(other),
     };
     let scope = match rule.scope() {
         ConsentScope::Global => "everywhere".into(),
@@ -223,6 +224,18 @@ pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, P
             hex(target.header_digest.as_bytes()),
             derivatives(policy)
         ),
+        ControllerStatementBody::LiftThread {
+            space,
+            generation,
+            thread,
+            position,
+            digest,
+        } => format!(
+            "Remove only the copy restrictions for thread {thread} from the signed publication at position {} ({}) of space {space}, policy generation {}. Other threads, other publications, message limits and bridge opt-ins stay unchanged.\n",
+            position.0,
+            hex(digest),
+            generation.0
+        ),
         ControllerStatementBody::DerivativeLoosen { space, base, value } => {
             let opened = match value {
                 DerivativeValue::Allow => {
@@ -263,6 +276,9 @@ pub fn render_statement_body(body: &ControllerStatementBody) -> Result<String, P
         // device of the principal, a reveal on the device that generates its key.
         ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::Veto { .. }
+        | ControllerStatementBody::RevealAllow { .. }
+        | ControllerStatementBody::DispatchAllow { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. } => return Err(PolicyError::PolicyDenied),
         ControllerStatementBody::RoleBinding(binding) => {
             let role = match binding.role {

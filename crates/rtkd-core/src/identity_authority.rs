@@ -6,6 +6,7 @@ use rtk_authority::{
     PrincipalRecord,
 };
 use rtk_crypto::{ComputePool, FileKeyStore, KeyStore, SigningKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::{Signed, Statement};
 use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
@@ -45,7 +46,12 @@ pub(crate) async fn open(
     let opened = Arc::new(open_local(runtime, state_dir).await?);
     // A space that is unable to send must never prevent revocation or recovery.
     if let Err(error) = share_renames(runtime, &opened).await {
-        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
+        note!(
+            Warn,
+            Step::Admission,
+            "notices of a new local name wait for the next upkeep",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     *open = Some(opened.clone());
     Ok(opened)
@@ -263,7 +269,12 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
         .local_authority_seeds()
         .await
         .map_err(domain)?;
-    for former in former_authorities(&directory)? {
+    let former = if crate::founded_root::online(state_dir)?.is_some() {
+        anchor.authorities
+    } else {
+        former_authorities(&directory)?
+    };
+    for former in former {
         root.recertify(former).map_err(domain)?;
     }
     let primary = Arc::new(SqlitePrimaryStore::open(directory.join("primary.db")).map_err(domain)?);
@@ -299,7 +310,8 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
         None,
     )
     .await
-    .map_err(domain)?;
+    .map_err(domain)?
+    .held_to(runtime.endpoint().security_bounds().await.map_err(domain)?);
     let needs_adoption = match authority.principal(runtime.principal()).await {
         Ok(record) => {
             let held = &record.enrollment.credential.statement;
@@ -319,7 +331,12 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
                 };
                 // What it holds otherwise stays usable without the later credential.
                 if let Err(error) = authority.record_renewal(renewal).await {
-                    tracing::warn!(target: "rtk_service", %error, "this org's authority did not take its principal's renewed credential");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "this org's authority did not take its principal's renewed credential",
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             false
@@ -499,8 +516,16 @@ pub(crate) async fn handle(
             .await
             .map_err(domain)?;
     }
-    if event.old.is_some() {
-        share_renames(runtime, &authority).await?;
+    // The name is changed. What the spaces do not hear now, they hear with the next upkeep.
+    if event.old.is_some()
+        && let Err(error) = share_renames(runtime, &authority).await
+    {
+        note!(
+            Warn,
+            Step::Admission,
+            "notices of a new local name wait for the next upkeep",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     event
         .new
@@ -524,10 +549,21 @@ pub(crate) async fn resume_removals(runtime: &EndpointRuntime) -> Result<()> {
         };
         match resumed.await {
             Ok(_) => {
-                tracing::info!(target: "rtk_service", %device, "finished the removal of a device")
+                note!(
+                    Info,
+                    Step::Admission,
+                    "finished the removal of a device",
+                    device
+                )
             }
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "the removal of a device is not finished");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "the removal of a device is not finished; tried again next round",
+                    device,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
     }
@@ -559,12 +595,15 @@ async fn unless_refused<T>(
 /// Remove `device` from this principal everywhere: its revocation at the broker, which ends its
 /// sessions, the signed removal in the principal's journal, on which every member puts it out, and
 /// its place in this device's own spaces. What is cut off in between goes on in
-/// [`resume_removals`]; what is refused does not. The answer counts the spaces it is in still.
+/// [`resume_removals`]. The answer names each space still awaiting removal.
 pub(crate) async fn revoke(
     runtime: &EndpointRuntime,
     state_dir: &Path,
     device: rtk_types::DeviceId,
-) -> Result<(rtk_api::dto::Committed, usize)> {
+) -> Result<(
+    rtk_api::dto::Committed,
+    std::collections::BTreeSet<rtk_types::SpaceId>,
+)> {
     // A command and the maintenance round may be at the same removal.
     let _one = runtime.removals.lock().await;
     let signed = runtime.endpoint().sign_device_removal(device).await;
@@ -627,4 +666,22 @@ pub(crate) async fn revoke(
         seq: taken.at.unwrap_or(position),
     };
     Ok((committed, taken.left))
+}
+
+/// The revocation stands even if a membership commit has yet to land (§4.7).
+pub(crate) fn still_leaving(
+    spaces: &std::collections::BTreeSet<rtk_types::SpaceId>,
+) -> Option<String> {
+    if spaces.is_empty() {
+        return None;
+    }
+    let names = spaces
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "Revocation is recorded. The daemon will retry removal in {} spaces where a revoked device may still have access until the membership change is committed: {names}. Check `rtk space get` for each space.",
+        spaces.len()
+    ))
 }

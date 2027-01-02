@@ -195,10 +195,25 @@ fn no_statement_makes_a_further_daemon_the_persons_device() {
     ] {
         assert_eq!(decide([joined(), lie].concat()), persons_alone);
     }
-    // It claims to be the person's own machine. Then that is no safe place to decide, and still no
-    // other device decides, nor is there no separate device any more.
+    // Copying the person's published machine marks proves no access to their keys.
     let claimed = [joined(), vec![standing(further, phone, true, &[])]].concat();
-    assert_eq!(decide(claimed.clone()), [false; 3]);
+    assert_eq!(decide(claimed.clone()), persons_alone);
+    // The agent proving possession of both keys does change the decision.
+    assert_eq!(
+        decide([joined(), vec![standing(further, phone, true, &[&a, &b])]].concat()),
+        [false; 3]
+    );
+    // The phone itself declaring a move to an agent machine counts too.
+    assert_eq!(
+        decide(
+            [
+                joined(),
+                vec![standing(PHONE, host("server", "boot-1"), false, &[&a, &b])]
+            ]
+            .concat()
+        ),
+        [false; 3]
+    );
     // It is still the one the controllers were given to, and removed as that.
     let claimed = records(claimed);
     assert!(claimed.holds_controllers(PHONE, &set));
@@ -240,8 +255,52 @@ fn an_authenticator_and_the_organizations_services_are_their_own_grounds() {
     )
     .unwrap();
     let held = controller_custody(&passkey, AGENT, &both(), &records);
-    assert_eq!(held[0].basis, CustodyBasis::Authenticator);
-    assert_eq!(held[0].basis.separation(), ControllerSeparation::Cc2);
+    // It shows that somebody was there, not what they read (§25 B3).
+    assert_eq!(held[0].basis, CustodyBasis::AuthenticatorInReach);
+    assert_eq!(held[0].basis.separation(), ControllerSeparation::Cc3);
+    // The installation's own custodian, under an account no agent can drive, says that none reaches
+    // the person's session. Nobody else can say it, nor for another custodian.
+    let mut rng = SeededRng::from_seed([61; 32]);
+    let custodian = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut stated = |signer: &SigningKey, named: u8, class| {
+        records.custodians.insert(
+            AGENT,
+            rtk_identity::DeviceCustodian {
+                principal: PRINCIPAL,
+                certificate: Signed::sign(
+                    rtk_proto::CustodianKeyCertificate {
+                        device: AGENT,
+                        custodian_key: rtk_crypto::X25519Public::from_bytes([8; 32]),
+                        custodian_class: class,
+                        issued_at: Timestamp::from_millis(1),
+                    },
+                    &custodian,
+                )
+                .unwrap(),
+                statement_key: custodian.verifying_key(),
+                earlier: Vec::new(),
+                conformance: [9; 32],
+                apart: Some(
+                    Signed::sign(
+                        rtk_identity::AgentsApart {
+                            custodian: rtk_crypto::X25519Public::from_bytes([named; 32]),
+                        },
+                        signer,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+        controller_custody(&passkey, AGENT, &both(), &records)[0]
+            .basis
+            .separation()
+    };
+    use rtk_types::CustodianClass::{Sc2, Sc3};
+    let another = SigningKey::generate(&mut rng, KeyClass::Device);
+    assert_eq!(stated(&custodian, 8, Sc2), ControllerSeparation::Cc2);
+    assert_eq!(stated(&another, 8, Sc2), ControllerSeparation::Cc3);
+    assert_eq!(stated(&custodian, 7, Sc2), ControllerSeparation::Cc3);
+    assert_eq!(stated(&custodian, 8, Sc3), ControllerSeparation::Cc3);
 }
 
 #[test]
@@ -306,6 +365,7 @@ fn a_name_counts_while_its_authority_does_and_for_a_week() {
             key: device.verifying_key(),
             controllers: vec![],
             custodian: None,
+            settled: vec![],
             at: day(at),
             expires: day(expires),
         };

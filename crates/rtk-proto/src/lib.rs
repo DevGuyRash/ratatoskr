@@ -21,7 +21,7 @@
 //! # Public API
 //!
 //! - **Signing:** [`Statement`], [`Signed`], [`tagged_digest`], [`sign::classes`].
-//! - **Messages:** [`PublicHeader`] (exactly the 24 §6.3 fields; no reply, mention, locator,
+//! - **Messages:** [`PublicHeader`] (the §6.3 fields; no reply, mention, locator,
 //!   register-name, or secret field) and [`SignedHeader`]; [`SealedBody`] (the ten sealed fields,
 //!   encoded only as zeroizing padded plaintext) with [`Payload`] and the sealed reference types;
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
@@ -124,9 +124,11 @@ mod ceremony;
 mod clear;
 mod consent;
 mod custodian;
+pub mod custody;
 mod effect;
 pub mod endpoint_feeds;
 mod error;
+pub mod files;
 mod frame;
 mod header;
 mod identity;
@@ -149,10 +151,11 @@ pub use authority::{
 };
 pub use body::{
     AndonControl, AndonScope, ApprovalRequestPayload, Attachment, ControlPayload, DefectReport,
-    Excerpt, ExternalPayload, InterruptPayload, IntroductionPayload, Locator, LocatorKeyId,
-    LocatorKind, LocatorTarget, Mention, MentionTarget, MessageLineage, NoticePayload, Payload,
-    ProgressPayload, Quote, Reaction, ReactionToken, RegisterWrite, RequestPayload, ResultPayload,
-    ResultStatus, SealedBody, SecretEnvelope, SecretPayload, Severity, TextPayload, TrustFloor,
+    Excerpt, ExtensionOrigin, ExternalPayload, InterruptPayload, IntroductionPayload, Locator,
+    LocatorKeyId, LocatorKind, LocatorTarget, Mention, MentionTarget, MessageLineage,
+    NoticePayload, Payload, ProgressPayload, Quote, Reaction, ReactionToken, RegisterWrite,
+    RequestPayload, ResultPayload, ResultStatus, SealedBody, SecretEnvelope, SecretPayload,
+    Severity, TextPayload, TrustFloor,
 };
 pub use bundle::{
     Bundle, BundleItem, BundleManifest, FeedHead, FreshnessStamp, HighWaterMarks, KtTreeHead,
@@ -161,14 +164,15 @@ pub use bundle::{
 };
 pub use burn::{
     BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,
-    CompactTombstone, ProjectionBinding, ProjectionEnd, ProjectionProof, Tombstone,
+    CompactSigner, CompactStatement, CompactTombstone, Compaction, ProjectionBinding,
+    ProjectionEnd, ProjectionProof, SequencerHandover, Tombstone, qualified_device,
 };
 pub use card::{
     BridgeMode, Card, CardAvailability, CardBridge, CardSubject, EgressSummary, JoinMode,
 };
 pub use ceremony::{
-    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Proposal,
-    RenderedDigest, rendered_digest,
+    CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, Presence,
+    PresenceStatement, Proposal, RenderedDigest, rendered_digest,
 };
 pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
@@ -186,29 +190,33 @@ pub use custodian::{
     secret_scope,
 };
 pub use effect::{
-    ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
-    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, GapResolution,
-    OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony, ReconciliationCommit,
-    ReconciliationRecord, Resolution,
+    ApprovalConsumption, ArgsCommitment, AttemptCommit, AttemptEvent, AttemptRecord,
+    DisclosedObject, DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey,
+    GapResolution, HostService, OutcomeRecord, OutcomeStatus, RecipientClass,
+    ReconciliationCeremony, ReconciliationCommit, ReconciliationRecord, Resolution,
+    WebhookEvidence,
 };
 pub use error::ProtoError;
 pub use frame::{
     AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
-    FrameTransport, GenerationExchange, JoinedDelivery, MAX_FRAME_LEN, MemoryTransport, Overloaded,
-    PeerGeneration, Receipts, Refused, SendAccepted, SendAudit, SendMessage, TransportError, caps,
-    ops,
+    FrameTransport, GenerationExchange, JoinedDelivery, MAX_ATTACHMENTS, MAX_FRAME_LEN,
+    MemoryTransport, Overloaded, ParentProof, PeerGeneration, Receipts, Refused, SendAccepted,
+    SendAudit, SendMessage, TransportError, caps, ops,
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,
-    DEFAULT_SIZE_BUCKETS, HeaderBurnClass, IdempotencyKey, PublicHeader, SignedHeader, SizeBucket,
-    StateChange,
+    DEFAULT_SIZE_BUCKETS, FRANKING_VERSION, HeaderBurnClass, IdempotencyKey, PublicHeader,
+    SignedHeader, SizeBucket, StateChange,
 };
 pub use identity::{
-    Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
-    KeyPackageRef, PasskeyKind, PrincipalCredential, PrincipalKind, SponsoredAdmission,
+    Admitter, ControllerSet, CredentialRole, CustodianKeyCertificate, DeviceCertificate,
+    JoinConsent, KeyMaterial, KeyPackageRef, ObjectionWindows, PasskeyKind, PrincipalCredential,
+    PrincipalKind, RejoinPoint, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
-pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};
+pub use journal::{
+    DedupKey, EntryHash, JournalEntry, JournalHead, Scope, enrollment_departure_key, verify_chain,
+};
 pub use json::{Decimal, JsonDocument, JsonForm, JsonValue};
 pub use message::{
     AdmissionChecked, ConsentApplied, DispatchPayload, DispatchRecorded, DispatchableMessage,

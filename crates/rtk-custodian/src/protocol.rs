@@ -12,15 +12,15 @@ use rtk_proto::{
     UseRequest, UseResult,
 };
 use rtk_secrets::CellId;
-use rtk_secrets::policy::{ControllerGrant, UsePolicy};
+use rtk_secrets::policy::UsePolicy;
 use rtk_types::{
     ControllerSeparation, EnforcementClass, Generation, Outcome, PrincipalId, SecretHandle,
-    SecretHandleId, Seq, Timestamp,
+    SecretHandleId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
 /// Largest call frame either socket accepts (the value itself streams separately).
-pub const MAX_CALL_BYTES: usize = 1024 * 1024;
+pub const MAX_CALL_BYTES: usize = rtk_ipc::MAX_FRAME_SIZE;
 
 /// Largest stdout and stderr of one confined tool run that its pass-through session collects,
 /// scrubs and returns (§7.11 advisory scrubbing). Scrubbed, it stays within twice this, so the
@@ -41,6 +41,19 @@ pub enum ValueSource {
     Stdin,
     /// A file.
     File,
+}
+
+/// The exact policy and byte count shown before local entry (§7.11).
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryPreview {
+    pub space: rtk_types::SpaceId,
+    pub display_name: String,
+    pub expires: Timestamp,
+    pub policy: UsePolicy,
+    pub value_len: u64,
+    /// The one bridge this custodian's operator set it up for, if they did (§17.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<crate::ServedBridge>,
 }
 
 /// The local creator's authenticated context on the ingest socket.
@@ -193,7 +206,15 @@ pub enum AttemptReport {
     },
     /// The destination refused a use or exchange and nothing took effect.
     Refused(Outcome),
-    /// This custodian does not know, or knows no such call.
+    /// A charged answer is stored here. Whoever asked for it gets the same bytes by making the
+    /// call again under its key, and nothing more is charged (§7.11 CI-4′).
+    Kept {
+        /// When the secret's policy ends, and with it every release.
+        until: rtk_types::Timestamp,
+    },
+    /// This custodian has not admitted a call of this principal under the key.
+    Absent,
+    /// This custodian does not know.
     Unknown,
 }
 
@@ -260,7 +281,7 @@ pub enum IngestCall {
         /// That device's key, from KT.
         device_key: VerifyingKey,
         /// The controller grants the confirming device rendered with the activation.
-        grants: Vec<Signed<ControllerGrant>>,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
     },
 }
 
@@ -362,15 +383,45 @@ pub struct GateFacts {
     pub revocation_as_of: Timestamp,
     /// A controller grant for pass-through or a high-value write, with its evidence.
     pub grant: Option<GrantFacts>,
+    /// The [`AuthorityChange::digest`] that a person confirmed for this one request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<[u8; 32]>,
+}
+
+/// A request that changes who may do what at its destination (§7.11 ORP b): everything in it that
+/// decides what it does. A person confirms exactly this, once for each request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityChange {
+    /// The operation's name in the service's published model.
+    pub operation: String,
+    pub method: String,
+    pub path: String,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub body: String,
+}
+impl AuthorityChange {
+    /// More than a person can read is not put before one.
+    pub const MAX: usize = 32 * 1024;
+    pub fn digest(&self) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        rtk_proto::tagged_digest("ratatoskr.secret.authority-change/1", self)
+    }
 }
 
 /// A controller grant and the identity facts that authenticate its signer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrantFacts {
     /// The signed grant.
-    pub grant: Signed<ControllerGrant>,
-    /// The creator's controller key.
-    pub key: VerifyingKey,
+    pub grant: rtk_secrets::policy::SignedGrant,
+    /// The creator's native controller key, in its original wire form.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "rtk_codec::present"
+    )]
+    pub key: Option<VerifyingKey>,
+    /// The controller from the verified directory for a WebAuthn grant, instead of a native key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<Box<rtk_proto::KeyMaterial>>,
     /// The signer is a human controller.
     pub human: bool,
     /// The controller set's separation class.
@@ -416,6 +467,13 @@ pub struct UseCall {
     pub facts: GateFacts,
     /// The document a crypto adapter operation consumes (bound by `content_sha256`).
     pub content: Option<serde_bytes::ByteBuf>,
+    /// The journal's receipt for the attempt an E2 or E3 use names, with what opens it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<Box<rtk_proto::custody::AttemptProof>>,
+    /// Which of a confined tool's requests this is for. The custodian's own session sets it from
+    /// what it took in; no gate can.
+    #[serde(skip)]
+    pub taken_in: Option<[u8; 32]>,
     /// Always `None` for a use: a sequenced use's winner is the one this custodian proved by
     /// replaying the creating space itself (`ReplayReserve`); any supplied winner is refused.
     pub register: Option<Signed<RegisterWin>>,
@@ -478,6 +536,8 @@ pub struct RelayCall {
     pub facts: GateFacts,
     /// The recipient's consent to receive it (§12.9).
     pub consent: bool,
+    /// Who approved exactly this relay, where the policy names who may (§6.9).
+    pub approved_by: Option<PrincipalId>,
     /// Verified current role membership when the target is a role.
     pub role_membership_verified: bool,
     /// The recipient custodian's class and basis, from its KT conformance (§25 F2).
@@ -621,21 +681,81 @@ pub enum RelayLookup {
     Entry(u64),
 }
 
+/// The endpoint's verified recovery cut. A projection never grants a use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendCut {
+    pub principal: PrincipalId,
+    pub handle: SecretHandleId,
+    pub source: rtk_types::SpaceId,
+    pub destination: rtk_types::SpaceId,
+    pub anchor: Seq,
+    pub commitment: [u8; 32],
+}
+
+/// Private result for the local recipient. No secret or command is returned.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendReview {
+    pub through: Seq,
+    pub remaining: Option<u64>,
+    pub unknown: Vec<Seq>,
+    /// Local use records only. A binding identifies work for reconciliation,
+    /// never whether that work completed.
+    pub attempts: Vec<(Seq, rtk_types::AttemptId)>,
+}
+
 /// Calls on the use socket (the gate only).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// Independent partner list judgment at this custodian (§18.1).
+    PartnerStatus,
     RetireReplaced {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
         client_id: Option<String>,
+        /// Try the old value at every destination it had until all of them have refused it for
+        /// this long, the time the issuer says a revocation takes to spread.
+        propagation: Option<rtk_types::DurationMs>,
+        /// The space the secret lives in and its policy now: whoever reads its ledger is told what
+        /// the issuer confirmed.
+        tell: Option<Box<(SpaceId, UsePolicy)>>,
+    },
+    /// What the creator's custodian, whose statement key this is, signed of the issuer's word about
+    /// a generation that was held here ([`crate::LedgerEvent::IssuerConfirmed`]).
+    IssuerConfirmed {
+        entry: Box<Signed<UseLedgerEntry>>,
+        key: VerifyingKey,
     },
     Recovery {
         handle: rtk_types::SecretHandleId,
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
     },
+    /// The authenticated daemon reserves local entry at its remote custodian (§7.11).
+    /// Only the custodian's own ingest listener accepts the value.
+    PlanEntry {
+        creator: CreatorContext,
+        request: IngestRequest,
+        expires: Timestamp,
+    },
+    /// The separate confirmation of that import, after local entry.
+    ActivateEntry {
+        creator: CreatorContext,
+        handle: SecretHandleId,
+        confirmation: Signed<CeremonyConfirmation>,
+        device_key: VerifyingKey,
+        grants: Vec<rtk_secrets::policy::SignedGrant>,
+        evidence: crate::ingest::Delivery,
+    },
+    /// §17.3. Begin the bound use, pausing after TLS until the endpoint checks the source.
+    ConnectWebhook {
+        call: Box<UseCall>,
+        internal: bool,
+        source: Option<std::net::IpAddr>,
+    },
+    /// Release only the connected attempt that asked, once.
+    ReleaseWebhook { nonce: [u8; 32], allowed: bool },
     /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
     BackupCustody {
         recovery: X25519Public,
@@ -658,6 +778,17 @@ pub enum GateCall {
     Feed { handle: SecretHandleId },
     /// A scheduled refresh, as distinct from a foreground request for a challenge.
     RefreshFeed { handle: SecretHandleId },
+    /// Show the signed changes of a server's keys ([`rtk_broker::KeyNews`]). They prove themselves:
+    /// the custodian takes them by its own pins, never on the caller's word.
+    FollowKeys(#[serde(with = "serde_bytes")] Vec<u8>),
+    /// Show the votes that moved a space from this organization's server to a successor (§18.4).
+    Follow {
+        space: rtk_types::SpaceId,
+        moves: Vec<crate::follow::Moved>,
+    },
+    /// The endpoint was restored from an earlier state, found at this time (§4.6 step 2): the
+    /// slices held until now are discarded.
+    EndpointRestored { at: Timestamp },
     /// Refresh a carried gift without granting access to its source journal.
     Standing(Box<Signed<rtk_proto::SecretProof>>),
     ApplyFeed {
@@ -666,6 +797,8 @@ pub enum GateCall {
         handle: SecretHandleId,
         #[serde(with = "serde_bytes")]
         snapshot: Vec<u8>,
+        /// What the page commits to and does not show. Without it no use is admitted.
+        openings: Option<Box<rtk_proto::custody::Openings>>,
     },
     RelayCopy {
         principal: PrincipalId,
@@ -695,6 +828,11 @@ pub enum GateCall {
         terminal: Seq,
         items: Vec<ReserveProofItem>,
     },
+    /// Recompute a private register through an appointed checkpoint (§18.4).
+    RecoverSpend {
+        cut: SpendCut,
+        items: Vec<ReserveProofItem>,
+    },
     /// Principal-scoped current handle inventory.
     Inventory {
         principal: PrincipalId,
@@ -720,6 +858,15 @@ pub enum GateCall {
         valid_until: Timestamp,
         /// Its declared release need in bits (`cell-would-seal`).
         need_bits: u32,
+    },
+    /// One part of a body that a platform signed and no single call holds, before the use that asks
+    /// for the signature's verdict names it by its digest. The parts come in order.
+    StageBody {
+        digest: [u8; 32],
+        size: u32,
+        offset: u32,
+        #[serde(with = "serde_bytes")]
+        part: Vec<u8>,
     },
     /// Destroy a cell at the end of its run budget (CI-2).
     DestroyCell {
@@ -789,10 +936,19 @@ pub enum GateCall {
     },
     /// Read the installed, reviewed adapter classes without planning or invoking a use.
     AdapterClasses { operations: Vec<(String, String)> },
+    /// The class each proposed use may be granted at under the reviews recorded here.
+    AdmissibleClasses {
+        uses: Vec<rtk_secrets::policy::UseClause>,
+    },
     /// Metadata with a page starting at this inclusive sequence.
     ExplainPage { handle: SecretHandleId, after: u64 },
     /// Signed uses still awaiting durable enqueue by this principal.
     Unposted { principal: PrincipalId, after: u64 },
+    /// Compare this principal's own use history with its declaration (§2 P2).
+    UsedDestinations {
+        principal: PrincipalId,
+        space: SpaceId,
+    },
     /// The endpoint has durably queued these ledger sequence numbers.
     Queued {
         principal: PrincipalId,
@@ -826,6 +982,19 @@ pub enum GateCall {
     },
     /// The current §3.9 rollback anchor verdict, independent of any handle.
     VQuorum,
+    /// What this custodian finds of the conditions its guarantees depend on (§3.9), for the
+    /// secrets a principal holds here.
+    Assurance {
+        principal: PrincipalId,
+        space: Option<rtk_types::SpaceId>,
+    },
+    /// Classify every proposed use before the creator signs the policy (§25 F2).
+    Classify {
+        uses: Vec<rtk_secrets::policy::UseClause>,
+        evidence: rtk_secrets::custody::CapabilityEvidence,
+    },
+    /// A gate refused the request before journaling. No token, parameters or effect.
+    RecordDenial(Box<Signed<UseRequest>>),
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
@@ -837,24 +1006,34 @@ impl GateCall {
             Self::Feed { .. }
                 | Self::RefreshFeed { .. }
                 | Self::ApplyFeed { .. }
+                | Self::Follow { .. }
+                | Self::EndpointRestored { .. }
+                | Self::FollowKeys(_)
                 | Self::Inventory { .. }
+                | Self::UsedDestinations { .. }
                 | Self::Explain { .. }
                 | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
                 | Self::Unposted { .. }
                 | Self::Queued { .. }
+                | Self::Classify { .. }
                 | Self::AdapterClasses { .. }
+                | Self::AdmissibleClasses { .. }
                 | Self::CancelGeneration { .. }
+                | Self::PartnerStatus
                 | Self::Conformance
                 | Self::VQuorum
+                | Self::Assurance { .. }
                 | Self::Attempted { .. }
                 | Self::RetireExchange { .. }
                 | Self::ReserveStatus { .. }
+                | Self::RecoverSpend { .. }
                 | Self::Revoke { .. }
                 | Self::Burn { .. }
                 | Self::Retire { .. }
                 | Self::FinishImport { .. }
                 | Self::DestroyCell { .. }
+                | Self::StageBody { .. }
         )
     }
 }
@@ -862,7 +1041,15 @@ impl GateCall {
 /// Answers on the use socket.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
+    PartnerStatus {
+        listed: bool,
+        refused: Option<Outcome>,
+    },
     Recovery(rtk_secrets::registry::RecoveryDisclosure, Vec<String>),
+    /// A single-use reference to the policy awaiting local entry.
+    Entry(rtk_types::RequestId),
+    /// Only the sealed payload and public metadata can return from activation.
+    Activated(Box<IngestAnswer>),
     CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
     /// The next authority page to carry, including for an empty feed.
@@ -871,11 +1058,14 @@ pub enum GateAnswer {
     Redelivered(rtk_proto::SecretEnvelope),
     /// Private spend-register progress, and this passport's won slot once proven.
     ReserveProgress(ReserveProgress),
+    SpendReview(SpendReview),
     /// A reservation signed by this custodian, to publish in the creating space.
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
     Inventory(Vec<(SecretHandle, Generation)>),
+    UsedDestinations(Vec<String>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
+    AdmissibleClasses(Vec<rtk_types::UseClass>),
     /// The handle a delivered secret shows.
     Accepted(SecretHandle),
     /// A cell's attestation bytes for its passports.
@@ -909,7 +1099,7 @@ pub enum GateAnswer {
         ledger: Signed<UseLedgerEntry>,
     },
     /// What `rtk explain secret` shows.
-    Explained(crate::lifecycle::Explanation),
+    Explained(Box<crate::lifecycle::Explanation>),
     /// Use-ledger entries.
     Ledger(Vec<Signed<UseLedgerEntry>>),
     /// The conformance statement.
@@ -920,6 +1110,9 @@ pub enum GateAnswer {
     Attempted(AttemptReport),
     /// Whether the operator-independent rollback bound holds (§3.9).
     VQuorum(bool),
+    /// The conditions as they stand.
+    Assurance(Vec<crate::assurance::CustodyFact>),
+    Classified(rtk_secrets::custody::CapabilityEvidence),
 }
 
 /// The custodian's public identity for KT and the endpoint.

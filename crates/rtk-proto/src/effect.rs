@@ -274,6 +274,9 @@ pub enum Resolution {
 /// Settling a request that is `outcome-unknown: evidence-gap`, as its reconciler (§10.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GapResolution {
+    /// A decision about one retired attempt, with no permission to re-execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SpaceId>,
     /// The space.
     pub space: SpaceId,
     /// The request.
@@ -292,6 +295,8 @@ impl<'de> Deserialize<'de> for GapResolution {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            destination: crate::compat::Newer<Option<SpaceId>>,
             space: SpaceId,
             request: RequestId,
             attempt: Option<AttemptId>,
@@ -301,6 +306,7 @@ impl<'de> Deserialize<'de> for GapResolution {
         }
         let f: Fields = crate::compat::fields(deserializer)?;
         Ok(Self {
+            destination: f.destination.0,
             space: f.space,
             request: f.request,
             attempt: f.attempt,
@@ -313,6 +319,22 @@ impl<'de> Deserialize<'de> for GapResolution {
 impl GapResolution {
     /// The CER-7d text, shared by the presenting client and journal verifiers (§20.1).
     pub fn render(&self, id: rtk_types::ProposalId, expiry: Timestamp) -> String {
+        if let (Some(destination), Some(attempt)) = (self.destination, self.attempt) {
+            let action = match self.resolution {
+                Resolution::ConfirmedDone => "Confirm that this attempt happened",
+                Resolution::ConfirmedNotDone => "Confirm that this attempt did not happen",
+                Resolution::Abandoned => "Abandon this attempt with its outcome unknown",
+            };
+            let prior = self.previous.map_or_else(String::new, |previous| {
+                format!("Earlier decision {previous:?}.\n")
+            });
+            return format!(
+                "{prior}Request {} in retired space {} has an unknown outcome after the move to {destination}.\n{action}?\nAttempt {attempt}. This records a decision only for this attempt. It cannot authorize another call.\nProposal {id} expires {}.\n",
+                self.request,
+                self.space,
+                expiry.rfc3339()
+            );
+        }
         let mut text = format!(
             "Request {} in space {} is outcome-unknown: evidence-gap. The record of what was \
                  attempted for it is incomplete or was already decided about, so nobody can tell \
@@ -353,6 +375,9 @@ impl GapResolution {
 /// record and its journal scope, so no untyped proposal bytes enter the journal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReconciliationCeremony {
+    /// A decision about one retired attempt, with no permission to re-execute.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<SpaceId>,
     pub created_at: Timestamp,
     pub expiry: Timestamp,
     pub confirmation: Signed<crate::CeremonyConfirmation>,
@@ -368,6 +393,8 @@ impl<'de> Deserialize<'de> for ReconciliationCeremony {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            destination: crate::compat::Newer<Option<SpaceId>>,
             created_at: Timestamp,
             expiry: Timestamp,
             confirmation: Signed<crate::CeremonyConfirmation>,
@@ -377,6 +404,7 @@ impl<'de> Deserialize<'de> for ReconciliationCeremony {
         }
         let f: Fields = crate::compat::fields(deserializer)?;
         Ok(Self {
+            destination: f.destination.0,
             created_at: f.created_at,
             expiry: f.expiry,
             confirmation: f.confirmation,
@@ -422,6 +450,7 @@ impl ReconciliationRecord {
         let proof = self.ceremony.as_ref().ok_or_else(invalid)?;
         let c = proof.confirmation.verify(key)?;
         let gap = GapResolution {
+            destination: proof.destination,
             space,
             request: self.request_id,
             attempt: (self.attempt_id != AttemptId::from_bytes([0; 16])).then_some(self.attempt_id),
@@ -524,10 +553,30 @@ pub enum DisclosedObject {
     Space,
 }
 
+/// The kind of service enlisted (§3.5). Its identity stays in the sealed declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostService {
+    /// An I-2 webhook endpoint.
+    Ingest,
+    /// A proxy authorized to handle credentials.
+    CredentialProxy,
+    /// A host-operated secret custodian.
+    Custodian,
+    /// A gateway and its operator.
+    Gateway,
+    /// A summarizer with access to plaintext.
+    Summarizer,
+}
+
 /// The path an object left by (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisclosurePath {
+    /// A service was enlisted. This alone says nothing about any particular message.
+    HostEnlistment(HostService),
+    /// An inbound payload verified at the host (§17.3 I-2).
+    HostIngest,
     /// A link and its level.
     Link(rtk_types::LinkLevel),
     /// An egress webhook delivery.
@@ -555,6 +604,8 @@ pub enum DisclosurePath {
     Backup,
     /// An unchanged S1 gift and its signed standing across spaces (§7.11).
     SecretCarry,
+    /// A local copy sealed for possible later reporting (§9.4).
+    ReportPreserve,
 }
 
 /// Who received it (§7.10).
@@ -573,11 +624,23 @@ pub enum RecipientClass {
     Gateway,
 }
 
+/// The signed record of the exact outgoing bytes (§17.3). The URL stays sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookEvidence {
+    /// SHA-256 of the final body, including any encryption.
+    pub payload_digest: [u8; 32],
+    /// The approved destination required an operator exception.
+    pub internal_exception: bool,
+}
+
 /// A disclosure-ledger intent (§7.10), signed by the endpoint making the exposure and journaled
 /// together with its attempt record. Sink identities and URLs are not here: they live in the
 /// sealed ledger entry in the space, subject to detail retention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureIntent {
+    /// Present for egress webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookEvidence>,
     /// The ledger entry; the attempt record's `disclosure_ref`.
     pub ledger_id: LedgerId,
     /// The attempt making the exposure.
@@ -632,6 +695,51 @@ pub struct AttemptEvent {
 }
 
 impl AttemptEvent {
+    /// §7.10. A disclosure without a claimed operation cannot choose a request or
+    /// attempt belonging to another operation. Both IDs are specific to its issuer.
+    pub fn disclosure_ids(
+        space: SpaceId,
+        actor: DeviceId,
+        ledger: LedgerId,
+    ) -> Result<(RequestId, AttemptId), ProtoError> {
+        let digest = tagged_digest("ratatoskr.disclosure.ids/1", &(space, actor, ledger))?;
+        let mut request = [0; 16];
+        let mut attempt = [0; 16];
+        request.copy_from_slice(&digest[..16]);
+        attempt.copy_from_slice(&digest[16..]);
+        Ok((
+            RequestId::from_bytes(request),
+            AttemptId::from_bytes(attempt),
+        ))
+    }
+
+    /// This evidence records only an exposure. It cannot spend approvals or
+    /// authorize execution under somebody else's claim.
+    pub fn standalone_disclosure(&self) -> bool {
+        let Some(intent) = self.disclosure() else {
+            return false;
+        };
+        let d = &intent.statement;
+        let r = &self.record().statement;
+        r.effect_class == EffectClass::E1
+            && r.claim_generation == Generation(0)
+            && self.approvals().is_empty()
+            && r.time == d.time
+            && matches!(
+                d.path,
+                DisclosurePath::GatewayRead
+                    | DisclosurePath::Backup
+                    | DisclosurePath::Archive
+                    | DisclosurePath::Projection
+                    | DisclosurePath::CallForwarding(_)
+                    | DisclosurePath::SecretCarry
+                    | DisclosurePath::HostIngest
+                    | DisclosurePath::HostEnlistment(_)
+            )
+            && Self::disclosure_ids(d.space, d.actor, d.ledger_id)
+                .is_ok_and(|ids| ids == (r.request_id, r.attempt_id))
+    }
+
     /// One append for `record`, its disclosure intent, and the approvals it consumes. Refused
     /// unless the record and the intent reference each other, or neither exists.
     pub fn new(
@@ -688,6 +796,22 @@ impl TryFrom<RawAttemptEvent> for AttemptEvent {
 
     fn try_from(raw: RawAttemptEvent) -> Result<Self, Self::Error> {
         AttemptEvent::new(raw.record, raw.disclosure, raw.approvals)
+    }
+}
+
+/// Proof of a durable attempt append (§7.11, §10.3). The event digest covers
+/// the signed attempt, any disclosure intent and every consumed approval.
+/// Deduplication does not change the committed fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCommit {
+    pub space: SpaceId,
+    pub position: u64,
+    pub event: crate::DedupKey,
+}
+
+impl Statement for AttemptCommit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.attempt.commit", rtk_crypto::KeyClass::Broker)
     }
 }
 

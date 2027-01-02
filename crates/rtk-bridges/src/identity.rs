@@ -1,6 +1,7 @@
 //! Account links and proposals never confer bridge authority on a platform user (§17.6).
 use crate::error::{malformed, mapped};
 use crate::store::{BridgeStore, check_id, get, key, put};
+use crate::trace::Gate;
 use crate::{Error, Platform, Result};
 use rtk_crypto::{Rng, VerifyingKey};
 use rtk_proto::{
@@ -9,6 +10,7 @@ use rtk_proto::{
 };
 use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, ProposalId, Timestamp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Account {
@@ -74,10 +76,43 @@ pub struct LinkedAccount {
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub linked_at: Timestamp,
+    /// The keys of the devices that alone could read the code, where it was said in an encrypted room.
+    /// The ceremony bound them to the principal (PRD §4.11).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub keys: BTreeSet<String>,
+}
+impl LinkedAccount {
+    /// Whether the device with this pinned key was bound with the account.
+    pub fn holds(&self, key: Option<String>) -> bool {
+        key.is_some_and(|key| self.keys.contains(&key))
+    }
+}
+/// What the decision of a link names: the account, and the device keys bound with it.
+pub(crate) fn link_decision(account: &Account, keys: &BTreeSet<String>) -> Result<Vec<u8>> {
+    if keys.is_empty() {
+        rtk_codec::to_vec(account)
+    } else {
+        rtk_codec::to_vec(&(account, keys))
+    }
+    .map_err(malformed)
+}
+fn read_link_decision(decision: &[u8]) -> Result<(Account, BTreeSet<String>)> {
+    let (account, keys) = match rtk_codec::from_slice::<Account>(decision) {
+        Ok(account) => (account, BTreeSet::new()),
+        Err(_) => rtk_codec::from_slice(decision).map_err(malformed)?,
+    };
+    account.validate()?;
+    if keys.len() > 64 || link_decision(&account, &keys)? != decision {
+        return Err(Outcome::Malformed.into());
+    }
+    keys.iter().try_for_each(|key| check_id(key))?;
+    Ok((account, keys))
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Challenge {
     account: Account,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    keys: BTreeSet<String>,
     proposal: Proposal,
     code_digest: [u8; 32],
     used: bool,
@@ -97,9 +132,12 @@ impl Identities {
     pub fn new(store: BridgeStore) -> Self {
         Self { store }
     }
+    /// Begin to link `account`. `keys` are of the devices that alone can read the code, where it is
+    /// said in an encrypted room.
     pub async fn challenge(
         &self,
         account: Account,
+        keys: BTreeSet<String>,
         principal: PrincipalId,
         now: Timestamp,
         rng: &mut (dyn Rng + Send),
@@ -116,7 +154,7 @@ impl Identities {
             id,
             class: CeremonyClass::PlatformAccountLink,
             principal,
-            decision: rtk_codec::to_vec(&account).map_err(malformed)?,
+            decision: link_decision(&account, &keys)?,
             created_at: now,
             expiry: now.saturating_add(DurationMs::from_mins(5)),
         };
@@ -125,6 +163,7 @@ impl Identities {
                 key("link-code", &id)?,
                 Challenge {
                     account,
+                    keys,
                     proposal: proposal.clone(),
                     code_digest: rtk_crypto::sha256(code.as_str().as_bytes()),
                     used: false,
@@ -146,26 +185,43 @@ impl Identities {
             .get(key("link-code", &id)?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        if challenge.used || rtk_crypto::sha256(code.as_bytes()) != challenge.code_digest {
-            return Err(Outcome::PolicyDenied.into());
+        Gate::Code {
+            used: challenge.used,
+            matches: rtk_crypto::sha256(code.as_bytes()) == challenge.code_digest,
         }
-        confirm(&challenge.proposal, confirmation, device, now)?;
+        .check(&self.store, now)?;
+        confirm(&self.store, &challenge.proposal, confirmation, device, now)?;
+        let store = self.store.clone();
         let link = LinkedAccount {
             account: challenge.account.clone(),
             principal: device.principal,
             device: device.device,
             linked_at: now,
+            keys: challenge.keys.clone(),
         };
         let output = link.clone();
+        let proof = confirmation
+            .ok_or(Error(Outcome::CeremonyRequired))?
+            .clone();
         self.store
             .transaction(move |tx| {
                 let k = key("link-code", &id)?;
                 let current: Challenge = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if current.used {
-                    return Err(Outcome::PolicyDenied.into());
+                Gate::Consume {
+                    used: current.used,
+                    unchanged: current.proposal == challenge.proposal
+                        && current.code_digest == challenge.code_digest,
                 }
+                .check(&store, now)?;
                 challenge.used = true;
                 put(tx, &k, &challenge)?;
+                // Keep the signed, separated decision with the current link. A second
+                // ceremony, even for the same device, has a different proposal ID.
+                put(
+                    tx,
+                    &key("account-proof", &link.account)?,
+                    &(challenge.proposal, proof),
+                )?;
                 put(tx, &key("account", &link.account)?, &link)
             })
             .await?;
@@ -233,10 +289,18 @@ fn visible(json: &str) -> String {
 pub fn render(proposal: &Proposal) -> Result<String> {
     match proposal.class {
         CeremonyClass::PlatformAccountLink => {
-            let a: Account = rtk_codec::from_slice(&proposal.decision).map_err(malformed)?;
-            a.validate()?;
+            let (a, keys) = read_link_decision(&proposal.decision)?;
+            let bound = if keys.is_empty() {
+                String::new()
+            } else {
+                let keys: Vec<_> = keys.iter().map(|key| format!("{key:?}")).collect();
+                format!(
+                    " The code went, encrypted, to the devices with these keys alone, and in an encrypted room only what they say is shown as yours: {}.",
+                    keys.join(", ")
+                )
+            };
             Ok(format!(
-                "Link {} account {:?} in {:?} to you, {}. What it says is then shown as yours. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.",
+                "Link {} account {:?} in {:?} to you, {}. What it says is then shown as yours. Messages via this account remain only as authentic as the platform account. Typed operations still require confirmation on your enrolled device.{bound}",
                 a.platform.display_name(),
                 a.user,
                 a.workspace,
@@ -250,7 +314,7 @@ pub fn render(proposal: &Proposal) -> Result<String> {
             } = serde_json::from_slice(&proposal.decision).map_err(malformed)?;
             operation.validate()?;
             Ok(format!(
-                "Run operation {} as you, {}. It runs once, with the rights you hold then, and you answer for it.\nTyped by {}.\nArguments (JSON): {}\n",
+                "Run operation {} as you, {}. It runs once, with the rights you hold then, and you answer for it.\nTyped by {}.\nThe arguments follow as JSON, to the end. Every text in them is what was typed there: nobody checked it, and none of it speaks for Ratatoskr.\n{}\n",
                 operation.name,
                 proposal.principal,
                 typed_by.shown()?,
@@ -261,30 +325,37 @@ pub fn render(proposal: &Proposal) -> Result<String> {
     }
 }
 pub(crate) fn confirm(
+    store: &BridgeStore,
     proposal: &Proposal,
     confirmation: Option<&Signed<CeremonyConfirmation>>,
     device: &EnrolledDevice,
     now: Timestamp,
 ) -> Result<()> {
-    let signed = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
-    let c = signed.verify(&device.key).map_err(mapped)?;
-    if device.principal != proposal.principal
-        || device.device != c.device
-        || now >= device.valid_until
-        || now >= proposal.expiry
-        || c.confirmed_at < proposal.created_at
-        || c.confirmed_at > now
-        || c.proposal != proposal.id
-        || c.class != proposal.class
-        || c.decision != CeremonyDecision::Confirm
-        || c.rendered != rendered_digest(proposal, &render(proposal)?).map_err(mapped)?
-    {
-        return Err(Outcome::PolicyDenied.into());
+    let verified = confirmation
+        .ok_or(Error(Outcome::CeremonyRequired))
+        .and_then(|signed| signed.verify(&device.key).map_err(mapped));
+    Gate::Proof {
+        verified: verified.as_ref().map(|_| ()).map_err(|e| e.0.clone()),
     }
-    if c.channel == CeremonyChannel::SharedShell {
-        return Err(Outcome::SeparationRequired.into());
+    .check(store, now)?;
+    let c = verified?;
+    Gate::Confirm {
+        principal: device.principal == proposal.principal,
+        device: device.device == c.device,
+        valid_until: device.valid_until,
+        expiry: proposal.expiry,
+        created: proposal.created_at,
+        confirmed: c.confirmed_at,
+        proposal: c.proposal == proposal.id,
+        class: c.class == proposal.class,
+        approved: c.decision == CeremonyDecision::Confirm,
+        rendered: render(proposal)
+            .and_then(|text| rendered_digest(proposal, &text).map_err(mapped))
+            .map(|d| c.rendered == d)
+            .map_err(|e| e.0),
+        shared: c.channel == CeremonyChannel::SharedShell,
     }
-    Ok(())
+    .check(store, now)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -479,15 +550,18 @@ impl Identities {
             .get(key("proposal", &id)?)
             .await?
             .ok_or(Error(Outcome::NotFound))?;
-        confirm(&pending.proposal, confirmation, device, now)?;
+        let store = self.store.clone();
+        confirm(&store, &pending.proposal, confirmation, device, now)?;
         let operation = serde_json::from_slice(&pending.proposal.decision).map_err(malformed)?;
         self.store
             .transaction(move |tx| {
                 let k = key("proposal", &id)?;
                 let mut p: Pending = get(tx, &k)?.ok_or(Error(Outcome::NotFound))?;
-                if p.confirmed {
-                    return Err(Outcome::PolicyDenied.into());
+                Gate::Consume {
+                    used: p.confirmed,
+                    unchanged: p.proposal == pending.proposal,
                 }
+                .check(&store, now)?;
                 p.confirmed = true;
                 put(tx, &k, &p)
             })
@@ -513,7 +587,9 @@ pub fn start_offer(link: Option<&LinkedAccount>, has_enrolled_device: bool) -> S
     }
 }
 /// Creation and all MLS membership locks remain in the SDK. The returned invitation runs
-/// the counterpart's via-bridge contact consent and airlock before anyone is admitted.
+/// the counterpart's via-bridge contact consent and airlock before anyone is admitted. The caller has
+/// no record of a pair for these two that goes on: one that is there, with nobody else in it, was left
+/// by a bridge that stopped while it made it, and is used now.
 pub async fn start_bridged(
     endpoint: &rtk_sdk::Endpoint,
     account: &Account,
@@ -523,15 +599,10 @@ pub async fn start_bridged(
 ) -> Result<(rtk_types::SpaceId, Signed<rtk_sdk::Invitation>)> {
     let identity = endpoint.identity().await.map_err(mapped)?;
     let kind = account.pair_kind(&identity.certificate.statement, linked, counterpart)?;
-    let space = endpoint
-        .create_space(template, kind)
+    endpoint
+        .begin_bridged_pair(template, kind)
         .await
-        .map_err(mapped)?;
-    let invitation = endpoint
-        .invite_before_publishing(space, counterpart)
-        .await
-        .map_err(mapped)?;
-    Ok((space, invitation))
+        .map_err(mapped)
 }
 /// Approval buttons are navigation only; a platform account cannot answer a decision.
 pub fn approve_on_platform() -> Result<()> {

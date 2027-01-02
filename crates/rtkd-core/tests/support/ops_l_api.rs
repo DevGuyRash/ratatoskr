@@ -17,6 +17,13 @@ impl ApiExecutor for Executor {
     ) -> rtkd_core::Result<serde_json::Value> {
         rtkd_core::ops::dispatch(request.operation(), request, self.0.clone()).await
     }
+    async fn key_step(
+        &self,
+        caller: ApiCaller,
+        step: rtkd_core::security_key::KeyStep,
+    ) -> rtkd_core::Result<serde_json::Value> {
+        self.0.key_step(caller, step).await
+    }
     fn changes(&self) -> watch::Receiver<u64> {
         self.0.changes.subscribe()
     }
@@ -24,6 +31,7 @@ impl ApiExecutor for Executor {
 
 pub struct Api {
     pub client: LocalClient,
+    pub owner: rtk_ipc::BearerToken,
     context: Arc<DispatchContext>,
     tokens: rtk_ipc::TokenRegistry,
     socket: std::path::PathBuf,
@@ -51,6 +59,7 @@ impl Api {
         );
         let (changes, _) = watch::channel(0);
         let tokens = rtk_ipc::TokenRegistry::new();
+        let owner = tokens.mint(&mut rand_core::OsRng).unwrap();
         let context = Arc::new(DispatchContext {
             endpoint: Some(runtime),
             config: rtkd_core::config::ConfigStore::open(
@@ -80,7 +89,7 @@ impl Api {
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: Default::default(),
+            agents: rtkd_core::api::AgentDirectory::new(owner.id()),
             caller: None,
             lifecycle: Default::default(),
         });
@@ -102,6 +111,7 @@ impl Api {
         let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
         Self {
+            owner: owner.authorization_header(),
             client,
             context,
             tokens,
@@ -197,11 +207,13 @@ pub async fn provision_broker(
     .unwrap();
     let endpoint = format!("wss://127.0.0.1:{}/v1/ws", server.local_addr().port());
     let provision = rtkd_core::endpoint::RemoteBrokerProvision {
+        server_rotations: Vec::new(),
         endpoint: endpoint.clone(),
         ca,
         broker: rtk_sdk::local_broker::key(&directory).unwrap(),
         anchor: runtime.broker_anchor().await.unwrap(),
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        behind_proxy: false,
     };
     std::fs::write(
         state.path().join("remote-broker.rce"),

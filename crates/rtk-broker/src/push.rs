@@ -4,7 +4,8 @@
 //! nothing else, so APNs and FCM learn that a ping was sent to a device, and when (§3.3). The
 //! device then fetches over WSS; a forged ping costs it a fetch and nothing more, and endpoints
 //! rate-limit pings locally. The broker sends a ping only for a granted wake to a device with no
-//! live session, and rate-limits pings per device.
+//! live session, and rate-limits pings per device. Where a partner's server orders the space, it
+//! tells the device's home server, which holds the registration ([`ping`]).
 //!
 //! The provider transports need operator credentials: without them, registration answers
 //! `capability-absent` and nothing is substituted. FCM runs over its HTTP v1 API as a service
@@ -632,6 +633,37 @@ impl Registrations {
             .get(&device)
             .copied()
     }
+}
+
+/// Offer a ping for `device` if it registered here and has no live session. Whether it registered
+/// here: the caller asks another server about one that did not.
+pub(crate) fn ping<P, J>(
+    shared: &crate::context::Shared<P, J>,
+    device: DeviceAddress,
+    now: Timestamp,
+) -> bool
+where
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    let Some(platform) = shared.push_registrations.platform(device) else {
+        return false;
+    };
+    if !shared.hub.is_online(device)
+        && shared.limiter.allow(
+            "push-ping",
+            &[(crate::limits::Subject::Device(device), shared.rates.pings)],
+            now,
+        )
+    {
+        shared.push_queue.offer(PushPing {
+            device,
+            platform,
+            broker: shared.broker_id(),
+            at: now,
+        });
+    }
+    true
 }
 
 /// The push worker pool's queue (§15.1: dispatch to providers runs on its own bounded pool, never

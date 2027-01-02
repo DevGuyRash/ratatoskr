@@ -496,6 +496,7 @@ async fn foreign_revocation_through_an_unavailable_journal(env: Env) {
     wait_peered(&a, fake.id).await;
     let dave = f_org.identity();
     let message = rtk_broker::federation::PeerMessage::Authority {
+        issuer: None,
         route: rtk_broker::federation::Route {
             message: [7; 32],
             path: vec![fake.id],
@@ -578,6 +579,7 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
     let first = reserve(6);
     open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
     let operation = ApprovedBudgetSettle {
+        approvals_through: None,
         operation: BudgetSettle {
             space,
             ledger: "compute".into(),

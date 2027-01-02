@@ -23,9 +23,19 @@ struct App(u64);
 
 impl App {
     fn start(endpoint: &rtk_sdk::Endpoint, env: &Env, broker: std::net::SocketAddr) -> Self {
+        let app = Self::offline(endpoint);
+        app.connect(env, broker);
+        app
+    }
+
+    fn offline(endpoint: &rtk_sdk::Endpoint) -> Self {
         let configuration = rtk_ffi::prepare_existing(endpoint.clone()).unwrap();
         let client = surface::success(rtk_ffi::rtk_client_create(configuration));
         surface::success(rtk_ffi::rtk_free(configuration));
+        Self(client)
+    }
+
+    fn connect(&self, env: &Env, broker: std::net::SocketAddr) {
         let document = serde_json::to_vec(&json!({
             "endpoint": format!("wss://{broker}/v1/ws"),
             "ca": env.ca.cert_der().to_vec(),
@@ -36,9 +46,8 @@ impl App {
         let connector = surface::success(unsafe {
             rtk_ffi::rtk_connector_wss(document.as_ptr(), document.len())
         });
-        surface::success(rtk_ffi::rtk_client_connect(client, connector));
+        surface::success(rtk_ffi::rtk_client_connect(self.0, connector));
         surface::success(rtk_ffi::rtk_free(connector));
-        Self(client)
     }
 
     fn call(&self, request: Value) -> Value {
@@ -94,7 +103,7 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
         ..Start::default()
     };
     let broker = runtime.block_on(env.start(start()));
-    let (alice, phone, alice_client, space) = runtime.block_on(async {
+    let (alice, mut phone, alice_client, space) = runtime.block_on(async {
         let alice = sdk::Member::enroll(&pki, 8801, PrincipalKind::Human).await;
         let phone = sdk::Member::enroll(&pki, 8802, PrincipalKind::Human).await;
         for member in [&alice, &phone] {
@@ -142,6 +151,7 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
         phone_client.close().await;
         (alice, phone, alice_client, space)
     });
+    let target = phone.principal;
     let wake = |text: &str| {
         let text = text.to_owned();
         runtime.block_on(async {
@@ -155,7 +165,7 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
                 }),
             );
             compose.wake = WakeLevel::Normal;
-            compose.wake_targets = [phone.principal].into();
+            compose.wake_targets = [target].into();
             let id = alice.endpoint.send(compose).await.unwrap();
             alice_client.wait_accepted(id, WAIT).await.unwrap();
         });
@@ -190,8 +200,18 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
     assert_eq!(ping["message"]["token"], "fcm-phone");
     assert!(!ping.to_string().contains("private sentence"));
 
-    // The ping woke the app: it reconnects, which presents the stored token again, and withdraws.
-    let app = App::start(&phone.endpoint, &env, broker.addr);
+    // Charge the ping before starting WSS. Reopening the phone must not refill its budget.
+    let limits = rtk_sdk::WakeLimits {
+        per_sender: 1,
+        per_recipient: 1,
+        window: rtk_types::DurationMs::from_hours(1),
+    };
+    runtime.block_on(phone.reopen_with_wake(&pki, limits));
+    let app = App::offline(&phone.endpoint);
+    let callback = json!({"op":"receive-push-ping"});
+    assert_eq!(app.call(callback.clone())["state"], "connect");
+    app.connect(&env, broker.addr);
+    assert_eq!(app.call(callback.clone())["state"], "rate-limited");
     let deadline = std::time::Instant::now() + WAIT;
     while app
         .call(json!({"op": "inbox"}))
@@ -206,6 +226,12 @@ fn an_app_on_the_c_abi_is_pinged_while_it_sleeps_and_not_after_it_withdraws() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    app.close();
+    runtime.block_on(phone.reopen_with_wake(&pki, limits));
+    let app = App::offline(&phone.endpoint);
+    assert_eq!(app.call(callback)["state"], "rate-limited");
+    app.connect(&env, broker.addr);
+    assert_eq!(app.settled()["state"], "registered");
     app.call(json!({"op": "withdraw-push"}));
     assert_eq!(app.call(json!({"op": "push-status"}))["state"], "absent");
     std::thread::sleep(common::QUIET);

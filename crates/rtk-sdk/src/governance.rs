@@ -137,6 +137,9 @@ pub struct GrantIssuance {
     /// The issuer's own restrictions when it issued the grant. They stay on the grant when the
     /// issuer's are loosened later: a loosening never changes a signed delegation (§12.2).
     pub constraints: BTreeSet<Constraint>,
+    /// Only the wake rights of this signed grant are subject to these limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_bounds: Option<rtk_wake::WakeBounds>,
 }
 
 /// What members that left held by name in the space (§12.2). A role or an authority snapshot is a
@@ -229,9 +232,7 @@ pub(crate) fn anticipate(policy: &mut SpacePolicy, name: &str, bytes: &[u8]) -> 
     Ok(())
 }
 
-pub(crate) const ROLE_CONTROL: &str = "rtk-sdk.role/3";
-pub(crate) const GRANT_CONTROL: &str = "rtk-sdk.grant/2";
-pub(crate) const GRANT_REVOKE_CONTROL: &str = "rtk-sdk.grant-revoke";
+pub(crate) use rtk_proto::custody::{GRANT_CONTROL, GRANT_REVOKE_CONTROL, ROLE_CONTROL};
 const ROLE_AUDIT: &str = "role-edit-audit";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +288,25 @@ fn target(space: SpaceId, thread: Option<rtk_types::ThreadId>) -> GrantTarget {
         Some(thread) => GrantTarget::Thread(space, thread),
         None => GrantTarget::Space(space),
     }
+}
+
+/// The members of `record`'s space that hold the named role `role` now, directly or through a role
+/// that inherits it.
+pub(crate) fn holders(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+    role: &str,
+) -> Result<BTreeSet<PrincipalId>> {
+    Ok(space::shown_roster(ctx, record.space)?
+        .into_iter()
+        .map(|member| member.principal)
+        .filter(|principal| {
+            record
+                .policy
+                .roles_of(*principal, Some(ctx.now))
+                .any(|held| held.role == role)
+        })
+        .collect())
 }
 
 impl Endpoint {
@@ -366,7 +386,7 @@ impl Endpoint {
     /// (and the grantee's endpoint, which receives the capability) know it (§12.3). This is
     /// local issuance for a space without a native broker; published spaces use
     /// [crate::BrokerClient::issue_grant] so the current sequencer can fence the operation.
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -378,6 +398,7 @@ impl Endpoint {
     ) -> Result<CapabilityRef> {
         self.mint_grant(space, principal, holder, rights, expiry, thread, None)
             .await
+            .map(|(capability, _)| capability)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,7 +411,7 @@ impl Endpoint {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
         fence: Option<(rtk_types::Seq, Generation, u64)>,
-    ) -> Result<CapabilityRef> {
+    ) -> Result<(CapabilityRef, crate::OutboxId)> {
         self.run_changed(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let issuer = ctx.principal()?;
@@ -431,9 +452,11 @@ impl Endpoint {
                     authority_generation,
                 )?);
             }
-            // PC-09. Report a violated security bound from ScopedGrant first.
+            // PC-09. Report a violated security bound first: the registry's from ScopedGrant,
+            // then the one this deployment chose.
+            crate::capability::require_lifetime(ctx, &rights, ctx.now, expiry)?;
             // The local issuer still declines grants beyond its one-hour policy.
-            if expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME {
+            if expiry.saturating_since(ctx.now) > ctx.bounds()?.capability_token_lifetime() {
                 return Err(Outcome::PolicyDenied.into());
             }
             let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
@@ -454,6 +477,7 @@ impl Endpoint {
                 space,
                 issuer,
                 device: ctx.inner.device,
+                wake_bounds: grant_bounds(&record, issuer, &rights, ctx.now),
                 grants,
                 revocation: token.revocation_ids(root)?,
                 capability: capability.clone(),
@@ -480,7 +504,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(capability)
+            Ok((capability, id))
         })
         .await
     }
@@ -489,8 +513,19 @@ impl Endpoint {
     /// Every later authority check consults this endpoint-local set before accepting the token,
     /// and every member drops the sequenced grant it carried when the revocation reaches it.
     pub async fn revoke_grant(&self, space: SpaceId, capability: CapabilityRef) -> Result<()> {
+        self.queue_grant_revocation(space, capability)
+            .await
+            .map(|_| ())
+    }
+
+    /// Return the sequenced control's handle so the daemon can align header rights (§11.3).
+    pub async fn queue_grant_revocation(
+        &self,
+        space: SpaceId,
+        capability: CapabilityRef,
+    ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
-            let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
+            let (_, token) = crate::capability::request_token(&capability, ctx.inner.device)
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
             let record = space::load(ctx.tx, space)?;
             require_right(ctx, &record, ctx.principal()?, "grant:issue")?;
@@ -524,7 +559,7 @@ impl Endpoint {
                 ),
             )?;
             crate::outbox::note_change(ctx, space, id)?;
-            Ok(())
+            Ok(id)
         })
         .await
     }
@@ -549,7 +584,7 @@ impl Endpoint {
                 let Some(grant) = issuance.grants.first() else {
                     continue;
                 };
-                if grant.grantee != me || grant.issued_at > at || grant.expiry <= at {
+                if grant.grantee != me || grant.issued_at.is_ahead_of(at) || grant.expiry <= at {
                     continue;
                 }
                 if let Some(device) = device {
@@ -637,16 +672,7 @@ impl Endpoint {
     ) -> Result<BTreeSet<PrincipalId>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
-            Ok(space::shown_roster(ctx, space)?
-                .into_iter()
-                .map(|member| member.principal)
-                .filter(|principal| {
-                    record
-                        .policy
-                        .roles_of(*principal, Some(ctx.now))
-                        .any(|held| held.role == role)
-                })
-                .collect())
+            holders(ctx, &record, &role)
         })
         .await
     }
@@ -664,15 +690,7 @@ impl Endpoint {
             if manifest.principal != principal {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, &manifest)?;
-            publish_narrowing(ctx, Some(&old), &manifest)?;
-            crate::consent_review::narrows(ctx, &manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            crate::blocks::decided(ctx, &denied)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            install_narrowing(ctx, &manifest)?;
             crate::blocks::tell(ctx, None)
         })
         .await?;
@@ -691,6 +709,12 @@ impl Endpoint {
     ) -> Result<ControllerWrite> {
         self.run_changed(move |ctx| apply_routine(ctx, statement))
             .await
+    }
+
+    /// How long a decision one of this principal's controllers signs now can take to come into force
+    /// and be carried out: the objection window of its credential, and two days (§3.9, §12.9).
+    pub async fn settling_time(&self) -> Result<rtk_types::DurationMs> {
+        self.run(|ctx| crate::approval::settling_time(ctx)).await
     }
 
     /// Read the controller set in force, as the principal's identity journal changed it.
@@ -715,6 +739,24 @@ impl Endpoint {
                 .collect();
             pending.sort_unstable();
             Ok(pending)
+        })
+        .await
+    }
+
+    /// Until when the controllers' statement `body` waits out its objection window, if it does.
+    pub async fn waits_for_objections(
+        &self,
+        body: ControllerStatementBody,
+    ) -> Result<Option<Timestamp>> {
+        self.run(move |ctx| {
+            let state = crate::identity_journal::settle(ctx)?;
+            Ok(state
+                .pending()
+                .filter(|record| *record.statement.statement.body.opened() == body)
+                .find_map(|record| match &record.state {
+                    rtk_identity::StatementState::Pending(change) => Some(change.window_ends),
+                    _ => None,
+                }))
         })
         .await
     }
@@ -809,6 +851,7 @@ pub(crate) fn apply_grant_revocation(
     } else {
         let ended = retire(&mut current.policy, named, at);
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
+        crate::dispatch::realign_windows(ctx, &current)?;
     }
     if value.issuer == ctx.inner.device {
         // From here on its place in the log decides, as for everybody else's.
@@ -862,10 +905,29 @@ fn retire(
     ended.into_iter().collect()
 }
 
+#[cfg(feature = "test-support")]
+impl Endpoint {
+    /// Fill the normal grant reservation with unrelated, live revocations for a capacity test.
+    pub async fn fill_grant_reservation(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| {
+            let mut record = space::load(ctx.tx, space)?;
+            let until = ctx.now.saturating_add(LONGEST_TOKEN);
+            for n in record.policy.reserved()..MAX_REVOKED {
+                record
+                    .policy
+                    .revoked
+                    .insert((n as u64).to_be_bytes().to_vec(), until);
+            }
+            space::store(ctx.tx, &record)
+        })
+        .await
+    }
+}
+
 /// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
 /// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
-/// either. That takes room only where no grant of it is held, and is refused like another grant if there
-/// is none.
+/// either. Each revoked attenuation can identify at most one root. Its slot outside the grant
+/// budget covers that root too. A full grant budget must never turn a tightening into a no-op.
 fn retire_with(
     policy: &mut SpacePolicy,
     late: &GrantIssuance,
@@ -885,7 +947,14 @@ fn retire_with(
     let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
     if until > at && !known {
         if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
-            return Err(Outcome::Overloaded.into());
+            // Keep the matching reservation at least as long as the extra identifier, including
+            // when a grant was dated ahead of the sequencer within the clock tolerance.
+            for (id, expires) in policy.unsequenced.values_mut().flatten() {
+                if late.revocation.contains(id) {
+                    *expires = (*expires).max(until);
+                    break;
+                }
+            }
         }
         policy.revoked.insert(first.clone(), until);
         ended.push((first.clone(), until));
@@ -936,10 +1005,9 @@ pub(crate) fn held_capability(
     required: &BTreeSet<Right>,
 ) -> Result<Option<CapabilityRef>> {
     let revoked = crate::facts::marks(ctx.tx)?.revoked;
-    for issuance in record.policy.grants.iter().map(|signed| &signed.statement) {
-        if issuance.grantee() == Some(principal)
+    for issuance in record.policy.live_issuances(principal, ctx.now) {
+        if issuance.held_by(record, ctx.inner.keys().verifying_key())?
             && !issuance.revocation.iter().any(|id| revoked.contains(id))
-            && record.policy.stands_behind(issuance, ctx.now)
             && issuance.grants.iter().all(|grant| grant.expiry > ctx.now)
             && required.iter().all(|right| {
                 issuance
@@ -957,7 +1025,7 @@ pub(crate) fn held_capability(
 
 impl RoleMutation {
     /// The right a role write needs: `role:create` to create a role, `role:edit` otherwise.
-    fn right(self) -> &'static str {
+    pub(crate) fn right(self) -> &'static str {
         match self {
             RoleMutation::Create => "role:create",
             RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",
@@ -995,6 +1063,13 @@ fn first_expiry(issuance: &GrantIssuance) -> Timestamp {
 }
 
 impl GrantIssuance {
+    /// Whether this device can exercise the grant itself, without a further delegation.
+    pub(crate) fn held_by(&self, record: &SpaceRecord, key: VerifyingKey) -> Result<bool> {
+        let token = capability_of(self)?;
+        let issuer = crate::capability::certified(record, &token)?;
+        Ok(token.claims(issuer.root)?.holder == key.to_bytes())
+    }
+
     /// The one principal every grant of this issuance is for.
     pub(crate) fn grantee(&self) -> Option<PrincipalId> {
         let first = self.grants.first()?.grantee;
@@ -1045,6 +1120,10 @@ pub(crate) fn current_role(
 /// Every member compares the signed time with the sequenced one, never with its own clock.
 pub(crate) const CLOCK_SKEW: rtk_types::DurationMs = rtk_types::defaults::SIGNER_LEAD;
 
+fn valid_constraints(edit: &RoleEdit) -> bool {
+    edit.constraints.len() <= MAX_CONSTRAINTS && !edit.constraints.iter().any(|c| matches!(c, Constraint::WakeBudgetOver { window, .. } if *window == rtk_types::DurationMs::ZERO))
+}
+
 fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -> Result<()> {
     let parents = &edit.parents;
     let unique_parents: BTreeSet<&str> = parents.iter().map(String::as_str).collect();
@@ -1055,7 +1134,7 @@ fn validate_role_fields(record: &SpaceRecord, edit: &RoleEdit, now: Timestamp) -
             .iter()
             .any(|parent| parent.is_empty() || parent.len() > 128 || *parent == edit.role)
         || unique_parents.len() != parents.len()
-        || edit.constraints.len() > MAX_CONSTRAINTS
+        || !valid_constraints(edit)
     {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
@@ -1291,9 +1370,50 @@ pub(crate) fn apply_role_edit(
     }
     let role = edit.role.clone();
     crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
+    // An existing loan may add targets to the holder's own list. A subsequent
+    // narrowing of that list also binds outstanding loans (§12.2).
+    let mut old_targets = BTreeMap::new();
+    for signed in &record.policy.grants {
+        if let Some(holder) = signed.statement.grantee()
+            && let Some(id) = signed.statement.revocation.first()
+        {
+            old_targets
+                .entry(holder)
+                .or_insert_with(|| {
+                    (
+                        crate::authority::role_limits(&record.policy, holder, ctx.now).targets,
+                        Vec::new(),
+                    )
+                })
+                .1
+                .push(id.clone());
+        }
+    }
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
+    for (holder, (old, ids)) in old_targets {
+        let Some(targets) = crate::authority::role_limits(&record.policy, holder, ctx.now).targets
+        else {
+            continue;
+        };
+        if old.is_some_and(|prior| prior.is_subset(&targets)) {
+            continue;
+        }
+        let cap = rtk_wake::WakeBounds {
+            targets: Some(targets),
+            ..Default::default()
+        };
+        for id in ids {
+            record
+                .policy
+                .grant_wake_bounds
+                .entry(id)
+                .or_default()
+                .intersect(&cap);
+        }
+    }
     prune_grants(&mut record.policy, ctx.now);
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)?;
     Ok(match audit.kind() {
         rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop => Effect::Bounded,
@@ -1320,6 +1440,34 @@ pub(crate) fn prune_grants(policy: &mut SpacePolicy, at: Timestamp) {
     }
     policy.grants = kept;
     retire(policy, ended, at);
+    remember_wake_bounds(policy, at);
+}
+
+/// A later role edit cannot undo an earlier tightening of an outstanding
+/// grant (§12.2). Keep only the intersection for grants that still exist.
+fn remember_wake_bounds(policy: &mut SpacePolicy, at: Timestamp) {
+    let mut retained = BTreeMap::new();
+    for signed in &policy.grants {
+        let grant = &signed.statement;
+        let Some(id) = grant.revocation.first() else {
+            continue;
+        };
+        if !grant
+            .grants
+            .iter()
+            .any(|g| g.right.as_str().starts_with("wake:") || g.right.as_str() == "interrupt")
+        {
+            continue;
+        }
+        let mut limits = crate::authority::role_limits(policy, grant.issuer, at);
+        if let Some(previous) = policy.grant_wake_bounds.get(id) {
+            limits.intersect(previous);
+        }
+        if limits != Default::default() {
+            retained.insert(id.clone(), limits);
+        }
+    }
+    policy.grant_wake_bounds = retained;
 }
 
 /// Every check a grant issuance must pass, at its issuer before it is queued and at every member
@@ -1356,12 +1504,41 @@ fn check_grant_issuance(
         return Err(Outcome::PolicyDenied.into());
     }
     let own = crate::authority::constraints_on(record, issuance.issuer, ctx.now);
+    if let Some(required) = grant_bounds(record, issuance.issuer, &rights, ctx.now)
+        && !issuance
+            .wake_bounds
+            .as_ref()
+            .is_some_and(|held| held.tightens(&required))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !policy.stands_behind(issuance, ctx.now) || !own.is_subset(&issuance.constraints) {
         return Err(Outcome::PolicyDenied.into());
     }
     require_released(ctx, record.space, issuance.issuer)?;
     let conferred = newly(record, BTreeMap::from([(grantee, rights)]), ctx.now);
     crate::authority::check_floor(ctx, record, roster, &conferred, postures)
+}
+
+fn grants_wake(rights: &BTreeSet<Right>) -> bool {
+    ["wake:normal", "wake:urgent", "wake:interrupt", "interrupt"]
+        .iter()
+        .any(|name| covers(rights, name))
+}
+
+/// A ceiling attached to a wake right must survive loosening (§12.2). Keep it
+/// on the signed grant without turning it into a restriction on unrelated sends.
+fn grant_bounds(
+    record: &SpaceRecord,
+    issuer: PrincipalId,
+    rights: &BTreeSet<Right>,
+    now: Timestamp,
+) -> Option<rtk_wake::WakeBounds> {
+    if !grants_wake(rights) {
+        return None;
+    }
+    let limits = crate::authority::role_limits(&record.policy, issuer, now);
+    (limits != Default::default()).then_some(limits)
 }
 
 /// What a grant record must be wherever it is read: one grantee, one right per grant, one target
@@ -1486,7 +1663,7 @@ pub(crate) fn apply_grant_issuance(
         Ok(issuer) => match issuer.member {
             None => (true, None),
             Some(member) if member == (issuance.issuer, issuance.device) => {
-                let at = crate::capability::certified_at(ctx.tx, space, issuance.device)?;
+                let at = crate::capability::certified_at(ctx.tx, space, &record.policy, member)?;
                 (false, at)
             }
             Some(_) => (false, None),
@@ -1509,6 +1686,14 @@ pub(crate) fn apply_grant_issuance(
     grants.retain(|held| first_expiry(&held.statement) > at);
     if record.policy.revokes(issuance) {
         let ended = retire_with(&mut record.policy, issuance, at)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Policy,
+            "prior revocation ends a late grant and its siblings",
+            space,
+            seq
+        );
+        crate::dispatch::realign_windows(ctx, &record)?;
         remember_revoked(ctx, (space, seq), ended.into_iter())?;
         return space::store(ctx.tx, &record);
     }
@@ -1527,6 +1712,7 @@ pub(crate) fn apply_grant_issuance(
         return Err(Outcome::Overloaded.into());
     }
     record.policy.grants.push(signed);
+    crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)
 }
 
@@ -1540,7 +1726,13 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     record.policy = policy.clone();
     if policy.roles.len() > MAX_ROLES
         || policy.grants.len() > MAX_GRANTS
-        || policy.reserved() > MAX_REVOKED
+        || policy.reserved()
+            > MAX_REVOKED
+                + policy
+                    .unsequenced
+                    .values()
+                    .map(BTreeMap::len)
+                    .sum::<usize>()
         || policy
             .unsequenced
             .values()
@@ -1551,7 +1743,8 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     }
     for (device, signed) in &policy.issuers {
         let key = &signed.statement;
-        if key.device != *device
+        let place = rtk_proto::qualified_device(key.principal, key.device);
+        if (key.device != *device && place != *device)
             || !signed_by(ctx, key.principal, |signer| {
                 Ok(signed.verify(signer).map(|_| ())?)
             })?
@@ -1578,7 +1771,7 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
             || edit.space != space
             || edit.version == Generation(0)
             || edit.rights.len() > MAX_RIGHTS
-            || edit.constraints.len() > MAX_CONSTRAINTS
+            || !valid_constraints(edit)
             || edit.holders.len() > MAX_HOLDERS
             || edit
                 .parents
@@ -1697,6 +1890,27 @@ pub(crate) fn continues(
     if !remembers(old) || !remembers(held) {
         return Ok(false);
     }
+    // A role can have loosened since it restricted a loan. Only a new
+    // capability starts without the old one's accumulated limits (§12.2).
+    let keeps_limits = |prior: &SpacePolicy| {
+        prior.grants.iter().all(|signed| {
+            let grant = &signed.statement;
+            let Some(id) = grant.revocation.first() else {
+                return true;
+            };
+            first_expiry(grant) < at
+                || prior.grant_wake_bounds.get(id).is_none_or(|bound| {
+                    ended(id)
+                        || new
+                            .grant_wake_bounds
+                            .get(id)
+                            .is_some_and(|next| next.tightens(bound))
+                })
+        })
+    };
+    if !keeps_limits(old) || !keeps_limits(held) {
+        return Ok(false);
+    }
     // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
     // member's default rights until a document says otherwise.
     // What anybody revoked shows nothing, whether this device read it or the state says it.
@@ -1785,10 +1999,12 @@ pub(crate) fn continues(
         roles = left;
     }
     states[1].policy.departed = new.departed.clone();
+    states[1].policy.changes = new.changes.clone();
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
-        let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
+        let Some(author) = crate::facts::signed_by(ctx.tx, device, statement)?.filter(|_| later)
+        else {
             return Ok(false);
         };
         return entitled(&mut states, author, "space:admin", current);
@@ -1988,6 +2204,23 @@ impl SpacePolicy {
         )
     }
 
+    /// What holding `role` confers at `now`, by itself and by its parents.
+    pub(crate) fn conferred_by(&self, role: &str, now: Timestamp) -> BTreeSet<Right> {
+        let mut rights = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![role];
+        while let Some(name) = pending.pop() {
+            if let Some(edit) = self.roles.get(name).map(|signed| &signed.statement)
+                && edit.expires.is_none_or(|end| now < end)
+                && seen.insert(name)
+            {
+                rights.extend(edit.rights.iter().cloned());
+                pending.extend(edit.parents.iter().map(String::as_str));
+            }
+        }
+        rights
+    }
+
     /// Whether `principal` left the space since `role`'s current version named it as a holder.
     pub(crate) fn lapsed(&self, role: &str, principal: PrincipalId) -> bool {
         self.departed
@@ -2104,9 +2337,10 @@ pub(crate) fn follow_roster(
     removes: &[DeviceCertificate],
     at: Timestamp,
 ) {
-    policy.issuers.retain(|device, _| {
-        roster.iter().any(|member| member.device == *device)
-            && removes.iter().all(|removed| removed.device != *device)
+    policy.issuers.retain(|_, issuer| {
+        let of = (issuer.statement.principal, issuer.statement.device);
+        let is_its = |member: &DeviceCertificate| (member.principal, member.device) == of;
+        roster.iter().any(is_its) && !removes.iter().any(is_its)
     });
     crate::reporting::follow_roster(policy, roster);
     let left: BTreeSet<PrincipalId> = removes
@@ -2125,7 +2359,7 @@ pub(crate) fn follow_roster(
             .into_iter()
             .partition(|grant| {
                 let grant = &grant.statement;
-                (policy.issuers.contains_key(&grant.device)
+                (policy.issuer(grant.issuer, grant.device).is_some()
                     || crate::capability::under_space(policy, grant))
                     && grant
                         .grantee()
@@ -2171,7 +2405,15 @@ pub(crate) fn require_use_threshold(
     statement: &SignedControllerStatement,
 ) -> Result<()> {
     let set = current_controller_set(ctx)?;
-    let count = signatures(ctx, &set, statement)?;
+    require_use_from(ctx, &set, statement)
+}
+
+pub(crate) fn require_use_from(
+    ctx: &Ctx<'_>,
+    set: &ControllerSet,
+    statement: &SignedControllerStatement,
+) -> Result<()> {
+    let count = signatures(ctx, set, statement)?;
     if count == 0 || count < usize::from(set.use_threshold()) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2225,9 +2467,22 @@ fn signers(
         crate::facts::marks(ctx.tx)?
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
-        rtk_types::defaults::KT_MAX_STALENESS,
-        ctx.inner.webauthn(),
+        ctx.bounds()?.kt_max_staleness(),
+        Some(ctx.inner.webauthn()),
     )?)
+}
+
+// Both device and controller narrowings have the same effect at every delivery boundary.
+pub(crate) fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+    let old = in_force(ctx)?;
+    rtk_policy::validate_narrowing(&old, manifest)?;
+    crate::consent::changing(ctx)?;
+    crate::consent_review::narrows(ctx, manifest)?;
+    crate::identity_bindings::retain_manifest(ctx, &old)?;
+    let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
+    crate::blocks::decided(ctx, &denied)?;
+    crate::blocks::edited(ctx, &old, manifest)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)
 }
 
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
@@ -2255,13 +2510,24 @@ fn apply_routine(
                 return Err(Outcome::PolicyDenied.into());
             }
             let space = match crate::ceremony::decision(&held)? {
+                crate::TypedDecision::Incoming(inquiry) => {
+                    if inquiry.answer(*proposal, *answer) != statement.statement.body {
+                        return Err(Outcome::JournalUnavailable.into());
+                    }
+                    crate::consent_ask::decide(ctx, &held, &inquiry, *answer)?;
+                    return Ok(ControllerWrite::Applied);
+                }
                 crate::ceremony::TypedDecision::AirlockAsk(value) => value.space,
                 crate::ceremony::TypedDecision::IntroductionAccept(value) => value.space,
                 _ => return Err(Outcome::Malformed.into()),
             };
             crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
         }
-        _ => apply_effect(ctx, &statement)?,
+        ControllerStatementBody::ConsentNarrow(manifest) => {
+            install_narrowing(ctx, manifest)?;
+            crate::blocks::tell(ctx, None)?;
+        }
+        _ => return Err(Outcome::JournalUnavailable.into()),
     }
     Ok(ControllerWrite::Applied)
 }
@@ -2314,8 +2580,13 @@ pub(crate) fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement
         }
         _ => return Ok(()),
     }
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .ok_or(Outcome::SeparationRequired)?;
     // Applying a journal entry already runs inside settle. Replay only
     // the controller facts here, without applying the entry again.
     let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?
@@ -2354,6 +2625,7 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
+        ControllerStatementBody::LiftThread { .. } => check_lift(ctx, statement)?,
         ControllerStatementBody::DerivativeLoosen { space, base, value } => {
             crate::derivation::check_base(ctx, *space, *base, *value)?;
         }
@@ -2378,15 +2650,20 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
     bridge_signer(ctx, statement)?;
     match statement.statement.body.opened() {
-        ControllerStatementBody::ConsentNarrow(manifest) => {
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
-        }
+        // Routine statements go through apply_routine, never journal replay.
+        ControllerStatementBody::ConsentNarrow(_) => return Err(Outcome::JournalUnavailable.into()),
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
-            let next = crate::consent_review::replacement(ctx, manifest)?;
+            // The journal and our sealed copy can arrive in either order.
+            // A still missing version is not a permanent CAS failure.
+            let next = match crate::consent_review::replacement(ctx, manifest) {
+                Err(SdkError::Outcome(Outcome::CasConflict))
+                    if manifest.base_version.unwrap_or(0) > in_force(ctx)?.version =>
+                {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                result => result?,
+            };
             put_in_force(ctx, statement, next)?;
         }
         ControllerStatementBody::BridgeOptIn {
@@ -2420,6 +2697,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }
         ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::DerivativeLoosen { .. } => {
             crate::derivation::schedule(ctx, statement)?;
         }
@@ -2435,6 +2713,9 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::MentionPull { .. }
+        | ControllerStatementBody::RevealAllow { .. }
+        | ControllerStatementBody::DispatchAllow { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. } => {}
     }
     Ok(())
@@ -2449,6 +2730,7 @@ fn put_in_force(
     next: ConsentManifest,
 ) -> Result<()> {
     let next = crate::consent_review::keep_denials(ctx, statement, next)?;
+    crate::consent::changing(ctx)?;
     crate::identity_bindings::retain_manifest(ctx, &in_force(ctx)?)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
     crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)
@@ -2464,6 +2746,7 @@ pub(crate) fn restore_refusals(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Resul
         }
     }
     if next.rules != held.rules {
+        crate::consent::changing(ctx)?;
         next.base_version = Some(held.version);
         next.version = held.version.saturating_add(1);
         next.issued_at = ctx.now;
@@ -2508,6 +2791,7 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .iter()
         .filter(|rule| {
             rule.action() == rtk_proto::ConsentAction::Derivatives
+                && rule.decision() != rtk_proto::ConsentDecision::Allow
                 && match rule.scope() {
                     rtk_proto::ConsentScope::Global => true,
                     rtk_proto::ConsentScope::Space(s) | rtk_proto::ConsentScope::Thread(s, _) => {
@@ -2518,44 +2802,94 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .cloned()
         .collect()
 }
+// The space-wide refusal is a complete projection even when a thread list no
+// longer fits. It refuses every copy the individual rules could refuse.
+fn closes_space(rule: &rtk_proto::ConsentRule) -> bool {
+    rule.decision() == rtk_proto::ConsentDecision::Deny
+        && *rule.subject() == rtk_proto::ConsentSubject::Anyone
+        && !matches!(rule.scope(), rtk_proto::ConsentScope::Thread(..))
+        && rule.bridge().is_none()
+        && rule.expiry().is_none()
+}
+
 pub(crate) fn publish_narrowing(
     ctx: &mut Ctx<'_>,
     old: Option<&ConsentManifest>,
     manifest: &ConsentManifest,
 ) -> Result<()> {
-    use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
-        let rules = derivative_rules(manifest, record.space);
-        let unchanged =
-            old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
-        // A space this device sends nothing to any more holds up no narrowing elsewhere.
-        if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
-            continue;
+        if record.is_operational() {
+            let rules = derivative_rules(manifest, record.space);
+            if rules
+                .iter()
+                .any(|rule| old.is_none_or(|held| !held.rules.contains(rule)))
+            {
+                publish_in(ctx, &record, manifest, rules)?;
+            }
         }
-        let projection = rtk_proto::Signed::sign(
-            ConsentManifest {
-                rules,
-                ..manifest.clone()
-            },
-            ctx.inner.keys().signing(),
-        )?;
-        ctx.tx.put(
-            NARROWING_PROJECTION,
-            &rtk_codec::to_vec(&(record.space, manifest.principal))?,
-            &projection,
-        )?;
-        crate::outbox::queue(
-            ctx,
-            crate::Compose::new(
-                record.space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: NARROWING_CONTROL.into(),
-                    body: rtk_codec::to_vec(&projection)?,
-                }),
-            ),
-        )?;
     }
+    Ok(())
+}
+
+/// Publish restrictions made before creating or joining the space.
+pub(crate) fn share_restrictions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let held = in_force(ctx)?;
+    let rules = derivative_rules(&held, space);
+    let prefix = branch(space, held.principal, ctx.inner.device);
+    if rules.is_empty() {
+        return Ok(());
+    }
+    for prior in narrowings(ctx.tx, space, &prefix)? {
+        let effective = prior.remaining(ctx, space)?;
+        if rules.iter().all(|r| effective.rules.contains(r)) {
+            return Ok(());
+        }
+    }
+    publish_in(ctx, &space::load(ctx.tx, space)?, &held, rules)?;
+    Ok(())
+}
+
+fn publish_in(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    manifest: &ConsentManifest,
+    mut rules: Vec<rtk_proto::ConsentRule>,
+) -> Result<()> {
+    // A controller can change the private base. A device statement cannot
+    // lift an earlier refusal, so sign those again with the new restriction.
+    let prefix = branch(record.space, manifest.principal, ctx.inner.device);
+    for held in narrowings(ctx.tx, record.space, &prefix)? {
+        for rule in held.remaining(ctx, record.space)?.rules {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+    }
+    if let Some(all) = rules.iter().find(|rule| closes_space(rule)) {
+        rules = vec![all.clone()];
+    }
+    let projection = rtk_proto::Signed::sign(
+        ConsentManifest {
+            rules,
+            ..manifest.clone()
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    let body = rtk_codec::to_vec(&projection)?;
+    if body.len() > MAX_NARROWING {
+        return Err(SdkError::CopyRestrictionTooLarge);
+    }
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: NARROWING_CONTROL.into(),
+                body,
+            }),
+        ),
+    )?;
     Ok(())
 }
 /// The highest version of `principal`'s consent manifest that the members of a space this endpoint
@@ -2568,78 +2902,596 @@ pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
     let versions = own.filter(|manifest| manifest.principal == principal);
     Ok(versions.map(|manifest| manifest.version).max().unwrap_or(0))
 }
+/// An independently signed branch of an author's consent (§12.9). Keep the key with it:
+/// a new member may never meet a departed author, and their entire identity history has
+/// no bound suitable for a Welcome. The signed handoff vouches for the old leaf in that case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Narrowing {
+    pub(crate) seq: Seq,
+    pub(crate) device: DeviceId,
+    key: VerifyingKey,
+    // KT introductions may still end at the key that signed this rotation.
+    rotation: Option<rtk_identity::DeviceKeyRotation>,
+    signed: Signed<ConsentManifest>,
+}
+
+// The bound applies to the sealed control at its position, independent of other authors,
+// drafts, membership changes and missing controls. It also bounds the cost of rule pairing.
+const MAX_NARROWING: usize = 16 * 1024;
+const MAX_BRANCHES: usize = 4;
+
+// Positions for one signer, including statements that could be void at the
+// four-branch limit. A recovered earlier position can change that decision.
+const POSITIONS: &str = "copy-restriction-positions";
+
+/// A position is useful for recovery even after this device has been let in again.
+/// It can only name the signed copy policy, never the control's original body.
+const PUBLISHED: &str = "sequenced-copy-restriction";
+
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Narrowing>> {
+    tx.get(PUBLISHED, &seq_key(space, seq))
+}
+
+pub(crate) fn has_narrowing(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    gap: &crate::missed::MissingRestriction,
+) -> Result<bool> {
+    match published(tx, space, seq)? {
+        Some(held) => held.answers(space, gap),
+        None => Ok(false),
+    }
+}
+
+fn branch(space: SpaceId, author: PrincipalId, device: DeviceId) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        author.as_bytes(),
+        device.as_bytes(),
+    ]
+    .concat()
+}
+
+impl Narrowing {
+    fn verified(&self, space: SpaceId) -> Result<bool> {
+        let manifest = &self.signed.statement;
+        Ok(rtk_codec::to_vec(&self.signed)?.len() <= MAX_NARROWING
+            && self.signed.verify(&self.key).is_ok()
+            && manifest.rules == derivative_rules(manifest, space))
+    }
+
+    // This evidence travels beside the signed projection. A repair may
+    // omit it or attach a rotation for another device, principal or key.
+    fn valid_rotation(&self) -> Option<&rtk_identity::DeviceKeyRotation> {
+        self.rotation.as_ref().filter(|rotation| {
+            rotation.device == self.device
+                && rotation.new_key == self.key
+                && rotation.verify(self.author()).is_ok()
+        })
+    }
+
+    /// Check continuity at use. An incomplete local key history must never roll
+    /// back delivery or admission. The signed handoff names a departed device's key.
+    fn known(&self, facts: &crate::PrincipalFacts) -> bool {
+        let mut keys = facts.keys_of(self.device).peekable();
+        keys.peek().is_none()
+            || keys.any(|key| *key == self.key)
+            || self
+                .valid_rotation()
+                .is_some_and(|r| facts.keys_of(self.device).any(|key| *key == r.old_key))
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        let old = &other.signed.statement;
+        let new = &self.signed.statement;
+        if new == old || new.rules.iter().any(closes_space) {
+            return true;
+        }
+        // New asks can replace private allows that were never published.
+        // Keeping every earlier restriction verbatim is sufficient in that case.
+        if new.version > old.version && old.rules.iter().all(|rule| new.rules.contains(rule)) {
+            return true;
+        }
+        let mut next = new.clone();
+        next.base_version = Some(old.version);
+        rtk_policy::validate_narrowing(old, &next).is_ok()
+    }
+
+    pub(crate) fn author(&self) -> PrincipalId {
+        self.signed.statement.principal
+    }
+
+    fn branch(&self, space: SpaceId) -> Vec<u8> {
+        branch(space, self.author(), self.device)
+    }
+
+    fn position(&self, space: SpaceId) -> Vec<u8> {
+        let mut key = self.branch(space);
+        key.extend_from_slice(&self.seq.0.to_be_bytes());
+        key
+    }
+
+    /// Decide in log order. Even at the limit a covering successor fits.
+    fn consider(self, active: &mut Vec<Self>) -> bool {
+        if active
+            .iter()
+            .any(|old| old.covers(&self) && !self.covers(old))
+        {
+            return true;
+        }
+        active.retain(|old| !self.covers(old));
+        if active.len() == MAX_BRANCHES {
+            return false;
+        }
+        active.push(self);
+        true
+    }
+
+    /// The header, when available, decides a conflict. Key hints are not
+    /// signed policy. Keep useful continuity evidence on a repeated statement.
+    pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId, proven: bool) -> Result<bool> {
+        if !self.verified(space)? {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let mut entry = self.clone();
+        entry.rotation = self.valid_rotation().cloned();
+        let key = seq_key(space, self.seq);
+        let prefix = self.branch(space);
+        let mut active = narrowings(tx, space, &prefix)?;
+        let previous = published(tx, space, self.seq)?;
+        if let Some(old) = &previous {
+            if old.device == self.device && old.signed == self.signed {
+                if old.rotation.is_none() && entry.rotation.is_some() {
+                    tx.put(PUBLISHED, &key, &entry)?;
+                }
+                return Ok(true);
+            }
+            if !proven {
+                return Ok(false);
+            }
+            tx.delete(POSITIONS, &old.position(space))?;
+            if old.branch(space) != prefix {
+                replay(tx, space, &old.branch(space))?;
+            }
+        }
+        tx.put(PUBLISHED, &key, &entry)?;
+        let position = self.position(space);
+        tx.put(POSITIONS, &position, &self.seq)?;
+        if previous.is_some()
+            || !tx
+                .scan_after::<Seq>(POSITIONS, &prefix, Some(&position), 1)?
+                .is_empty()
+        {
+            replay(tx, space, &prefix)?;
+            return Ok(true);
+        }
+        let accepted = entry.consider(&mut active);
+        if accepted {
+            save_branches(tx, space, &prefix, &active)?;
+        }
+        Ok(accepted)
+    }
+}
+
+fn save_branches(tx: &Tx<'_>, space: SpaceId, prefix: &[u8], active: &[Narrowing]) -> Result<()> {
+    tx.delete_prefix(NARROWING_PROJECTION, prefix)?;
+    for entry in active {
+        tx.put(NARROWING_PROJECTION, &entry.position(space), &entry.signed)?;
+    }
+    Ok(())
+}
+
+/// Only late recovery needs to revisit the log. Read one device's positions
+/// in bounded batches and retain at most four statements during replay.
+fn replay(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
+    let mut active = Vec::new();
+    history(tx, space, prefix, |held| {
+        held.consider(&mut active);
+        Ok(())
+    })?;
+    save_branches(tx, space, prefix, &active)
+}
+
+/// When a statement is missing, which branches fit after it is provisional.
+/// Hand over the state just before the gap and the subsequent publications,
+/// omitting the branches that are already on the main list.
+pub(crate) fn pending_replay(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+    device: DeviceId,
+    first: Seq,
+    mut send: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
+    let prefix = branch(space, author, device);
+    if tx
+        .last::<Seq>(POSITIONS, &prefix)?
+        .is_none_or(|(_, last)| last < first)
+    {
+        return Ok(());
+    }
+    let mut before = Vec::new();
+    let mut include = |held: Narrowing| -> Result<()> {
+        if !tx.exists(NARROWING_PROJECTION, &held.position(space))? {
+            send(held)?;
+        }
+        Ok(())
+    };
+    history(tx, space, &prefix, |held| {
+        if held.seq < first {
+            held.consider(&mut before);
+        } else {
+            include(held)?;
+        }
+        Ok(())
+    })?;
+    for held in before {
+        include(held)?;
+    }
+    Ok(())
+}
+
+fn history(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    prefix: &[u8],
+    mut visit: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let batch = tx.scan_after::<Seq>(POSITIONS, prefix, after.as_deref(), 128)?;
+        if batch.is_empty() {
+            break;
+        }
+        for (position, seq) in batch {
+            let damaged = || crate::store::corrupt("copy restriction history");
+            let held = published(tx, space, seq)?.ok_or_else(damaged)?;
+            if held.position(space) != position || !held.verified(space)? {
+                return Err(damaged());
+            }
+            visit(held)?;
+            after = Some(position);
+        }
+    }
+    Ok(())
+}
+
+/// The request ID of a narrowing commits to just the signed projection. A holder
+/// can therefore answer a gap after admission without forwarding the old message,
+/// its opening, or anything else in its sealed body (§7.3). The random outbox ID
+/// keeps repeated publications independent.
+pub(crate) fn narrowing_id(space: SpaceId, nonce: [u8; 16], bytes: &[u8]) -> Result<RequestId> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.sdk.derivative-narrowing",
+        &(space, nonce, serde_bytes::Bytes::new(bytes)),
+    )?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(RequestId::from_bytes(id))
+}
+
+impl Narrowing {
+    pub(crate) fn answers(
+        &self,
+        space: SpaceId,
+        gap: &crate::missed::MissingRestriction,
+    ) -> Result<bool> {
+        Ok(self.device == gap.device
+            && self.author() == gap.author
+            && narrowing_id(space, gap.nonce, &rtk_codec::to_vec(&self.signed)?)? == gap.request)
+    }
+}
+
 pub(crate) fn apply_narrowing(
     ctx: &Ctx<'_>,
     at: rtk_types::MessageRef,
     sender: PrincipalId,
-    device: DeviceId,
+    header: &rtk_proto::PublicHeader,
     bytes: &[u8],
-) -> Result<()> {
-    let projection: rtk_proto::Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
-    crate::facts::sent(ctx, sender, device, &projection)?;
-    let manifest = &projection.statement;
-    let space = at.space;
-    if manifest.principal != sender || manifest.rules != derivative_rules(manifest, space) {
+) -> Result<bool> {
+    let device = header.sender_device;
+    if bytes.len() > MAX_NARROWING {
+        return Err(Outcome::Overloaded.into());
+    }
+    if narrowing_id(at.space, header.idempotency_key.0, bytes)? != header.request_id {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    let signed: Signed<ConsentManifest> = rtk_codec::from_slice(bytes)?;
+    if signed.statement.principal != sender {
         return Err(Outcome::PolicyDenied.into());
     }
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    if let Some(prior) = ctx
-        .tx
-        .get::<rtk_proto::Signed<ConsentManifest>>(NARROWING_PROJECTION, &key)?
-    {
-        let facts = crate::facts::load(ctx.tx, sender)?
-            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-        if !facts.chain.iter().any(|entry| {
-            prior
-                .verify(&entry.certificate.statement.device_key)
-                .is_ok()
-        }) {
-            return Err(crate::store::corrupt("derivative narrowing"));
-        }
-        if prior == projection {
-            return Ok(());
-        }
-        // A copy that came after a later narrowing. If that one was made of this, it says all of it.
-        // If not, the others refused it, and what counts for them cannot be told from the two.
-        if last_said(ctx.tx, space, sender, Said::Narrowing)? > at.seq {
-            let mut later = prior.statement.clone();
-            later.base_version = Some(manifest.version);
-            let made_of_it = rtk_policy::validate_narrowing(manifest, &later);
-            return Ok(made_of_it.inspect_err(|_| ctx.unjudged.set(true))?);
-        }
-        let mut next = manifest.clone();
-        next.base_version = Some(prior.statement.version);
-        rtk_policy::validate_narrowing(&prior.statement, &next)?;
-    }
-    ctx.tx.put(NARROWING_PROJECTION, &key, &projection)
+    let facts = crate::facts::load(ctx.tx, sender)?.ok_or(Outcome::NotAdmitted)?;
+    let key = facts
+        .keys_of(device)
+        .find(|key| signed.verify(key).is_ok())
+        .copied()
+        .ok_or(Outcome::SignatureInvalid)?;
+    let rotation = facts
+        .rotations
+        .into_iter()
+        .map(|entry| entry.rotation)
+        .find(|r| r.device == device && r.new_key == key);
+    let entry = Narrowing {
+        rotation,
+        seq: at.seq,
+        device,
+        key,
+        signed,
+    };
+    entry.keep(ctx.tx, at.space, true)
 }
+
+pub(crate) fn narrowings(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<Vec<Narrowing>> {
+    let mut found = Vec::new();
+    for (row, signed) in tx.scan::<Signed<ConsentManifest>>(NARROWING_PROJECTION, prefix)? {
+        let damaged = || crate::store::corrupt("derivative narrowing");
+        let suffix = row.get(48..).ok_or_else(damaged)?;
+        let seq = Seq(u64::from_be_bytes(crate::store::exact(
+            suffix,
+            "narrowing position",
+        )?));
+        let held = published(tx, space, seq)?.ok_or_else(damaged)?;
+        if row != held.position(space) || signed != held.signed || !held.verified(space)? {
+            return Err(damaged());
+        }
+        found.push(held);
+    }
+    Ok(found)
+}
+
+fn restrictions(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<Vec<Narrowing>> {
+    let prefix = [space.as_bytes().as_slice(), author.as_bytes()].concat();
+    let held = narrowings(tx, space, &prefix)?;
+    if !held.is_empty()
+        && crate::facts::load(tx, author)?
+            .is_some_and(|facts| held.iter().any(|entry| !entry.known(&facts)))
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(held)
+}
+
+pub(crate) const LIFT_CONTROL: &str = "rtk-sdk.lift-thread";
+const LIFTS: &str = "copy-thread-releases";
+
+/// A release is kept separately from the signed restriction. Replaying earlier
+/// controls must never turn the release into permission for a later position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lift {
+    pub(crate) at: Seq,
+    published: Timestamp,
+    decision: SignedControllerStatement,
+}
+
+impl Lift {
+    pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+        let ControllerStatementBody::LiftThread {
+            space: named,
+            position,
+            ..
+        } = *self.decision.statement.body.opened()
+        else {
+            return Err(Outcome::Malformed.into());
+        };
+        if named != space || position >= self.at || rtk_codec::to_vec(self)?.len() > MAX_NARROWING {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut key = seq_key(space, position);
+        key.extend_from_slice(&self.decision.digest()?);
+        tx.put(LIFTS, &key, self)
+    }
+}
+
+pub(crate) fn lifts(tx: &Tx<'_>, space: SpaceId, position: Seq) -> Result<Vec<Lift>> {
+    Ok(tx
+        .scan::<Lift>(LIFTS, &seq_key(space, position))?
+        .into_iter()
+        .map(|(_, lift)| lift)
+        .collect())
+}
+
+impl Narrowing {
+    fn digest(&self) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.copy-base",
+            &self.signed,
+        )?)
+    }
+
+    // Verification is at use, also for a handoff. The signing set and any
+    // objection window may be learned only after the sealed control arrives.
+    fn remaining(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<ConsentManifest> {
+        let mut held = self.signed.statement.clone();
+        for lift in lifts(ctx.tx, space, self.seq)? {
+            let ControllerStatementBody::LiftThread {
+                space: named,
+                thread,
+                position,
+                digest,
+                ..
+            } = *lift.decision.statement.body.opened()
+            else {
+                continue;
+            };
+            if named != space
+                || position != self.seq
+                || digest != self.digest()?
+                || lift.decision.statement.principal != self.author()
+                || lift.at <= position
+            {
+                continue;
+            }
+            if counts_at_once(ctx, &lift.decision)?
+                || crate::identity_journal::unopposed(
+                    ctx,
+                    &lift.decision,
+                    lift.published.min(ctx.now),
+                )?
+            {
+                held.rules
+                    .retain(|rule| rule.scope() != rtk_proto::ConsentScope::Thread(space, thread));
+            }
+        }
+        Ok(held)
+    }
+}
+
+fn lift_body(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+) -> Result<ControllerStatementBody> {
+    let author = ctx.principal()?;
+    let record = space::load(ctx.tx, space)?;
+    let scope = rtk_proto::ConsentScope::Thread(space, thread);
+    if crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if derivative_rules(&in_force(ctx)?, space)
+        .iter()
+        .any(|r| r.scope() == scope)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    for held in restrictions(ctx.tx, space, author)? {
+        if held
+            .remaining(ctx, space)?
+            .rules
+            .iter()
+            .any(|r| r.scope() == scope)
+        {
+            return Ok(ControllerStatementBody::LiftThread {
+                space,
+                generation: record.policy.generation,
+                thread,
+                position: held.seq,
+                digest: held.digest()?,
+            });
+        }
+    }
+    Err(Outcome::NotFound.into())
+}
+
+fn check_lift(ctx: &Ctx<'_>, decision: &SignedControllerStatement) -> Result<()> {
+    let ControllerStatementBody::LiftThread { space, thread, .. } =
+        *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    match lift_body(ctx, space, thread) {
+        Ok(expected)
+            if decision.statement.principal == ctx.principal()?
+                && &expected == decision.statement.body.opened() =>
+        {
+            Ok(())
+        }
+        Ok(_) | Err(SdkError::Outcome(Outcome::NotFound)) => Err(Outcome::CasConflict.into()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn queue_lift(
+    ctx: &mut Ctx<'_>,
+    decision: SignedControllerStatement,
+) -> Result<crate::OutboxId> {
+    crate::identity_journal::require_high_risk(ctx)?;
+    check_lift(ctx, &decision)?;
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, ctx.now)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let ControllerStatementBody::LiftThread { space, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    let body = rtk_codec::to_vec(&decision)?;
+    if body.len() + 32 > MAX_NARROWING {
+        return Err(SdkError::CopyRestrictionTooLarge);
+    }
+    let thread = space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: LIFT_CONTROL.into(),
+                body,
+            }),
+        ),
+    )
+}
+
+pub(crate) fn apply_lift(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    at: Seq,
+    published: Timestamp,
+    bytes: &[u8],
+) -> Result<()> {
+    let decision: SignedControllerStatement = rtk_codec::from_slice(bytes)?;
+    let ControllerStatementBody::LiftThread { generation, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, published)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if decision.statement.principal != sender || generation != record.policy.generation {
+        return Err(Outcome::CasConflict.into());
+    }
+    Lift {
+        at,
+        published,
+        decision,
+    }
+    .keep(ctx.tx, record.space)
+}
+
 impl Endpoint {
-    /// Only the sequenced derivative rules for this space, without the author's private manifest.
+    /// After removing a private thread restriction, review the first matching
+    /// published restriction. Sign and submit through Self::widen_derivative_consent.
+    pub async fn thread_release(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| lift_body(ctx, space, thread)).await
+    }
+
+    /// All signed branches. Copies require agreement of every branch (§12.9).
+    pub async fn derivative_narrowings(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+    ) -> Result<Vec<Signed<ConsentManifest>>> {
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            Ok(restrictions(ctx.tx, space, principal)?
+                .into_iter()
+                .map(|held| held.signed)
+                .collect())
+        })
+        .await
+    }
+
+    /// The single sequenced projection. No single signature represents concurrent
+    /// branches. Use [Self::derivative_narrowings] in that case.
     pub async fn derivative_narrowing(
         &self,
         space: SpaceId,
         principal: PrincipalId,
-    ) -> Result<Option<rtk_proto::Signed<ConsentManifest>>> {
-        self.run(move |ctx| {
-            crate::space::load(ctx.tx, space)?;
-            let projection: Option<rtk_proto::Signed<ConsentManifest>> = ctx.tx.get(
-                NARROWING_PROJECTION,
-                &rtk_codec::to_vec(&(space, principal))?,
-            )?;
-            if let Some(projection) = &projection {
-                let facts = crate::facts::load(ctx.tx, principal)?
-                    .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-                if !facts.chain.iter().any(|entry| {
-                    projection
-                        .verify(&entry.certificate.statement.device_key)
-                        .is_ok()
-                }) {
-                    return Err(crate::store::corrupt("derivative narrowing"));
-                }
-            }
-            Ok(projection)
-        })
-        .await
+    ) -> Result<Option<Signed<ConsentManifest>>> {
+        let mut held = self.derivative_narrowings(space, principal).await?;
+        if held.len() > 1 {
+            return Err(Outcome::CasConflict.into());
+        }
+        Ok(held.pop())
     }
 }
 /// What an author says about derivatives of its messages: what holds for the space in general, or the
@@ -2670,10 +3522,6 @@ pub(crate) fn consent_said(
     let before: Option<Seq> = tx.get(CONSENT_SAID, &key)?;
     let newest = before.map_or(at.seq, |before| before.max(at.seq));
     tx.put(CONSENT_SAID, &key, &newest)
-}
-fn last_said(tx: &Tx<'_>, space: SpaceId, author: PrincipalId, said: Said) -> Result<Seq> {
-    let of_all = tx.scan::<Seq>(CONSENT_SAID, &said_key(space, author, said))?;
-    Ok(of_all.into_iter().map(|(_, at)| at).max().unwrap_or(Seq(0)))
 }
 /// Whether `author` said both anew after `missed`, a control of its `device` that this one never read.
 /// It cannot tell which of the two that was. Only the device that sent it is sure to have known it: the
@@ -2708,24 +3556,22 @@ pub(crate) fn derivative_narrowing_gate(
     if crate::missed::may_have_forbidden_copies(ctx.tx, record.space, author, leaves)? {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if let Some(projection) = ctx.tx.get::<rtk_proto::Signed<ConsentManifest>>(
-        NARROWING_PROJECTION,
-        &rtk_codec::to_vec(&(record.space, author))?,
-    )? {
-        let facts = crate::facts::load(ctx.tx, author)?
-            .ok_or_else(|| crate::store::corrupt("derivative narrowing signer"))?;
-        if !facts.chain.iter().any(|entry| {
-            projection
-                .verify(&entry.certificate.statement.device_key)
-                .is_ok()
-        }) {
-            return Err(crate::store::corrupt("derivative narrowing"));
-        }
+    let mut projections = restrictions(ctx.tx, record.space, author)?
+        .into_iter()
+        .map(|held| held.remaining(ctx, record.space))
+        .collect::<Result<Vec<_>>>()?;
+    // Private policy applies here immediately, even before the control is sequenced.
+    if author == ctx.principal()? {
+        projections.push(in_force(ctx)?);
+    }
+    // Intersect the results, not the signatures. The private common base need not be
+    // available here, and one device can never relax another device's restriction.
+    for projection in projections {
         let world = crate::consent::world(ctx, record, ctx.principal()?, Some(thread))?;
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::ruled_consent(
             ctx.now,
-            &projection.statement,
+            &projection,
             rtk_proto::ConsentAction::Derivatives,
             &world,
             rtk_proto::PrincipalKind::Human,
@@ -2738,10 +3584,25 @@ pub(crate) fn derivative_narrowing_gate(
     Ok(())
 }
 
+/// What remains after the local grant transaction (§12.3).
+#[derive(Debug)]
+pub enum GrantPublication {
+    /// No separate header update is needed for this grant.
+    NoProjection,
+    /// The grant is in the outbox and has not been confirmed yet.
+    Queued,
+    /// The grant may have reached the sequencer. Keep its original reference.
+    Unconfirmed(Outcome),
+    /// The grant was sequenced but the broker projection is pending.
+    BrokerPending(SdkError),
+    /// The broker projection is current.
+    Published,
+}
+
 impl crate::BrokerClient {
     /// Fence issuance against the current sequencer, then recheck the issuer's
     /// rights and authority generations in the transaction that records the grant (§12.1, §18.4).
-    #[allow(clippy::too_many_arguments)]
+    /// For the sequencing and broker status use [`Self::issue_grant_with_publication`].
     pub async fn issue_grant(
         &self,
         space: SpaceId,
@@ -2751,6 +3612,22 @@ impl crate::BrokerClient {
         expiry: Timestamp,
         thread: Option<rtk_types::ThreadId>,
     ) -> Result<CapabilityRef> {
+        self.issue_grant_with_publication(space, principal, holder, rights, expiry, thread)
+            .await
+            .map(|(capability, _)| capability)
+    }
+
+    /// Return the reference even if a wake grant still awaits sequencing or its broker
+    /// projection. A pending update is no reason to mint the same grant twice.
+    pub async fn issue_grant_with_publication(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        holder: VerifyingKey,
+        rights: BTreeSet<Right>,
+        expiry: Timestamp,
+        thread: Option<rtk_types::ThreadId>,
+    ) -> Result<(CapabilityRef, GrantPublication)> {
         let (applied, policy, membership) = self
             .endpoint
             .run(move |ctx| {
@@ -2773,7 +3650,9 @@ impl crate::BrokerClient {
         if ack.seq != Some(applied) {
             return Err(Outcome::Fenced.into());
         }
-        self.endpoint
+        let align = thread.is_none() && grants_wake(&rights);
+        let (capability, queued) = self
+            .endpoint
             .mint_grant(
                 space,
                 principal,
@@ -2783,6 +3662,37 @@ impl crate::BrokerClient {
                 thread,
                 Some((applied, policy, membership)),
             )
+            .await?;
+        if !align {
+            return Ok((capability, GrantPublication::NoProjection));
+        }
+        if self
+            .wait_accepted(queued, std::time::Duration::from_secs(20))
             .await
+            .is_err()
+        {
+            match self.endpoint.outbox_status(queued).await {
+                Ok(crate::OutboxStatus::Queued | crate::OutboxStatus::Held(_)) => {
+                    return Ok((capability, GrantPublication::Queued));
+                }
+                // An exhausted transmission may still settle or be redriven after a read.
+                Ok(crate::OutboxStatus::Failed(outcome @ Outcome::OutcomeUnknown { .. })) => {
+                    return Ok((capability, GrantPublication::Unconfirmed(outcome)));
+                }
+                Err(_) => {
+                    return Ok((
+                        capability,
+                        GrantPublication::Unconfirmed(Outcome::OutcomeUnknown { reason: None }),
+                    ));
+                }
+                Ok(crate::OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
+                Ok(crate::OutboxStatus::Accepted { .. }) => {}
+            }
+        }
+        let status = match self.endpoint.align_broker_rights(self, space).await {
+            Ok(_) => GrantPublication::Published,
+            Err(error) => GrantPublication::BrokerPending(error),
+        };
+        Ok((capability, status))
     }
 }

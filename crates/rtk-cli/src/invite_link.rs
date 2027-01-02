@@ -5,9 +5,12 @@
 use crate::{Invocation, SurfaceError};
 use rtk_api::{
     OperationId,
-    dto::{LinkCreateRequest, LinkEnrollInput, LinkJoinInput, TicketPrincipal},
+    dto::{
+        LinkCreateRequest, LinkEnrollInput, LinkJoinInput, OrgTicketInput, Rce, TicketPrincipal,
+    },
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
+use std::path::{Path, PathBuf};
 
 #[derive(clap::Args, Debug)]
 pub struct Terms {
@@ -23,13 +26,21 @@ pub struct Terms {
     pub threads: Vec<ThreadId>,
     /// With `--link`: admit whoever redeems it without comparing codes first. Anybody who gets
     /// the link then joins, your server's host included, and the space is open-sealed while the
-    /// link works. The redeemer's server sees the ticket in cleartext.
+    /// link works. The ticket is sealed to the issuing server.
     #[arg(long, requires = "link", conflicts_with = "enroll")]
     pub no_approval: bool,
     /// With `--link`: make somebody new of your organization instead of a guest: the machine that
     /// redeems the link gets an identity, and joins no space by it. You compare a code with it first.
     #[arg(long, value_name = "KIND", requires = "link", conflicts_with_all = ["uses", "threads"])]
     pub enroll: Option<Newcomer>,
+    /// With `--enroll agent`: for an agent your organization manages, the file with the ticket its
+    /// enrollment service issued to you. The link hands it over once you compared the code, and
+    /// lasts no longer than the ticket.
+    #[arg(long, value_name = "FILE", requires_all = ["enroll", "org_ticket_bearer_file"])]
+    pub org_ticket: Option<PathBuf>,
+    /// The file with the secret that opens that ticket.
+    #[arg(long, value_name = "FILE", requires = "org_ticket")]
+    pub org_ticket_bearer_file: Option<PathBuf>,
 }
 
 /// Whom an enrollment link makes.
@@ -56,7 +67,11 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         Param,
         defaults::{TICKET_LIFETIME, Value},
     };
-    let (lifetime, length) = match &terms.expires {
+    if terms.org_ticket.is_some() && terms.enroll != Some(Newcomer::Agent) {
+        return Err(SurfaceError::Malformed);
+    }
+    let ticket = terms.org_ticket.as_deref().map(org_ticket).transpose()?;
+    let (mut lifetime, mut length) = match &terms.expires {
         Some(text) => (
             text.clone(),
             crate::link::parse_expiry(text).ok_or(SurfaceError::Malformed)?,
@@ -74,8 +89,29 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         .ok()
         .and_then(|since| u64::try_from(since.as_millis()).ok())
         .ok_or(SurfaceError::Malformed)?;
+    if let Some((_, end)) = &ticket {
+        let left = end.saturating_since(Timestamp::from_millis(now));
+        if left < length {
+            length = left;
+            lifetime = format!("{} minutes", left.as_millis() / 60_000);
+        }
+    }
+    let mut uploads = Vec::new();
+    let org_ticket = match (ticket, &terms.org_ticket_bearer_file) {
+        (Some((ticket, _)), Some(bearer)) => {
+            let (id, upload) = crate::command::org_ticket_bearer(bearer)?;
+            uploads.push(upload);
+            Some(OrgTicketInput {
+                ticket,
+                bearer_transfer: id,
+            })
+        }
+        _ => None,
+    };
     let uses = terms.uses.unwrap_or(1);
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: terms.enroll.is_none().then_some(uses),
         shortener: None,
@@ -85,13 +121,13 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
             None => rtk_policy::LinkVerb::JoinGuest,
             Some(_) => rtk_policy::LinkVerb::Enroll,
         },
-        mode: if uses == 1 {
+        mode: Some(if uses == 1 {
             rtk_policy::RetrievalMode::Once
         } else {
             rtk_policy::RetrievalMode::Repeatable
-        },
+        }),
         messages: Vec::new(),
-        expiry: Timestamp::from_millis(now).saturating_add(length),
+        expiry: Some(Timestamp::from_millis(now).saturating_add(length)),
         rights: Vec::new(),
         gateway: None,
         approval: None,
@@ -108,13 +144,14 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
                 Newcomer::Person => TicketPrincipal::Human,
             },
             approve_on_redeem: true,
-            org_ticket: None,
+            org_ticket,
         }),
     };
     let mut invocation = Invocation::new(
         OperationId::LinkCreate,
         serde_json::to_vec(&request).map_err(|_| SurfaceError::Malformed)?,
     );
+    invocation.uploads = uploads;
     invocation.invited = Some(Told {
         lifetime,
         uses,
@@ -125,9 +162,22 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
     Ok(invocation)
 }
 
+/// The organization's ticket in `file`, as its service issued it, and when it ends.
+fn org_ticket(
+    file: &Path,
+) -> Result<(Rce<rtk_identity::EnrollmentTicket>, Timestamp), SurfaceError> {
+    let text = std::fs::read_to_string(file).map_err(|_| SurfaceError::Malformed)?;
+    let ticket: Rce<rtk_identity::EnrollmentTicket> = serde_json::from_str(&text)
+        .or_else(|_| serde_json::from_value(text.trim().into()))
+        .map_err(|_| SurfaceError::Malformed)?;
+    let expiry = ticket.decode().map_err(|_| SurfaceError::Malformed)?.expiry;
+    Ok((ticket, expiry))
+}
+
 impl Told {
     pub(crate) fn warning(&self) -> Option<&'static str> {
-        (!self.approval && self.enroll.is_none()).then_some("The redeemer's server sees the ticket in cleartext and could use it to join without your approval.")
+        (!self.approval && self.enroll.is_none())
+            .then_some("Anyone who obtains this link can join without your approval.")
     }
 
     /// What the creator of link `link`, shared as `url`, reads.

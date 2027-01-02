@@ -85,24 +85,6 @@ pub(crate) fn verify<T: Statement>(
     )
 }
 
-/// Whether one of `keys` signed `statement`, which does not say whose it is. Anybody can have such a
-/// one journaled, and then every key is tried, so the answer is known for all of them together.
-pub(crate) fn verify_any<T: Statement>(statement: &Signed<T>, keys: &[VerifyingKey]) -> bool {
-    let class = statement.statement.statement_class();
-    let Ok(message) = signed_bytes(class, &statement.statement) else {
-        return false;
-    };
-    let mut question = b"any".to_vec();
-    question.extend(sha256(&message));
-    question.extend(statement.signature.to_bytes());
-    for key in keys {
-        question.extend(key.to_bytes());
-    }
-    ask(sha256(&question), || {
-        keys.iter().any(|key| statement.verify(key).is_ok())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use rtk_crypto::{KeyClass, SeededRng, SigningKey};
@@ -117,6 +99,7 @@ mod tests {
         let key = |seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::Device);
         let (mine, other) = (key(1), key(2));
         let removal = DeviceSetRemoval {
+            ground: None,
             principal: PrincipalId::from_bytes([1; 16]),
             device: DeviceId::from_bytes([2; 16]),
             removed_at: Timestamp::from_millis(3),
@@ -129,15 +112,10 @@ mod tests {
             },
             ..good.clone()
         };
-        let keys = [other.verifying_key(), mine.verifying_key()];
         for _ in 0..2 {
             assert!(verify(&good, &mine.verifying_key()).is_ok());
             assert!(verify(&good, &other.verifying_key()).is_err());
             assert!(verify(&altered, &mine.verifying_key()).is_err());
-            assert!(verify_any(&good, &keys));
-            assert!(!verify_any(&good, &keys[..1]));
-            assert!(!verify_any(&altered, &keys));
-            assert!(!verify_any(&good, &[]));
         }
     }
 }

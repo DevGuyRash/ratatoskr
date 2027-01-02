@@ -267,6 +267,11 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
     let result = fetcher
         .send(request(), Limits::default(), |notice| {
             disclosed = true;
+            assert!(notice.text().starts_with("The host sees the fetch IP."));
+            assert!(
+                notice.text().contains("user-set"),
+                "whoever reads it can tell a relay entered by hand from none"
+            );
             Ok(notice.displayed())
         })
         .await

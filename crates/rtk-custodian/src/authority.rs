@@ -22,15 +22,16 @@
 //! admits no more targets than it can list within the cadence when every listing takes its whole
 //! deadline. Listing is custodian-initiated cleanup: it releases nothing to any cell, is never
 //! charged, and is never blocked by an exhausted ledger. Detection, not prevention.
-use crate::adapter::{AuthorityListing, HttpPlan};
+use crate::adapter::AuthorityListing;
 use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use crate::state::{AuthorityWatch, HandleRecord, LedgerEvent, UseLedgerEntry};
 use crate::value::SecretValue;
+use rtk_env::log::{Step, note};
 use rtk_secrets::issuance::{AuthorityMonitor, Intent};
 use rtk_secrets::policy::{Destination, UseForm, UsePolicy};
 use rtk_secrets::{AuthorityHandleId, IssuanceId};
-use rtk_types::{DurationMs, Outcome, SecretHandleId, Timestamp, defaults};
+use rtk_types::{DurationMs, Outcome, SecretHandleId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -58,6 +59,19 @@ const PASS: u64 = (MAX_TARGETS / CONCURRENT_LISTINGS) as u64 * LISTING_DEADLINE.
 /// scheduling. Even then it is listed within the cadence.
 const MARGIN: DurationMs =
     DurationMs::from_secs(TICK.as_secs() + 2 * PASS + LISTING_DEADLINE.as_secs());
+
+/// Refuses a cadence that the monitor cannot keep.
+pub(crate) fn check_cadence(cadence: DurationMs) -> Result<()> {
+    if cadence <= MARGIN {
+        return Err(Error::new(
+            Outcome::BoundViolated {
+                parameter: rtk_types::Param::OrpMonitorCadence,
+            },
+            "the authority monitor cannot list every target this often",
+        ));
+    }
+    Ok(())
+}
 
 /// One watched destination of a credential: an adapter that lists its issuer's authority, at a
 /// pinned origin the credential's policy names.
@@ -128,13 +142,11 @@ impl Custodian {
                 {
                     Ok(Ok(listed)) => Some(listed),
                     Ok(Err(error)) => {
-                        tracing::warn!(outcome = %error.outcome, "AF5: an accepted credential's issuer authority could not be listed");
+                        note!(Warn, Step::Custodian, "AF5: an accepted credential's issuer authority could not be listed; later listings report all that the gate did not create", handle, outcome = error.outcome);
                         None
                     }
                     Err(_) => {
-                        tracing::warn!(
-                            "AF5: an accepted credential's issuer authority listing timed out"
-                        );
+                        note!(Warn, Step::Custodian, "AF5: an accepted credential's issuer authority listing timed out; later listings report all that the gate did not create", handle, limit = LISTING_DEADLINE);
                         None
                     }
                 };
@@ -159,6 +171,7 @@ impl Custodian {
         others: usize,
         targets: &[Target],
         inventory: BTreeMap<(String, String), Option<BTreeSet<AuthorityHandleId>>>,
+        cadence: DurationMs,
         now: Timestamp,
     ) -> Result<Option<AuthorityWatch>> {
         let mut watch = held.cloned().unwrap_or_default();
@@ -168,7 +181,7 @@ impl Custodian {
             if watch.targets.contains_key(&key) || !keys.contains(&key) {
                 continue;
             }
-            let mut monitor = AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?;
+            let mut monitor = AuthorityMonitor::new(cadence, now)?;
             for id in listed.into_iter().flatten() {
                 monitor.gate_created(id);
             }
@@ -185,20 +198,56 @@ impl Custodian {
 
     /// The AF5 owner (§7.11): every `TICK`, list every target that is due, so each one is listed
     /// at least every `orp-monitor-cadence`, until `stop`.
+    /// Beside it, probe the replaced values whose creator asked for that (R-IND′): on its own, so
+    /// that a slow destination delays no listing.
     pub async fn run_authority_monitor(&self, stop: impl Future<Output = ()>) {
-        tokio::pin!(stop);
-        loop {
-            if let Err(error) = self.discard_closed_issuance().await {
-                tracing::warn!(outcome = %error.outcome, "closed issuance cleanup deferred");
+        let stopped = tokio::sync::Notify::new();
+        let listings = async {
+            tokio::pin!(stop);
+            loop {
+                if let Err(error) = self.discard_closed_issuance().await {
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "closed issuance cleanup deferred to the next pass",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
+                }
+                if let Err(error) = self.monitor_authority().await {
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "AF5 authority pass did not run; tried again at the next",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
+                }
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = tokio::time::sleep(TICK) => {}
+                }
             }
-            if let Err(error) = self.monitor_authority().await {
-                tracing::warn!(outcome = %error.outcome, "AF5 authority pass did not run");
+            stopped.notify_one();
+        };
+        let probes = async {
+            loop {
+                if let Err(error) = self.probe_replaced_values().await {
+                    note!(
+                        Warn,
+                        Step::Custodian,
+                        "probes of replaced values deferred to the next pass",
+                        tick = TICK,
+                        outcome = error.outcome
+                    );
+                }
+                tokio::select! {
+                    _ = stopped.notified() => return,
+                    _ = tokio::time::sleep(TICK) => {}
+                }
             }
-            tokio::select! {
-                _ = &mut stop => return,
-                _ = tokio::time::sleep(TICK) => {}
-            }
-        }
+        };
+        tokio::join!(listings, probes);
     }
 
     /// One AF5 pass: list every due target of every live credential, `CONCURRENT_LISTINGS` at a
@@ -241,10 +290,13 @@ impl Custodian {
                                 Err(Error::unknown("the issuer authority listing timed out"))
                             });
                     if let Err(error) = watched {
-                        tracing::warn!(
-                            handle = %handle,
-                            outcome = %error.outcome,
-                            "AF5 issuer authority listing failed; it is retried while due"
+                        note!(
+                            Warn,
+                            Step::Custodian,
+                            "AF5 issuer authority listing failed; it is retried while due",
+                            handle,
+                            limit = LISTING_DEADLINE,
+                            outcome = error.outcome
                         );
                     }
                 });
@@ -268,16 +320,7 @@ impl Custodian {
             .adapters
             .get(&target.adapter)
             .ok_or_else(|| Error::denied("adapter not installed"))?;
-        let plan = HttpPlan {
-            method: ::http::Method::GET,
-            path: target.listing.path.to_owned(),
-            headers: vec![(
-                ::http::header::ACCEPT,
-                ::http::HeaderValue::from_static("application/json"),
-            )],
-            body: Vec::new(),
-            credential: true,
-        };
+        let plan = target.listing.request();
         // The listing goes only to the custodian: nothing of it reaches a cell.
         let received = crate::usepath::Received::new(crate::usepath::Check::Unchecked);
         let (status, body) = self
@@ -324,6 +367,7 @@ impl Custodian {
         let keys = &self.inner.keys;
         let now = self.now();
         let key = target.key();
+        let cadence = self.inner.bounds.orp_monitor_cadence();
         self.transact(|txn, _| {
             let Some(record) = txn.handle(&handle).cloned() else {
                 return Ok(());
@@ -335,7 +379,7 @@ impl Custodian {
             let monitor = match watch.targets.entry(key.clone()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert(AuthorityMonitor::new(defaults::ORP_MONITOR_CADENCE, now)?)
+                    entry.insert(AuthorityMonitor::new(cadence, now)?)
                 }
             };
             let unexpected = monitor.diff(&listed, true, now)?;
@@ -389,10 +433,11 @@ impl Custodian {
                         on_behalf_of: None,
                     },
                 )?;
-                tracing::warn!(
-                    handle = %record.bundle.policy.handle,
-                    appeared = quarantined.len(),
-                    "AF5: the issuer lists authority the gate did not create"
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "AF5: the issuer lists authority the gate did not create; it is quarantined",
+                    handle = record.bundle.policy.handle
                 );
             }
             txn.put_authority_watch(handle, watch);

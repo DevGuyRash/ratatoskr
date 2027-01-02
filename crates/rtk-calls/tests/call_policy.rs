@@ -102,7 +102,7 @@ fn speaking_mode_change_retires_old_legs_and_requires_a_fresh_conforming_join() 
     assert!(sf.sync_call(&old).is_err());
     assert!(matches!(
         validate_offer(&old_offer, 3, SpeakingMode::Hidden),
-        Err(Error::Nonconforming)
+        Err(Error::VideoUnavailable)
     ));
     let revision = f.call.revision();
     assert!(

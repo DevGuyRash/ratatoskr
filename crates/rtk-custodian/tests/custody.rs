@@ -13,7 +13,7 @@ use rtk_custodian::serve::{CreatorTokens, ServeConfig};
 use rtk_custodian::{Custodian, PolicyBundle, TCellStatus};
 use rtk_ipc::TokenRegistry;
 use rtk_proto::{IngestOrigin, UseEffect};
-use rtk_secrets::policy::{ContainedForm, UseClause, UseForm};
+use rtk_secrets::policy::{ContainedForm, Reveal, UseClause, UseForm};
 use rtk_types::{CustodianClass, DurationMs, EffectClass, MraClass, Outcome, SecretKind, UseClass};
 
 use zeroize::Zeroizing;
@@ -220,6 +220,28 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
     .await
     .unwrap();
     let payload = sealed(answer);
+    // The published handle and the held one say the same of the value's past and its uses.
+    let declared = |handle: &rtk_types::SecretHandle| {
+        for told in [
+            "the value was exposed to the importing path before sealing",
+            rtk_secrets::labels::carry_assurance(rtk_secrets::custody::CarryMode::S2Bound, false),
+        ] {
+            assert!(
+                handle.labels().iter().any(|label| label == told),
+                "{told}: {:?}",
+                handle.labels()
+            );
+        }
+        assert!(
+            handle
+                .labels()
+                .iter()
+                .any(|l| l == "kind: creator-declared"),
+            "{:?}",
+            handle.labels()
+        );
+    };
+    declared(&payload.handle);
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, key);
     let encoded = rtk_codec::to_vec(&payload).unwrap();
@@ -247,6 +269,7 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
         panic!("accepted: {answer:?}");
     };
     assert_eq!(handle.id(), policy.handle);
+    declared(&handle);
     assert!(
         handle
             .labels()
@@ -650,6 +673,40 @@ fn cancelled_import_publishes_before_another_handle_writes() {
                 IngestAnswer::Sealed { .. }
             ));
         });
+}
+
+/// §7.11, S3: a secret whose value may be shown says so on its handle, where it is given and where
+/// it is held, in the words of the PRD. One that is never shown makes no such statement.
+#[tokio::test]
+async fn a_handle_that_may_be_read_says_that_nothing_controls_its_reading() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    for reveal in [Reveal::Never, Reveal::Controller, Reveal::HumanRecipient] {
+        let key = custodian.identity().custodian_key;
+        let mut policy = policy_for_token(&creator, key, env.now());
+        policy.reveal = reveal;
+        let payload = import_payload(&custodian, &creator, &policy, &bearer(), env.now()).await;
+        let given = payload.handle.clone();
+        custodian
+            .accept(payload, creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap();
+        let held = custodian.explain(policy.handle).await.unwrap().handle;
+        for handle in [&given, &held] {
+            let told = handle.labels().iter().filter(|label| {
+                label.ends_with(
+                    "readable (S3): Advisory, no bound. \"Directed not to read it\" is an instruction, not a control.",
+                )
+            });
+            assert_eq!(
+                told.count(),
+                usize::from(reveal != Reveal::Never),
+                "{:?}",
+                handle.labels()
+            );
+        }
+    }
 }
 
 /// SEC-7.11-REGISTER: the same value stored again joins the lineage it has (CI-3′), whatever its new
@@ -1722,6 +1779,69 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
     );
 }
 
+/// The custodian applies the organization's own classifications to an ordinary bearer.
+/// The gate cannot omit the signed floor, even if this custodian itself earns SC-1.
+#[tokio::test]
+async fn origin_designations_must_travel_in_the_signed_policy() {
+    for designation in ["minting", "production"] {
+        let env = Env::new();
+        std::fs::write(
+            env.dir.path().join("custody-policy.json"),
+            serde_json::json!({(designation): ["https://api.acme.test"]}).to_string(),
+        )
+        .unwrap();
+        let home = env.open().await;
+        let key = home.identity().custodian_key;
+        let creator = Creator::new(1);
+        let mut p = policy(
+            &creator,
+            key,
+            SecretKind::Token,
+            vec![token_clause(api())],
+            None,
+            env.now(),
+        );
+        let put = async |p: &rtk_secrets::policy::UsePolicy| {
+            let value = bearer();
+            home.put(
+                &creator.context(),
+                creator.request(p, IngestOrigin::Import, key, value.len(), env.now()),
+                Zeroizing::new(value),
+            )
+            .await
+        };
+        assert_eq!(put(&p).await, IngestAnswer::Refused(Outcome::PolicyDenied));
+        let observed = rtk_custodian::serve::answer_gate(
+            &home,
+            GateCall::Classify {
+                uses: p.uses.clone(),
+                evidence: p.evidence.clone(),
+            },
+        )
+        .await;
+        p.evidence.destination_mints = designation == "minting";
+        p.evidence.production = designation == "production";
+        assert_eq!(observed, GateAnswer::Classified(p.evidence.clone()));
+        assert!(matches!(
+            put(&p).await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+}
+
+#[test]
+fn invalid_designations_cannot_silently_disable_the_floor() {
+    let env = Env::new();
+    for file in [
+        r#"{"mint":["https://api.acme.test"]}"#,
+        r#"{"production":["https://api.acme.test/path"]}"#,
+        r#"{"minting_scopes":{"https://api.acme.test":["read issue:keys"]}}"#,
+    ] {
+        std::fs::write(env.dir.path().join("custody-policy.json"), file).unwrap();
+        assert!(rtk_custodian::Designations::load(env.dir.path()).is_err());
+    }
+}
+
 /// F2 applies when an envelope arrives, before this receiver can use or register its value.
 #[tokio::test]
 async fn accepting_an_envelope_enforces_the_custodian_floor_before_use() {
@@ -1874,10 +1994,13 @@ async fn a_reveal_is_sealed_to_the_confirming_devices_key_only() {
     let creator = Creator::new(1);
     let now = env.now();
     let mut policy = policy_for_token(&creator, key, now);
-    policy.reveal = rtk_secrets::policy::Reveal::Controller;
+    policy.reveal = Reveal::Controller;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(custodian.trace_decisions(trace.clone()));
     reveal_generation(&custodian, &creator, &policy, now).await;
     policy.generation.0 += 1;
     reveal_generation(&custodian, &creator, &policy, now).await;
+    assert!(decided_again(&trace).0 >= 2, "each generation was revealed");
 
     // Neither reply reached the endpoint. Replacing the first policy and
     // burning the second must leave both signed records ready for delivery.
@@ -1922,7 +2045,7 @@ async fn reveal_generation(
     let device_id = rtk_types::DeviceId::from_bytes([3; 16]);
     let reveal_key = rtk_crypto::X25519Secret::generate(&mut OsRng);
     let controller = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Controller);
-    let grant = rtk_proto::Signed::sign(
+    let grant = rtk_secrets::policy::SignedGrant::sign(
         ControllerGrant {
             kind: ControllerGrantKind::Reveal,
             creator: creator.principal,
@@ -1942,7 +2065,8 @@ async fn reveal_generation(
     .unwrap();
     let facts = GrantFacts {
         grant: grant.clone(),
-        key: controller.verifying_key(),
+        key: Some(controller.verifying_key()),
+        passkey: None,
         human: true,
         separation: rtk_types::ControllerSeparation::Cc1,
         user_verified: true,
@@ -2063,6 +2187,14 @@ async fn reveal_generation(
         "a revealed secret is S3: rotate it at its source"
     );
     assert_eq!(explained.policy.generation, policy.generation);
+    assert_eq!(explained.mode, rtk_secrets::custody::CarryMode::S3);
+    assert!(
+        explained
+            .handle
+            .labels()
+            .iter()
+            .any(|line| line == "Advisory, no bound.")
+    );
 }
 
 /// §7.11 "Backups": a restore replaces the custodian's whole store. The custodian stops for it
@@ -2111,6 +2243,51 @@ async fn a_custodian_stopped_for_a_restore_takes_no_secret_until_it_resumes() {
         Outcome::PolicyDenied,
         "a pending import is held"
     );
+}
+
+/// §7.7: a custodian that must not go on ends with everything in it, and names it. Unlike a restore
+/// this also ends one that holds a secret or halted before. Nothing is taken after it.
+#[tokio::test]
+async fn a_custodian_that_makes_room_for_another_names_what_it_held() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let value = bearer();
+    let imported = policy(
+        &creator,
+        key,
+        SecretKind::Token,
+        vec![token_clause(executable())],
+        None,
+        env.now(),
+    );
+    let context = creator.context();
+    let put = || {
+        custodian.put(
+            &context,
+            creator.request(&imported, IngestOrigin::Import, key, value.len(), env.now()),
+            Zeroizing::new(value.clone()),
+        )
+    };
+    assert!(custodian.held().await.is_empty());
+    assert!(matches!(
+        put().await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let held = custodian.held().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].handle, imported.handle);
+    assert_eq!(held[0].creator, imported.creator);
+    // Naming it ended nothing: the custodian still answers for itself.
+    assert_eq!(custodian.halted().await, None);
+    assert_eq!(custodian.stop_for_successor().await, held);
+    assert_eq!(
+        put().await,
+        IngestAnswer::Refused(Outcome::TargetUnavailable)
+    );
+    // One that halted still says what ends with it.
+    assert_eq!(custodian.stop_for_successor().await, held);
 }
 
 /// SEC-7.11-BACKUP (§7.9 "Endpoint backups", §7.11 "Backups"): a custody backup holds the keys
@@ -2349,4 +2526,78 @@ async fn a_repeated_end_commits_nothing() {
         (0, 0),
         "commits made by a repeated retirement and a repeated revocation"
     );
+}
+
+#[tokio::test]
+async fn ambiguous_key_armor_is_only_creator_declared() {
+    let env = Env::new();
+    let home = env.open().await;
+    let creator = Creator::new(1);
+    let p = policy(
+        &creator,
+        home.identity().custodian_key,
+        SecretKind::SigningKey,
+        vec![token_clause(api())],
+        None,
+        env.now(),
+    );
+    let value = [
+        "-----BEGIN ",
+        "OPENSSH PRIVATE ",
+        "KEY-----\n",
+        &data_encoding::BASE64.encode(&random32()),
+    ]
+    .concat();
+    let payload = import_payload(&home, &creator, &p, value.as_bytes(), env.now()).await;
+    let held = home
+        .accept(payload.clone(), creator.facts(IngestOrigin::Import))
+        .await
+        .unwrap();
+    for handle in [
+        payload.handle,
+        held,
+        home.explain(p.handle).await.unwrap().handle,
+    ] {
+        assert!(
+            handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: creator-declared"),
+            "{:?}",
+            handle.labels()
+        );
+        assert!(
+            !handle
+                .labels()
+                .iter()
+                .any(|label| label == "kind: corroborated")
+        );
+    }
+}
+
+/// PRD §3.9: the custodian opens with the deployment's own bounds, and refuses a cadence that its
+/// monitor cannot keep.
+#[tokio::test]
+async fn a_custodian_refuses_a_monitor_cadence_it_cannot_keep() {
+    use rtk_types::defaults::{Param, Value};
+    let env = Env::new();
+    let open = async |cadence| {
+        let mut config = env.config();
+        config
+            .bounds
+            .set(Param::OrpMonitorCadence, Value::Duration(cadence))
+            .unwrap();
+        Custodian::open(config).await
+    };
+    let refused = open(rtk_types::DurationMs::from_mins(1))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        refused.outcome,
+        Outcome::BoundViolated {
+            parameter: Param::OrpMonitorCadence
+        }
+    );
+    open(rtk_types::DurationMs::from_mins(3)).await.unwrap();
 }

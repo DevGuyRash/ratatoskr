@@ -17,6 +17,26 @@ pub(crate) fn exported(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
     tx.put(EXPORTED, &id.0, &())
 }
 
+/// Copies belong to the ciphertext. A definitive epoch refusal or a reseal
+/// after applying a commit rules out every copy of the old bytes. Preserve
+/// the retry clock and refusal count, including the current backoff.
+pub(crate) fn retire_copies(tx: &Tx<'_>, id: OutboxId) -> Result<()> {
+    tx.delete(EXPORTED, &id.0)?;
+    tx.delete(RENEWED, &id.0)?;
+    tx.delete(EXHAUSTED_AT, &id.0)?;
+    if let Some(mut retry) = tx.get::<Retry>(RETRY, &id.0)? {
+        retry.attempts = 0;
+        retry.manual = false;
+        tx.put(RETRY, &id.0, &retry)?;
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Outbox,
+        "retired copies from an obsolete epoch"
+    );
+    Ok(())
+}
+
 // The broker did not answer an earlier budget of tries, and the entry got a new one.
 const RENEWED: &str = "outbox-earlier-tries";
 
@@ -392,7 +412,10 @@ pub(crate) fn answer(
         Outcome::Overloaded => true,
         // A claim transition is fenced for good. Other sends wait for a leader.
         Outcome::Fenced => matches!(&entry.state, EntryState::Prepared { header, .. }
-                if header.statement.claimed_state_change.is_none()),
+        if matches!(
+            header.statement.claimed_state_change,
+            None | Some(rtk_proto::StateChange::Submit(_) | rtk_proto::StateChange::Subscription(_) | rtk_proto::StateChange::RevokeApproval)
+        )),
         Outcome::Failed
         | Outcome::TimedOut
         | Outcome::JournalUnavailable
@@ -423,10 +446,18 @@ pub(crate) fn settle_answer(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     if outcome == Outcome::EpochStale && !matches!(entry.kind, outbox::EntryKind::Commit(_)) {
         return outbox::mark_stale(ctx, entry);
     }
-    if outcome == Outcome::PolicyInputStale
-        && (outbox::signed_before_change(ctx, &entry)? || outbox::may_hear_of_change(ctx, &entry)?)
-    {
-        return Ok(false);
+    if outcome == Outcome::PolicyInputStale {
+        if outbox::signed_before_change(ctx, &entry)? {
+            return Ok(false);
+        }
+        // What the refusal calls stale can also be the key its files were declared under (§7.9).
+        if matches!(&entry.state, outbox::EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
+        {
+            crate::attachment::stale(ctx.tx, entry.space)?;
+        }
+        if outbox::may_hear_of_change(ctx, &entry)? {
+            return Ok(false);
+        }
     }
     outbox::fail_refused(ctx, entry, outcome)?;
     Ok(true)
@@ -525,10 +556,19 @@ pub(crate) fn redrive(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 }
 
 /// Durable user intent also invalidates an active connection's send de-duplication cache.
-pub(crate) fn take_redrives(ctx: &Ctx<'_>) -> Result<Vec<OutboxId>> {
+pub(crate) fn take_redrives(
+    ctx: &Ctx<'_>,
+    subscribed: Option<&std::collections::BTreeSet<rtk_types::SpaceId>>,
+) -> Result<Vec<OutboxId>> {
     let rows = ctx.tx.scan::<OutboxId>(REDRIVE, &[])?;
     let mut ids = Vec::with_capacity(rows.len());
     for (key, id) in rows {
+        if let Some(spaces) = subscribed
+            && let Some(entry) = crate::outbox::load(ctx.tx, id)?
+            && !spaces.contains(&entry.space)
+        {
+            continue;
+        }
         ctx.tx.delete(REDRIVE, &key)?;
         ids.push(id);
     }

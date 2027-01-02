@@ -100,6 +100,8 @@ pub struct DeviceKeys {
     pub kind: rtk_proto::PrincipalKind,
     pub key: rtk_crypto::VerifyingKey,
     pub controllers: Vec<rtk_proto::KeyMaterial>,
+    /// What its person decided there with too few keys to act at once, and nobody objected to.
+    pub settled: Vec<rtk_identity::SettledReveal>,
 }
 impl DeviceKeys {
     /// Of `device` of `principal`, or nothing where no active key of it is known here.
@@ -110,6 +112,7 @@ impl DeviceKeys {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
         records: &rtk_identity::CustodyRecords,
+        settled: &[rtk_identity::SettledReveal],
     ) -> Result<Option<Self>> {
         let key = crate::receive::verdict(crate::facts::device_key(
             ctx.tx,
@@ -125,12 +128,13 @@ impl DeviceKeys {
             .statement
             .kind;
         Ok(Some(Self::from_journal(
-            kind, key, device, set, active, records,
+            kind, key, device, set, active, records, settled,
         )))
     }
 
     /// The active device key and those controller keys the principal's
-    /// verified journal says it holds apart from agents (§20.1).
+    /// verified journal says it holds apart from agents (§20.1). A device that holds none is told
+    /// nothing of what was `settled`.
     pub fn from_journal(
         kind: rtk_proto::PrincipalKind,
         key: rtk_crypto::VerifyingKey,
@@ -138,8 +142,9 @@ impl DeviceKeys {
         set: &ControllerSet,
         active: &BTreeSet<DeviceId>,
         records: &rtk_identity::CustodyRecords,
+        settled: &[rtk_identity::SettledReveal],
     ) -> Self {
-        let controllers = if records.decides(device, set, active) {
+        let controllers: Vec<_> = if records.decides(device, set, active) {
             rtk_identity::controller_custody(set, device, active, records)
                 .into_iter()
                 .filter(|held| held.basis == CustodyBasis::OwnDevice)
@@ -151,6 +156,11 @@ impl DeviceKeys {
         Self {
             kind,
             key,
+            settled: if controllers.is_empty() {
+                Vec::new()
+            } else {
+                settled.to_vec()
+            },
             controllers,
         }
     }
@@ -158,6 +168,7 @@ impl DeviceKeys {
         named.kind == Some(self.kind)
             && named.key == self.key
             && named.controllers == self.controllers
+            && named.settled == self.settled
     }
 }
 impl IssuedPosture {
@@ -286,6 +297,23 @@ impl MemberPosture {
         })
     }
 
+    /// The public part members need to check a handover or a removal (§4.6).
+    pub fn controller_status(
+        &self,
+        records: &rtk_identity::CustodyRecords,
+    ) -> Result<rtk_identity::ControllerStatus> {
+        let issued = self.issued.as_ref().ok_or(Outcome::NotAdmitted)?;
+        Ok(rtk_identity::ControllerStatus {
+            principal: self.principal,
+            deciding: records
+                .holds_controllers(self.device, &issued.controller_set)
+                .then_some(self.device),
+            set: issued.controller_set.clone(),
+            authority: issued.authority.clone(),
+            at: self.at,
+        })
+    }
+
     /// Say in it, signed apart by the identity authority `authority`, whose key `keys` are (§7.11).
     pub fn name(&mut self, keys: DeviceKeys, authority: &rtk_crypto::SigningKey) -> Result<()> {
         let signed = Signed::sign(self.device_name(keys)?, authority)?;
@@ -310,6 +338,7 @@ impl MemberPosture {
             key: keys.key,
             controllers: keys.controllers,
             custodian: issued.custodian.clone(),
+            settled: keys.settled,
             at: self.at,
             expires: self.expires,
         })
@@ -384,7 +413,7 @@ pub(crate) fn bases_match(posture: &MemberPosture) -> bool {
 /// An authority's declaration does not replace one the org root signed itself that still stands.
 pub(crate) fn may_replace(ctx: &Ctx<'_>, posture: &MemberPosture) -> Result<()> {
     if posture.issued.is_some()
-        && let Some(held) = held(ctx, posture.device)?
+        && let Some(held) = held(ctx.tx, (posture.principal, posture.device))?
         && root_declared(ctx, &held)?
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -422,6 +451,7 @@ fn journaled(entry: &IdentityRecord) -> Option<Signed<MemberPosture>> {
     let IdentityRecord::Posture {
         principal,
         declaration,
+        ..
     } = entry
     else {
         return None;
@@ -457,7 +487,9 @@ pub(crate) fn catch_up(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<()> 
         }
     }
     for (device, (generation, entry)) in latest {
-        if held(ctx, device)?.is_none_or(|held| held.statement.generation < generation) {
+        if held(ctx.tx, (principal, device))?
+            .is_none_or(|held| held.statement.generation < generation)
+        {
             learn(ctx, &entry)?;
         }
     }
@@ -476,7 +508,7 @@ pub(crate) fn has_separate_device(ctx: &Ctx<'_>, principal: PrincipalId) -> Resu
     };
     // What the org declared of a device that was removed since, or did not renew, still counts.
     for entry in &facts.chain {
-        if held(ctx, entry.certificate.statement.device)?.is_some_and(|posture| {
+        if held(ctx.tx, (principal, entry.certificate.statement.device))?.is_some_and(|posture| {
             posture.statement.declaration.controller_separation != ControllerSeparation::Cc3
         }) {
             return Ok(true);
@@ -502,6 +534,10 @@ fn owed(
     let Some(set) = crate::identity_journal::state_of(ctx, principal)?.controller_set else {
         return Ok(Vec::new());
     };
+    let settled = rtk_identity::SettledReveal::among(
+        &crate::identity_journal::applied(ctx, principal, |_| true)?,
+        ctx.now,
+    );
     // What this authority journaled last is what it said last, also where this endpoint could not
     // take it on because it knows the member's journal and not all of its devices.
     let own = principal == ctx.principal()?;
@@ -519,13 +555,13 @@ fn owed(
         .copied()
         .filter(|device| records.latest(*device).is_some())
     {
-        let previous = held(ctx, device)?;
+        let previous = held(ctx.tx, (principal, device))?;
         if let Some(held) = &previous
             && root_declared(ctx, held)?
         {
             continue;
         }
-        let keys = DeviceKeys::of(ctx, principal, device, &set, &active, &records)?;
+        let keys = DeviceKeys::of(ctx, principal, device, &set, &active, &records, &settled)?;
         let Some(mut posture) = MemberPosture::issue(
             principal,
             device,
@@ -543,8 +579,16 @@ fn owed(
         if let Some(keys) = keys {
             posture.name(keys, authority)?;
         }
+        let status = Signed::sign(posture.controller_status(&records)?, authority)?;
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "certified public controller status",
+            principal
+        );
         let signed = Signed::sign(posture, authority)?;
         owed.push(IdentityRecord::Posture {
+            status: Some(Box::new(status)),
             principal,
             declaration: rtk_codec::to_vec(&signed)?,
         });
@@ -561,6 +605,15 @@ impl Endpoint {
     ) -> Result<Vec<IdentityRecord>> {
         let authority = authority.clone();
         self.run(move |ctx| owed(ctx, principal, &authority)).await
+    }
+    /// What the touch of a security key is worth on this device: apart from this principal's agents
+    /// only where the device's own custodian states that none reaches the person's session (§25 B3).
+    pub async fn touch_separation(&self) -> Result<ControllerSeparation> {
+        self.run(|ctx| {
+            let (records, _) = crate::identity_journal::custody(ctx, ctx.principal()?)?;
+            Ok(records.touch_separation(ctx.inner.device))
+        })
+        .await
     }
     /// Whether this principal has, or ever had, a device its agents cannot drive (§20.1).
     pub async fn had_separate_device(&self) -> Result<bool> {
@@ -585,7 +638,7 @@ impl Endpoint {
             let Some(standing) = records.latest(ctx.inner.device) else {
                 return Ok(None);
             };
-            let young = held(ctx, ctx.inner.device)?.is_some_and(|held| {
+            let young = held(ctx.tx, (principal, ctx.inner.device))?.is_some_and(|held| {
                 held.statement.at >= standing.at && stands(held.statement.at, ctx.now)
             });
             if young && custodian_published {

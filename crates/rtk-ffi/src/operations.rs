@@ -116,6 +116,7 @@ pub(crate) enum Request {
     },
     WithdrawPush {},
     PushStatus {},
+    ReceivePushPing {},
     Pair {},
 }
 
@@ -272,8 +273,9 @@ pub(crate) async fn execute(
             Some(MessageStateView::ViewConsumedUnconfirmed) => {
                 return Err(Outcome::ViewConsumedUnconfirmed.into());
             }
+            Some(MessageStateView::OfflineStale) => return Err(Outcome::OfflineStale.into()),
             Some(_) => {
-                // Another device of this person holds it too: the broker counts for all of them.
+                // Another device of this person holds it too, or it has files: the broker counts.
                 if endpoint.view_shared(message).await? {
                     broker
                         .ok_or(Outcome::TargetUnavailable)?
@@ -290,6 +292,22 @@ pub(crate) async fn execute(
         Request::WithdrawPush {} => {
             endpoint.withdraw_push().await?;
             Value::Null
+        }
+        Request::ReceivePushPing {} => {
+            let decision = match broker {
+                Some(client) => {
+                    client
+                        .receive_push_ping(std::time::Duration::from_secs(30))
+                        .await?
+                }
+                None => endpoint.admit_push_ping().await?,
+            };
+            let state = match decision {
+                rtk_sdk::PingDecision::RateLimited => "rate-limited",
+                rtk_sdk::PingDecision::Fetch if broker.is_some() => "fetched",
+                rtk_sdk::PingDecision::Fetch => "connect",
+            };
+            object! { "state" => state }
         }
         Request::PushStatus {} => match endpoint.push_status().await? {
             PushStatus::Absent => object! { "state" => "absent" },
@@ -359,7 +377,7 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
     } else {
         None
     };
-    Ok(object! {
+    let mut value = object! {
         "payload" => payload,
         "shared" => body.shared.map(|shared| rtk_api::dto::SharedFrom {
             original: shared.original,
@@ -376,7 +394,11 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
         "reply_depth" => body.reply_depth,
         "mentions" => body.mentions,
         "refs" => body.refs,
-    })
+    };
+    if body.offline_stale {
+        value["state"] = encoded(MessageStateView::OfflineStale)?;
+    }
+    Ok(value)
 }
 
 fn render_control(control: rtk_proto::ControlPayload) -> Result<Value, SdkError> {

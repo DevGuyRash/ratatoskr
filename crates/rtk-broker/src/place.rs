@@ -19,6 +19,7 @@
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
 //! the same machine; and files written back over the existing ones. Where the journals are kept
 //! elsewhere and went on since, `tenure` finds these out.
+use rtk_env::log::{Step, note};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{File, OpenOptions},
@@ -292,7 +293,7 @@ pub(crate) fn same_directory(one: &Path, other: &Path) -> io::Result<bool> {
 
 pub(crate) fn advice(directory: &Path) -> String {
     format!(
-        "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that permanently blocks authority changes and E2/E3 work.",
+        "Stop the original. For a complete replacement, move the original away and start normally. If anything may be missing, check [state] dir and run rtkd broker --config '{}' --restored once. With local journals that blocks authority changes and E2/E3 work until you accept what may be missing: rtkd broker --config '{0}' --accept-loss.",
         directory.join("broker.toml").display()
     )
 }
@@ -517,11 +518,28 @@ pub(crate) fn personal(
     if (origin.exists() || directory.join("generation").exists())
         && !records.join("primary").exists()
     {
-        tracing::warn!(target:"rtk_service", "missing progress in {}. Cannot check for rollback. {advice}", records.display());
+        note!(
+            Warn,
+            Step::Storage,
+            "the record of this server's progress is missing, so nothing shows whether its state was set back; stop the original, and if anything may be missing start once with --restored",
+            development_detail = records.display().to_string()
+        );
     }
     Ok(Personal {
         records,
         _held: held,
         _identity: identity,
     })
+}
+/// A service manager can restart the server before the previous children have finished
+/// shutting down. Only startup waits for them. A move must still refuse a live server.
+pub async fn hold_for_start(directory: &Path) -> io::Result<Option<Held>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held = hold(directory)?;
+        if held.is_some() || tokio::time::Instant::now() >= deadline {
+            return Ok(held);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

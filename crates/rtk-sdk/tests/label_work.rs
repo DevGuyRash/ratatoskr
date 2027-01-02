@@ -24,7 +24,7 @@ impl tracing::Subscriber for Work {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
         matches!(
             metadata.target(),
-            "rtk_sdk::decode" | "rtk_sdk::egress::verify" | "rtk_sdk::label_inputs"
+            "rtk_sdk::egress::verify" | "rtk_sdk::label_inputs"
         )
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -39,21 +39,6 @@ impl tracing::Subscriber for Work {
             return;
         }
         match event.metadata().target() {
-            "rtk_sdk::decode" => {
-                struct PrincipalDecode;
-                impl tracing::field::Visit for PrincipalDecode {
-                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-                        if field.name() == "record_type"
-                            && value == std::any::type_name::<rtk_sdk::PrincipalFacts>()
-                        {
-                            DECODES.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {
-                    }
-                }
-                event.record(&mut PrincipalDecode);
-            }
             "rtk_sdk::egress::verify" => {
                 VERIFICATIONS.fetch_add(1, Ordering::Relaxed);
             }
@@ -64,9 +49,19 @@ impl tracing::Subscriber for Work {
         }
     }
 }
+fn decoded(record: &'static str) {
+    if COUNTING.load(Ordering::Relaxed)
+        && record == std::any::type_name::<rtk_sdk::PrincipalFacts>()
+    {
+        DECODES.fetch_add(1, Ordering::Relaxed);
+    }
+}
 fn start_counting() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| tracing::subscriber::set_global_default(Work).unwrap());
+    INIT.call_once(|| {
+        rtk_sdk::watch_decodes(decoded);
+        tracing::subscriber::set_global_default(Work).unwrap();
+    });
     DECODES.store(0, Ordering::Relaxed);
     VERIFICATIONS.store(0, Ordering::Relaxed);
     REBUILDS.store(0, Ordering::Relaxed);

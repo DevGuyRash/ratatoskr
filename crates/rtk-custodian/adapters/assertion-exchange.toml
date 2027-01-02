@@ -15,7 +15,7 @@ effect = "E3"
 class = "MRA-1"
 safe_idempotent = false
 output = "attached-signature"
-content = { max = 65536 }
+content = { max = 524288 }
 params = [
  { name = "profile", type = "enum", values = ["gcp", "azure"], fixed = true },
  { name = "token_path", type = "text", max = 1024, charset = "printable", fixed = true },

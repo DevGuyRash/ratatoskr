@@ -117,6 +117,23 @@ where
     assert_eq!(prepared.view.author, member.principal);
     assert_eq!(prepared.view.thread, thread);
     assert_eq!(prepared.view.reply_to, None);
+    let recorded = async || {
+        broker
+            .evidence_entries(space)
+            .await
+            .into_iter()
+            .filter_map(
+                |entry| match rtk_proto::EvidenceEvent::from_body(entry.body()).ok()? {
+                    rtk_proto::EvidenceEvent::Attempt(event) => event.disclosure().cloned(),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        recorded().await.as_slice(),
+        std::slice::from_ref(&prepared.disclosure.intent)
+    );
     let key = [
         space.as_bytes().as_slice(),
         prepared.disclosure.intent.statement.ledger_id.as_bytes(),
@@ -298,6 +315,13 @@ where
             .len(),
         2
     );
+    let entries = recorded().await;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[1].statement.path,
+        rtk_proto::DisclosurePath::GatewayRead
+    );
+    assert_eq!(entries[1].statement.expiry, Some(declaration.expiry));
     member.endpoint.burn_local(message).await.unwrap();
     assert_eq!(
         delegate
@@ -452,6 +476,16 @@ where
             .map_err(|error| error.outcome())
     };
     assert_eq!(read(84).await, Ok(()));
+    broker.withhold_evidence_acks();
+    assert_eq!(read(86).await, Err(Outcome::JournalUnavailable));
+    assert_eq!(
+        delegate
+            .prepare_read(allowed, recipients.clone())
+            .await
+            .map(drop)
+            .map_err(|e| e.outcome()),
+        Err(Outcome::JournalUnavailable)
+    );
     let closed = member.endpoint.close_space(space).await.unwrap();
     client.wait_accepted(closed, WAIT).await.unwrap();
     common::eventually(&member.endpoint, || async {

@@ -11,6 +11,9 @@ pub struct Error {
     pub reason: &'static str,
 }
 
+/// The reason of every failure of the key store itself.
+pub(crate) const KEY_STORE: &str = "custodian key store";
+
 impl Error {
     /// A typed failure.
     pub const fn new(outcome: Outcome, reason: &'static str) -> Self {
@@ -73,7 +76,7 @@ impl From<rtk_crypto::PoolError> for Error {
 
 impl From<rtk_crypto::KeyStoreError> for Error {
     fn from(e: rtk_crypto::KeyStoreError) -> Self {
-        Self::new(e.outcome(), "custodian key store")
+        Self::new(e.outcome(), KEY_STORE)
     }
 }
 

@@ -107,6 +107,27 @@ impl Endpoint {
         .await
     }
 
+    /// The provisioned origin serves an appointed sequencer. A home or
+    /// partner signature at this address cannot speak for the replacement.
+    pub async fn record_successor_operator(
+        &self,
+        space: SpaceId,
+        signed: rtk_kt::SignedOperatorStatement,
+        origin: String,
+    ) -> Result<()> {
+        let origin = rtk_net::Origin::parse(&origin)
+            .map_err(|_| crate::SdkError::from(Outcome::Malformed))?;
+        let origin = origin.as_str().to_owned();
+        self.run_changed(move |ctx| {
+            let key = crate::succession::current(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
+            signed.verify(&key)?;
+            save(ctx, Some(space), key, signed, None, None)?;
+            ctx.tx
+                .put("label-successor-origin", space.as_bytes(), &(key, origin))
+        })
+        .await
+    }
+
     pub async fn record_operator_statement(
         &self,
         space: SpaceId,
@@ -136,6 +157,11 @@ pub(crate) struct Route {
     home_reference: String,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
+    appointed: bool,
+    dedicated: bool,
+    origin: Option<String>,
+    /// What the server that members appointed to a partner's space said of itself.
+    shown: Vec<rtk_broker::wire::Forwarder>,
     forwarders: Vec<rtk_broker::wire::Forwarder>,
 }
 
@@ -162,7 +188,7 @@ impl Route {
                 .get::<BTreeSet<rtk_types::DeviceId>>("label-current-devices", space.as_bytes())?
             {
                 for device in devices {
-                    people.extend(crate::facts::principal_of(ctx.tx, device)?);
+                    people.extend(crate::facts::principal_at(ctx.tx, device)?);
                 }
             }
             let mut orgs = BTreeSet::new();
@@ -172,21 +198,35 @@ impl Route {
                 }
             }
             if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
-                // A replacement key does not inherit the old space.
+                // A replacement key does not inherit the old space. Where members appointed one,
+                // the listed server is the lost one. The appointed one shows its own statement.
                 orgs.remove(&partner.org);
-                if crate::sequencer::listed(ctx.tx, &partner)? {
+                if crate::sequencer::lists(ctx.tx, &partner)? {
                     orgs.insert(partner.org);
                 }
             }
             for org in orgs {
                 if let Some(connection) = crate::partner::find(ctx.tx, org)? {
-                    let key = connection.broker.broker;
+                    let key = crate::server_keys::newest(ctx.tx, connection.broker.broker)?;
                     if key != home && !others.iter().any(|(known, _)| *known == key) {
                         others.push((key, connection.broker.origin()));
                     }
                 }
             }
         }
+        let pair = crate::pair_service::original(ctx.tx, space)?;
+        let dedicated = pair.is_some();
+        let appointed = sequencer != home
+            && pair != Some(sequencer)
+            && crate::succession::session_key(ctx.tx, space)? == Some(sequencer);
+        let origin = if appointed || dedicated {
+            ctx.tx
+                .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?
+                .filter(|(key, _)| *key == sequencer)
+                .map(|(_, origin)| origin)
+        } else {
+            None
+        };
         let home_reference = match ctx.tx.get::<String>(HOME_ORIGIN, &home.to_bytes())? {
             Some(origin) => format!("{origin}/v1/operator-statement"),
             None => ctx
@@ -197,16 +237,38 @@ impl Route {
                 )?
                 .map_or_else(|| "/v1/operator-statement".to_owned(), |o| o.reference),
         };
+        let mut forwarders = ctx
+            .tx
+            .get::<rtk_broker::wire::Forwarders>(FORWARDERS, space.as_bytes())?
+            .unwrap_or_default()
+            .operators;
+        let mut shown = Vec::new();
+        for operator in &mut forwarders {
+            let key = crate::server_keys::newest(ctx.tx, operator.key)?;
+            if key == sequencer {
+                operator.key = key;
+            }
+        }
+        if let Some(partner) = crate::sequencer::partner(ctx.tx, space)?
+            && !crate::sequencer::lists(ctx.tx, &partner)?
+        {
+            shown = forwarders
+                .extract_if(.., |operator| operator.key == sequencer)
+                .collect();
+        } else {
+            // Its statement came over its own address, or from the installed list.
+            forwarders.retain(|operator| operator.key != sequencer);
+        }
         Ok(Self {
             home,
             home_reference,
             sequencer,
             others,
-            forwarders: ctx
-                .tx
-                .get::<rtk_broker::wire::Forwarders>(FORWARDERS, space.as_bytes())?
-                .unwrap_or_default()
-                .operators,
+            appointed,
+            dedicated,
+            origin,
+            shown,
+            forwarders,
         })
     }
 
@@ -262,7 +324,7 @@ impl Route {
             effects.statements.append(&mut observed.statements);
             merge(&mut effects, observed);
         }
-        for forwarder in &self.forwarders {
+        for forwarder in self.shown.iter().chain(&self.forwarders) {
             let mut observed = describe(
                 &forwarder.statement.statement,
                 forwarder.key,
@@ -277,22 +339,54 @@ impl Route {
 
     pub(crate) fn disclosure(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.home != self.sequencer || !self.others.is_empty() || !self.forwarders.is_empty() {
-            lines.push(exposure(
-                self.home != self.sequencer,
-                BrokerId::from_key(&self.sequencer),
+        let id = BrokerId::from_key(&self.sequencer);
+        let home = BrokerId::from_key(&self.home);
+        let origin = self.origin.as_deref().unwrap_or("");
+        let shared = !self.others.is_empty() || !self.forwarders.is_empty();
+        // The lines on a server of the space's own don't say what the partners' servers see.
+        if shared && (self.dedicated || self.appointed) {
+            lines.push(format!(
+                "You share this space with another organization. {PARTNER_EXPOSURE} {GUEST_ROUTE}"
             ));
         }
-        let role = if self.home == self.sequencer {
-            "Your home broker and sequencer"
+        if self.dedicated {
+            let role = if self.appointed {
+                "Member-appointed replacement"
+            } else {
+                "Dedicated pair server"
+            };
+            lines.push(format!(
+                "{role} {id:?} sees membership, who writes and when, and sealed control headers. Operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} continues to serve other spaces. Operator statement {}",
+                self.home_reference
+            ));
+        } else if self.appointed {
+            // The provisioned address now serves the successor's statement.
+            lines.push(format!(
+                "The members appointed a replacement in your organization. It runs this space as sequencer {id:?}. It sees membership, who writes and when, and sealed control headers."
+            ));
+            lines.push(format!(
+                "Appointed sequencer {id:?} — operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} is retired from this space."
+            ));
         } else {
-            "Your home broker"
-        };
-        lines.push(format!(
-            "{role} {:?} — operator statement {}",
-            BrokerId::from_key(&self.home),
-            self.home_reference
-        ));
+            if self.home != self.sequencer || shared {
+                lines.push(exposure(self.home != self.sequencer, id));
+            }
+            let role = if self.home == self.sequencer {
+                "Your home broker and sequencer"
+            } else {
+                "Your home broker"
+            };
+            lines.push(format!(
+                "{role} {home:?} — operator statement {}",
+                self.home_reference
+            ));
+        }
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {
                 "Sequencer"
@@ -306,14 +400,30 @@ impl Route {
         }
         // The peer TLS name need not be a public HTTPS origin. Link the
         // signed public bytes directly, without making a member contact it.
-        for relay in &self.forwarders {
+        let appointed = self
+            .shown
+            .iter()
+            .map(|relay| ("Sequencer that the members appointed", relay));
+        let seen = self
+            .forwarders
+            .iter()
+            .map(|relay| ("Observed forwarding broker", relay));
+        for (role, relay) in appointed.chain(seen) {
             if let Ok(bytes) = rtk_codec::to_vec(&relay.statement) {
-                lines.push(format!("Observed forwarding broker {:?} ({:?}) — signed operator statement data:application/vnd.ratatoskr.operator-statement;base64,{}",
+                lines.push(format!("{role} {:?} ({:?}) — signed operator statement data:application/vnd.ratatoskr.operator-statement;base64,{}",
                     BrokerId::from_key(&relay.key), relay.statement.statement.operator, data_encoding::BASE64.encode(&bytes)));
             }
         }
         lines
     }
+}
+
+/// Whether the server that runs `space` signed a statement of what it runs that is held here.
+pub(crate) fn sequencer_stated(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    Ok(observations(ctx, space)?
+        .iter()
+        .any(|statement| statement.verify(&sequencer).is_ok()))
 }
 
 pub(crate) fn observations(
@@ -347,7 +457,7 @@ pub(crate) fn observations(
 }
 
 /// Information visible during guest ticket redemption (§13.8, §18.7).
-pub const GUEST_ROUTE: &str = "For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext.";
+pub const GUEST_ROUTE: &str = "For a partner link, the issuing server sees your network address and ticket redemption. Your home server sees the destination and your identity. The ticket is sealed to the issuing server.";
 
 /// What the operators and the people they invite are told before
 /// sharing a space (§18.7), also shown on the space label.
@@ -490,7 +600,7 @@ fn describe(
     use rtk_kt::OperatorRole;
     let effects = rtk_labels::labels::OperatorStatementEffects {
         statements: vec![format!(
-            "{:?} {} operator statement {} ({})",
+            "{:?} {} operator statement {} ({}). Media forwarder declared: {}. Call metadata retention: {:?}",
             BrokerId::from_key(&signer),
             statement.operator,
             statement
@@ -498,7 +608,9 @@ fn describe(
                 .iter()
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>(),
-            if logged { "logged" } else { "unlogged" }
+            if logged { "logged" } else { "unlogged" },
+            statement.roles.contains(&OperatorRole::MediaForwarder),
+            statement.call_metadata_retention,
         )],
         declares_release_signer: statement.roles.contains(&OperatorRole::ReleaseSigner),
         declares_enrollment_service: statement.roles.contains(&OperatorRole::EnrollmentService),
@@ -515,6 +627,7 @@ fn describe(
             })
             .map(str::to_owned)
             .collect(),
+        held: false,
     };
     for party in std::iter::once(&statement.operator)
         .chain(std::iter::once(&statement.independence.controlling_entity))
@@ -585,7 +698,7 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             "broker-storage-v2",
             &home.to_bytes(),
         )?;
-    let mut facts = Vec::new();
+    let mut facts = vec![rtk_broker::blob::FILE_DISCLOSURE.to_owned()];
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
     } else {

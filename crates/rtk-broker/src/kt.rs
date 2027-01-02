@@ -247,6 +247,13 @@ impl KtLog {
         }
     }
 
+    pub(crate) fn link_signer(
+        &self,
+        certificate: &rtk_proto::DeviceCertificate,
+    ) -> BrokerResult<Option<rtk_crypto::VerifyingKey>> {
+        self.with(|log| Ok(log.link_signer(certificate)))
+    }
+
     pub(crate) fn device_history(
         &self,
         principal: PrincipalId,
@@ -326,12 +333,13 @@ impl KtLog {
     pub const CLUSTER_SCOPE: Scope = Scope::Org(OrgId::from_bytes(*b"ratatoskr.kt.v01"));
 }
 
-/// A standalone log keeps its original scope.
+/// A standalone log keeps its original scope. So does an appointed cluster's: the reserved one may
+/// hold the log of the cluster that it took the stores over from.
 pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
-    if keys.cluster {
+    if keys.cluster && !keys.is_shared() {
         return Ok(KtLog::CLUSTER_SCOPE);
     }
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.transparency_key())?;
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.original_log())?;
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(Scope::Org(OrgId::from_bytes(id)))
@@ -589,14 +597,20 @@ where
     Ok(())
 }
 
+pub(crate) fn last_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("kt-latest", &[])
+}
+
 /// Bring the log and its journal together before the broker serves anything. Returns whether
-/// the log is whole; while it is not, no part of it is served, and the periodic journal work
-/// tries again.
+/// the log is whole. Retry independently of the witness and audit work.
 ///
 /// A log older than this rule holds publications its journal lacks, which are journaled now. A
 /// restored broker does not do that: there the difference is a publication the journal lost, or
 /// one it never had, and nothing tells which.
-pub(crate) async fn recover<P, J>(shared: &Arc<Shared<P, J>>) -> bool
+pub(crate) async fn recover<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    fenced: Option<rtk_proto::JournalHead>,
+) -> bool
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -608,10 +622,39 @@ where
         let scope = scope(&shared.keys)?;
         let lock = shared.scope_lock(scope);
         let _serial = lock.lock().await;
-        let journaled = shared.journals.authority.head(scope).await?.position;
+        let head = match fenced {
+            Some(head) if head.scope == scope => head,
+            _ => shared.journals.authority.head(scope).await?,
+        };
+        let journaled = head.position;
         let held = shared.kt.head().size;
         // A record names the log's root before it, so comparing the last position that both hold
         // compares them all.
+        // The journal was replayed and inspected before taking the fence.
+        // A local publication is evidence only at the exact hash now fenced.
+        // This also repairs a crash between applying it and updating kt.db.
+        let latest = if journaled > 0 && held.saturating_add(1) >= journaled {
+            shared
+                .journals
+                .primary
+                .state(rtk_store::JournalKind::Authority, scope, last_key())
+                .await?
+                .map(|bytes| decode::<JournalEntry>(&bytes))
+                .transpose()?
+                .filter(|entry| {
+                    entry.scope() == scope
+                        && entry.position() == journaled
+                        && entry.hash() == head.hash
+                })
+        } else {
+            None
+        };
+        if let Some(entry) = &latest
+            && held < journaled
+        {
+            append(shared, KtRecord::open(&shared.keys, entry)?, entry.head()).await?;
+        }
+        let held = shared.kt.head().size;
         let common = journaled.min(held);
         let kt = shared.kt.clone();
         let updates = run_compute(shared, move || {
@@ -620,13 +663,16 @@ where
         .await?;
         let mut updates = (common.max(1)..).zip(updates).peekable();
         if common > 0 {
-            let entry = shared
-                .journals
-                .authority
-                .read_from(scope, common, 1)
-                .await?
-                .pop()
-                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+            let entry = match latest {
+                Some(entry) => entry,
+                None => shared
+                    .journals
+                    .authority
+                    .read_from(scope, common, 1)
+                    .await?
+                    .pop()
+                    .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?,
+            };
             let record = KtRecord::open(&shared.keys, &entry)?;
             let (_, held) = updates
                 .next()
@@ -648,8 +694,15 @@ where
             let record = KtRecord::seal(&shared.keys, scope, position, before, update)?;
             shared.kt.remember(journal(shared, scope, &record).await?);
         }
-        shared.kt.behind.store(true, Ordering::Release);
-        catch_up(shared, scope).await?;
+        if held != journaled {
+            shared.kt.behind.store(true, Ordering::Release);
+            catch_up(shared, scope).await?;
+            if shared.kt.head().size < journaled {
+                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            }
+        } else {
+            shared.kt.behind.store(false, Ordering::Release);
+        }
         Ok(!shared.kt.restored
             || shared.journals.authority.qualification() != Qualification::LocalOnly)
     }
@@ -736,11 +789,23 @@ where
     let org = authority.org;
     let trust = crate::org_root::trust(shared, org).await?;
     let (root, authorities) = trust.current()?;
-    if !authorities.contains(&authority)
-        || authority.verify(root, shared.now()).is_err()
+    // A stored device-code result names the issuing key under the approval
+    // root. Only a still-pinned, recertified key can publish it now (§4.2).
+    let current = root.certified(&authority);
+    if !authorities.contains(current)
+        || current.verify(root, shared.now()).is_err()
         || shared.journals.mode() != crate::ServingMode::Serving
     {
         return Err(refused());
+    }
+    if current != &authority {
+        use rtk_env::log::{Step, note};
+        note!(
+            Info,
+            Step::Broker,
+            "enrollment issuer was recertified by the current root",
+            org
+        );
     }
     crate::identity::announce(shared, &entry, recoveries).await?;
     // An entry the authority changed since follows the one held; none held requires absence.

@@ -3,6 +3,10 @@ use crate::error::PolicyError;
 use rtk_types::{ControllerSeparation, EnforcementClass};
 use serde::{Deserialize, Serialize};
 
+/// Assurance for the deriving member's handling of another author's content (§12.7).
+pub const DERIVATIVE_ENFORCEMENT: &str =
+    "deriving endpoint: enforced on mediated paths at X1/X2, advisory at X0";
+
 /// One normative row from the §12.7 enforcement map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnforcementMapRow {
@@ -227,7 +231,7 @@ const MAP: [EnforcementMapRow; 35] = [
         rule: "sealed-space content moderation",
         where_enforced: "member reports",
         needs_plaintext: true,
-        label: "accountability only",
+        label: SEALED_MODERATION,
         assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
@@ -283,7 +287,7 @@ const MAP: [EnforcementMapRow; 35] = [
         rule: "consent over derivatives",
         where_enforced: "deriving endpoint and bridge",
         needs_plaintext: true,
-        label: "enforced at X1/X2; advisory at X0",
+        label: DERIVATIVE_ENFORCEMENT,
         assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
@@ -438,3 +442,6 @@ impl EnforcementReport {
         }
     }
 }
+
+/// Member reporting in a sealed space (§12.7, row 24).
+pub const SEALED_MODERATION: &str = "accountability only";

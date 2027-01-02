@@ -9,6 +9,7 @@ use rtk_adapters::briefing::{
     SecretHandleInfo, Trust,
 };
 use rtk_api::dto::TrustFloorView;
+use rtk_env::log::{Step, note};
 use rtk_policy::Constraint;
 use rtk_sdk::{InboxEntry, WokenMessage};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, SpaceId};
@@ -27,7 +28,7 @@ pub(crate) async fn assemble(
     occasion: Occasion,
     wakes: &[WokenMessage],
     limit: usize,
-) -> Result<Rendered> {
+) -> Result<(Rendered, Vec<rtk_types::MessageRef>)> {
     let endpoint = runtime.endpoint();
     let mut messages = Vec::new();
     for wake in wakes {
@@ -96,6 +97,7 @@ pub(crate) async fn assemble(
     };
     let mut constraints: BTreeMap<Constraint, Own> = BTreeMap::new();
     let mut open_requests = Vec::new();
+    let mut references = Vec::new();
     let requests = endpoint
         .open_request_page(MAX_ITEMS)
         .await
@@ -114,6 +116,7 @@ pub(crate) async fn assemble(
                 continue;
             }
         };
+        references.push(request.message);
         for constraint in inherited.as_set() {
             constraints.entry(constraint.clone()).or_insert_with(|| {
                 Own::new("with request ")
@@ -155,16 +158,32 @@ pub(crate) async fn assemble(
     let notices = endpoint.briefing_notices().await.map_err(domain)?;
     let more_notices = notices.len().saturating_sub(MAX_ITEMS);
     for (space, notice) in notices.into_iter().take(MAX_ITEMS) {
-        let own = Own::new("from ")
-            .fact(&notice.author)
-            .say(" in ")
-            .fact(&space);
+        let own = Own::new(if notice.safety {
+            "safety notice from "
+        } else {
+            "from "
+        })
+        .fact(&notice.author)
+        .say(" in ")
+        .fact(&space);
         let own = transparent
             .name(space, own)
             .await?
             .say(", in force for ")
             .fact(&notice.expiry.saturating_since(now));
         active_notices.push(Item::new(own).quote(format!("{}: {}", notice.scope, notice.text)));
+    }
+    for space in endpoint.briefed_spaces().await.map_err(domain)? {
+        let left_out = endpoint.notices_left_out(space).await.map_err(domain)?;
+        if left_out > 0 {
+            let own = Own::new("in ").fact(&space);
+            let own = transparent
+                .name(space, own)
+                .await?
+                .say(", notices in force from before this device came that it was not given: ")
+                .fact(&u64::from(left_out));
+            active_notices.push(Item::new(own));
+        }
     }
     let mut followed_registers = Vec::new();
     let (registers, more_registers) = endpoint
@@ -185,7 +204,7 @@ pub(crate) async fn assemble(
         )));
     }
     let (secret_handles, more_handles) = secret_handles(context, runtime, state_dir).await;
-    Ok(Briefing {
+    let rendered = Briefing {
         agent: runtime.principal(),
         occasion,
         unread_messages: messages,
@@ -208,11 +227,17 @@ pub(crate) async fn assemble(
         more_registers,
         more_handles,
         requests.omitted_constraints,
-    ))
+    );
+    Ok((rendered, references))
 }
 
 fn unreadable(error: &Error) {
-    tracing::warn!(outcome = %error.outcome(), "a message could not be read for a briefing");
+    note!(
+        Warn,
+        Step::Agent,
+        "a message could not be read for a briefing and is left out",
+        outcome = error.outcome()
+    );
 }
 
 /// A constraint that arrived with `source`. The ones with words of their own are quoted: whoever
@@ -226,6 +251,11 @@ fn constraint_item(constraint: Constraint, source: Own) -> Item {
         }
         Constraint::Operation(name) => Item::new(own.say("only this operation:")).quote(name),
         Constraint::Target(principal) => Item::new(own.say("act only on ").fact(&principal)),
+        Constraint::WakeTargets(_)
+        | Constraint::WakeBudget(_)
+        | Constraint::WakeBudgetOver { .. } => {
+            Item::new(own.say("role wake restriction outside a role, operation refused"))
+        }
         Constraint::WakeCeiling(level) => Item::new(own.say("wake at most ").fact(&level)),
         Constraint::RateLimit { maximum, window } => Item::new(
             own.say("at most ")
@@ -380,6 +410,7 @@ pub(super) async fn content(
             .chain(secret)
             .chain(content)
             .chain(attachments)
+            .chain(view.links)
             .chain(reply)
             .chain(superseded)
             .collect::<Vec<_>>()
@@ -421,7 +452,13 @@ async fn secret_handles(
         // A custodian that is down withholds no message from the agent.
         Ok(_) => return (Vec::new(), 0),
         Err(error) => {
-            tracing::warn!(outcome = %error.outcome(), "secret handles are missing from a briefing");
+            note!(
+                Warn,
+                Step::Custodian,
+                "secret handles are missing from a briefing",
+                principal = runtime.principal(),
+                outcome = error.outcome()
+            );
             return (Vec::new(), 0);
         }
     };

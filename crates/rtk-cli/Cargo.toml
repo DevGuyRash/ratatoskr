@@ -30,7 +30,7 @@ rtk-policy.workspace = true
 rtk-proto.workspace = true
 rtk-sdk.workspace = true
 rtk-types.workspace = true
-rtkd-core.workspace = true
+rtkd-core = { workspace = true, features = ["postgres"] }
 clap.workspace = true
 bytes.workspace = true
 http.workspace = true
@@ -48,6 +48,7 @@ zeroize.workspace = true
 qrcodegen.workspace = true
 
 [features]
+test-clock = ["rtk-env/test-clock"]
 dev-logs = ["rtk-env/dev-logs"]
 default = ["rehearse", "ohttp"]
 ohttp = ["rtk-sdk/ohttp"]
@@ -64,6 +65,9 @@ workspace = true
 age.workspace = true
 rtk-testkit.workspace = true
 tokio-rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["signal"] }

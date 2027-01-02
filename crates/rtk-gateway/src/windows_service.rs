@@ -32,8 +32,9 @@ const LIMIT: usize = 64 * 1024 * 1024;
 fn denied(_: impl std::fmt::Display) -> Error {
     Outcome::PolicyDenied.into()
 }
-fn account() -> Result<u32> {
+fn account(root: &Path) -> Result<u32> {
     let (sid, _) = ipc::account_named(r"NT SERVICE\rtk-gateway").map_err(denied)?;
+    ipc::contained(&sid, "rtk-gateway", root);
     ipc::account_id(&sid).map_err(denied)
 }
 
@@ -178,7 +179,7 @@ async fn handle(root: &Path, mut pipe: ipc::LocalStream) -> Result<()> {
 }
 
 pub async fn run(root: &Path) -> Result<()> {
-    if account()? != ipc::current_user_id() {
+    if !private_fs::in_container() || account(root)? != ipc::current_user_id() {
         return Err(Outcome::PolicyDenied.into());
     }
     private_fs::check_directory(root).map_err(denied)?;
@@ -201,7 +202,7 @@ pub async fn run(root: &Path) -> Result<()> {
 }
 
 pub async fn admin(root: &Path, args: &[&str]) -> Result<()> {
-    let uid = account()?;
+    let uid = account(root)?;
     let mut pipe = ipc::connect_stream(root.join(PIPE)).await.map_err(denied)?;
     if ipc::peer_credentials(&pipe).map_err(denied)?.uid != uid {
         return Err(Outcome::PolicyDenied.into());

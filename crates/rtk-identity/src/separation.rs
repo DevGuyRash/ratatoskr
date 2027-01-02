@@ -48,6 +48,9 @@ pub const NAMED_DEVICE: StatementClass = StatementClass::new(
     KeyClass::IdentityAuthority,
 );
 
+/// A custodian's statement that no agent reaches the session of the person it works for.
+pub const AGENTS_APART: StatementClass =
+    StatementClass::new("ratatoskr.custodian.agents-apart", KeyClass::Device);
 /// A device's statement of its custodian and the conformance that earns its class.
 pub const DEVICE_CUSTODIAN: StatementClass =
     StatementClass::new("ratatoskr.identity.device-custodian", KeyClass::Device);
@@ -283,11 +286,86 @@ pub struct DeviceCustodian {
     pub earlier: Vec<rtk_crypto::X25519Public>,
     /// The conformance statement's digest.
     pub conformance: [u8; 32],
+    /// The custodian's word that no agent reaches the person's session there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apart: Option<Signed<AgentsApart>>,
+}
+
+/// What an installed custodian states of the installation it belongs to, from the receipt only an
+/// administrator can write: the service takes no agent's call from the account of the person who
+/// decides, so what that person is shown there is theirs (§12.9 CC-2, §25 B3). The custodian runs
+/// under an account of its own, which no agent can drive; the device, which agents may use, cannot
+/// say this of itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsApart {
+    /// The custodian that states it, whose certificate names the device.
+    pub custodian: rtk_crypto::X25519Public,
+}
+
+impl Statement for AgentsApart {
+    fn statement_class(&self) -> StatementClass {
+        AGENTS_APART
+    }
+}
+
+impl DeviceCustodian {
+    /// Whether the custodian itself states that no agent reaches the person's session.
+    fn agents_apart(&self) -> bool {
+        let certificate = &self.certificate.statement;
+        self.apart.as_ref().is_some_and(|apart| {
+            certificate.custodian_class != rtk_types::CustodianClass::Sc3
+                && apart
+                    .verify(&self.statement_key)
+                    .is_ok_and(|said| said.custodian == certificate.custodian_key)
+        })
+    }
 }
 
 impl Statement for DeviceCustodian {
     fn statement_class(&self) -> StatementClass {
         DEVICE_CUSTODIAN
+    }
+}
+
+/// A reveal that fewer controller keys signed than reveal at once, and to which nobody objected within
+/// the window (§12.9), as the identity authority says it for a custodian that reads no journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledReveal {
+    /// The digest the confirming device signed for it, which names the policy, the device and the key
+    /// the value is sealed to.
+    pub decision: [u8; 32],
+    /// When its window ended.
+    pub at: Timestamp,
+}
+
+impl SettledReveal {
+    /// The most that are named at once.
+    pub const MAX: usize = 16;
+    /// How long after the window's end it is named. The broker dates an objection before it hands it
+    /// over, so one that came at the last moment is here by then.
+    const MARGIN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+
+    /// Those that `statements`, a journal read to its end at `now`, leave to be carried out.
+    pub fn among(statements: &[crate::StatementRecord], now: Timestamp) -> Vec<Self> {
+        let mut settled: Vec<_> = statements
+            .iter()
+            .filter_map(|record| {
+                let rtk_proto::ControllerStatementBody::RevealAllow { decision, .. } =
+                    record.statement.statement.body
+                else {
+                    return None;
+                };
+                let crate::StatementState::Applied { at } = record.state else {
+                    return None;
+                };
+                let lapses = at.saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME);
+                (at.saturating_add(Self::MARGIN) <= now && now < lapses)
+                    .then_some(Self { decision, at })
+            })
+            .collect();
+        // The newest are kept.
+        settled.drain(..settled.len().saturating_sub(Self::MAX));
+        settled
     }
 }
 
@@ -314,6 +392,9 @@ pub struct NamedDevice {
     pub controllers: Vec<KeyMaterial>,
     /// The device's own certificate of its custodian.
     pub custodian: Option<Signed<rtk_proto::CustodianKeyCertificate>>,
+    /// The reveals nobody objected to in time. Only a device that decides is told them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<SettledReveal>,
     /// When it was said.
     pub at: Timestamp,
     /// Until when it counts.
@@ -350,6 +431,7 @@ impl NamedDevice {
             return Err(IdentityError::PolicyInputStale);
         }
         if named.controllers.len() > MAX_KEYS
+            || named.settled.len() > SettledReveal::MAX
             || named.expires > named.at.saturating_add(Self::LIFETIME)
         {
             return Err(IdentityError::PolicyDenied);
@@ -366,13 +448,57 @@ impl NamedDevice {
     }
 }
 
+/// §4.5–4.6. A portable statement of the settled set and, only where
+/// applicable, the device whose removal requires a separate decision.
+/// No machine marks, agent paths, custodian or reveal history travel with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerStatus {
+    pub principal: PrincipalId,
+    pub set: ControllerSet,
+    pub deciding: Option<DeviceId>,
+    pub authority: IdentityAuthorityKeyCertificate,
+    pub at: Timestamp,
+}
+
+impl Statement for ControllerStatus {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.identity.controller-status",
+            KeyClass::IdentityAuthority,
+        )
+    }
+}
+
+impl ControllerStatus {
+    pub fn verify<'a>(
+        signed: &'a Signed<Self>,
+        owner: PrincipalId,
+        root: &crate::OrgRoot,
+        at: Timestamp,
+    ) -> Result<&'a Self, IdentityError> {
+        let status = &signed.statement;
+        if status.principal != owner
+            || status.authority.org != root.org()
+            || status.at.is_ahead_of(at)
+        {
+            return Err(IdentityError::PolicyDenied);
+        }
+        root.vouched(&status.authority, at)?;
+        signed
+            .verify(&status.authority.key)
+            .map_err(|_| IdentityError::SignatureInvalid)
+    }
+}
+
 /// Everything a principal's journal says about where its controller keys are, verified.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CustodyRecords {
     /// The standings of each device, oldest first.
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
     /// The devices that served no agent when they said so, on a machine where none was known.
-    apart: BTreeSet<DeviceId>,
+    apart: BTreeMap<DeviceId, HostMark>,
+    /// The devices whose custodian has stated that no agent reaches the person's session there.
+    were_apart: std::collections::BTreeSet<DeviceId>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -391,7 +517,7 @@ impl CustodyRecords {
                 .filter(|earlier| earlier.serves_agents)
                 .all(|agents| standing.host.same_machine(&agents.host) != Some(true));
         if apart {
-            self.apart.insert(standing.device);
+            self.apart.insert(standing.device, standing.host);
         }
         self.standings
             .entry(standing.device)
@@ -432,10 +558,10 @@ impl CustodyRecords {
     }
 
     /// Whether `device` is the one its person was given the controllers on: apart from the agents
-    /// when it said so, never one that served them, and holding a key of `set`. Unlike
-    /// [`Self::decides`] this does not end when another device claims the same machine.
+    /// when it said so, never one that served them, and holding a key of `set`.
+    /// Removal still needs confirmation even when the key is no longer separate.
     pub fn holds_controllers(&self, device: DeviceId, set: &ControllerSet) -> bool {
-        self.apart.contains(&device)
+        self.apart.contains_key(&device)
             && self
                 .standings
                 .get(&device)
@@ -443,6 +569,39 @@ impl CustodyRecords {
             && self
                 .latest(device)
                 .is_some_and(|said| set.keys().iter().any(|key| said.holds(key)))
+    }
+
+    /// Whether the custodian of `device` states that no agent there reaches the person's session.
+    pub fn agents_apart(&self, device: DeviceId) -> bool {
+        self.custodians
+            .get(&device)
+            .is_some_and(DeviceCustodian::agents_apart)
+    }
+
+    /// Take on the custodian that `device` states, in the order of the journal.
+    pub(crate) fn state_custodian(&mut self, device: DeviceId, stated: DeviceCustodian) {
+        if stated.agents_apart() {
+            self.were_apart.insert(device);
+        }
+        self.custodians.insert(device, stated);
+    }
+
+    /// Whether the custodian of `device` has ever stated that no agent there reaches the person's
+    /// session. For what was sequenced already: whoever reads it later, after the custodian took
+    /// that back, has to judge it as the others did.
+    pub fn were_agents_apart(&self, device: DeviceId) -> bool {
+        self.were_apart.contains(&device)
+    }
+
+    /// What a decision on `device` is worth that a person confirmed by touching a security key
+    /// ([`crate::verify_presence`]). The touch shows that somebody was there, not what they read
+    /// (§25 B3), so it is a separate confirmation only where no agent could have changed that.
+    pub fn touch_separation(&self, device: DeviceId) -> ControllerSeparation {
+        if self.agents_apart(device) {
+            ControllerSeparation::Cc2
+        } else {
+            ControllerSeparation::Cc3
+        }
     }
 
     /// The standing in force for `device`.
@@ -456,9 +615,10 @@ const LINKED_BY: &str = "This is that installation's own word: a daemon that run
 
 /// What a person reads before they remove `device` of their principal `owner` (§4.6). The broker
 /// that records the removal knows by these words that exactly this was confirmed.
-pub fn render_device_removal(owner: PrincipalId, device: DeviceId) -> String {
+pub fn render_device_removal(owner: PrincipalId, device: DeviceId, expiry: Timestamp) -> String {
     format!(
-        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code.\n"
+        "Remove device {device} of principal {owner}. It leaves every space the principal belongs to and cannot come back; only a new link admits it again. If it is the device you decide on, nothing can be decided for this principal afterwards except through its recovery code. This confirmation expires at {}.\n",
+        expiry.rfc3339()
     )
 }
 
@@ -471,8 +631,12 @@ pub enum CustodyBasis {
     /// `device` states that it holds the key and serves no agent; the machines could not be
     /// compared.
     StatedByDevice { device: DeviceId },
-    /// The key's own kind needs a person at its authenticator for every signature.
+    /// The key's own kind needs a person at its authenticator for every signature, and no agent
+    /// reaches the session in which that person reads what they sign.
     Authenticator,
+    /// The key's own kind needs a person at its authenticator, but nothing shows that an agent could
+    /// not choose what that person is shown.
+    AuthenticatorInReach,
     /// The org's identity authority states who holds it.
     StatedByOrg(OrgHolder),
     /// It is this person's own device, which serves no agent.
@@ -494,9 +658,10 @@ impl CustodyBasis {
             | Self::StatedByOrg(_)
             | Self::OwnDevice => ControllerSeparation::Cc1,
             Self::Authenticator => ControllerSeparation::Cc2,
-            Self::AgentMachine { .. } | Self::SameMachine { .. } | Self::Unstated => {
-                ControllerSeparation::Cc3
-            }
+            Self::AgentMachine { .. }
+            | Self::SameMachine { .. }
+            | Self::AuthenticatorInReach
+            | Self::Unstated => ControllerSeparation::Cc3,
         }
     }
 
@@ -515,7 +680,11 @@ impl CustodyBasis {
                 "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it. {LINKED_BY}"
             ),
             Self::Authenticator => {
-                "a hardware authenticator, by the kind of the key: each signature needs a person at it"
+                "a hardware authenticator, by the kind of the key: each signature needs a person at it, and the installation's custodian states that no agent reaches their session"
+                    .into()
+            }
+            Self::AuthenticatorInReach => {
+                "a hardware authenticator, by the kind of the key: each signature needs a person at it, but an agent that reaches their session could change what they are shown"
                     .into()
             }
             Self::StatedByOrg(OrgHolder::ApprovalService) => {
@@ -598,6 +767,16 @@ fn basis(
             return CustodyBasis::AgentMachine { device: *holder };
         }
     }
+    // A published host mark can be copied. A later daemon repeating it
+    // cannot withdraw this device's own standing. Its own move to a known
+    // agent machine, or proof that an agent held the key, still counts.
+    if own.holds(key)
+        && records.apart.get(&device).is_some_and(|host| {
+            *host == own.host || host.machine.is_some() && host.machine == own.host.machine
+        })
+    {
+        return CustodyBasis::OwnDevice;
+    }
     let holders: Vec<&DeviceStanding> = active
         .iter()
         .filter_map(|holder| records.latest(*holder))
@@ -642,14 +821,18 @@ fn basis(
         return CustodyBasis::StatedByOrg(*holder);
     }
     if needs_a_person(key) {
-        return CustodyBasis::Authenticator;
+        return if records.agents_apart(device) {
+            CustodyBasis::Authenticator
+        } else {
+            CustodyBasis::AuthenticatorInReach
+        };
     }
     CustodyBasis::Unstated
 }
 
 /// Whether the key's own kind needs a person's presence for every signature: a passkey, or an SSH
 /// key a FIDO authenticator holds. The kind is what the public key says of itself.
-fn needs_a_person(key: &KeyMaterial) -> bool {
+pub(crate) fn needs_a_person(key: &KeyMaterial) -> bool {
     match key {
         KeyMaterial::Passkey { .. } => true,
         KeyMaterial::Ssh(line) => {

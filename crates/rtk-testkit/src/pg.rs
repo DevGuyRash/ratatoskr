@@ -12,6 +12,8 @@ use tokio::process::Command;
 use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::{Client, Config, NoTls};
 
+use crate::tls::{ServerCert, TestCa};
+
 const BIN_ENV: &str = "RTK_PG_BIN";
 const SKIP_ENV: &str = "RTK_ALLOW_SKIP_PG";
 /// Directory where tests record results for the build's evidence; `cargo xtask ci` sets it.
@@ -91,7 +93,7 @@ impl fmt::Display for Skip {
 /// ports and directories.
 ///
 /// Servers listen on `127.0.0.1` only (no Unix sockets), trust local connections as user
-/// `postgres`, and run with data checksums on. These disposable clusters disable `fsync` and
+/// `postgres`, and run with data checksums on. These disposable clusters enable `fsync` and
 /// `full_page_writes`: they test process crashes, not OS crashes or power loss. Standalone
 /// clusters also default to `synchronous_commit = off`; a session testing acknowledged writes
 /// across a server crash must set it to `on` (as rtk-store-pg does). Replicated clusters keep
@@ -284,6 +286,36 @@ impl PgCluster {
                 .collect();
             self.wait_streaming(&running).await;
         }
+    }
+
+    /// Restarts the primary so that it serves TLS 1.3 as `server` and lets in over TLS only whoever
+    /// shows a certificate of `clients` with the role's name. [`PgCluster::connect`] stays as it is.
+    pub async fn require_certificates(&mut self, server: &ServerCert, clients: &TestCa) {
+        let name = self.primary().name;
+        let data = self.primary().data_dir().to_path_buf();
+        self.stop(name).await;
+        let write = |file: &str, text: &str| {
+            let path = data.join(file);
+            std::fs::write(&path, text).expect("PostgreSQL TLS file");
+            #[cfg(unix)]
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .expect("PostgreSQL TLS file mode");
+        };
+        write("server.crt", server.cert_pem());
+        write("server.key", server.key_pem());
+        write("clients.crt", &clients.cert_pem());
+        write(
+            "pg_hba.conf",
+            "local all all trust\n\
+             hostnossl all all 127.0.0.1/32 trust\n\
+             hostssl all all 127.0.0.1/32 cert\n",
+        );
+        let configuration = data.join("postgresql.conf");
+        let mut settings = std::fs::read_to_string(&configuration).expect("postgresql.conf");
+        settings
+            .push_str("\nssl=on\nssl_min_protocol_version='TLSv1.3'\nssl_ca_file='clients.crt'\n");
+        std::fs::write(&configuration, settings).expect("postgresql.conf");
+        self.restart(name).await;
     }
 
     /// Fails over to standby `name` as a fencing failover manager would, points the other
@@ -515,8 +547,8 @@ impl PgNode {
             "\n# rtk-testkit\n\
              listen_addresses = '127.0.0.1'\n\
              unix_socket_directories = ''\n\
-             fsync = off\n\
-             full_page_writes = off\n\
+             fsync = on\n\
+             full_page_writes = on\n\
              synchronous_commit = off\n\
              wal_keep_size = '256MB'\n",
         );

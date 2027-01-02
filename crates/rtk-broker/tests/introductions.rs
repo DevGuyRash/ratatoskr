@@ -17,6 +17,7 @@ use rtk_proto::{
 use rtk_types::{IntroductionId, Outcome, PrincipalId};
 
 on_both! {
+    individual_contact_filters_count_only_new_introductions_and_expire => individual;
     an_introduction_is_carried_between_its_two_parties_alone => carried;
     no_sender_and_no_org_closes_a_principal_to_the_others => shares;
     introductions_are_refused_to_the_closed_the_unknown_and_from_the_probationary => refusals;
@@ -241,8 +242,27 @@ async fn refusals(env: Env) {
     assert_eq!(
         refused(&newcomer.call(&fresh()).await),
         Outcome::PolicyDenied,
-        "a probationary identity introduces itself to nobody"
+        "a probationary identity introduces itself to no stranger"
     );
+    // One of Bob's own organization is on probation too. Bob is no stranger to it, and the
+    // newcomer of the other organization is.
+    let linked_id = env.org.identity();
+    let status = env.org.principal_status(linked_id.principal, 1, true);
+    open_or_refusal::<AuthorityAck>(&alice.call(&status).await).unwrap();
+    let mut linked = Client::connect(broker.addr, &env.ca, &linked_id).await;
+    publish(&mut newcomer).await;
+    for (recipient, outcome) in [
+        (to, None),
+        (newcomer_id.principal, Some(Outcome::PolicyDenied)),
+        // Whether there is such a principal at all it doesn't learn.
+        (nobody, Some(Outcome::PolicyDenied)),
+    ] {
+        let mut asked = fresh();
+        asked.recipient = recipient;
+        let reply = open_or_refusal::<Accepted>(&linked.call(&asked).await);
+        assert_eq!(reply.err(), outcome);
+    }
+    linked.close().await;
     for _ in 0..2 {
         open_or_refusal::<Accepted>(&alice.call(&fresh()).await).unwrap();
     }
@@ -291,6 +311,96 @@ async fn refusals(env: Env) {
         Outcome::DeclinedByRecipientPolicy
     );
     for client in [alice, bob, newcomer] {
+        client.close().await;
+    }
+    broker.stop().await;
+}
+
+async fn individual(env: Env) {
+    use rtk_types::DurationMs;
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let [owner, refused_id, other] = [(); 3].map(|()| env.org.identity());
+    let mut recipient = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut denied = Client::connect(broker.addr, &env.ca, &refused_id).await;
+    let mut allowed = Client::connect(broker.addr, &env.ca, &other).await;
+    publish(&mut recipient).await;
+    let fresh = || {
+        step(
+            owner.principal,
+            IntroductionId::from_bytes(random16()),
+            introduce(b"sealed"),
+        )
+    };
+    let manifest = ConsentManifest {
+        principal: owner.principal,
+        version: 1,
+        base_version: None,
+        issued_at: now(),
+        rules: vec![
+            ConsentRule::new(
+                ConsentSubject::Principal(refused_id.principal),
+                ConsentAction::Contact,
+                ConsentDecision::Deny,
+                None,
+                ConsentScope::Global,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap(),
+        ],
+    };
+    let projection = rtk_policy::BrokerConsentFilter::issue(
+        &manifest,
+        &manifest
+            .rules
+            .iter()
+            .map(rtk_policy::RuleRef::from_rule)
+            .collect(),
+        &rtk_policy::CapabilityIssuer::from_bytes(&rtk_crypto::sha256(&random16())),
+        now(),
+        data_encoding::HEXLOWER.encode(broker.id.as_bytes()),
+        owner.key.verifying_key().to_bytes(),
+        Some((2, DurationMs::from_mins(10))),
+        &mut rtk_crypto::OsRng,
+    )
+    .unwrap()
+    .to_wire();
+    open_or_refusal::<AuthorityAck>(
+        &recipient
+            .call(&ConsentFilterSubmit {
+                version: 1,
+                projection,
+            })
+            .await,
+    )
+    .unwrap();
+    clock.advance(DurationMs::from_secs(2));
+    let first = fresh();
+    for _ in 0..2 {
+        open_or_refusal::<Accepted>(&allowed.call(&first).await).unwrap();
+    }
+    assert_eq!(
+        refused(&denied.call(&fresh()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    assert_eq!(
+        refused(&allowed.call(&fresh()).await),
+        Outcome::DeclinedByRecipientPolicy
+    );
+    let listed: Introductions =
+        open_or_refusal(&recipient.call(&IntroductionList {}).await).unwrap();
+    assert_eq!(listed.introductions.len(), 1);
+    clock.advance(DurationMs::from_hours(1));
+    open_or_refusal::<Accepted>(&denied.call(&fresh()).await).unwrap();
+    for client in [recipient, denied, allowed] {
         client.close().await;
     }
     broker.stop().await;

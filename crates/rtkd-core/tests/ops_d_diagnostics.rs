@@ -30,7 +30,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     send.text = "preflight must not send this".into();
     let mut link: LinkCreateRequest = fixture("link.create");
     link.space = space;
-    link.expiry = expiry;
+    link.expiry = Some(expiry);
     let mut webhook: WebhookRegisterRequest = fixture("webhook.register");
     webhook.space = space;
     webhook.kind = WebhookKind::MemberDelivery;
@@ -40,7 +40,6 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     let mut bridge: BridgeAttachRequest = fixture("bridge.attach");
     bridge.space = space;
     let mut notify: NotifyAddRequest = fixture("notify.add");
-    // Voice has no notices: no notify-egress evidence is recorded for it.
     notify.platform = Platform::Voice;
     notify.destinations = vec![NotifySpace {
         space,
@@ -98,6 +97,42 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             .any(|item| item.contains("published consent refresh"))
     );
     assert!(!live.label_history.is_empty());
+    // Isolate cached calls from the session's own writes. Each observer stays open
+    // throughout, so data_version detects even a commit subsequently undone.
+    runtime.shutdown().await;
+    let stores = [
+        "endpoint.db",
+        "broker/primary.db",
+        "broker/authority.db",
+        "broker/evidence.db",
+    ]
+    .map(|name| {
+        let path = state.path().join(name);
+        let db = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        (path, db)
+    });
+    let persisted = || {
+        stores.each_ref().map(|(path, db)| {
+            let version: i64 = db
+                .query_row("PRAGMA data_version", [], |r| r.get(0))
+                .unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            let wal = std::fs::read(path.with_extension("db-wal")).unwrap_or_else(|error| {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+                Vec::new()
+            });
+            (
+                version,
+                rtk_crypto::sha256(&bytes),
+                rtk_crypto::sha256(&wal),
+            )
+        })
+    };
+    let before_cached = persisted();
     let mut bad_reply = send.clone();
     bad_reply.automatic = Some(true);
     bad_reply.reply_to = None;
@@ -158,6 +193,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                 let result = completed(response);
                 let registration = result.registration.unwrap();
                 assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+                assert!(registration.forbidding_rule.is_some());
                 assert!(result.approval_required && result.ceremony_required);
                 assert_eq!(result.effect, EffectClass::E3);
                 assert!(
@@ -167,7 +203,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                         .any(|guarantee| guarantee.outcome == Outcome::PolicyDenied)
                 );
             }
-            PreflightAction::Notify(_) => assert!(matches!(
+            PreflightAction::Notify(_) if !cfg!(feature = "voice") => assert!(matches!(
                 response.reply,
                 Reply::Reported {
                     outcome: Outcome::CapabilityAbsent,
@@ -211,7 +247,19 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                         );
                         assert_eq!(registration.readers, vec![runtime.principal()]);
                     }
+                    PreflightAction::Notify(_) => {
+                        assert!(matches!(
+                            result.registration.unwrap().kind,
+                            Some(RegistrationKind::Notify)
+                        ));
+                    }
                     PreflightAction::Secret(_) => {
+                        assert!(
+                            result
+                                .unknown
+                                .iter()
+                                .any(|item| item.contains("organization custody floor"))
+                        );
                         assert_eq!(result.secrets.len(), 1);
                         assert_eq!(result.secrets[0].principal, runtime.principal());
                         assert_eq!(result.secrets[0].mode, SecretMode::Contained);
@@ -233,6 +281,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
             }
         }
     }
+    assert_eq!(before_cached, persisted());
     assert_eq!(
         before_heads,
         (
@@ -457,6 +506,63 @@ async fn preflight_reports_cached_state_when_no_live_broker_can_be_read() {
     assert_eq!(fallback, expected);
     assert!(fallback.cached_only && fallback.advisory);
     api.close().await;
+    #[cfg(target_os = "linux")]
+    {
+        // Run both halves of the socket API on one isolated runtime. A renderer
+        // that tries an Internet socket must fail the test even if it ignores errors.
+        let local = offline.clone();
+        let path = offline_state.path().to_owned();
+        std::thread::spawn(move || {
+            use seccompiler::{
+                SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+                SeccompRule,
+            };
+            let rules = [nix::libc::AF_INET, nix::libc::AF_INET6]
+                .into_iter()
+                .map(|family| {
+                    SeccompRule::new(vec![
+                        SeccompCondition::new(
+                            0,
+                            SeccompCmpArgLen::Dword,
+                            SeccompCmpOp::Eq,
+                            family as u64,
+                        )
+                        .unwrap(),
+                    ])
+                    .unwrap()
+                })
+                .collect();
+            let filter = SeccompFilter::new(
+                [(nix::libc::SYS_socket, rules)].into_iter().collect(),
+                SeccompAction::Allow,
+                SeccompAction::Trap,
+                std::env::consts::ARCH.try_into().unwrap(),
+            )
+            .unwrap();
+            let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+            seccompiler::apply_filter(&program).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let api = Api::start(&path, local.clone()).await;
+                    let result = completed(
+                        api.call::<ops::Explain>(&ExplainRequest {
+                            target: ExplainTarget::Device(local.endpoint().device()),
+                            diagram: true,
+                        })
+                        .await,
+                    );
+                    let diagram = result.mermaid.unwrap();
+                    assert!(diagram.starts_with("flowchart TD"));
+                    assert!(diagram.contains("device"));
+                    api.close().await;
+                });
+        })
+        .join()
+        .unwrap();
+    }
     drop(offline);
     drop(runtime);
     drop(state);
@@ -506,7 +612,6 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
         ceiling_at: None,
         locked: false,
         gateway_accepted: false,
-        approval_required: false,
         approved_scope: None,
         confirmed_scope: None,
     };
@@ -562,6 +667,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
                 member_embedded_sequencer: false,
                 operator: Default::default(),
                 violated_bounds: Default::default(),
+                profile: Default::default(),
             },
             clock.now(),
         )
@@ -636,6 +742,15 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert_eq!(registration.fetches, 0);
     assert_eq!(registration.redemptions, 0);
     assert!(!registration.revoked);
+    for limit in [
+        "redirect a browser",
+        "does not prove opening",
+        "cannot recall",
+        "QR code",
+        "mirror bridge",
+    ] {
+        assert!(registration.declaration.contains(limit), "{limit}");
+    }
     // The shortener operator is named in the link's disclosure (§13.7).
     assert!(
         registration
@@ -700,6 +815,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     );
     assert_eq!(result.authority.len(), 1);
     let head = result.authority[0].decode().unwrap();
+    assert_eq!(result.generation, Some(head.generation));
     assert_eq!(head.scope, rtk_proto::Scope::Principal(runtime.principal()));
     assert!(head.position > 0);
     let trace = result.revocation.unwrap();

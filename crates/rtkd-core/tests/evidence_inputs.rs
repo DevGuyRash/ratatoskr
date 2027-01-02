@@ -60,11 +60,12 @@ async fn evidence_uses_running_bytes_and_never_trusts_the_artifacts_own_signer()
     assert_eq!(missing.configuration, expected.configuration);
     assert!(missing.signature.is_none());
     assert_eq!(missing.capabilities.len(), expected.capabilities.len());
+    assert!(missing.capabilities.values().all(|entry| {
+        entry.records(rtk_types::EvidenceStatus::Unimplemented) && !entry.meets_requirement()
+    }));
     assert!(
-        missing
-            .capabilities
-            .values()
-            .all(|entry| entry.statuses.is_empty() && !entry.meets_requirement())
+        missing.capabilities[&"controller.set".parse().unwrap()]
+            .records(rtk_types::EvidenceStatus::Unreviewed)
     );
     let signed = write(directory.path(), expected.clone(), &signer);
     assert_eq!(store.evidence(directory.path()).await.unwrap(), signed);
@@ -144,4 +145,72 @@ fn legacy_operational_bounds_and_declared_backup_retention_remain_configurable()
     let reopened = rtkd_core::config::DaemonConfig::from_toml(&canonical).unwrap();
     assert_eq!(reopened.operational(), config.operational());
     assert_eq!(reopened.bounds(), config.bounds());
+}
+
+/// §7.8: a release is what the threshold of its signers says, and its evidence is part of it.
+#[tokio::test]
+async fn one_of_two_signers_alone_is_not_believed() {
+    let directory = tempfile::tempdir().unwrap();
+    let [first, second, stranger] = [29105, 29106, 29107]
+        .map(|seed| SigningKey::generate(&mut SeededRng::from_u64(seed), KeyClass::ReleaseSigner));
+    let pins = |threshold: Option<usize>| {
+        let mut trust = serde_json::json!({
+            "release_signers": [first.verifying_key(), second.verifying_key()]
+        });
+        if let Some(threshold) = threshold {
+            trust["release_threshold"] = threshold.into();
+        }
+        DaemonConfig::from_json(&serde_json::to_vec(&serde_json::json!({"trust": trust})).unwrap())
+    };
+    for refused in [0, 1, 3] {
+        assert!(pins(Some(refused)).is_err(), "{refused}");
+    }
+    let active = pins(None).unwrap();
+    let store =
+        ConfigStore::open(directory.path().join("daemon.toml"), active.clone(), pool()).unwrap();
+    let alone = write(directory.path(), manifest(&active), &first);
+    let signed = |key: &SigningKey| {
+        let elsewhere = tempfile::tempdir().unwrap();
+        write(elsewhere.path(), manifest(&active), key)
+    };
+    let publish = |manifest: &rtk_labels::EvidenceManifest| {
+        std::fs::write(
+            directory.path().join("evidence-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({ "manifest": manifest })).unwrap(),
+        )
+        .unwrap();
+    };
+    // Alone, twice the same signer, and with somebody who is no signer.
+    for others in [vec![], vec![signed(&first)], vec![signed(&stranger)]] {
+        let mut manifest = alone.clone();
+        for other in others {
+            manifest.cosign(other).unwrap();
+        }
+        publish(&manifest);
+        assert_eq!(
+            store
+                .evidence(directory.path())
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::SignatureInvalid
+        );
+    }
+    let mut both = alone.clone();
+    both.cosign(signed(&second)).unwrap();
+    publish(&both);
+    let returned = store.evidence(directory.path()).await.unwrap();
+    assert_eq!(returned, both);
+    returned
+        .verify_threshold(
+            &[first.verifying_key(), second.verifying_key()],
+            2,
+            &both.build_hash,
+            &both.configuration,
+        )
+        .unwrap();
+    // A signature under another manifest cannot be joined.
+    let mut other = signed(&second);
+    other.build_hash = [7; 32];
+    assert!(alone.clone().cosign(other).is_err());
 }

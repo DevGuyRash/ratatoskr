@@ -7,7 +7,7 @@ use rtk_crypto::{ComputePool, SigningKey};
 use rtk_proto::Signed;
 #[cfg(feature = "slack")]
 use rtk_types::SecretHandleId;
-use rtk_types::{Outcome, PrincipalId, RegistrationId, Timestamp};
+use rtk_types::{Outcome, RegistrationId, Timestamp};
 use rtk_webhooks::signing::MacAdapter;
 #[cfg(feature = "slack")]
 use rtk_webhooks::signing::MacInput;
@@ -60,6 +60,12 @@ pub struct InboundMessage {
     /// decides where the message goes and is not part of what is sealed.
     #[serde(skip)]
     pub direct: bool,
+    /// Where a Discord channel other than the attachment's first stands.
+    #[serde(skip)]
+    pub(crate) place: Option<Place>,
+    /// The bridge's own mails that this one answers, which say in which thread it belongs.
+    #[serde(skip)]
+    pub answers: Vec<String>,
     /// Why a member's valid signature on a mail did not make it that member's words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused_signature: Option<SignatureRefusal>,
@@ -69,6 +75,27 @@ pub struct InboundMessage {
     /// Linked Slack accounts only; offsets refer to this message's text.
     #[serde(default)]
     pub mentions: Vec<rtk_proto::Mention>,
+}
+
+/// What Discord says of a channel: the one a thread was opened in or a category, and its name. A
+/// message names its channel alone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Place {
+    parent: Option<String>,
+    pub(crate) name: Option<String>,
+}
+impl Place {
+    /// From Discord's channel object. Who may read a private thread is decided there, one by one,
+    /// so what is said in it belongs to no channel that a bridge serves.
+    pub(crate) fn of(channel: &serde_json::Value) -> Self {
+        let text = |name: &str| channel.get(name)?.as_str().map(str::to_owned);
+        const PRIVATE_THREAD: u64 = 12;
+        Self {
+            parent: text("parent_id")
+                .filter(|_| channel.get("type").and_then(|v| v.as_u64()) != Some(PRIVATE_THREAD)),
+            name: text("name"),
+        }
+    }
 }
 
 /// Where a platform says a file is. Slack gives `url_private` for every file and
@@ -90,8 +117,22 @@ impl InboundMessage {
     pub(crate) fn addressed_to(&self, config: &crate::registration::Config) -> bool {
         self.account.platform == config.platform
             && self.account.workspace == config.namespace
-            && (self.channel == config.target
+            && (self.within(config)
                 || (self.direct && self.account.direct_target() == config.target))
+    }
+    /// Whether it was said in a conversation `config` mirrors, or in a thread of one.
+    pub(crate) fn within(&self, config: &crate::registration::Config) -> bool {
+        let parent = self.place.as_ref().and_then(|place| place.parent.as_ref());
+        config
+            .channels()
+            .any(|named| named == self.channel || parent.is_some_and(|parent| parent == named))
+    }
+    /// The words after the command this message carries.
+    pub(crate) fn command_text(&self) -> String {
+        let args = self.operation.as_ref().map(|operation| &operation.args);
+        args.and_then(|args| args.get("text")?.as_str())
+            .unwrap_or("")
+            .to_owned()
     }
     fn encoded(&self) -> Result<(Vec<u8>, Vec<rtk_proto::Mention>)> {
         let content = serde_json::to_vec(self).map_err(malformed)?;
@@ -129,6 +170,8 @@ pub struct VerifiedEvent {
     id: String,
     post: String,
     body: Zeroizing<Vec<u8>>,
+    /// What Discord answered about its channel. Never kept: it is no part of what was said.
+    place: Option<Place>,
 }
 /// What an authenticated delivery is.
 pub enum Delivered {
@@ -138,6 +181,9 @@ pub enum Delivered {
     /// or a deletion on the platform. The sender is answered so that it does not retry, and
     /// nothing about it enters the space.
     Ignored(Outcome),
+    /// Authentic, and a question to the address itself, which the platform is answered with these
+    /// words.
+    Answer(serde_json::Value),
 }
 
 /// A verified event as a bridge's own store holds it between acceptance and sealing. Only this
@@ -170,6 +216,7 @@ impl From<StoredEvent> for VerifiedEvent {
             id: event.id,
             post: event.post,
             body: Zeroizing::new(event.body),
+            place: None,
         }
     }
 }
@@ -191,13 +238,31 @@ impl VerifiedEvent {
         }
         .map(Timestamp::from_millis)
     }
-    /// A Teams `adaptiveCard/action`, whose sender's client waits for a typed answer.
-    pub(crate) fn is_card_action(&self) -> bool {
-        self.platform == Platform::Teams
-            && serde_json::from_slice::<serde_json::Value>(&self.body).is_ok_and(|event| {
-                event.get("type").and_then(|v| v.as_str()) == Some("invoke")
-                    && event.get("name").and_then(|v| v.as_str()) == Some("adaptiveCard/action")
-            })
+    /// The pinned key of the device that said it, where an encrypted room showed it.
+    fn pinned_key(&self) -> Option<String> {
+        if self.platform != Platform::Matrix {
+            return None;
+        }
+        let json: serde_json::Value = serde_json::from_slice(&self.body).ok()?;
+        json.get("pinned_key")?.as_str().map(str::to_owned)
+    }
+    /// Whether the sender's client waits for an answer: a Teams `adaptiveCard/action`, a slash
+    /// command of Slack's, and any Discord interaction. None is what a socket brought, which has
+    /// been answered there.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn awaits_answer(&self) -> bool {
+        match self.platform {
+            Platform::Teams => {
+                serde_json::from_slice::<serde_json::Value>(&self.body).is_ok_and(|event| {
+                    event.get("type").and_then(|v| v.as_str()) == Some("invoke")
+                        && event.get("name").and_then(|v| v.as_str()) == Some("adaptiveCard/action")
+                })
+            }
+            Platform::Slack => url::form_urlencoded::parse(&self.body)
+                .any(|(name, value)| name == "command" && value.starts_with('/')),
+            Platform::Discord => true,
+            _ => false,
+        }
     }
     /// Authenticated file metadata. Binary content is fetched separately through custody
     /// and re-encrypted with the SDK; platform URLs never become native attachment keys.
@@ -281,7 +346,28 @@ impl VerifiedEvent {
         } else {
             serde_json::from_slice(&self.body).map_err(malformed)?
         };
-        parse_message(self.platform, &json)
+        let mut message = parse_message(self.platform, &json)?;
+        if self.platform == Platform::Discord {
+            // An interaction brings its channel along.
+            message.place = self
+                .place
+                .clone()
+                .or_else(|| json.get("channel").map(Place::of));
+        }
+        Ok(message)
+    }
+    /// The shared Discord channel it was said in, of which nothing else is known yet.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn unplaced(&self) -> Result<Option<String>> {
+        if self.platform != Platform::Discord {
+            return Ok(None);
+        }
+        let message = self.message()?;
+        Ok((!message.direct && message.place.is_none()).then_some(message.channel))
+    }
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn placed(&mut self, place: Place) {
+        self.place = Some(place);
     }
     pub(crate) fn post(&self) -> &str {
         &self.post
@@ -424,6 +510,19 @@ impl Verifier {
         match self.judge(source, headers, body, now, mac, pool).await? {
             Delivered::Event(event) => Ok(event),
             Delivered::Ignored(outcome) => Err(outcome.into()),
+            Delivered::Answer(_) => Err(Outcome::PolicyDenied.into()),
+        }
+    }
+
+    /// Whether the platform first asks the address to prove itself, before anything is bridged.
+    #[cfg(all(any(unix, windows), feature = "custodian-http"))]
+    pub(crate) fn proves_itself(&self) -> bool {
+        match self {
+            #[cfg(feature = "slack")]
+            Self::Slack { .. } => true,
+            #[cfg(feature = "discord")]
+            Self::Discord { .. } => true,
+            _ => false,
         }
     }
 
@@ -435,7 +534,7 @@ impl Verifier {
         &self,
         source: &str,
         headers: &http::HeaderMap,
-        body: Zeroizing<Vec<u8>>,
+        #[allow(unused_mut)] mut body: Zeroizing<Vec<u8>>,
         now: Timestamp,
         mac: &impl MacAdapter,
         pool: &ComputePool,
@@ -462,16 +561,32 @@ impl Verifier {
                 let tag = data_encoding::HEXLOWER
                     .decode(sig.as_bytes())
                     .map_err(malformed)?;
-                let mut signed = Zeroizing::new(format!("v0:{timestamp}:").into_bytes());
-                signed.extend_from_slice(&body);
+                let signed = MacInput::Slack {
+                    timestamp,
+                    body: &body,
+                };
                 if !mac
-                    .verify(*signing_secret, MacInput::Github { body: &signed }, &tag)
+                    .verify(*signing_secret, signed, &tag)
                     .await
                     .map_err(mapped)?
                 {
                     return Err(Outcome::SignatureInvalid.into());
                 }
                 let json = slack_json(&body)?;
+                match json.get("type").and_then(|v| v.as_str()) {
+                    // Sent once, when the app's request URL is entered.
+                    Some("url_verification") => {
+                        let challenge = text_at(&json, "/challenge")?;
+                        return Ok(Delivered::Answer(
+                            serde_json::json!({ "challenge": challenge }),
+                        ));
+                    }
+                    // `app_rate_limited` tells of events that Slack didn't send.
+                    Some("app_rate_limited") => {
+                        return Ok(Delivered::Ignored(Outcome::Overloaded));
+                    }
+                    _ => {}
+                }
                 if json.pointer("/event/bot_id").is_some()
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
@@ -539,6 +654,19 @@ impl Verifier {
                     .map_err(mapped)?
                     .map_err(|_| Error(Outcome::SignatureInvalid))?;
                 let json: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+                match json.get("type").and_then(|v| v.as_u64()) {
+                    // Sent when the app's interactions address is entered, and now and then after.
+                    Some(1) => return Ok(Delivered::Answer(serde_json::json!({ "type": 1 }))),
+                    // Someone still typing has asked for nothing, and there is nothing to offer.
+                    Some(4) => {
+                        return Ok(Delivered::Answer(
+                            serde_json::json!({"type": 8, "data": {"choices": []}}),
+                        ));
+                    }
+                    _ => {}
+                }
+                let json = discord_event(json, source)?;
+                body = Zeroizing::new(serde_json::to_vec(&json).map_err(malformed)?);
                 let id = id_at(&json, "/id")?;
                 (Platform::Discord, id.clone(), id)
             }
@@ -595,6 +723,7 @@ impl Verifier {
             id,
             post,
             body,
+            place: None,
         }))
     }
 }
@@ -613,33 +742,43 @@ impl Ingest {
         registration: &crate::registration::Registration,
         event: &VerifiedEvent,
         namespace: &str,
+        now: Timestamp,
     ) -> Result<InboundMessage> {
-        if self
+        let own = self
             .store
             .is_own_post(event.platform, namespace, &event.post)
-            .await?
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let mut message = event.message()?;
-        if event.platform != registration.config().platform
-            || namespace != registration.config().namespace
-            || !message.addressed_to(registration.config())
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        if registration.is_pair().await? {
+            .await?;
+        let platform = event.platform == registration.config().platform;
+        let namespace = namespace == registration.config().namespace;
+        let parsed = (!own).then(|| event.message()).transpose()?;
+        let addressed = parsed
+            .as_ref()
+            .is_some_and(|m| m.addressed_to(registration.config()));
+        let pair = platform && namespace && addressed && registration.is_pair().await?;
+        let selected = if let Some(message) = parsed.as_ref().filter(|_| pair) {
             let route = self
                 .store
-                .get(crate::routing::route_key(&message, event)?)
+                .get(crate::routing::route_key(message, event)?)
                 .await?;
-            if !matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
-            {
-                return Err(Outcome::TargetMismatch.into());
-            }
-            if let Some((_, body)) = crate::routing::selector(&message.text) {
-                message.text = body.to_owned();
-            }
+            matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
+        } else {
+            false
+        };
+        crate::trace::Gate::Address {
+            own,
+            platform,
+            namespace,
+            addressed,
+            pair,
+            selected,
+        }
+        .check(&registration.store, now)?;
+        let mut message = parsed.ok_or(Error(Outcome::PolicyDenied))?;
+        if pair && let Some((_, body)) = crate::routing::selector(&message.text) {
+            message.text = body.to_owned();
+        }
+        if message.account.platform == Platform::Discord && !message.direct {
+            message.channel = registration.config().place().to_owned();
         }
         Ok(message)
     }
@@ -661,7 +800,7 @@ impl Ingest {
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         let mut message = self
-            .addressed_message(&registration, &event, namespace)
+            .addressed_message(&registration, &event, namespace, now)
             .await?;
         let at = self
             .store
@@ -685,7 +824,9 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if let Some(link) = self.identities.linked(&message.account).await? {
+        if let Some(link) = self.identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
+        {
             message.trust = Trust::Linked {
                 principal: link.principal,
                 via: "bridge".into(),
@@ -752,11 +893,13 @@ impl Ingest {
             };
             prepared.push(attachment);
         }
+        let thread = crate::threads::of(&self.store, self.registration, &message).await?;
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
             rtk_sdk::IngestAttachments {
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread,
                     registration: self.registration,
                     event_id: event.id,
                     received_at: at,
@@ -771,6 +914,14 @@ impl Ingest {
         )
         .map_err(mapped)?;
         let _handoff = registration.admit(now).await?;
+        crate::threads::open(
+            &self.store,
+            endpoint,
+            self.registration,
+            registration.config().space,
+            &message,
+        )
+        .await?;
         endpoint
             .ingest_attachments(signed, prepared)
             .await
@@ -789,7 +940,7 @@ impl Ingest {
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         let mut message = self
-            .addressed_message(&registration, &event, namespace)
+            .addressed_message(&registration, &event, namespace, now)
             .await?;
         if message.account.platform == Platform::Slack {
             message.mentions = self
@@ -797,7 +948,9 @@ impl Ingest {
                 .slack_mentions(&message.account.workspace, &message.text)
                 .await?;
         }
-        if let Some(link) = self.identities.linked(&message.account).await? {
+        if let Some(link) = self.identities.linked(&message.account).await?
+            && (!registration.config().matrix_relay() || link.holds(event.pinned_key()))
+        {
             message.trust = Trust::Linked {
                 principal: link.principal,
                 via: "bridge".into(),
@@ -822,12 +975,14 @@ impl Ingest {
         }
         // JSON is data inside the authenticated envelope. In particular commands cannot
         // become Payload::Request or gain wake authority through this handoff.
+        let thread = crate::threads::of(&self.store, self.registration, &message).await?;
         let (content, mentions) = message.encoded()?;
         let event = rtk_proto::Signed::sign(
             rtk_sdk::IngestAttachments {
                 attachments: vec![],
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread,
                     registration: self.registration,
                     event_id: event.id,
                     received_at: at,
@@ -838,6 +993,14 @@ impl Ingest {
         )
         .map_err(mapped)?;
         let _handoff = registration.admit(now).await?;
+        crate::threads::open(
+            &self.store,
+            endpoint,
+            self.registration,
+            registration.config().space,
+            &message,
+        )
+        .await?;
         endpoint
             .ingest_attachments(event, vec![])
             .await
@@ -949,11 +1112,20 @@ fn telegram_command(text: &str, bot: &str, direct: bool) -> Option<Operation> {
     };
     operation.validate().is_ok().then_some(operation)
 }
-/// `talk <handle>`, said to the bridge itself (PRD §17.6 "Start talking").
-fn start_request(text: &str) -> Option<Operation> {
-    let (word, rest) = text.trim().split_once(char::is_whitespace)?;
-    (word.eq_ignore_ascii_case(crate::start::START) && !rest.contains('\n')).then(|| Operation {
-        name: crate::start::START.into(),
+/// `talk <handle>` or `updates <choice>`, said to the bridge itself (PRD §17.6 "Start talking",
+/// "See updates").
+pub(crate) fn start_request(text: &str) -> Option<Operation> {
+    let text = text.trim();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let word = word.to_ascii_lowercase();
+    let asks = match word.as_str() {
+        // Alone, either may be an ordinary word; what follows says that it is a command.
+        crate::start::START => !rest.is_empty(),
+        crate::updates::UPDATES => crate::updates::is_a_choice(rest),
+        _ => false,
+    };
+    (asks && !rest.contains('\n')).then(|| Operation {
+        name: word,
         args: serde_json::json!({"text": rest.trim()}),
     })
 }
@@ -1010,7 +1182,9 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             id_at(json, "/team_id")?,
             id_at(json, "/event/user")?,
             id_at(json, "/event/channel")?,
+            // The first message of a thread carries its own time there and stands in the channel.
             json.pointer("/event/thread_ts")
+                .filter(|thread| Some(*thread) != json.pointer("/event/ts"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .unwrap_or(id_at(json, "/event/channel")?),
@@ -1183,6 +1357,8 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
         attachment_urls,
         attachment_refusals: vec![],
         direct,
+        place: None,
+        answers: vec![],
         mentions: vec![],
     })
 }
@@ -1191,6 +1367,25 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
 mod teams;
 #[cfg(feature = "teams")]
 pub use teams::TeamsKeys;
+
+/// Discord's event with the guild it belongs to. A direct one names none: the bridge serves one
+/// guild, whose name its authenticated source carries, and accounts are the same everywhere on
+/// Discord.
+#[cfg(any(
+    feature = "discord",
+    all(any(unix, windows), feature = "custodian-http")
+))]
+fn discord_event(mut json: serde_json::Value, source: &str) -> Result<serde_json::Value> {
+    if json.get("bridge_direct").is_some() {
+        return Err(Outcome::Malformed.into());
+    }
+    if json.get("guild_id").is_none() {
+        let (_, guild) = source.split_once('/').ok_or(Error(Outcome::Malformed))?;
+        json["guild_id"] = guild.into();
+        json["bridge_direct"] = true.into();
+    }
+    Ok(json)
+}
 
 /// Only the authenticated custodian IPC driver can construct a connection-authenticated
 /// event. Its caller never supplies a boolean asserting that a session is authenticated.
@@ -1251,15 +1446,7 @@ pub(crate) fn connection_event(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            // A direct message names no guild. The bridge serves one guild, whose name its
-            // authenticated source carries, and accounts are the same everywhere on Discord.
-            if json.get("guild_id").is_none() {
-                let (_, guild) = source.split_once('/').ok_or(Error(Outcome::Malformed))?;
-                json["guild_id"] = guild.into();
-                json["bridge_direct"] = true.into();
-            } else if json.get("bridge_direct").is_some() {
-                return Err(Outcome::Malformed.into());
-            }
+            json = discord_event(json, source)?;
             let id = id_at(&json, "/id")?;
             let snowflake: u64 = id.parse().map_err(malformed)?;
             let at = Timestamp::from_millis((snowflake >> 22).saturating_add(1_420_070_400_000));
@@ -1328,6 +1515,7 @@ pub(crate) fn connection_event(
         id,
         post,
         body: Zeroizing::new(body),
+        place: None,
     };
     event.message()?;
     Ok(event)
@@ -1358,7 +1546,7 @@ pub(crate) struct TakenMail {
     pub replay: bool,
     /// The command in its subject, the address it says it is from, and the member whose own
     /// signature carried both, if one did.
-    pub command: Option<(Option<PrincipalId>, Account, Operation)>,
+    pub command: Option<(Option<rtk_types::PrincipalId>, Account, Operation)>,
 }
 #[cfg(all(any(unix, windows), feature = "email"))]
 impl Ingest {
@@ -1426,7 +1614,23 @@ impl Ingest {
         // mail by its signed entity; the UID remains only a mailbox progress cursor.
         let (event_id, digest) = match mail.signed_digest {
             Some(digest) => (data_encoding::HEXLOWER.encode(&digest), digest),
-            None => (event.id, rtk_crypto::sha256(&event.mime)),
+            None => {
+                let digest = rtk_crypto::sha256(&event.mime);
+                // A mailbox that its server numbered anew yields the same mail under another UID.
+                let first = crate::store::key("mail-taken", &(&event.source, digest))?;
+                let id = event.id;
+                let id = self
+                    .store
+                    .transaction(move |tx| {
+                        if let Some(first) = crate::store::get::<String>(tx, &first)? {
+                            return Ok(first);
+                        }
+                        crate::store::put(tx, &first, &id)?;
+                        Ok(id)
+                    })
+                    .await?;
+                (id, digest)
+            }
         };
         let at = self
             .store
@@ -1470,6 +1674,7 @@ impl Ingest {
                 workspace: event.namespace,
                 user: mail.from,
             },
+            place: None,
             channel: "mailbox".into(),
             thread: "mailbox".into(),
             text: mail.text,
@@ -1480,6 +1685,7 @@ impl Ingest {
             attachment_urls: vec![],
             attachment_refusals: vec![],
             direct: true,
+            answers: mail.answers,
             mentions: vec![],
         };
         message.account.validate()?;
@@ -1527,6 +1733,7 @@ impl Ingest {
             rtk_sdk::IngestAttachments {
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread: None,
                     registration: self.registration,
                     event_id: event_id.clone(),
                     received_at: at,
@@ -1564,6 +1771,7 @@ pub(crate) fn twilio_event(source: &str, json: serde_json::Value) -> Result<Veri
         id: id.clone(),
         post: id,
         body: Zeroizing::new(serde_json::to_vec(&json).map_err(malformed)?),
+        place: None,
     };
     event.message()?;
     Ok(event)

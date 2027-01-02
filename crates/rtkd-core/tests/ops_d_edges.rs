@@ -241,7 +241,7 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
         .unwrap_err();
     assert_eq!(error.kind, rtk_api::ErrorKind::InvalidInput);
     for value in ["first", "second"] {
-        outcome(
+        assert!(matches!(
             daemon
                 .call::<ops::StateWrite>(&StateWriteRequest {
                     space: up.solo.space,
@@ -251,9 +251,14 @@ async fn paging_limits_refuse_zero_and_register_reads_follow_the_current_write()
                         if_seq: None,
                     },
                 })
-                .await,
-            Outcome::DurablyQueued,
-        );
+                .await
+                .reply,
+            Reply::Reported {
+                outcome: rtk_types::Outcome::DurablyQueued,
+                result: Some(_),
+                ..
+            }
+        ));
     }
     let read = StateReadRequest { limit: 1, ..read };
     let current = tokio::time::timeout(Duration::from_secs(20), async {
@@ -369,7 +374,7 @@ async fn bridge_operations_follow_the_e3_gate_and_notify_uses_real_registration_
         space: up.solo.space,
         principal: up.principal,
         platform,
-        mode: rtk_proto::BridgeMode::Mirror,
+        mode: Some(rtk_proto::BridgeMode::Mirror),
         operator: "operator".into(),
         infrastructure: "infrastructure".into(),
         stance: rtk_types::E3Stance::AtMostOnce,

@@ -7,6 +7,7 @@ use crate::ops::subscribed;
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::store::{Tx, kind, seq_key};
 use crate::{Compose, Endpoint, MentionResult, Result, SdkError};
+use rtk_api::dto::{MentionStateView, MentionView};
 use rtk_proto::{
     Audience, ControllerStatementBody, Mention, MentionTarget, Payload, SignedControllerStatement,
 };
@@ -23,6 +24,8 @@ const PULL_DECISION: &str = "mention-pull-decision";
 /// How long an allowance lasts (§12.9: every one has an end).
 pub const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
+/// Local notification decisions by position in the sealed mention list (§6.8).
+pub(crate) const LOCAL: &str = "mention-local";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
 pub(crate) fn track(
@@ -133,24 +136,184 @@ fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
         .collect())
 }
 
+pub(crate) fn has_group(mentions: &[Mention]) -> bool {
+    mentions
+        .iter()
+        .any(|m| matches!(&m.target, MentionTarget::Role { role, .. } if role == ALL_MEMBERS_ROLE))
+}
+
+/// A role routes only within the delivery audience. The sender is not its own worker.
+pub(crate) fn eligible(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    mentions: &[Mention],
+    audience: &Audience,
+    thread: ThreadId,
+    sender: PrincipalId,
+) -> Result<BTreeSet<PrincipalId>> {
+    let mut candidates = BTreeSet::new();
+    for mention in mentions {
+        if matches!(mention.target, MentionTarget::Role { .. }) {
+            for member in members(ctx, record, &mention.target)? {
+                if member != sender
+                    && match audience {
+                        Audience::Principals(set) => set.contains(&member),
+                        Audience::ThreadSubscribers => {
+                            subscribed(ctx.tx, record.space, thread, member)?
+                        }
+                    }
+                {
+                    candidates.insert(member);
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// A follow-up honors the active lease. For new work use the stable first eligible
+/// principal, like defect reports. Selecting a wake never creates a claim.
+pub(crate) fn claimant(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    candidates: &BTreeSet<PrincipalId>,
+    parent: Option<rtk_types::RequestId>,
+) -> Result<Option<PrincipalId>> {
+    if let Some(id) = parent
+        && let Some(request) = crate::request::load(ctx.tx, space, id)?
+    {
+        return Ok(request
+            .claim
+            .filter(|claim| claim.expires() > ctx.now)
+            .map(|claim| claim.principal));
+    }
+    for &candidate in candidates {
+        if !crate::availability::quiet_now(ctx, space, candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    // Coarse hours are a preference, not a refusal. Only exact policy can deny the grant.
+    Ok(candidates.first().copied())
+}
+
+fn select(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    candidates: &BTreeSet<PrincipalId>,
+    parent: Option<rtk_types::RequestId>,
+    multicast: bool,
+) -> Result<BTreeSet<PrincipalId>> {
+    let rights = crate::dispatch::wake_rights(ctx, record, ctx.principal()?);
+    Ok(rtk_wake::resolve_role_wake(
+        &candidates.iter().copied().collect::<Vec<_>>(),
+        if multicast {
+            None
+        } else {
+            claimant(ctx, record.space, candidates, parent)?
+        },
+        multicast,
+        &rights,
+        rtk_wake::MAX_WAKE_TARGETS,
+    )?
+    .into_iter()
+    .collect())
+}
+
+pub(crate) fn request_route(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    role: &rtk_api::dto::RoleAddress,
+    level: rtk_types::WakeLevel,
+) -> Result<(Audience, rtk_wake::WakeRequest)> {
+    let record = space::load(ctx.tx, space)?;
+    if ctx.delegate.is_some() || role.name == ALL_MEMBERS_ROLE {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut workers = roster(ctx, space)?;
+    let me = ctx.principal()?;
+    workers.retain(|worker| {
+        *worker != me
+            && record
+                .policy
+                .roles_of(*worker, Some(ctx.now))
+                .any(|held| held.role == role.name)
+    });
+    if workers.is_empty() {
+        return Err(rtk_wake::WakeError::NoWillingExecutor.into());
+    }
+    let wake = if level == rtk_types::WakeLevel::None {
+        if role.multicast {
+            return Err(Outcome::Malformed.into());
+        }
+        rtk_wake::WakeRequest::none()
+    } else {
+        rtk_wake::WakeRequest::new(level, select(ctx, &record, &workers, None, role.multicast)?)?
+    };
+    Ok((Audience::Principals(workers), wake))
+}
+
+impl Endpoint {
+    /// Preview the same role decision made atomically when queuing a request.
+    pub async fn preview_role_request(
+        &self,
+        space: SpaceId,
+        role: rtk_api::dto::RoleAddress,
+        level: rtk_types::WakeLevel,
+    ) -> Result<(Audience, rtk_wake::WakeRequest)> {
+        self.inspect(move |ctx| request_route(ctx, space, &role, level))
+            .await
+    }
+}
+
+/// Check offsets before looking up a principal, including when it is outside the roster.
+pub(crate) fn check_range(text: &str, start: u32, end: u32) -> Result<()> {
+    if text
+        .get(start as usize..end as usize)
+        .is_none_or(str::is_empty)
+    {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "mention must cover nonempty UTF-8 text",
+            outcome = Outcome::Malformed
+        );
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_ranges(payload: &Payload, mentions: &[Mention]) -> Result<()> {
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let text = match payload {
+        Payload::Text(value) => value.text.as_str(),
+        Payload::Notice(value) => value.text.as_str(),
+        Payload::Progress(value) => value.note.as_str(),
+        Payload::External(value) => {
+            std::str::from_utf8(&value.content).map_err(|_| Outcome::Malformed)?
+        }
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    for mention in mentions {
+        check_range(text, mention.start, mention.end)?;
+    }
+    Ok(())
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is
 /// told when it is no longer in force. A principal outside the roster stays plain text.
 pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
-    if compose.mentions.is_empty() {
+    if compose.mentions.is_empty() && !compose.multicast {
         return Ok(());
     }
     let record = space::load(ctx.tx, compose.space)?;
     let me = ctx.principal()?;
+    check_ranges(&compose.payload, &compose.mentions)?;
     let mut mentions = std::mem::take(&mut compose.mentions);
     for mention in &mut mentions {
-        if let Payload::Text(text) = &compose.payload {
-            let covered = (mention.start as usize)..(mention.end as usize);
-            if text.text.get(covered).is_none_or(str::is_empty) {
-                return Err(Outcome::Malformed.into());
-            }
-        }
         let MentionTarget::Role {
             role,
             membership_epoch,
@@ -179,15 +342,40 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
         }
         *membership_epoch = current;
     }
-    // What every recipient would hold back is refused here, where the sender learns of it.
-    if compose.wake_targets.len() > 1
+    if compose.wake != rtk_types::WakeLevel::None
         && mentions
             .iter()
-            .any(|mention| matches!(mention.target, MentionTarget::Role { .. }))
-        && compose.request.is_none()
-        && !record.policy.holds_at(me, "wake:multicast", ctx.now)
+            .any(|m| matches!(m.target, MentionTarget::Role { .. }))
     {
-        return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+        let group = has_group(&mentions);
+        let multicast = compose.multicast || compose.wake_targets.len() > 1 || group;
+        let rights = crate::dispatch::wake_rights(ctx, &record, me);
+        if multicast && !rights.multicast {
+            return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+        }
+        let candidates = eligible(
+            ctx,
+            &record,
+            &mentions,
+            &compose.audience,
+            compose.thread,
+            me,
+        )?;
+        let parent = compose
+            .request
+            .as_ref()
+            .map(|r| r.parent.as_ref().map_or(r.request_id, |p| p.0));
+        if compose.wake_targets.is_empty() {
+            compose.wake_targets = select(ctx, &record, &candidates, parent, multicast)?;
+        } else if compose.multicast
+            || !compose.wake_targets.is_subset(&candidates)
+            || (!rights.multicast
+                && compose.wake_targets != select(ctx, &record, &candidates, parent, false)?)
+        {
+            return Err(rtk_wake::WakeError::NoWillingExecutor.into());
+        }
+    } else if compose.multicast {
+        return Err(Outcome::Malformed.into());
     }
     compose.mentions = mentions;
     Ok(())
@@ -210,31 +398,28 @@ pub(crate) fn record_sent(
     mentions: &[Mention],
     message: MessageRef,
 ) -> Result<()> {
-    let me = ctx.principal()?;
     for mention in mentions {
+        // A role or group names no individual to whom the sender can offer a subscription.
+        let MentionTarget::Principal(principal) = mention.target else {
+            continue;
+        };
         let members = members(ctx, record, &mention.target)?;
-        if let MentionTarget::Principal(principal) = mention.target
-            && !members.contains(&principal)
-        {
+        if !members.contains(&principal) {
             record_result(ctx.tx, message, principal, MentionResult::Unresolved)?;
+            continue;
         }
-        for target in members {
-            if target == me && !matches!(mention.target, MentionTarget::Principal(_)) {
-                continue;
+        let delivered = match &header.audience {
+            Audience::Principals(principals) => principals.contains(&principal),
+            Audience::ThreadSubscribers => {
+                subscribed(ctx.tx, header.space, header.thread, principal)?
             }
-            let delivered = match &header.audience {
-                Audience::Principals(principals) => principals.contains(&target),
-                Audience::ThreadSubscribers => {
-                    subscribed(ctx.tx, header.space, header.thread, target)?
-                }
-            };
-            let result = if delivered {
-                MentionResult::Valid
-            } else {
-                MentionResult::ValidNotDelivered
-            };
-            record_result(ctx.tx, message, target, result)?;
-        }
+        };
+        let result = if delivered {
+            MentionResult::Valid
+        } else {
+            MentionResult::ValidNotDelivered
+        };
+        record_result(ctx.tx, message, principal, result)?;
     }
     Ok(())
 }
@@ -268,12 +453,7 @@ pub(crate) fn record_unresolved(
 
 /// What this endpoint knows of one mention in a message it holds: its own result where one was
 /// recorded, else valid for a member, and for a role whose holders at that version are known.
-#[cfg(feature = "surface")]
-pub(crate) fn held_result(
-    tx: &Tx<'_>,
-    message: MessageRef,
-    target: &MentionTarget,
-) -> Result<MentionResult> {
+fn held_result(tx: &Tx<'_>, message: MessageRef, target: &MentionTarget) -> Result<MentionResult> {
     let known = match target {
         MentionTarget::Principal(principal) => {
             return Ok(tx
@@ -305,6 +485,37 @@ pub(crate) fn record_result(
     tx.put(kind::MENTION_RESULT, &result_key(message, target), &result)
 }
 
+const FEEDBACK: &[u8] = b"ratatoskr.mention-feedback";
+
+/// The space can read a control even when addressed to only one member. Seal the
+/// volunteered reason to the mentioning device as for dispatch feedback (§12.9).
+pub(crate) fn seal_reason(
+    ctx: &Ctx<'_>,
+    validated: &rtk_proto::ValidatedMessage,
+    consent: &rtk_policy::ConsentResult,
+) -> Result<Option<rtk_crypto::HpkeEnvelope>> {
+    let rtk_policy::ConsentResult::Deny {
+        revealed_rule: Some(rule),
+    } = consent
+    else {
+        return Ok(None);
+    };
+    let Some(key) = validated.body().mention_feedback else {
+        return Ok(None);
+    };
+    let message = validated.annotation().statement.message_ref();
+    let aad = rtk_codec::to_vec(&(message, ctx.principal()?))?;
+    // An unusable return key cannot turn the refusal into a failed delivery.
+    let sealed = rtk_crypto::hpke_seal(&key, FEEDBACK, &aad, &rtk_codec::to_vec(rule)?).ok();
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Policy,
+        "mention rule permits a private explanation to the sending device",
+        message
+    );
+    Ok(sealed)
+}
+
 /// Record a target's report on one of this principal's mentions: only a principal the message
 /// mentioned reports on it, and only to the message's author.
 pub(crate) fn record_report(
@@ -313,7 +524,17 @@ pub(crate) fn record_report(
     reporter: PrincipalId,
     body: &[u8],
 ) -> Result<()> {
-    let (message, result): (MessageRef, MentionResult) = rtk_codec::from_slice(body)?;
+    let (message, mut result, sealed) =
+        match rtk_codec::from_slice::<(MessageRef, MentionResult)>(body) {
+            // Reasons never travel in clear, including in a transparent space.
+            Ok((_, MentionResult::Revealed { .. })) => return Err(Outcome::Malformed.into()),
+            Ok((message, result)) => (message, result, None),
+            Err(_) => {
+                let (message, sealed): (MessageRef, rtk_crypto::HpkeEnvelope) =
+                    rtk_codec::from_slice(body)?;
+                (message, MentionResult::Unresolved, Some(sealed))
+            }
+        };
     let me = ctx.principal()?;
     let mine = message.space == space
         && crate::receive::message(ctx.tx, message.space, message.seq)?
@@ -324,26 +545,80 @@ pub(crate) fn record_report(
             .tx
             .exists(kind::MENTION_RESULT, &result_key(message, reporter))?
     {
+        if let Some(sealed) = sealed
+            && let Some(secret) = ctx
+                .inner
+                .keystore
+                .agreement_key(crate::request::FEEDBACK_KEY)?
+            && let Ok(bytes) = rtk_crypto::hpke_open(
+                &secret,
+                FEEDBACK,
+                &rtk_codec::to_vec(&(message, reporter))?,
+                &sealed,
+            )
+            && let Ok(rule) = rtk_codec::from_slice::<rtk_policy::RuleRef>(&bytes)
+            && rule.action == rtk_proto::ConsentAction::Mention
+        {
+            result = MentionResult::Revealed {
+                reason: format!("Mention denied for {} ({})", rule.subject, rule.scope),
+            };
+        }
         record_result(ctx.tx, message, reporter, result)?;
     }
     Ok(())
 }
 
-pub(crate) fn may_pull(
-    tx: &Tx<'_>,
-    now: rtk_types::Timestamp,
-    space: SpaceId,
-    sender: PrincipalId,
-) -> Result<bool> {
-    let key = rtk_codec::to_vec(&(space, sender))?;
-    Ok(pull_expiry(tx, now, &key)?.is_some())
+type Stop = (SpaceId, PrincipalId, rtk_types::DeviceId, u64);
+const STOPS: &str = "mention-pull-stops";
+
+pub(crate) fn stops(ctx: &Ctx<'_>) -> Result<Vec<Stop>> {
+    ctx.tx
+        .scan::<u64>(STOPS, &[])?
+        .into_iter()
+        .map(|(key, count)| {
+            let (space, sender, device) = rtk_codec::from_slice(&key)?;
+            Ok((space, sender, device, count))
+        })
+        .collect()
 }
 
-fn pull_expiry(
-    tx: &Tx<'_>,
-    now: rtk_types::Timestamp,
-    key: &[u8],
-) -> Result<Option<rtk_types::Timestamp>> {
+pub(crate) fn hear_stop(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    device: rtk_types::DeviceId,
+    count: u64,
+) -> Result<bool> {
+    let mark = rtk_codec::to_vec(&(space, sender, device))?;
+    if count <= ctx.tx.get::<u64>(STOPS, &mark)?.unwrap_or(0) {
+        return Ok(false);
+    }
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    let generation = ctx.tx.get::<u64>(PULL_GENERATION, &key)?.unwrap_or(0);
+    let next = generation.checked_add(1).ok_or(Outcome::PolicyDenied)?;
+    ctx.tx.put(STOPS, &mark, &count)?;
+    ctx.tx.put(PULL, &key, &false)?;
+    ctx.tx.delete(PULL_APPROVAL, &key)?;
+    ctx.tx.delete(PULL_DECISION, &key)?;
+    ctx.tx.put(PULL_GENERATION, &key, &next)?;
+    rtk_env::log::note!(
+        Change,
+        rtk_env::log::Step::Consent,
+        "withdrawal invalidated mention pull and pending approvals",
+        from = generation,
+        to = next,
+        space
+    );
+    Ok(true)
+}
+
+pub(crate) fn may_pull(ctx: &Ctx<'_>, space: SpaceId, sender: PrincipalId) -> Result<bool> {
+    let key = rtk_codec::to_vec(&(space, sender))?;
+    Ok(pull_expiry(ctx, &key)?.is_some())
+}
+
+fn pull_expiry(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<rtk_types::Timestamp>> {
+    let tx = ctx.tx;
     if !tx.get::<bool>(PULL, key)?.unwrap_or(false) {
         return Ok(None);
     }
@@ -351,12 +626,34 @@ fn pull_expiry(
         rtk_types::Timestamp,
         rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
     )> = tx.get(PULL_APPROVAL, key)?;
+    if let Some((expires, approval)) = approval
+        && expires > ctx.now
+    {
+        let Some(facts) = crate::facts::load(tx, ctx.principal()?)? else {
+            return Ok(None);
+        };
+        let devices = facts.device_set_with_trust(tx, ctx.now, &ctx.inner.trust)?;
+        if devices
+            .device(approval.statement.device)
+            .is_some_and(|d| d.is_active() && approval.verify(&d.current_key()).is_ok())
+        {
+            return Ok(Some(expires));
+        }
+    }
     let decision: Option<(rtk_types::Timestamp, SignedControllerStatement)> =
         tx.get(PULL_DECISION, key)?;
-    let ends = approval
-        .map(|(expires, _)| expires)
-        .max(decision.map(|(expires, _)| expires));
-    Ok(ends.filter(|ends| now < *ends))
+    if let Some((expires, decision)) = decision
+        && expires > ctx.now
+        && crate::governance::counts_at_once(ctx, &decision)?
+    {
+        return Ok(Some(expires));
+    }
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Consent,
+        "mention pull lacks a live approval from current keys"
+    );
+    Ok(None)
 }
 
 /// A live permission for one sender's mentions to reach this device in one space (§12.9).
@@ -374,7 +671,7 @@ impl Endpoint {
         self.run(|ctx| {
             let mut pulls = Vec::new();
             for (key, _) in ctx.tx.scan::<bool>(PULL, &[])? {
-                if let Some(expiry) = pull_expiry(ctx.tx, ctx.now, &key)? {
+                if let Some(expiry) = pull_expiry(ctx, &key)? {
                     let (space, sender) = rtk_codec::from_slice(&key)?;
                     pulls.push(MentionPullAllowance {
                         space,
@@ -389,9 +686,8 @@ impl Endpoint {
         .await
     }
 
-    /// The results of this principal's mentions in one of its own messages, per mentioned
-    /// principal: valid unless the target does not follow the thread, is outside the roster, or
-    /// its endpoint reported otherwise (§6.8).
+    /// Results for explicitly named principals only. Roles and groups never report their
+    /// holders or how many of them received a flag (§6.8).
     pub async fn mention_results(
         &self,
         message: MessageRef,
@@ -405,17 +701,22 @@ impl Endpoint {
                 return Ok(Err(outcome));
             }
             let prefix = seq_key(message.space, message.seq);
-            let rows: Vec<(Vec<u8>, MentionResult)> = ctx.tx.scan(kind::MENTION_RESULT, &prefix)?;
-            rows.into_iter()
-                .map(|(key, result)| {
-                    let principal = crate::store::exact(
-                        key.get(prefix.len()..).unwrap_or_default(),
-                        "mention result key",
-                    )?;
-                    Ok((PrincipalId::from_bytes(principal), result))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Ok)
+            // Older stores also have rows for individual role holders. Only return
+            // results whose principal the original message explicitly addressed.
+            let Some(bytes) = ctx.tx.get_secret(kind::MESSAGE, &prefix)? else {
+                return Ok(Ok(Vec::new()));
+            };
+            let mut results = std::collections::BTreeMap::new();
+            for mention in crate::store::stored_body(&bytes)?.mentions {
+                if let MentionTarget::Principal(principal) = mention.target
+                    && let Some(result) = ctx
+                        .tx
+                        .get(kind::MENTION_RESULT, &result_key(message, principal))?
+                {
+                    results.insert(principal, result);
+                }
+            }
+            Ok(Ok(results.into_iter().collect()))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -452,13 +753,13 @@ impl Endpoint {
             if allow && ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human
             {
                 // Only an agent's controllers loosen its consent (§12.9).
-                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                if may_pull(ctx, space, sender)? {
                     return Ok(Ok(()));
                 }
                 return Err(Outcome::SeparationRequired.into());
             }
             if allow {
-                if may_pull(ctx.tx, ctx.now, space, sender)? {
+                if may_pull(ctx, space, sender)? {
                     return Ok(Ok(()));
                 }
                 let decision = crate::TypedDecision::MentionPull {
@@ -473,16 +774,14 @@ impl Endpoint {
                     rtk_types::DurationMs::from_mins(10),
                 )?));
             }
-            ctx.tx.put(PULL, &key, &false)?;
-            ctx.tx.delete(PULL_APPROVAL, &key)?;
-            ctx.tx.delete(PULL_DECISION, &key)?;
-            ctx.tx.put(
-                PULL_GENERATION,
-                &key,
-                &generation
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+            hear_stop(
+                ctx,
+                space,
+                sender,
+                ctx.inner.device,
+                generation.checked_add(1).ok_or(Outcome::PolicyDenied)?,
             )?;
+            crate::blocks::tell(ctx, None)?;
             Ok(Ok(()))
         })
         .await?
@@ -610,19 +909,54 @@ pub(crate) fn scoped(
     readable_threads: &BTreeSet<ThreadId>,
     target: PrincipalId,
 ) -> Result<MentionResult> {
-    if !crate::space::roster(ctx, space)?
+    let member = crate::space::roster(ctx, space)?
         .iter()
-        .any(|m| m.principal == target)
-    {
-        return Ok(MentionResult::Unresolved);
-    }
-    for thread in readable_threads {
-        if ctx
-            .tx
-            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)?
-        {
-            return Ok(MentionResult::Valid);
+        .any(|m| m.principal == target);
+    rtk_wake::resolve_scoped_mention(member, readable_threads, |thread| {
+        ctx.tx
+            .exists(APPEARED, &rtk_codec::to_vec(&(space, thread, target))?)
+    })
+}
+
+/// Resolve only against the membership recorded on receipt (§6.8). Never
+/// attribute the organization of an otherwise known outsider.
+pub(crate) fn resolve_mentions(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    mentions: &mut [MentionView],
+) -> Result<()> {
+    let local: std::collections::BTreeMap<usize, rtk_wake::MentionStatus> = ctx
+        .tx
+        .get(LOCAL, &seq_key(message.space, message.seq))?
+        .unwrap_or_default();
+    for (index, mention) in mentions.iter_mut().enumerate() {
+        if local.get(&index) == Some(&rtk_wake::MentionStatus::NotNotified) {
+            continue;
         }
+        let result = held_result(ctx.tx, message, &mention.target)?;
+        if matches!(
+            result,
+            MentionResult::Unresolved | MentionResult::Revealed { .. }
+        ) {
+            continue;
+        }
+        if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
+            mention.org = if principal == ctx.principal()? {
+                Some(ctx.identity()?.credential.statement.org)
+            } else {
+                crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
+            };
+            if mention.org.is_none() {
+                continue;
+            }
+        }
+        mention.state = match result {
+            MentionResult::Valid => MentionStateView::Valid,
+            MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
+            MentionResult::Unresolved | MentionResult::Revealed { .. } => {
+                MentionStateView::MentionUnresolved
+            }
+        };
     }
-    Ok(MentionResult::Unresolved)
+    Ok(())
 }

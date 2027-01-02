@@ -52,9 +52,36 @@ pub type SqliteBroker = TestBroker<SqlitePrimaryStore, SqliteJournalStore>;
 /// The domain the test org's handles end in.
 pub const HANDLE_DOMAIN: &str = "test.example";
 
+// Only the enrollment's device number is fixed for the collision case.
+// The keys and all subsequent draws still come from independent streams.
+struct DeviceNumbers(Option<[u8; 16]>, SeededRng);
+
+impl rtk_crypto::rand_core::CryptoRng for DeviceNumbers {}
+impl rtk_crypto::rand_core::RngCore for DeviceNumbers {
+    fn next_u32(&mut self) -> u32 {
+        self.1.next_u32()
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.1.next_u64()
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.1.fill_bytes(dest);
+        if dest.len() == 16
+            && let Some(number) = self.0.take()
+        {
+            dest.copy_from_slice(&number);
+        }
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rtk_crypto::rand_core::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
 /// The trust roots of one test deployment.
 pub struct Pki {
     list_number: std::sync::atomic::AtomicU64,
+    pub same_number: Option<[u8; 16]>,
     pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
@@ -162,6 +189,7 @@ impl Pki {
     ) -> rtk_sdk::provision::Connection {
         rtk_sdk::provision::Connection {
             broker: rtk_sdk::provision::RemoteBrokerProvision {
+                server_rotations: Vec::new(),
                 endpoint: format!("wss://{address}/v1/ws"),
                 ca,
                 broker: self.broker.verifying_key(),
@@ -175,6 +203,7 @@ impl Pki {
                     signers: Some(self.signers()),
                 },
                 addresses: vec![address.ip()],
+                behind_proxy: false,
             },
             kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
@@ -233,6 +262,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            same_number: None,
             list_number: Default::default(),
             kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
@@ -302,11 +332,22 @@ impl Pki {
             .unwrap()
     }
 
+    /// An unlisted, sealed group that people are invited to, and that need not be
+    /// host-confidential.
+    pub fn unlisted(&self) -> TemplateDocument {
+        let mut document = TemplateDocument::builtin(SpaceTemplate::Team);
+        document.policy.discoverability = rtk_types::Discoverability::Unlisted;
+        document.policy.history_none = false;
+        document.policy.expansion_hold = false;
+        document.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+        document.sign(&self.release).unwrap()
+    }
+
     pub fn config(&self, keystore: Arc<MemoryKeyStore>, seed: u64) -> EndpointConfig {
         EndpointConfig {
             keystore,
             clock: self.clock.clone(),
-            rng: Box::new(SeededRng::from_u64(seed)),
+            rng: Box::new(DeviceNumbers(self.same_number, SeededRng::from_u64(seed))),
             pool: self.pool.clone(),
             profiles: self.approved(),
             trust: self.trust(),
@@ -542,7 +583,7 @@ pub fn operations() -> OperationRegistry {
         .register(
             OperationDescriptor::new(
                 NOTIFY_E3,
-                "pager.notify/1",
+                "rtk.scalar.u64/1",
                 [Right::new(NOTIFY_E3).unwrap()],
                 OpClass::Act,
                 EffectClass::E3,
@@ -899,6 +940,10 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
+                recovery_receipts: Vec::new(),
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: matches!(origin, EnrollmentOrigin::Reissued),
                 home_nonce: home_bound.then_some(nonce),
@@ -907,6 +952,7 @@ impl Member {
                 org: pki.org,
                 handle: None,
                 controller_set: Some(controllers(principal)),
+                objection_windows: Default::default(),
                 issued_at: Timestamp::from_millis(now.as_millis() - 1_000),
                 expiry: now.saturating_add(DurationMs::from_days(30)),
             },
@@ -1173,6 +1219,22 @@ async fn configure_first_consent(
             }),
             Some(rtk_policy::AgentConsentPolicy {
                 own_org: Some(pki.org),
+                operation_allow_list: if endpoint
+                    .identity()
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .kind
+                    == PrincipalKind::Agent
+                {
+                    operations()
+                        .descriptors()
+                        .map(|op| op.op_name.clone())
+                        .collect()
+                } else {
+                    Default::default()
+                },
                 ..Default::default()
             }),
         )
@@ -1315,6 +1377,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         after_certificates: 2,
         removal: Signed::sign(
             rtk_identity::DeviceSetRemoval {
+                ground: None,
                 principal: agent.principal,
                 device: agent.device,
                 removed_at: pki.now(),
@@ -1422,6 +1485,32 @@ pub async fn stopped(client: &BrokerClient) {
     tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
 }
 
+pub async fn shared_space(pki: &Pki, creator: &Member) -> SpaceId {
+    creator
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "shared history".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    history: rtk_mls::HistoryPolicy::ReShare,
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {
@@ -1495,13 +1584,17 @@ async fn join_by(
 /// The member's human confirms on a separate device that the space's audience grew (§4.3), after
 /// which what it writes reaches the newcomers. Nothing to do while no confirmation is asked for.
 pub async fn confirm_growth(member: &Member, space: SpaceId) {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    confirm_growth_with_key(member, space, &key).await;
+}
+
+pub async fn confirm_growth_with_key(member: &Member, space: SpaceId, key: &SigningKey) {
     let changes = member.endpoint.membership_changes(space).await.unwrap();
     let Some(proposal) = changes.proposal else {
         return;
     };
-    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-        .unwrap()
-        .unwrap();
     let confirmation = Signed::sign(
         rtk_proto::CeremonyConfirmation {
             proposal: proposal.id,
@@ -1512,7 +1605,7 @@ pub async fn confirm_growth(member: &Member, space: SpaceId) {
             device: member.device,
             confirmed_at: member.endpoint.now(),
         },
-        &key,
+        key,
     )
     .unwrap();
     member
@@ -1615,9 +1708,12 @@ pub async fn confirm_airlock(
 }
 
 /// A clock that runs as the system's does, by so many milliseconds off: what another machine takes the
-/// time to be. Clones run alike.
+/// time to be. Clones run alike. What it was advanced by has passed, and what it was set by has not.
 #[derive(Clone, Default)]
-pub struct OffClock(Arc<std::sync::atomic::AtomicI64>);
+pub struct OffClock(
+    Arc<std::sync::atomic::AtomicI64>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 impl OffClock {
     pub fn new(ms: i64) -> Self {
         let clock = Self::default();
@@ -1629,6 +1725,8 @@ impl OffClock {
             i64::try_from(by.as_millis()).unwrap(),
             std::sync::atomic::Ordering::SeqCst,
         );
+        self.1
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
     }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
@@ -1639,6 +1737,12 @@ impl Clock for OffClock {
         let right = rtk_env::SystemClock.now().as_millis();
         let off = self.0.load(std::sync::atomic::Ordering::SeqCst);
         Timestamp::from_millis(right.checked_add_signed(off).unwrap())
+    }
+    fn uptime(&self) -> rtk_types::Uptime {
+        let passed = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        rtk_env::SystemClock
+            .uptime()
+            .later(DurationMs::from_millis(passed))
     }
 }
 
@@ -1738,6 +1842,19 @@ pub async fn exported_messages(
     sender: &Member,
     space: rtk_types::SpaceId,
 ) -> Vec<rtk_proto::SendMessage> {
+    let items = exported_items(sender, space).await.into_iter();
+    let sent = items.filter_map(|item| match item {
+        rtk_proto::BundleItem::SignedOutbound(send) => Some(send.statement),
+        _ => None,
+    });
+    sent.collect()
+}
+
+/// What `sender` puts into files of `space` besides what the server has already.
+pub async fn exported_items(
+    sender: &Member,
+    space: rtk_types::SpaceId,
+) -> Vec<rtk_proto::BundleItem> {
     let files = sender
         .endpoint
         .export_bundle(space, rtk_types::Seq(u64::MAX), 4 * 1024 * 1024, 128)
@@ -1749,11 +1866,7 @@ pub async fn exported_messages(
             .unwrap()
             .verify(&sender.endpoint.device_key())
             .unwrap();
-        for item in bundle.items() {
-            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
-                exported.push(send.statement.clone());
-            }
-        }
+        exported.extend(bundle.items().iter().cloned());
     }
     exported
 }
@@ -1797,4 +1910,65 @@ pub fn as_published(
         ..Default::default()
     };
     policy.with_departures(&[(creator, departure)].into())
+}
+
+/// Grant the test member the spend right through a sequenced policy revision.
+pub async fn permit_spend(
+    member: &Member,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+) {
+    let endpoint = &member.endpoint;
+    let mut rights = endpoint
+        .authority_view(space, member.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(Right::new("spend").unwrap());
+    let outbox = endpoint
+        .publish_authority(
+            space,
+            member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(outbox, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+}
+
+/// Declare the member responsible for summaries without granting any extra rights.
+pub async fn declare_summarizer(
+    owner: &Member,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    member: &Member,
+) {
+    let write = rtk_sdk::RoleWrite {
+        role: "summarizer".into(),
+        expected: rtk_types::Generation(0),
+        rights: Default::default(),
+        constraints: Default::default(),
+        holders: [member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "produce summaries".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .endpoint
+        .write_role(space, write, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&member.endpoint, || async {
+        member.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
 }

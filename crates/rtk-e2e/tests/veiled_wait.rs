@@ -30,6 +30,7 @@ impl ApiExecutor for SlowUse {
             Request::Run(input) => completed(
                 id,
                 RunResult {
+                    refusals: Vec::new(),
                     request: RequestId::from_bytes([1; 16]),
                     enforcement: input.enforcement,
                     exit: Some(0),
@@ -86,6 +87,7 @@ async fn slow_veiled_use_reaches_the_local_api_cli_and_mcp() {
         secrets: vec![SecretMount {
             handle,
             environment_name: "V".into(),
+            placement: Default::default(),
             destination: "veiled".into(),
         }],
     };

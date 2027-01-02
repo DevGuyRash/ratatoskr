@@ -26,7 +26,7 @@ use rtk_proto::{
     SignedAnnotation, SignedHeader,
 };
 use rtk_types::{
-    Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
+    DeviceId, Kind, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId, Timestamp,
 };
 
 use crate::endpoint::{Ctx, Endpoint};
@@ -92,8 +92,7 @@ fn shareable(
         .check_reshare(header)
         .map_err(|error| SdkError::Outcome(rtk_types::HasOutcome::outcome(&error)))?;
     let copy = matches!(&body.payload, Payload::External(value) if value.source == RESHARE_SOURCE);
-    if body.has_timed_attachments()
-        || !can_follow(header)
+    if !can_follow(header)
         || copy
         || !(matches!(
             header.kind,
@@ -221,11 +220,16 @@ fn compose(ctx: &mut Ctx<'_>, source: MessageRef, to: &BTreeSet<PrincipalId>) ->
     });
     compose.derivative_policy = body.derivative_policy.clone();
     // Same space, same readers: the attachments keep their keys and their stored ciphertext.
-    compose.attachments = body
-        .attachments
-        .iter()
-        .map(|attachment| PreparedAttachment::shared(source, attachment))
-        .collect();
+    for attachment in &body.attachments {
+        let mut prepared = PreparedAttachment::shared(source, attachment);
+        let end = attachment.deadline(held.annotation.statement.delivered_at);
+        if end.is_some_and(|at| at <= ctx.clock) {
+            return Err(Outcome::TargetBurned.into());
+        }
+        prepared.attachment.expires_after = None;
+        prepared.attachment.expires_at = end;
+        compose.attachments.push(prepared);
+    }
     Ok(compose)
 }
 
@@ -284,6 +288,45 @@ pub(crate) fn record(
     Ok(())
 }
 
+/// The device that a shared message is signed with, if this endpoint knows its author and not yet the
+/// device. Nothing tells a forgery from a device that is only new here, so the copy waits until the
+/// device is known. It goes with what it is a copy of meanwhile.
+pub(crate) fn unknown_author(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+    body: &SealedBody,
+) -> Result<Option<DeviceId>> {
+    let Some(original) = original(body)? else {
+        return Ok(None);
+    };
+    let device = original.header.statement.sender_device;
+    if crate::facts::load(ctx.tx, original.author)?.is_none()
+        || crate::facts::has_device(ctx.tx, original.author, device)?
+    {
+        return Ok(None);
+    }
+    let copy = annotation.statement.message_ref();
+    let source = original.annotation.statement.message_ref();
+    let Ok(inner) = original.committed() else {
+        return Ok(None);
+    };
+    let mut sources = vec![source];
+    sources.extend(quoted(copy.space, &inner));
+    for source in &sources {
+        // [`record`] refuses it now.
+        if source.space != copy.space
+            || source.seq >= copy.seq
+            || crate::facts::withdrawn(ctx, source.space, source.seq)?
+        {
+            return Ok(None);
+        }
+    }
+    for source in sources {
+        crate::derivation::record_copy(ctx, source, copy)?;
+    }
+    Ok(Some(device))
+}
+
 /// Whether the copy keeps every limit its author set. The member who shares it writes its header
 /// and its policy, so it could drop an expiry or a `deny` that the original carries.
 fn follows(
@@ -296,16 +339,26 @@ fn follows(
     inner: &SealedBody,
 ) -> Result<()> {
     let (copied, source) = (&header.statement, &original.header.statement);
-    let sealed = |body: &SealedBody| -> Vec<[u8; 32]> {
-        let blobs = body.attachments.iter();
-        blobs.map(|a| a.sealed.ciphertext_hash).collect()
-    };
-    if body.has_timed_attachments()
+    if inner.file_commitment()? != source.file_commitment
+        || body.attachments.len() != inner.attachments.len()
+        || body
+            .attachments
+            .iter()
+            .zip(&inner.attachments)
+            .any(|(copy, file)| {
+                let end = file.deadline(original.annotation.statement.delivered_at);
+                file.sealed.ciphertext_hash != copy.sealed.ciphertext_hash
+                    || file.sealed.key.expose_secret() != copy.sealed.key.expose_secret()
+                    || file.size != copy.size
+                    || end.is_some_and(|limit| {
+                        copy.deadline(annotation.statement.delivered_at)
+                            .is_none_or(|at| at > limit)
+                    })
+            })
         || copied.thread != source.thread
         || matches!(copied.audience, Audience::ThreadSubscribers)
         || body.derivative_policy != inner.derivative_policy
         || copied.burn_class.hide_until_floor != source.burn_class.hide_until_floor
-        || sealed(body) != sealed(inner)
     {
         return Err(Outcome::TargetMismatch.into());
     }
@@ -326,21 +379,17 @@ fn follows(
     Ok(())
 }
 
-/// Whether this endpoint knows the author's device and the header is that device's. A device it
-/// knows as somebody else's, a signature that fails, or a device it does not know for an author
-/// whose devices it knows, refuses the copy.
+/// Whether this endpoint knows the author's device and the header is that device's. A signature of
+/// somebody else's device, one that fails, or a device it does not know for an author whose devices
+/// it knows, refuses the copy. That it knows the number as somebody else's is no proof: two people's
+/// devices can have one number.
 fn author(tx: &Tx<'_>, original: &Reshared) -> Result<bool> {
     let device = original.header.statement.sender_device;
-    match crate::facts::principal_of(tx, device)? {
-        None if crate::facts::load(tx, original.author)?.is_some() => {
-            Err(Outcome::SignatureInvalid.into())
-        }
-        None => Ok(false),
-        Some(known) if known != original.author => Err(Outcome::SignatureInvalid.into()),
-        Some(_) => match crate::facts::historical_key(tx, device, &original.header)? {
-            Some(_) => Ok(true),
-            None => Err(Outcome::SignatureInvalid.into()),
-        },
+    let signer = crate::facts::signer(tx, device, |key| original.header.verify(key).is_ok())?;
+    match signer {
+        Some(signer) if signer == original.author => Ok(true),
+        None if crate::facts::load(tx, original.author)?.is_none() => Ok(false),
+        _ => Err(Outcome::SignatureInvalid.into()),
     }
 }
 
