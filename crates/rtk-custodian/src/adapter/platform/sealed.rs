@@ -712,12 +712,12 @@ impl Client<'_> {
             .iter()
             .filter_map(|v| UserId::parse(v["sender"].as_str()?).ok())
             .collect();
-        // A failed remote key query must not block the rest of the page.
-        // Only claim a pin against a current, matching device listing.
+        // Only a successful query can say a pinned device is absent. A failed
+        // one leaves the page at the old cursor, including any late retries.
         let devices = if users.is_empty() {
             Value::Null
         } else {
-            self.query(&users).await.unwrap_or(Value::Null)
+            self.query(&users).await?
         };
         let mut chunk = Vec::new();
         let mut refused = 0usize;

@@ -4845,7 +4845,11 @@ async fn encrypted_matrix() {
         .expect("the code is in the encrypted room")
         .to_owned();
     r.confirms_link(request, held, code).await;
+    r.fake.matrix_query_unavailable(true);
     send(json!({"msgtype":"m.text","body":"this is Bob"})).await;
+    tokio::time::sleep(ROUND).await;
+    assert!(!r.heard_texts().await.iter().any(|s| s.ends_with("this is Bob")));
+    r.fake.matrix_query_unavailable(false);
     let heard = r.hears("[Matrix pinned device] this is Bob").await;
     assert_eq!(
         heard["trust"]["Linked"]["principal"],

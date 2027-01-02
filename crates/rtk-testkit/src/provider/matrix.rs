@@ -30,6 +30,7 @@ pub(super) struct Matrix {
     /// Bumped to make every position given out before unknown.
     epoch: u64,
     peer: Option<Value>,
+    query_unavailable: bool,
     bridge_keys: Value,
     to_peer: Vec<Value>,
     shared_with: Vec<String>,
@@ -92,6 +93,9 @@ impl ProviderFake {
     /// Public keys and ciphertext only. The independent client's machine lives in the test.
     pub fn matrix_peer(&self, keys: Value) {
         lock(&self.state).matrix.peer = Some(keys);
+    }
+    pub fn matrix_query_unavailable(&self, unavailable: bool) {
+        lock(&self.state).matrix.query_unavailable = unavailable;
     }
     pub fn matrix_bridge_keys(&self) -> Value {
         lock(&self.state).matrix.bridge_keys.clone()
@@ -340,6 +344,9 @@ impl Inner {
                         200,
                         json!({"one_time_key_counts":{"signed_curve25519":50}}),
                     ));
+                }
+                ["client", "v3", "keys", "query"] if self.matrix.query_unavailable => {
+                    return Some(error(503, "M_UNAVAILABLE"));
                 }
                 ["client", "v3", "keys", "query"] => {
                     return Some(json_reply(200, json!({"device_keys":devices})));
