@@ -2,8 +2,13 @@
 #![cfg(target_os = "linux")]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/deployments.rs"]
+mod deployments;
 #[path = "support/dropbox.rs"]
 mod dropbox;
+#[allow(dead_code)] // The fixture of the journal suite; the replacements here need part of it.
+#[path = "support/object_journals.rs"]
+mod journals;
 #[path = "../../rtk-broker/tests/support/live_links.rs"]
 mod live_links;
 #[path = "support/lost_stores.rs"]
