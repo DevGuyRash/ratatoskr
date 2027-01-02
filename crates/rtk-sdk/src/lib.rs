@@ -204,7 +204,8 @@ mod identity_recovery;
 mod identity_ticket;
 mod parent_ticket;
 pub use parent_ticket::{
-    AddedAgent, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+    AddedAgent, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents, OpenTicket,
+    OpenTickets, OpenTicketsRequest,
 };
 mod probation;
 pub use probation::OwnProbation;
@@ -322,7 +323,7 @@ pub use space_close::SpaceClosure;
 pub mod space_management;
 mod store;
 #[doc(hidden)]
-pub use store::watch_decodes;
+pub use store::{Work, watch_work};
 mod trust;
 mod verification;
 mod who;

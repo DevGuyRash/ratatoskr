@@ -1542,7 +1542,14 @@ fn record_verified(
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         if facts.chain.len() < old.chain.len() || facts.chain[..old.chain.len()] != old.chain[..] {
-            tracing::warn!(target: "rtk_sdk", "refused a device-set chain that does not extend the recorded one");
+            note!(
+                Refused,
+                Step::Journal,
+                "refused a device-set chain that does not extend the recorded one",
+                principal = facts.credential.statement.principal_id,
+                held = old.chain.len(),
+                offered = facts.chain.len()
+            );
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         for evidence in old.kt {
@@ -1971,7 +1978,12 @@ fn advance(old: Option<(FeedHead, Timestamp)>, new: (FeedHead, Timestamp)) -> Re
             return Err(SdkError::Outcome(Outcome::PolicyInputStale));
         }
         if new.0.position == old.position && new.0.hash != old.hash {
-            tracing::warn!(target: "rtk_sdk", "authority feed head forked; refused");
+            note!(
+                Refused,
+                Step::Journal,
+                "authority feed head forked; refused",
+                position = new.0.position
+            );
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
     }
@@ -2265,7 +2277,13 @@ fn current_home_feeds(tx: &Tx<'_>, now: Timestamp) -> Result<Marks> {
     let fresh =
         feeds_fresh(&marks, now, &bounds) && within(marks.kt_at, now, bounds.kt_max_staleness());
     if !fresh {
-        tracing::info!(target: "rtk_sdk", "refused an effect-starting action under stale authority");
+        note!(
+            Refused,
+            Step::Policy,
+            "refused an effect-starting action under stale authority",
+            feeds_fresh = feeds_fresh(&marks, now, &bounds),
+            log_read = marks.kt_at
+        );
         return Err(SdkError::Outcome(Outcome::PolicyInputStale));
     }
     Ok(marks)

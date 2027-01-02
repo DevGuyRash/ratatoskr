@@ -118,13 +118,9 @@ impl SigningKey {
     }
     /// A fresh key of class `class`.
     pub fn generate(rng: &mut dyn Rng, class: KeyClass) -> Self {
-        let mut rng = rng;
-        SigningKey {
-            inner: Box::new(SigningMaterial::Local(ed25519_dalek::SigningKey::generate(
-                &mut rng,
-            ))),
-            class,
-        }
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self::from_seed(&seed, class)
     }
 
     /// Rebuild a key from its 32-byte seed (used by key stores).
@@ -197,6 +193,12 @@ impl Clone for SigningKey {
 /// An Ed25519 public key. Encodes as its 32 bytes; decoding rejects non-canonical points.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VerifyingKey(ed25519_dalek::VerifyingKey);
+
+impl rtk_types::BrokerKey for VerifyingKey {
+    fn digest(&self) -> [u8; 32] {
+        crate::sha256(&self.to_bytes())
+    }
+}
 
 impl VerifyingKey {
     /// Parse a public key, refusing encodings that are not valid curve points.

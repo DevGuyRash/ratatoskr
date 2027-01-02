@@ -1066,9 +1066,13 @@ where
             self.repairs().complete(scope);
             Ok(())
         } else {
-            tracing::warn!(
-                ?scope,
-                "the authority journal could not be applied; scope blocked"
+            note!(
+                Warn,
+                Step::Journal,
+                "the authority journal could not be applied; scope blocked",
+                space = scope.space(),
+                principal = scope.principal(),
+                org = scope.org()
             );
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         }
@@ -2106,7 +2110,14 @@ pub(crate) async fn recover_pending<P, J>(
             match recover_page(&shared, kind, after).await {
                 Ok(next) => after = next,
                 Err(error) => {
-                    tracing::warn!(%error, ?kind, "pending journal applications could not be checked")
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "pending journal applications could not be checked",
+                        evidence = kind == JournalKind::Evidence,
+                        outcome = rtk_types::HasOutcome::outcome(&error),
+                        development_detail = rtk_env::log::causes(&error)
+                    )
                 }
             }
         }
@@ -2182,19 +2193,40 @@ where
                 }
             }
             Ok(Err(error)) => {
-                tracing::warn!(%error, ?kind, ?scope, "journal application will be retried")
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "journal application will be retried",
+                    evidence = kind == JournalKind::Evidence,
+                    space = scope.space(),
+                    principal = scope.principal(),
+                    org = scope.org(),
+                    outcome = rtk_types::HasOutcome::outcome(&error),
+                    development_detail = rtk_env::log::causes(&error)
+                )
             }
-            Err(_) => tracing::warn!(
-                ?kind,
-                ?scope,
-                "journal application timed out and will be retried"
+            Err(_) => note!(
+                Warn,
+                Step::Journal,
+                "journal application timed out and will be retried",
+                evidence = kind == JournalKind::Evidence,
+                space = scope.space(),
+                principal = scope.principal(),
+                org = scope.org()
             ),
         }
     }
     if !done.is_empty()
         && let Err(error) = journal.acknowledge_applications(&done).await
     {
-        tracing::warn!(%error, ?kind, "applied positions will be checked again");
+        note!(
+            Warn,
+            Step::Journal,
+            "applied positions will be checked again",
+            evidence = kind == JournalKind::Evidence,
+            outcome = rtk_types::HasOutcome::outcome(&error),
+            development_detail = rtk_env::log::causes(&error)
+        );
     }
     // Only a space actor can move the sequencer fences and reload its view.
     // A busy actor leaves the hint for another pass.
@@ -2202,7 +2234,14 @@ where
         let available = match shared.leases.available(spaces).await {
             Ok(scopes) => scopes,
             Err(error) => {
-                tracing::warn!(%error, ?kind, "space recovery will be retried");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "space recovery will be retried",
+                    evidence = kind == JournalKind::Evidence,
+                    outcome = rtk_types::HasOutcome::outcome(&error),
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 return Ok(next);
             }
         };
@@ -3609,10 +3648,12 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         || previous.is_some()
         || tx.get(evidence_gap_id(record.request_id)).await?.is_some()
         || tx
-            .get(state_key(
-                "reconciliation-ended",
-                record.effect_id.as_bytes(),
-            ))
+            .get(state_key(ENDED, record.effect_id.as_bytes()))
+            .await?
+            .is_some()
+        // A broker whose requests had one effect each kept it under the request.
+        || tx
+            .get(state_key(ENDED, record.request_id.as_bytes()))
             .await?
             .is_some()
     {
@@ -3627,6 +3668,9 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     }
     Ok(())
 }
+
+/// The effects whose last reconciliation leaves nothing more to decide.
+const ENDED: &str = "reconciliation-ended";
 
 fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::DedupKey {
     if record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16]) {
@@ -3740,11 +3784,8 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 if record.resolution != rtk_proto::Resolution::ConfirmedNotDone
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
-                    tx.put(
-                        state_key("reconciliation-ended", record.effect_id.as_bytes()),
-                        Vec::new(),
-                    )
-                    .await?;
+                    tx.put(state_key(ENDED, record.effect_id.as_bytes()), Vec::new())
+                        .await?;
                 }
                 tx.put(
                     reconciliation_key(record),

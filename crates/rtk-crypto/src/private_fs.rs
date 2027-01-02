@@ -30,6 +30,122 @@ pub fn sync_directory(path: impl AsRef<Path>) -> io::Result<()> {
     }
 }
 
+/// A directory held open, where the system has calls that take one. The names used in it need no
+/// path then: a process that gave up every path still keeps its files there (§17.5 "FreeBSD"), and
+/// nobody can put another directory in its place.
+pub struct Directory {
+    #[cfg(unix)]
+    held: std::os::fd::OwnedFd,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+#[cfg(unix)]
+impl Directory {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        use nix::fcntl::{AT_FDCWD, OFlag, openat};
+        let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+        let held = openat(
+            AT_FDCWD,
+            path.as_ref(),
+            flags,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        Ok(Self { held })
+    }
+    /// Create the owner-only file `name`, which must not exist.
+    pub fn create(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::Mode,
+        };
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        Ok(openat(&self.held, name.as_ref(), flags, mode)?.into())
+    }
+    /// Open `name` for reading, without following a link or waiting for a pipe.
+    pub fn read(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        use nix::{
+            fcntl::{OFlag, openat},
+            sys::stat::Mode,
+        };
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        Ok(openat(&self.held, name.as_ref(), flags, Mode::empty())?.into())
+    }
+    pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+        Ok(nix::fcntl::renameat(
+            &self.held,
+            from.as_ref(),
+            &self.held,
+            to.as_ref(),
+        )?)
+    }
+    pub fn remove(&self, name: impl AsRef<Path>) -> io::Result<()> {
+        use nix::unistd::{UnlinkatFlags, unlinkat};
+        Ok(unlinkat(
+            &self.held,
+            name.as_ref(),
+            UnlinkatFlags::NoRemoveDir,
+        )?)
+    }
+    fn flush(&self) -> io::Result<()> {
+        Ok(nix::unistd::fsync(&self.held)?)
+    }
+}
+#[cfg(not(unix))]
+impl Directory {
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Ok(Self {
+            path: path.as_ref().to_owned(),
+        })
+    }
+    /// Create the owner-only file `name`, which must not exist.
+    pub fn create(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        create(self.path.join(name))
+    }
+    /// Open `name` for reading.
+    pub fn read(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        open(self.path.join(name))
+    }
+    pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+        std::fs::rename(self.path.join(from), self.path.join(to))
+    }
+    pub fn remove(&self, name: impl AsRef<Path>) -> io::Result<()> {
+        std::fs::remove_file(self.path.join(name))
+    }
+    fn flush(&self) -> io::Result<()> {
+        sync_directory(&self.path)
+    }
+}
+impl Directory {
+    /// As [`sync_directory`]. The failpoint `keyfile.sync_parent` makes it fail.
+    pub fn sync(&self) -> io::Result<()> {
+        rtk_env::failpoint!("keyfile.sync_parent").map_err(io::Error::other)?;
+        self.flush()
+    }
+    /// Write the owner-only file `name` whole or not at all. An error after which it has been
+    /// replaced says so with the second value.
+    pub fn replace(&self, name: impl AsRef<Path>, bytes: &[u8]) -> Result<(), (io::Error, bool)> {
+        let name = name.as_ref();
+        let mut written = name.as_os_str().to_owned();
+        written.push(format!(
+            ".{:016x}.tmp",
+            rand_core::RngCore::next_u64(&mut rand_core::OsRng)
+        ));
+        let write = || {
+            let mut file = self.create(&written)?;
+            let wrote = io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all());
+            drop(file);
+            wrote
+                .and_then(|()| self.rename(&written, name))
+                .inspect_err(|_| {
+                    let _ = self.remove(&written);
+                })
+        };
+        write().map_err(|error| (error, false))?;
+        self.sync().map_err(|error| (error, true))
+    }
+}
+
 /// Open a regular file for reading without following a final symlink or
 /// waiting on a FIFO. Check the descriptor that will supply the bytes.
 #[cfg(unix)]

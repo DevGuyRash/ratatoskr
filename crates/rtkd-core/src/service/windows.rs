@@ -350,14 +350,10 @@ fn served_mark(service: Service) -> PathBuf {
 }
 
 /// Those of `services` that began to act for someone under `attempt`.
-pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> BTreeSet<Service> {
-    let serves = |service: &Service| {
-        let mut mark = String::new();
-        File::open(served_mark(*service))
-            .and_then(|file| file.take(64).read_to_string(&mut mark))
-            .is_ok_and(|_| mark == attempt)
-    };
-    services.iter().copied().filter(serves).collect()
+pub(super) fn served(services: &BTreeSet<Service>, attempt: &str) -> Result<BTreeSet<Service>> {
+    super::read_served(services, attempt, |service| {
+        File::open(served_mark(service))
+    })
 }
 
 /// What identifies an unchanged file without reading it again: only an administrator could change
@@ -736,7 +732,15 @@ fn report(state: ServiceState, exit: u32) {
     if let Some(handle) = STATUS.get()
         && let Err(error) = handle.set_service_status(status)
     {
-        tracing::warn!(target: "rtk_service", %error, "the service manager was not told");
+        note!(
+            Warn,
+            Step::Process,
+            "the service manager was not told",
+            os_error = match &error {
+                windows_service::Error::Winapi(error) => error.raw_os_error(),
+                _ => None,
+            }
+        );
     }
 }
 
@@ -755,8 +759,20 @@ fn service_main(_: Vec<OsString>) {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     };
-    let Ok(handle) = service_control_handler::register(&work.name, handler) else {
-        return;
+    let handle = match service_control_handler::register(&work.name, handler) {
+        Ok(handle) => handle,
+        Err(error) => {
+            note!(
+                Error,
+                Step::Process,
+                "the service manager takes no control handler; the service does not run",
+                os_error = match &error {
+                    windows_service::Error::Winapi(error) => error.raw_os_error(),
+                    _ => None,
+                }
+            );
+            return;
+        }
     };
     let _ = STATUS.set(handle);
     if let Some(service) = work.service {

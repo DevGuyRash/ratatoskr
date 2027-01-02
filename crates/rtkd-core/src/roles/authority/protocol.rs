@@ -76,6 +76,7 @@ pub enum AuthorityRequest {
     BindRecoverySigner(Signed<rtk_identity::RecoveryBinding>),
     Revoke(Signed<OperatorCommand<Revoke>>),
     EndProbation(Signed<OperatorCommand<rtk_authority::EndProbation>>),
+    Tickets(Signed<OperatorCommand<rtk_authority::TicketAction>>),
     /// A configured broker reads authority events and public notifications from a cursor.
     Feed(Signed<AuthorityFeedRequest>),
     Lookup(rtk_kt::LookupIdentifier),
@@ -159,6 +160,7 @@ pub enum AuthorityResponse {
         Box<std::result::Result<rtk_identity::TicketGrant, rtk_identity::AgentTicketRefusal>>,
     ),
     Ticket(Box<EnrollmentTicket>),
+    OpenTickets(rtk_identity::OpenTickets),
     HumanInvitation(Box<EnrollmentTicket>, rtk_crypto::X25519Public),
     Members(rtk_authority::MemberPage),
     DeviceCode {

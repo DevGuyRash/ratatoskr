@@ -123,6 +123,30 @@ pub const WRITTEN_BY_NEWER: &str =
     "was written by a newer version of Ratatoskr; install that version or a later one to read it";
 pub use ser::{write_bytes, write_uvarint};
 
+/// An explicit discriminator for a standalone version-one file. Keep this
+/// reader for the lifetime of that format. Each file family can introduce
+/// a separate reader without changing the others or any inner RCE value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct FormatV1;
+
+impl From<FormatV1> for u32 {
+    fn from(_: FormatV1) -> Self {
+        1
+    }
+}
+
+impl TryFrom<u32> for FormatV1 {
+    type Error = &'static str;
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self),
+            0 => Err("invalid file format"),
+            _ => Err(UNSUPPORTED_RECORD_VERSION),
+        }
+    }
+}
+
 /// Decoding limits applied to untrusted input before and during parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

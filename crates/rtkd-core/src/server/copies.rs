@@ -686,6 +686,15 @@ pub fn restore(backup: &Path, layout: &Layout, witnessed: Option<&Path>) -> Resu
                 .map_err(domain)?;
         }
     }
+    for journal in [&config.journal.authority, &config.journal.evidence] {
+        if let Some(rtk_broker::config::JournalTarget::Sqlite { path }) = journal {
+            let name = path
+                .file_name()
+                .ok_or_else(|| Error::malformed("journal filename"))?;
+            rtk_store::SqliteJournalStore::check_layout(&source.broker().join(name))
+                .map_err(domain)?;
+        }
+    }
     let id = final_id(&source.root)?;
     let mut staging = Staging::new(&source.root, &layout.root, id)?;
     let taken = |by: &Unfinished| source.root.join(format!("{USED}{}", by.id));

@@ -252,6 +252,17 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
 
     // Any edit to the authenticated file fails to unlock or parse.
     let original = fs::read(&path).unwrap();
+    let mut newer = original.clone();
+    let tag = b"\x06format\x01";
+    let at = newer.windows(tag.len()).position(|w| w == tag).unwrap();
+    newer[at + tag.len() - 1] = 2;
+    fs::write(&path, &newer).unwrap();
+    let error = FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here)
+        .err()
+        .unwrap();
+    assert_eq!(error.outcome(), rtk_types::Outcome::CapabilityAbsent);
+    assert!(error.to_string().contains("newer version"));
+    assert_eq!(fs::read(&path).unwrap(), newer);
     for index in [0, original.len() / 2, original.len() - 1] {
         let mut edited = original.clone();
         edited[index] ^= 0x01;
@@ -260,6 +271,7 @@ fn wrong_secrets_tampering_and_open_permissions_are_refused() {
             FileKeyStore::open(&path, Unlock::Passphrase(&passphrase), &here),
             Err(KeyStoreError::UnlockFailed
                 | KeyStoreError::Malformed
+                | KeyStoreError::Newer
                 | KeyStoreError::UnsupportedFormat(_)
                 | KeyStoreError::MachineBindingMismatch)
         ));

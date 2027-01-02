@@ -98,7 +98,7 @@ async fn exercise(scenario: Scenario) {
     if !moving {
         command.arg("--announce-lan");
     }
-    command.arg("--config").arg(&config).env("RUST_LOG", "warn");
+    command.arg("--config").arg(&config);
     let broker = support::Process::spawn(command, &env.path("captures"), "lan-broker");
     tokio::time::timeout(Duration::from_secs(60), async {
         while tokio::net::TcpStream::connect((if restart { "::1" } else { "127.0.0.1" }, port))
@@ -261,8 +261,7 @@ async fn exercise(scenario: Scenario) {
         let mut command = std::process::Command::new(daemon.executable());
         command
             .args(["broker", "--announce-lan", "--config"])
-            .arg(&config)
-            .env("RUST_LOG", "warn");
+            .arg(&config);
         (
             support::Process::spawn(command, &env.path("captures"), "moved"),
             None,

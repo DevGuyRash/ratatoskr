@@ -557,6 +557,30 @@ async fn an_andon_for_a_role_reaches_its_holders_and_names_who_joins_later() {
     );
     stopped(&[apart]).await;
     assert_eq!(list().await.joined_later, []);
+
+    // Once more reaches whoever could still be held for the role, and not who was stopped apart.
+    let mut again = vec![AndonScope::Principal(owner), AndonScope::Principal(worker)];
+    again.sort_by_key(|scope| match scope {
+        AndonScope::Principal(principal) => Some(*principal),
+        AndonScope::Space => None,
+    });
+    assert_eq!(send(AndonTarget::Role("worker".into()), false).await, again);
+    let other = f.members[1].endpoint();
+    let main = other.space_info(f.space).await.unwrap().main_thread;
+    let marker = f.members[0]
+        .endpoint()
+        .send_text(f.space, main, "after both".into())
+        .await
+        .unwrap();
+    until(async || {
+        let sent = f.members[0].endpoint().sent_ref(marker).await;
+        match sent {
+            Ok(sent) => other.space_info(f.space).await.unwrap().cursor >= sent.seq,
+            Err(_) => false,
+        }
+    })
+    .await;
+    stopped(&[apart]).await;
     a.close().await;
     f.close().await;
 }

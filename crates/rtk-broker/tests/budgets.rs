@@ -206,6 +206,7 @@ async fn reservations(env: Env) {
         Outcome::BudgetDenied
     );
     let ambiguous = BudgetSettle {
+        approvals: None,
         space,
         ledger: "compute".into(),
         request: messages[winner].header.statement.request_id,
@@ -368,6 +369,7 @@ async fn compacted(env: Env) {
         let request = priced(&owner, space, 1, &spec());
         open_or_refusal::<SendAccepted>(&client.call(&request).await).unwrap();
         let settle = BudgetSettle {
+            approvals: None,
             space,
             ledger: "compute".into(),
             request: request.header.statement.request_id,

@@ -1,4 +1,5 @@
 //! Family membership and authorization of parent-issued agent tickets (PRD §4.2).
+use crate::{EnrollmentMode, EnrollmentTicketId};
 use rtk_crypto::{KeyClass, StatementClass, X25519Public};
 use rtk_proto::{PrincipalCredential, PrincipalKind, Statement};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, Timestamp};
@@ -101,6 +102,49 @@ impl Statement for AgentTicketRequest {
     }
 }
 
+/// A ticket nobody has used and that hasn't lapsed (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTicket {
+    pub id: EnrollmentTicketId,
+    pub mode: EnrollmentMode,
+    /// The member whose agent it makes.
+    pub parent: Option<PrincipalId>,
+    pub issued_at: Timestamp,
+    pub expires: Timestamp,
+    /// Whether it would admit somebody now: the member it is for and the device that asked for it
+    /// still stand.
+    pub stands: bool,
+}
+
+/// What an authority answers about open tickets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenTickets {
+    pub open: Vec<OpenTicket>,
+    /// Who came in with the ticket that was to be withdrawn, before it was.
+    pub used_by: Option<PrincipalId>,
+}
+
+/// A device of `parent` asks which tickets for agents of that member, or of agents that came in
+/// through it, are still open. With `withdraw` that one ends first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenTicketsRequest {
+    pub parent: PrincipalId,
+    pub device: DeviceId,
+    pub withdraw: Option<EnrollmentTicketId>,
+    pub asked_at: Timestamp,
+}
+impl OpenTicketsRequest {
+    pub fn is_fresh(&self, now: Timestamp) -> bool {
+        self.asked_at.is_fresh(now, DurationMs::from_mins(10))
+    }
+}
+impl Statement for OpenTicketsRequest {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.sdk.open-tickets-request/1", KeyClass::Device)
+    }
+}
+
 impl AgentTicketRules {
     pub fn permits(&self, parent: &PrincipalCredential) -> Result<(), AgentTicketRefusal> {
         match self.from {
@@ -135,8 +179,18 @@ pub struct AgentFamilies(BTreeMap<PrincipalId, (PrincipalId, Option<Timestamp>)>
 
 impl AgentFamilies {
     pub fn record(&mut self, member: &PrincipalCredential, active_since: Option<Timestamp>) {
-        if let Some(parent) = member.agent_of {
-            self.0.insert(member.principal_id, (parent, active_since));
+        self.link(member.principal_id, member.agent_of, active_since);
+    }
+
+    /// As [`Self::record`], for whoever holds only the line of descent.
+    pub fn link(
+        &mut self,
+        member: PrincipalId,
+        agent_of: Option<PrincipalId>,
+        active_since: Option<Timestamp>,
+    ) {
+        if let Some(parent) = agent_of {
+            self.0.insert(member, (parent, active_since));
         }
     }
 
@@ -150,6 +204,11 @@ impl AgentFamilies {
 
     pub fn root(&self, id: PrincipalId) -> PrincipalId {
         self.ancestors(id).last().unwrap_or(id)
+    }
+
+    /// Whether `id` is `parent`, or came in through it over any number of generations.
+    pub fn includes(&self, parent: PrincipalId, id: PrincipalId) -> bool {
+        id == parent || self.ancestors(id).any(|held| held == parent)
     }
 
     pub fn live(&self, parent: PrincipalId) -> impl Iterator<Item = (PrincipalId, Timestamp)> + '_ {

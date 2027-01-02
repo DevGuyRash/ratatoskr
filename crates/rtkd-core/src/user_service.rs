@@ -862,7 +862,7 @@ mod tests {
             agent
                 .matches("<string>/home/a b/50%\"$HOME\"\\x&amp;&lt;y&gt;</string>")
                 .count(),
-            4
+            5
         );
     }
 

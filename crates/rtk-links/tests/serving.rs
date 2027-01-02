@@ -233,7 +233,7 @@ async fn exercise<P: JournalApplier, J: JournalStore>(primary: &P, journal: &J) 
     );
     assert!(store.declaration_outbox(id(25)).await.unwrap().is_none());
     let (live, _) = activate(spec(18, LinkLevel::L1, LinkVerb::View));
-    let identity = age::x25519::Identity::generate();
+    let identity = rtk_crypto::classic_age_identity();
     let large = age::encrypt(&identity.to_public(), &vec![42u8; 2 * 1024 * 1024]).unwrap();
     let size = large.len();
     store

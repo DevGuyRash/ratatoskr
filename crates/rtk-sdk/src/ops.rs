@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use rtk_crypto::EffectKey;
 use rtk_delivery::Register;
+use rtk_env::log::{Step, note};
 use rtk_links::locator::{self, LocatorKey};
 use rtk_policy::AgentConsentPolicy;
 use rtk_proto::{
@@ -524,6 +525,8 @@ pub struct RegisterValue {
     pub seq: Seq,
     /// Its value.
     pub value: Vec<u8>,
+    /// A conditional write in this chain compared against a header alone.
+    pub unseen_base: bool,
 }
 
 pub use rtk_wake::MentionResult;
@@ -610,6 +613,8 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 // The space-scoped digest allows matching a later name without listing old names.
 pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
 const INHERITED: &str = "register-inherited";
+pub(crate) const STATE_HEADER: &str = "register-header-only";
+const UNSEEN: &str = "register-unseen-base";
 const INHERITED_ENDS: &str = "register-inherited-ends";
 pub(crate) type RegisterEnds = std::collections::BTreeMap<Seq, Timestamp>;
 
@@ -620,7 +625,7 @@ fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
 pub(crate) fn register_snapshot(
     ctx: &Ctx<'_>,
     space: SpaceId,
-) -> Result<(RegisterSnapshot, RegisterEnds)> {
+) -> Result<(RegisterSnapshot, RegisterEnds, BTreeSet<Seq>)> {
     let tx = ctx.tx;
     let mut snapshot = inherited(tx, space)?;
     let mut ends: RegisterEnds = tx
@@ -658,7 +663,13 @@ pub(crate) fn register_snapshot(
             }
         }
     }
-    Ok((snapshot, ends))
+    let mut unseen = BTreeSet::new();
+    for &seq in snapshot.values().flatten() {
+        if tx.exists(UNSEEN, &seq_key(space, seq))? {
+            unseen.insert(seq);
+        }
+    }
+    Ok((snapshot, ends, unseen))
 }
 
 pub(crate) fn inherit_registers(
@@ -667,6 +678,7 @@ pub(crate) fn inherit_registers(
     commit: Seq,
     mut snapshot: RegisterSnapshot,
     mut ends: RegisterEnds,
+    unseen: &BTreeSet<Seq>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for versions in snapshot.values() {
@@ -676,13 +688,19 @@ pub(crate) fn inherit_registers(
             }
         }
     }
+    if !unseen.is_subset(&seen) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     // On readmission keep the values we already hold. Never turn a locally
     // erased version back into a readable write.
     for name in register_names(tx, space)? {
         let key = register_key(space, &name);
         if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
             for (seq, _, _) in register_log(tx, &key)?.writes {
-                versions.remove(&seq);
+                if versions.remove(&seq) && !unseen.contains(&seq) {
+                    // A holder with a checked chain confirms this very version.
+                    tx.delete(UNSEEN, &seq_key(space, seq))?;
+                }
                 ends.remove(&seq);
             }
         }
@@ -690,6 +708,17 @@ pub(crate) fn inherit_registers(
     snapshot.retain(|_, versions| !versions.is_empty());
     if !ends.keys().all(|seq| seen.contains(seq)) {
         return Err(Outcome::HeaderMismatch.into());
+    }
+    for &seq in snapshot.values().flatten() {
+        let key = seq_key(space, seq);
+        // Its register is now known. It can no longer stand in for
+        // an opaque base of some other name.
+        tx.delete(STATE_HEADER, &key)?;
+        if unseen.contains(&seq) {
+            tx.put(UNSEEN, &key, &())?;
+        } else {
+            tx.delete(UNSEEN, &key)?;
+        }
     }
     tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
     tx.put(INHERITED, space.as_bytes(), &snapshot)
@@ -707,6 +736,38 @@ pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<
         tx.put(INHERITED, space.as_bytes(), &snapshot)?;
     }
     Ok(())
+}
+
+// This comparison can establish only a possibility. The name and the old
+// condition were sealed. Use sequencing time here even during late catch-up.
+fn possible_base(ctx: &Ctx<'_>, record: &SpaceRecord, seq: Seq, at: Timestamp) -> Result<bool> {
+    let key = seq_key(record.space, seq);
+    if !ctx.tx.exists(STATE_HEADER, &key)? {
+        return Ok(false);
+    }
+    let Some(held) = receive::message(ctx.tx, record.space, seq)? else {
+        return Ok(false);
+    };
+    if crate::facts::burn_notice(ctx.tx, record.space, seq)?.is_some() {
+        // The burn feed may already have passed the ordered receiver.
+        let proof = ctx
+            .tx
+            .get::<Signed<rtk_proto::Tombstone>>("burn-tombstone", &key)?;
+        if proof.is_none_or(|p| p.statement.time <= at) {
+            return Ok(false);
+        }
+    }
+    let header = &held.header.statement;
+    let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
+    let class = crate::dispatch::effective_burn(ctx, record, held.reference(), header)?;
+    Ok(rtk_retention::policy::next_deadline(
+        &envelope,
+        &class,
+        held.annotation.statement.delivered_at,
+        None,
+        None,
+    )?
+    .is_none_or(|end| end > at))
 }
 
 fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
@@ -845,6 +906,7 @@ fn register_through(
                 return Ok(Ok(Some(RegisterValue {
                     seq: current.seq,
                     value: current.value,
+                    unseen_base: ctx.tx.exists(UNSEEN, &seq_key(space, current.seq))?,
                 })));
             }
             // A preview evaluates expiry without changing the stored log.
@@ -1000,7 +1062,14 @@ pub(crate) fn apply_sequenced(
         // for as long as it is held anywhere.
         let told = crate::derivation::tell_members(ctx, message, body);
         if let Err(outcome) = receive::verdict(told)? {
-            tracing::warn!(target: "rtk_sdk", %outcome, "no note about where a copy came from");
+            note!(
+                Warn,
+                Step::Reception,
+                "no note about where a copy came from",
+                space = message.space,
+                seq = message.seq,
+                outcome
+            );
         }
     }
     crate::reshare::record(ctx, annotation, header, body)?;
@@ -1177,7 +1246,15 @@ pub(crate) fn apply_sequenced(
                     ctx.tx.raw().execute_batch("RELEASE old_control")?;
                     // What it names may be history here as well. Nobody is told that it was refused.
                     if let Err(outcome) = receive::verdict(settled)? {
-                        tracing::info!(target: "rtk_sdk", %outcome, "nothing here for an old control to take away");
+                        note!(
+                            Info,
+                            Step::Reception,
+                            "nothing here for an old control to take away",
+                            space = message.space,
+                            seq = message.seq,
+                            sender,
+                            outcome
+                        );
                     }
                 }
             }
@@ -1428,26 +1505,58 @@ pub(crate) fn apply_sequenced(
                 if let Err(error) =
                     crate::identity_journal::receive(ctx, record.space, sender, bytes)
                 {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an identity notice");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored an identity notice",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             crate::identity_link::DEVICE_SET_CONTROL if !own => {
                 if let Err(error) = crate::identity_link::receive(ctx, sender, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-set notice");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a device-set notice",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             // Also from a stale bundle: the statement authenticates itself and only adds to the
             // device's history, and the commit that installs the new key waits for it.
             crate::device_rotation::DEVICE_ROTATION_CONTROL if !own => {
                 if let Err(error) = crate::device_rotation::receive(ctx, sender, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored a device-key rotation");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a device-key rotation",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             // Also from a stale bundle: it authenticates itself, only ever moves the root on, and a
             // control behind it may be signed under the new root.
             crate::trust::ORG_ROOT_CONTROL if !own => {
                 if let Err(error) = crate::trust::receive(ctx, record.space, bytes) {
-                    tracing::info!(target: "rtk_sdk", outcome = %error.outcome(), "ignored an org-root statement");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored an org-root statement",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome = error.outcome()
+                    );
                 }
             }
             crate::join_flow::DECISION_CONTROL if !history_only => {
@@ -1475,14 +1584,30 @@ pub(crate) fn apply_sequenced(
             crate::blocks::CONTROL | crate::blocks::CHANGES_CONTROL if !own => {
                 let heard = crate::blocks::receive(ctx, record, sender, name, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on blocks");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a word on blocks",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             // What fits a commitment in the journal fits it whenever it is read.
             crate::openings::CONTROL if !own => {
                 let heard = crate::openings::receive(ctx, record, sender, bytes);
                 if let Err(outcome) = receive::verdict(heard)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "ignored a word on consent statements");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a word on consent statements",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             // A withdrawal's authority is its release signature and it only ever refuses more,
@@ -1572,7 +1697,15 @@ pub(crate) fn apply_sequenced(
                 // A resolution that does not verify is not one; the message stays history.
                 if let Err(error) = crate::effect::record_reconciliation(ctx, record.space, bytes) {
                     let outcome = void(error)?;
-                    tracing::info!(target: "rtk_sdk", outcome = %outcome, "ignored a reconciliation");
+                    note!(
+                        Info,
+                        Step::Reception,
+                        "ignored a reconciliation",
+                        space = message.space,
+                        seq = message.seq,
+                        sender,
+                        outcome
+                    );
                 }
             }
             _ => {}
@@ -1632,7 +1765,19 @@ pub(crate) fn apply_sequenced(
                 register.burn(prior.seq)?;
                 log = register_log(ctx.tx, &key)?;
             }
-            if let Some(seq) = inherited_head(ctx, record.space, &key)?
+            let mut head = inherited_head(ctx, record.space, &key)?
+                .max(register.current().map(|current| current.seq));
+            let mut unseen = false;
+            if let Some(base) = write.if_seq {
+                if base < message.seq && Some(base) > head && possible_base(ctx, record, base, at)?
+                {
+                    head = Some(base);
+                    unseen = true;
+                } else if Some(base) == head {
+                    unseen = ctx.tx.exists(UNSEEN, &seq_key(record.space, base))?;
+                }
+            }
+            if let Some(seq) = head
                 && register.current().is_none_or(|current| seq > current.seq)
             {
                 // A comparison base only. Never persist or expose a synthetic value.
@@ -1656,6 +1801,19 @@ pub(crate) fn apply_sequenced(
             );
             if let Err(error) = result {
                 return Ok(own.then(|| error.outcome()));
+            }
+            if unseen {
+                ctx.tx
+                    .put(UNSEEN, &seq_key(record.space, message.seq), &())?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Message,
+                    "conditional register write rests on an unseen base",
+                    from = false,
+                    to = true,
+                    space = record.space,
+                    seq = message.seq
+                );
             }
             log.writes.push((message.seq, write.clone(), false));
             let mode: rtk_delivery::RegisterHistory = ctx
@@ -1741,7 +1899,16 @@ pub(crate) fn apply_sequenced(
                 // A request ID already held for another message is a conflicting identity:
                 // the first stands and this one is not executable.
                 let outcome = void(error)?;
-                tracing::warn!(target: "rtk_sdk", outcome = %outcome, "refused a conflicting request identity");
+                note!(
+                    Refused,
+                    Step::Reception,
+                    "refused a conflicting request identity",
+                    space = message.space,
+                    seq = message.seq,
+                    sender,
+                    request = header.statement.request_id,
+                    outcome
+                );
                 return Ok(own.then_some(outcome));
             }
             let held_request =
@@ -1950,9 +2117,22 @@ fn keep_locator_key(
 ) -> Result<()> {
     let mut storage_key = space.as_bytes().to_vec();
     storage_key.extend_from_slice(&id.0);
-    // Members keep every locator key the space has had (append-only, §6.12).
-    if !tx.exists(kind::LOCATOR_KEY, &storage_key)? {
-        tx.put_with_secret(kind::LOCATOR_KEY, &storage_key, &id, Some(key.as_slice()))?;
+    let keep = |at: &[u8], key: &[u8]| tx.put_with_secret(kind::LOCATOR_KEY, at, &id, Some(key));
+    // Members keep every locator key the space has had (append-only, §6.12). Any member can send
+    // another key under an ID that is in use, and a newcomer can't tell which one came first. It
+    // keeps both, and only the right one opens a locator.
+    match tx.get_secret(kind::LOCATOR_KEY, &storage_key)? {
+        None => keep(&storage_key, key.as_slice())?,
+        Some(held) if held.as_slice() == key.as_slice() => {}
+        Some(held) => {
+            let further = |key: &[u8]| [storage_key.as_slice(), &rtk_crypto::sha256(key)].concat();
+            if current {
+                keep(&further(&held), &held)?;
+                keep(&storage_key, key.as_slice())?;
+            } else {
+                keep(&further(key.as_slice()), key.as_slice())?;
+            }
+        }
     }
     if current {
         tx.put(kind::LOCATOR_CURRENT, space.as_bytes(), &id)?;
@@ -3033,6 +3213,22 @@ impl Endpoint {
         after: Option<Seq>,
         limit: usize,
     ) -> Result<Vec<MessageRef>> {
+        Ok(self
+            .register_versions(space, register, after, limit)
+            .await?
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect())
+    }
+
+    /// History references paired with whether each write rests on an unseen base.
+    pub async fn register_versions(
+        &self,
+        space: SpaceId,
+        register: String,
+        after: Option<Seq>,
+        limit: usize,
+    ) -> Result<Vec<(MessageRef, bool)>> {
         if !is_register_name(&register) || !(1..=257).contains(&limit) {
             return Err(Outcome::Malformed.into());
         }
@@ -3068,7 +3264,7 @@ impl Endpoint {
                         return Ok(refs);
                     }
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
-                        refs.push(held.reference());
+                        refs.push((held.reference(), ctx.tx.exists(UNSEEN, &key)?));
                         if refs.len() == limit {
                             return Ok(refs);
                         }
@@ -3115,7 +3311,8 @@ impl Endpoint {
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
     /// Where this principal's controllers have to sign, `expiry` is put off by the time their
-    /// objection window may take. The answer goes to whoever the question was put to, or without one as
+    /// objection window may take. A yes to one change of authority holds for as long as its question
+    /// is open. The answer goes to whoever the question was put to, or without one as
     /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
@@ -3129,7 +3326,13 @@ impl Endpoint {
             let controllers = !human
                 && decision == ApprovalDecision::Approve
                 && crate::approval::controller_required(ctx, &request)?;
-            let expiry = if controllers {
+            let expiry = if let ApprovalScope::Standing { expiry, .. } = &request.scope
+                && request.op == crate::bridge_approval::CHANGE_OP
+            {
+                // A yes counts for as long as the question is open, also when the run that asked
+                // has ended.
+                *expiry
+            } else if controllers {
                 expiry.saturating_add(crate::approval::settling_time(ctx)?)
             } else {
                 expiry
@@ -4091,12 +4294,13 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
     if !matches!(record.group.history, rtk_mls::HistoryPolicy::Archive { .. }) {
         return Ok(());
     }
+    let now = [space.as_bytes().as_slice(), &id.0].concat();
     let mut earlier = Zeroizing::new(Vec::new());
     for (at, other) in ctx
         .tx
         .scan::<LocatorKeyId>(kind::LOCATOR_KEY, space.as_bytes())?
     {
-        if other != id
+        if at != now
             && let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &at)?
         {
             earlier.extend_from_slice(&other.0);

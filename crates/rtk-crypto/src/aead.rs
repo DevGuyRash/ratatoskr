@@ -1,7 +1,7 @@
 //! ChaCha20-Poly1305 (RFC 8439), adopted (§22.3).
 
+use chacha20poly1305::ChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use zeroize::Zeroizing;
 
 use crate::{CryptoError, Rng};
@@ -59,7 +59,7 @@ impl AeadKey {
     ) -> Result<Vec<u8>, CryptoError> {
         self.cipher()
             .encrypt(
-                Nonce::from_slice(&nonce.0),
+                (&nonce.0).into(),
                 Payload {
                     msg: plaintext,
                     aad,
@@ -77,7 +77,7 @@ impl AeadKey {
     ) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         self.cipher()
             .decrypt(
-                Nonce::from_slice(&nonce.0),
+                (&nonce.0).into(),
                 Payload {
                     msg: ciphertext,
                     aad,
@@ -88,6 +88,6 @@ impl AeadKey {
     }
 
     pub(crate) fn cipher(&self) -> ChaCha20Poly1305 {
-        ChaCha20Poly1305::new(Key::from_slice(self.0.as_ref()))
+        ChaCha20Poly1305::new(self.expose_secret().into())
     }
 }

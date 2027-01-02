@@ -98,8 +98,9 @@ impl MacAdapter for NoMac {
 pub struct Ed25519SigningKey(Box<ed25519_dalek::SigningKey>);
 impl Ed25519SigningKey {
     pub fn generate(rng: &mut dyn rtk_crypto::Rng) -> Self {
-        let mut rng = rng;
-        Self(Box::new(ed25519_dalek::SigningKey::generate(&mut rng)))
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self(Box::new(ed25519_dalek::SigningKey::from_bytes(&seed)))
     }
     pub fn verifying_key(&self) -> Ed25519VerifyingKey {
         Ed25519VerifyingKey(self.0.verifying_key())

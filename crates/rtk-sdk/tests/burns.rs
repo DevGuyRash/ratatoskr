@@ -1696,3 +1696,132 @@ async fn a_sealed_reply_leaves_without_the_excerpt_that_burned() {
     b.close().await;
     read.a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conditional_chain_survives_a_base_expiring_while_one_member_is_away() {
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 5311, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 5312, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 5313, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &carol, space).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let send = async |value: &str, base| {
+        let id = alice
+            .endpoint
+            .write_register(
+                space,
+                thread,
+                "status".into(),
+                value.as_bytes().to_vec(),
+                base,
+            )
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap()
+    };
+    let old = send("old", None).await;
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.space_info(space).await.unwrap().cursor >= old
+    })
+    .await;
+    c.close().await;
+    let id = alice
+        .endpoint
+        .send(within_a_minute(write(space, thread, b"private")))
+        .await
+        .unwrap();
+    let base = a.wait_accepted(id, WAIT).await.unwrap();
+    let next = send("next", Some(base)).await;
+    let last = send("last", Some(next)).await;
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().cursor >= last
+    })
+    .await;
+    clock.advance(DurationMs::from_mins(2));
+    // A position newer than the head of a different register is still
+    // ineligible if its deadline passed before this comparison.
+    let late = alice
+        .endpoint
+        .write_register(space, thread, "other".into(), vec![1], Some(base))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.wait_accepted(late, WAIT).await.unwrap_err().outcome(),
+        Outcome::CasConflict
+    );
+    // Export after expiry so the courier carries only the signed header at base.
+    for file in alice
+        .endpoint
+        .export_bundle(space, old, rtk_proto::MAX_BUNDLE_LEN, 1000)
+        .await
+        .unwrap()
+    {
+        carol.endpoint.import_bundle(file).await.unwrap();
+    }
+    for (member, unseen) in [(&alice, false), (&bob, false), (&carol, true)] {
+        let value = member
+            .endpoint
+            .register(space, "status".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((value.seq, value.value.as_slice()), (last, &b"last"[..]));
+        assert_eq!(value.unseen_base, unseen);
+    }
+    assert!(
+        carol
+            .endpoint
+            .register(space, "other".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let history = carol
+        .endpoint
+        .register_versions(space, "status".into(), Some(old), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .map(|(m, unseen)| (m.seq, *unseen))
+            .collect::<Vec<_>>(),
+        [(next, true), (last, true)]
+    );
+    let reset = send("reset", None).await;
+    for file in alice
+        .endpoint
+        .export_bundle(space, last, rtk_proto::MAX_BUNDLE_LEN, 1000)
+        .await
+        .unwrap()
+    {
+        carol.endpoint.import_bundle(file).await.unwrap();
+    }
+    let value = carol
+        .endpoint
+        .register(space, "status".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(value.seq, reset);
+    assert!(!value.unseen_base);
+    a.close().await;
+    b.close().await;
+}

@@ -87,7 +87,7 @@ pub(crate) struct Inner {
     /// It is installed apart from its endpoint ([`Custodian::stand_apart`]).
     pub(crate) apart: std::sync::atomic::AtomicBool,
     /// The device the service administrator admitted for its own decisions, where one is.
-    #[cfg(feature = "adapter-cloud")]
+    #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
     pub(crate) import_device: std::sync::RwLock<Option<crate::ingest::ImportDevice>>,
     /// Installed by the process owner before serving the daemon.
     pub feed_key: std::sync::OnceLock<rtk_crypto::VerifyingKey>,
@@ -292,7 +292,7 @@ impl Custodian {
                     conformance,
                     conformance_withheld: Default::default(),
                     apart: Default::default(),
-                    #[cfg(feature = "adapter-cloud")]
+                    #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
                     import_device: Default::default(),
                     bridge: Default::default(),
                     #[cfg(feature = "remote-custodian")]
@@ -379,7 +379,7 @@ impl Custodian {
             conformance,
             conformance_withheld: Default::default(),
             apart: Default::default(),
-            #[cfg(feature = "adapter-cloud")]
+            #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
             import_device: Default::default(),
             bridge: Default::default(),
             #[cfg(feature = "remote-custodian")]
@@ -629,13 +629,27 @@ impl Custodian {
 
     /// The device the service administrator admitted ([`Custodian::activate_delivery`]), for the
     /// decisions this custodian checks inside a use. Only the installed service may supply it.
-    #[cfg(feature = "adapter-cloud")]
+    #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
     pub fn admit_import_device(&self, device: Option<crate::ingest::ImportDevice>) {
         *self
             .inner
             .import_device
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
+    }
+
+    /// The admitted device, where it is one of `principal`.
+    #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
+    pub(crate) fn admitted_device(
+        &self,
+        principal: rtk_types::PrincipalId,
+    ) -> Option<crate::ingest::ImportDevice> {
+        self.inner
+            .import_device
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .filter(|pin| pin.principal == principal)
     }
 
     /// Take the keys this custodian's endpoint names for theirs, as a test's fixtures stand for

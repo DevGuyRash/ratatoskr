@@ -457,7 +457,14 @@ where
                 let published = commit(&owner, scope, record).await;
                 if published.is_err() {
                     // Whatever the journal holds now is visible to the next attempt.
-                    let _ = catch_up(&owner, scope).await;
+                    if let Err(error) = catch_up(&owner, scope).await {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Journal,
+                            "the log of keys is not caught up after a failed publication",
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
                 published
             };
@@ -714,14 +721,24 @@ where
         }
         Ok(false) => {
             shared.kt.stand(Standing::Unproven);
-            tracing::warn!("the KT log was restored with its journal and is not served");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Journal,
+                "the KT log was restored with its journal and is not served"
+            );
             false
         }
         Err(error) => {
             if shared.journals.mode() == ServingMode::FailClosed {
                 shared.kt.stand(Standing::Unproven);
             }
-            tracing::error!(%error, "the KT log is not known to be complete and is not served");
+            rtk_env::log::note!(
+                Error,
+                rtk_env::log::Step::Journal,
+                "the KT log is not known to be complete and is not served",
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
             false
         }
     }

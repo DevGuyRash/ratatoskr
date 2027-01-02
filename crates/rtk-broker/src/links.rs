@@ -31,7 +31,7 @@ use rtk_links::{
 };
 use rtk_proto::{DedupKey, Frame, Refused, Scope, Signed};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
-use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, SpaceId};
+use rtk_types::{HasOutcome, LinkId, LinkLevel, Outcome, SpaceId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -415,7 +415,7 @@ where
                     .map_err(|e| BrokerError::from_outcome(&e))?
                 {
                     let d = row.declaration();
-                    let facts = room.for_link(&mut scan.tx, d).await?;
+                    let facts = room.for_link(&mut scan.tx, d, shared.now()).await?;
                     // The broker can attest an L3 registration, never the gateway's private
                     // per-reader checks. Only check the public serving gate for other levels.
                     let open = if d.level == LinkLevel::L3 {
@@ -902,6 +902,7 @@ impl RoomFacts {
         &self,
         tx: &mut impl ApplyTxn,
         d: &rtk_links::machine::Declaration,
+        at: Timestamp,
     ) -> BrokerResult<ActionFacts> {
         let creator = self
             .roster
@@ -912,7 +913,10 @@ impl RoomFacts {
             d.verb,
             rtk_links::LinkVerb::JoinGuest | rtk_links::LinkVerb::Enroll
         ) || self.policy.as_ref().is_some_and(|policy| {
-            crate::policy::holds(&policy.rights_of(d.creator), crate::policy::rights::INVITE)
+            crate::policy::holds(
+                &policy.rights_at(d.creator, at),
+                crate::policy::rights::INVITE,
+            )
         });
         let ended = tx
             .get(crate::journal::link_ended_key(d.link))
@@ -968,7 +972,10 @@ where
         .primary
         .begin_apply(JournalKind::Authority, Scope::Space(d.space), None)
         .await?;
-    let mut facts = RoomFacts::load(&mut tx).await?.for_link(&mut tx, d).await?;
+    let mut facts = RoomFacts::load(&mut tx)
+        .await?
+        .for_link(&mut tx, d, shared.now())
+        .await?;
     drop(tx);
     facts.creator_authorized &= !shared.is_revoked(d.creator, d.device).await?;
     Ok(facts)

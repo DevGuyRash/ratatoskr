@@ -68,15 +68,25 @@ pub async fn revoke(
 ) -> Result<()> {
     let (org, signer) = operator(state, directory)?;
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let agents = if agents.all || agents.stolen_within.is_some() {
+    let all = roster(state, org, &signer).await?;
+    let (agents, withdrawn) = if agents.all || agents.stolen_within.is_some() {
         let since = agents
             .stolen_within
             .filter(|_| !agents.all)
             .map(|within| now.checked_sub(within).unwrap_or_default());
-        let members = roster(state, org, &signer).await?;
-        through(&members, principal, since)
+        let asked = |at: rtk_types::Timestamp| since.is_none_or(|since| at >= since);
+        let list = rtk_authority::TicketAction::List;
+        let open = open_tickets(state, org, &signer, list).await?.open;
+        let tickets = open
+            .into_iter()
+            .filter(|ticket| ticket.parent == Some(principal) && asked(ticket.issued_at))
+            .map(|ticket| ticket.id)
+            .collect();
+        let through = all.families.live(principal);
+        let agents = through.filter(|(_, added)| asked(*added)).map(|(id, _)| id);
+        (agents.collect(), tickets)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let list: Vec<_> = agents.iter().map(ToString::to_string).collect();
     let (target, who) = match device {
@@ -97,8 +107,25 @@ pub async fn revoke(
             list.join(", ")
         )
     };
-    confirmed(&mut DeviceInput::stdin(), format!("Revoke {who}{agents_too} in organization {org}. Sessions end and members remove the affected devices from their spaces. This is permanent.")).await?;
-    for target in std::iter::once(target).chain(agents.into_iter().map(RevocationTarget::Principal))
+    let tickets_too = match withdrawn.len() {
+        0 => String::new(),
+        n => format!(" Nobody can use the {n} open invitations for its agents any more."),
+    };
+    confirmed(&mut DeviceInput::stdin(), format!("Revoke {who}{agents_too} in organization {org}. Sessions end and members remove the affected devices from their spaces.{tickets_too} This is permanent.")).await?;
+    // First, so that nobody comes in with one in the meantime.
+    for id in &withdrawn {
+        let withdraw = rtk_authority::TicketAction::Withdraw(*id);
+        let answer = open_tickets(state, org, &signer, withdraw).await?;
+        print(&serde_json::json!({
+            "withdrawn": data_encoding::HEXLOWER.encode(&id.0),
+            "used_by": answer.used_by,
+        }))?;
+    }
+    // Who was revoked before stays so. Only agents it left behind end now.
+    let target = (!all.former.contains(&principal)).then_some(target);
+    for target in target
+        .into_iter()
+        .chain(agents.into_iter().map(RevocationTarget::Principal))
     {
         let mut id = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut id);
@@ -121,6 +148,16 @@ pub async fn revoke(
         };
         print(&serde_json::json!({"revoked": event}))?;
     }
+    // Whoever is left may be what a thief brought in, so the operator reads of them.
+    let now = roster(state, org, &signer).await?;
+    let left: Vec<_> = now.families.live(principal).map(|(id, _)| id).collect();
+    if !left.is_empty() {
+        let only = device.map_or_else(String::new, |device| format!(" --device {device}"));
+        print(&serde_json::json!({
+            "agents_left": left,
+            "end_with": format!("rtkd org-root revoke --principal {principal}{only} --with-agents"),
+        }))?;
+    }
     Ok(())
 }
 
@@ -136,10 +173,11 @@ pub async fn end_probation(
     let roster = roster(state, org, &signer).await?;
     let on_probation = |who: &PrincipalId| {
         roster
+            .members
             .iter()
             .any(|member| member.principal == *who && member.probation_since.is_some())
     };
-    let mut agents = through(&roster, principal, None);
+    let mut agents: Vec<_> = roster.families.live(principal).map(|(id, _)| id).collect();
     agents.retain(on_probation);
     let mut members: Vec<_> = [principal].into_iter().filter(on_probation).collect();
     let left = if with_agents {
@@ -187,26 +225,58 @@ pub struct AgentsToo {
     pub stolen_within: Option<rtk_types::DurationMs>,
 }
 
-/// The members that came in through `principal`, over all generations.
-fn through(
-    members: &[rtk_authority::Member],
-    principal: PrincipalId,
-    since: Option<rtk_types::Timestamp>,
-) -> Vec<PrincipalId> {
-    // An authority lists members in the order they came in, so whoever let one in stands before it.
-    let mut family = std::collections::BTreeSet::from([principal]);
-    let mut agents = Vec::new();
-    for member in members {
-        if member
-            .agent_of
-            .is_some_and(|parent| family.contains(&parent))
-            && family.insert(member.principal)
-            && since.is_none_or(|since| member.added_at >= since)
-        {
-            agents.push(member.principal);
-        }
+/// The open tickets, after `action`.
+async fn open_tickets(
+    state: &Path,
+    org: rtk_types::OrgId,
+    signer: &SigningKey,
+    action: rtk_authority::TicketAction,
+) -> Result<rtk_identity::OpenTickets> {
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let command = crate::identity_authority::command(org, signer, action, now)?;
+    let (AuthorityResponse::OpenTickets(tickets), None) =
+        call(state, AuthorityRequest::Tickets(command)).await?
+    else {
+        return Err(Error::malformed("open tickets reply"));
+    };
+    Ok(tickets)
+}
+
+/// List the invitations nobody used yet, after `withdraw` ended.
+pub async fn tickets(state: &Path, directory: &Path, withdraw: Option<&str>) -> Result<()> {
+    let (org, signer) = operator(state, directory)?;
+    let action = match withdraw {
+        None => rtk_authority::TicketAction::List,
+        Some(id) => rtk_authority::TicketAction::Withdraw(rtk_identity::EnrollmentTicketId(
+            data_encoding::HEXLOWER_PERMISSIVE
+                .decode(id.as_bytes())
+                .ok()
+                .and_then(|id| id.try_into().ok())
+                .ok_or_else(|| Error::malformed("invitation ID"))?,
+        )),
+    };
+    let answer = open_tickets(state, org, &signer, action).await?;
+    if let Some(principal) = answer.used_by {
+        return Err(Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!("{principal} enrolled with this invitation already"),
+        });
     }
-    agents
+    let open: Vec<_> = answer
+        .open
+        .iter()
+        .map(|ticket| {
+            serde_json::json!({
+                "id": data_encoding::HEXLOWER.encode(&ticket.id.0),
+                "human": ticket.mode == rtk_identity::EnrollmentMode::HumanFirstDevice,
+                "parent": ticket.parent,
+                "issued_at": ticket.issued_at,
+                "expires": ticket.expires,
+                "usable": ticket.stands,
+            })
+        })
+        .collect();
+    print(&serde_json::json!({"open_tickets": open, "org": org}))
 }
 
 /// Sign a first-device invitation. The bearer goes only to a new private file.
@@ -256,17 +326,22 @@ pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
 /// Follow private enrollment pages; no directory or public KT listing is involved.
 pub async fn members(state: &Path, directory: &Path) -> Result<()> {
     let (org, signer) = operator(state, directory)?;
-    let members = roster(state, org, &signer).await?;
+    let members = roster(state, org, &signer).await?.members;
     print(&serde_json::json!({"members": members, "org": org}))
 }
 
-async fn roster(
-    state: &Path,
-    org: rtk_types::OrgId,
-    signer: &SigningKey,
-) -> Result<Vec<rtk_authority::Member>> {
+/// The members of now, and who came in through whom, over those that were revoked too.
+struct Roster {
+    members: Vec<rtk_authority::Member>,
+    former: std::collections::BTreeSet<PrincipalId>,
+    families: rtk_identity::AgentFamilies,
+}
+
+async fn roster(state: &Path, org: rtk_types::OrgId, signer: &SigningKey) -> Result<Roster> {
     let mut from = 1;
     let mut members = Vec::new();
+    let mut former = std::collections::BTreeSet::new();
+    let mut families = rtk_identity::AgentFamilies::default();
     loop {
         let command = crate::identity_authority::command(
             org,
@@ -279,6 +354,13 @@ async fn roster(
         else {
             return Err(Error::malformed("membership page"));
         };
+        for gone in page.former {
+            families.link(gone.principal, gone.agent_of, None);
+            former.insert(gone.principal);
+        }
+        for member in &page.members {
+            families.link(member.principal, member.agent_of, Some(member.added_at));
+        }
         members.extend(page.members);
         match page.next {
             Some(next) if next > from => from = next,
@@ -286,5 +368,9 @@ async fn roster(
             None => break,
         }
     }
-    Ok(members)
+    Ok(Roster {
+        members,
+        former,
+        families,
+    })
 }

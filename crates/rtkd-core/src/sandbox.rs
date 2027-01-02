@@ -11,13 +11,15 @@ use rtk_env::log::{Step, note};
 #[cfg(target_os = "linux")]
 use rtk_types::HasOutcome;
 use rtk_types::Outcome;
+#[cfg(unix)]
+use rtk_types::SandboxLayer;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod guest;
 #[cfg(target_os = "freebsd")]
-mod jail;
+pub mod jail;
 #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
 pub mod launcher;
 #[cfg(any(unix, windows))]
@@ -209,6 +211,8 @@ impl ToolBootstrap {
 #[serde(deny_unknown_fields)]
 struct Reply {
     layer: String,
+    /// The part of the setup that this process had come to.
+    reached: SandboxLayer,
     outcome: Option<Outcome>,
     landlock_abi: Option<u32>,
     host_pid: Option<u32>,
@@ -306,6 +310,7 @@ pub fn reexec_entry() -> Result<Option<i32>> {
                 };
                 let _ = linux::reply(&Reply {
                     layer: layer.into(),
+                    reached: linux::reached(),
                     outcome: Some(error.outcome()),
                     landlock_abi: None,
                     host_pid: None,
@@ -470,6 +475,13 @@ mod linux_or_unix {
                     _ => {
                         support.complete_construction = ok;
                         if !ok {
+                            note!(
+                                Warn,
+                                Step::CellPrepare,
+                                "this host cannot confine an agent",
+                                layer = response.reached,
+                                outcome = response.outcome
+                            );
                             support.refusal = Some(Outcome::CapabilityAbsent);
                             support.failed_layer = Some(response.layer);
                         }
@@ -527,7 +539,7 @@ mod linux_or_unix {
                             Warn,
                             Step::CellPrepare,
                             "sandbox setup failed before the program started",
-                            submount = response.layer.starts_with(SUBMOUNT),
+                            layer = response.reached,
                             outcome = response
                                 .outcome
                                 .as_ref()
@@ -620,6 +632,14 @@ mod linux {
         process::{Command, Stdio},
     };
 
+    // A stage of the setup is a process of its own with one thread.
+    static REACHED: std::sync::Mutex<SandboxLayer> = std::sync::Mutex::new(SandboxLayer::Plan);
+    fn reach(layer: SandboxLayer) {
+        *REACHED.lock().unwrap_or_else(|e| e.into_inner()) = layer;
+    }
+    pub(super) fn reached() -> SandboxLayer {
+        *REACHED.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn layer<T, E>(result: std::result::Result<T, E>, name: &'static str) -> Result<T> {
         result.map_err(|_| Error::absent(name))
     }
@@ -643,6 +663,7 @@ mod linux {
         crate::process::prepare_child_process(stage == "init")?;
         match stage {
             "probe-user" => {
+                reach(SandboxLayer::Namespaces);
                 layer(unshare(CloneFlags::CLONE_NEWUSER), "user namespace")?;
                 success(None)?;
                 Ok(0)
@@ -665,6 +686,7 @@ mod linux {
     fn success(abi: Option<u32>) -> Result<()> {
         reply(&Reply {
             layer: "all requested layers applied".into(),
+            reached: reached(),
             outcome: None,
             landlock_abi: abi,
             host_pid: None,
@@ -677,6 +699,7 @@ mod linux {
             run_on(cores)?;
         }
         let executable = crate::process::program()?;
+        reach(SandboxLayer::Namespaces);
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
         layer(
             unshare(
@@ -733,6 +756,7 @@ mod linux {
         Ok(status.code().unwrap_or(125))
     }
     fn init(plan: &Plan) -> Result<i32> {
+        reach(SandboxLayer::Init);
         // CLONE_NEWPID affects the Command child, not its keeper. Check before mounting /proc.
         if unistd::getpid().as_raw() != 1 {
             return Err(Error::absent("PID namespace init"));
@@ -769,6 +793,7 @@ mod linux {
             .to_str()
             .and_then(|s| s.parse::<u32>().ok())
             .ok_or_else(|| Error::absent("namespace init host PID"))?;
+        reach(SandboxLayer::Mounts);
         let root = &plan.root;
         let md = layer(fs::symlink_metadata(root), "private root")?;
         if !md.is_dir() || md.file_type().is_symlink() {
@@ -847,7 +872,9 @@ mod linux {
             "pivot private root",
         )?;
         std::env::set_current_dir("/")?;
+        reach(SandboxLayer::Submounts);
         protect_submounts()?;
+        reach(SandboxLayer::Mounts);
         layer(umount2("/.old", MntFlags::MNT_DETACH), "detach host root")?;
         fs::remove_dir("/.old")?;
         let writable = plan.request.as_ref().is_some_and(|r| r.workspace.is_some());
@@ -869,6 +896,7 @@ mod linux {
         seccomp()?;
         reply(&Reply {
             layer: "all requested layers applied".into(),
+            reached: reached(),
             outcome: None,
             landlock_abi: abi,
             host_pid: Some(host_pid),
@@ -1057,6 +1085,7 @@ mod linux {
         Ok(path)
     }
     fn restrict(reads: &[PathBuf], workspace: bool) -> Result<Option<u32>> {
+        reach(SandboxLayer::Landlock);
         let abi = ABI::V5;
         let mut rules = layer(
             layer(
@@ -1117,6 +1146,7 @@ mod linux {
         Ok(kernel)
     }
     pub(super) fn seccomp() -> Result<()> {
+        reach(SandboxLayer::SystemCalls);
         use nix::libc;
         use seccompiler::{
             SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,

@@ -20,6 +20,7 @@ pub mod audit;
 mod endpoint;
 mod journal_sqlite;
 mod label_records;
+pub mod layout;
 #[cfg(feature = "object-journal")]
 mod object_journal;
 #[cfg(feature = "object-journal")]
@@ -93,7 +94,9 @@ pub enum AppendOutcome {
 
 /// Primary records include signed retention controls. Unmarked development
 /// databases predate their current representation (§19).
-pub const PRIMARY_LAYOUT: i32 = 1;
+pub const PRIMARY_LAYOUT: i32 = 1 + layout::PRIMARY_STEPS.len() as i32;
+/// Independent journal databases have their own migration history.
+pub const JOURNAL_LAYOUT: i32 = 1 + layout::JOURNAL_STEPS.len() as i32;
 
 /// Errors shared by the storage traits. Backend details are intentionally reduced to a stable
 /// typed outcome; callers must never infer success from an unavailable or ambiguous write.
@@ -104,6 +107,10 @@ pub enum StoreError {
         "This server comes from an incompatible development build. Set it up anew with an empty primary database and a new state directory."
     )]
     IncompatiblePrimary,
+    #[error(
+        "This journal has an invalid layout marker. It needs exactly one positive version. Check the journal database and its backup before retrying. Do not edit the marker by hand."
+    )]
+    IncompatibleJournal,
     /// The lease generation or holder is no longer current.
     #[error("fenced")]
     Fenced,
@@ -170,9 +177,10 @@ impl HasOutcome for StoreError {
             Self::Refused(outcome) => outcome.clone(),
             Self::Burned => Outcome::BurnedBeforeDelivery,
             Self::Compute(error) => error.outcome(),
-            Self::IncompatiblePrimary | Self::E1Unavailable | Self::Newer(_) => {
-                Outcome::CapabilityAbsent
-            }
+            Self::IncompatiblePrimary
+            | Self::IncompatibleJournal
+            | Self::E1Unavailable
+            | Self::Newer(_) => Outcome::CapabilityAbsent,
             Self::DedupTooOld => Outcome::PolicyInputStale,
             Self::EvidenceGap => Outcome::OutcomeUnknown {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -194,7 +202,9 @@ impl HasOutcome for StoreError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            Self::IncompatiblePrimary | Self::Newer(_) => Some(self.to_string()),
+            Self::IncompatiblePrimary | Self::IncompatibleJournal | Self::Newer(_) => {
+                Some(self.to_string())
+            }
             Self::Medium { fault, sent: false } => Some(format!("{fault} Nothing was changed.")),
             Self::Medium { fault, sent: true } => Some(format!(
                 "{fault} The last change may have been kept. Look before you repeat it, and repeat it with the same idempotency key."

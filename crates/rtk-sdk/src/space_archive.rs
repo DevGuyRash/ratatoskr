@@ -1179,7 +1179,13 @@ pub(crate) fn receive_page(
                 crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
             }))?
         {
-            tracing::debug!(%outcome, "archived author not authenticated");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Archives,
+                "archived author not authenticated",
+                space = record.space,
+                outcome
+            );
         }
     }
     let epoch = epoch_key(ctx, record, retention)?;
@@ -1224,7 +1230,15 @@ pub(crate) fn receive_page(
             }
             // Still owed: another custodian may have what this one altered.
             Err(outcome) => {
-                tracing::warn!(target: "rtk_sdk", seq = item.seq.0, %outcome, "archived message refused");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Archives,
+                    "archived message refused",
+                    space = record.space,
+                    seq = item.seq,
+                    sender = item.sender,
+                    outcome
+                );
             }
         }
     }
@@ -1378,7 +1392,13 @@ impl Endpoint {
                     Ok(true) => self.notify(),
                     Ok(false) => {}
                     Err(error) => {
-                        tracing::debug!(%space, outcome = %error.outcome(), "archive step deferred");
+                        rtk_env::log::note!(
+                            Debug,
+                            rtk_env::log::Step::Archives,
+                            "archive step deferred",
+                            space,
+                            outcome = error.outcome()
+                        );
                         failure.get_or_insert(error);
                     }
                 }

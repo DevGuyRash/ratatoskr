@@ -301,7 +301,15 @@ impl Page {
                     }
                 }
                 Entry::Lift(lift) if lift.at < through => {
-                    let _ = receive::verdict(lift.keep(tx, space))?;
+                    if let Err(outcome) = receive::verdict(lift.keep(tx, space))? {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Reception,
+                            "the end of an earlier restriction is not kept",
+                            space,
+                            outcome
+                        );
+                    }
                 }
                 Entry::Missing(seq, gap) if main && *seq < through => {
                     if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?
@@ -1436,7 +1444,14 @@ pub(crate) fn asked(
         match receive::verdict(outbox::queue(ctx, compose))? {
             Ok(id) => crate::derivation::track_draft(ctx, id, held.reference())?,
             Err(outcome) => {
-                tracing::warn!(target: "rtk_sdk", %space, seq = seq.0, %outcome, "could not send a missing control");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Reception,
+                    "could not send a missing control",
+                    space,
+                    seq,
+                    outcome
+                );
                 continue;
             }
         }

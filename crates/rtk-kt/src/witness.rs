@@ -134,18 +134,30 @@ impl WitnessRecord {
         if a.origin != b.origin || a.size != b.size || a.root == b.root {
             return Err(KtError::PoolRegistrationDenied);
         }
-        let signed = |note: &CheckpointNote| {
-            note.signatures()
-                .iter()
-                .filter(|line| line.key_id == self.public_key.key_id_with_type(4))
-                .filter_map(|line| Cosignature::from_note_signature(line).ok())
-                .any(|cosignature| cosignature.verify(note.text(), &self.public_key))
-        };
-        if signed(first) && signed(second) {
-            Ok(())
-        } else {
-            Err(KtError::SignatureInvalid)
+        if self.verified_cosignatures(first)?.is_empty()
+            || self.verified_cosignatures(second)?.is_empty()
+        {
+            return Err(KtError::SignatureInvalid);
         }
+        Ok(())
+    }
+
+    pub(crate) fn verified_cosignatures<'a>(
+        &self,
+        note: &'a CheckpointNote,
+    ) -> Result<Vec<(&'a NoteSignature, Cosignature)>, KtError> {
+        let mut verified = Vec::new();
+        note.verify_lines(&self.name, self.public_key.key_id_with_type(4), |line| {
+            let Ok(signature) = Cosignature::from_note_signature(line) else {
+                return false;
+            };
+            if !signature.verify(note.text(), &self.public_key) {
+                return false;
+            }
+            verified.push((line, signature));
+            true
+        })?;
+        Ok(verified)
     }
 
     /// The first timely signature on this note that matches the pinned witness.
@@ -155,14 +167,10 @@ impl WitnessRecord {
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> Option<&'a NoteSignature> {
-        note.signatures().iter().find(|signature| {
-            signature.name == self.name
-                && signature.key_id == self.public_key.key_id_with_type(4)
-                && Cosignature::from_note_signature(signature).is_ok_and(|cosig| {
-                    cosig.is_timely(now, max_staleness)
-                        && cosig.verify(note.text(), &self.public_key)
-                })
-        })
+        self.verified_cosignatures(note)
+            .ok()?
+            .into_iter()
+            .find_map(|(line, signature)| signature.is_timely(now, max_staleness).then_some(line))
     }
 
     fn declaration(
@@ -289,15 +297,24 @@ impl WitnessPolicy {
         self.count_observations(observations, now, max_staleness) >= usize::from(self.k)
     }
 
-    /// Count actual, valid, timely cosignatures from independent witnesses. Listed witnesses
-    /// with no matching signature do not count, and a malformed known signature makes only that
-    /// witness fail rather than discarding valid independent signatures.
+    pub(crate) fn check_signatures(&self, note: &CheckpointNote) -> Result<(), KtError> {
+        for record in &self.witnesses {
+            record.verified_cosignatures(note)?;
+        }
+        Ok(())
+    }
+
+    /// A bad signature from any pinned witness invalidates this entire note.
+    /// An absent or stale signature simply contributes nothing.
     pub fn count_independent(
         &self,
         note: &CheckpointNote,
         now: Timestamp,
         max_staleness: DurationMs,
     ) -> usize {
+        if self.check_signatures(note).is_err() {
+            return 0;
+        }
         self.count_observations(&[(note, None)], now, max_staleness)
     }
 
@@ -639,17 +656,7 @@ impl AddCheckpointResponse {
             )),
             WitnessHttpStatus::Ok => {
                 let signature = self.cosignature.as_ref().ok_or(KtError::Storage)?;
-                let mut payload = signature.key_id.to_be_bytes().to_vec();
-                payload.extend(&signature.payload);
-                Ok((
-                    "text/plain; charset=utf-8",
-                    format!(
-                        "— {} {}\n",
-                        signature.name,
-                        data_encoding::BASE64.encode(&payload)
-                    )
-                    .into_bytes(),
-                ))
+                Ok(("text/plain; charset=utf-8", signature.line()?))
             }
             WitnessHttpStatus::TooManyRequests if self.refusal_clause.is_none() => {
                 Err(KtError::Storage)
@@ -833,7 +840,9 @@ impl<S: WitnessStore> Witness<S> {
         let Some(log_key) = self.log_keys.get(origin) else {
             return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::NotFound));
         };
-        if note.verify_log_signature(log_key).is_err() {
+        if note.verify_log_signature(log_key).is_err()
+            || self.record.verified_cosignatures(&note).is_err()
+        {
             return Ok(AddCheckpointResponse::refusal(WitnessHttpStatus::Forbidden));
         }
         if self.stopped.contains(origin) {

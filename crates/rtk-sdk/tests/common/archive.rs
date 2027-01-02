@@ -267,6 +267,13 @@ where
             .any(|b| b == b"archive erased canary")
     );
     let original: Signed<ArchivePackage> = rtk_codec::from_slice(&response.body).unwrap();
+    // A different revision must be refused before any key or ciphertext is used.
+    let mut newer = response.body.clone();
+    let tag = b"\x06format\x01";
+    let at = newer.windows(tag.len()).position(|w| w == tag).unwrap();
+    newer[at + tag.len() - 1] = 2;
+    let error = rtk_codec::from_slice::<Signed<ArchivePackage>>(&newer).unwrap_err();
+    assert!(error.is_from_newer());
     assert_ne!(
         original.statement.entries[0].wrapped_key,
         original.statement.entries[1].wrapped_key

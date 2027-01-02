@@ -27,7 +27,22 @@ pub struct MemberQuery {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct MemberPage {
     pub members: Vec<Member>,
+    /// Whoever no longer belongs to the organization, for the line of descent of those who do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former: Vec<Former>,
     pub next: Option<u64>,
+}
+/// A member that was revoked.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Former {
+    pub principal: PrincipalId,
+    pub agent_of: Option<PrincipalId>,
+}
+/// What the operator does about tickets nobody used yet (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TicketAction {
+    List,
+    Withdraw(EnrollmentTicketId),
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Member {
@@ -689,13 +704,18 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.verify_operator(&command).await?;
         let from = command.statement.action.from.max(1);
         let page = self.db.notifications(from, 128).await?;
-        let mut members = Vec::new();
+        let (mut members, mut former) = (Vec::new(), Vec::new());
         for (_, notice) in page.notifications {
             if let AuthorityNotification::Enrolled(result) = notice {
                 let principal = result.credential.statement.principal_id;
                 let record = self.principal(principal).await?;
-                if !record.revoked {
-                    let credential = record.enrollment.credential.statement;
+                let credential = record.enrollment.credential.statement;
+                if record.revoked {
+                    former.push(Former {
+                        principal,
+                        agent_of: credential.agent_of,
+                    });
+                } else {
                     members.push(Member {
                         principal,
                         kind: credential.kind,
@@ -715,6 +735,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         Ok(MemberPage {
             members,
+            former,
             next: (page.next_cursor > from).then_some(page.next_cursor),
         })
     }
@@ -793,12 +814,190 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(Error::Refused(Outcome::CasConflict));
         }
         tx.changes.push(self.db.change(record_key, &record).await?);
+        self.list_open(&record.ticket, &mut tx).await?;
         self.db.commit(tx).await?;
         Ok(IssuedTicket {
             ticket: record.ticket,
             token,
         })
     }
+    /// Under the writer fence: list `ticket` among those its operator can still withdraw.
+    async fn list_open(&self, ticket: &EnrollmentTicket, tx: &mut Transaction) -> Result<()> {
+        let listed = key("open-tickets", &())?;
+        let now = self.clock.now();
+        let mut open: Vec<(Timestamp, EnrollmentTicketId)> =
+            self.db.read(listed).await?.unwrap_or_default();
+        open.retain(|(expires, _)| *expires > now);
+        open.push((ticket.expiry, ticket.id));
+        tx.changes.push(self.db.change(listed, &open).await?);
+        Ok(())
+    }
+
+    /// Whose agent a ticket makes, and the device that asked for it or is to admit the agent.
+    async fn asked_for(&self, record: &TicketRecord) -> Result<Option<(PrincipalId, DeviceId)>> {
+        let asked: Option<(PrincipalId, DeviceId, bool)> = self
+            .db
+            .read(key("agent-parent", &record.ticket.id)?)
+            .await?;
+        if let Some((parent, device, _)) = asked {
+            return Ok(Some((parent, device)));
+        }
+        let Some(device) = record.admitting_device else {
+            return Ok(None);
+        };
+        let parent: Option<PrincipalId> = self.db.read(key("device", &device)?).await?;
+        Ok(parent.map(|parent| (parent, device)))
+    }
+
+    /// Every ticket that is still open, in the order they were issued.
+    async fn all_open(&self) -> Result<Vec<rtk_identity::OpenTicket>> {
+        let now = self.clock.now();
+        let listed: Vec<(Timestamp, EnrollmentTicketId)> = self
+            .db
+            .read(key("open-tickets", &())?)
+            .await?
+            .unwrap_or_default();
+        let mut open = Vec::new();
+        for (_, id) in listed {
+            let Some(record) = self.db.read::<TicketRecord>(key("ticket", &id)?).await? else {
+                continue;
+            };
+            let ticket = &record.ticket;
+            if ticket.is_used() || ticket.expiry <= now {
+                continue;
+            }
+            let asked = self.asked_for(&record).await?;
+            let stands = match &asked {
+                Some((parent, device)) => match self.current_parent(*parent, *device).await {
+                    Ok(_) => true,
+                    Err(Error::Refused(_)) => false,
+                    Err(error) => return Err(error),
+                },
+                None => true,
+            };
+            open.push(rtk_identity::OpenTicket {
+                id,
+                mode: ticket.mode,
+                parent: asked.map(|(parent, _)| parent),
+                issued_at: ticket.issued_at,
+                expires: ticket.expiry,
+                stands,
+            });
+        }
+        Ok(open)
+    }
+
+    /// Whether `id` is `parent`, or came in through it over any number of generations, whoever
+    /// still belongs to the organization.
+    async fn came_through(&self, parent: PrincipalId, mut id: PrincipalId) -> Result<bool> {
+        let mut seen = BTreeSet::new();
+        while id != parent {
+            let record = self.principal(id).await?;
+            match record.enrollment.credential.statement.agent_of {
+                Some(next) if seen.insert(id) => id = next,
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Under the writer fence: nobody can use the ticket `id` any more. Returns who already had.
+    async fn withdraw(
+        &self,
+        id: EnrollmentTicketId,
+        tx: &mut Transaction,
+    ) -> Result<Option<PrincipalId>> {
+        let at = key("ticket", &id)?;
+        let mut record: TicketRecord = self.db.read(at).await?.ok_or_else(missing)?;
+        if record.ticket.is_used() {
+            return Ok(Some(record.plan.principal));
+        }
+        let now = self.clock.now();
+        record.ticket.expiry = record.ticket.expiry.min(now);
+        tx.changes.push(self.db.change(at, &record).await?);
+        Ok(None)
+    }
+
+    /// The operator reads which tickets nobody used yet, and withdraws one (§4.2).
+    pub async fn operate_tickets(
+        &self,
+        command: Signed<OperatorCommand<TicketAction>>,
+    ) -> Result<rtk_identity::OpenTickets> {
+        let mut used_by = None;
+        if command.statement.action == TicketAction::List {
+            self.verify_operator(&command).await?;
+        } else {
+            let mut tx = self.begin_write().await?;
+            if let TicketAction::Withdraw(id) = self.operator(&command, &mut tx).await? {
+                used_by = self.withdraw(id, &mut tx).await?;
+            }
+            self.db.commit(tx).await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Operator,
+                "the operator withdrew an invitation",
+                used = used_by.is_some()
+            );
+        }
+        Ok(rtk_identity::OpenTickets {
+            open: self.all_open().await?,
+            used_by,
+        })
+    }
+
+    /// Answer a member about the tickets for its agents and theirs, and end the one it names. It
+    /// learns nothing of any other.
+    pub async fn member_tickets(
+        &self,
+        request: Signed<rtk_identity::OpenTicketsRequest>,
+    ) -> Result<rtk_identity::OpenTickets> {
+        let asked = &request.statement;
+        let mut tx = self.begin_write().await?;
+        request.verify(&self.active_device(asked.device).await?)?;
+        if self
+            .db
+            .read::<PrincipalId>(key("device", &asked.device)?)
+            .await?
+            != Some(asked.parent)
+        {
+            return Err(denied());
+        }
+        if !asked.is_fresh(self.clock.now()) {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        let mut used_by = None;
+        if let Some(id) = asked.withdraw {
+            let record: TicketRecord = self
+                .db
+                .read(key("ticket", &id)?)
+                .await?
+                .ok_or_else(missing)?;
+            let (parent, _) = self.asked_for(&record).await?.ok_or_else(missing)?;
+            if !self.came_through(asked.parent, parent).await? {
+                return Err(missing());
+            }
+            used_by = self.withdraw(id, &mut tx).await?;
+            self.db.commit(tx).await?;
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Operator,
+                "a member withdrew an invitation for an agent",
+                principal = asked.parent,
+                device = asked.device,
+                used = used_by.is_some()
+            );
+        }
+        let mut open = Vec::new();
+        for ticket in self.all_open().await? {
+            if let Some(parent) = ticket.parent
+                && self.came_through(asked.parent, parent).await?
+            {
+                open.push(ticket);
+            }
+        }
+        Ok(rtk_identity::OpenTickets { open, used_by })
+    }
+
     // Under the writer fence. An invitation consumes a place until redemption or expiry.
     // The membership feed identifies descendants, including those admitted by device code.
     async fn reserve_agent(
@@ -939,6 +1138,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             },
         };
         tx.changes.push(self.db.change(tk, &record).await?);
+        self.list_open(&record.ticket, &mut tx).await?;
         let grant = rtk_identity::TicketGrant {
             claim_key: self.storage_public().await?,
             sealed_token: rtk_crypto::hpke_seal(
@@ -1084,6 +1284,16 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         tx.changes.push(self.db.change(tk, &record).await?);
         tx.changes.push(self.db.change(nonce, &true).await?);
+        // As for a ticket the member asked for with a sealed answer, so that it finds it again.
+        tx.changes.push(
+            self.db
+                .change(
+                    key("agent-parent", &record.ticket.id)?,
+                    &(r.parent, r.device, false),
+                )
+                .await?,
+        );
+        self.list_open(&record.ticket, &mut tx).await?;
         self.db.commit(tx).await?;
         Ok(IssuedTicket {
             ticket: record.ticket,

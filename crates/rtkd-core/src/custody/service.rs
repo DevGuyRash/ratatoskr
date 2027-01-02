@@ -50,7 +50,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Whether this process is the custodian of `service` that the installation describes: under the
 /// dedicated user, running the installed executable, with its keys where only that user can reach
 /// them.
-fn whole(installation: &Installation, service: Service) -> Result<()> {
+pub(crate) fn whole(installation: &Installation, service: Service) -> Result<()> {
     installation.verify()?;
     let root = service.custody_root();
     #[cfg(unix)]
@@ -74,6 +74,20 @@ fn whole(installation: &Installation, service: Service) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// [`whole`], asked of the process beside this one where this one sees no files.
+async fn still_whole(installation: &Arc<Installation>, service: Service) -> Result<()> {
+    #[cfg(target_os = "freebsd")]
+    if let Some(outside) = crate::outside::held() {
+        // It is the construction only while the kernel refuses this process every name.
+        crate::process::in_capability_mode()?;
+        return outside.whole().await;
+    }
+    let installation = installation.clone();
+    tokio::task::spawn_blocking(move || whole(&installation, service))
+        .await
+        .map_err(|_| Error::refused(Outcome::Failed, "installation check"))?
 }
 
 /// T-CELL as this installation has it (§7.11): its init beside `rtkd`, exactly the one the
@@ -116,6 +130,9 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     let client = installation.service_uid(service)?;
     let state = service.custodian_state();
     crate::service::adopt(service, "network", &state.join("custodian-network.rce"))?;
+    // It has to be there before anything is opened that uses it.
+    #[cfg(target_os = "freebsd")]
+    let outside = crate::outside::start(service)?;
     let cancellation = CancellationToken::new();
     let Opened {
         custodian,
@@ -140,7 +157,15 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     if matches!(service, Service::Bridge(_)) {
         custodian.serve_bridge();
     }
-    if let Some(broker) = crate::service::feed_broker(service)? {
+    let pinned = crate::service::feed_broker(service)?;
+    let administered = super::administration::Administered {
+        service,
+        kept: super::room::Kept::open(&state)?,
+        feed_pinned: pinned.is_some(),
+        updating: Mutex::new(()),
+    };
+    administered.pin_own_broker(&custodian)?;
+    if let Some(broker) = pinned {
         crate::partners::pin_at_start(
             &custodian,
             &broker,
@@ -148,8 +173,6 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             cancellation.clone(),
         )
         .await?;
-    } else {
-        super::administration::pin_own_broker(service, &custodian)?;
     }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
@@ -187,15 +210,28 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        installed: Some(super::administration::Administered {
-            service,
-            updating: Mutex::new(()),
-        }),
+        installed: Some(administered),
         cancellation: cancellation.clone(),
         failed: None,
     });
     // As for its client: the check that reads the whole executable comes before the first call.
     let _ = installation.verify();
+    // Everything it keeps open is open. From here on it can open nothing by name.
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::process::enter_capability_mode()?;
+        let ended = cancellation.clone();
+        tokio::spawn(async move {
+            outside.ended().await;
+            rtk_crypto::log::note!(
+                Error,
+                rtk_crypto::log::Step::Custodian,
+                "the process beside this custodian ended",
+                outcome = Outcome::TargetUnavailable
+            );
+            ended.cancel();
+        });
+    }
     notify_ready()?;
     let monitor = custodian.run_authority_monitor(cancellation.cancelled());
     tokio::pin!(stop, monitor);
@@ -216,7 +252,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
                 let (calls, installation) = (calls.clone(), installation.clone());
                 connections.spawn(async move {
                     let Ok(stream) = connection.authenticate().await else { return };
-                    if whole(&installation, service).is_ok()
+                    if still_whole(&installation, service).await.is_ok()
                         && let Err(error) = super::administration::serve(stream, &calls).await {
                         note!(Warn, Step::Ipc, "a custody administration connection ended early", outcome = rtk_types::HasOutcome::outcome(&error));
                     }
@@ -289,8 +325,7 @@ async fn serve_call(
             || crate::service::container::hidden(&stream.peer_credentials()));
     let mut established = evidence;
     if established {
-        let installation = installation.clone();
-        established = tokio::task::spawn_blocking(move || match whole(&installation, service) {
+        established = match still_whole(installation, service).await {
             Ok(()) => true,
             Err(error) => {
                 note!(
@@ -301,9 +336,7 @@ async fn serve_call(
                 );
                 false
             }
-        })
-        .await
-        .unwrap_or(false);
+        };
     }
     // A gateway maintenance call may arrive without publication evidence. It cannot change
     // the class of a concurrent use with its own. An installation found changed counts for all.
@@ -331,7 +364,12 @@ async fn serve_call(
 /// install's owner-only one does: it tells one client of that user from another. On Windows the
 /// file names `creator` as its one reader.
 #[cfg(windows)]
-pub(super) fn hand_off(socket: &Path, token: &ClientToken, creator: u32) -> Result<()> {
+pub(super) async fn hand_off(
+    _: &mut super::room::Room,
+    socket: &Path,
+    token: &ClientToken,
+    creator: u32,
+) -> Result<()> {
     crate::service::leave_token(
         &socket.with_extension("token"),
         token.authorization_header().as_str().as_bytes(),
@@ -339,11 +377,19 @@ pub(super) fn hand_off(socket: &Path, token: &ClientToken, creator: u32) -> Resu
     )
 }
 #[cfg(unix)]
-pub(super) fn hand_off(socket: &Path, token: &ClientToken, _creator: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut file = rtk_crypto::private_fs::create(socket.with_extension("token"))?;
+pub(super) async fn hand_off(
+    room: &mut super::room::Room,
+    socket: &Path,
+    token: &ClientToken,
+    _creator: u32,
+) -> Result<()> {
+    let name = socket.with_extension("token");
+    let name = name
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::malformed("creator token"))?;
+    let mut file = room.readable(name).await?;
     file.write_all(token.authorization_header().as_str().as_bytes())?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
     file.sync_all()?;
     Ok(())
 }

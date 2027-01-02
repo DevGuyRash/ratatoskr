@@ -3,26 +3,30 @@
 //! `xtask/release-baseline`. A field that joined a type must be left out of the encoding while it
 //! holds its default, and nothing else about an encoding may change.
 //!
-//! It cannot tell a stored type from one that is only sent, so it asks the same of both. A change
-//! that no record of the release can meet is listed with its reason in `xtask/layout-changes.toml`.
-//!
-//! It reads declarations. It does not see encodings written by hand or by a macro, what a type
-//! alias or a foreign type stands for, the bodies of default or omission functions, or SQL tables.
+//! Treat every shipped encoding as potentially durable, even a private or nested type.
+//! A breaking change needs a distinct representation alongside the released one.
+//! No explanation file can waive a reader. Source comparison cannot prove business
+//! semantics or expand arbitrary procedural macros. See architecture §4.2.
 
 use crate::sans_io::test_only;
-use std::collections::BTreeMap;
+use quote::{ToTokens, quote};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, Fields, GenericArgument, Lit, Meta, PathArguments, Token, Type};
 
-/// Crates that store nothing in RCE: the JSON of the local API, and the development crates.
-const EXEMPT: [&str; 4] = ["rtk-api", "rtk-e2e", "rtk-harness", "rtk-testkit"];
+/// Development crates with no production data. API values can occur inside saved records.
+const EXEMPT: [&str; 3] = ["rtk-e2e", "rtk-harness", "rtk-testkit"];
 
 /// The types of a source tree with a derived encoding.
 #[derive(Debug, Default)]
 pub struct Layouts {
     types: Vec<Layout>,
+    // File, qualified item, then each platform-specific declaration in source order.
+    frozen: BTreeMap<(String, String), Vec<String>>,
+    macros: BTreeSet<String>,
+    calls: BTreeMap<(String, String), Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -49,6 +53,7 @@ struct Part {
 
 #[derive(Debug)]
 struct Field {
+    ty: String,
     form: String,
     /// It is read when it is absent.
     defaulted: bool,
@@ -59,7 +64,7 @@ struct Field {
 /// One way in which an encoding is not the release's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-    /// The type, variant or field, as `xtask/layout-changes.toml` names it.
+    /// The type, variant, field or implementation that broke compatibility.
     pub at: String,
     file: String,
     pub what: String,
@@ -77,7 +82,7 @@ impl Layouts {
                 layouts.scan(&name, &source, &source)?;
             }
         }
-        if layouts.types.is_empty() {
+        if layouts.types.is_empty() && layouts.frozen.is_empty() {
             return Err(format!("no type found under {}", crates.display()));
         }
         Ok(layouts)
@@ -101,11 +106,14 @@ impl Layouts {
     /// Add the types that the text of one file declares.
     pub fn add(&mut self, package: &str, file: &str, text: &str) -> Result<(), String> {
         let parsed = syn::parse_file(text).map_err(|e| format!("cannot parse: {e}"))?;
+        let mut hooks = Hooks::default();
+        hooks.visit_file(&parsed);
         Reader {
             package,
             file,
             scope: Vec::new(),
-            types: &mut self.types,
+            hooks,
+            layouts: self,
         }
         .visit_file(&parsed);
         Ok(())
@@ -150,8 +158,202 @@ impl Layouts {
                 }),
             }
         }
+        for ((file, at), old) in &released.frozen {
+            if !self
+                .frozen
+                .get(&(file.clone(), at.clone()))
+                .is_some_and(|new| {
+                    new == old || self.extends_reader(released, file, at, old, new).is_some()
+                })
+            {
+                changes.push(Change {
+                    at: at.clone(),
+                    file: file.clone(),
+                    what: "released encoding implementation changed or disappeared".into(),
+                });
+            }
+        }
+        for ((file, at), old) in &released.calls {
+            if let Some(name) = at.rsplit("::").next()
+                && released.macros.contains(name)
+                && !self
+                    .calls
+                    .get(&(file.clone(), at.clone()))
+                    .is_some_and(|new| new.starts_with(old))
+            {
+                changes.push(Change {
+                    at: at.clone(),
+                    file: file.clone(),
+                    what: "released encoding macro input changed".into(),
+                });
+            }
+        }
         changes
     }
+
+    /// Compare the reader on the released inputs. Only the final expression
+    /// may grow, and only by consuming the same new fields as the writer.
+    fn extends_reader(
+        &self,
+        released: &Self,
+        file: &str,
+        at: &str,
+        old: &[String],
+        new: &[String],
+    ) -> Option<()> {
+        let owner = at.strip_suffix("::Deserialize::deserialize")?;
+        let (before, prefix) = old.split_last()?;
+        let (after, now) = new.split_last()?;
+        let binding = prefix.last()?.split_whitespace().collect::<String>();
+        if prefix != now
+            || !binding.starts_with("letfields:Fields=")
+            || !binding.ends_with("compat::fields(deserializer)?;")
+        {
+            return None;
+        }
+        let helper = format!("{owner}::deserialize::Fields");
+        let written = self.named_fields(file, owner)?;
+        let previous = released.named_fields(file, owner)?;
+        let read = self.named_fields(file, &helper)?;
+        let original = released.named_fields(file, &helper)?;
+        let mut added = BTreeMap::new();
+        for (name, field) in written {
+            if previous.contains_key(name) {
+                continue;
+            }
+            let input = read.get(name)?;
+            if original.contains_key(name) || !field.omits_default || !input.defaulted {
+                return None;
+            }
+            let ty = input.form.strip_suffix(" default")?;
+            let projection = if field.form.contains("with=serde_bytes") {
+                match (field.ty.as_str(), ty) {
+                    ("Option<Vec<u8>>", "Newer<Option<ByteBuf>>") => Projection::Bytes,
+                    ("Vec<u8>", "Newer<ByteBuf>") => Projection::Buffer,
+                    _ => return None,
+                }
+            } else if ty == field.ty {
+                Projection::Plain
+            } else if ty == format!("Newer<{}>", field.ty) {
+                Projection::Newer
+            } else {
+                return None;
+            };
+            added.insert(name.as_str(), projection);
+        }
+        if added.is_empty() || read.len() != original.len() + added.len() {
+            return None;
+        }
+        let current = project(syn::parse_str(after).ok()?, &mut added);
+        let prior = project(syn::parse_str(before).ok()?, &mut BTreeMap::new());
+        (added.is_empty()
+            && current.to_token_stream().to_string() == prior.to_token_stream().to_string())
+        .then_some(())
+    }
+
+    fn named_fields(&self, file: &str, at: &str) -> Option<&BTreeMap<String, Field>> {
+        let (package, name) = at.split_once("::")?;
+        let mut found = self.types.iter().filter(|item| {
+            item.package == package && item.file.replace('\\', "/") == file && item.name == name
+        });
+        let layout = found.next()?;
+        if found.next().is_some() || layout.is_enum {
+            return None;
+        }
+        Some(&layout.parts.get("")?.fields)
+    }
+}
+
+#[derive(PartialEq)]
+enum Projection {
+    Plain,
+    Newer,
+    Bytes,
+    Buffer,
+}
+
+/// Strip only direct copies (including the byte-buffer conversion) or
+/// optional setters with an identity None arm. Keep the entire old chain.
+fn project(expr: Expr, added: &mut BTreeMap<&str, Projection>) -> Expr {
+    match expr {
+        Expr::Call(mut ok)
+            if ok.args.len() == 1 && ok.func.to_token_stream().to_string() == "Ok" =>
+        {
+            if let Some(Expr::Struct(record)) = ok.args.first_mut() {
+                record.fields = std::mem::take(&mut record.fields)
+                    .into_iter()
+                    .filter(|entry| {
+                        let syn::Member::Named(name) = &entry.member else {
+                            return true;
+                        };
+                        let key = name.to_string();
+                        let value = match added.get(key.as_str()) {
+                            Some(Projection::Plain) => quote!(fields.#name),
+                            Some(Projection::Newer) => quote!(fields.#name.0),
+                            Some(Projection::Bytes) => {
+                                quote!(fields.#name.0.map(serde_bytes::ByteBuf::into_vec))
+                            }
+                            Some(Projection::Buffer) => quote!(fields.#name.0.into_vec()),
+                            None => return true,
+                        };
+                        if entry.to_token_stream().to_string() != quote!(#name: #value).to_string()
+                        {
+                            return true;
+                        }
+                        added.remove(key.as_str());
+                        false
+                    })
+                    .collect();
+            }
+            Expr::Call(ok)
+        }
+        Expr::MethodCall(mut call) => {
+            let remove = call.method == "and_then"
+                && call.attrs.is_empty()
+                && call.turbofish.is_none()
+                && call.args.len() == 1
+                && optional_setter(&call.args[0], added);
+            let receiver = project(*call.receiver, added);
+            if remove {
+                return receiver;
+            }
+            call.receiver = Box::new(receiver);
+            Expr::MethodCall(call)
+        }
+        other => other,
+    }
+}
+
+fn optional_setter(expr: &Expr, added: &mut BTreeMap<&str, Projection>) -> bool {
+    let Expr::Closure(closure) = expr else {
+        return false;
+    };
+    let Expr::Match(branch) = closure.body.as_ref() else {
+        return false;
+    };
+    let Some(syn::Pat::Ident(binding)) = closure.inputs.first() else {
+        return false;
+    };
+    let Some(syn::Pat::TupleStruct(some)) = branch.arms.first().map(|arm| &arm.pat) else {
+        return false;
+    };
+    let Some(syn::Pat::Ident(value)) = some.elems.first() else {
+        return false;
+    };
+    let (object, value) = (&binding.ident, &value.ident);
+    let key = added.iter().find_map(|(&key, projection)| {
+        if *projection != Projection::Newer {
+            return None;
+        }
+        let name = syn::parse_str::<syn::Ident>(key).ok()?;
+        let setter = quote::format_ident!("with_{}", name);
+        let expected = quote!(|#object| match fields.#name.0 {
+            Some(#value) => #object.#setter(#value),
+            None => Ok(#object),
+        });
+        (expr.to_token_stream().to_string() == expected.to_string()).then_some(key)
+    });
+    key.is_some_and(|name| added.remove(name).is_some())
 }
 
 impl Layout {
@@ -167,6 +369,12 @@ impl Layout {
                 what,
             })
         };
+        if self.reads != new.reads || self.writes != new.writes {
+            push(
+                at.into(),
+                "changed Serialize or Deserialize implementation".into(),
+            );
+        }
         if self.form != new.form || self.is_enum != new.is_enum {
             push(
                 at.into(),
@@ -218,14 +426,66 @@ impl Layout {
     }
 }
 
+/// Collect serde callbacks even when they are declared before their callers.
+#[derive(Default)]
+struct Hooks(BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for Hooks {
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if attr.path().is_ident("serde")
+            && let Ok(items) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+        {
+            for item in items {
+                if let Meta::NameValue(pair) = item
+                    && [
+                        "default",
+                        "skip_serializing_if",
+                        "serialize_with",
+                        "deserialize_with",
+                    ]
+                    .iter()
+                    .any(|key| pair.path.is_ident(key))
+                    && let Some(name) = constant(&pair.value).rsplit("::").next()
+                {
+                    self.0.insert(name.to_owned());
+                }
+            }
+        }
+    }
+}
+
 struct Reader<'a> {
     package: &'a str,
     file: &'a str,
     scope: Vec<String>,
-    types: &'a mut Vec<Layout>,
+    hooks: Hooks,
+    layouts: &'a mut Layouts,
 }
 
 impl Reader<'_> {
+    fn key(&self, name: &str) -> (String, String) {
+        let at = std::iter::once(self.package)
+            .chain(self.scope.iter().map(String::as_str))
+            .chain(std::iter::once(name))
+            .collect::<Vec<_>>()
+            .join("::");
+        (self.file.replace('\\', "/"), at)
+    }
+
+    fn freeze(&mut self, name: &str, value: &impl ToTokens) {
+        let key = self.key(name);
+        self.layouts
+            .frozen
+            .entry(key)
+            .or_default()
+            .push(value.to_token_stream().to_string());
+    }
+
+    fn callback(&self, name: &syn::Ident) -> bool {
+        matches!(name.to_string().as_str(), "serialize" | "deserialize")
+            || self.hooks.0.contains(&name.to_string())
+    }
+
     fn within(&mut self, name: String, visit: impl FnOnce(&mut Self)) {
         self.scope.push(name);
         visit(self);
@@ -255,6 +515,13 @@ impl Reader<'_> {
             return;
         }
         let container = Serde::of(attributes);
+        if container.defaulted
+            || container.form.contains("try_from=")
+            || container.form.contains("from=")
+            || container.form.contains("into=")
+        {
+            self.hooks.0.insert(name.to_string());
+        }
         let parts = parts
             .filter_map(|(variant, attributes, fields)| {
                 let own = Serde::of(attributes);
@@ -266,7 +533,7 @@ impl Reader<'_> {
             })
             .collect();
         self.scope.push(name.to_string());
-        self.types.push(Layout {
+        self.layouts.types.push(Layout {
             package: self.package.into(),
             file: self.file.into(),
             name: self.scope.join("::"),
@@ -281,6 +548,54 @@ impl Reader<'_> {
 }
 
 impl<'ast> Visit<'ast> for Reader<'_> {
+    fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+        if !test_only(&item.attrs) {
+            self.freeze(&format!("type {}", item.ident), item);
+        }
+    }
+
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if test_only(&item.attrs) {
+            return;
+        }
+        let tokens = item.mac.tokens.to_string();
+        if let Some(name) = &item.ident {
+            if tokens.contains("erialize") || tokens.contains("serde") {
+                self.layouts.macros.insert(name.to_string());
+                self.freeze(&format!("macro {name}"), item);
+            }
+        } else if let Some(segment) = item.mac.path.segments.last() {
+            let key = self.key(&segment.ident.to_string());
+            if tokens.contains("erialize") || tokens.contains("serde") {
+                self.layouts.macros.insert(segment.ident.to_string());
+            }
+            self.layouts.calls.entry(key).or_default().push(tokens);
+        }
+    }
+
+    fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+        let name = item.ident.to_string();
+        if matches!(
+            name.as_str(),
+            "PRIMARY_STEPS" | "JOURNAL_STEPS" | "ENDPOINT_STEPS"
+        ) {
+            if let Expr::Reference(slice) = item.expr.as_ref()
+                && let Expr::Array(steps) = slice.expr.as_ref()
+            {
+                for (i, step) in steps.elems.iter().enumerate() {
+                    self.freeze(&format!("{name} revision {}", i + 2), step);
+                }
+            } else {
+                self.freeze(&name, item);
+            }
+        } else if matches!(
+            name.as_str(),
+            "FORMAT" | "RECORD_VERSION" | "SCHEMA" | "RECORD_VERSION_KEY"
+        ) {
+            self.freeze(&name, item);
+        }
+    }
+
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let fields = std::iter::once((String::new(), &[] as &[Attribute], &item.fields));
         self.declare(&item.ident, &item.attrs, false, fields);
@@ -299,6 +614,15 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     }
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if !test_only(&item.attrs) {
+            if self.callback(&item.sig.ident)
+                || self.package == "rtk-codec"
+                || matches!(
+                    item.sig.ident.to_string().as_str(),
+                    "encode_entries" | "decode_entries" | "backup_aad" | "unpack"
+                )
+            {
+                self.freeze(&item.sig.ident.to_string(), item);
+            }
             self.within(item.sig.ident.to_string(), |s| {
                 visit::visit_item_fn(s, item)
             });
@@ -313,7 +637,39 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     }
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
         if !test_only(&item.attrs) {
-            self.within(render(&item.self_ty), |s| visit::visit_item_impl(s, item));
+            let name = render(&item.self_ty);
+            if let Some((_, path, _)) = &item.trait_
+                && let Some(segment) = path.segments.last()
+            {
+                let role = segment.ident.to_string();
+                if matches!(
+                    role.as_str(),
+                    "Serialize" | "Deserialize" | "DeserializeSeed" | "Visitor"
+                ) {
+                    // Inline derived helper declarations have their own field checks.
+                    // Compare executable statements independently of those declarations.
+                    for method in &item.items {
+                        if let syn::ImplItem::Fn(method) = method {
+                            let key = format!("{name}::{role}::{}", method.sig.ident);
+                            self.freeze(&key, &method.sig);
+                            for stmt in &method.block.stmts {
+                                if !matches!(
+                                    stmt,
+                                    syn::Stmt::Item(syn::Item::Struct(_) | syn::Item::Enum(_))
+                                ) {
+                                    self.freeze(&key, stmt);
+                                }
+                            }
+                        }
+                    }
+                } else if self.package == "rtk-codec"
+                    || (matches!(role.as_str(), "Default" | "From" | "TryFrom")
+                        && self.hooks.0.contains(&name))
+                {
+                    self.freeze(&format!("{name}::{role}"), item);
+                }
+            }
+            self.within(name, |s| visit::visit_item_impl(s, item));
         }
     }
 }
@@ -354,6 +710,7 @@ impl Part {
                             omits_default: serde.omits_default(&form)
                                 && (!defaulted || serde.defaulted),
                             form: join(&form, &serde.form),
+                            ty: form,
                         },
                     );
                 }
@@ -383,11 +740,16 @@ struct Serde {
     custom_default: bool,
     skipped: bool,
     by_function: bool,
+    bytes: bool,
+    changes_mapping: bool,
 }
 
 impl Serde {
     fn omits_default(&self, ty: &str) -> bool {
-        if self.custom_default {
+        // serde_bytes changes only the payload. Serde still tests the
+        // original field before writing it, and needs an explicit read default.
+        let bytes = self.bytes && matches!(ty, "Vec<u8>" | "Option<Vec<u8>>");
+        if self.custom_default || (self.by_function && !bytes) || self.changes_mapping {
             return false;
         }
         match self.predicate.as_deref() {
@@ -403,6 +765,12 @@ impl Serde {
 
     fn of(attributes: &[Attribute]) -> Self {
         let mut serde = Self::default();
+        for attr in attributes
+            .iter()
+            .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+        {
+            serde.form = join(&serde.form, &attr.to_token_stream().to_string());
+        }
         for meta in attributes
             .iter()
             .filter(|a| a.path().is_ident("serde"))
@@ -420,7 +788,7 @@ impl Serde {
             match name.as_str() {
                 "skip" => serde.skipped = true,
                 // What is accepted or how it is compiled, not how a value is written.
-                "alias" | "borrow" | "bound" | "crate" | "deny_unknown_fields" | "expecting" => {}
+                "borrow" | "bound" | "crate" | "expecting" => {}
                 _ => {
                     if name == "default" {
                         serde.defaulted = true;
@@ -429,6 +797,13 @@ impl Serde {
                     if let ("skip_serializing_if", Meta::NameValue(pair)) = (name.as_str(), &meta) {
                         serde.predicate = Some(constant(&pair.value));
                     }
+                    if let ("with", Meta::NameValue(pair)) = (name.as_str(), &meta) {
+                        serde.bytes = constant(&pair.value) == "serde_bytes";
+                    }
+                    serde.changes_mapping |= matches!(
+                        name.as_str(),
+                        "flatten" | "skip_deserializing" | "alias" | "rename"
+                    );
                     serde.by_function |= matches!(name.as_str(), "with" | "deserialize_with");
                     let value = match &meta {
                         Meta::Path(_) => String::new(),
@@ -486,7 +861,7 @@ fn render(ty: &Type) -> String {
         Type::Reference(reference) => render(&reference.elem),
         Type::Paren(inner) => render(&inner.elem),
         Type::Group(inner) => render(&inner.elem),
-        _ => "?".into(),
+        _ => ty.to_token_stream().to_string(),
     }
 }
 
@@ -508,41 +883,24 @@ fn constant(value: &Expr) -> String {
     }
 }
 
-/// `changes` as problems, without those `accepted` gives a reason for. A reason for a change that
-/// there is not is a problem too.
-pub fn judge(changes: &[Change], accepted: &BTreeMap<String, String>) -> Vec<String> {
-    let mut remaining = accepted.clone();
-    let mut problems = Vec::new();
-    for change in changes {
-        let key = format!("{} {}: {}", change.file, change.at, change.what);
-        match remaining.remove(&key) {
-            None => problems.push(key),
-            Some(reason) if reason.trim().is_empty() => {
-                problems.push(format!("xtask/layout-changes.toml: no reason for {key}"))
-            }
-            Some(_) => {}
-        }
-    }
-    problems.extend(
-        remaining
-            .keys()
-            .map(|key| format!("xtask/layout-changes.toml: no such change: {key}")),
-    );
-    problems
-}
-
 /// Compare the working tree `root` with the release it names.
 pub fn check(root: &Path) -> Result<Vec<String>, String> {
     let read = |name: &str| {
         let path = root.join("xtask").join(name);
         std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let accepted: BTreeMap<String, String> = toml::from_str(&read("layout-changes.toml")?)
-        .map_err(|e| format!("xtask/layout-changes.toml: {e}"))?;
     let released = tempfile::tempdir().map_err(|e| e.to_string())?;
     crate::reproduce::export(root, read("release-baseline")?.trim(), released.path())?;
     let changes = Layouts::read(root)?.changes(&Layouts::read(released.path())?);
-    let mut problems = judge(&changes, &accepted);
+    let mut problems: Vec<_> = changes
+        .into_iter()
+        .map(|change| {
+            format!(
+                "{} {}: {}. Keep the released reader and introduce a distinct representation.",
+                change.file, change.at, change.what
+            )
+        })
+        .collect();
     // §23.4. The first baseline predates control negotiation. Once released,
     // every identifier-to-inventory binding must survive all later releases.
     let pins = "xtask/tests/controls.sha256";

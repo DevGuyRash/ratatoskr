@@ -621,9 +621,20 @@ impl Endpoint {
         let mut forged = false;
         let mut unknown = false;
         for (org, source) in sources {
-            let Ok(source) = source else {
-                unknown = true;
-                continue;
+            let source = match source {
+                Ok(source) => source,
+                Err(error) => {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Discovery,
+                        "the log of a partner cannot be used to look somebody up",
+                        org,
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                    unknown = true;
+                    continue;
+                }
             };
             let proof = match crate::transparency::look_up(
                 &source.network,
@@ -634,7 +645,15 @@ impl Endpoint {
             {
                 Ok(Some(proof)) => proof,
                 Ok(None) => continue,
-                Err(_) => {
+                Err(error) => {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Discovery,
+                        "a log does not answer who somebody is",
+                        org,
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                     unknown = true;
                     continue;
                 }
@@ -651,8 +670,27 @@ impl Endpoint {
                 .await;
             match checked {
                 Ok(verified) => return Ok(verified),
-                Err(SdkError::Outcome(Outcome::SignatureInvalid)) => forged = true,
-                Err(error) if crate::receive::item_error(&error) => unknown = true,
+                Err(SdkError::Outcome(Outcome::SignatureInvalid)) => {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Discovery,
+                        "a log gives a forged proof of who somebody is",
+                        org,
+                        principal
+                    );
+                    forged = true;
+                }
+                Err(error) if crate::receive::item_error(&error) => {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Discovery,
+                        "the proof of who somebody is does not hold now",
+                        org,
+                        principal,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
+                    unknown = true;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -784,7 +822,13 @@ impl Endpoint {
                     self.refresh_partner_log(org, &source).await
                 };
                 if let Err(error) = read.await {
-                    tracing::debug!(%org, outcome = %rtk_types::HasOutcome::outcome(&error), "a partner's log was not read");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Discovery,
+                        "a partner's log was not read",
+                        org,
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             })
             .await;

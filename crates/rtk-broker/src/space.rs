@@ -29,6 +29,7 @@ use rtk_delivery::{
     SendRequest, Sequencer, SequencerConfig, SequencerDecision, StoredAcceptance,
     validate_header_ancestry,
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     AncestryDigest, AttemptAck, Audience, BurnAuthorization, BurnNotice, EvidenceEvent, Frame,
     Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts, Scope, SendAccepted, SendMessage,
@@ -117,9 +118,7 @@ pub(crate) enum Command {
     },
     BudgetSettle {
         caller: Caller,
-        approvals_through: Option<Seq>,
         settle: crate::wire::BudgetSettle,
-        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
         reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
     },
     /// Fence queued commands without keeping an ended session's admission
@@ -402,12 +401,28 @@ impl Prepared {
             );
         }
         if !absent.is_empty() && header.kind != Kind::Control {
+            // Queue an author's own history for their other devices. Posting
+            // changes neither their subscription nor eligibility for wakes or claims.
+            let author = self
+                .roster
+                .members
+                .get(&sender)
+                .ok_or_else(BrokerError::not_found)?
+                .principal;
             self.recipients.retain(|device| {
-                self.roster
-                    .members
-                    .get(device)
-                    .is_some_and(|entry| !absent.contains(&entry.principal))
+                self.roster.members.get(device).is_some_and(|entry| {
+                    entry.principal == author || !absent.contains(&entry.principal)
+                })
             });
+            if absent.contains(&author) {
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Delivery,
+                    "kept the author's other devices in the queue for their own post",
+                    space = header.space,
+                    thread = header.thread
+                );
+            }
             self.audience = encode(&crate::acknowledgment::principals(
                 &self.roster,
                 &self.recipients,
@@ -1673,7 +1688,14 @@ where
             match actor.writable().await {
                 Err(error) => {
                     actor.notices_pending = actor.state.gap.is_none();
-                    tracing::warn!(%space, %error, "space loaded read-only");
+                    note!(
+                        Warn,
+                        Step::Broker,
+                        "space loaded read-only",
+                        space,
+                        outcome = rtk_types::HasOutcome::outcome(&error),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                 }
                 Ok(lease) => {
                     // Legacy reconstruction read pages without a writer. A concurrent
@@ -2121,7 +2143,12 @@ where
                 .await
         {
             self.deposed = true;
-            tracing::warn!(space = %self.space, "storage fence refused this sequencer; stopping");
+            note!(
+                Warn,
+                Step::Broker,
+                "storage fence refused this sequencer; stopping",
+                space = self.space
+            );
         }
         result
     }
@@ -2256,7 +2283,14 @@ where
                             // target or recover via noticed_through on restart.
                             self.command_session = None;
                             let published = self.publish_notices().await;
-                            if self.fenced(published).await.is_err() {
+                            if let Err(error) = self.fenced(published).await {
+                                note!(
+                                    Warn,
+                                    Step::Journal,
+                                    "a decided notice is not published yet",
+                                    space = self.space,
+                                    outcome = rtk_types::HasOutcome::outcome(&error)
+                                );
                                 Err(BrokerError::refused(Outcome::OutcomeUnknown {
                                     reason: None,
                                 }))
@@ -2301,14 +2335,10 @@ where
             }
             Command::BudgetSettle {
                 caller,
-                approvals_through,
                 settle,
-                approvals,
                 reply,
             } => {
-                let result = self
-                    .settle_budget(caller, settle, approvals, approvals_through)
-                    .await;
+                let result = self.settle_budget(caller, settle).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2705,7 +2735,14 @@ where
                 }
                 .await;
                 if let Err(error) = self.fenced(result).await {
-                    tracing::warn!(%error, space = %self.space, "space journal repair will be retried");
+                    note!(
+                        Warn,
+                        Step::Journal,
+                        "space journal repair will be retried",
+                        space = self.space,
+                        outcome = rtk_types::HasOutcome::outcome(&error),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                 }
             }
             Command::LeaseLost => {
@@ -3218,7 +3255,7 @@ where
             );
         }
         self.publish_committed().await;
-        tracing::info!(space = %self.space, "space created");
+        note!(Info, Step::Broker, "space created", space = self.space);
         Ok(SpaceCreated {
             space: self.space,
             generation: lease.generation,
@@ -3372,11 +3409,11 @@ where
         let mut retry = false;
         let (txn, state, prior, now) = loop {
             let session = self.command_session.clone();
-            tracing::trace!(name: "broker.send_fence", space = %self.space);
+            rtk_env::failpoints::rendezvous("broker.send_fence").await;
             let mut tx = self.begin(lease).await?;
             let state = self.sync(&mut tx).await?;
             let now = self.now();
-            tracing::trace!(name: "broker.checking_send_session", space = %self.space);
+            rtk_env::failpoints::rendezvous("broker.checking_send_session").await;
             if let Some((closer, expires)) = &session
                 && let Some(reason) = crate::session::ended(closer, *expires, self.shared.now())
             {
@@ -3695,7 +3732,7 @@ where
         if !Arc::ptr_eq(&prepared.roster, &self.roster) || prepared.latest_join > state.next_seq {
             return Ok(SendReply::Changed(Box::new(message)));
         }
-        tracing::trace!(name: "broker.send_admitted", space = %self.space);
+        rtk_env::failpoints::rendezvous("broker.send_admitted").await;
         // All checks, leases, wake decisions and the signed annotation use this cut.
         let before_send = state;
         let now = state.stamp(now);
@@ -4318,7 +4355,15 @@ where
                 {
                     // If the store is still unavailable, sync retries under the
                     // next writer's fence before making another decision.
-                    let _ = self.resolve_wakes(&mut probe).await;
+                    if let Err(error) = self.resolve_wakes(&mut probe).await {
+                        note!(
+                            Warn,
+                            Step::Storage,
+                            "whether a message was stored is still unknown; the next read resolves it",
+                            space = self.space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
                 // Non-wake sends have no pending state. A failed probe gets
                 // another notification when the next fenced read resolves it.
@@ -4342,7 +4387,16 @@ where
         if let Some(request) = closed_external {
             // The closure is already durable. Failure here only makes restore more
             // conservative, and cannot turn an accepted message into a refusal.
-            let _ = self.observe_closure(lease, request).await;
+            if let Err(error) = self.observe_closure(lease, request).await {
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "a closed request is not noted in the evidence journal; a restore reopens it",
+                    space = self.space,
+                    request,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+            }
         }
         if let Some((sender, denial)) = exhaustion
             && let Some(owner) = self.roster.members.get(&sender)
@@ -4421,14 +4475,24 @@ where
     async fn settle_budget(
         &mut self,
         caller: Caller,
-        settle: crate::wire::BudgetSettle,
-        approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
-        approvals_through: Option<Seq>,
+        mut settle: crate::wire::BudgetSettle,
     ) -> BrokerResult<crate::wire::BudgetSettled> {
+        // Keep the original operation digest and replay layout. The journal
+        // binds consumption separately and retries may advance their cursor.
+        let (approvals, approvals_through) = match settle.approvals.take() {
+            Some(checked) => (Some(checked.digests), checked.approvals_through),
+            None => (None, None),
+        };
         if approvals
             .as_ref()
             .is_some_and(|a| a.is_empty() || a.len() > 32)
         {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Delivery,
+                "settlement needs between one and 32 approval digests",
+                space = self.space
+            );
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         self.member_write(&caller).await?;
@@ -4752,12 +4816,14 @@ where
         self.sync(&mut txn).await?;
         crate::posts::moderate(&mut txn, moderation.post, moderation.hidden).await?;
         txn.commit().await?;
-        tracing::info!(
-            space = %self.space,
-            seq = moderation.post.seq.0,
-            moderator = %caller.principal,
-            hidden = moderation.hidden,
-            "a moderator changed what this broker shows"
+        note!(
+            Info,
+            Step::Operator,
+            "a moderator changed what this broker shows",
+            space = self.space,
+            seq = moderation.post.seq,
+            moderator = caller.principal,
+            hidden = moderation.hidden
         );
         Ok(())
     }
@@ -9196,7 +9262,14 @@ where
         let result = self.publish_notices().await;
         if let Err(error) = self.fenced(result).await {
             // Retry on the actor tick without postponing unrelated deletions.
-            tracing::warn!(space = %self.space, %error, "authority notice pending");
+            note!(
+                Warn,
+                Step::Journal,
+                "authority notice pending",
+                space = self.space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     }
 
@@ -9523,7 +9596,12 @@ where
             .await
             .is_err()
         {
-            tracing::warn!(space = %self.space, "fan-out stopped; subscribers catch up by cursor");
+            note!(
+                Warn,
+                Step::Delivery,
+                "fan-out stopped; subscribers catch up by cursor",
+                space = self.space
+            );
         }
     }
 }
@@ -9673,7 +9751,13 @@ async fn fanout_task<P, J>(
                         });
                     }
                     Err(error) => {
-                        tracing::warn!(%space, %error, "fan-out signing failed; subscribers catch up");
+                        note!(
+                            Warn,
+                            Step::Delivery,
+                            "fan-out signing failed; subscribers catch up",
+                            space,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
                         rtk_env::failpoints::rendezvous("broker.sign_failed").await;
                         subscribers.retain(|_, (_, subscriber)| {
                             subscriber.upgrade().is_some_and(|s| s.cursor())

@@ -35,7 +35,7 @@ mod contradictions;
 pub mod custody;
 #[cfg(any(unix, windows))]
 pub mod delegates;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
 mod device_handover;
@@ -75,6 +75,10 @@ pub mod ops;
 #[cfg(any(unix, windows))]
 pub mod org_operator;
 pub mod org_root;
+/// Only FreeBSD's custodian uses it. It is built and tested on Linux too.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub mod outside;
 mod parent_ticket;
 #[cfg(any(unix, windows))]
 pub mod partners;

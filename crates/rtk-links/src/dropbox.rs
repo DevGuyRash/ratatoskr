@@ -136,7 +136,7 @@ impl OpenedDropBox {
         if content.is_empty() || content.len() > MAX_DEPOSIT - 4096 {
             return Err(Error::malformed());
         }
-        let key: age::x25519::Recipient = self
+        let key: rtk_crypto::ClassicAgeRecipient = self
             .receiver
             .age_recipient
             .parse()
@@ -150,7 +150,7 @@ impl OpenedDropBox {
         if self.receiver.secret {
             return Err(Error::denied());
         }
-        let key: age::x25519::Recipient = self
+        let key: rtk_crypto::ClassicAgeRecipient = self
             .receiver
             .age_recipient
             .parse()
@@ -206,7 +206,7 @@ impl Deposit {
         if content.len() > MAX_DEPOSIT - 4096 {
             return Err(Error::malformed());
         }
-        let key: age::x25519::Recipient = receiver
+        let key: rtk_crypto::ClassicAgeRecipient = receiver
             .age_recipient
             .parse()
             .map_err(|_| Error::malformed())?;

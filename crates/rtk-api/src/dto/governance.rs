@@ -713,6 +713,13 @@ pub enum EnrollLink {
         #[schemars(description = "Canonical RCE artifact: EnrollmentTicket.")]
         ticket: Rce<rtk_identity::EnrollmentTicket>,
     },
+    /// List the invitations nobody used yet: at the org's identity authority all of them, on any
+    /// other device those for agents of its principal and for agents that came in through these.
+    Tickets {
+        /// The `id` of one to cancel first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        withdraw: Option<String>,
+    },
     /// On the enrolling device: send the ticket's claim to the org's identity authority through
     /// the broker this device is provisioned for, and take on the identity it approves. When the
     /// authority cannot be reached this reports `target-unavailable`, nothing is spent, and the
@@ -993,9 +1000,33 @@ pub struct EnrollmentResult {
     /// Fetch another page with this cursor and join the pages with dots before installation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_next: Option<String>,
+    /// The invitations nobody used yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_tickets: Option<Vec<OpenInvitation>>,
     /// What this step left the principal's controllers at, in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+/// An invitation nobody used yet (§4.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OpenInvitation {
+    /// Names it in `withdraw`.
+    pub id: String,
+    /// Whether it admits a person's first device, not an agent or service.
+    pub human: bool,
+    /// The member whose agent it makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub parent: Option<PrincipalId>,
+    #[schemars(with = "Via<Timestamp>")]
+    pub issued_at: Timestamp,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expires: Timestamp,
+    /// Whether it would admit somebody now. It doesn't while the member or the device that asked for
+    /// it is removed or under recovery.
+    pub usable: bool,
 }
 
 /// Limits on the out-of-band text, independent of a single API reply (§4.3, §4.6).

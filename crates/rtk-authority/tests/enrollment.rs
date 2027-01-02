@@ -305,7 +305,8 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
                     expiry: f
                         .clock
                         .now()
-                        .saturating_add(DurationMs::from_millis(60_000)),
+                        .saturating_add(DEVICE_CODE_LIFETIME)
+                        .saturating_add(DurationMs::from_millis(500)),
                 },
                 &human_key,
             )
@@ -331,7 +332,11 @@ async fn enrollment<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             rendered: rendered_digest(&proposal, &decision.render().unwrap()).unwrap(),
             channel: CeremonyChannel::SeparateDevice,
             device: human.certificate.statement.device,
-            confirmed_at: f.clock.now().saturating_add(DurationMs::from_millis(500)),
+            // The person saw the proposal on a clock behind the authority.
+            confirmed_at: proposal
+                .created_at
+                .checked_sub(DurationMs::from_millis(500))
+                .unwrap(),
         },
         &human_key,
     )
@@ -693,6 +698,109 @@ async fn parent_ticket_requires_parent_admission_and_new_key_possession() {
         .certificate
         .verify(&parent_key.verifying_key())
         .unwrap();
+}
+
+/// §4.2, §4.7: a ticket for an agent ends with the device that asked for it. Until somebody uses it,
+/// the member it is for and the operator read that it is open and withdraw it. Nobody else does.
+#[tokio::test]
+async fn an_open_ticket_for_an_agent_is_read_and_withdrawn_and_ends_with_its_device() {
+    let mut f = Fixture::new();
+    let a = f
+        .open(
+            Arc::new(SqlitePrimaryStore::in_memory().unwrap()),
+            Arc::new(SqliteJournalStore::in_memory().unwrap()),
+        )
+        .await;
+    let (parent, parent_key) = f.enroll(&a, 2, PrincipalKind::Human).await;
+    let (other, other_key) = f.enroll(&a, 4, PrincipalKind::Human).await;
+    let id = parent.credential.statement.principal_id;
+    let mut tickets = Vec::new();
+    for n in [31, 32, 33] {
+        let plan = f.plan(n, PrincipalKind::Agent);
+        let request = ParentTicketRequest {
+            parent: id,
+            device: parent.certificate.statement.device,
+            nonce: [n; 16],
+            expiry: f.clock.now().saturating_add(DurationMs::from_mins(1)),
+            request: IssueTicket {
+                admitting_device: None,
+                plan,
+                mode: EnrollmentMode::AgentTicket,
+                lifetime: DurationMs::from_hours(1),
+            },
+        };
+        let request = Signed::sign(request, &parent_key).unwrap();
+        tickets.push(a.issue_parent_ticket(request, &mut f.rng).await.unwrap());
+    }
+    let [by_member, by_operator, by_device] = [0, 1, 2].map(|at: usize| tickets[at].ticket.id);
+    let asks = |who: &EnrollmentResult, key: &SigningKey, withdraw| {
+        let request = rtk_identity::OpenTicketsRequest {
+            parent: who.credential.statement.principal_id,
+            device: who.certificate.statement.device,
+            withdraw,
+            asked_at: f.clock.now(),
+        };
+        Signed::sign(request, key).unwrap()
+    };
+    let ids = |answer: &rtk_identity::OpenTickets| -> Vec<_> {
+        answer.open.iter().map(|ticket| ticket.id).collect()
+    };
+
+    let answer = a.member_tickets(asks(&parent, &parent_key, None)).await;
+    let answer = answer.unwrap();
+    assert_eq!(ids(&answer), [by_member, by_operator, by_device]);
+    assert!(answer.open.iter().all(|ticket| ticket.stands));
+    let stranger = a.member_tickets(asks(&other, &other_key, None)).await;
+    assert!(stranger.unwrap().open.is_empty());
+    let refused = a
+        .member_tickets(asks(&other, &other_key, Some(by_member)))
+        .await;
+    assert!(refused.is_err());
+    let forged = a.member_tickets(asks(&parent, &other_key, None)).await;
+    assert!(forged.is_err());
+    let answer = a
+        .member_tickets(asks(&parent, &parent_key, Some(by_member)))
+        .await;
+    assert_eq!(ids(&answer.unwrap()), [by_operator, by_device]);
+
+    let withdraw = f.command(TicketAction::Withdraw(by_operator));
+    let answer = a.operate_tickets(withdraw).await.unwrap();
+    assert_eq!(ids(&answer), [by_device]);
+    assert_eq!(answer.open[0].parent, Some(id));
+
+    let revoke = f.command(Revoke {
+        id: RevocationId::from_bytes([41; 16]),
+        target: RevocationTarget::Device {
+            principal: id,
+            device: parent.certificate.statement.device,
+        },
+        compromised_since: None,
+    });
+    a.revoke(revoke).await.unwrap();
+    let list = f.command(TicketAction::List);
+    let answer = a.operate_tickets(list).await.unwrap();
+    assert_eq!(ids(&answer), [by_device]);
+    assert!(!answer.open[0].stands);
+
+    for (n, issued) in (51_u8..).zip(tickets) {
+        let device = DeviceId::from_bytes([n; 16]);
+        let key = SigningKey::generate(&mut f.rng, KeyClass::Device);
+        let proof = EnrollmentProof::sign(&issued.ticket, &issued.token, device, &key).unwrap();
+        let certificate = DeviceCertificate {
+            device,
+            principal: issued.ticket.principal.unwrap(),
+            device_key: key.verifying_key(),
+            client_class: ClientClass::Native,
+            key_custody: KeyCustody::PrincipalHeld,
+            admitted_by: Admitter::Device(parent.certificate.statement.device),
+            issued_at: f.clock.now(),
+        };
+        let certificate = Signed::sign(certificate, &parent_key).unwrap();
+        let used = a
+            .enroll(issued.ticket.id, issued.token, proof, Some(certificate))
+            .await;
+        assert!(used.is_err());
+    }
 }
 
 #[tokio::test]

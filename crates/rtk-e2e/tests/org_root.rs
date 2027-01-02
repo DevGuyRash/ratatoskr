@@ -1800,3 +1800,72 @@ async fn an_invited_parent_adds_an_agent_under_the_separate_authoritys_live_limi
     parent.stop();
     running.stop().await;
 }
+
+/// §4.2, §4.7: whoever operates the organization ends a whole family, also where the agent between
+/// was revoked before, reads who is left otherwise, and reads and cancels open invitations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_family_ends_whole_though_the_agent_between_went_first() {
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let parent = Member::new(&provision, &kt);
+    let (id, _) = offline.invite(&org, &parent);
+    assert_eq!(parent.up(&provision)["result"]["principal"], id);
+    let id = id.as_str().unwrap().to_owned();
+    let asked = parent.done(&["enroll", "--issue-ticket", "--may-add-agents"]);
+    let between = Member::new(&provision, &kt);
+    between.done(&["enroll", "--ticket", asked["handoff"].as_str().unwrap()]);
+    let up = between.up(&provision);
+    let middle = up["result"]["principal"].as_str().unwrap().to_owned();
+    let last = between.done(&["--agent", "last", "up"])["principal"].clone();
+
+    // Two invitations for agents of the person stay open. They see both, and so does the operator.
+    for _ in 0..2 {
+        parent.done(&["enroll", "--issue-ticket"]);
+    }
+    let seen = parent.done(&["enroll", "--tickets"]);
+    let own = seen["open_tickets"].as_array().unwrap();
+    assert_eq!(own.len(), 2, "{seen}");
+    assert!(own.iter().all(|ticket| ticket["parent"] == id.as_str()));
+    let key = offline.path("operator");
+    let tickets = |args: &[&str]| {
+        let answer = org_commands::operator(&org, &key, "tickets", args);
+        answer["open_tickets"].as_array().unwrap().clone()
+    };
+    assert_eq!(tickets(&[]).len(), 2);
+    let first = own[0]["id"].as_str().unwrap();
+    parent.done(&["enroll", "--cancel-ticket", first]);
+    let left = tickets(&[]);
+    assert_eq!(left.len(), 1);
+    assert_ne!(left[0]["id"], first);
+
+    let revoke = |args: &[&str]| {
+        let common = [
+            "revoke",
+            "--state-dir",
+            org.state.path().to_str().unwrap(),
+            "--key-dir",
+            key.to_str().unwrap(),
+        ];
+        step(&[common.as_slice(), args].concat(), "").unwrap()
+    };
+    let printed = revoke(&["--principal", &middle]);
+    let named = printed.iter().find(|line| !line["agents_left"].is_null());
+    assert_eq!(named.unwrap()["agents_left"], serde_json::json!([last]));
+
+    let printed = revoke(&["--with-agents", "--principal", &id]);
+    let revoked = printed.iter().filter(|line| line["revoked"].is_object());
+    assert_eq!(revoked.count(), 2, "{printed:?}");
+    assert!(
+        printed
+            .iter()
+            .any(|line| line["withdrawn"] == left[0]["id"])
+    );
+    assert!(printed.iter().all(|line| line["agents_left"].is_null()));
+    assert!(tickets(&[]).is_empty());
+    let roster = org_commands::operator(&org, &key, "members", &[]);
+    assert_eq!(roster["members"], serde_json::json!([]), "{roster}");
+    parent.stop();
+    between.stop();
+    running.stop().await;
+}

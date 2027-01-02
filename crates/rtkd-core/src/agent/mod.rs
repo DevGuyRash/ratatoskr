@@ -131,7 +131,12 @@ impl Adapters {
     /// A run was refused something that its controller decides. What the agent prints is kept
     /// nowhere, so the controller learns it here.
     pub(crate) fn needs_controller(&self, principal: PrincipalId, reason: &str) {
-        tracing::warn!(agent = %principal, reason, "an activated agent needs its controller");
+        note!(
+            Warn,
+            Step::Agent,
+            "an activated agent needs its controller",
+            agent = principal
+        );
         self.update(principal, |view| {
             if let Some(activation) = &mut view.activation {
                 activation.needs_controller = Some(reason.to_owned());
@@ -284,7 +289,12 @@ impl Host {
             ))]
             Self::Session(reach) => {
                 if let Err(error) = reach.discard(run).await {
-                    tracing::warn!(%error, "an agent run's record was not removed");
+                    note!(
+                        Warn,
+                        Step::Agent,
+                        "an agent run's record was not removed",
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -450,7 +460,13 @@ impl AgentWorker {
             local.push((runtime, state_dir, agent, Some(name.unwrap_or_default())));
         }
         for agent in configured.keys() {
-            tracing::warn!(%agent, "an agent is configured that does not exist here");
+            note!(
+                Warn,
+                Step::Agent,
+                "an agent is configured that does not exist here",
+                agent = agent.parse::<PrincipalId>().ok(),
+                development_detail = agent.clone()
+            );
         }
         let confinement =
             confinement(local.iter().filter_map(|(_, _, agent, _)| agent.as_ref())).await;
@@ -722,7 +738,17 @@ async fn settle_earlier(
                     (activation_end(&end), Some((end.failure(), end.describe())))
                 }
             };
-            tracing::info!(run = %run.id, ?end, "settled an earlier agent run");
+            note!(
+                Info,
+                Step::Agent,
+                "settled an earlier agent run",
+                agent = runtime.principal(),
+                started = end != ActivationEnd::NotStarted,
+                outcome = match &end {
+                    ActivationEnd::Failed(outcome) => Some(outcome),
+                    _ => None,
+                }
+            );
             endpoint
                 .finish_activation(run.id, end)
                 .await
@@ -740,7 +766,14 @@ async fn settle_earlier(
             Ok(true) => return,
             Ok(false) => POLL,
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "an earlier agent run is not settled");
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "an earlier agent run is not settled",
+                    agent = runtime.principal(),
+                    wait = TICK,
+                    outcome = error.outcome()
+                );
                 TICK
             }
         };
@@ -752,6 +785,27 @@ async fn settle_earlier(
                 host.connected().await;
             } => {}
         }
+    }
+}
+
+/// Say how a run failed, without the words of the command or the host.
+fn failed(agent: PrincipalId, end: &RunEnd, outcome: Outcome) {
+    macro_rules! say {
+        ($sentence:literal $(, $key:ident = $value:expr)?) => {
+            note!(Warn, Step::Agent, $sentence, agent $(, $key = $value)?, outcome,
+                development_detail = end.describe())
+        };
+    }
+    match end {
+        RunEnd::Completed => {}
+        RunEnd::StartFailed(_) => say!("an agent's command could not start"),
+        RunEnd::ConfinementAbsent(_) => say!("an agent's confinement could not be constructed"),
+        RunEnd::Exited(code) => say!("an agent's command exited with an error", status = *code),
+        RunEnd::Killed => say!("a signal ended an agent's command"),
+        RunEnd::BriefingUnread => say!("an agent's command did not read its briefing"),
+        RunEnd::TimeLimit => say!("an agent's command ran past its time limit"),
+        RunEnd::Interrupted => say!("the daemon stopped while an agent's command ran"),
+        RunEnd::Stopped => say!("an agent's work was stopped in a space that woke it"),
     }
 }
 
@@ -769,7 +823,12 @@ fn discard(directory: &Path) {
     if let Err(error) = std::fs::remove_dir_all(directory)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(kind = %error.kind(), "an agent run's directory was not removed");
+        note!(
+            Warn,
+            Step::Storage,
+            "an agent run's directory was not removed",
+            os_error = error.raw_os_error()
+        );
     }
 }
 
@@ -807,7 +866,13 @@ async fn activate(
             terminal.keep_open(&agent, &adapters, below).await;
         }
         let waiting = endpoint.dispatch_waiting().await.unwrap_or_else(|error| {
-            tracing::warn!(outcome = %error.outcome(), "an agent's inbox is not readable");
+            note!(
+                Warn,
+                Step::Agent,
+                "an agent's inbox is not readable",
+                agent = agent.runtime.principal(),
+                outcome = error.outcome()
+            );
             false
         });
         if !waiting {
@@ -858,13 +923,25 @@ async fn activate(
             Ok(slot) => slot,
             Err(_) => {
                 state(dto::ActivationState::Overloaded);
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "every place for a run is taken; what wakes the agent waits",
+                    agent = agent.runtime.principal()
+                );
                 // Keep one FIFO permit request alive while notifying senders, including
                 // those whose wakes arrive after the wait starts.
                 let report = async {
                     loop {
                         changes.mark_unchanged();
                         if let Err(error) = endpoint.report_activation_overload().await {
-                            tracing::warn!(outcome = %error.outcome(), "could not report activation pressure");
+                            note!(
+                                Warn,
+                                Step::Agent,
+                                "could not report activation pressure",
+                                agent = agent.runtime.principal(),
+                                outcome = error.outcome()
+                            );
                             tokio::time::sleep(TICK).await;
                             continue;
                         }
@@ -897,7 +974,14 @@ async fn activate(
                 rest(&stop, faults).await;
             }
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), context = error.context(), "agent activation failed");
+                note!(
+                    Warn,
+                    Step::Agent,
+                    "agent activation failed",
+                    agent = agent.runtime.principal(),
+                    outcome = error.outcome(),
+                    development_detail = rtk_env::log::causes(&error)
+                );
                 agent.startable(&adapters);
                 settle_earlier(
                     &context.lifecycle.adapters,
@@ -1010,7 +1094,7 @@ async fn run_once(
     agent.host.discard(&agent.state_dir, run).await;
     if let Some(ended) = end.run {
         if let Some(outcome) = ended.failure() {
-            tracing::warn!(%run, %outcome, detail = ended.describe(), "an agent run failed");
+            failed(principal, &ended, outcome);
         }
         let ended_at = endpoint.now();
         adapters.update(principal, |view| {

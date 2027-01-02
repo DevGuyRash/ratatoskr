@@ -11,6 +11,7 @@
 
 use crate::error::ParseError;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz234567";
 
@@ -158,6 +159,44 @@ byte_id!(
     /// Digest of a sender-signed public header, used in message references (§6.7).
     HeaderDigest, 32, "header"
 );
+
+/// A broker: the SHA-256 of its broker-class Ed25519 public key, so the name commits to the key that
+/// signs its annotations, receipts, and challenges.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BrokerId(pub [u8; 32]);
+
+/// A broker's signing key, which its identifier is the digest of.
+pub trait BrokerKey {
+    /// The SHA-256 of the key's bytes.
+    fn digest(&self) -> [u8; 32];
+}
+
+impl BrokerId {
+    /// Wraps raw bytes; the caller draws or derives them.
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// The raw bytes.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// The identifier of the broker whose signing key is `key`.
+    pub fn from_key(key: &impl BrokerKey) -> Self {
+        Self(key.digest())
+    }
+}
+
+impl fmt::Debug for BrokerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BrokerId(")?;
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str(")")
+    }
+}
 
 /// A sequence number in a space's total order (§6.3 delivery annotations).
 #[derive(

@@ -1,6 +1,5 @@
 //! `xtask layouts` accepts exactly the changes after which a build reads what the release wrote.
 
-use std::collections::BTreeMap;
 use xtask::layouts::{self, Change, Layouts};
 use xtask::workspace;
 
@@ -203,25 +202,74 @@ fn the_predicate_must_omit_the_default_and_both_must_stay_the_same() {
 }
 
 #[test]
-fn an_exception_is_for_one_change_only() {
-    let accepted = BTreeMap::from([(
-        "lib.rs rtk-example::Record.at: Timestamp -> u64".to_owned(),
-        "never stored".to_owned(),
-    )]);
-    let judge = |fields| layouts::judge(&changes(RELEASED, &with(fields, STATE)), &accepted);
-    assert!(judge("name: String, at: u64").is_empty());
-    assert!(!judge("name: String, at: u32").is_empty());
-    assert!(!judge("name: String").is_empty());
-    assert!(!judge(RECORD).is_empty());
-    let found = changes(RELEASED, &with("name: String, at: u64", STATE));
-    let location_only = BTreeMap::from([(
-        "rtk-example::Record.at".to_owned(),
-        "never stored".to_owned(),
-    )]);
-    assert!(!layouts::judge(&found, &location_only).is_empty());
-    let mut blank = accepted;
-    blank.values_mut().next().unwrap().clear();
-    assert!(!layouts::judge(&found, &blank).is_empty());
+fn manual_codecs_aliases_callbacks_and_macro_inputs_are_pinned() {
+    for (source, before, after) in [
+        (
+            "type Tag = u8; #[derive(Serialize)] struct File(Tag);",
+            "u8",
+            "u16",
+        ),
+        (
+            "impl Serialize for Token { fn serialize(&self) { put(1) } }",
+            "put(1)",
+            "put(2)",
+        ),
+        (
+            "impl<'de> Deserialize<'de> for Token { fn deserialize() { read(1) } }",
+            "read(1)",
+            "read(2)",
+        ),
+        (
+            "#[derive(Serialize, Deserialize)] struct Item(u8);",
+            ", Deserialize",
+            "",
+        ),
+        (
+            r#"#[derive(Serialize)] struct Item { #[serde(skip_serializing_if="blank")] n: u8 } fn blank(n: &u8) -> bool { *n == 0 }"#,
+            "== 0",
+            "== 1",
+        ),
+        (
+            "macro_rules! row { ($n:ident) => { #[derive(Serialize)] struct $n(u8); } } row!(First);",
+            "First",
+            "Other",
+        ),
+        (
+            "macro_rules! row { ($n:ident) => { #[derive(Serialize)] struct $n(u8); } } row!(First);",
+            "u8",
+            "u32",
+        ),
+    ] {
+        assert!(changes(source, source).is_empty(), "{source}");
+        assert!(
+            !changes(source, &source.replace(before, after)).is_empty(),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn published_steps_are_append_only_and_a_new_representation_can_coexist() {
+    let source = r#"const PRIMARY_STEPS: &[&str] = &["first","second"];"#;
+    for bad in [
+        r#"&["first"]"#,
+        r#"&["second","first"]"#,
+        r#"&["first","different"]"#,
+    ] {
+        let now = format!("const PRIMARY_STEPS: &[&str] = {bad};");
+        assert!(!changes(source, &now).is_empty());
+    }
+    assert!(
+        changes(
+            source,
+            r#"const PRIMARY_STEPS: &[&str] = &["first","second","third"];"#
+        )
+        .is_empty()
+    );
+    let v1 = "#[derive(Serialize,Deserialize)] enum Value { Days(u64) }";
+    let v2 = "#[derive(Serialize,Deserialize)] enum Value { Days(u64), Millis(u64) }";
+    assert!(changes(v1, v2).is_empty());
+    assert!(!changes(v1, &v2.replace("Days(u64), ", "")).is_empty());
 }
 
 /// The gate itself: this tree reads what the last release wrote.
@@ -229,4 +277,113 @@ fn an_exception_is_for_one_change_only() {
 fn this_tree_reads_what_the_release_wrote() {
     let problems = layouts::check(&workspace::root()).unwrap();
     assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
+#[test]
+fn optional_bytes_need_the_right_default_and_omission_even_with_a_codec() {
+    for (ty, skip) in [
+        ("Vec<u8>", "Vec::is_empty"),
+        ("Option<Vec<u8>>", "Option::is_none"),
+    ] {
+        let now = with(
+            &format!(
+                r#"{RECORD} #[serde(default, with = "serde_bytes", skip_serializing_if = "{skip}")] extra: {ty}"#
+            ),
+            STATE,
+        );
+        assert_eq!(changes(RELEASED, &now), []);
+        for bad in [
+            now.replace("default, ", ""),
+            now.replace(skip, "always"),
+            now.replace("default, ", "default, skip_deserializing, "),
+            now.replace("default, ", r#"default, rename = "name", "#),
+            now.replace("serde_bytes", "custom"),
+            now.replace("name: String", "name: u32"),
+        ] {
+            assert_eq!(changes(RELEASED, &bad).len(), 1, "{bad}");
+        }
+        assert_eq!(
+            changes(&now, &now.replace("serde_bytes", "custom")).len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn compat_readers_may_project_new_fields_but_cannot_reinterpret_old_ones() {
+    let source = |written: &str, read: &str, result: &str| {
+        format!(
+            "#[derive(Serialize)] struct Record {{ id: u64, {written} }}
+             impl<'de> Deserialize<'de> for Record {{
+                 fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> {{
+                     #[derive(Deserialize)] #[serde(deny_unknown_fields)]
+                     struct Fields {{ id: u64, {read} }}
+                     let fields: Fields = crate::compat::fields(deserializer)?;
+                     {result}
+                 }}
+             }}"
+        )
+    };
+    let released = source("", "", "Ok(Self { id: fields.id })");
+    for (written, read, value) in [
+        (
+            r#"#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] extra: BTreeMap<u64, u64>"#,
+            "#[serde(default)] extra: BTreeMap<u64, u64>",
+            "fields.extra",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Option::is_none")] extra: Option<u64>"#,
+            "#[serde(default)] extra: compat::Newer<Option<u64>>",
+            "fields.extra.0",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")] extra: Option<Vec<u8>>"#,
+            "#[serde(default)] extra: compat::Newer<Option<serde_bytes::ByteBuf>>",
+            "fields.extra.0.map(serde_bytes::ByteBuf::into_vec)",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Vec::is_empty", with = "serde_bytes")] extra: Vec<u8>"#,
+            "#[serde(default)] extra: compat::Newer<serde_bytes::ByteBuf>",
+            "fields.extra.0.into_vec()",
+        ),
+    ] {
+        let now = source(
+            written,
+            read,
+            &format!("Ok(Self {{ id: fields.id, extra: {value}, }})"),
+        );
+        assert_eq!(changes(&released, &now), [], "{now}");
+        for bad in [
+            now.replace("id: fields.id", "id: fields.id + 1"),
+            now.replace(value, "Default::default()"),
+            now.replace("#[serde(default)]", ""),
+            now.replace("deny_unknown_fields", "default"),
+            now.replace("compat::fields", "loose::fields"),
+        ] {
+            assert!(!changes(&released, &bad).is_empty(), "{bad}");
+        }
+    }
+
+    let released = source(
+        "",
+        "",
+        "Record::new(fields.id).map_err(serde::de::Error::custom)",
+    );
+    let now = source(
+        r#"#[serde(skip_serializing_if = "Option::is_none")] until: Option<u64>"#,
+        "#[serde(default)] until: compat::Newer<Option<u64>>",
+        "Record::new(fields.id).and_then(|record| match fields.until.0 {
+            Some(time) => record.with_until(time),
+            None => Ok(record),
+        }).map_err(serde::de::Error::custom)",
+    );
+    assert_eq!(changes(&released, &now), []);
+    for bad in [
+        now.replace("Ok(record)", "Err(invalid())"),
+        now.replace("fields.id", "0"),
+        now.replace("with_until", "with_id"),
+    ] {
+        assert!(!changes(&released, &bad).is_empty(), "{bad}");
+        assert!(!changes(&now, &bad).is_empty(), "{bad}");
+    }
 }

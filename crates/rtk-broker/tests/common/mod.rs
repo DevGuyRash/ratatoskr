@@ -1784,6 +1784,7 @@ impl Client {
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
             authority,
+            home: None,
         };
         send_frame(&mut ws, &Frame::wrap(2, &prove).unwrap()).await;
         let ready: SessionReady = session_reply(&mut ws).await?;
@@ -3064,6 +3065,7 @@ impl Https {
             certificate: id.certificate.clone(),
             credential: id.credential.clone(),
             authority: None,
+            home: None,
         };
         let reply = send(
             &mut sender,
@@ -3406,7 +3408,6 @@ impl Process {
         }
         command
             .arg(config)
-            .env("RUST_LOG", "warn")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
@@ -3467,7 +3468,6 @@ impl Process {
                     .unwrap_or_else(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker")),
             )
             .arg(config)
-            .env("RUST_LOG", "warn")
             .env("RTK_FAILPOINTS", failpoints.unwrap_or_default())
             .kill_on_drop(true)
             .output(),

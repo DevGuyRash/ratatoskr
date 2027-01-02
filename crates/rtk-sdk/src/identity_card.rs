@@ -16,6 +16,7 @@ use crate::attachment::BlobTransport;
 use crate::endpoint::Ctx;
 use crate::facts::{self, PrincipalFacts};
 use crate::{BrokerClient, Endpoint, KtSource, MemberPosture, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -107,7 +108,15 @@ impl IdentityCard {
         devices: &[DeviceCertificate],
     ) -> Result<Self> {
         Self::judged(ctx, principal, devices)?.map_err(|why| {
-            tracing::warn!(target: "rtk_sdk", %principal, ?why, "nobody who never met this principal can be introduced to it");
+            note!(
+                Warn,
+                Step::Introductions,
+                "nobody who never met this principal can be introduced to it",
+                principal,
+                device_not_listed = why == HoldReason::DeviceNotListed,
+                log_not_read = why == HoldReason::LogNotRead,
+                org_not_trusted = why == HoldReason::OrgNotTrusted
+            );
             Outcome::PolicyInputStale.into()
         })
     }
@@ -227,7 +236,13 @@ impl IdentityCard {
             if posture.statement.principal == principal
                 && let Err(outcome) = crate::receive::verdict(crate::posture::keep(ctx, posture))?
             {
-                tracing::debug!(%principal, %outcome, "presented posture not recorded");
+                note!(
+                    Debug,
+                    Step::Introductions,
+                    "presented posture not recorded",
+                    principal,
+                    outcome
+                );
             }
         }
         Ok(())
@@ -247,7 +262,13 @@ impl IdentityCard {
 
     fn taken(principal: PrincipalId, learned: Result<()>) -> Result<()> {
         if let Err(outcome) = crate::receive::verdict(learned)? {
-            tracing::debug!(%principal, %outcome, "identity card not recorded");
+            note!(
+                Debug,
+                Step::Introductions,
+                "identity card not recorded",
+                principal,
+                outcome
+            );
         }
         Ok(())
     }
@@ -602,7 +623,13 @@ impl Endpoint {
                     Outcome::SignatureInvalid | Outcome::Malformed
                 ) =>
             {
-                tracing::debug!(%inviter, outcome = %error.outcome(), "answer is not the log's");
+                note!(
+                    Debug,
+                    Step::Introductions,
+                    "answer is not the log's",
+                    inviter,
+                    outcome = error.outcome()
+                );
                 false
             }
             answered => answered?,
@@ -921,7 +948,12 @@ impl Endpoint {
         let asked: Vec<_> = met.iter().map(|(member, _)| *member).collect();
         let unanswered = self.refresh_old_lookups(kt, asked).await?;
         if unanswered > 0 {
-            tracing::info!(target: "rtk_sdk", members = unanswered, "a join waits for the log's word on the members");
+            note!(
+                Info,
+                Step::Introductions,
+                "a join waits for the log's word on the members",
+                members = unanswered
+            );
             return Err(Outcome::PolicyInputStale.into());
         }
         self.run(move |ctx| {
@@ -935,7 +967,7 @@ impl Endpoint {
                         listed.any(|listed| listed.device == device)
                     });
                     if !listed {
-                        tracing::warn!(target: "rtk_sdk", principal = %member, %device, "the log no longer lists a device of a member; asking to join again works once the space has removed it");
+                        note!(Warn, Step::Admission, "the log no longer lists a device of a member; asking to join again works once the space has removed it", principal = member, device);
                         return Err(Outcome::NotAdmitted.into());
                     }
                 }

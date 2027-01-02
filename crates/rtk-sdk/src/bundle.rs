@@ -41,7 +41,12 @@ impl BundleImport {
     /// Classify an authenticated manifest against the endpoint's durable marks (§5.1).
     pub fn freshness(stamp: &FreshnessStamp, marks: &HighWaterMarks) -> Result<Option<Outcome>> {
         if !stamp.contradicted(marks).is_empty() {
-            tracing::warn!(target: "rtk_sdk", "bundle stamp contradicts this endpoint's feeds");
+            note!(
+                Refused,
+                Step::Reception,
+                "bundle stamp contradicts this endpoint's feeds",
+                feeds = stamp.contradicted(marks).len()
+            );
             return Err(SdkError::Outcome(Outcome::PolicyDenied));
         }
         let freshness = if !stamp.rolled_back(marks).is_empty() {
@@ -110,6 +115,16 @@ impl Progress {
     /// A gap can mean a buffered delivery or one that was too far ahead to keep.
     /// Check old rows too: earlier imports recorded both as dependency-missing.
     fn retained(&mut self, ctx: &Ctx<'_>, item: &BundleItem) -> Result<bool> {
+        // The private binding is outside the courier file and its progress
+        // key. A corrected binding can accompany the very same file.
+        if matches!(item, BundleItem::Welcome { .. })
+            && !matches!(
+                self.outcome,
+                None | Some(Outcome::DeclinedByRecipientPolicy | Outcome::BundleStale)
+            )
+        {
+            return Ok(false);
+        }
         // A separately carried Welcome can arrive later. Retry through the
         // ordinary receive path, whose cursor excludes pre-admission history.
         if matches!(item, BundleItem::Sequenced(_) | BundleItem::BrokerNotice(_))
@@ -395,7 +410,16 @@ fn export_items(
         if let Some((id, purpose)) = commit {
             // One that the sequencer would refuse holds up what was signed behind it, here as there.
             let commit = crate::native_broker::membership_commit(ctx, id, purpose, message)?;
-            if receive::verdict(crate::native_broker::require_admitted(ctx, &commit))?.is_err() {
+            if let Err(outcome) =
+                receive::verdict(crate::native_broker::require_admitted(ctx, &commit))?
+            {
+                note!(
+                    Warn,
+                    Step::Outbox,
+                    "a change of membership holds up what is exported behind it",
+                    space = commit.header.statement.space,
+                    outcome
+                );
                 break;
             }
             let signed = rtk_proto::Signed::sign(commit, ctx.inner.keys().signing())?;
@@ -907,6 +931,27 @@ fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Opened> {
     })
 }
 
+// Import records item refusals inside its transaction. A late refusal
+// must leave the pending consent, member cards and MLS group as they were.
+fn take_welcome(
+    ctx: &mut Ctx<'_>,
+    take: impl FnOnce(&mut Ctx<'_>) -> Result<Option<Outcome>>,
+) -> Result<Option<Outcome>> {
+    ctx.tx.raw().execute_batch("SAVEPOINT bundle_welcome")?;
+    let result = take(ctx);
+    if let Err(error) = &result {
+        ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Admission,
+            "rolled back a refused bundled Welcome",
+            outcome = error.outcome()
+        );
+    }
+    ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
+    result
+}
+
 fn apply_item(
     ctx: &mut Ctx<'_>,
     item: &BundleItem,
@@ -952,16 +997,9 @@ fn apply_item(
             if freshness == Some(&Outcome::BundleStale) {
                 return Ok(Some(Outcome::BundleStale));
             }
-            // The surrounding transaction also records refusals. Never commit
-            // partial card or group changes alongside such a refusal.
-            ctx.tx.raw().execute_batch("SAVEPOINT bundle_welcome")?;
-            let result =
-                crate::contact::take_bundled_welcome(ctx, bundle_space, *introduction, sealed);
-            if result.is_err() {
-                ctx.tx.raw().execute_batch("ROLLBACK TO bundle_welcome")?;
-            }
-            ctx.tx.raw().execute_batch("RELEASE bundle_welcome")?;
-            return result;
+            return take_welcome(ctx, |ctx| {
+                crate::contact::take_bundled_welcome(ctx, bundle_space, *introduction, sealed)
+            });
         }
         BundleItem::Welcome {
             space,
@@ -982,8 +1020,10 @@ fn apply_item(
                 crate::contact::refuse_welcome(ctx, welcome)?;
                 return Ok(Some(Outcome::DeclinedByRecipientPolicy));
             }
-            crate::space::accept_welcome(ctx, welcome.clone())?;
-            return Ok(None);
+            return take_welcome(ctx, |ctx| {
+                crate::space::accept_welcome(ctx, welcome.clone())?;
+                Ok(None)
+            });
         }
         BundleItem::Secret(payload) => {
             if let Some(outcome) = freshness {

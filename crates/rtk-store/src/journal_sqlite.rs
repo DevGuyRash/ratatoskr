@@ -11,6 +11,7 @@ use crate::{
     AppendOutcome, Qualification, StoreError, StoreResult, encode_scope, i64_u64, u64_i64,
 };
 
+use crate::layout::{Schema, sqlite_steps, sqlite_version};
 use crate::sqlite::Database;
 
 /// A local SQLite journal. It never qualifies as an independent C3 store.
@@ -20,13 +21,27 @@ pub struct SqliteJournalStore {
 }
 
 impl SqliteJournalStore {
+    pub fn check_layout(path: &Path) -> StoreResult<()> {
+        if path
+            .try_exists()
+            .map_err(|e| StoreError::Backend(e.to_string()))?
+        {
+            let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(sqlite_error)?;
+            sqlite_version(&db, Schema::Journal, crate::JOURNAL_LAYOUT)?;
+        }
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
+        Self::check_layout(path.as_ref())?;
         Ok(Self {
             database: Database::open(Some(path.as_ref()), migrate)?,
         })
     }
     /// §5.1. Like [`crate::SqlitePrimaryStore::open_observed`], for a local journal.
     pub fn open_observed(path: &Path, record: &Path) -> StoreResult<(Self, bool)> {
+        Self::check_layout(path)?;
         let (database, older) = Database::open_observed(path, migrate, record)?;
         Ok((Self { database }, older))
     }
@@ -492,7 +507,11 @@ impl crate::JournalStore for SqliteJournalStore {
 }
 
 fn migrate(connection: &Connection) -> StoreResult<()> {
-    connection
+    let tx =
+        rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sqlite_error)?;
+    let version = sqlite_version(&tx, Schema::Journal, crate::JOURNAL_LAYOUT)?;
+    tx
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1), record BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_heads(
@@ -515,17 +534,14 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
                 PRIMARY KEY(scope, position),
                 UNIQUE(scope, dedup_key)
             );
-            CREATE TABLE IF NOT EXISTS journal_beside(
-                scope BLOB NOT NULL,
-                dedup_key BLOB NOT NULL,
-                digest BLOB NOT NULL,
-                body BLOB NOT NULL,
-                PRIMARY KEY(scope, dedup_key, digest)
-            ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS journal_entries_scope_position
                 ON journal_entries(scope, position);",
         )
-        .map_err(sqlite_error)
+        .map_err(sqlite_error)?;
+    let migration = sqlite_steps(&tx, Schema::Journal, version, crate::layout::JOURNAL_STEPS)?;
+    tx.commit().map_err(sqlite_error)?;
+    migration.committed();
+    Ok(())
 }
 
 fn load_head(connection: &Connection, scope: Scope, key: &[u8]) -> StoreResult<JournalHead> {

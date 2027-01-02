@@ -12,8 +12,9 @@ use zeroize::Zeroizing;
 pub struct HolderKey(ed25519_dalek::SigningKey);
 impl HolderKey {
     pub fn generate(rng: &mut dyn rtk_crypto::Rng) -> Self {
-        let mut rng = rng;
-        Self(ed25519_dalek::SigningKey::generate(&mut rng))
+        let mut seed = Zeroizing::new([0; 32]);
+        rng.fill_bytes(seed.as_mut());
+        Self(ed25519_dalek::SigningKey::from_bytes(&seed))
     }
     /// Load a dedicated holder key from custodial/key-store storage.
     pub fn from_seed(seed: Zeroizing<[u8; 32]>) -> Self {

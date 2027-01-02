@@ -795,13 +795,9 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
         data_encoding::BASE64.encode(&[1; 32])
     );
     let raw_key = ed25519_dalek::SigningKey::from_bytes(&[70; 32]);
-    let signature = signed_note::Signature::new(
-        "log".into(),
-        log_key.public_key().key_id(),
-        raw_key.sign(text.as_bytes()).to_bytes().to_vec(),
-    )
-    .unwrap();
-    let note = signed_note::Note::new(text.as_bytes(), &[signature]).unwrap();
+    let mut payload = log_key.public_key().key_id().to_be_bytes().to_vec();
+    payload.extend(raw_key.sign(text.as_bytes()).to_bytes());
+    let note = format!("{text}\n— log {}\n", data_encoding::BASE64.encode(&payload));
     let mut empty = Witness::new(
         witness("w", 71, "op", "host"),
         key("w", 71),
@@ -817,7 +813,7 @@ fn witness_wire_statuses_cas_and_direct_reads_survive_restart() {
                 &AddCheckpointRequest {
                     old_size: 0,
                     consistency_proof: vec![],
-                    checkpoint: note.to_bytes()
+                    checkpoint: note.into_bytes()
                 },
                 Timestamp::UNIX_EPOCH
             )
@@ -999,7 +995,21 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         .unwrap();
     assert_eq!(
         original.count_independent(&forged, now, DurationMs::from_hours(1)),
-        2
+        0
+    );
+    assert_eq!(
+        evaluate_freshness(
+            &forged,
+            None,
+            &[],
+            &original,
+            now,
+            DurationMs::from_hours(1),
+            "ind.test/kt",
+            &log_key.public_key()
+        )
+        .unwrap_err(),
+        KtError::SignatureInvalid
     );
 }
 
@@ -1067,4 +1077,72 @@ fn a_removed_device_keeps_its_listing_history_across_reopen() {
     }
     drop(log);
     assert_eq!(open().device_history(principal), &certs);
+}
+
+#[test]
+fn checkpoint_preserves_foreign_lines_and_enforces_c2sp_framing() {
+    let key = log_key(27);
+    let note = CheckpointNote::sign(LogHead::empty("test/kt").unwrap(), &key).unwrap();
+    let foreign = "— other AQIDBAU=\n";
+    let bytes = [note.as_bytes(), foreign.as_bytes()].concat();
+    let parsed = CheckpointNote::from_note(bytes.clone()).unwrap();
+    assert_eq!(parsed.signatures()[1].key_id, 0x01020304);
+    let appended = parsed
+        .with_signature(parsed.signatures()[1].clone())
+        .unwrap();
+    assert!(appended.as_bytes().starts_with(&bytes));
+    assert_eq!(appended.log_only(&key.public_key()).unwrap(), note);
+    for bad in [
+        "— a+b AQIDBAU=\n",
+        "— name AQIDBA==\n",
+        "— name AQIDBAU=",
+        "— name AQIDBAV=\n",
+        "\n",
+    ] {
+        assert!(CheckpointNote::from_note([note.as_bytes(), bad.as_bytes()].concat()).is_err());
+    }
+    assert!(
+        CheckpointNote::from_note([note.as_bytes(), foreign.repeat(100).as_bytes()].concat())
+            .is_err()
+    );
+}
+
+#[test]
+fn every_line_for_the_pinned_log_key_must_verify_in_either_order() {
+    let signer = log_key(28);
+    let key = signer.public_key();
+    let note = CheckpointNote::sign(LogHead::empty("test/kt").unwrap(), &signer).unwrap();
+    let good = note.signatures()[0].clone();
+    let mut bad = good.clone();
+    bad.payload[0] ^= 1;
+    let mixed = note.with_signature(bad.clone()).unwrap();
+    let mut lines = std::str::from_utf8(mixed.as_bytes()).unwrap().lines().rev();
+    let last = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let reversed = CheckpointNote::from_note(
+        [note.text(), format!("\n{last}\n{first}\n").as_bytes()].concat(),
+    )
+    .unwrap();
+    for invalid in [mixed, reversed] {
+        assert_eq!(
+            invalid.verify_log_signature(&key),
+            Err(KtError::SignatureInvalid)
+        );
+        assert_eq!(invalid.log_only(&key), Err(KtError::SignatureInvalid));
+    }
+    note.with_signature(good)
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
+    bad.key_id ^= 1;
+    note.with_signature(bad.clone())
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
+    bad.key_id ^= 1;
+    bad.name.push('x');
+    note.with_signature(bad)
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
 }

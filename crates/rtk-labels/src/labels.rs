@@ -274,6 +274,58 @@ const WITNESS_SHORTFALL: &str =
 
 const AWAITING_EPOCH: &str = "MLS epoch must advance after removal of the weakening cause";
 
+/// The ways by which the host reads through a member's device itself: it serves the client or
+/// holds the key.
+fn device_paths(
+    certificate: &rtk_proto::DeviceCertificate,
+    host: &BTreeSet<OperatingParty>,
+) -> impl Iterator<Item = OpenPath> {
+    let served = (certificate.client_class == ClientClass::HostTrusting).then(|| OpenPath {
+        path: Some(DisclosurePath::HostServedClient),
+        description: format!("host-trusting device {}", certificate.device),
+    });
+    let held = match &certificate.key_custody {
+        rtk_types::KeyCustody::OperatedBy(party) if host.contains(party) => Some(OpenPath {
+            path: Some(DisclosurePath::FraudulentDevice),
+            description: format!("host holds the key of device {}", certificate.device),
+        }),
+        _ => None,
+    };
+    served.into_iter().chain(held)
+}
+
+fn service_path(service: &Destination, host: &BTreeSet<OperatingParty>) -> Option<OpenPath> {
+    service.placement.host_operated(host).then(|| OpenPath {
+        path: Some(DisclosurePath::HostOperatedPlaintextService),
+        description: if matches!(
+            service.placement,
+            crate::inventory::Placement::Service { operator: None, .. }
+        ) {
+            format!(
+                "operator unknown, treated as host-operated {}",
+                service.name
+            )
+        } else {
+            format!("host-operated {}", service.name)
+        },
+    })
+}
+
+/// Whether the host reads what the members of a space receive: through one of their devices, or
+/// through a service that one of them declares (§3.4, §3.5). The label names the same paths.
+pub fn host_reads_through_members(
+    members: &[rtk_proto::DeviceCertificate],
+    services: &[Destination],
+    host: &BTreeSet<OperatingParty>,
+) -> bool {
+    members
+        .iter()
+        .any(|member| device_paths(member, host).next().is_some())
+        || services
+            .iter()
+            .any(|service| service_path(service, host).is_some())
+}
+
 pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
     let mut paths = vec![];
     let mut add = |path, description: String| paths.push(OpenPath { path, description });
@@ -290,19 +342,8 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         );
     }
     for member in &input.roster {
-        if member.certificate.client_class == ClientClass::HostTrusting {
-            add(
-                Some(DisclosurePath::HostServedClient),
-                format!("host-trusting device {}", member.certificate.device),
-            );
-        }
-        if let rtk_types::KeyCustody::OperatedBy(party) = &member.certificate.key_custody
-            && input.host_parties.contains(party)
-        {
-            add(
-                Some(DisclosurePath::FraudulentDevice),
-                format!("host holds the key of device {}", member.certificate.device),
-            );
+        for open in device_paths(&member.certificate, &input.host_parties) {
+            add(open.path, open.description);
         }
         if member.admission.enrollment_host_operated {
             add(
@@ -323,21 +364,8 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         }
     }
     for service in &input.plaintext_services {
-        if service.placement.host_operated(&input.host_parties) {
-            add(
-                Some(DisclosurePath::HostOperatedPlaintextService),
-                if matches!(
-                    service.placement,
-                    crate::inventory::Placement::Service { operator: None, .. }
-                ) {
-                    format!(
-                        "operator unknown, treated as host-operated {}",
-                        service.name
-                    )
-                } else {
-                    format!("host-operated {}", service.name)
-                },
-            );
+        if let Some(open) = service_path(service, &input.host_parties) {
+            add(open.path, open.description);
         }
     }
     for path in &input.standing_host_readable_paths {

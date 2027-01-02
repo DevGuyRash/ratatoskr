@@ -15,11 +15,7 @@ use rtk_ipc::AuthenticatedStream;
 use rtk_proto::{CustodyBackup, Signed};
 use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Read, Write},
-    path::Path,
-    sync::Mutex,
-};
+use std::{io::Read, sync::Mutex};
 use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
@@ -48,36 +44,20 @@ struct Pin {
     key: X25519Public,
 }
 
+/// The file [`Pin`] is kept in.
+const SIGNER: &str = "backup-signer.rce";
+
 pub(super) struct Administered {
     pub service: Service,
+    /// The custodian's own directory.
+    pub kept: super::room::Kept,
+    /// Whether an administrator named the broker whose feed of revocations counts.
+    pub feed_pinned: bool,
     pub updating: Mutex<()>,
 }
 
-fn save(directory: &Path, name: &str, value: &impl Serialize) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    file.write_all(&encode(value)?)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(name)).map_err(|e| e.error)?;
-    rtk_crypto::private_fs::sync_directory(directory)?;
-    Ok(())
-}
-
-/// The key that the service told first for the broker it runs itself.
+/// The file that keeps the key the service told first for the broker it runs itself.
 const OWN_BROKER: &str = "own-broker.rce";
-fn own_broker(service: Service) -> Result<Option<VerifyingKey>> {
-    match std::fs::read(service.custodian_state().join(OWN_BROKER)) {
-        Ok(bytes) => decode(&bytes).map(Some),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
-/// At the start of a custodian whose administrator named no broker.
-pub(super) fn pin_own_broker(service: Service, custodian: &Custodian) -> Result<()> {
-    match own_broker(service)? {
-        Some(key) => custodian.pin_own_feed(key).map_err(super::domain),
-        None => Ok(()),
-    }
-}
 
 impl Administered {
     /// What the installation says now: an administrator may have given the operator's account more
@@ -88,11 +68,26 @@ impl Administered {
 
     /// Who named the broker whose feed of revocations counts.
     pub fn feed_named_by(&self) -> Result<Option<super::FeedNamedBy>> {
-        Ok(if crate::service::feed_broker(self.service)?.is_some() {
+        Ok(if self.feed_pinned {
             Some(super::FeedNamedBy::Administrator)
         } else {
-            own_broker(self.service)?.map(|_| super::FeedNamedBy::Service)
+            self.own_broker()?.map(|_| super::FeedNamedBy::Service)
         })
+    }
+
+    fn own_broker(&self) -> Result<Option<VerifyingKey>> {
+        self.kept
+            .read(OWN_BROKER)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    /// At the start of a custodian whose administrator named no broker.
+    pub fn pin_own_broker(&self, custodian: &Custodian) -> Result<()> {
+        match self.own_broker()? {
+            Some(key) if !self.feed_pinned => custodian.pin_own_feed(key).map_err(super::domain),
+            _ => Ok(()),
+        }
     }
 
     /// The service's word on the broker it runs itself. The first key told stays, also through a
@@ -103,33 +98,32 @@ impl Administered {
             .updating
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if crate::service::feed_broker(self.service)?.is_some() {
+        if self.feed_pinned {
             return Err(Error::denied(
                 "an administrator names this custodian's broker",
             ));
         }
-        if own_broker(self.service)?.is_none() {
-            save(&self.service.custodian_state(), OWN_BROKER, &key)?;
+        if self.own_broker()?.is_none() {
+            self.kept.replace(OWN_BROKER, &encode(&key)?)?;
             note!(
                 Info,
                 Step::Custodian,
                 "took the key of the service's own broker, on the service's word"
             );
         }
-        pin_own_broker(self.service, custodian)?;
+        self.pin_own_broker(custodian)?;
         custodian.pin_own_feed(key).map_err(super::domain)
     }
 
     fn read(&self) -> Result<Option<Pin>> {
-        match std::fs::read(self.service.custodian_state().join("backup-signer.rce")) {
-            Ok(bytes) => decode(&bytes).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.kept
+            .read(SIGNER)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
     }
 
     fn save(&self, pin: &Pin) -> Result<()> {
-        save(&self.service.custodian_state(), "backup-signer.rce", pin)
+        self.kept.replace(SIGNER, &encode(pin)?)
     }
 
     fn compare(&self, signer: VerifyingKey, binding: Signed<BackupKeyBinding>) -> Result<()> {

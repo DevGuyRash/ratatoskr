@@ -16,6 +16,11 @@ pub enum BrokerError {
     /// An older primary cannot be served, even in read-only mode.
     #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
     IncompatiblePrimary,
+    #[error("{}", rtk_store::StoreError::IncompatibleJournal)]
+    IncompatibleJournal,
+    /// The installed executable predates the store.
+    #[error("{0}")]
+    NewerStore(String),
     /// An embedded sequencer must not run as another computer's copy (§4.4, §5.1).
     #[error(
         "This personal broker belongs to another machine. Running both copies can create conflicting histories. Restore the original machine identity or enroll a separate device in a fresh directory. --restored cannot transfer device keys."
@@ -79,7 +84,9 @@ impl HasOutcome for BrokerError {
         match self {
             BrokerError::SuccessionHistory(gap) => gap.outcome(),
             BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
-            BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
+            BrokerError::IncompatiblePrimary
+            | BrokerError::IncompatibleJournal
+            | BrokerError::NewerStore(_) => Outcome::CapabilityAbsent,
             BrokerError::OtherMachine => Outcome::PolicyDenied,
             BrokerError::RecoveryFenced => Outcome::Fenced,
             BrokerError::Refused(outcome) => outcome.clone(),
@@ -91,7 +98,9 @@ impl HasOutcome for BrokerError {
     fn explanation(&self) -> Option<String> {
         match self {
             Self::SuccessionHistory(gap) => gap.explanation(),
-            Self::IncompatiblePrimary => Some(self.to_string()),
+            Self::IncompatiblePrimary | Self::IncompatibleJournal | Self::NewerStore(_) => {
+                Some(self.to_string())
+            }
             _ => None,
         }
     }
@@ -99,8 +108,14 @@ impl HasOutcome for BrokerError {
 
 impl From<rtk_store::StoreError> for BrokerError {
     fn from(error: rtk_store::StoreError) -> Self {
+        if matches!(error, rtk_store::StoreError::Newer(_)) {
+            return Self::NewerStore(error.to_string());
+        }
         if matches!(error, rtk_store::StoreError::IncompatiblePrimary) {
             return Self::IncompatiblePrimary;
+        }
+        if matches!(error, rtk_store::StoreError::IncompatibleJournal) {
+            return Self::IncompatibleJournal;
         }
         if matches!(error, rtk_store::StoreError::E1Unavailable) {
             note!(

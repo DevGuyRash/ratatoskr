@@ -623,7 +623,12 @@ mod local {
             state_directory: Option<PathBuf>,
             bridge: bool,
         ) -> Result<Self> {
-            if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            if !cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            )) {
                 return Err(Error::absent("authenticated role IPC construction"));
             }
             if !plan.executable.is_absolute()

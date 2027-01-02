@@ -44,6 +44,9 @@ pub enum KeyStoreError {
     /// A key file format this build does not read.
     #[error("unsupported key file format {0}")]
     UnsupportedFormat(u32),
+    /// A later key-file format or a field this reader cannot preserve.
+    #[error("This key file {newer}", newer = rtk_codec::WRITTEN_BY_NEWER)]
+    Newer,
     /// The named entry holds a different kind of key.
     #[error("key `{0}` is not of the requested kind")]
     WrongKeyKind(String),
@@ -102,7 +105,9 @@ impl HasOutcome for KeyStoreError {
             }
             KeyStoreError::MissingUnlock => Outcome::NotFound,
             KeyStoreError::DeviceSource(_) => Outcome::PolicyDenied,
-            KeyStoreError::ProviderUnavailable(_) => Outcome::CapabilityAbsent,
+            KeyStoreError::Newer | KeyStoreError::ProviderUnavailable(_) => {
+                Outcome::CapabilityAbsent
+            }
             KeyStoreError::UnlockFailed => Outcome::DecryptFailed,
             KeyStoreError::MachineIdUnavailable | KeyStoreError::PlatformUnsupported => {
                 Outcome::CapabilityAbsent
@@ -118,6 +123,10 @@ impl HasOutcome for KeyStoreError {
             }
             KeyStoreError::Crypto(error) => error.outcome(),
         }
+    }
+
+    fn explanation(&self) -> Option<String> {
+        matches!(self, Self::Newer).then(|| self.to_string())
     }
 }
 

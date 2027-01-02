@@ -48,7 +48,7 @@ commands:
   ci <part>       run one of them; its results go to xtask-results in the target directory
   ci verdict <results-dir>
            judge the results of all of them, one directory for each
-  logging  refuse direct subscribers and new raw events, inventory development details
+  logging  refuse subscribers and events of other libraries, inventory development details
   tiers    crate tier order (docs/ARCHITECTURE.md §2)
   unsafe   #![forbid(unsafe_code)] in every crate except rtk-ffi
   deps     every [workspace.dependencies] entry has a complete docs/DEPENDENCIES.md

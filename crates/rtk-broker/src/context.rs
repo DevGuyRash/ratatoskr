@@ -58,6 +58,9 @@ pub(crate) struct Shared<P, J> {
     /// which serves whatever its own stores hold.
     pub(crate) appointed: std::collections::BTreeSet<rtk_types::SpaceId>,
     pub(crate) archive: Vec<crate::succession::Archive>,
+    /// At an appointed server: whom their home holds on probation, and when it said so (§13.3).
+    /// Each session brings the word again, so it isn't stored.
+    pub(crate) home_words: Mutex<HashMap<(OrgId, PrincipalId), (rtk_types::Timestamp, bool)>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     /// Requests of devices without an identity, for their org's authority to take (§4.2).
@@ -443,7 +446,12 @@ where
         {
             // Whoever replaced the root and its authority key pins them at each server by hand, and
             // a server that was left out refuses every member who has them.
-            tracing::warn!(org = %presented.org, "a device was certified with an authority key this server does not know: if the organization replaced its root, install the new one here with `rtkd org-root install --anchor <file>` and restart");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Authentication,
+                "a device was certified with an authority key this server does not know: if the organization replaced its root, install the new one here with `rtkd org-root install --anchor <file>` and restart",
+                org = presented.org
+            );
             return Ok(());
         }
         let now = self.now();
@@ -494,10 +502,33 @@ where
                 crate::authority::principal_status_key(org),
             )
             .await?;
-        Ok(status
+        let status = status
             .map(|bytes| decode::<rtk_proto::Signed<crate::wire::PrincipalStatus>>(&bytes))
             .transpose()?
-            .is_some_and(|status| status.statement.probationary))
+            .map(|status| status.statement);
+        // Here the organization's authority reports to this server, or a partner's home speaks for
+        // its people.
+        let told = self.appointed.is_empty()
+            || self
+                .federation
+                .as_ref()
+                .is_some_and(|federation| federation.home_of(org).is_some());
+        if told {
+            return Ok(status.is_some_and(|status| status.probationary));
+        }
+        // A server appointed to a conversation is told nothing by itself. Until the home of its
+        // people says otherwise, it holds them to the strict limits.
+        if status.as_ref().is_some_and(|status| !status.probationary) {
+            return Ok(false);
+        }
+        let words = self
+            .home_words
+            .lock()
+            .unwrap_or_else(|held| held.into_inner());
+        Ok(words
+            .get(&(org, principal))
+            .filter(|(at, _)| status.is_none_or(|status| status.issued_at <= *at))
+            .is_none_or(|(_, probationary)| *probationary))
     }
 }
 

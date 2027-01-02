@@ -338,7 +338,9 @@ fn validate_origin(origin: &str) -> Result<String, KtError> {
     if origin.is_empty()
         || origin.len() > 255
         || !origin.is_ascii()
-        || origin.bytes().any(|b| b.is_ascii_whitespace() || b == b'+')
+        || origin
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'+')
     {
         return Err(KtError::Malformed("checkpoint origin"));
     }
@@ -369,20 +371,15 @@ pub struct NoteSignature {
 }
 
 impl NoteSignature {
-    fn from_signed_note(signature: &signed_note::Signature) -> Self {
-        Self {
-            name: signature.name().to_owned(),
-            key_id: signature.id(),
-            payload: signature.signature().to_vec(),
+    pub(crate) fn line(&self) -> Result<Vec<u8>, KtError> {
+        if !crate::crypto::valid_name(&self.name)
+            || self.payload.is_empty()
+            || self.payload.len() > 16_384
+        {
+            return Err(KtError::Malformed("signed note signature"));
         }
-    }
-
-    fn to_signed_note(&self) -> Result<signed_note::Signature, KtError> {
-        Ok(signed_note::Signature::new(
-            self.name.clone(),
-            self.key_id,
-            self.payload.clone(),
-        )?)
+        let encoded = BASE64.encode(&[&self.key_id.to_be_bytes()[..], &self.payload].concat());
+        Ok(format!("— {} {encoded}\n", self.name).into_bytes())
     }
 }
 
@@ -434,15 +431,14 @@ impl CheckpointNote {
     /// Construct and sign a note with the log's Ed25519 key.
     pub fn sign(head: LogHead, signer: &TransparencySigningKey) -> Result<Self, KtError> {
         let text = head.checkpoint_text()?;
-        let signature = signed_note::Signature::new(
-            signer.name().to_owned(),
-            signer.public_key().key_id(),
-            signer
+        let signature = NoteSignature {
+            name: signer.name().to_owned(),
+            key_id: signer.public_key().key_id(),
+            payload: signer
                 .sign_c2sp(crate::crypto::NoteRole::Log, text.as_bytes())?
                 .to_vec(),
-        )?;
-        let note = signed_note::Note::new(text.as_bytes(), &[signature])?;
-        Self::from_note(note.to_bytes())
+        };
+        Self::from_note([text.as_bytes(), b"\n", &signature.line()?].concat())
     }
 
     /// Parse a C2SP note and its checkpoint text.
@@ -450,9 +446,13 @@ impl CheckpointNote {
         if bytes.len() > 16_384 {
             return Err(KtError::Malformed("checkpoint note too large"));
         }
-        let note = signed_note::Note::from_bytes(&bytes)?;
-        let head = LogHead::parse_checkpoint_text(note.text())?;
-        let signatures = parse_note_signatures(&bytes)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| KtError::Malformed("signed note UTF-8"))?;
+        let (body, block) = text
+            .split_once("\n\n")
+            .ok_or(KtError::Malformed("signed note signature block"))?;
+        let head = LogHead::parse_checkpoint_text(&bytes[..=body.len()])?;
+        let signatures = parse_note_signatures(block)?;
         Ok(Self {
             head,
             bytes,
@@ -462,57 +462,78 @@ impl CheckpointNote {
 
     /// Append a C2SP signature line and return a newly parsed note.
     pub fn with_signature(&self, signature: NoteSignature) -> Result<Self, KtError> {
-        let mut signatures = self.signatures.clone();
-        signatures.push(signature);
-        let signed: Vec<signed_note::Signature> = signatures
-            .iter()
-            .map(NoteSignature::to_signed_note)
-            .collect::<Result<_, _>>()?;
-        let note = signed_note::Note::new(self.head.checkpoint_text()?.as_bytes(), &signed)?;
-        Self::from_note(note.to_bytes())
+        let mut bytes = self.bytes.clone();
+        bytes.extend(signature.line()?);
+        Self::from_note(bytes)
     }
 
     /// Start a new witnessing round from the log's signed text alone.
     /// A previous round may already have filled the signature block.
     pub fn log_only(&self, key: &TransparencyPublicKey) -> Result<Self, KtError> {
-        let signature = self.log_signature(key)?.to_signed_note()?;
-        let note = signed_note::Note::new(self.text(), &[signature])?;
-        Self::from_note(note.to_bytes())
+        let line = self.log_signature(key)?.line()?;
+        Self::from_note([self.text(), b"\n", &line].concat())
     }
 
-    /// Verify that at least one valid log signature from `key` is present.
+    /// Require a signature from `key` and verify every line attributed to it.
     pub fn verify_log_signature(&self, key: &TransparencyPublicKey) -> Result<(), KtError> {
         self.log_signature(key).map(drop)
     }
 
     fn log_signature(&self, key: &TransparencyPublicKey) -> Result<&NoteSignature, KtError> {
-        self.signatures
-            .iter()
-            .find(|signature| {
-                signature.name == key.name()
-                    && signature.key_id == key.key_id()
-                    && signature.payload.len() == 64
-                    && key.verify_message(self.text(), &signature.payload)
-            })
-            .ok_or(KtError::SignatureInvalid)
+        let mut first = None;
+        self.verify_lines(key.name(), key.key_id(), |line| {
+            first.get_or_insert(line);
+            key.verify_message(self.text(), &line.payload)
+        })?;
+        first.ok_or(KtError::SignatureInvalid)
+    }
+
+    /// C2SP signed-note §Signature verification. Only the pair identifies a
+    /// known key. A good line never excuses a bad one for that key.
+    pub(crate) fn verify_lines<'a>(
+        &'a self,
+        name: &str,
+        id: u32,
+        mut verify: impl FnMut(&'a NoteSignature) -> bool,
+    ) -> Result<(), KtError> {
+        for line in &self.signatures {
+            if line.name == name && line.key_id == id && !verify(line) {
+                rtk_crypto::log::note!(
+                    Refused,
+                    rtk_crypto::log::Step::Proof,
+                    "invalid checkpoint signature for a known key",
+                    outcome = rtk_types::Outcome::SignatureInvalid
+                );
+                return Err(KtError::SignatureInvalid);
+            }
+        }
+        Ok(())
     }
 }
 
-fn parse_note_signatures(bytes: &[u8]) -> Result<Vec<NoteSignature>, KtError> {
-    let text = std::str::from_utf8(bytes).map_err(|_| KtError::Malformed("signed note UTF-8"))?;
-    let (_body, sig_block) = text
-        .rsplit_once("\n\n")
-        .ok_or(KtError::Malformed("signed note signature block"))?;
-    let sig_block = sig_block
-        .strip_suffix('\n')
-        .ok_or(KtError::Malformed("signed note signature block"))?;
+fn parse_note_signatures(block: &str) -> Result<Vec<NoteSignature>, KtError> {
+    let malformed = || KtError::Malformed("signed note signature block");
     let mut result = Vec::new();
-    for line in sig_block.split('\n') {
-        let parsed = signed_note::Signature::from_bytes(line.as_bytes())?;
-        result.push(NoteSignature::from_signed_note(&parsed));
-    }
-    if result.is_empty() {
-        return Err(KtError::Malformed("signed note has no signatures"));
+    for line in block.strip_suffix('\n').ok_or_else(malformed)?.split('\n') {
+        if result.len() == 100 {
+            return Err(malformed());
+        }
+        let (name, encoded) = line
+            .strip_prefix("— ")
+            .and_then(|s| s.split_once(' '))
+            .ok_or_else(malformed)?;
+        let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| malformed())?;
+        let Some((id, payload)) = bytes.split_first_chunk::<4>() else {
+            return Err(malformed());
+        };
+        if !crate::crypto::valid_name(name) || payload.is_empty() {
+            return Err(malformed());
+        }
+        result.push(NoteSignature {
+            name: name.to_owned(),
+            key_id: u32::from_be_bytes(*id),
+            payload: payload.to_vec(),
+        });
     }
     Ok(result)
 }

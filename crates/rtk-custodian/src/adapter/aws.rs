@@ -163,13 +163,24 @@ const PER_ATTEMPT: [&str; 3] = [
     "x-amzn-trace-id",
 ];
 
+/// What an operation that sets or removes it changes about who may do what, or to whom the service
+/// sends the bucket's data from then on.
+const AUTHORITY: [&str; 8] = [
+    "Policy",
+    "Acl",
+    "PublicAccess",
+    "OwnershipControls",
+    "Abac",
+    "BucketReplication",
+    "BucketNotification",
+    "BucketLogging",
+];
+
 /// What a person has to confirm before `request` is signed, if it changes who may do what.
 pub fn change(request: &Request) -> Result<Option<AuthorityChange>> {
     let operation = operation(request)?;
     let changes = (operation.starts_with("Put") || operation.starts_with("Delete"))
-        && ["Policy", "Acl", "PublicAccess", "OwnershipControls", "Abac"]
-            .iter()
-            .any(|what| operation.contains(what))
+        && AUTHORITY.iter().any(|what| operation.contains(what))
         || request
             .headers
             .keys()

@@ -89,7 +89,14 @@ pub(crate) fn apply(
     let tx = ctx.tx;
     let record = space::load(tx, message.space)?;
     if !record.policy.holds_at(sender, "andon", ctx.now) {
-        tracing::info!(target: "rtk_sdk", "ignored an andon from a principal without the right");
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "ignored an andon from a principal without the right",
+            space = message.space,
+            seq = message.seq,
+            sender
+        );
         return Ok(());
     }
     if record.policy.succession.is_some() {
@@ -97,6 +104,14 @@ pub(crate) fn apply(
     }
     let mut kept = kept(tx, record.space)?;
     let (scope, control, state) = rtk_proto::custody::change(name, body)?;
+    // Its end may come in the same transaction, and then nobody reads it as in force.
+    if state.stop_execution
+        && control != Some(AndonControl::PauseDispatch)
+        && [AndonScope::Space, AndonScope::Principal(ctx.principal()?)].contains(&scope)
+    {
+        let stops = own_stops(tx, record.space)?.saturating_add(1);
+        tx.put(OWN_STOPS, record.space.as_bytes(), &stops)?;
+    }
     let mut andon: Andon = tx
         .get(kind::ANDON, &key(record.space, scope))?
         .unwrap_or_default();
@@ -139,6 +154,13 @@ pub(crate) fn in_force(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> R
         }
     }
     Ok(combined)
+}
+
+/// How many stops of execution for this principal's work this device read in a space. A program that
+/// ran when one was given ends, however soon the stop was lifted again.
+const OWN_STOPS: &str = "andon-own-stops";
+fn own_stops(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(tx.get(OWN_STOPS, space.as_bytes())?.unwrap_or_default())
 }
 
 /// The stops this device knew when it came back to a space, by space. One member handed it the state,
@@ -279,7 +301,8 @@ fn held_by(
 
 /// Whom `control` goes to for `role`. Raised, that is whoever holds the role now. Lifted, whoever it
 /// was raised for from here, though they may have left the role since; from another device, whoever
-/// holds the role now.
+/// holds the role now. Lifted here once more, both, without those whose work was held one by one
+/// when it was raised: that hold isn't the role's.
 fn for_role(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
@@ -297,7 +320,12 @@ fn for_role(
             .filter(|principal| record.policy.rights.contains_key(principal))
             .collect());
     }
-    let holders = crate::governance::holders(ctx, record, role)?;
+    let mut holders = crate::governance::holders(ctx, record, role)?;
+    if let Some(stop) = earlier.as_ref().filter(|_| !raised) {
+        holders.extend(stop.own());
+        holders.retain(|who| record.policy.rights.contains_key(who) && !stop.before.contains(who));
+        return Ok(holders);
+    }
     if holders.is_empty() {
         return Err(Outcome::TargetUnavailable.into());
     }
@@ -354,27 +382,30 @@ fn commanded(ctx: &Ctx<'_>, space: SpaceId) -> Result<space::SpaceRecord> {
 }
 
 impl Endpoint {
-    /// Wait until a stop of execution covers this principal's work in one of `spaces` (§14.5).
+    /// Wait until a stop of execution covers this principal's work in one of `spaces` (§14.5), or one
+    /// did since this was first polled, though it was lifted before this device read of either.
     /// Whoever keeps a program running for that work then ends it: a program that asks this device
     /// nothing meets no gate.
     pub async fn execution_stopped(&self, spaces: BTreeSet<SpaceId>) {
         let mut changes = self.changes();
+        let mut before = None;
         loop {
             changes.borrow_and_update();
             let spaces = spaces.clone();
-            let stopped = self
+            let read = self
                 .run(move |ctx| {
+                    let (mut stopped, mut seen) = (false, 0_u64);
                     for space in spaces {
-                        if raised_here(ctx, space)?.stop_execution {
-                            return Ok(true);
-                        }
+                        stopped |= raised_here(ctx, space)?.stop_execution;
+                        seen = seen.saturating_add(own_stops(ctx.tx, space)?);
                     }
-                    Ok(false)
+                    Ok((stopped, seen))
                 })
                 .await;
-            match stopped {
-                Ok(true) => return,
-                Ok(false) => {
+            match read {
+                Ok((true, _)) => return,
+                Ok((false, seen)) if seen > *before.get_or_insert(seen) => return,
+                Ok((false, _)) => {
                     if changes.changed().await.is_err() {
                         std::future::pending::<()>().await;
                     }

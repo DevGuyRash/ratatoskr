@@ -221,7 +221,12 @@ async fn provisioned_route(
             Ok(Some(addresses)) => route.addresses = addresses,
             Ok(None) => {}
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "LAN discovery failed; using the provisioned addresses",
+                    outcome = error.outcome()
+                );
             }
         }
         route.discovery = Some(Arc::new(Discovery {
@@ -291,15 +296,30 @@ fn maintenance(
                 break;
             };
             if let Err(error) = client.enforce_links().await {
-                tracing::debug!(outcome = %error.outcome(), "link enforcement deferred");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Session,
+                    "link enforcement deferred",
+                    outcome = error.outcome()
+                );
             }
             if let Err(error) = client.drive_deposits().await {
-                tracing::debug!(outcome = %error.outcome(), "drop box duties deferred");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Session,
+                    "drop box duties deferred",
+                    outcome = error.outcome()
+                );
             }
             if client.connected(std::time::Duration::ZERO).await.is_ok()
                 && let Err(error) = client.burn_copies().await
             {
-                tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Session,
+                    "copies of burned messages stay for now",
+                    outcome = error.outcome()
+                );
             }
             if periodic
                 && home
@@ -318,7 +338,12 @@ fn maintenance(
             if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
                 requests = Some(tokio::time::Instant::now());
                 if let Err(error) = follow.settle_due_burns().await {
-                    tracing::debug!(outcome = %error.outcome(), "messages whose time came stay for now");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Session,
+                        "messages whose time came stay for now",
+                        outcome = error.outcome()
+                    );
                 }
             }
             // Whatever starts an effect or lets somebody in needs current authority (§5.1). One
@@ -329,7 +354,12 @@ fn maintenance(
             {
                 authority = Some(tokio::time::Instant::now());
                 if let Err(error) = client.refresh_authority().await {
-                    tracing::debug!(outcome = %error.outcome(), "current authority was not read");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Session,
+                        "current authority was not read",
+                        outcome = error.outcome()
+                    );
                 }
             }
             // A device that shares no space with whoever changed the org's root learns of it
@@ -340,7 +370,12 @@ fn maintenance(
             {
                 roots = Some(tokio::time::Instant::now());
                 if let Err(error) = follow.sync_org_roots(&client).await {
-                    tracing::debug!(outcome = %error.outcome(), "the org's root was not read");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Session,
+                        "the org's root was not read",
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -454,7 +489,12 @@ async fn with_partners(
         if refused && matches!(listed, crate::partners::Listed::Now(_)) {
             let list = crate::partners::once_dated(|| listed.list(), || endpoint.now()).await;
             if let Err(error) = crate::partners::trust(&endpoint, list).await {
-                tracing::warn!(outcome = %error.outcome(), "the list of partner organizations was not judged again");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "the list of partner organizations was not judged again",
+                    outcome = error.outcome()
+                );
             }
         }
         std::future::pending::<()>().await;
@@ -478,7 +518,12 @@ async fn with_partners(
                 && endpoint.partners_due().await.unwrap_or(false)
             {
                 if let Err(error) = client.follow_partners().await {
-                    tracing::debug!(outcome = %error.outcome(), "the partners' servers were not followed");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Discovery,
+                        "the partners' servers were not followed",
+                        outcome = error.outcome()
+                    );
                 }
                 asked = Some(tokio::time::Instant::now());
             }
@@ -505,7 +550,12 @@ async fn with_partners(
         loop {
             tick.tick().await;
             if let Err(error) = endpoint.refresh_partner_logs().await {
-                tracing::debug!(outcome = %error.outcome(), "the partners' logs were not read");
+                rtk_env::log::note!(
+                    Debug,
+                    rtk_env::log::Step::Discovery,
+                    "the partners' logs were not read",
+                    outcome = error.outcome()
+                );
             }
         }
     };
@@ -549,10 +599,24 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
             continue;
         }
         if let Err(error) = client.upload_unsent_files().await {
-            tracing::debug!(outcome = %error.outcome(), "files of queued messages stay on this device");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Outbox,
+                "files of queued messages stay on this device",
+                outcome = error.outcome()
+            );
         }
-        let Ok(waiting) = endpoint.unpublished_spaces().await else {
-            continue;
+        let waiting = match endpoint.unpublished_spaces().await {
+            Ok(waiting) => waiting,
+            Err(error) => {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Outbox,
+                    "which spaces are still not published could not be read",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
         };
         later.retain(|space, _| {
             waiting
@@ -573,7 +637,14 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
             if let Err(error) = publish(&endpoint, &client, space).await {
                 *pause = pause.saturating_mul(2).min(PUBLICATION_PAUSE);
                 *due = tokio::time::Instant::now() + *pause;
-                tracing::warn!(%space, outcome = %error.outcome(), again_in = ?*pause, "a space is still not published");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Outbox,
+                    "a space is still not published",
+                    space,
+                    wait = *pause,
+                    outcome = error.outcome()
+                );
                 continue;
             }
             // A fork's attachments and queued files wait for the space.
@@ -581,7 +652,13 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
                 .complete_held_files(space, rtk_proto::MAX_BUNDLE_LEN as u64, client.as_ref())
                 .await
             {
-                tracing::warn!(%space, outcome = %error.outcome(), "attachments of queued messages stay held");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Outbox,
+                    "attachments of queued messages stay held",
+                    space,
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -880,7 +957,12 @@ impl EndpointRuntime {
                             credential.statement.principal_id == who_principal
                         }) =>
                 {
-                    tracing::warn!(target: "rtk_service", %error, "the org's replaced root names no credential for this device");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Enrollment,
+                        "the org's replaced root names no credential for this device",
+                        outcome = error.outcome()
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -1015,7 +1097,12 @@ impl EndpointRuntime {
             {
                 return Err(error);
             }
-            tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Session,
+                "this installation's own credential was not renewed",
+                outcome = error.outcome()
+            );
         }
         if let Some(catalog) = catalog
             && let Some(program) = extension_host()
@@ -1289,7 +1376,14 @@ impl EndpointRuntime {
                 Ok(Some(remote)) => self.start_remote_broker(&remote.endpoint).await,
                 // An embedded broker was resumed, or waits for the operator's `rtk up`.
                 Ok(None) => {
-                    let _ = crate::identity::maintain(self).await;
+                    if let Err(error) = crate::identity::maintain(self).await {
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Attach,
+                            "the identity is not published yet; the next maintenance round does it",
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                     return;
                 }
                 Err(error) => Err(error),
@@ -1298,11 +1392,25 @@ impl EndpointRuntime {
                 Ok(()) => match crate::identity::maintain(self).await {
                     Ok(_) => return,
                     Err(error) => {
-                        tracing::warn!(target: "rtk_service", %error, "identity publication; trying again");
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Attach,
+                            "identity publication; trying again",
+                            wait,
+                            outcome = error.outcome(),
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                     }
                 },
                 Err(error) => {
-                    tracing::warn!(target: "rtk_service", %error, "broker attachment; trying again");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Attach,
+                        "broker attachment; trying again",
+                        wait,
+                        outcome = error.outcome(),
+                        development_detail = rtk_env::log::causes(&error)
+                    );
                 }
             }
             tokio::select! {
@@ -1398,9 +1506,24 @@ impl EndpointRuntime {
             return Ok(Vec::new());
         }
         self.endpoint
-            .revoked_among(sources, self.kt_reader().await.ok().as_ref())
+            .revoked_among(sources, self.log_if_there().await.as_ref())
             .await
             .map_err(|error| Error::refused(error.outcome(), "the secret's sources"))
+    }
+
+    /// The reader of the log for what can go on without it, which then knows less.
+    pub(crate) async fn log_if_there(&self) -> Option<rtk_sdk::KtSource> {
+        self.kt_reader()
+            .await
+            .inspect_err(|error| {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "a check goes on without the log",
+                    outcome = error.outcome()
+                );
+            })
+            .ok()
     }
 
     pub(crate) fn provisioned_operations(&self) -> BTreeSet<String> {
@@ -1785,7 +1908,12 @@ impl EndpointRuntime {
             Ok(true) => client.flush(),
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "derivative consent not renewed");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Session,
+                    "derivative consent not renewed",
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -2028,7 +2156,13 @@ impl EndpointRuntime {
                         Ok::<(), Error>(())
                     };
                     if let Err(error) = connect.await {
-                        tracing::warn!(%space,outcome=%error.outcome(),"could not open the appointed route");
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Session,
+                            "could not open the appointed route",
+                            space,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             }
@@ -2283,7 +2417,12 @@ impl EndpointRuntime {
         *slot = Some(session);
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
-            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Session,
+                "initial operator statement read failed",
+                outcome = error.outcome()
+            );
         }
         Ok(())
     }
@@ -2392,7 +2531,19 @@ impl EndpointRuntime {
             provisioned_network(&destinations, roots, None)?,
         );
         // An unreachable witness must not keep the session from opening.
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), started.observed()).await;
+        let (limit, began) = (
+            std::time::Duration::from_secs(10),
+            std::time::Instant::now(),
+        );
+        let observed = tokio::time::timeout(limit, started.observed()).await;
+        rtk_env::log::note!(
+            Wait,
+            rtk_env::log::Step::Discovery,
+            "first look at the witnesses of the log",
+            limit = limit,
+            elapsed = began.elapsed(),
+            timed_out = observed.is_err()
+        );
         *monitor = Some(started);
         Ok(())
     }
@@ -2589,7 +2740,12 @@ impl EndpointRuntime {
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
-            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Session,
+                "initial operator statement read failed",
+                outcome = error.outcome()
+            );
         }
         Ok(())
     }
@@ -2641,7 +2797,12 @@ impl EndpointRuntime {
         let route = provisioned_route(provision, lan.as_ref()).await?;
         // The broker refuses a lapsed credential, so a due one is asked for before.
         if let Err(error) = crate::renewal::ask(self).await {
-            tracing::warn!(outcome = %error.outcome(), "the organization's authority gave no renewed credential");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Session,
+                "the organization's authority gave no renewed credential",
+                outcome = error.outcome()
+            );
         }
         let connector = routed_connector(&route)?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
@@ -2676,7 +2837,12 @@ impl EndpointRuntime {
         ));
         drop(slot);
         if let Err(error) = self.refresh_broker_operator_labels().await {
-            tracing::warn!(outcome = %error.outcome(), "initial operator statement read failed");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Session,
+                "initial operator statement read failed",
+                outcome = error.outcome()
+            );
         }
         Ok(())
     }
@@ -2814,14 +2980,25 @@ impl EndpointRuntime {
                 // The space exists there, and this device is no member of it any more: it was
                 // removed while it was away. That holds up no other space.
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
-                    tracing::warn!(%space, "the broker knows a space this device is no member of");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Session,
+                        "the broker knows a space this device is no member of",
+                        space
+                    );
                 }
                 // Try the rest even if the solo that up must return failed.
                 Err(error) if required == Some(space) => {
                     result = Err(assembly(error, "solo space publication"));
                 }
                 Err(error) => {
-                    tracing::warn!(%space, outcome = %error.outcome(), "space publication failed; the session tries it again");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Session,
+                        "space publication failed; the session tries it again",
+                        space,
+                        outcome = error.outcome()
+                    );
                 }
                 Ok(()) => {}
             }
@@ -2966,7 +3143,13 @@ impl EndpointRuntime {
             match self.endpoint.space_info(space).await {
                 Ok(info) => solo.push((space, info)),
                 Err(error) => {
-                    tracing::warn!(%space, outcome = %error.outcome(), "a solo space cannot be read; another one is taken where there is one");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Session,
+                        "a solo space cannot be read; another one is taken where there is one",
+                        space,
+                        outcome = error.outcome()
+                    );
                     unreadable = Some(error);
                 }
             }
@@ -3104,7 +3287,12 @@ impl rtk_sdk::Connector for Reconnecting {
             .find(&discovery.destination, &route.ca)
             .await
             .unwrap_or_else(|error| {
-                tracing::warn!(outcome = %error.outcome(), "LAN rediscovery failed");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Discovery,
+                    "LAN rediscovery failed",
+                    outcome = error.outcome()
+                );
                 None
             })
             .unwrap_or_else(|| discovery.fallback.clone());
@@ -3239,7 +3427,12 @@ async fn refresh_listing(client: &rtk_sdk::BrokerClient) {
     if let Err(error) = client.edit_listing(rtk_sdk::CardEdit::default()).await
         && error.outcome() != Outcome::NotFound
     {
-        tracing::warn!(outcome = %error.outcome(), "listed card not refreshed");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Session,
+            "listed card not refreshed",
+            outcome = error.outcome()
+        );
     }
 }
 

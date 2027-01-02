@@ -214,3 +214,22 @@ fn a_principal_mention_never_notifies_a_missing_roster_member_or_an_unsigned_wak
     );
     assert!(resolution.flag_targets.is_empty());
 }
+
+/// A receiver forgets a limiter once nothing taken from it counts, and decides as if it had kept it.
+#[test]
+fn a_limiter_counts_for_its_window_and_then_is_as_good_as_a_new_one() {
+    let none = WakeRequest::none();
+    let recipients = [recipient(1)];
+    let mut used = limiter(1);
+    let at = |seconds| Timestamp::UNIX_EPOCH.saturating_add(DurationMs::from_secs(seconds));
+    assert!(!used.counts_at(at(0)));
+    let mention = |limiter: &mut MentionRateLimiter, seconds| {
+        resolve_mention(at(seconds), &input(&recipients, &none), limiter, 1).unwrap()
+    };
+    mention(&mut used, 0);
+    assert!(used.counts_at(at(59)));
+    assert!(!used.counts_at(at(60)));
+    let (mut kept, mut fresh) = (used, limiter(1));
+    assert_eq!(mention(&mut kept, 60), mention(&mut fresh, 60));
+    assert!(kept.counts_at(at(61)));
+}

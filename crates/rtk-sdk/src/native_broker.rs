@@ -299,7 +299,14 @@ pub(crate) fn apply_notice(
             if !crate::receive::item_error(&error) {
                 return Err(error);
             }
-            tracing::warn!(target: "rtk_sdk", space = %annotation.space, seq = annotation.seq.0, %error, "a notice of the sequencer had no effect here");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Reception,
+                "a notice of the sequencer had no effect here",
+                space = annotation.space,
+                seq = annotation.seq,
+                outcome = error.outcome()
+            );
             if let SdkError::Retention(rtk_retention::Error::Contradicted(reason)) = &error {
                 crate::space::contradict_with(ctx, annotation.space, reason)?;
             }

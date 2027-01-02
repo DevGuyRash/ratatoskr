@@ -1,5 +1,7 @@
 # OpenMLS 0.9 for `rtk-mls`: verified note
 
+The probe below describes earlier releases. See [the dependency record](../DEPENDENCIES.md) for current versions and integration decisions.
+
 Everything below was compiled and run on rustc 1.98.1 against the registry sources. Probe: `scratchpad/probes/openmls/`. It contains `src/storage.rs` (StorageProvider over a byte KV), `src/provider.rs` (provider, injected RNG, rusqlite KV, device Signer) and `src/main.rs` (scenario). Run it with `cargo run`, or with `cargo run --features pq` to include the X-Wing suite. Saved outputs are `scratchpad/run-default.txt` and `scratchpad/run-pq.txt`; both runs exit 0. The scenario covers suites 0x0001, 0x0003 and 0x004F. Alice creates the group with a custom GroupContext extension and RequiredCapabilities, adds Bob through a Welcome, and Bob adds Carol through a Welcome. Then come an AAD message, a tampered AAD, a self-update, a requirements change, a stale-epoch message, removing Bob, and a commit rolled back and reloaded. Exporters are equal at every epoch. Negative cases: missing capability, expired KeyPackage, rejected commit.
 
 ## Versions, features, licenses

@@ -91,6 +91,8 @@ pub struct CreatedBackup {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupEnvelope {
+    /// Authenticated together with the plan and every key wrap.
+    pub format: rtk_codec::FormatV1,
     pub plan: BackupPlan,
     pub nonce: [u8; 12],
     pub ciphertext: Vec<u8>,
@@ -208,7 +210,10 @@ impl RestoredBackup {
     }
 }
 fn bound(envelope: &BackupEnvelope) -> Result<Vec<u8>> {
-    Ok(rtk_codec::to_vec(&envelope.plan)?)
+    backup_aad(envelope.format, &envelope.plan)
+}
+fn backup_aad(format: rtk_codec::FormatV1, plan: &BackupPlan) -> Result<Vec<u8>> {
+    Ok(rtk_codec::to_vec(&(format, plan))?)
 }
 fn decode(
     envelope: BackupEnvelope,
@@ -618,7 +623,12 @@ impl Endpoint {
                         ctx, artifacts, None,
                     ))?;
                     if let Err(outcome) = observed {
-                        tracing::debug!(%outcome, "backed-up comparison not restored");
+                        rtk_env::log::note!(
+                            Debug,
+                            rtk_env::log::Step::Storage,
+                            "backed-up comparison not restored",
+                            outcome
+                        );
                     }
                 }
             }
@@ -797,7 +807,13 @@ fn restore_contacts(
         match recorded {
             Ok(()) if crate::facts::load(ctx.tx, principal)? != before => restored += 1,
             Ok(()) => {}
-            Err(outcome) => tracing::debug!(%principal, %outcome, "backed-up contact not restored"),
+            Err(outcome) => rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Storage,
+                "backed-up contact not restored",
+                principal,
+                outcome
+            ),
         }
     }
     crate::receive::retry_waiting(ctx)?;
@@ -838,7 +854,12 @@ fn restore_consent(
     };
     if changed || restored.is_some() {
         if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
-            tracing::warn!(target: "rtk_sdk", %outcome, "whether a restored block was lifted is decided later");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "whether a restored block was lifted is decided later",
+                outcome
+            );
         }
         crate::blocks::tell(ctx, None)?;
     }
@@ -907,7 +928,13 @@ fn restore_history(
             continue;
         }
         if let Err(outcome) = crate::receive::verdict(verify_history(ctx, &held))? {
-            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up message refused");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "backed-up message refused",
+                seq = source.seq,
+                outcome
+            );
             continue;
         }
         if let Some(attribution) = &held.attribution
@@ -917,7 +944,13 @@ fn restore_history(
                 attribution,
             ))?
         {
-            tracing::warn!(target: "rtk_sdk", seq = source.seq.0, %outcome, "backed-up attribution refused");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "backed-up attribution refused",
+                seq = source.seq,
+                outcome
+            );
             continue;
         }
         let key = seq_key(source.space, source.seq);
@@ -1161,7 +1194,8 @@ fn seal_backup(
 ) -> Result<BackupEnvelope> {
     let key = AeadKey::generate(rng);
     let nonce = AeadNonce::random(rng);
-    let aad = rtk_codec::to_vec(&plan)?;
+    let format = rtk_codec::FormatV1;
+    let aad = backup_aad(format, &plan)?;
     let recovery_wrap = plan
         .recovery
         .map(|recovery| {
@@ -1184,6 +1218,7 @@ fn seal_backup(
         })
         .transpose()?;
     Ok(BackupEnvelope {
+        format,
         plan,
         nonce: nonce.0,
         ciphertext: key.seal(&nonce, &aad, output)?,

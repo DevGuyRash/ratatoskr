@@ -374,6 +374,7 @@ async fn launch_with(
         ))
     })?;
     let held = hold(directory).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let personal = if config.state.successor.is_some() {
         succession_progress(config)?
@@ -405,7 +406,11 @@ async fn launch_with(
     }
     let statement = operator_statement(&config.operator);
     if !config.state.embedded && !statement.storage().qualified() {
-        tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "storage is unqualified: declare volume or storage-layer encryption and a backup retention bound"
+        );
     }
     let Opened::Service(mut launched) = launch_stores(
         config,
@@ -554,6 +559,44 @@ impl BrokerConfig {
                 return Err(BrokerError::Config(
                     "PostgreSQL needs the `postgres` feature".into(),
                 ));
+            }
+        }
+        // An unavailable journal still follows the existing recovery policy.
+        // An incompatible journal must stop startup before any primary is upgraded.
+        if let JournalTargets::Separate {
+            authority,
+            evidence,
+        } = self.journal.targets()?
+        {
+            for target in [authority, evidence] {
+                let check = match target {
+                    JournalTarget::Sqlite { path } => {
+                        SqliteJournalStore::check_layout(&self.state_path(path))
+                    }
+                    #[cfg(feature = "postgres")]
+                    JournalTarget::Postgres {
+                        conninfo,
+                        ca,
+                        client,
+                    } => {
+                        let Ok(pool) =
+                            crate::pg::open(&self.state.dir, conninfo, ca, client.as_ref(), 1)
+                                .await
+                        else {
+                            continue;
+                        };
+                        rtk_store_pg::PostgresJournalStore::check_layout(&pool).await
+                    }
+                    #[cfg(not(feature = "postgres"))]
+                    JournalTarget::Postgres { .. } => continue,
+                };
+                if let Err(
+                    error @ (rtk_store::StoreError::Newer(_)
+                    | rtk_store::StoreError::IncompatibleJournal),
+                ) = check
+                {
+                    return Err(error.into());
+                }
             }
         }
         Ok(())
@@ -713,6 +756,7 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
     }
     let _held = hold(&config.state.dir).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
     if copied.is_some() {
@@ -829,6 +873,7 @@ async fn lost_journal(
             ..
         } => {
             let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 1).await?;
+            rtk_store_pg::PostgresJournalStore::check_layout(&pool).await?;
             read_journal(
                 &rtk_store_pg::PostgresJournalStore::of_lost_server(pool),
                 report,
@@ -1112,7 +1157,11 @@ fn notice_rollback(
     older: bool,
 ) -> BrokerResult<()> {
     if older && copied.is_none() {
-        tracing::warn!(target: "rtk_service", "embedded broker files have gone backwards, starting as restored");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "embedded broker files have gone backwards, starting as restored"
+        );
         *copied = standing(config, true)?;
     }
     Ok(())
@@ -2072,7 +2121,7 @@ where
     let bootstrap = async {
         if !entries.is_empty() && !broker.restore_report().kt_complete {
             // A fail-closed broker still serves cursor reads (§19 step 3).
-            tracing::warn!("the KT log is not complete: its bootstrap entries wait for a start");
+            rtk_env::log::note!(Warn, rtk_env::log::Step::Journal, "the KT log is not complete: its bootstrap entries wait for a start");
             return Ok(());
         }
         for entry in entries {
@@ -2088,7 +2137,7 @@ where
                     if entry.devices.iter().any(|device| {
                         matches!(device.admitted_by, rtk_proto::Admitter::RecoverySigner(_))
                     }) {
-                        tracing::warn!(%principal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery");
+                        rtk_env::log::note!(Warn, rtk_env::log::Step::Journal, "a bootstrap_kt file names a device that came with a recovery code: it is listed on the operator's word alone, and this broker tells nobody of that recovery", principal);
                     }
                     broker
                         .kt_append(

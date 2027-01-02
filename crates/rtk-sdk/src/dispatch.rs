@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use rtk_env::log::{Step, note};
 use rtk_proto::{
     DispatchRecorded, DispatchableMessage, GatesPassed, Payload, ReceiptKind, SealedBody, Signed,
     UnvalidatedMessage, ValidatedMessage,
@@ -555,19 +556,25 @@ fn mention_flag(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let limits = runtime.limits;
-            let limiter = runtime
-                .mentions
-                .entry((record.space, sender))
-                .or_insert_with(|| {
-                    rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
-                        limits.per_sender,
-                        limits.window,
-                    ))
-                });
             // Counted when the space took them: whoever was away reads a week at once, and that is no
             // flood.
+            let at = validated.annotation().statement.delivered_at;
+            let who = (record.space, sender);
+            if !runtime.mentions.contains_key(&who) {
+                // A window that ran out counts for nothing any more, and a space's messages come in
+                // the order it took them.
+                runtime
+                    .mentions
+                    .retain(|(space, _), held| *space != record.space || held.counts_at(at));
+            }
+            let limiter = runtime.mentions.entry(who).or_insert_with(|| {
+                rtk_wake::MentionRateLimiter::new(rtk_wake::WakeBudget::new(
+                    limits.per_sender,
+                    limits.window,
+                ))
+            });
             rtk_wake::resolve_mention(
-                validated.annotation().statement.delivered_at,
+                at,
                 &rtk_wake::MentionRequest {
                     target,
                     recipients: std::slice::from_ref(&recipient),
@@ -580,6 +587,16 @@ fn mention_flag(
                 1,
             )
         };
+        if let Err(error) = &resolution {
+            note!(
+                Refused,
+                Step::Agent,
+                "a mention wakes nobody here",
+                space = record.space,
+                sender,
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
+        }
         ceiling = ceiling.min(
             resolution
                 .as_ref()
@@ -1232,7 +1249,14 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
                 if !receive::item_error(&error) {
                     return Err(error);
                 }
-                tracing::debug!(outcome=%error.outcome(),"local deletion deferred");
+                note!(
+                    Debug,
+                    Step::Maintenance,
+                    "local deletion deferred",
+                    space = message.space,
+                    seq = message.seq,
+                    outcome = error.outcome()
+                );
             }
             after = Some(key);
         }
@@ -1435,7 +1459,13 @@ pub(crate) fn device_cycles(
     if !released.is_empty() && ctx.preview.is_none() {
         ctx.tx.put(CYCLES, space.as_bytes(), &cycles)?;
         for peer in released.into_iter().filter(|peer| *peer != me) {
-            tracing::info!(%space, %me, %peer, "device wake loop quarantine ended after quiet");
+            note!(
+                Info,
+                Step::Policy,
+                "device wake loop quarantine ended after quiet",
+                space,
+                peer
+            );
         }
     }
     Ok(cycles)
@@ -1465,7 +1495,14 @@ pub(crate) fn observe_wake(
         rtk_wake::CycleDecision::Quarantine(_)
     );
     if looped && !stopped && ctx.preview.is_none() {
-        tracing::warn!(%space, %sender, %recipient, "device wake loop quarantine began");
+        note!(
+            Warn,
+            Step::Policy,
+            "device wake loop quarantine began",
+            space,
+            sender,
+            recipient
+        );
     }
     Ok(looped)
 }
@@ -2325,7 +2362,14 @@ pub(crate) fn next(
             let result = match attempt(ctx, &mut entry, false, 0, tier)? {
                 Ok(gated) => gated,
                 Err(outcome) => {
-                    tracing::warn!(message = %entry.message.seq.0, %outcome, "stored dispatch copy failed");
+                    note!(
+                        Warn,
+                        Step::Agent,
+                        "stored dispatch copy failed",
+                        space = entry.message.space,
+                        seq = entry.message.seq,
+                        outcome
+                    );
                     Gate::Settled(crate::handling::dispatch_failed(
                         ctx,
                         entry.message,

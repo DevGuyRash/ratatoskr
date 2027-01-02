@@ -10,6 +10,13 @@ use vrf_rfc9381::ec::edwards25519::tai::{
 use vrf_rfc9381::{Proof as _, Prover as _, Verifier as _};
 use zeroize::Zeroizing;
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|c| c == '+' || c.is_control() || c.is_whitespace())
+}
+
 /// C2SP uses adopted raw formats, so its keys are confined to exactly one purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteRole {
@@ -39,7 +46,7 @@ impl TransparencySigningKey {
         seed: &[u8; 32],
     ) -> Result<Self, KtError> {
         let name = name.into();
-        if !signed_note::is_key_name_valid(&name) {
+        if !valid_name(&name) {
             return Err(KtError::Malformed("signer name"));
         }
         Ok(Self {
@@ -85,7 +92,7 @@ impl From<TransparencyPublicKey> for (String, [u8; 32]) {
 impl TransparencyPublicKey {
     pub fn new(name: impl Into<String>, bytes: [u8; 32]) -> Result<Self, KtError> {
         let name = name.into();
-        if !signed_note::is_key_name_valid(&name) {
+        if !valid_name(&name) {
             return Err(KtError::Malformed("signer name"));
         }
         let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
@@ -105,12 +112,13 @@ impl TransparencyPublicKey {
         self.key_id_with_type(1)
     }
     pub fn key_id_with_type(&self, key_type: u8) -> u32 {
-        signed_note::key_id(&self.name, &[&[key_type][..], &self.bytes].concat())
+        let hash =
+            rtk_crypto::sha256(&[self.name.as_bytes(), b"\n", &[key_type], &self.bytes].concat());
+        u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]])
     }
     pub fn verifier_key(&self) -> Result<String, KtError> {
-        let key = ed25519_dalek::VerifyingKey::from_bytes(&self.bytes)
-            .map_err(|_| KtError::Malformed("Ed25519 public key"))?;
-        Ok(signed_note::new_ed25519_verifier_key(&self.name, &key))
+        let encoded = data_encoding::BASE64.encode(&[&[1][..], &self.bytes].concat());
+        Ok(format!("{}+{:08x}+{encoded}", self.name, self.key_id()))
     }
     pub(crate) fn verify_message(&self, message: &[u8], signature: &[u8]) -> bool {
         let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&self.bytes) else {

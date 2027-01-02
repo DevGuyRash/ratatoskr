@@ -144,7 +144,7 @@ pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::{Directory, MAX_RESULTS as DIRECTORY_BATCH};
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
-pub use journal_move::move_journals;
+pub use journal_move::{move_journals, move_journals_held};
 pub use journal_report::{JournalReport, JournalSeen};
 pub use keys::{
     BrokerKeys, KeyChange, KeyLine, KeyNews, ServerKeyRotation, cut, export_journal_key,

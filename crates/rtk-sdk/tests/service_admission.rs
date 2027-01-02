@@ -118,6 +118,33 @@ async fn a_host_confidential_space_admits_a_gateway_only_if_the_host_does_not_op
         Outcome::NotAdmitted
     );
 
+    // Nor is it enough to sign a declaration that names no service.
+    let mut silent = declaration(&gateway, space, "Acme hosting account");
+    silent.destinations.clear();
+    gateway.endpoint.prepare_join_egress(silent).await.unwrap();
+    assert_eq!(
+        offer(&alice, &gateway, space).await.unwrap_err().outcome(),
+        Outcome::NotAdmitted
+    );
+
+    // A space that may be read by its host admits it, and the label says what it counts as.
+    let open = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Community), SpaceKind::Group)
+        .await
+        .unwrap();
+    let joining = offer(&alice, &gateway, open).await.unwrap();
+    let pending = alice.endpoint.admit(joining).await.unwrap();
+    client.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let label = alice.endpoint.space_info(open).await.unwrap().label_text;
+    assert!(
+        label.contains(&format!(
+            "operator unknown, treated as host-operated service on device {}",
+            gateway.device
+        )),
+        "{label}"
+    );
+
     // The broker's operator statement names the infrastructure the gateway runs on. Only the
     // member that admits has read it: what the gateway knows cannot be relied on.
     alice

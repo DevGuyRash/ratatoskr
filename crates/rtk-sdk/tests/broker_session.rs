@@ -730,8 +730,8 @@ async fn a_client_started_for_an_app_catches_up_and_sends() {
 
 /// Counts how often a session reads the records of its spaces.
 static READS: AtomicUsize = AtomicUsize::new(0);
-fn read(record: &'static str) {
-    if record.ends_with("::SpaceRecord") {
+fn read(work: rtk_sdk::Work) {
+    if matches!(work, rtk_sdk::Work::Decoded(record) if record.ends_with("::SpaceRecord")) {
         READS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -753,7 +753,7 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
         assert!(output.status.success(), "{said}");
         return;
     }
-    rtk_sdk::watch_decodes(read);
+    rtk_sdk::watch_work(read);
     let world = Deployment::start().await;
     let alice = member(&world, 7341).await;
     let a = world.client(&alice).await;

@@ -77,6 +77,28 @@ fn build(
     let mut config: Config = conninfo
         .parse()
         .map_err(|_| BrokerError::Config("malformed PostgreSQL connection string".into()))?;
+    let connector = connector(&mut config, roots, client)?;
+    connector.config().map_err(|e| {
+        BrokerError::Config(format!("unusable client certificate for PostgreSQL: {e}"))
+    })?;
+    let manager = Manager::from_connect(
+        config,
+        Login(ConfigConnectImpl { tls: connector }),
+        ManagerConfig::default(),
+    );
+    Pool::builder(manager)
+        .max_size(size)
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|_| BrokerError::Config("cannot build PostgreSQL pool".into()))
+}
+
+/// How `config` speaks TLS 1.3 from now on, and nothing else.
+fn connector(
+    config: &mut Config,
+    roots: Vec<CertificateDer<'static>>,
+    client: Option<ClientCertificate>,
+) -> BrokerResult<Connector> {
     config.ssl_mode(tokio_postgres::config::SslMode::Require);
     let mut store = rustls::RootCertStore::empty();
     for root in roots {
@@ -94,23 +116,29 @@ fn build(
     .map_err(|_| BrokerError::Config("TLS 1.3 unavailable".into()))?
     .with_root_certificates(store)
     .with_no_client_auth();
-    let connector = Connector {
+    Ok(Connector {
         tls: Arc::new(tls),
         client,
-    };
-    connector.config().map_err(|e| {
-        BrokerError::Config(format!("unusable client certificate for PostgreSQL: {e}"))
-    })?;
-    let manager = Manager::from_connect(
-        config,
-        Login(ConfigConnectImpl { tls: connector }),
-        ManagerConfig::default(),
-    );
-    Pool::builder(manager)
-        .max_size(size)
-        .runtime(Runtime::Tokio1)
-        .build()
-        .map_err(|_| BrokerError::Config("cannot build PostgreSQL pool".into()))
+    })
+}
+
+/// The TLS of [`pool_with_roots`] for a process that can open neither a connection nor a file by
+/// name: it is handed each connection, and the client certificate with it.
+pub struct Handed(Connector);
+
+impl Handed {
+    /// `config` speaks TLS alone from now on, to servers that chain to `roots`.
+    pub fn new(config: &mut Config, roots: Vec<CertificateDer<'static>>) -> BrokerResult<Self> {
+        connector(config, roots, None).map(Self)
+    }
+    /// How one connection to the server `name` is secured.
+    pub fn connection(&self, name: &str, client: Option<TlsIdentity>) -> std::io::Result<Connect> {
+        let config = match client {
+            Some(identity) => self.0.showing(&identity)?,
+            None => self.0.tls.clone(),
+        };
+        Connect::to(config, name)
+    }
 }
 
 /// Why the server turned this broker away, if it did. Anything else, such as a server that is
@@ -176,50 +204,53 @@ impl Connector {
         let Some(client) = &self.client else {
             return Ok(self.tls.clone());
         };
-        let identity = TlsIdentity::from_files(&client.tls_cert, &client.tls_key)?
-            .certified()
-            .map_err(std::io::Error::other)?;
+        self.showing(&TlsIdentity::from_files(&client.tls_cert, &client.tls_key)?)
+    }
+    fn showing(&self, identity: &TlsIdentity) -> std::io::Result<Arc<rustls::ClientConfig>> {
+        let identity = identity.certified().map_err(std::io::Error::other)?;
         let mut config = (*self.tls).clone();
         config.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(identity));
         Ok(Arc::new(config))
     }
 }
 
-struct Connect {
+/// The TLS of one connection to PostgreSQL.
+pub struct Connect {
     config: Arc<rustls::ClientConfig>,
     name: rustls::pki_types::ServerName<'static>,
 }
+impl Connect {
+    fn to(config: Arc<rustls::ClientConfig>, name: &str) -> std::io::Result<Self> {
+        let name = name.to_owned().try_into().map_err(std::io::Error::other)?;
+        Ok(Self { config, name })
+    }
+}
 
 /// A TLS stream to PostgreSQL.
-pub struct Stream(tokio_rustls::client::TlsStream<Socket>);
+pub struct Stream<S = Socket>(tokio_rustls::client::TlsStream<S>);
 
 impl MakeTlsConnect<Socket> for Connector {
     type Stream = Stream;
     type TlsConnect = Connect;
     type Error = std::io::Error;
     fn make_tls_connect(&mut self, domain: &str) -> Result<Connect, Self::Error> {
-        Ok(Connect {
-            config: self.config().inspect_err(|_| {
-                note!(
-                    Refused,
-                    Step::Connect,
-                    "the client certificate for PostgreSQL or its key can no longer be read",
-                    certificate = true
-                );
-            })?,
-            name: domain
-                .to_owned()
-                .try_into()
-                .map_err(std::io::Error::other)?,
-        })
+        let config = self.config().inspect_err(|_| {
+            note!(
+                Refused,
+                Step::Connect,
+                "the client certificate for PostgreSQL or its key can no longer be read",
+                certificate = true
+            );
+        })?;
+        Connect::to(config, domain)
     }
 }
 
-impl TlsConnect<Socket> for Connect {
-    type Stream = Stream;
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> TlsConnect<S> for Connect {
+    type Stream = Stream<S>;
     type Error = std::io::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Stream, std::io::Error>> + Send>>;
-    fn connect(self, socket: Socket) -> Self::Future {
+    type Future = Pin<Box<dyn Future<Output = Result<Stream<S>, std::io::Error>> + Send>>;
+    fn connect(self, socket: S) -> Self::Future {
         Box::pin(async move {
             tokio_rustls::TlsConnector::from(self.config)
                 .connect(self.name, socket)
@@ -229,7 +260,7 @@ impl TlsConnect<Socket> for Connect {
     }
 }
 
-impl AsyncRead for Stream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for Stream<S> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -239,7 +270,7 @@ impl AsyncRead for Stream {
     }
 }
 
-impl AsyncWrite for Stream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Stream<S> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -255,7 +286,7 @@ impl AsyncWrite for Stream {
     }
 }
 
-impl TlsStream for Stream {
+impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for Stream<S> {
     fn channel_binding(&self) -> ChannelBinding {
         ChannelBinding::none()
     }

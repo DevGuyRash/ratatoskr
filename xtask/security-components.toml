@@ -119,15 +119,15 @@ id = "SRC-15"
 name = "Key transparency"
 decision = "adopt"
 review = "not-a-first-party-protocol-review"
-providers = ["rtk-kt:vrf-rfc9381", "rtk-kt:ct-merkle", "rtk-kt:signed_note"]
-sources = ["crates/rtk-kt/src/crypto.rs"]
+providers = ["rtk-kt:vrf-rfc9381", "rtk-kt:ct-merkle", "rtk-kt:ed25519-dalek"]
+sources = ["crates/rtk-kt/src/crypto.rs", "crates/rtk-kt/src/log.rs"]
 
 [[component]]
 id = "SRC-16"
 name = "Release transparency"
 decision = "adopt"
 review = "not-a-first-party-protocol-review"
-providers = ["rtk-kt:ct-merkle", "rtk-kt:signed_note"]
+providers = ["rtk-kt:ct-merkle", "rtk-kt:ed25519-dalek"]
 sources = ["crates/rtk-kt/src/release.rs"]
 
 [[component]]

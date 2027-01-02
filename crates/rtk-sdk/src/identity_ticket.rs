@@ -654,10 +654,8 @@ pub(crate) fn enrollable(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    // An expelled member brings in nobody with a ticket it got before.
-    if let TicketIssuer::Principal(parent) = ticket.issuer
-        && crate::departure::expelled(ctx.tx, &ctx.inner.trust, ctx.now, parent)?
-    {
+    // A member that ended, or a device it lost, brings in nobody with a ticket it got before.
+    if !crate::parent_ticket::stands(ctx, &ticket)? {
         return Err(not_usable());
     }
     let key = claim_key(ctx)?;
@@ -690,6 +688,29 @@ pub(crate) fn enrollable(
         return Err(Outcome::DeviceDuplicate.into());
     }
     Ok((ticket, principal, enrolled))
+}
+
+/// End the ticket `id`, as [`Endpoint::cancel_enrollment_ticket`] says.
+pub(crate) fn cancel(ctx: &mut Ctx<'_>, id: EnrollmentTicketId) -> Result<Option<PrincipalId>> {
+    if let Some((_, approval)) = ctx
+        .tx
+        .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
+    {
+        return Ok(Some(approval.certificate.statement.principal));
+    }
+    if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
+        return Err(Outcome::NotFound.into());
+    }
+    // A link's use may be on its way for it, and nobody could enroll by that link then.
+    if crate::link_enroll::in_use(ctx, id)? {
+        return Err(Outcome::CasConflict.into());
+    }
+    if let Some((previous, pending)) = reserved_for(ctx, id)? {
+        pending.cancel_delivery(ctx, previous.as_bytes())?;
+    }
+    ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
+    crate::parent_ticket::forget(ctx, id)?;
+    Ok(None)
 }
 
 impl Endpoint {
@@ -833,27 +854,7 @@ impl Endpoint {
         &self,
         id: EnrollmentTicketId,
     ) -> Result<Option<PrincipalId>> {
-        self.run_changed(move |ctx| {
-            if let Some((_, approval)) = ctx
-                .tx
-                .get::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &id.0)?
-            {
-                return Ok(Some(approval.certificate.statement.principal));
-            }
-            if !ctx.tx.exists(kind::ENROLLMENT_TICKET, &id.0)? {
-                return Err(Outcome::NotFound.into());
-            }
-            // A link's use may be on its way for it, and nobody could enroll by that link then.
-            if crate::link_enroll::in_use(ctx, id)? {
-                return Err(Outcome::CasConflict.into());
-            }
-            if let Some((previous, pending)) = reserved_for(ctx, id)? {
-                pending.cancel_delivery(ctx, previous.as_bytes())?;
-            }
-            ctx.tx.delete(kind::ENROLLMENT_TICKET, &id.0)?;
-            Ok(None)
-        })
-        .await
+        self.run_changed(move |ctx| cancel(ctx, id)).await
     }
 
     /// On the issuing device: redeem `claim` once (§4.2). The bearer token sealed back to this
@@ -930,6 +931,7 @@ impl Endpoint {
                     .map(|held| crate::AddedAgent {
                         agent_of: held.agent_of,
                         may_add_agents: held.may_add_agents,
+                        asked_by: None,
                     })
                     .unwrap_or_default(),
                 None => crate::parent_ticket::added(ctx, ticket.id)?,

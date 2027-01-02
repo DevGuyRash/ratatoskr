@@ -1569,7 +1569,7 @@ async fn a_hostile_deposit_is_refused_at_once_and_reserves_nothing() {
     let descriptor = world.descriptor(&boxed).await;
     let bearer = descriptor.credential.expose_for_redemption();
     // Well formed age ciphertext, sealed to somebody else: the receiver cannot open it.
-    let junk = age::encrypt(&age::x25519::Identity::generate().to_public(), b"junk").unwrap();
+    let junk = age::encrypt(&rtk_crypto::classic_age_identity().to_public(), b"junk").unwrap();
     let before = tokio::time::Instant::now();
     let answer = world.deposit(boxed.link, Some(bearer.as_str()), junk).await;
     assert_eq!(answer.status, 404);
@@ -1837,7 +1837,7 @@ async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its
     let world = world().await;
     let space = bare_space(&world).await;
     // The receiver's custodian prepared this key; the endpoint never holds the matching secret.
-    let custodian = age::x25519::Identity::generate();
+    let custodian = rtk_crypto::classic_age_identity();
     let receiver = rtk_links::machine::DropReceiver {
         principal: world.alice.principal,
         age_recipient: custodian.to_public().to_string(),
@@ -1991,7 +1991,7 @@ async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its
 fn forged(
     world: &World,
     link: rtk_types::LinkId,
-    custodian: &age::x25519::Recipient,
+    custodian: &rtk_crypto::ClassicAgeRecipient,
     depositor: (rtk_types::PrincipalId, rtk_types::DeviceId),
     value: &[u8],
 ) -> Vec<u8> {
@@ -2547,8 +2547,12 @@ async fn a_space_admin_revokes_another_members_link() {
 }
 
 /// A secret box whose custodian key nothing here holds.
-async fn secret_box(world: &World, space: SpaceId, uses: u32) -> (Dropbox, age::x25519::Recipient) {
-    let custodian = age::x25519::Identity::generate().to_public();
+async fn secret_box(
+    world: &World,
+    space: SpaceId,
+    uses: u32,
+) -> (Dropbox, rtk_crypto::ClassicAgeRecipient) {
+    let custodian = rtk_crypto::classic_age_identity().to_public();
     let mut input = drop_input(space, LinkLevel::L1, uses, world);
     input.drop = Some(DropSpec {
         offer: None,
@@ -2918,7 +2922,7 @@ async fn a_removed_creator_gives_its_deposits_up() {
     let space = bare_space(&world).await;
     let (bob, bob_client) = second_member(&world, space, 318).await;
     let_create_links(&world, space, &bob).await;
-    let custodian = age::x25519::Identity::generate().to_public();
+    let custodian = rtk_crypto::classic_age_identity().to_public();
     let mut input = drop_input(space, LinkLevel::L1, 5, &world);
     input.drop = Some(DropSpec {
         offer: None,
@@ -3078,7 +3082,7 @@ async fn refused_deposits_do_not_stay_in_the_brokers_store() {
             .unwrap()
             .len()
     };
-    let elsewhere = age::x25519::Identity::generate().to_public();
+    let elsewhere = rtk_crypto::classic_age_identity().to_public();
     let before = stored();
     for n in 0..40u8 {
         let junk = age::encrypt(&elsewhere, &vec![n; 200 * 1024]).unwrap();
@@ -5125,7 +5129,7 @@ mod shortener {
         let shop = Shop::start().await;
         let world = &shop.world;
         let (receiver, client) = second_member(world, shop.space, 843).await;
-        let key = age::x25519::Identity::generate();
+        let key = rtk_crypto::classic_age_identity();
         let mut input = drop_input(shop.space, LinkLevel::L1, 2, world);
         input.shortener = shop.input(LinkLevel::L1).shortener;
         let offer = receiver

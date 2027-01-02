@@ -263,7 +263,14 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
             Ok(end) => end,
             // Nothing is said of it. The ends of the others go out all the same.
             Err(error) => {
-                tracing::warn!(target: "rtk_sdk", %handle, %error, "whether a given secret stands cannot be told");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Delivery,
+                    "whether a given secret stands cannot be told",
+                    space,
+                    handle,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 continue;
             }
         };
@@ -378,7 +385,13 @@ pub(crate) fn give(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<(OutboxId
             Ok(Some((sent, true)))
         }
         Err(outcome) => {
-            tracing::warn!(target: "rtk_sdk", outcome = %outcome, "the word on given secrets waits");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Delivery,
+                "the word on given secrets waits",
+                space,
+                outcome
+            );
             Ok(None)
         }
     }

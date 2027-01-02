@@ -169,10 +169,9 @@ pub async fn move_journals(layout: &Layout, file: &Path, days: Option<u64>) -> R
             "this is a copy of a server or one that moved away: only the server itself can move its journals",
         ));
     }
-    let _lock = layout.lock()?;
+    // Keep both the operator and standalone broker out through the durable rename.
+    let lock = layout.lock_whole()?;
     layout.require_own_broker()?;
-    let _held = rtk_broker::place::hold(&layout.operator())?
-        .ok_or_else(|| Error::refused(Outcome::PolicyDenied, super::copies::RUNNING))?;
     let journals = Journals::read(Some(file))?;
     let text = std::fs::read_to_string(layout.broker_configuration())?;
     let from = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
@@ -187,7 +186,7 @@ pub async fn move_journals(layout: &Layout, file: &Path, days: Option<u64>) -> R
     let text = moved(&text, &journals, from.operator.backup_retention_days, days)?;
     let to = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     journals.store(&layout.broker())?;
-    let counts = rtk_broker::move_journals(&from, &to)
+    let counts = rtk_broker::move_journals_held(&from, &to, lock.broker()?)
         .await
         .map_err(|error| explained("the journals stay where they were", &error))?;
     rtk_env::failpoint!("server.journals.copied").map_err(domain)?;

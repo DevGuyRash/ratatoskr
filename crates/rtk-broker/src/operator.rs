@@ -221,11 +221,24 @@ fn remember(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(BrokerError::Config(e.to_string())),
     };
-    if made.iter().all(|(known, _)| *known != digest) {
+    // The log leaf covers the statement, not its signature. A key
+    // rotation can leave the leaf unchanged while replacing the signer.
+    if !made
+        .iter()
+        .any(|(known, signed)| *known == digest && signed == statement)
+    {
+        made.retain(|(known, _)| *known != digest);
         made.push((digest, statement.clone()));
         let excess = made.len().saturating_sub(OperatorRelease::EARLIER);
         made.drain(..excess);
         crate::witnessing::persist(&path, &rtk_codec::to_vec(&made)?)?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Broker,
+            "stored the current signature on the operator statement",
+            from = false,
+            to = true
+        );
     }
     Ok(made)
 }

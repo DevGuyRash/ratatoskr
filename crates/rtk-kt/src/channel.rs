@@ -294,8 +294,9 @@ impl ReleaseChannel {
         let written: Vec<[u8; 32]> = stored(&self.connection, WRITTEN)?.unwrap_or_default();
         Ok(written.contains(digest)
             || self.accepted()?.is_some_and(|a| a.digest == *digest)
-            || self
-                .installed_artifact()?
+            // Acceptance advances the version floor before the file is
+            // replaced. The pinned installer may still occupy the destination.
+            || stored::<ReleaseArtifact>(&self.connection, "installer")?
                 .is_some_and(|a| a.digest == *digest))
     }
 
@@ -316,19 +317,7 @@ impl ReleaseChannel {
         if let Some(accepted) = self.accepted()? {
             return Ok(Some(accepted));
         }
-        let bytes: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT value FROM release_state WHERE key='installer'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        bytes
-            .as_deref()
-            .map(rtk_codec::from_slice)
-            .transpose()
-            .map_err(Into::into)
+        stored(&self.connection, "installer")
     }
 
     /// The native driver checks an existing destination against this installer-provisioned

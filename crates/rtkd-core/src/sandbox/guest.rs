@@ -314,6 +314,9 @@ async fn attend(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
+    // From here on this process only carries bytes between what it holds.
+    #[cfg(target_os = "freebsd")]
+    crate::process::enter_capability_mode()?;
     let gate = link.attach(GATE);
     let delivered = Arc::new(AtomicBool::new(false));
     let mut carrying = {

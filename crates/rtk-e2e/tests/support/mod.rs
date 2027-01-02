@@ -156,6 +156,14 @@ impl Process {
     pub fn stderr(&self) -> Vec<u8> {
         std::fs::read(&self.stderr).unwrap()
     }
+    /// The entries this process has written to its diagnostic log.
+    pub fn logged(&self) -> Vec<Value> {
+        let logs = rtk_testkit::test_logs();
+        let mut rows =
+            rtk_crypto::log::read(rtk_crypto::log::PRIVATE, &logs, Default::default()).unwrap();
+        rows.retain(|row| row["pid"] == self.child.id());
+        rows
+    }
     pub fn signal(&self, signal: nix::sys::signal::Signal) {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.child.id() as i32), signal).unwrap();
     }

@@ -101,7 +101,7 @@ impl Error {
         matches!(
             self,
             Self::UnknownField(_) | Self::FieldCount { .. } | Self::UnknownVariant(_)
-        )
+        ) || matches!(self, Self::Custom(message) if message == crate::UNSUPPORTED_RECORD_VERSION)
     }
 }
 

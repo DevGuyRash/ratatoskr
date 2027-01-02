@@ -197,6 +197,11 @@ pub(crate) async fn assemble(
             .await?
             .say(", set at sequence ")
             .fact(&register.seq);
+        let own = if register.unseen_base {
+            own.say(", conditional on a register value this device has not seen")
+        } else {
+            own
+        };
         followed_registers.push(Item::new(own).quote(format!(
             "{} = {}",
             register.register,

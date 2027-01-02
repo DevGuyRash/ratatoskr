@@ -109,7 +109,13 @@ fn checked(
     let annotated = crate::sequencer::verify_item(ctx, annotation)?;
     let record = space::load(ctx.tx, space)?;
     if !may_close(&record, sender, annotated.delivered_at) {
-        tracing::warn!(target: "rtk_sdk", %space, "a member without the right to it sent a close statement");
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Policy,
+            "a member without the right to it sent a close statement",
+            space,
+            sender
+        );
         return Ok(None);
     }
     Ok(Some(Closure {

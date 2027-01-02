@@ -3,6 +3,7 @@ use crate::secret_state::Activation;
 use rtk_api::dto::SecretInputSource;
 use rtk_crypto::OsRng;
 use rtk_custodian::protocol::{CreatorContext, ValueSource};
+use rtk_env::log::{Step, note};
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
 use rtk_secrets::{
     SliceId,
@@ -320,7 +321,7 @@ async fn forward(
     };
     recipients::floor(&policy, recipient)?;
     if who.custodian != recipient.custodian_key.into() {
-        let source = endpoint.kt_reader().await.ok();
+        let source = endpoint.log_if_there().await;
         let signer = endpoint
             .endpoint()
             .custodian_statement_key(
@@ -417,6 +418,14 @@ async fn backup(
         let current =
             crate::secret_ends::standing_here(&scoped, &agent, custodian, &mut unreadable).await;
         if !unreadable.is_empty() || current.is_err() {
+            note!(
+                Warn,
+                Step::Custodian,
+                "a listing leaves out secrets that cannot be read",
+                agent = who,
+                unreadable = unreadable.len(),
+                outcome = current.as_ref().err().map(rtk_types::HasOutcome::outcome)
+            );
             omitted.insert(who);
             omitted_secrets.extend(unreadable);
         }
@@ -1250,11 +1259,14 @@ async fn plan_record(
             "two of these recipients keep their secrets with the same custodian, as agents of one installation do: put the value once for each of them, and it still counts as one",
         ));
     }
-    if *local
-        && !metadata.policy.veiled_uses.is_empty()
-        && let Some(reason) = info.veiled_unavailable()
-    {
-        tracing::warn!(target: "rtk_service", %reason, "refused a secret with a veiled use");
+    if *local && !metadata.policy.veiled_uses.is_empty() && info.veiled_unavailable().is_some() {
+        note!(
+            Refused,
+            Step::Custodian,
+            "refused a secret with a veiled use",
+            space = metadata.space,
+            outcome = Outcome::CapabilityAbsent
+        );
     }
     // The message burns at the retention ceiling (§8.5). Its sequencing time
     // is not known yet, so sign the conservative deadline from proposal time.
@@ -3407,14 +3419,24 @@ async fn install(
         // The installed record owns the envelopes now. A lost acknowledgement
         // leaves its request there for the reconciler.
         if let Err(error) = creation::retire_installed(context, endpoint, &mut record).await {
-            tracing::debug!(outcome = %error.outcome(), "exchange receipt deferred");
+            note!(
+                Debug,
+                Step::Custodian,
+                "exchange receipt deferred",
+                outcome = error.outcome()
+            );
         }
     }
     if publishes_grants {
         // Ordered before the secret's send in the same outbox. The regular
         // reception loop also drains this duty on restart and reconnect.
         if let Err(error) = crate::secret_reception::drain_uses(endpoint, peer(context)?).await {
-            tracing::warn!(outcome = %error.outcome(), "activation ledger waits");
+            note!(
+                Warn,
+                Step::Custodian,
+                "activation ledger waits",
+                outcome = error.outcome()
+            );
         }
     }
     let message = crate::secret_ends::deliver(context, endpoint, &mut record).await?;
@@ -3537,7 +3559,14 @@ async fn revoke(handle: SecretHandleId, context: Arc<DispatchContext>) -> Result
     // What follows waits for another device, and holds up nobody.
     drop(write);
     if let Err(error) = &ending.stopped {
-        tracing::warn!(target: "rtk_service", %error, "this device's custodian was not told of a revocation");
+        note!(
+            Warn,
+            Step::Custodian,
+            "this device's custodian was not told of a revocation",
+            space,
+            handle,
+            outcome = rtk_types::HasOutcome::outcome(error)
+        );
     }
     let here = if ending.stopped.is_ok() {
         "It is stopped on this device."

@@ -277,11 +277,6 @@ impl Fixture {
         live_log: bool,
         watched: Option<(tempfile::TempDir, rtk_broker::witnessing::JournalWitnessing)>,
     ) -> Self {
-        // A failing test shows its members' log as `RUST_LOG` selects it.
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_test_writer()
-            .try_init();
         let (first, witnesses) = watched.unzip();
         let dirs: Vec<_> = first
             .into_iter()

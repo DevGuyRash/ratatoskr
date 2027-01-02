@@ -27,6 +27,32 @@ pub enum Scope {
     Deployment,
 }
 
+impl Scope {
+    /// The space it is, if it is one.
+    pub fn space(self) -> Option<SpaceId> {
+        match self {
+            Scope::Space(space) => Some(space),
+            _ => None,
+        }
+    }
+
+    /// The principal it is, if it is one.
+    pub fn principal(self) -> Option<PrincipalId> {
+        match self {
+            Scope::Principal(principal) => Some(principal),
+            _ => None,
+        }
+    }
+
+    /// The org it is, if it is one.
+    pub fn org(self) -> Option<OrgId> {
+        match self {
+            Scope::Org(org) => Some(org),
+            _ => None,
+        }
+    }
+}
+
 /// The hash of a journal entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EntryHash(pub [u8; 32]);

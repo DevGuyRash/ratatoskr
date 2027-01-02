@@ -88,7 +88,7 @@ fn egress_handles_secrets_burns_sizes_and_age_without_truncating() {
         huge.len(),
         rtk_types::defaults::EGRESS_EVENT_MAX_SIZE as usize
     );
-    let identity = age::x25519::Identity::generate();
+    let identity = rtk_crypto::classic_age_identity();
     let sealed = FrozenEvent::egress(
         make(Content::Text("private message"), &no_burn),
         Some(&identity.to_public()),
@@ -292,7 +292,7 @@ fn only_an_exact_egress_payload_is_fit_to_sign() {
         header_digest: HeaderDigest::from_bytes([1; 32]),
     };
     let none = BurnClass::none();
-    let freeze = |recipient: Option<&age::x25519::Recipient>| {
+    let freeze = |recipient: Option<&rtk_crypto::ClassicAgeRecipient>| {
         FrozenEvent::egress(
             Egress {
                 id: EventId::new("event-1").unwrap(),
@@ -337,7 +337,7 @@ fn only_an_exact_egress_payload_is_fit_to_sign() {
     ] {
         assert!(check_egress(id, altered.as_bytes()).is_err(), "{altered}");
     }
-    let sealed = freeze(Some(&age::x25519::Identity::generate().to_public()));
+    let sealed = freeze(Some(&rtk_crypto::classic_age_identity().to_public()));
     assert_eq!(
         check_egress("event-1", sealed.bytes()).unwrap(),
         sealed.content_type()

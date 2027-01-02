@@ -68,7 +68,13 @@ fn invalid() -> BrokerError {
     BrokerError::refused(Outcome::JournalUnavailable)
 }
 fn storage(e: rusqlite::Error) -> BrokerError {
-    tracing::warn!(%e,"partner journal storage unavailable");
+    note!(
+        Warn,
+        Step::Storage,
+        "partner journal storage unavailable",
+        sqlite = e.sqlite_error().map(|error| error.extended_code.get()),
+        development_detail = rtk_env::log::causes(&e)
+    );
     BrokerError::Failed("partner journal storage or quota")
 }
 pub(crate) fn seal(
@@ -828,6 +834,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     use rtk_env::{Clock, SystemClock};
     use std::{sync::Arc, time::Duration};
     let _held = crate::launch::hold(&config.state.dir).await?;
+    config.check_journals()?;
     config.check_primary_layout().await?;
     if matches!(
         crate::place::standing(&config.state.dir).map_err(|_| invalid())?,
@@ -1407,6 +1414,7 @@ pub(crate) fn steps(state: &Path) -> BrokerResult<Vec<Signed<Succession>>> {
 pub async fn continue_log(config: &crate::BrokerConfig, to: &str) -> BrokerResult<()> {
     let state = &config.state.dir;
     let _held = crate::launch::hold(state).await?;
+    config.check_journals()?;
     if crate::place::standing(state).map_err(|_| invalid())? != crate::place::Standing::Here {
         return Err(BrokerError::Config(
             "restore successfully first, then stop the broker".into(),

@@ -109,8 +109,7 @@ impl Machine {
         command
             .current_dir(self.disk.path())
             .env_clear()
-            .env("RTKD_BIN", rtkd())
-            .env("RUST_LOG", "warn");
+            .env("RTKD_BIN", rtkd());
         command
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
@@ -171,15 +170,11 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
-        self.daemon_with_stderr(Stdio::inherit())
-    }
-    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
-            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -1431,6 +1426,57 @@ fn an_expelled_members_agents_end_together() {
         !roster.contains(&erin) && !roster.contains(&frank),
         "{roster}"
     );
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// §4.2, §4.7: a member and the operator read which invitations are open and cancel them, and what a
+/// thief asked for at a member's device ends with what came in through it.
+#[test]
+fn open_invitations_for_agents_are_listed_cancelled_and_end_with_a_theft() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_invited(&["--may-add-agents"]);
+    let invitation = || {
+        let asked = ada.done(&["enroll", "--issue-ticket"]);
+        asked["handoff"].as_str().unwrap().to_owned()
+    };
+    let (first, second, third) = (invitation(), invitation(), invitation());
+    let open = |machine: &Machine| {
+        let answer = machine.done(&["enroll", "--tickets"]);
+        answer["open_tickets"].as_array().unwrap().clone()
+    };
+    let listed = open(&ada);
+    assert_eq!(listed.len(), 3);
+    for ticket in &listed {
+        assert_eq!(ticket["parent"], ada_id.as_str());
+        assert_eq!(ticket["usable"], true);
+    }
+    assert_eq!(open(&server.machine), listed);
+
+    // A member cancels by the ID that is listed, or by the invitation itself. Nobody else's are theirs.
+    let (other, other_daemon, _) = server.enroll_undecided_agent();
+    assert!(open(&other).is_empty());
+    let id = listed[0]["id"].as_str().unwrap();
+    let refused = other.rtk(&["enroll", "--cancel-ticket", id]);
+    assert_eq!(refused["reply"]["outcome"], "not-found", "{refused}");
+    ada.done(&["enroll", "--cancel-ticket", id]);
+    ada.done(&["enroll", "--cancel-ticket", &second]);
+    assert_eq!(open(&ada), listed[2..]);
+
+    // Nobody came in through this member yet, and it stays. Only what is open ends.
+    let theft = ["--stolen-within", "1h", "--keep-principal"];
+    let ended = server
+        .machine
+        .done(&[&["enroll", "--expel", &ada_id], theft.as_slice()].concat());
+    assert!(ended["note"].is_string(), "{ended}");
+    assert!(open(&server.machine).is_empty());
+    for invitation in [first, second, third] {
+        let stranger = server.join();
+        let refused = stranger.rtk(&["--start-daemon", "enroll", "--ticket", &invitation]);
+        assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
+    }
+    other_daemon.stop();
     ada_daemon.stop();
     running.stop();
 }

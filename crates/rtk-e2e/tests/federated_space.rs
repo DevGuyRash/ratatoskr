@@ -84,14 +84,6 @@ async fn say(member: &sdk::Member, client: &BrokerClient, space: SpaceId, text: 
     client.wait_accepted(id, sdk::WAIT).await.unwrap();
 }
 
-/// The broker's and the endpoints' own account of a failure, under `RUST_LOG`.
-fn logged() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
-}
-
 /// Two orgs, their brokers, and a member of each: Alice of A's org and Bob, a person, of B's.
 struct World {
     env: Env,
@@ -809,7 +801,6 @@ fn interrupted_redemption_resumes_once_and_used_and_revoked_tickets_are_refused(
 }
 
 async fn redemption_after_restart() {
-    logged();
     let mut world = World::peered().await;
     let (alice, bob) = seated(&world).await;
     // The shipped daemon registers its initial generation before doing any offline work.
@@ -1272,7 +1263,6 @@ async fn partner_bridge() {
 /// What the two do where one broker serves both orgs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_at_one_broker() {
-    logged();
     let world = World::shared().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
@@ -1283,7 +1273,6 @@ async fn members_of_two_orgs_talk_at_one_broker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
-    logged();
     let mut world = World::peered().await;
     world.a_pki.same_number = Some([53; 16]);
     world.b_pki.same_number = world.a_pki.same_number;
@@ -1335,7 +1324,6 @@ async fn a_number_shared_by_two_homes_keeps_separate_sender_chains() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn members_of_two_orgs_talk_across_two_brokers() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
@@ -1561,7 +1549,6 @@ async fn host_independent_admission_needs_the_sequencers_statement() {
 /// broker has said what it saw of the device, and then has everything. Removed, it gets nothing more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_across_brokers_restarts_and_is_removed() {
-    logged();
     let world = World::peered().await;
     let (alice, mut bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -1671,7 +1658,6 @@ async fn a_member_across_brokers_restarts_and_is_removed() {
 /// way, and his own org's spaces are as they were. With a new list he has what he missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partner_taken_off_the_list_is_followed_no_longer() {
-    logged();
     let world = World::peered().await;
     let (alice, mut bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -1717,7 +1703,6 @@ async fn a_partner_taken_off_the_list_is_followed_no_longer() {
 /// takes the partner's space, which his server no longer finds, for a loss at home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partnership_that_ends_is_no_loss_at_home() {
-    logged();
     let mut world = World::peered().await;
     let (alice, mut bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -1761,7 +1746,6 @@ async fn a_partnership_that_ends_is_no_loss_at_home() {
 /// former partner's person writes there is no longer taken in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_former_partners_person_is_a_stranger_in_a_space_at_home() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, false).await;
     talk(&alice, &bob, space).await;
@@ -1804,7 +1788,6 @@ async fn a_former_partners_person_is_a_stranger_in_a_space_at_home() {
 /// anything (§18.1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_a_list_the_invitation_is_refused_before_any_consent() {
-    logged();
     let world = World::peered().await;
     let (alice, bob) = seated(&world).await;
     let [list, _] = world.partners();
@@ -1890,7 +1873,6 @@ async fn behind_before_comparison(
 /// read again (§4.6 step 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_space_that_comes_back_waits_for_feeds_that_cover_it() {
-    logged();
     for pause in ["partner.feeds_received", "partner.feeds_read"] {
         return_during_feed_refresh(pause, false).await;
     }
@@ -1981,7 +1963,6 @@ async fn return_during_feed_refresh(pause: &'static str, same_space: bool) {
 /// other, and his own count goes on where it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let home = own_space(&world, &bob).await;
@@ -1999,7 +1980,6 @@ async fn a_partners_word_of_a_later_state_ends_no_space_at_home() {
 /// A's server is gone when Bob's device starts. Everything at home is ready all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
-    logged();
     let world = World::peered().await;
     let (alice, mut bob, space) = together(&world, true).await;
     let home = own_space(&world, &bob).await;
@@ -2042,7 +2022,6 @@ async fn a_partners_server_that_is_away_holds_up_nothing_at_home() {
 /// for no loss of the space, and goes on by itself once the broker is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_server_that_comes_back_is_met_again() {
-    logged();
     let mut world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -2080,7 +2059,6 @@ async fn a_partners_server_that_comes_back_is_met_again() {
 /// message once, his next one follows it, and Alice still writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_message_a_partners_server_answers_too_late_is_there_once() {
-    logged();
     let world = World::peered_on(Backend::Postgres).await;
     let (alice, bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -2110,7 +2088,6 @@ async fn a_message_a_partners_server_answers_too_late_is_there_once() {
 /// one afterwards, and both write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_commit_a_partners_server_answers_too_late_is_made_once() {
-    logged();
     let world = World::peered_on(Backend::Postgres).await;
     let (alice, bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;
@@ -2150,7 +2127,6 @@ async fn a_commit_a_partners_server_answers_too_late_is_made_once() {
 /// reads it to him. His device asks for that one again, though the other was taken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_space_refused_beside_another_is_asked_for_again() {
-    logged();
     // The broker with the lower ID dials, and the scripted one can only do that.
     let mut world = World::peered().await;
     while let Some([(a, _), (b, _)]) = &world.sites
@@ -2266,7 +2242,6 @@ async fn starts_again(world: &World, mut member: sdk::Member) -> (Seat, rtk_sdk:
 /// own broker's when he starts again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writing_last_at_a_partners_server_is_no_loss_at_home() {
-    logged();
     let mut world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let home = own_space(&world, &bob).await;
@@ -2293,7 +2268,6 @@ async fn writing_last_at_a_partners_server_is_no_loss_at_home() {
 /// Bob's own broker comes back with an older record than it had confirmed to him. He notices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
-    logged();
     let mut world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let home = own_space(&world, &bob).await;
@@ -2329,7 +2303,6 @@ async fn a_loss_at_home_is_noticed_beside_a_partners_space() {
 /// Alice cannot infer that her two partners trust one another.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_third_organization_waits_for_mutual_trust() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let third = world.a_pki.separate_org(11);
@@ -2355,7 +2328,6 @@ async fn a_third_organization_waits_for_mutual_trust() {
 /// Somebody at another server takes it for that server's word, and for nobody else's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_newcomer_from_another_server_learns_who_runs_the_space() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let endpoint = &bob.member.endpoint;
@@ -2584,7 +2556,6 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for SlowTransport<T
 /// stopped until nothing is open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_server_leaves_no_space_waiting() {
-    logged();
     let world = World::peered().await;
     let (alice, mut bob, first) = together(&world, true).await;
     let mut spaces = vec![first];
@@ -2628,7 +2599,6 @@ fn a_colleague_sees_the_partner_before_accepting() {
 }
 
 async fn colleague_invitation() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     let dora = seat_in(&world, false, 9104).await;
@@ -3295,7 +3265,6 @@ mod partner_secrets;
 /// spaces, which his daemon reads at every start, are his own server's and go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_partners_forked_log_shuts_nobody_out_of_their_own_server() {
-    logged();
     let world = World::peered().await;
     let (alice, bob, space) = together(&world, true).await;
     talk(&alice, &bob, space).await;

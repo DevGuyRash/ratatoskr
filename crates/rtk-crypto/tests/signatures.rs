@@ -199,3 +199,47 @@ fn offline_signers_are_pinned_and_cannot_become_device_keys() {
         );
     }
 }
+
+#[test]
+fn an_old_sealed_signature_still_verifies_with_an_extended_nested_record() {
+    use rtk_crypto::{AeadKey, AeadNonce};
+    #[derive(Serialize)]
+    enum OldLimit {
+        Days(u32),
+    }
+    #[derive(Serialize)]
+    struct Old {
+        limit: OldLimit,
+    }
+    #[derive(Serialize, Deserialize)]
+    enum Limit {
+        Days(u32),
+        Milliseconds(u64),
+    }
+    #[derive(Serialize, Deserialize)]
+    struct Current {
+        limit: Limit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    }
+
+    let mut rng = SeededRng::from_u64(68);
+    let signer = SigningKey::generate(&mut rng, KeyClass::Device);
+    let old = Old {
+        limit: OldLimit::Days(3),
+    };
+    let signature = signer.sign(APPROVAL, &old).unwrap();
+    // Independent RCE fixture. One field, the variant name and its minimal varint payload.
+    let bytes = b"\x01\x05limit\x04Days\x03";
+    assert_eq!(rtk_codec::to_vec(&old).unwrap(), bytes);
+    let key = AeadKey::generate(&mut rng);
+    let ciphertext = key.seal(&AeadNonce::ZERO, b"record", bytes).unwrap();
+    let opened = key.open(&AeadNonce::ZERO, b"record", &ciphertext).unwrap();
+    let mut read: Current = rtk_codec::from_slice(&opened).unwrap();
+    assert!(matches!(read.limit, Limit::Days(3)));
+    assert_eq!(rtk_codec::to_vec(&read).unwrap(), bytes);
+    let public = signer.verifying_key();
+    public.verify(APPROVAL, &read, &signature).unwrap();
+    read.limit = Limit::Milliseconds(3);
+    assert!(public.verify(APPROVAL, &read, &signature).is_err());
+}

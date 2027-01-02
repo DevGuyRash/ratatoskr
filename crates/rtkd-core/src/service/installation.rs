@@ -313,18 +313,14 @@ pub(super) fn served(
     root: &Path,
     services: &BTreeSet<Service>,
     attempt: &str,
-) -> BTreeSet<Service> {
+) -> Result<BTreeSet<Service>> {
     use std::os::unix::fs::OpenOptionsExt;
-    let serves = |service: &Service| {
-        let mut mark = String::new();
+    super::read_served(services, attempt, |service| {
         std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(within(root, &service.state()).join(SERVED))
-            .and_then(|file| file.take(64).read_to_string(&mut mark))
-            .is_ok_and(|_| mark == attempt)
-    };
-    services.iter().copied().filter(serves).collect()
+    })
 }
 
 /// The installation this process belongs to.
@@ -695,7 +691,11 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
 }
 
 /// Root's configuration of `kind` for `service`, if there is one.
-pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return outside.configured(kind);
+    }
     record_file(&service.configured(kind, "rce"))
 }
 /// What root wrote at `path`, if anything.

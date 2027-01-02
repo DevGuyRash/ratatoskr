@@ -6,7 +6,7 @@
 [[text]]
 file = "Apache-2.0.txt"
 source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/Apache-2.0.txt"
-packages = ["cms@0.2.3", "io_tee@0.1.1", "objc2-core-foundation@0.3.2", "objc2-system-configuration@0.3.2", "russh-cryptovec@0.66.0"]
+packages = ["cms@0.2.3", "io_tee@0.1.1", "objc2-core-foundation@0.3.2", "objc2-system-configuration@0.3.2", "russh-cryptovec@0.66.2", "r-efi@7.2.0"]
 
 [[text]]
 file = "MIT.txt"
@@ -16,7 +16,7 @@ packages = ["windows-permissions@0.2.4"]
 [[text]]
 file = "MPL-2.0.txt"
 source = "https://raw.githubusercontent.com/spdx/license-list-data/v3.27.0/text/MPL-2.0.txt"
-packages = ["hpke-rs-crypto@0.7.0", "hpke-rs-libcrux@0.7.0", "hpke-rs-rust-crypto@0.7.0", "hpke-rs@0.7.0"]
+packages = ["hpke-rs-crypto@0.8.1", "hpke-rs-libcrux@0.8.3", "hpke-rs-rust-crypto@0.8.1", "hpke-rs@0.8.3"]
 
 [[text]]
 file = "android-ndk-rs-LICENSE-APACHE.txt"
@@ -37,11 +37,6 @@ packages = ["asn1-rs-impl@0.2.0", "bhttp@0.8.0", "jni-macros@0.22.4", "jni@0.22.
 file = "asn1-rs-LICENSE-MIT.txt"
 source = "https://raw.githubusercontent.com/rusticata/asn1-rs/a20e5f7319c896737ad0f2557037817b91ad854f/LICENSE-MIT"
 packages = ["asn1-rs-impl@0.2.0"]
-
-[[text]]
-file = "bech32-header.txt"
-source = "https://static.crates.io/crates/bech32/bech32-0.9.1.crate#src/lib.rs"
-packages = ["bech32@0.9.1"]
 
 [[text]]
 file = "cookie-factory-LICENSE-MIT.txt"
@@ -96,7 +91,7 @@ packages = ["jsonschema-regex@0.58.6", "jsonschema-value@0.58.6"]
 [[text]]
 file = "libcrux-LICENSE.txt"
 source = "https://raw.githubusercontent.com/cryspen/libcrux/c5fb80f37530ee9b2df9501ae5ff8cb4a973a4bd/LICENSE"
-packages = ["core-models@0.0.7", "libcrux-aead@0.0.9", "libcrux-aes@0.0.9", "libcrux-chacha20poly1305@0.0.9", "libcrux-curve25519@0.0.8", "libcrux-ecdh@0.0.8", "libcrux-hacl-rs@0.0.5", "libcrux-hkdf@0.0.8", "libcrux-hmac@0.0.8", "libcrux-intrinsics@0.0.8", "libcrux-kem@0.0.9", "libcrux-macros@0.0.3", "libcrux-ml-kem@0.0.10", "libcrux-p256@0.0.8", "libcrux-platform@0.0.3", "libcrux-poly1305@0.0.6", "libcrux-secrets@0.0.6", "libcrux-sha2@0.0.8", "libcrux-sha3@0.0.10", "libcrux-traits@0.0.8"]
+packages = ["core-models@0.0.7", "libcrux-aead@0.0.12", "libcrux-aes@0.0.12", "libcrux-chacha20poly1305@0.0.12", "libcrux-curve25519@0.0.11", "libcrux-ecdh@0.0.11", "libcrux-hacl-rs@0.0.8", "libcrux-hkdf@0.0.11", "libcrux-hmac@0.0.11", "libcrux-hmac-drbg@0.0.4", "libcrux-intrinsics@0.0.11", "libcrux-kem@0.0.12", "libcrux-macros@0.0.5", "libcrux-ml-kem@0.0.13", "libcrux-p256@0.0.11", "libcrux-p384@0.0.4", "libcrux-platform@0.0.5", "libcrux-poly1305@0.0.9", "libcrux-secrets@0.0.9", "libcrux-sha2@0.0.11", "libcrux-sha3@0.0.13", "libcrux-traits@0.0.11"]
 
 [[text]]
 file = "objc2-LICENSE.txt"
@@ -111,7 +106,7 @@ packages = ["bhttp@0.8.0", "ohttp@0.8.0"]
 [[text]]
 file = "openmls-LICENSE.txt"
 source = "https://raw.githubusercontent.com/openmls/openmls/1762090a4523cdd241f454b4058e91b64bbdc6de/LICENSE"
-packages = ["openmls@0.9.1", "openmls_memory_storage@0.6.0", "openmls_rust_crypto@0.6.0", "openmls_serialization_helpers@0.1.0", "openmls_traits@0.6.0"]
+packages = ["openmls@0.10.0", "openmls_memory_storage@0.7.0", "openmls_rust_crypto@0.7.0", "openmls_serialization_helpers@0.1.1", "openmls_traits@0.7.0"]
 
 [[text]]
 file = "pluralrules-LICENSE-APACHE.txt"
@@ -139,29 +134,24 @@ source = "https://raw.githubusercontent.com/r-efi/r-efi/97b55bed1c2c91dcbf787674
 packages = ["r-efi@5.3.0"]
 
 [[text]]
-file = "r-efi-AUTHORS-2.txt"
-source = "https://raw.githubusercontent.com/r-efi/r-efi/7e1b0322d31d625f81a5656096330934f9cd835d/AUTHORS"
-packages = ["r-efi@6.0.0"]
-
-[[text]]
 file = "rage-LICENSE-APACHE.txt"
 source = "https://raw.githubusercontent.com/str4d/rage/7f29934dc58e058e7a588ac3a9a7e946198a73a7/LICENSE-APACHE"
-packages = ["age-core@0.11.0", "age@0.11.5"]
+packages = ["age-core@0.13.0", "age@0.13.0"]
 
 [[text]]
 file = "rage-LICENSE-MIT.txt"
 source = "https://raw.githubusercontent.com/str4d/rage/7f29934dc58e058e7a588ac3a9a7e946198a73a7/LICENSE-MIT"
-packages = ["age-core@0.11.0", "age@0.11.5"]
+packages = ["age-core@0.13.0", "age@0.13.0"]
 
 [[text]]
 file = "russh-LICENSE.txt"
 source = "https://raw.githubusercontent.com/warp-tech/russh/c0fe3b1d32c8f6b6f4218dd4761cf03b55a4dced/LICENSE.txt"
-packages = ["pageant@0.2.5", "russh-util@0.66.0", "russh@0.66.1"]
+packages = ["pageant@0.2.5", "russh-util@0.66.0", "russh@0.67.1"]
 
 [[text]]
 file = "russh-cryptovec-header.txt"
-source = "https://static.crates.io/crates/russh-cryptovec/russh-cryptovec-0.66.0.crate#src/lib.rs"
-packages = ["russh-cryptovec@0.66.0"]
+source = "https://static.crates.io/crates/russh-cryptovec/russh-cryptovec-0.66.2.crate#src/lib.rs"
+packages = ["russh-cryptovec@0.66.2"]
 
 [[text]]
 file = "rust-delegate-LICENSE-MIT.txt"

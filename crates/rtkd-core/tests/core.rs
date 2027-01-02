@@ -387,6 +387,11 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
                 assert!(row.service_confinement.unwrap().contains("AppContainer"));
                 assert_eq!(row.sandbox, Some("windows-wsl-linux-vm"));
             }
+            (Platform::FreeBsd, InstallType::System) => {
+                let confinement = row.service_confinement.unwrap();
+                assert!(confinement.contains("capability mode (custodians)"));
+                assert!(confinement.contains("jail (endpoint, bridges, gateway)"));
+            }
             _ => assert_eq!(row.service_confinement, None),
         }
         let mut host = HostProbe::unsupported(row.platform);
@@ -811,8 +816,15 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
             let user = owner.split(':').next().unwrap();
             assert!(files.contains_key(&format!("rc.d/{script}")), "{script}");
             // The starter's file is made by the `daemon` that root starts.
-            if script != "rtkd_starter" {
-                assert!(files[&format!("rc.d/{script}")].contains(&format!("-u {user} ")));
+            let started = &files[&format!("rc.d/{script}")];
+            if script.starts_with("rtkd_custodian") || script == "rtkd_launcher" {
+                assert!(started.contains(&format!("-u {user} ")));
+            } else if script != "rtkd_starter" {
+                // Root makes the jail, in which the program has the log's account.
+                let service = user.strip_prefix("rtk-").unwrap();
+                assert!(started.contains(&format!(
+                    "-u root /opt/ratatoskr/{service}/rtkd sandbox-launcher --service {service}"
+                )));
             }
             limited += 1;
         }
@@ -829,8 +841,8 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         ),
         (
             "rtkd_run",
-            "rtk-endpoint",
-            "run --service",
+            "root",
+            "sandbox-launcher --service endpoint",
             " rtkd_custodian",
             true,
         ),
@@ -843,8 +855,8 @@ fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
         ),
         (
             "rtkd_bridge_slack",
-            "rtk-bridge-slack",
-            "bridge slack --service",
+            "root",
+            "sandbox-launcher --service bridge-slack",
             " rtkd_custodian_bridge_slack",
             true,
         ),

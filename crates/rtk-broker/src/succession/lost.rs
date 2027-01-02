@@ -401,6 +401,7 @@ pub(crate) fn work(
                 at: now,
                 key_changes: Vec::new(),
                 lost: Some(*offer.proposal.previous.as_bytes()),
+                probationary: None,
             },
             signing,
         )?),

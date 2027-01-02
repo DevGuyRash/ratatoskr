@@ -32,7 +32,7 @@
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -40,6 +40,7 @@ use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use rtk_env::log::{Step, note};
 use rtk_kt::{LogHead, LookupIdentifier, LookupResult};
 use rtk_proto::{
     ClientHello, Frame, FrameBatch, HttpRequestProof, SessionProve, Signed, caps, ops as core_ops,
@@ -105,6 +106,64 @@ impl<P, J> Server<P, J> {
     }
 }
 
+/// What keeps a listener from taking connections, logged when it begins and when it has been over
+/// for a while: anybody can connect as often as they like, and a log of each refusal would push out
+/// everything else.
+#[derive(Default)]
+pub(crate) struct Door {
+    failing: Trouble,
+    full: Trouble,
+}
+
+#[derive(Default)]
+struct Trouble {
+    last: Option<Instant>,
+    noted: bool,
+}
+
+impl Trouble {
+    /// Whether it began or ended with what was `seen` now.
+    fn turned(&mut self, seen: bool, now: Instant) -> bool {
+        const OVER: Duration = Duration::from_secs(60);
+        if seen {
+            self.last = Some(now);
+        }
+        let lasts = self
+            .last
+            .is_some_and(|last| now.duration_since(last) < OVER);
+        std::mem::replace(&mut self.noted, lasts) != lasts
+    }
+}
+
+impl Door {
+    pub(crate) fn accepted<T>(&mut self, accepted: std::io::Result<T>) -> Option<T> {
+        let error = accepted.as_ref().err();
+        if self.failing.turned(error.is_some(), Instant::now()) {
+            note!(
+                Change,
+                Step::Listener,
+                "connections cannot be accepted",
+                from = !self.failing.noted,
+                to = self.failing.noted,
+                os_error = error.and_then(std::io::Error::raw_os_error)
+            );
+        }
+        accepted.ok()
+    }
+
+    pub(crate) fn full(&mut self, full: bool) {
+        if self.full.turned(full, Instant::now()) {
+            note!(
+                Change,
+                Step::Listener,
+                "connections refused at the limit",
+                from = !self.full.noted,
+                to = self.full.noted
+            );
+        }
+    }
+}
+
 /// Accept connections until the broker shuts down.
 pub(crate) async fn serve<P, J>(server: Arc<Server<P, J>>, listener: rtk_ipc::Listening)
 where
@@ -113,15 +172,18 @@ where
 {
     let shared = server.shared.clone();
     let permits = Arc::new(Semaphore::new(shared.limits.max_connections));
+    let mut door = Door::default();
     loop {
         let accepted = tokio::select! {
             accepted = listener.socket.accept() => accepted,
             () = shared.cancel.cancelled() => break,
         };
-        let Ok((tcp, peer)) = accepted else {
+        let Some((tcp, peer)) = door.accepted(accepted) else {
             continue;
         };
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
+        let permit = permits.clone().try_acquire_owned().ok();
+        door.full(permit.is_none());
+        let Some(permit) = permit else {
             // At the connection bound: refuse at once rather than queue.
             drop(tcp);
             continue;
@@ -129,7 +191,13 @@ where
         let server = server.clone();
         shared.tracker.spawn(async move {
             if let Err(error) = connection(server, tcp, peer, permit).await {
-                tracing::debug!(%peer, %error, "connection ended");
+                note!(
+                    Debug,
+                    Step::Network,
+                    "connection ended",
+                    outcome = rtk_types::HasOutcome::outcome(&error),
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
     }
@@ -1555,7 +1623,13 @@ where
         ),
         Err(error) => {
             let outcome = rtk_types::HasOutcome::outcome(&error);
-            tracing::info!(registration = %id, %outcome, "host-terminated ingest not accepted");
+            note!(
+                Refused,
+                Step::Delivery,
+                "host-terminated ingest not accepted",
+                registration = id,
+                outcome
+            );
             match outcome {
                 Outcome::NotFound => not_found(),
                 Outcome::SignatureInvalid => unauthorized(),
@@ -2296,7 +2370,13 @@ where
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
         if let Err(error) = ws_session(server, ws, ip, binding).await {
-            tracing::debug!(%error, "websocket session ended");
+            note!(
+                Debug,
+                Step::Session,
+                "websocket session ended",
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     });
     let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -2356,7 +2436,8 @@ where
     fn drop(&mut self) {
         // An actor may still own the session after its request lane has gone away.
         self.server.sessions.end(&self.server.shared, &self.session);
-        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+        // A test waits here for the end of a session that lost its transport.
+        let _ = rtk_env::failpoint!("broker.wss_ended");
     }
 }
 
@@ -2707,5 +2788,20 @@ mod tests {
         assert_eq!(body.0.len(), 4112);
         assert_eq!(&body.0[..16], &[7; 16]);
         assert_eq!(&body.0[16..], &[8; 4096]);
+    }
+
+    #[test]
+    fn a_closed_door_is_noted_once_however_often_it_is_tried() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut door = super::Trouble::default();
+        assert!(!door.turned(false, at(0)));
+        assert!(door.turned(true, at(1)));
+        for second in 2..50 {
+            assert!(!door.turned(second % 2 == 0, at(second)));
+        }
+        assert!(!door.turned(false, at(107)));
+        assert!(door.turned(false, at(108)));
+        assert!(!door.turned(false, at(109)));
     }
 }

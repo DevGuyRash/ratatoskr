@@ -315,19 +315,11 @@ fn derive_identity(
 
 /// The standard age X25519 identity whose secret scalar is `secret`.
 pub(crate) fn identity_from_secret(secret: &[u8; 32]) -> Result<age::x25519::Identity> {
-    use bech32::ToBase32;
-    // Write directly into the zeroizing string, without an intermediate key-bearing Vec<u5>.
     let mut encoded = Zeroizing::new(String::new());
-    let mut writer =
-        bech32::Bech32Writer::new("age-secret-key-", bech32::Variant::Bech32, &mut *encoded)
-            .map_err(|_| Error::malformed())?;
-    secret
-        .write_base32(&mut writer)
+    let hrp = bech32::Hrp::parse("age-secret-key-").map_err(|_| Error::malformed())?;
+    bech32::encode_upper_to_fmt::<bech32::Bech32, _>(&mut *encoded, hrp, secret)
         .map_err(|_| Error::malformed())?;
-    writer.finalize().map_err(|_| Error::malformed())?;
-    // age 0.11 compares its textual HRP with the canonical upper-case spelling.
-    let canonical = Zeroizing::new(encoded.to_uppercase());
-    canonical.parse().map_err(|_| crypt_error())
+    encoded.parse().map_err(|_| crypt_error())
 }
 fn crypt_error() -> Error {
     Error::new(Outcome::NotVisible, "invalid box or key")
