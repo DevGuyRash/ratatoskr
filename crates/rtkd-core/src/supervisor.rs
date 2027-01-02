@@ -112,6 +112,24 @@ mod local {
     const BOOT_LIMIT: usize = 4096;
     const READY: &[u8] = b"role-ready-v1";
 
+    // An extension host may hold no log file. These are its only other
+    // readiness frames, before it receives any module or guest data.
+    const ISOLATION: &[u8] = b"ext-isolation";
+    const RUNTIME: &[u8] = b"ext-runtime";
+    const INVALID: &[u8] = b"ext-invalid-provision";
+    const MISSING: &[u8] = b"ext-missing-provision";
+    const FAILED: &[u8] = b"ext-start-failed";
+
+    fn extension_refusal(error: &Error) -> &'static [u8] {
+        match rtk_types::HasOutcome::outcome(error) {
+            Outcome::CapabilityAbsent if error.context() == Some("extension runtime") => RUNTIME,
+            Outcome::CapabilityAbsent => ISOLATION,
+            Outcome::Malformed => INVALID,
+            Outcome::TargetUnavailable => MISSING,
+            _ => FAILED,
+        }
+    }
+
     #[derive(Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     struct BootstrapMetadata {
@@ -331,7 +349,15 @@ mod local {
         tokio::pin!(work);
         // recv cancellation below always discards its stream; partial framing is never reused.
         let custody = tokio::select! {
-            result=&mut work=>return result,
+            result = &mut work => {
+                if bootstrap.metadata.role == ProcessRole::ExtHost && let Err(error) = &result {
+                    monitor.send(extension_refusal(error)).await?;
+                    // Keep the child alive until the supervisor has read the
+                    // refusal. Otherwise its exit can win the startup race.
+                    let _ = tokio::time::timeout(Duration::from_secs(1), monitor.recv()).await;
+                }
+                return result;
+            },
             result=wait_ready=>{result.map_err(|_|Error::refused(Outcome::TargetUnavailable,"role not ready"))?},
             _=monitor.recv()=>{tokens.revoke(token.id());cancellation.cancel();return work.await;}
         };
@@ -753,7 +779,8 @@ mod local {
 
     struct OwnedChild(Child, #[cfg(unix)] Option<i32>);
     impl OwnedChild {
-        async fn stop(&mut self) -> Result<()> {
+        async fn stop(&mut self, role: ProcessRole) -> Result<()> {
+            let child_pid = self.0.id();
             #[cfg(unix)]
             let group_result = self.kill_group();
             let direct_result = if self.0.id().is_some() {
@@ -765,7 +792,18 @@ mod local {
             #[cfg(unix)]
             group_result?;
             direct_result?;
-            waited?;
+            let status = waited?;
+            if role == ProcessRole::ExtHost {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Extension,
+                    "extension host ended",
+                    child_pid,
+                    supervisor_stop = child_pid.is_some(),
+                    exit_code = status.code(),
+                    success = status.success()
+                );
+            }
             #[cfg(unix)]
             {
                 self.1 = None;
@@ -852,6 +890,14 @@ mod local {
         let pid = spawned
             .id()
             .ok_or_else(|| Error::refused(Outcome::Failed, "child PID"))?;
+        if role == ProcessRole::ExtHost {
+            rtk_env::log::note!(
+                Info,
+                rtk_env::log::Step::Extension,
+                "extension host started",
+                child_pid = pid
+            );
+        }
         let mut child = OwnedChild(
             spawned,
             #[cfg(unix)]
@@ -887,7 +933,36 @@ mod local {
                     platforms.push(accept_child(&listener, pid, b"platform").await?);
                 }
             }
-            if monitor.recv().await? != READY {
+            let frame = monitor.recv().await?;
+            if role == ProcessRole::ExtHost {
+                use rtk_env::log::{Step, note};
+                if frame != READY {
+                    let outcome = match frame.as_slice() {
+                        ISOLATION | RUNTIME => Outcome::CapabilityAbsent,
+                        INVALID => Outcome::Malformed,
+                        MISSING => Outcome::TargetUnavailable,
+                        FAILED => Outcome::Failed,
+                        _ => return Err(Error::denied("child readiness")),
+                    };
+                    note!(
+                        Refused,
+                        Step::Extension,
+                        "extension host could not start",
+                        child_pid = pid,
+                        outcome,
+                        isolation = frame == ISOLATION,
+                        runtime = frame == RUNTIME,
+                        provision = frame == INVALID || frame == MISSING
+                    );
+                    return Err(Error::refused(outcome, "extension host startup"));
+                }
+                note!(
+                    Info,
+                    Step::Extension,
+                    "extension host ready",
+                    child_pid = pid
+                );
+            } else if frame != READY {
                 return Err(Error::denied("child readiness"));
             }
             Ok::<_, Error>((monitor.hold(guard), application, platforms))
@@ -913,7 +988,7 @@ mod local {
             }),
             Err(error) => {
                 tokens.revoke(token.id());
-                child.stop().await?;
+                child.stop(role).await?;
                 Err(error)
             }
         }
@@ -1200,7 +1275,7 @@ mod local {
             });
             if let Some(mut session) = incarnation.take() {
                 session.tokens.revoke(session.token.id());
-                if let Err(error) = session.child.stop().await {
+                if let Err(error) = session.child.stop(role).await {
                     publish.send_replace(RoleState::Failed(rtk_types::HasOutcome::outcome(&error)));
                     return Err(error);
                 }
