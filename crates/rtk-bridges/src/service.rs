@@ -64,7 +64,8 @@ pub struct Round {
 impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, F> {
     async fn reader(&self, attachments: &[RegistrationId]) -> Option<RegistrationId> {
         let mut pair = None;
-        for id in attachments {
+        // During renewal prefer the newest ready attachment of the same space.
+        for id in attachments.iter().rev() {
             let registration = match self.bridge.registration(*id).await {
                 Ok(registration) => registration,
                 Err(error) => {
@@ -78,7 +79,7 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                     continue;
                 }
             };
-            if !registration.is_live(self.bridge.clock.now()).await {
+            if !registration.is_live(self.bridge.clock.now()).await || !self.bridge.ready(*id).await.unwrap_or(false) {
                 continue;
             }
             match registration.is_pair().await {

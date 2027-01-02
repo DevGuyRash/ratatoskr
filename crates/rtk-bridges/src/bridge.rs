@@ -348,9 +348,13 @@ impl<T> Bridge<T> {
         }
         // Adoption is a resumable transition: a registration this bridge already persisted is
         // remembered if a crash lost that, and its readiness is finished by the pending pass.
-        if Registration::open(self.store.clone(), id).await.is_ok() {
-            retry(self.remember(id).await)?;
-            return Ok(None);
+        match Registration::open(self.store.clone(), id).await {
+            Ok(_) => {
+                retry(self.remember(id).await)?;
+                return Ok(None);
+            }
+            Err(Error(Outcome::NotFound)) => {}
+            Err(_) => return Err(Outcome::JournalUnavailable.into()),
         }
         let now = self.clock.now();
         let attacher = (held.attachment.attacher, held.device);
@@ -393,10 +397,16 @@ impl<T> Bridge<T> {
         }
         // One conversation is mirrored into one space at a time.
         for existing in self.attachments().await? {
-            if let Ok(registration) = Registration::open(self.store.clone(), existing).await
-                && registration.is_live(now).await
-            {
-                return refuse(Outcome::Overloaded);
+            let registration = retry(self.registration(existing).await)?;
+            if registration.config().space == space || retry(registration.is_pair().await)?
+                || retry(registration.ended(now).await)? {
+                continue;
+            }
+            retry(self.sync(&registration).await)?;
+            if !retry(registration.ended(now).await)? {
+                // A different group's reader still owns the conversation. Retry this
+                // announcement when it lets go, without advancing the scan.
+                return Err(Outcome::Overloaded.into());
             }
         }
         // Relay-sealed mail needs the attacher's certificate; it is checked against the

@@ -766,6 +766,12 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     assert!(attach::found_inside(&second).await.unwrap());
     assert_eq!(epoch().await, before);
     attach::publish(alice, &s.a, &second).await.unwrap();
+    let next = second.config().id;
+    until(&s.member.endpoint, || async {
+        s.bridge.adopt().await.unwrap().contains(&Adoption::Adopted(next)).then_some(())
+    }).await;
+    let replacement = s.bridge.registration(next).await.unwrap();
+    assert!(s.bridge.serving(&replacement).await);
     for (attachment, leaves) in [(&s.attacher, false), (&second, true)] {
         let id = attachment.config().id;
         attach::detach(alice, &s.a, attachment).await.unwrap();
