@@ -691,10 +691,10 @@ fn readable<T: Default>(found: Result<T>) -> T {
 pub(crate) struct Unknown;
 
 impl crate::BrokerClient {
-    /// [`Endpoint::attempt_proof`] as a custodian takes it. A server that replaced its key since it
-    /// signed the receipt is asked for the same one again: a custodian can't tell an old signature
-    /// from one that whoever holds the replaced key makes today (§7.6). The journal knows the
-    /// attempt and enters nothing twice.
+    /// [`Endpoint::attempt_proof`] as a custodian takes it. Where the space's server replaced its
+    /// key since it signed the receipt, or the space moved, the server is asked for the same one
+    /// again: a custodian can't tell an old signature from one that whoever holds the replaced key
+    /// makes today (§7.6). The journal knows the attempt and enters nothing twice.
     pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {
         let Some(mut proof) = self.endpoint.attempt_proof(request).await? else {
             return Ok(None);
@@ -703,8 +703,8 @@ impl crate::BrokerClient {
         let replaced = self
             .endpoint
             .run(move |ctx| {
-                let signer = crate::sequencer::kept_key(ctx, space, &committed)?;
-                Ok(crate::server_keys::newest(ctx.tx, signer)? != signer)
+                let present = crate::sequencer::key(ctx, space)?;
+                Ok(committed.verify(&present).is_err())
             })
             .await?;
         if replaced {

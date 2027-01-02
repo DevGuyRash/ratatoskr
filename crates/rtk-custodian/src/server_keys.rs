@@ -58,11 +58,10 @@ impl Custodian {
         if let Some((_, pins)) = listed().find(|(listed, _)| self.newest_key(*listed) == *key) {
             return Ok(Some(pins.clone()));
         }
-        let all = own.iter().chain(listed().map(|(_, pins)| pins));
+        let mut all = own.iter().chain(listed().map(|(_, pins)| pins));
         let watched = all
-            .filter(|pins| !pins.witnesses.is_member_operated())
-            .cloned()
-            .next();
+            .find(|pins| !pins.witnesses.is_member_operated())
+            .cloned();
         Ok(watched.or(own))
     }
 
