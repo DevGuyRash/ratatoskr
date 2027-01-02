@@ -844,6 +844,46 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     }
 }
 
+/// Taking back a renewal leaves the attachment it was to replace at work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_goes_on_when_its_replacement_ends_first() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let original = s.adopted().await;
+    s.bob_opts_in().await;
+    s.says(&s.bob, &s.b, "before").await;
+    assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
+    let alice = &s.alice.endpoint;
+    let second = another(&s, 40).await;
+    assert!(drive(&s, &second).await.unwrap());
+    attach::publish(alice, &s.a, &second).await.unwrap();
+    let next = second.config().id;
+    until(&s.member.endpoint, || async {
+        s.bridge
+            .adopt()
+            .await
+            .unwrap()
+            .contains(&Adoption::Adopted(next))
+            .then_some(())
+    })
+    .await;
+    attach::detach(alice, &s.a, &second).await.unwrap();
+    let ended = alice.announce_detached(s.space, next).await.unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    until(&s.member.endpoint, || async {
+        let held = s.member.endpoint.bridge_attachments(s.space).await.unwrap();
+        held.iter()
+            .all(|row| row.attachment.registration != next)
+            .then_some(())
+    })
+    .await;
+    s.bridge.adopt().await.unwrap();
+    assert!(s.bridge.serving(&original).await);
+    s.says(&s.bob, &s.b, "after").await;
+    assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
+    assert_eq!(s.texts(), ["before", "after"]);
+}
+
 /// What a bridge proposed for an attachment that ended is asked no more, though another attachment
 /// of the same bridge stands.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

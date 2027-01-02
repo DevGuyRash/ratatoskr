@@ -198,46 +198,110 @@ type RelayKey = crate::email::BoundEncryptionKey;
 type RelayKey = std::convert::Infallible;
 
 impl<T> Bridge<T> {
-    /// Switch the conversation at its sequenced announcement. An older registration
-    /// may already have crossed that point while this one waited for approval or a
-    /// declaration. Leave even an unresolved post to its original effect journal.
-    pub(crate) async fn begin_mirroring(&self, registration: &Registration) -> Result<()> {
-        use crate::store::get;
+    /// Reconstruct the active ranges even for registrations persisted before
+    /// mirror-begun. A later announcement owns new traffic only while standing.
+    pub(crate) async fn reconcile(
+        &self,
+        registration: &Registration,
+        making_ready: bool,
+    ) -> Result<bool> {
+        use crate::store::{delete, get};
         let (id, space) = (registration.config().id, registration.config().space);
-        let pair = registration.is_pair().await?;
+        if registration.is_pair().await? {
+            if making_ready {
+                self.store.put(key("bridge-ready", &id)?, true).await?;
+            }
+            return self.ready(id).await;
+        }
+        let mut active = Vec::new();
+        for other in self.attachments().await? {
+            if !self.ready(other).await? && (!making_ready || other != id) {
+                continue;
+            }
+            let held = self.registration(other).await?;
+            if held.config().space != space || held.ended(self.clock.now()).await? {
+                continue;
+            }
+            self.sync(&held).await?;
+            if held.ended(self.clock.now()).await? {
+                continue;
+            }
+            let start = match held.get::<Seq>("mirror-begun").await? {
+                Some(seq) => seq,
+                None => {
+                    self.endpoint
+                        .bridge_attachments(space)
+                        .await
+                        .map_err(read_error)?
+                        .into_iter()
+                        .find(|row| row.attachment.registration == other)
+                        .ok_or(Error(Outcome::PolicyInputStale))?
+                        .begun
+                }
+            };
+            active.push((start, other));
+        }
+        active.sort_by_key(|row| row.0);
+        let Some(&(begun, winner)) = active.last() else {
+            return Ok(false);
+        };
         self.store
             .transaction(move |tx| {
-                let ready = key("bridge-ready", &id)?;
-                if get::<bool>(tx, &ready)?.unwrap_or(false) {
-                    return Ok(());
-                }
-                if !pair {
-                    let begun: Seq =
-                        get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
-                    let current = key("mirror-current", &space)?;
-                    let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
-                    let mut after = begun;
-                    if let Some((start, old)) = previous {
-                        if start >= begun {
-                            // A later adoption finished first.
-                            put(tx, &key("mirror-cursor", &id)?, &begun)?;
-                            put(tx, &key("mirror-until", &id)?, &begun)?;
-                            return put(tx, &ready, &true);
+                let current = key("mirror-current", &space)?;
+                let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
+                let mut after = begun;
+                let mut since: Option<Timestamp> = None;
+                for (index, &(start, other)) in active.iter().enumerate() {
+                    put(tx, &key("mirror-begun", &other)?, &start)?;
+                    let cursor = key("mirror-cursor", &other)?;
+                    let position = get::<Seq>(tx, &cursor)?.unwrap_or(start).max(start);
+                    if other != winner {
+                        put(tx, &cursor, &position)?;
+                        if let Some((end, _)) = active.get(index + 1) {
+                            put(tx, &key("mirror-until", &other)?, end)?;
                         }
-                        let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
-                        after = after.max(cursor.unwrap_or(start));
-                        if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?
-                            .flatten()
-                            .filter(|f| !f.deletion)
-                        {
-                            after = after.max(post.message.seq);
-                        }
-                        put(tx, &key("mirror-until", &old)?, &begun)?;
                     }
-                    put(tx, &current, &(begun, id))?;
-                    put(tx, &key("mirror-cursor", &id)?, &after)?;
+                    if let Some(at) = get::<Timestamp>(tx, &key("adopted-at", &other)?)? {
+                        since = Some(since.map_or(at, |old| old.min(at)));
+                    }
                 }
-                put(tx, &ready, &true)
+                for other in active
+                    .iter()
+                    .map(|row| row.1)
+                    .chain(previous.map(|row| row.1))
+                {
+                    after = after
+                        .max(get::<Seq>(tx, &key("mirror-cursor", &other)?)?.unwrap_or(Seq(0)));
+                    if other != winner
+                        && let Some(post) =
+                            get::<Option<Flight>>(tx, &key("mirror-flight", &other)?)?
+                                .flatten()
+                                .filter(|f| !f.deletion)
+                    {
+                        after = after.max(post.message.seq);
+                    }
+                }
+                if let Some(at) = since {
+                    put(tx, &key("adopted-at", &winner)?, &at)?;
+                }
+                if previous != Some((begun, winner)) {
+                    note!(
+                        Change,
+                        Step::Bridge,
+                        "serving attachment changed",
+                        from = previous.is_some(),
+                        to = true,
+                        registration = winner,
+                        space
+                    );
+                }
+                delete(tx, &key("mirror-until", &winner)?)?;
+                put(tx, &current, &(begun, winner))?;
+                put(tx, &key("mirror-cursor", &winner)?, &after)?;
+                if making_ready && active.iter().any(|row| row.1 == id) {
+                    put(tx, &key("bridge-ready", &id)?, &true)?;
+                }
+                Ok(winner == id)
             })
             .await
     }
@@ -488,6 +552,7 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
+        self.reconcile(registration, false).await?;
         let pending = match self.recover_finished(registration, &mut report).await {
             Err(Error(Outcome::DurablyQueued)) => {
                 report.deferred = Some(Outcome::DurablyQueued);
