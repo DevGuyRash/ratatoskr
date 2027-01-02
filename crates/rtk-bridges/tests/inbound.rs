@@ -230,7 +230,7 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
     }
     let _serial = SERIAL.lock().await;
     let clock = world::OffsetClock::default();
-    let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
+    let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     let first=s.slack_delivery("file",serde_json::json!({"user":"human","channel":"channel","ts":"first","text":"keep this","files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]})).await;
     let second = s
@@ -249,6 +249,7 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
     assert_eq!(report.accepted, 0);
     assert_eq!(report.dropped, [Outcome::TargetMismatch]);
     assert_eq!(*source.committed.lock().unwrap(), [0, 1, 2]);
+    s.base.restart_bridge();
     s.pass_time(&clock, rtk_types::DurationMs::from_mins(6))
         .await;
     let report = s

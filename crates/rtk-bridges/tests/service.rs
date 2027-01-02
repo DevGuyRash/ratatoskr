@@ -886,6 +886,7 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
     s.bob_opts_in().await;
     s.says(&s.bob, &s.b, "before").await;
     assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
+    s.says(&s.bob, &s.b, "backlog").await;
     let alice = &s.alice.endpoint;
     let second = another(&s, 40).await;
     assert!(drive(&s, &second).await.unwrap());
@@ -900,6 +901,12 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
             .then_some(())
     })
     .await;
+    let replacement = s.bridge.registration(next).await.unwrap();
+    s.says(&s.carol, &s.c, "covered").await;
+    assert_eq!(
+        s.bridge.mirror_pass(&replacement).await.unwrap().withheld,
+        1
+    );
     attach::detach(alice, &s.a, &second).await.unwrap();
     let ended = alice.announce_detached(s.space, next).await.unwrap();
     s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
@@ -922,8 +929,10 @@ async fn an_attachment_goes_on_when_its_replacement_ends_first() {
             .unwrap()
     );
     s.says(&s.bob, &s.b, "after").await;
-    assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
-    assert_eq!(s.texts(), ["before", "after"]);
+    let report = s.bridge.mirror_pass(&original).await.unwrap();
+    assert_eq!(report.posted, 2);
+    assert_eq!(report.withheld, 0);
+    assert_eq!(s.texts().len(), 4);
 }
 
 /// What a bridge proposed for an attachment that ended is asked no more, though another attachment

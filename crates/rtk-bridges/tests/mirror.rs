@@ -1461,6 +1461,21 @@ async fn interrupted_adoption(boundary: &'static str) {
         !first.unwrap().contains(&Adoption::Adopted(s.id)),
         "{boundary}: not ready yet"
     );
+    if boundary == "bridge.ready.accepted" {
+        // A pre-upgrade adoption persisted the registration without a start.
+        let db =
+            rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
+        db.with_txn(|tx| {
+            let key = rtk_codec::to_vec(&("rtk-bridges", "mirror-begun", s.id)).unwrap();
+            assert_eq!(
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
     // Later passes finish it, once, wherever it stopped.
     let finished = std::sync::Mutex::new(Vec::new());
     sdk::eventually(&s.member.endpoint, || async {

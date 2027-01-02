@@ -95,6 +95,22 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
     .await
     .unwrap();
     assert_eq!(verdict(&s, ended).await, None);
+    sdk::eventually(&s.bob.endpoint, || async {
+        for row in s.bob.endpoint.history(s.space).await.unwrap() {
+            if let Ok(body) = s.bob.endpoint.body(row.message).await
+                && let rtk_proto::Payload::Text(text) = body.payload
+                && text.text.contains("administrator stopped use")
+                && body
+                    .mentions
+                    .iter()
+                    .any(|m| m.target == rtk_proto::MentionTarget::Principal(s.bob.principal))
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
     let next = s
         .slack_event("ev-3", "U-bob", "channel", "ts-3", "after unlink")
         .await;

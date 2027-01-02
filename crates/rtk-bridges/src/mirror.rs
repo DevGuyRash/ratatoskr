@@ -211,29 +211,37 @@ impl<T> Bridge<T> {
         &self,
         registration: &Registration,
         making_ready: bool,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<(Seq, Seq)>)> {
         use crate::store::{delete, get};
         let (id, space) = (registration.config().id, registration.config().space);
         if registration.is_pair().await? {
             if making_ready {
                 self.store.put(key("bridge-ready", &id)?, true).await?;
             }
-            return self.ready(id).await;
+            return Ok((self.ready(id).await?, Vec::new()));
         }
         let mut active = Vec::new();
+        let mut ranges = Vec::new();
         for other in self.attachments().await? {
             if !self.ready(other).await? && (!making_ready || other != id) {
                 continue;
             }
             let held = self.registration(other).await?;
-            if held.config().space != space || held.ended(self.clock.now()).await? {
+            if held.config().space != space {
+                continue;
+            }
+            let recorded = held.get::<Seq>("mirror-begun").await?;
+            if let Some(start) = recorded {
+                ranges.push((start, other));
+            }
+            if held.ended(self.clock.now()).await? {
                 continue;
             }
             self.sync(&held).await?;
             if held.ended(self.clock.now()).await? {
                 continue;
             }
-            let start = match held.get::<Seq>("mirror-begun").await? {
+            let start = match recorded {
                 Some(seq) => seq,
                 None => {
                     self.endpoint
@@ -246,46 +254,49 @@ impl<T> Bridge<T> {
                         .begun
                 }
             };
+            if recorded.is_none() {
+                ranges.push((start, other));
+            }
             active.push((start, other));
         }
         active.sort_by_key(|row| row.0);
         let Some(&(begun, winner)) = active.last() else {
-            return Ok(false);
+            return Ok((false, Vec::new()));
         };
         self.store
             .transaction(move |tx| {
                 let current = key("mirror-current", &space)?;
                 let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
-                let mut after = begun;
+                let mut covered = Vec::new();
                 let mut since: Option<Timestamp> = None;
                 for (index, &(start, other)) in active.iter().enumerate() {
                     put(tx, &key("mirror-begun", &other)?, &start)?;
                     let cursor = key("mirror-cursor", &other)?;
                     let position = get::<Seq>(tx, &cursor)?.unwrap_or(start).max(start);
-                    if other != winner {
-                        put(tx, &cursor, &position)?;
-                        if let Some((end, _)) = active.get(index + 1) {
-                            put(tx, &key("mirror-until", &other)?, end)?;
-                        }
+                    put(tx, &cursor, &position)?;
+                    if let Some((end, _)) = active.get(index + 1) {
+                        put(tx, &key("mirror-until", &other)?, end)?;
                     }
                     if let Some(at) = get::<Timestamp>(tx, &key("adopted-at", &other)?)? {
                         since = Some(since.map_or(at, |old| old.min(at)));
                     }
                 }
-                for other in active
-                    .iter()
-                    .map(|row| row.1)
-                    .chain(previous.map(|row| row.1))
-                {
-                    after = after
-                        .max(get::<Seq>(tx, &key("mirror-cursor", &other)?)?.unwrap_or(Seq(0)));
-                    if other != winner
-                        && let Some(post) =
-                            get::<Option<Flight>>(tx, &key("mirror-flight", &other)?)?
-                                .flatten()
-                                .filter(|f| !f.deletion)
+                // A newer attachment may have passed its own start while this
+                // one still owes posts before that start. Skip only the interval
+                // actually covered, never the gap between the two cursors.
+                for (start, other) in ranges {
+                    if other == id {
+                        continue;
+                    }
+                    let mut end = get::<Seq>(tx, &key("mirror-cursor", &other)?)?.unwrap_or(start);
+                    if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &other)?)?
+                        .flatten()
+                        .filter(|f| !f.deletion)
                     {
-                        after = after.max(post.message.seq);
+                        end = end.max(post.message.seq);
+                    }
+                    if end > start {
+                        covered.push((start, end));
                     }
                 }
                 if let Some(at) = since {
@@ -304,11 +315,11 @@ impl<T> Bridge<T> {
                 }
                 delete(tx, &key("mirror-until", &winner)?)?;
                 put(tx, &current, &(begun, winner))?;
-                put(tx, &key("mirror-cursor", &winner)?, &after)?;
+
                 if making_ready && active.iter().any(|row| row.1 == id) {
                     put(tx, &key("bridge-ready", &id)?, &true)?;
                 }
-                Ok(winner == id)
+                Ok((winner == id, covered))
             })
             .await
     }
@@ -544,6 +555,8 @@ impl<T: PlatformTransport> Bridge<T> {
             } else {
                 // Its watch already holds the carrier request. A recorded platform
                 // ID still permits deletion, but posting can never resume.
+                self.set_cursor(registration.config().id, flight.message.seq)
+                    .await?;
                 self.set_flight(registration.config().id, None).await?;
             }
         }
@@ -559,7 +572,7 @@ impl<T: PlatformTransport> Bridge<T> {
         if !self.ready(id).await? {
             return Ok(report);
         }
-        self.reconcile(registration, false).await?;
+        let (_, covered) = self.reconcile(registration, false).await?;
         let pending = match self.recover_finished(registration, &mut report).await {
             Err(Error(Outcome::DurablyQueued)) => {
                 report.deferred = Some(Outcome::DurablyQueued);
@@ -644,6 +657,13 @@ impl<T: PlatformTransport> Bridge<T> {
             return Ok(report);
         }
         for row in rows {
+            if covered
+                .iter()
+                .any(|(start, end)| row.message.seq > *start && row.message.seq <= *end)
+            {
+                self.set_cursor(id, row.message.seq).await?;
+                continue;
+            }
             let thread = if row.thread == info.main_thread {
                 None
             } else {

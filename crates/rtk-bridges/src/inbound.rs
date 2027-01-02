@@ -759,9 +759,8 @@ impl<T> Bridge<T> {
             .await
     }
 
-    /// Pull from `source` and seal what it yields. A fault in one event never stops the pass:
-    /// a definite refusal drops that event, and only a transient fault (the broker, a custodian
-    /// connection) ends the pass early, leaving the source position before the event that met it.
+    /// A blocked download and its conversation wait durably. Other transient
+    /// failures leave the source position before the affected event.
     pub async fn inbound_pass<S: InboundSource, F: AttachmentSource, B: BlobTransport>(
         &self,
         registration: &Registration,
