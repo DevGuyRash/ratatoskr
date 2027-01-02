@@ -1588,7 +1588,15 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
             .unwrap()
     };
     let off = |machine: &Installation, name: &str, args: &[&str], path: &Path| {
-        let reply = machine.rtk(Some(name), args);
+        // Ask from an unbound directory. A workspace bound to an identity
+        // that cannot be read refuses locally before contacting the daemon.
+        let work = rtk_testkit::private_tempdir().unwrap();
+        let output = machine
+            .command(Some(name), args)
+            .current_dir(work.path())
+            .output()
+            .unwrap();
+        let reply = serde_json::from_slice::<Value>(&output.stdout).unwrap()["reply"].take();
         assert_eq!(reply["outcome"], "target-unavailable", "{reply}");
         let reason = text(&reply, "reason");
         assert!(reason.contains(path.to_str().unwrap()), "{reason}");
@@ -1630,6 +1638,7 @@ fn an_agent_keeps_its_name_whatever_happens_to_its_directory() {
     machine.stop_daemon();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     machine.run_daemon();
+    assert_eq!(machine.refused(Some("kim"), &["up"]), "policy-denied");
     off(&machine, "kim", &["up"], &home);
     off(&machine, "kim", &["inbox"], &home);
     off(&machine, "new", &["up"], &home);
