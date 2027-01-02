@@ -600,13 +600,6 @@ impl SpacePolicy {
             })
     }
 
-    /// The rights `principal` holds at `now` (§12.1, §12.2): its member rights (the template's,
-    /// or its sequenced authority snapshot's) and those of the named roles it holds while they
-    /// are live, without those a mandatory restriction denies it outright. A revoked member
-    /// holds none. A right a restriction denies in part is still listed: whether it can be used
-    /// is for [`exercises`](Self::exercises) and the evaluator, which see what it is used for.
-    /// A guest holds what its link leaves it and nothing a role adds (§13.5); what it may send is
-    /// for [`posts`](Self::posts).
     /// The most approvals that an action can ask for: everybody the space can name.
     pub(crate) fn most_approvals(&self) -> usize {
         self.rights.len().max(1)
@@ -622,6 +615,13 @@ impl SpacePolicy {
                 .is_some_and(|plan| plan.participants.contains(&person))
     }
 
+    /// The rights `principal` holds at `now` (§12.1, §12.2): its member rights (the template's,
+    /// or its sequenced authority snapshot's) and those of the named roles it holds while they
+    /// are live, without those a mandatory restriction denies it outright. A revoked member
+    /// holds none. A right a restriction denies in part is still listed: whether it can be used
+    /// is for [`exercises`](Self::exercises) and the evaluator, which see what it is used for.
+    /// A guest holds what its link leaves it and nothing a role adds (§13.5); what it may send is
+    /// for [`posts`](Self::posts).
     pub(crate) fn rights_at(&self, principal: PrincipalId, now: Timestamp) -> BTreeSet<Right> {
         let rules = self.rules(principal);
         let rules = rules.as_deref();

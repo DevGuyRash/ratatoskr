@@ -1591,6 +1591,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
         receipt.statement.decision,
         rtk_env::Clock::now(&rtk_env::SystemClock),
         writer.verifying_key(),
+        Default::default(),
     );
     check_installation_conflict(&mut a, space, proof, &writer).await;
 }

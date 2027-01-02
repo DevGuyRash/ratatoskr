@@ -2838,9 +2838,18 @@ impl AppointmentFixture {
                 grants: signed.grants.clone(),
                 proposal,
                 policy: policy.clone(),
-                installed: Signed::sign(Installed(decision.clone(), now, to.verifying_key()), to)
-                    .unwrap(),
+                installed: Signed::sign(
+                    Installed(
+                        decision.clone(),
+                        now,
+                        to.verifying_key(),
+                        Default::default(),
+                    ),
+                    to,
+                )
+                .unwrap(),
                 decision: Appointment {
+                    changes: Default::default(),
                     votes: voters.iter().map(vote).collect(),
                     statement: decision,
                     continuity: None,

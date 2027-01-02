@@ -922,6 +922,7 @@ fn succession_after_burn(
         anchor,
     };
     let policy = SuccessionPolicy {
+        released_by: Default::default(),
         space: space(),
         generation: Generation(1),
         eligible_brokers: [statement.new_broker].into(),

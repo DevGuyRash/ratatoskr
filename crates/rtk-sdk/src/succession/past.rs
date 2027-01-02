@@ -68,32 +68,57 @@ pub(crate) fn changed(tx: &Tx<'_>, old: &SpaceRecord, new: &SpaceRecord) -> Resu
     Ok(())
 }
 
-/// The server's rules changed at `seq`.
+/// The server's rules that the log of `space` showed last. What this device published since is not
+/// in it yet.
+pub(crate) fn server_shown(tx: &Tx<'_>, space: SpaceId) -> Result<Option<rtk_broker::SpacePolicy>> {
+    match tx.get(PUBLISHING, space.as_bytes())? {
+        Some(shown) => Ok(Some(shown)),
+        None => tx.get(crate::join::BROKER_POLICY, space.as_bytes()),
+    }
+}
+
+/// The log shows `new` as the server's rules from `seq` on.
 pub(crate) fn server_changed(
     tx: &Tx<'_>,
     space: SpaceId,
-    old: Option<&rtk_broker::SpacePolicy>,
     new: &rtk_broker::SpacePolicy,
     seq: Seq,
 ) -> Result<()> {
-    let published = tx.get::<rtk_broker::SpacePolicy>(PUBLISHING, space.as_bytes())?;
-    tx.delete(PUBLISHING, space.as_bytes())?;
-    let Some(old) = published.as_ref().or(old) else {
+    let shown = server_shown(tx, space)?;
+    let ahead = tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+        .is_some_and(|held| held.generation > new.generation);
+    if ahead {
+        // A later publication of this device is on its way still.
+        tx.put(PUBLISHING, space.as_bytes(), new)?;
+    } else {
+        tx.delete(PUBLISHING, space.as_bytes())?;
+        tx.put(crate::join::BROKER_POLICY, space.as_bytes(), new)?;
+    }
+    let Some(old) = shown else {
         return Ok(());
     };
-    if old == new || (old.succession.is_none() && new.succession.is_none()) {
+    if old == *new || (old.succession.is_none() && new.succession.is_none()) {
         return Ok(());
     }
-    tx.put(SERVER, &seq_key(space, Seq(seq.0.saturating_sub(1))), old)?;
+    tx.put(SERVER, &seq_key(space, Seq(seq.0.saturating_sub(1))), &old)?;
     bound::<rtk_broker::SpacePolicy>(tx, SERVER, space)
 }
 
-/// This device published new rules for the server. Where they stand in the log comes later.
-pub(crate) fn publishing(tx: &Tx<'_>, space: SpaceId, old: &rtk_broker::SpacePolicy) -> Result<()> {
-    if tx.exists(PUBLISHING, space.as_bytes())? {
-        return Ok(());
+/// The server took new rules from this device. Where they stand in the log comes later, or came
+/// already.
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, new: &rtk_broker::SpacePolicy) -> Result<()> {
+    let held: Option<rtk_broker::SpacePolicy> =
+        tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+    if let Some(held) = held {
+        if held.generation >= new.generation {
+            return Ok(());
+        }
+        if !tx.exists(PUBLISHING, space.as_bytes())? {
+            tx.put(PUBLISHING, space.as_bytes(), &held)?;
+        }
     }
-    tx.put(PUBLISHING, space.as_bytes(), old)
+    tx.put(crate::join::BROKER_POLICY, space.as_bytes(), new)
 }
 
 fn bound<T: Serialize + serde::de::DeserializeOwned>(
@@ -175,10 +200,7 @@ pub(crate) fn server_at(
     let held = tx.scan_after(SERVER, space.as_bytes(), from(space, seq).as_deref(), 1)?;
     Ok(match held.into_iter().next() {
         Some((_, policy)) => Some(policy),
-        None => match tx.get(PUBLISHING, space.as_bytes())? {
-            Some(policy) => Some(policy),
-            None => tx.get(crate::join::BROKER_POLICY, space.as_bytes())?,
-        },
+        None => server_shown(tx, space)?,
     })
 }
 
@@ -385,9 +407,9 @@ impl Settings {
     /// than the group names, or more approvals than it has members, could never answer.
     pub(super) fn with_late(&self, late: &Self, policy: &SpacePolicy, group: &GroupPolicy) -> Self {
         let mut both = self.stricter(late);
-        if both.witnesses > group.witness_keys.len() as u64 {
-            both.witnesses = self.witnesses;
-        }
+        both.witnesses = both
+            .witnesses
+            .min((group.witness_keys.len() as u64).max(self.witnesses));
         both.approvals = both
             .approvals
             .min(policy.most_approvals().max(self.approvals));

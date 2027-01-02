@@ -240,6 +240,7 @@ async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote.clone()],
+        changes: Default::default(),
     };
     let second = moving.start(&world, Some(decision.clone())).await;
     let installed = second.installed(space).await.unwrap();

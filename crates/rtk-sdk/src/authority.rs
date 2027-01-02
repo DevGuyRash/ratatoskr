@@ -1124,14 +1124,7 @@ impl Endpoint {
                 .request(&change, std::time::Duration::from_secs(10))
                 .await?;
             self.run_changed(move |ctx| {
-                if let Some(old) = ctx
-                    .tx
-                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
-                {
-                    crate::succession::past::publishing(ctx.tx, space, &old)?;
-                }
-                ctx.tx
-                    .put("native-broker-policy", space.as_bytes(), &change.policy)
+                crate::succession::past::published(ctx.tx, space, &change.policy)
             })
             .await?;
         }

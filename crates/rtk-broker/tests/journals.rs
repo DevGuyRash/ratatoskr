@@ -4757,6 +4757,7 @@ fn one_request_can_prove_its_attempts_across_signed_work_pages() {
         appointment: [1; 32],
         head: rtk_proto::JournalHead::genesis(Scope::Space(SpaceId::from_bytes(random16()))),
         attempts,
+        changes: Default::default(),
     };
     let pages = work.pages();
     assert_eq!(pages.len(), 3);

@@ -449,6 +449,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
         external_signature: rtk_identity::AttestationSignature::Sshsig("external".into()),
         openpgp_certificate: None,
         external_key_expiry: None,
+        status: None,
     })
     .unwrap();
     proposal(
