@@ -526,6 +526,8 @@ pub struct RegisterValue {
     pub seq: Seq,
     /// Its value.
     pub value: Vec<u8>,
+    /// A conditional write in this chain compared against a header alone.
+    pub unseen_base: bool,
 }
 
 pub use rtk_wake::MentionResult;
@@ -612,6 +614,8 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 // The space-scoped digest allows matching a later name without listing old names.
 pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
 const INHERITED: &str = "register-inherited";
+pub(crate) const STATE_HEADER: &str = "register-header-only";
+const UNSEEN: &str = "register-unseen-base";
 const INHERITED_ENDS: &str = "register-inherited-ends";
 pub(crate) type RegisterEnds = std::collections::BTreeMap<Seq, Timestamp>;
 
@@ -622,7 +626,7 @@ fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
 pub(crate) fn register_snapshot(
     ctx: &Ctx<'_>,
     space: SpaceId,
-) -> Result<(RegisterSnapshot, RegisterEnds)> {
+) -> Result<(RegisterSnapshot, RegisterEnds, BTreeSet<Seq>)> {
     let tx = ctx.tx;
     let mut snapshot = inherited(tx, space)?;
     let mut ends: RegisterEnds = tx
@@ -660,7 +664,13 @@ pub(crate) fn register_snapshot(
             }
         }
     }
-    Ok((snapshot, ends))
+    let mut unseen = BTreeSet::new();
+    for &seq in snapshot.values().flatten() {
+        if tx.exists(UNSEEN, &seq_key(space, seq))? {
+            unseen.insert(seq);
+        }
+    }
+    Ok((snapshot, ends, unseen))
 }
 
 pub(crate) fn inherit_registers(
@@ -669,6 +679,7 @@ pub(crate) fn inherit_registers(
     commit: Seq,
     mut snapshot: RegisterSnapshot,
     mut ends: RegisterEnds,
+    unseen: &BTreeSet<Seq>,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for versions in snapshot.values() {
@@ -678,13 +689,19 @@ pub(crate) fn inherit_registers(
             }
         }
     }
+    if !unseen.is_subset(&seen) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     // On readmission keep the values we already hold. Never turn a locally
     // erased version back into a readable write.
     for name in register_names(tx, space)? {
         let key = register_key(space, &name);
         if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
             for (seq, _, _) in register_log(tx, &key)?.writes {
-                versions.remove(&seq);
+                if versions.remove(&seq) && !unseen.contains(&seq) {
+                    // A holder with a checked chain confirms this very version.
+                    tx.delete(UNSEEN, &seq_key(space, seq))?;
+                }
                 ends.remove(&seq);
             }
         }
@@ -692,6 +709,14 @@ pub(crate) fn inherit_registers(
     snapshot.retain(|_, versions| !versions.is_empty());
     if !ends.keys().all(|seq| seen.contains(seq)) {
         return Err(Outcome::HeaderMismatch.into());
+    }
+    for &seq in snapshot.values().flatten() {
+        let key = seq_key(space, seq);
+        if unseen.contains(&seq) {
+            tx.put(UNSEEN, &key, &())?;
+        } else {
+            tx.delete(UNSEEN, &key)?;
+        }
     }
     tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
     tx.put(INHERITED, space.as_bytes(), &snapshot)
@@ -709,6 +734,38 @@ pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<
         tx.put(INHERITED, space.as_bytes(), &snapshot)?;
     }
     Ok(())
+}
+
+// This comparison can establish only a possibility. The name and the old
+// condition were sealed. Use sequencing time here even during late catch-up.
+fn possible_base(ctx: &Ctx<'_>, record: &SpaceRecord, seq: Seq, at: Timestamp) -> Result<bool> {
+    let key = seq_key(record.space, seq);
+    if !ctx.tx.exists(STATE_HEADER, &key)? {
+        return Ok(false);
+    }
+    let Some(held) = receive::message(ctx.tx, record.space, seq)? else {
+        return Ok(false);
+    };
+    if crate::facts::burn_notice(ctx.tx, record.space, seq)?.is_some() {
+        // The burn feed may already have passed the ordered receiver.
+        let proof = ctx
+            .tx
+            .get::<Signed<rtk_proto::Tombstone>>("burn-tombstone", &key)?;
+        if proof.is_none_or(|p| p.statement.time <= at) {
+            return Ok(false);
+        }
+    }
+    let header = &held.header.statement;
+    let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
+    let class = crate::dispatch::effective_burn(ctx, record, held.reference(), header)?;
+    Ok(rtk_retention::policy::next_deadline(
+        &envelope,
+        &class,
+        held.annotation.statement.delivered_at,
+        None,
+        None,
+    )?
+    .is_none_or(|end| end > at))
 }
 
 fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
@@ -847,6 +904,7 @@ fn register_through(
                 return Ok(Ok(Some(RegisterValue {
                     seq: current.seq,
                     value: current.value,
+                    unseen_base: ctx.tx.exists(UNSEEN, &seq_key(space, current.seq))?,
                 })));
             }
             // A preview evaluates expiry without changing the stored log.
@@ -1616,7 +1674,19 @@ pub(crate) fn apply_sequenced(
                 register.burn(prior.seq)?;
                 log = register_log(ctx.tx, &key)?;
             }
-            if let Some(seq) = inherited_head(ctx, record.space, &key)?
+            let mut head = inherited_head(ctx, record.space, &key)?
+                .max(register.current().map(|current| current.seq));
+            let mut unseen = false;
+            if let Some(base) = write.if_seq {
+                if base < message.seq && Some(base) > head && possible_base(ctx, record, base, at)?
+                {
+                    head = Some(base);
+                    unseen = true;
+                } else if Some(base) == head {
+                    unseen = ctx.tx.exists(UNSEEN, &seq_key(record.space, base))?;
+                }
+            }
+            if let Some(seq) = head
                 && register.current().is_none_or(|current| seq > current.seq)
             {
                 // A comparison base only. Never persist or expose a synthetic value.
@@ -1640,6 +1710,17 @@ pub(crate) fn apply_sequenced(
             );
             if let Err(error) = result {
                 return Ok(own.then(|| error.outcome()));
+            }
+            if unseen {
+                ctx.tx
+                    .put(UNSEEN, &seq_key(record.space, message.seq), &())?;
+                rtk_env::log::note!(
+                    Change,
+                    rtk_env::log::Step::Message,
+                    "conditional register write rests on an unseen base",
+                    space = record.space,
+                    seq = message.seq
+                );
             }
             log.writes.push((message.seq, write.clone(), false));
             let mode: rtk_delivery::RegisterHistory = ctx
@@ -3017,6 +3098,22 @@ impl Endpoint {
         after: Option<Seq>,
         limit: usize,
     ) -> Result<Vec<MessageRef>> {
+        Ok(self
+            .register_versions(space, register, after, limit)
+            .await?
+            .into_iter()
+            .map(|(reference, _)| reference)
+            .collect())
+    }
+
+    /// History references paired with whether each write rests on an unseen base.
+    pub async fn register_versions(
+        &self,
+        space: SpaceId,
+        register: String,
+        after: Option<Seq>,
+        limit: usize,
+    ) -> Result<Vec<(MessageRef, bool)>> {
         if !is_register_name(&register) || !(1..=257).contains(&limit) {
             return Err(Outcome::Malformed.into());
         }
@@ -3052,7 +3149,7 @@ impl Endpoint {
                         return Ok(refs);
                     }
                     if let Some(held) = receive::message(ctx.tx, space, seq)? {
-                        refs.push(held.reference());
+                        refs.push((held.reference(), ctx.tx.exists(UNSEEN, &key)?));
                         if refs.len() == limit {
                             return Ok(refs);
                         }

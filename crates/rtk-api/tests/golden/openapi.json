@@ -38244,6 +38244,10 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "unseen_base": {
+            "description": "This version depends on a comparison against an unseen register value.",
+            "type": "boolean"
+          },
           "value": {
             "$ref": "#/components/schemas/ValueView"
           }

@@ -2295,7 +2295,7 @@ async fn current_value(
         .visible_message(reference)
         .await
         .map_err(domain)?;
-    state_value(&input.register, &message)?
+    state_value(&input.register, &message, current.unseen_base)?
         .ok_or_else(|| Error::refused(Outcome::NotVisible, "register value"))
 }
 
@@ -2308,7 +2308,7 @@ async fn state_values(
     loop {
         let references = endpoint
             .endpoint()
-            .register_history_refs(
+            .register_versions(
                 input.space,
                 input.register.clone(),
                 after,
@@ -2319,7 +2319,7 @@ async fn state_values(
         if references.is_empty() {
             break;
         }
-        for reference in references {
+        for (reference, unseen_base) in references {
             after = Some(reference.seq);
             let message = match endpoint.endpoint().visible_message(reference).await {
                 Ok(message) => message,
@@ -2333,7 +2333,7 @@ async fn state_values(
                 }
                 Err(error) => return Err(domain(error)),
             };
-            if let Some(value) = state_value(&input.register, &message)? {
+            if let Some(value) = state_value(&input.register, &message, unseen_base)? {
                 values.push(value);
                 if values.len() > input.limit as usize {
                     return Ok(values);
@@ -2348,6 +2348,7 @@ async fn state_values(
 fn state_value(
     register: &str,
     message: &VisibleMessage,
+    unseen_base: bool,
 ) -> Result<Option<rtk_api::dto::StateValue>> {
     let Payload::State(write) = &message.payload else {
         return Ok(None);
@@ -2356,6 +2357,7 @@ fn state_value(
         return Ok(None);
     }
     Ok(Some(rtk_api::dto::StateValue {
+        unseen_base,
         space: message.message.space,
         register: write.register.clone(),
         seq: message.message.seq,

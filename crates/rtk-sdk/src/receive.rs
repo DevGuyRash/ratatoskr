@@ -2455,6 +2455,15 @@ fn header_only(
             roles: None,
         },
     )?;
+    if addressed && header.statement.kind == rtk_types::Kind::State {
+        // Keep this distinction even after erasure. A rejected or previously
+        // opened write must never become an unknown comparison base.
+        ctx.tx.put(
+            crate::ops::STATE_HEADER,
+            &seq_key(message.space, message.seq),
+            &(),
+        )?;
+    }
     if header.statement.kind == rtk_types::Kind::Request {
         if !space::roster(ctx, record.space)?
             .iter()
