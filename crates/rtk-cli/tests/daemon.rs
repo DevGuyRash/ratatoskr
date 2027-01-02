@@ -462,10 +462,23 @@ async fn binary_backs_up_restores_and_reads_history() {
     };
     std::fs::write(path("phrase"), "lantern orbit canyon velvet harbor").unwrap();
     std::fs::write(path("wrong"), [84; 32]).unwrap();
-    // Nobody wrote this installation's recovery code down, so it opens no backup.
-    let (code, unwritten) = rtk(&["backup", "create", "--output-dir", &path("none")]).await;
-    assert_ne!(code, Some(0));
-    assert_eq!(unwritten["reply"]["outcome"], "capability-absent");
+    // Nobody wrote this installation's recovery code down, so it opens no backup, and a passphrase
+    // alone is not enough. The refusal says how to get a code for backups.
+    let none = path("none");
+    let phrase = path("phrase");
+    let bare = ["backup", "create", "--output-dir", &none];
+    let with_phrase = [&bare[..], &["--passphrase-file", &phrase]].concat();
+    let mut principal = None;
+    for args in [&bare[..], &with_phrase] {
+        let (code, unwritten) = rtk(args).await;
+        assert_ne!(code, Some(0));
+        assert_eq!(unwritten["reply"]["outcome"], "capability-absent");
+        let reason = unwritten["reply"]["reason"].as_str().unwrap();
+        principal = rtkd_core::recovery::backup_code_offered(reason);
+        assert!(principal.is_some(), "{unwritten}");
+    }
+    let paper = rtkd_core::recovery::NewBackupCode::make(principal.unwrap());
+    let key = paper.recovery_key().unwrap();
     // The message is in the backup once the daemon's own broker sequenced it.
     let file = tokio::time::timeout(Duration::from_secs(60), async {
         for attempt in 0.. {
@@ -473,6 +486,8 @@ async fn binary_backs_up_restores_and_reads_history() {
             let (code, made) = rtk(&[
                 "backup",
                 "create",
+                "--recovery-key",
+                &key,
                 "--passphrase-file",
                 &path("phrase"),
                 "--with-history",
@@ -484,7 +499,8 @@ async fn binary_backs_up_restores_and_reads_history() {
             assert_eq!(made["schema"], "cli.json.backup.create/2");
             assert!(
                 made.to_string()
-                    .contains("Only the passphrase opens this backup")
+                    .contains(&format!("Your backup code named {}", paper.name().unwrap())),
+                "{made}"
             );
             let mut entries = std::fs::read_dir(&directory).unwrap();
             let file = entries.next().unwrap().unwrap().path();
@@ -526,6 +542,17 @@ async fn binary_backs_up_restores_and_reads_history() {
     .await;
     assert_ne!(code, Some(0));
     assert_eq!(refused["reply"]["outcome"], "decrypt-failed");
+
+    // §4.4: a device that was set up without the machine's security chip goes on saying so.
+    let (_, status) = rtk(&["daemon", "status"]).await;
+    assert!(
+        status["reply"]["result"]["chip_unused"].is_null(),
+        "{status}"
+    );
+    let why = "this systemd is older than 256";
+    std::fs::write(daemon.state.path().join("endpoint/chip-unused"), why).unwrap();
+    let (_, status) = rtk(&["daemon", "status"]).await;
+    assert_eq!(status["reply"]["result"]["chip_unused"], why, "{status}");
     daemon.stop();
 }
 

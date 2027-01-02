@@ -53,13 +53,15 @@ impl RecoveryRoleUse {
     }
 
     /// Recheck both directions of the grant and the role signature. The grant's own
-    /// authorization cannot be inferred from a signature over a new action.
+    /// authorization cannot be inferred from a signature over a new action. `enrolled` is the set of
+    /// the credential, and `root` checks the authority's word on a later one.
     pub fn verify(
         &self,
         principal: PrincipalId,
         action: &RecoveryAction,
         at: Timestamp,
-        set: &ControllerSet,
+        enrolled: &ControllerSet,
+        root: Option<&crate::OrgRoot>,
     ) -> Result<ExternalRoleBinding, IdentityError> {
         let m = &self.mandate;
         let signed = &m.authorization;
@@ -76,6 +78,7 @@ impl RecoveryRoleUse {
             return Err(IdentityError::PolicyDenied);
         }
         let evidence = &m.evidence;
+        let set = Self::granted_by(signed, evidence, enrolled, root)?;
         let binding = Self::grant(signed, evidence, set)?;
         if !crate::controller::verify_material_signature(
             key,
@@ -88,6 +91,42 @@ impl RecoveryRoleUse {
             return Err(IdentityError::SignatureInvalid);
         }
         Ok(binding)
+    }
+
+    /// The controller set that every later use of the recovery role in `signed` is checked against.
+    fn granted_by<'a>(
+        signed: &SignedControllerStatement,
+        evidence: &'a BindingEvidence,
+        enrolled: &'a ControllerSet,
+        root: Option<&crate::OrgRoot>,
+    ) -> Result<&'a ControllerSet, IdentityError> {
+        let Some(status) = &evidence.status else {
+            return Ok(enrolled);
+        };
+        let status = crate::ControllerStatus::verify(
+            status,
+            signed.statement.principal,
+            root.ok_or(IdentityError::PolicyInputStale)?,
+            signed.statement.signed_at.max(status.statement.at),
+        )?;
+        Ok(&status.set)
+    }
+
+    /// A recovery role counts only if the set in force where the journal holds it is the one that
+    /// its uses will be checked against. Otherwise it would be shown and refused when it is needed.
+    pub fn require_usable(
+        signed: &SignedControllerStatement,
+        evidence: &BindingEvidence,
+        in_force: &ControllerSet,
+        enrolled: &ControllerSet,
+        root: Option<&crate::OrgRoot>,
+    ) -> Result<(), IdentityError> {
+        let recovers = matches!(&signed.statement.body, ControllerStatementBody::RoleBinding(role)
+            if role.role == BindingRole::RecoverySigner);
+        if recovers && Self::granted_by(signed, evidence, enrolled, root)? != in_force {
+            return Err(IdentityError::PolicyInputStale);
+        }
+        Ok(())
     }
 
     /// Only the exact signed use that the issuer accepted survives loss of a live grant.
@@ -222,9 +261,10 @@ impl RecoveryRoleUse {
         principal: PrincipalId,
         action: &RecoveryAction,
         at: Timestamp,
-        set: &ControllerSet,
+        enrolled: &ControllerSet,
+        root: Option<&crate::OrgRoot>,
     ) -> Result<rtk_proto::CredentialRole, IdentityError> {
-        let binding = self.verify(principal, action, at, set)?;
+        let binding = self.verify(principal, action, at, enrolled, root)?;
         Self::credential_role(&binding)
     }
 
@@ -287,7 +327,9 @@ impl RecoveryRoleUse {
         let Some(initial) = set.enrolled_controllers.as_ref() else {
             return false;
         };
-        let Ok(binding) = self.verify(set.principal(), &self.mandate.action, at, initial) else {
+        let root = set.history_root();
+        let Ok(binding) = self.verify(set.principal(), &self.mandate.action, at, initial, root)
+        else {
             return false;
         };
         let Ok(id) = binding.binding_id() else {
@@ -301,6 +343,27 @@ impl RecoveryRoleUse {
         let certified =
             Self::credential_role(&binding).is_ok_and(|role| set.certified_roles.contains(&role));
         let prefix: Vec<_> = prefix.collect();
+        let cx = crate::IdentityContext::for_history(set, initial, root, at);
+        // Whoever controls the identity where the revocation stands, whatever set granted the role.
+        let revoked = |proof, revocation, entry: &JournaledIdentity| {
+            let point = entry.point();
+            crate::journal::controllers_at(&prefix, &cx, at, point).is_some_and(|controllers| {
+                binding
+                    .authorizes(
+                        proof,
+                        revocation,
+                        &controllers,
+                        &[],
+                        set,
+                        point,
+                        at,
+                        at,
+                        defaults::KT_MAX_STALENESS,
+                        None,
+                    )
+                    .is_ok()
+            })
+        };
         for entry in &prefix {
             match &entry.event {
                 IdentityEvent::Record(IdentityRecord::BindingEvidence {
@@ -319,21 +382,7 @@ impl RecoveryRoleUse {
                     grant_position.get_or_insert(entry.position);
                 }
                 IdentityEvent::Record(IdentityRecord::BindingRevocation { proof, revocation })
-                    if revocation.binding == id
-                        && binding
-                            .authorizes(
-                                proof,
-                                revocation,
-                                initial,
-                                &[],
-                                set,
-                                entry.point(),
-                                at,
-                                at,
-                                defaults::KT_MAX_STALENESS,
-                                None,
-                            )
-                            .is_ok() =>
+                    if revocation.binding == id && revoked(proof, revocation, entry) =>
                 {
                     return false;
                 }
@@ -344,14 +393,7 @@ impl RecoveryRoleUse {
             || self
                 .receipt()
                 .is_ok_and(|digest| set.recovery_receipts.contains(&digest))
-            || grant_position.is_some_and(|position| {
-                let cx = crate::IdentityContext::for_history(
-                    set,
-                    initial,
-                    set.history_root.as_ref(),
-                    at,
-                );
-                crate::journal::grant_applied(&prefix, &cx, at, position)
-            })
+            || grant_position
+                .is_some_and(|position| crate::journal::grant_applied(&prefix, &cx, at, position))
     }
 }

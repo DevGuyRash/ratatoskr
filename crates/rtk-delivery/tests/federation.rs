@@ -48,6 +48,7 @@ fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
             k: 2,
         },
         devices,
+        released_by: BTreeSet::new(),
     };
     (statement, votes, policy)
 }

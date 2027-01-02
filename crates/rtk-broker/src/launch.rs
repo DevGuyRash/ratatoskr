@@ -1525,18 +1525,26 @@ where
             Ok(Opened::Offer(Box::new(offer), None))
         }
         Job::Inspect(space, submitted, selection) => {
-            if let Some(kept) = crate::succession::lost::kept(config, &keys.verifying_key(), space)?
-            {
+            if let Some(kept) = crate::succession::lost::kept(config, &keys, space)? {
                 let path = config
                     .signing_directory()
                     .join(format!("members-{space}.rce"));
-                let prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+                let mut prior = fresh::accepted(&path, &keys, space)?;
+                if let Some(saved) = &prior
+                    && crate::succession::was_retired(&journals.primary, &saved.plan.statement)
+                        .await?
+                {
+                    prior = None;
+                }
                 let Some(assembly) = submitted else {
                     let destination = prior.map(|accepted| accepted.plan.destination);
                     return Ok(Opened::Offer(Box::new(kept.offer), destination));
                 };
                 let now = SystemClock.now();
                 let (plan, devices) = crate::succession::lost::verify(&kept, &assembly)?;
+                if crate::succession::was_retired(&journals.primary, &plan.statement).await? {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
                 if !assembly.agreements.is_empty() {
                     let repeated = match &prior {
                         Some(prior) if prior.plan != plan => {
@@ -1560,7 +1568,7 @@ where
                     &kept.offer.statement,
                     &plan,
                     &assembly.agreements,
-                    keys.signing(),
+                    &keys,
                     now,
                 )?;
                 let signed = rtk_proto::Signed::sign(work, keys.signing())?;
@@ -1569,7 +1577,7 @@ where
             let path = config
                 .signing_directory()
                 .join(format!("members-{space}.rce"));
-            let mut prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+            let mut prior = fresh::accepted(&path, &keys, space)?;
             if let Some(saved) = &prior
                 && crate::succession::was_retired(&journals.primary, &saved.plan.statement).await?
             {
@@ -1632,8 +1640,10 @@ where
                         Ok((plan, Some(record)))
                     })?
                     .await??;
-                let work = fresh::original_work(&journals.evidence, offer.proposal.evidence, &plan)
-                    .await?;
+                let mut work =
+                    fresh::original_work(&journals.evidence, offer.proposal.evidence, &plan)
+                        .await?;
+                work.changes = keys.as_named(&plan.statement.new_broker)?.since;
                 let signed = journals
                     .compute()
                     .submit(move || -> BrokerResult<_> {
@@ -1667,14 +1677,12 @@ where
                 .signing_directory()
                 .join(format!("members-{}.rce", opening.statement.source));
             let source = opening.statement.source;
-            if let Some(kept) =
-                crate::succession::lost::kept(config, &keys.verifying_key(), source)?
-            {
+            if let Some(kept) = crate::succession::lost::kept(config, &keys, source)? {
                 crate::succession::lost::open(
                     &journals,
                     &keys,
                     &kept,
-                    fresh::accepted(&path, &keys.verifying_key(), source)?,
+                    fresh::accepted(&path, &keys, source)?,
                     &partner_homes(config)?,
                     (*opening).clone(),
                     SystemClock.now(),
@@ -1697,7 +1705,9 @@ where
             Ok(Opened::Receipt(Box::new(receipt)))
         }
         Job::Retire(request) => {
-            let receipt = crate::succession::retire_vote(&journals, &keys, *request)
+            let space = request.statement.0.statement.decision.space;
+            let kept = crate::succession::lost::kept(config, &keys, space)?;
+            let receipt = crate::succession::retire_vote(&journals, &keys, kept.as_ref(), *request)
                 .boxed()
                 .await?;
             Ok(Opened::Retired(Box::new(receipt)))

@@ -147,6 +147,33 @@ struct LocalState {
     retired: Option<(u64, GroupPolicy)>,
 }
 
+/// Commit the Add of `package`, in place of the member `old` where there is one. OpenMLS's own
+/// shorthands check the KeyPackage by the system's clock.
+fn stage_add<K: MlsKv>(
+    group: &mut MlsGroup,
+    p: &Provider<'_, K>,
+    signer: &DeviceSigner,
+    old: Option<LeafNodeIndex>,
+    package: &crate::KeyPackage,
+    v: &Validation<'_>,
+) -> Result<(MlsMessageOut, MlsMessageOut), Error> {
+    let failed = || Error::Protocol("add member");
+    let bundle = group
+        .commit_builder()
+        .propose_removals(old)
+        .propose_adds([package.inner.clone()])
+        .force_self_update(true)
+        .leaf_node_lifetime_policy(v.lifetimes())
+        .load_psks(p.storage())
+        .map_err(|_| failed())?
+        .build(p.rand(), p.crypto(), signer, |_| true)
+        .map_err(|_| failed())?
+        .stage_commit(p)
+        .map_err(|_| failed())?;
+    let welcome = bundle.to_welcome_msg().ok_or_else(failed)?;
+    Ok((bundle.into_commit(), welcome))
+}
+
 impl Group {
     pub fn from_space(space: SpaceId) -> Self {
         Self { space }
@@ -473,9 +500,7 @@ impl Group {
         let mut group = self.operational(p, v)?;
         let own = self.own(&group, signer, v)?;
         group.set_aad(self.header(header, &own)?);
-        let (commit, _, _) = group
-            .add_members(p, signer, std::slice::from_ref(&package.inner))
-            .map_err(|_| Error::Protocol("add member"))?;
+        let (commit, _) = stage_add(&mut group, p, signer, None, package, v)?;
         commit.to_bytes().map_err(|_| Error::Malformed)
     }
     #[allow(clippy::too_many_arguments)]
@@ -517,21 +542,7 @@ impl Group {
         }
         admit(&cert)?;
         group.set_aad(self.header(header, &own)?);
-        let package = std::slice::from_ref(&kp.inner);
-        let (commit, welcome) = match old {
-            Some(old) => {
-                let messages = group
-                    .swap_members(p, signer, &[old], package)
-                    .map_err(|_| Error::Protocol("replace member"))?;
-                (messages.commit, messages.welcome)
-            }
-            None => {
-                let (commit, welcome, _group_info) = group
-                    .add_members(p, signer, package)
-                    .map_err(|_| Error::Protocol("add member"))?;
-                (commit, welcome)
-            }
-        };
+        let (commit, welcome) = stage_add(&mut group, p, signer, old, kp, v)?;
         Ok(AddMessages {
             consent: consent.signed.clone(),
             commit: commit.to_bytes().map_err(|_| Error::Malformed)?,
@@ -855,7 +866,9 @@ impl Group {
         }
         let mut group = self.check_operational(p, loaded, v)?;
         let base_authenticator = group.epoch_authenticator().as_slice().to_vec();
-        let processed = group.process_message(p, protocol).map_err(Error::from)?;
+        let processed = group
+            .process_message_with_lifetime_policy(p, protocol, v.lifetimes())
+            .map_err(Error::from)?;
         let cert = match processed.sender() {
             Sender::Member(index) if !external => {
                 let member = group.member_at(*index).ok_or(Error::Credential)?;

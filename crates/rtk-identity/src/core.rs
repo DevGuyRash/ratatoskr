@@ -810,7 +810,7 @@ impl DeviceSet {
             .enrolled_controllers
             .as_ref()
             .ok_or(IdentityError::NotAdmitted)?;
-        role.verify(self.principal, action, at, set)?;
+        role.verify(self.principal, action, at, set, self.history_root())?;
         Ok(role.mandate.delegate)
     }
 
@@ -1110,6 +1110,11 @@ impl DeviceSet {
         Ok(self)
     }
 
+    /// The pinned org root with which this chain checks what the identity authority signed.
+    pub fn history_root(&self) -> Option<&crate::OrgRoot> {
+        self.history_root.as_ref()
+    }
+
     /// A standalone chain uses the same pinned org root as a journal reader
     /// to authenticate a settled controller set (§4.6).
     pub fn with_history_root(mut self, root: &crate::OrgRoot) -> Self {
@@ -1127,6 +1132,7 @@ impl DeviceSet {
         let rotation = &signed.statement;
         if let Some(binding) = &rotation.backup_key
             && (binding.statement.principal != self.principal
+                || binding.statement.code.is_some()
                 || binding.verify(&rotation.new_key).is_err())
         {
             return Err(IdentityError::SignatureInvalid);

@@ -4,7 +4,9 @@
 mod admission;
 mod home;
 pub(super) use admission::agreed_device;
-pub(crate) use admission::{agreed_add, agreed_snapshot, consume, handover, invited, opened_with};
+pub(crate) use admission::{
+    agreed_add, agreed_snapshot, awaits, began_anew, consume, handover, invited, opened_with,
+};
 pub(crate) use home::{record_home, require_home};
 pub(super) mod rules;
 use super::{INSPECTION_LIFETIME, VOTE, ballot_ready, membership, past, refused};
@@ -218,6 +220,7 @@ fn fresh(ctx: &mut Ctx<'_>, offer: &Offer) -> Result<()> {
     if !offer.checked_at.is_fresh(ctx.now, INSPECTION_LIFETIME) {
         return Err(Outcome::PolicyStaleSyncRequired.into());
     }
+    crate::server_keys::require_present(ctx.tx, offer.proposal.successor)?;
     ballot_ready(ctx, offer)
 }
 
@@ -282,6 +285,25 @@ fn server_rules(ctx: &Ctx<'_>, source: SpaceId, seq: Seq) -> Result<bool> {
     let key = crate::store::seq_key(source, seq);
     let notice: Option<NoticeDeliver> = ctx.tx.get(crate::native_broker::NOTICE, &key)?;
     Ok(notice.is_some_and(|n| matches!(n.notice, Notice::Policy(_) | Notice::Floor { .. })))
+}
+
+/// The same for a comparison with what this device recorded of every rule ([`past`]). A control that
+/// it read when it came is in there with all that it changed, also if its text is gone by now.
+pub(super) fn unread(ctx: &Ctx<'_>, source: SpaceId, seq: Seq) -> Result<Option<&'static str>> {
+    use receive::MessageStatus;
+    if let Some(row) = receive::message(ctx.tx, source, seq)?
+        && row.header.statement.kind == rtk_types::Kind::Control
+        && row.header.statement.op_class != rtk_types::OpClass::Membership
+        && row.refused_at.is_none()
+        && matches!(
+            row.status,
+            MessageStatus::Validated | MessageStatus::Own | MessageStatus::Burned
+        )
+        && !crate::missed::lacks(ctx.tx, source, seq)?
+    {
+        return Ok(None);
+    }
+    unclear(ctx, source, seq)
 }
 
 /// What the item at `seq` may have changed about who belongs or decides, where its own record
@@ -488,7 +510,10 @@ fn account(
     let here = local(ctx, offer, None)?;
     let record = space::load(ctx.tx, source)?;
     let described = lost.rules_at.min(record.cursor);
-    let changes = past::later(ctx, source, record.joined_at, described)?;
+    let start = record
+        .joined_at
+        .max(past::settled(ctx.tx, source, described)?);
+    let changes = past::later(ctx, source, start, described)?;
     let proofs = if proven {
         super::proof::of(ctx.tx, source, &changes)?
     } else {
@@ -644,6 +669,19 @@ impl Endpoint {
             .await
     }
 
+    /// What the server that was appointed as `successor` signed about the work that was open.
+    pub(crate) async fn read_work(
+        &self,
+        successor: rtk_crypto::VerifyingKey,
+        work: Signed<rtk_broker::succession::fresh::Work>,
+    ) -> Result<rtk_broker::succession::fresh::Work> {
+        self.run(move |ctx| {
+            check_work(ctx, successor, &work)?;
+            Ok(work.statement)
+        })
+        .await
+    }
+
     pub async fn appointed_space(&self, source: SpaceId) -> Result<(Plan, Certificate)> {
         self.run(move |ctx| {
             // Activation checked and sealed the certificate and plan together.
@@ -679,6 +717,10 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             certificate.ballots.sort_by_key(|b| b.vote.statement.device);
             let plan = checked(ctx, &certificate, None)?;
+            // Every voter agreed to the same list by the digest of the rules. Once is enough.
+            for ballot in certificate.ballots.iter_mut().skip(1) {
+                ballot.later.clear();
+            }
             let source = plan.statement.space;
             if let Some(old) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
                 && old.offer.statement.checked_at >= certificate.offer.statement.checked_at
@@ -732,6 +774,17 @@ pub(super) struct Active {
     pub key: rtk_crypto::VerifyingKey,
     pub receipt: Signed<rtk_broker::succession::fresh::Receipt>,
     pub welcome: Option<[u8; 32]>,
+}
+
+/// It may have changed its key since the appointment. This endpoint then follows the change too.
+fn check_work(
+    ctx: &Ctx<'_>,
+    successor: rtk_crypto::VerifyingKey,
+    work: &Signed<rtk_broker::succession::fresh::Work>,
+) -> Result<()> {
+    rtk_broker::succession::fresh::Work::signer(work, successor).map_err(refused)?;
+    let changes = &work.statement.changes;
+    crate::server_keys::take_appointed(ctx.tx, Some(changes).filter(|line| !line.is_empty()))
 }
 
 pub(super) fn live(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Active>> {
@@ -806,6 +859,8 @@ pub(super) fn opened(
             .map(|b| b.vote)
             .collect(),
         continuity: None,
+        // The installation below says which key it was signed with.
+        changes: Default::default(),
     };
     Ok(Some((
         source,
@@ -877,7 +932,10 @@ fn participant_history<'a>(
     if !plan.members.contains(&ctx.principal()?)
         || held.joined_at > at
         || held.cursor < at
-        || held.cursor > plan.end
+        // A server that is gone may have shown somebody without a vote more than the voters had. Like
+        // everything after the agreed position it does not count, and a restriction in it can be
+        // brought afterwards. One that still serves would have shown it to all.
+        || (held.cursor > plan.end && proposal.rebuilt.is_none())
         || space::find(ctx.tx, plan.destination)?.is_some()
     {
         return Err(Outcome::Fenced.into());

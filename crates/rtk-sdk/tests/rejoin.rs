@@ -1302,3 +1302,87 @@ async fn an_opted_in_space_replaces_the_known_leaf_without_an_online_inviter() {
     a.close().await;
     b.close().await;
 }
+
+/// §4.6. A server that refuses the public rejoin point of one space gets those of the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_rejoin_point_holds_up_no_other_space() {
+    use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, Mutex},
+    };
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 843, PrincipalKind::Human).await;
+    let mut spaces = BTreeSet::new();
+    for name in ["one", "two", "three"] {
+        let options = rtk_sdk::space_management::CreationOptions {
+            name: name.into(),
+            policy: None,
+            confidentiality: rtk_types::Confidentiality::Sealed,
+            discoverability: rtk_types::Discoverability::Private,
+            default_burn: None,
+            retention: None,
+            group: rtk_mls::GroupPolicy {
+                external_rejoin: true,
+                ..Default::default()
+            },
+            witness_k: None,
+            kt_max_staleness: None,
+            verified_within: None,
+        };
+        let template = pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = alice
+            .endpoint
+            .create_named_space(template, SpaceKind::Group, options)
+            .await
+            .unwrap();
+        spaces.insert(space);
+    }
+    let taken = Arc::new(Mutex::new((None, BTreeSet::new())));
+    let seen = taken.clone();
+    broker.answer(
+        REJOIN_POINT,
+        Box::new(move |_, _, frame| {
+            let asked: rtk_proto::Signed<RejoinQuery> = rtk_codec::from_slice(&frame.body).unwrap();
+            let space = asked.statement.space;
+            let (refused, taken) = &mut *seen.lock().unwrap();
+            if *refused.get_or_insert(space) == space {
+                return Err(Outcome::PolicyDenied);
+            }
+            taken.insert(space);
+            Ok(rtk_codec::to_vec(&()).unwrap())
+        }),
+    );
+    let client = BrokerClient::start_bootstrap(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.flush();
+    // Every new epoch has a point of its own.
+    for space in &spaces {
+        let held = alice.endpoint.space_info(*space).await.unwrap();
+        let change = rtk_sdk::space_management::PolicyChange {
+            retention: rtk_types::RetentionClass::new(
+                DurationMs::from_millis(0),
+                Some(DurationMs::from_days(3)),
+            ),
+            ..Default::default()
+        };
+        let (id, _) = alice
+            .endpoint
+            .change_space_policy(*space, held.policy_generation, change)
+            .await
+            .unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+    }
+    eventually(&alice.endpoint, || async {
+        clock.advance(DurationMs::from_secs(5));
+        client.flush();
+        taken.lock().unwrap().1.len() == spaces.len() - 1
+    })
+    .await;
+    let (refused, taken) = taken.lock().unwrap().clone();
+    spaces.remove(&refused.unwrap());
+    assert_eq!(taken, spaces);
+    client.close().await;
+}

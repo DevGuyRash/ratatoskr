@@ -88,15 +88,15 @@ pub struct BackupCreateRequest {
     pub space: Option<SpaceId>,
     #[serde(default)]
     pub history: BackupHistory,
-    /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
-    /// Only needed if the device has no signed binding from admission or a code change.
+    /// What backups are sealed to: the word of the recovery code (`rtkd recovery backup-key`) or of a
+    /// backup code of its own (`rtkd recovery backup-code`). Needed once where the device has no
+    /// signed binding from admission or a code change. Without any no backup is made.
     #[serde(default)]
     #[schemars(
-        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
+        description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force or a live external recovery key. A user installation also takes a backup code that signs for itself."
     )]
     pub recovery_key: Option<Rce<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>>,
-    /// A completed private transfer holding a passphrase that opens it as well. It is needed where
-    /// the recovery code opens none.
+    /// A completed private transfer holding a passphrase that opens it as well.
     #[serde(default)]
     pub passphrase: Option<TransferId>,
     /// Private transfer holding the 32-byte passkey wrapping key.
@@ -299,6 +299,8 @@ pub enum BackupManageRequest {
     Remove {
         passphrase: TransferId,
     },
+    /// Hand out the sealed authority copy in `replacement`. The person's code opens it.
+    Fetch {},
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

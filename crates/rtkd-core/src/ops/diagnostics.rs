@@ -1589,6 +1589,7 @@ async fn explain_endpoint(
                 revoked: false,
                 external_status_checked_at: None,
                 external_status_warning: None,
+                recovery_binding: None,
                 attestations: Vec::new(),
             });
         }

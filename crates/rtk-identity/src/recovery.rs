@@ -1,7 +1,7 @@
 //! Recovery signer/code use, objection windows and safe-rejoin decisions.
 
 use rtk_crypto::{KeyClass, Rng, StatementClass, VerifyingKey, X25519Public, X25519Secret};
-use rtk_proto::{Signed, Statement};
+use rtk_proto::{ControllerSignature, Signed, Statement};
 use rtk_types::{DeviceId, DurationMs, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -101,10 +101,48 @@ impl RecoveryCode {
         &self,
         principal: PrincipalId,
     ) -> Result<Signed<BackupKeyBinding>, IdentityError> {
-        let statement = BackupKeyBinding {
+        self.named(BackupKeyBinding {
             principal,
             key: self.backup_key().public_key(),
-        };
+            made_at: None,
+            code: None,
+        })
+    }
+
+    /// What an external recovery key signs so that this code opens the backups of `principal`
+    /// (§4.11). The code recovers nothing: it is a backup code of its own.
+    pub fn backup_code_grant(&self, principal: PrincipalId, made_at: Timestamp) -> BackupCodeGrant {
+        BackupCodeGrant {
+            principal,
+            key: self.backup_key().public_key(),
+            signer: self.verifying_key(),
+            made_at,
+        }
+    }
+
+    /// The word of this backup code for [`Self::backup_key`], with the signature of an external
+    /// recovery key on its grant. Without one only the computer it was made on can take it.
+    pub fn bind_backup_code(
+        &self,
+        principal: PrincipalId,
+        made_at: Timestamp,
+        role: Option<ControllerSignature>,
+    ) -> Result<Signed<BackupKeyBinding>, IdentityError> {
+        self.named(BackupKeyBinding {
+            principal,
+            key: self.backup_key().public_key(),
+            made_at: Some(made_at),
+            code: Some(Box::new(BackupCode {
+                signer: self.verifying_key(),
+                role,
+            })),
+        })
+    }
+
+    fn named(
+        &self,
+        statement: BackupKeyBinding,
+    ) -> Result<Signed<BackupKeyBinding>, IdentityError> {
         Ok(Signed {
             signature: self.sign(&statement)?,
             statement,
@@ -140,17 +178,83 @@ pub const BACKUP_KEY_BINDING: StatementClass = StatementClass::new(
     KeyClass::RecoverySigner,
 );
 
+/// What an external recovery key says of a backup code (§4.11).
+pub const BACKUP_CODE_GRANT: StatementClass =
+    StatementClass::new("ratatoskr.identity.backup-code", KeyClass::Controller);
+
 /// The key a principal's backups are sealed to, named by its recovery signer (§7.9, §4.11).
 ///
-/// Only the holder of the recovery code can make one, so a device that checks it against the signer
-/// in force seals a backup to nobody else, whoever hands it the binding. It ends with the signer: a
-/// replaced code names no key any more.
+/// Only the holder of the recovery signer can make one, so a device that checks it against the
+/// signer in force seals a backup to nobody else, whoever hands it the binding. It ends with the
+/// signer: a replaced one names no key any more.
+///
+/// A recovery code derives the key itself. A recovery key that can only sign names the key of a
+/// backup code, which its person has on paper beside it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupKeyBinding {
     /// Whose backups.
     pub principal: PrincipalId,
     /// What they are sealed to.
     pub key: X25519Public,
+    /// When a backup code was made. A signer can name one after another, and the older never takes
+    /// the place of the newer. A recovery code names only its own key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_at: Option<Timestamp>,
+    /// Set where the backup code signs for itself, because the recovery signer in force does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Box<BackupCode>>,
+}
+
+/// A backup code that signs its own [`BackupKeyBinding`]. It opens backups and recovers nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCode {
+    /// The key with which the code signs.
+    pub signer: VerifyingKey,
+    /// An external recovery key's signature on the [`BackupCodeGrant`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ControllerSignature>,
+}
+
+/// What an external recovery key signs for a backup code (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupCodeGrant {
+    pub principal: PrincipalId,
+    pub key: X25519Public,
+    pub signer: VerifyingKey,
+    pub made_at: Timestamp,
+}
+
+impl BackupKeyBinding {
+    /// Whether the external recovery key of `role` granted this backup code. The caller decides
+    /// whether the role still counts.
+    pub fn granted_by(&self, role: &crate::ExternalRoleBinding) -> Result<bool, IdentityError> {
+        let (Some(made_at), Some(code)) = (self.made_at, &self.code) else {
+            return Ok(false);
+        };
+        let Some(signature) = &code.role else {
+            return Ok(false);
+        };
+        if role.principal() != self.principal
+            || role.role() != rtk_proto::BindingRole::RecoverySigner
+            || made_at < role.validity_start()
+            || made_at >= role.expiry()
+        {
+            return Ok(false);
+        }
+        crate::controller::verify_material_signature(
+            role.key(),
+            signature,
+            BACKUP_CODE_GRANT,
+            &BackupCodeGrant {
+                principal: self.principal,
+                key: self.key,
+                signer: code.signer,
+                made_at,
+            },
+            role.monitored_certificate(),
+            None,
+        )
+    }
 }
 
 impl Statement for BackupKeyBinding {

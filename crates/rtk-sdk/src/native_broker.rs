@@ -454,20 +454,14 @@ fn apply_notice_payload(
         }
         rtk_broker::wire::Notice::Policy(policy)
         | rtk_broker::wire::Notice::Floor { policy, .. } => {
-            let old = ctx.tx.get::<rtk_broker::SpacePolicy>(
-                "native-broker-policy",
-                annotation.space.as_bytes(),
-            )?;
+            let old = crate::succession::past::server_shown(ctx.tx, annotation.space)?;
             check_policy_notice(annotation.space, old.as_ref(), policy)?;
             crate::succession::past::server_changed(
                 ctx.tx,
                 annotation.space,
-                old.as_ref(),
                 policy,
                 annotation.seq,
             )?;
-            ctx.tx
-                .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
             crate::space::broker_generation_began(
                 ctx.tx,
                 annotation.space,

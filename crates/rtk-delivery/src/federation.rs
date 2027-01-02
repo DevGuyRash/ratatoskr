@@ -87,6 +87,9 @@ pub struct SuccessionPolicy {
     pub space: SpaceId,
     pub generation: Generation,
     pub eligible_brokers: BTreeSet<BrokerId>,
+    /// Who may have released a voter from an earlier decision: the name that the decision has for
+    /// the server, and the name of the key that the server signs with.
+    pub released_by: BTreeSet<(BrokerId, BrokerId)>,
     pub quorum: SuccessionQuorum,
     pub devices: BTreeMap<DeviceId, SuccessionSigner>,
 }
@@ -95,6 +98,9 @@ pub struct SuccessionPolicy {
 pub struct Retirement {
     pub decision: SuccessionStatement,
     pub server: VerifyingKey,
+    /// Every signed change of the server's keys. The decision can name it by an older one.
+    #[serde(with = "serde_bytes")]
+    pub changes: Vec<u8>,
 }
 impl Statement for Retirement {
     fn statement_class(&self) -> StatementClass {
@@ -170,9 +176,9 @@ pub fn verify_succession(
         if let Some(receipt) = &vote.statement.retirement {
             let retired = &receipt.statement;
             let old = &retired.decision;
+            let server = BrokerId::from_key(&retired.server);
             if receipt.verify(&retired.server).is_err()
-                || BrokerId::from_key(&retired.server) != old.new_broker
-                || !policy.eligible_brokers.contains(&old.new_broker)
+                || !policy.released_by.contains(&(old.new_broker, server))
                 || old.space != statement.space
                 || old.generation != statement.generation
                 || old == statement

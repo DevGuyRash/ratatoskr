@@ -196,10 +196,15 @@ pub(crate) fn follow_proposed(
             line.since(&first).map_err(|_| Outcome::SignatureInvalid)?,
         )?;
     }
-    if newest(ctx.tx, proposal.successor)? != proposal.successor {
-        return Err(Outcome::Fenced.into());
-    }
     require_uncontradicted(ctx.tx, proposal.successor_changes())?;
+    Ok(())
+}
+
+/// A new vote names the server by the key it has now. One given before the change stays good.
+pub(crate) fn require_present(tx: &Tx<'_>, successor: VerifyingKey) -> Result<()> {
+    if newest(tx, successor)? != successor {
+        return Err(Outcome::PolicyStaleSyncRequired.into());
+    }
     Ok(())
 }
 

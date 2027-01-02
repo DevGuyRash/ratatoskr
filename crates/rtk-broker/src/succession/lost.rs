@@ -175,7 +175,7 @@ fn path(config: &crate::BrokerConfig, space: SpaceId) -> std::path::PathBuf {
 /// The space that the operator of `config` agreed to take over without its stores.
 pub(crate) fn kept(
     config: &crate::BrokerConfig,
-    key: &VerifyingKey,
+    keys: &crate::BrokerKeys,
     space: SpaceId,
 ) -> BrokerResult<Option<Kept>> {
     let bytes = match std::fs::read(path(config, space)) {
@@ -184,7 +184,8 @@ pub(crate) fn kept(
         Err(e) => return Err(BrokerError::Config(e.to_string())),
     };
     let kept: Kept = decode(&bytes)?;
-    if kept.offer.verify(key)?.proposal.space != space {
+    keys.own_signer(&kept.offer)?;
+    if kept.offer.statement.proposal.space != space {
         return Err(fenced());
     }
     Ok(Some(kept))
@@ -306,13 +307,14 @@ where
         // Its records are here, so the ordinary inspection is the only honest one.
         return Err(BrokerError::refused(Outcome::CasConflict));
     }
-    if config
+    let agreed = config
         .signing_directory()
-        .join(format!("members-{space}.rce"))
-        .is_file()
+        .join(format!("members-{space}.rce"));
+    if let Some(agreed) = fresh::accepted(&agreed, keys, space)?
+        && !was_retired(&journals.primary, &agreed.plan.statement).await?
     {
         // Everybody agreed to what the earlier offer led to. Another one would only undo that.
-        return kept(config, &keys.verifying_key(), space)?
+        return kept(config, keys, space)?
             .map(|kept| kept.offer)
             .ok_or_else(|| BrokerError::refused(Outcome::CasConflict));
     }
@@ -386,7 +388,7 @@ pub(crate) fn work(
     offer: &Offer,
     plan: &fresh::Plan,
     agreements: &[Signed<fresh::RecoveryAgreement>],
-    signing: &rtk_crypto::SigningKey,
+    keys: &crate::BrokerKeys,
     now: Timestamp,
 ) -> BrokerResult<fresh::Work> {
     let organizer = agreements
@@ -403,7 +405,7 @@ pub(crate) fn work(
                 lost: Some(*offer.proposal.previous.as_bytes()),
                 probationary: None,
             },
-            signing,
+            keys.signing(),
         )?),
         None => None,
     };
@@ -415,7 +417,35 @@ pub(crate) fn work(
         appointment: tagged_digest("ratatoskr.succession.statement", &plan.statement)?,
         head: offer.proposal.evidence,
         attempts: Vec::new(),
+        changes: keys.as_named(&plan.statement.new_broker)?.since,
     })
+}
+
+/// Exclude `decision` about a space whose stores are lost. Nothing else of the space is here, so
+/// its empty scope holds the mark. [`seal`] and every later offer look there.
+pub(super) async fn retire<P, J>(
+    journals: &Journals<P, J>,
+    decision: &SuccessionStatement,
+) -> BrokerResult<()>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let space = decision.space;
+    journals.primary.ensure_space(space).await?;
+    let mut tx = journals
+        .primary
+        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
+        .await?;
+    tx.require_e1().await?;
+    let table = StateTable::Registers;
+    if tx.get_sequenced(table, switch::cut_key()).await?.is_some() {
+        return Err(fenced());
+    }
+    tx.put_sequenced(table, retirement_key(decision)?, encode(decision)?)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Close the source as it is known and open its one destination. The source scope stays empty: it
@@ -481,11 +511,14 @@ where
                 Some(home) => home,
                 // No home of the organizer's answers any more. This operator looked at the device
                 // when the agreements came, and says so with the own key.
-                None if offer.proposal.previous == home_of(&opening)? => keys.verifying_key(),
+                None if offer.proposal.previous == home_of(&opening)? => {
+                    keys.own_signer(&opening.statement.home)?
+                }
                 None => return Err(BrokerError::refused(Outcome::PolicyInputStale)),
             };
             opening.statement.check_home(&home, now)?;
             let decision = Appointment {
+                changes: keys.as_named(&plan.statement.new_broker)?.since,
                 statement: plan.statement.clone(),
                 votes: accepted
                     .assembly
@@ -507,6 +540,7 @@ where
                 devices,
                 first,
                 header,
+                decision.own_lease(),
             );
             seal(journals, keys, &cut, &decision, lost, &roster, past, now).await?;
             cut
@@ -569,12 +603,10 @@ where
     };
     let mut tx = journals.primary.sequenced(space, lease).await?;
     tx.require_e1().await?;
-    if tx
-        .get(StateTable::Registers, switch::cut_key())
-        .await?
-        .is_some()
-    {
-        return Err(fenced());
+    for taken in [switch::cut_key(), retirement_key(&decision.statement)?] {
+        if tx.get(StateTable::Registers, taken).await?.is_some() {
+            return Err(fenced());
+        }
     }
     for (key, bytes) in [
         (switch::cut_key(), encode(cut)?),
@@ -611,6 +643,20 @@ where
 
 fn rebuilt_key() -> DedupKey {
     state_key("succession.rebuilt", &[])
+}
+
+/// What [`seal`] decided, where the primary of this space has it. Nobody transferred the space from
+/// the lost stores, so this is what the journal's entry is held against.
+pub(crate) async fn sealed<T: ApplyTxn>(tx: &mut T) -> rtk_store::StoreResult<Option<Appointment>> {
+    let Some(bytes) = tx
+        .get_sequenced(StateTable::Registers, rebuilt_key())
+        .await?
+    else {
+        return Ok(None);
+    };
+    decode::<(Appointment, SpacePolicy)>(&bytes)
+        .map(|(decision, _)| Some(decision))
+        .map_err(|_| rtk_store::StoreError::Refused(Outcome::Malformed))
 }
 
 /// Put the sealed decision into the journals, from which every start reads who serves.

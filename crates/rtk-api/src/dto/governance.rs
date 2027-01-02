@@ -129,6 +129,11 @@ pub struct DaemonStatus {
     /// The principal is on probation and may do less until that ends (§13.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probation: Option<Probation>,
+    /// Why this device's keys go without the security chip of the machine they were made on (PRD
+    /// §4.4), and how a device that is set up later gets it. Absent where they use it, or where the
+    /// machine had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip_unused: Option<String>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
@@ -1481,6 +1486,10 @@ pub struct KeyView {
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
     pub external_status_warning: Option<String>,
+    /// Your own recovery role in force. Keep it as the `binding_file` of `--signer`: it is public
+    /// and no recovery with this key works without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_binding: Option<KeyBindRequest>,
 }
 
 /// Read or rotate this endpoint's custodian key.

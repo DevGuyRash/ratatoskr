@@ -1923,6 +1923,7 @@ fn independent_recovery_role_can_remove_only_while_live_and_only_its_named_devic
             &RecoveryAction::Remove(device),
             at(2),
             &f.controllers,
+            None,
         )
         .unwrap();
     assert!(
@@ -1930,7 +1931,8 @@ fn independent_recovery_role_can_remove_only_while_live_and_only_its_named_devic
             principal_id(),
             &RecoveryAction::Remove(DeviceId::from_bytes([4; 16])),
             at(2),
-            &f.controllers
+            &f.controllers,
+            None,
         )
         .is_err()
     );

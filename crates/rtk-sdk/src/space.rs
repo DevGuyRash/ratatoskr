@@ -601,6 +601,21 @@ impl SpacePolicy {
             })
     }
 
+    /// The most approvals that an action can ask for: everybody the space can name.
+    pub(crate) fn most_approvals(&self) -> usize {
+        self.rights.len().max(1)
+    }
+
+    /// Whether these rules are about `person`: a member, or somebody the members agreed to go on with
+    /// who has not come in yet. What limits that person has to count before the admission.
+    pub(crate) fn concerns(&self, person: PrincipalId) -> bool {
+        self.rights.contains_key(&person)
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|plan| plan.participants.contains(&person))
+    }
+
     /// The rights `principal` holds at `now` (§12.1, §12.2): its member rights (the template's,
     /// or its sequenced authority snapshot's) and those of the named roles it holds while they
     /// are live, without those a mandatory restriction denies it outright. A revoked member
@@ -3478,6 +3493,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     store(ctx.tx, &record)?;
     // The first position at issue may precede the first membership
     // change. Keep epoch zero by the same rule as every later epoch.
+    crate::chain::remember(ctx.tx, space, std::slice::from_ref(&cert), Seq(0))?;
     crate::verification::epoch_started(ctx, space, 0, std::slice::from_ref(&cert))?;
     crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
@@ -5604,6 +5620,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     // Admitting a device is never done on stale authority (§5.1).
     if agreed {
         crate::succession::require_agreed_add(ctx, space)?;
+        crate::succession::late::require_admissible(ctx, space, candidate)?;
     } else {
         facts::require_fresh_in(ctx, space)?;
     }

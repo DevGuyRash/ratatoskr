@@ -68,32 +68,57 @@ pub(crate) fn changed(tx: &Tx<'_>, old: &SpaceRecord, new: &SpaceRecord) -> Resu
     Ok(())
 }
 
-/// The server's rules changed at `seq`.
+/// The server's rules that the log of `space` showed last. What this device published since is not
+/// in it yet.
+pub(crate) fn server_shown(tx: &Tx<'_>, space: SpaceId) -> Result<Option<rtk_broker::SpacePolicy>> {
+    match tx.get(PUBLISHING, space.as_bytes())? {
+        Some(shown) => Ok(Some(shown)),
+        None => tx.get(crate::join::BROKER_POLICY, space.as_bytes()),
+    }
+}
+
+/// The log shows `new` as the server's rules from `seq` on.
 pub(crate) fn server_changed(
     tx: &Tx<'_>,
     space: SpaceId,
-    old: Option<&rtk_broker::SpacePolicy>,
     new: &rtk_broker::SpacePolicy,
     seq: Seq,
 ) -> Result<()> {
-    let published = tx.get::<rtk_broker::SpacePolicy>(PUBLISHING, space.as_bytes())?;
-    tx.delete(PUBLISHING, space.as_bytes())?;
-    let Some(old) = published.as_ref().or(old) else {
+    let shown = server_shown(tx, space)?;
+    let ahead = tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+        .is_some_and(|held| held.generation > new.generation);
+    if ahead {
+        // A later publication of this device is on its way still.
+        tx.put(PUBLISHING, space.as_bytes(), new)?;
+    } else {
+        tx.delete(PUBLISHING, space.as_bytes())?;
+        tx.put(crate::join::BROKER_POLICY, space.as_bytes(), new)?;
+    }
+    let Some(old) = shown else {
         return Ok(());
     };
-    if old == new || (old.succession.is_none() && new.succession.is_none()) {
+    if old == *new || (old.succession.is_none() && new.succession.is_none()) {
         return Ok(());
     }
-    tx.put(SERVER, &seq_key(space, Seq(seq.0.saturating_sub(1))), old)?;
+    tx.put(SERVER, &seq_key(space, Seq(seq.0.saturating_sub(1))), &old)?;
     bound::<rtk_broker::SpacePolicy>(tx, SERVER, space)
 }
 
-/// This device published new rules for the server. Where they stand in the log comes later.
-pub(crate) fn publishing(tx: &Tx<'_>, space: SpaceId, old: &rtk_broker::SpacePolicy) -> Result<()> {
-    if tx.exists(PUBLISHING, space.as_bytes())? {
-        return Ok(());
+/// The server took new rules from this device. Where they stand in the log comes later, or came
+/// already.
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, new: &rtk_broker::SpacePolicy) -> Result<()> {
+    let held: Option<rtk_broker::SpacePolicy> =
+        tx.get(crate::join::BROKER_POLICY, space.as_bytes())?;
+    if let Some(held) = held {
+        if held.generation >= new.generation {
+            return Ok(());
+        }
+        if !tx.exists(PUBLISHING, space.as_bytes())? {
+            tx.put(PUBLISHING, space.as_bytes(), &held)?;
+        }
     }
-    tx.put(PUBLISHING, space.as_bytes(), old)
+    tx.put(crate::join::BROKER_POLICY, space.as_bytes(), new)
 }
 
 fn bound<T: Serialize + serde::de::DeserializeOwned>(
@@ -175,10 +200,7 @@ pub(crate) fn server_at(
     let held = tx.scan_after(SERVER, space.as_bytes(), from(space, seq).as_deref(), 1)?;
     Ok(match held.into_iter().next() {
         Some((_, policy)) => Some(policy),
-        None => match tx.get(PUBLISHING, space.as_bytes())? {
-            Some(policy) => Some(policy),
-            None => tx.get(crate::join::BROKER_POLICY, space.as_bytes())?,
-        },
+        None => server_shown(tx, space)?,
     })
 }
 
@@ -207,6 +229,20 @@ pub(crate) fn earlier(tx: &Tx<'_>, space: SpaceId, at: Seq) -> Result<HistoryGap
         .last()
         .map_or_else(|| at.0.saturating_sub(1), |before| before.0);
     Ok(HistoryGap::Rules { position })
+}
+
+/// The first position that a comparison can agree on if the rules are described as they are at
+/// `described`: after the change before that. What came earlier concerns nobody any more.
+pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId, described: Seq) -> Result<Seq> {
+    let forgotten = tx
+        .get::<BTreeSet<Seq>>(FORGOTTEN, space.as_bytes())?
+        .unwrap_or_default();
+    let held = changes(tx, space, Seq(0), described)?;
+    let last = held
+        .last()
+        .max(forgotten.range(..described).next_back())
+        .copied();
+    Ok(last.map_or(Seq(0), |before| Seq(before.0 + 1)))
 }
 
 /// The rules described at `described` have to be the ones of `agreed` here.
@@ -367,11 +403,17 @@ impl Settings {
         }
     }
 
-    /// More witnesses than the group names could never answer.
-    pub(super) fn keep_witnesses(&mut self, held: u64, group: &GroupPolicy) {
-        if self.witnesses > group.witness_keys.len() as u64 {
-            self.witnesses = held;
-        }
+    /// Of what `policy` and a late change ask for together, what the space can meet: more witnesses
+    /// than the group names, or more approvals than it has members, could never answer.
+    pub(super) fn with_late(&self, late: &Self, policy: &SpacePolicy, group: &GroupPolicy) -> Self {
+        let mut both = self.stricter(late);
+        both.witnesses = both
+            .witnesses
+            .min((group.witness_keys.len() as u64).max(self.witnesses));
+        both.approvals = both
+            .approvals
+            .min(policy.most_approvals().max(self.approvals));
+        both
     }
 
     /// The names of what differs, for a person.
@@ -680,15 +722,30 @@ pub(super) fn later(
             found.push(Later { position, change });
         }
     }
+    let mut unread = Vec::new();
     for n in start.0 + 1..=record.cursor.0 {
         let position = Seq(n);
         if !explained.contains(&position)
-            && let Some(change) = super::fresh::unclear(ctx, space, position)?
+            && let Some(change) = super::fresh::unread(ctx, space, position)?
         {
-            let change = Change::Dropped(change.into());
-            found.push(Later { position, change });
+            unread.push((position, change));
         }
     }
+    // The newest ones one by one, which is as many as anybody can look into.
+    let older = unread.len().saturating_sub(KEPT);
+    if let Some((position, _)) = older.checked_sub(1).and_then(|last| unread.get(last)) {
+        let change = Change::Dropped(format!(
+            "{older} items up to here that this device does not have or could not judge"
+        ));
+        found.push(Later {
+            position: *position,
+            change,
+        });
+    }
+    found.extend(unread.drain(older..).map(|(position, change)| Later {
+        position,
+        change: Change::Dropped(change.into()),
+    }));
     Ok(found)
 }
 
@@ -807,7 +864,10 @@ pub(super) fn describe(taking: &Taking, holder: Option<PrincipalId>) -> String {
             format!("{person} lost all authority")
         }
         Taking::Limits(person, _) => format!("{person} was limited"),
-        Taking::Settings(_) => "stricter rules for the conversation".into(),
+        Taking::Settings(_) => {
+            "stricter rules for the conversation, as far as its members and witnesses can meet them"
+                .into()
+        }
         Taking::Reporting => "reports were switched off".into(),
         Taking::Stop(scope, _) => format!("a stop {}", of(*scope)),
         Taking::Deadline(_) => "an earlier deletion time for messages already sent".into(),
@@ -873,9 +933,9 @@ pub(super) fn apply(rules: &mut super::fresh::rules::Rules, later: &[Later]) {
                 *own = stricter(own, after, &usual);
             }
             Taking::Settings(after) => {
-                let mut both = Settings::of(&rules.base, &rules.group).stricter(after);
-                both.keep_witnesses(rules.base.witness_k, &rules.group);
-                both.set(&mut rules.base, &mut rules.group);
+                Settings::of(&rules.base, &rules.group)
+                    .with_late(after, &rules.base, &rules.group)
+                    .set(&mut rules.base, &mut rules.group);
             }
             Taking::Reporting => rules.reporting_off = true,
             Taking::Stop(scope, raised) => {

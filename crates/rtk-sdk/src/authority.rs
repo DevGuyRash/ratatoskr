@@ -187,13 +187,16 @@ fn validate_rules(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if !record.policy.rights.contains_key(&principal) {
+    if !record.policy.concerns(principal) {
         return Err(Outcome::PolicyDenied.into());
     }
-    let mut granted = rules
-        .rights
-        .clone()
-        .unwrap_or_else(|| record.policy.rights_at(principal, ctx.now));
+    let mut policy = std::borrow::Cow::Borrowed(&record.policy);
+    if !policy.rights.contains_key(&principal) {
+        // What the person would have on coming in now.
+        crate::governance::arrived(policy.to_mut(), principal, None);
+    }
+    let previous = policy.rights_at(principal, ctx.now);
+    let mut granted = rules.rights.clone().unwrap_or_else(|| previous.clone());
     for grant in &rules.grants {
         if matches!(
             grant.target,
@@ -221,7 +224,6 @@ fn validate_rules(
     if rules.revoked {
         return Ok(BTreeMap::new());
     }
-    let previous = record.policy.rights_at(principal, ctx.now);
     granted.retain(|right| !previous.iter().any(|old| old.covers(right)));
     if !granted.is_empty() {
         crate::join_link::require_no_guest(&record.policy, principal)?;
@@ -1025,7 +1027,7 @@ pub(crate) fn queue_authority(
 ) -> Result<OutboxId> {
     crate::facts::require_fresh_in(ctx, space)?;
     let record = crate::space::load(ctx.tx, space)?;
-    if ctx.principal()? != record.policy.creator || !record.policy.rights.contains_key(&principal) {
+    if ctx.principal()? != record.policy.creator || !record.policy.concerns(principal) {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
     let conferred = validate_rules(ctx, &record, principal, &rules)?;
@@ -1122,14 +1124,7 @@ impl Endpoint {
                 .request(&change, std::time::Duration::from_secs(10))
                 .await?;
             self.run_changed(move |ctx| {
-                if let Some(old) = ctx
-                    .tx
-                    .get::<rtk_broker::SpacePolicy>("native-broker-policy", space.as_bytes())?
-                {
-                    crate::succession::past::publishing(ctx.tx, space, &old)?;
-                }
-                ctx.tx
-                    .put("native-broker-policy", space.as_bytes(), &change.policy)
+                crate::succession::past::published(ctx.tx, space, &change.policy)
             })
             .await?;
         }

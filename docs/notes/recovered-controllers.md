@@ -14,6 +14,8 @@ When an independent recovery role is used, its public two-way binding and detach
 
 A device replacing a lost code can countersign a rotation signed by the new code with the controller set’s change threshold. The chain carries the threshold-signed changes from enrollment. A journal reader also checks which set was in force and whether a contest was open.
 
+An independent recovery role is checked against the controllers that were in force when they granted it. Everybody knows the enrolled controllers from the credential. If others granted the role, its evidence carries the authority's signed statement on the set in force (`ControllerStatus`), at the binding and in every use. Without it the binding is refused, because nobody could use the role. `rtk key list` shows `recovery_binding` for each live role, which is the file that a recovery needs. A role stays valid when the controllers change later, until they revoke it or it expires.
+
 ## What the journal accepts
 
 | Statement | Who signs it | What it does |

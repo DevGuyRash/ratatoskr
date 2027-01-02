@@ -790,8 +790,7 @@ impl Endpoint {
                 next.verified_within = value;
             }
             if let Some(value) = options.approval_threshold {
-                // At least one approver, and no more than the space can name.
-                if value == 0 || value > next.rights.len() {
+                if value == 0 || value > next.most_approvals() {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 next.approval_threshold = value;

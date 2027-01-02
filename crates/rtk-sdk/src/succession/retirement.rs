@@ -73,8 +73,9 @@ impl Conflict {
                 (proof.statement.2 == self.installed.statement.2, limit)
             }
             Prior::Retired(receipt) => {
-                let retired = receipt.verify(&self.installed.statement.2)?;
-                if &retired.decision != decision || retired.server != self.installed.statement.2 {
+                // Both prove that they come from the server that the one decision names.
+                rtk_broker::succession::check_release(receipt).map_err(super::refused)?;
+                if &receipt.statement.decision != decision {
                     return Err(crate::store::corrupt("retirement conflict"));
                 }
                 (true, decision.anchor.seq)
@@ -220,10 +221,18 @@ impl Endpoint {
                 if prior.generation != decision.generation {
                     continue;
                 }
-                if !local.eligible.contains(&decision.new_broker) {
-                    return Err(Outcome::PolicyDenied.into());
-                }
                 if prior != decision {
+                    let line = crate::server_keys::line_to(
+                        ctx.tx,
+                        crate::server_keys::newest(ctx.tx, proof.statement.2)?,
+                    )?;
+                    if !local
+                        .eligible
+                        .iter()
+                        .any(|id| *id == decision.new_broker || line.names(id))
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
                     contradict(ctx, Prior::Installed(local.proof), proof)?;
                     return Ok(Err(Outcome::Fenced.into()));
                 }
@@ -261,10 +270,7 @@ impl Endpoint {
 
     /// An old receipt can be imported again but never releases a later vote.
     pub async fn record_retirement(&self, receipt: Signed<Retirement>) -> Result<SpaceId> {
-        let observed = receipt.verify(&receipt.statement.server)?;
-        if BrokerId::from_key(&observed.server) != observed.decision.new_broker {
-            return Err(Outcome::PolicyDenied.into());
-        }
+        rtk_broker::succession::check_release(&receipt).map_err(super::refused)?;
         let check = receipt.clone();
         if self
             .run_changed(move |ctx| {
@@ -282,14 +288,18 @@ impl Endpoint {
             return Err(Outcome::Fenced.into());
         }
         self.run_changed(move |ctx| {
-            let retired = receipt.verify(&receipt.statement.server)?;
+            let retired = &receipt.statement;
             let decision = &retired.decision;
             let space = decision.space;
             let key = space.as_bytes();
-            if ctx.delegate.is_some() || BrokerId::from_key(&retired.server) != decision.new_broker
-            {
+            if ctx.delegate.is_some() {
                 return Err(Outcome::PolicyDenied.into());
             }
+            let changes = rtk_broker::KeyLine::decode(&retired.changes).map_err(super::refused)?;
+            crate::server_keys::require_uncontradicted(
+                ctx.tx,
+                Some(&changes).filter(|line| !line.is_empty()),
+            )?;
             let digest = id(decision)?;
             if ctx.tx.get::<Signed<Retirement>>(RELEASE, key)?.as_ref() == Some(&receipt) {
                 return Ok(space);

@@ -3,8 +3,8 @@
 //! hints pending fresh authority synchronization, never live authority or executable requests.
 use crate::store::seq_key;
 use crate::{
-    CallResult, DelegateAttribution, Disclosure, EffectPermit, Endpoint, ExternalDeclaration,
-    ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
+    BackupRecipient, CallResult, DelegateAttribution, Disclosure, EffectPermit, Endpoint,
+    ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
 };
 use rtk_crypto::{
     AeadKey, AeadNonce, HpkeEnvelope, Passphrase, PassphraseWrapped, X25519Public, X25519Secret,
@@ -26,8 +26,8 @@ pub struct BackupPlan {
     pub space: SpaceId,
     /// Empty means metadata only. Only these explicitly opted-in messages are copied.
     pub history: Vec<MessageRef>,
-    /// The key of the recovery code that opens it, where there is one; a passphrase opens it
-    /// otherwise.
+    /// The key of the code that opens it. Every new backup has one. Only some made before that rule
+    /// open with a passphrase or a passkey alone.
     pub recovery: Option<X25519Public>,
     pub expires: Timestamp,
 }
@@ -99,6 +99,10 @@ pub struct BackupEnvelope {
     pub recovery_wrap: Option<HpkeEnvelope>,
     pub passphrase_wrap: Option<PassphraseWrapped>,
     pub prf_wrap: Option<([u8; 12], Vec<u8>)>,
+    /// Whether the code that opens it is a backup code of its own and not the recovery code. It only
+    /// tells the person which paper to take: like the rest of the header it proves nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub backup_code: bool,
 }
 /// Plaintext exists only in zeroizing buffers and exposes no serde/debug implementation.
 pub struct RestoredBackup {
@@ -420,7 +424,8 @@ impl Endpoint {
             .await
     }
 
-    /// Add a PRF wrap when available and disclose any host retrieval path (§4.2, §4.11).
+    /// Refused (`malformed`) without the key of a code in the plan: a passphrase and a passkey only
+    /// open it as well. Add a PRF wrap when available and disclose any host retrieval path (§4.2, §4.11).
     /// The caller must wait for the disclosures and publish the corresponding declarations
     /// before uploading the encrypted file.
     pub async fn create_portable_backup(
@@ -434,11 +439,13 @@ impl Endpoint {
         self.change_disclosing(move |ctx| {
             let (passphrase, prf) = wrapping.as_ref();
             check(&plan, ctx.now)?;
-            if (at_authority || (plan.recovery.is_none() && prf.is_none())) && passphrase.is_none()
-            {
+            if plan.recovery.is_none() || (at_authority && passphrase.is_none()) {
                 return Err(Outcome::Malformed.into());
             }
-            let (envelope, contents) = build(ctx, plan.clone(), passphrase.as_ref(), prf.as_ref())?;
+            let (mut envelope, contents) =
+                build(ctx, plan.clone(), passphrase.as_ref(), prf.as_ref())?;
+            envelope.backup_code = plan.recovery.map(BackupRecipient::Own)
+                == Some(crate::recovery_handoff::recipient(ctx)?.0);
             let mut spaces = vec![plan.space];
             spaces.extend(
                 contents
@@ -521,16 +528,19 @@ impl Endpoint {
     }
     /// Re-encrypt the authenticated original bytes with a fresh data key. Merely
     /// swapping wraps would leave a copied old wrap valid for the replacement.
-    /// Require each existing optional factor so none is silently dropped.
+    /// Require each existing optional factor so none is silently dropped. The result is a new backup,
+    /// so it is sealed to the code that counts now. Where this device knows none it keeps the code of
+    /// the original, and is refused (`capability-absent`) if that had none.
     pub async fn change_backup(
         &self,
-        envelope: BackupEnvelope,
+        mut envelope: BackupEnvelope,
         phrase: Option<Passphrase>,
         prf: Option<AeadKey>,
         new_phrase: Option<Passphrase>,
         new_prf: Option<AeadKey>,
     ) -> Result<BackupEnvelope> {
         let principal = self.identity().await?.credential.statement.principal_id;
+        let recipient = self.backup_recipient().await?;
         let now = self.now();
         let cost = rtk_crypto::Argon2Params::chosen(&self.security_bounds().await?);
         self.pool
@@ -568,14 +578,24 @@ impl Endpoint {
                 if original.metadata.identity.credential.statement.principal_id != principal {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                seal_backup(
+                if let Some(key) = recipient.key() {
+                    envelope.plan.recovery = Some(key);
+                    envelope.backup_code = recipient == BackupRecipient::Own(key);
+                }
+                if envelope.plan.recovery.is_none() {
+                    return Err(Outcome::CapabilityAbsent.into());
+                }
+                let backup_code = envelope.backup_code;
+                let mut changed = seal_backup(
                     &mut rtk_crypto::OsRng,
                     envelope.plan,
                     new_phrase.or(phrase).as_ref(),
                     cost,
                     new_prf.or(prf).as_ref(),
                     &bytes,
-                )
+                )?;
+                changed.backup_code = backup_code;
+                Ok(changed)
             })?
             .await?
     }
@@ -1192,21 +1212,18 @@ fn seal_backup(
     prf: Option<&AeadKey>,
     output: &[u8],
 ) -> Result<BackupEnvelope> {
+    // §7.9. Whatever else opens it, the person's own code always does.
+    let recovery = plan.recovery.ok_or(SdkError::Outcome(Outcome::Malformed))?;
     let key = AeadKey::generate(rng);
     let nonce = AeadNonce::random(rng);
     let format = rtk_codec::FormatV1;
     let aad = backup_aad(format, &plan)?;
-    let recovery_wrap = plan
-        .recovery
-        .map(|recovery| {
-            rtk_crypto::hpke_seal(
-                &recovery,
-                b"ratatoskr.endpoint-backup",
-                &aad,
-                key.expose_secret(),
-            )
-        })
-        .transpose()?;
+    let recovery_wrap = Some(rtk_crypto::hpke_seal(
+        &recovery,
+        b"ratatoskr.endpoint-backup",
+        &aad,
+        key.expose_secret(),
+    )?);
     let passphrase_wrap = passphrase
         .map(|p| rtk_crypto::wrap_with_passphrase(rng, p, cost, &aad, key.expose_secret()))
         .transpose()?;
@@ -1225,6 +1242,7 @@ fn seal_backup(
         recovery_wrap,
         passphrase_wrap,
         prf_wrap,
+        backup_code: false,
     })
 }
 

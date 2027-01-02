@@ -3098,16 +3098,17 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             if appointment.event().map_err(store_invalid)? != event
                 || entry.scope() != event.scope()
                 || entry.generation() != appointment.statement.generation
-                || tx
+                || (tx
                     .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
                     .await?
                     .as_deref()
                     != Some(expected.as_slice())
+                    && crate::succession::lost::sealed(tx).await?.as_ref() != Some(&**appointment))
                 || tx
                     .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
                     .await?
                     .as_deref()
-                    != Some(appointment.statement.new_broker.as_bytes().as_slice())
+                    != Some(appointment.holder().as_bytes().as_slice())
             {
                 return Err(StoreError::Fenced);
             }
@@ -3135,7 +3136,10 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 .map(|bytes| decode::<BTreeSet<rtk_proto::BrokerId>>(&bytes).map_err(store_invalid))
                 .transpose()?
                 .unwrap_or_default();
-            if !retired.insert(prior) || retired.contains(&appointment.statement.new_broker) {
+            if !retired.insert(prior)
+                || retired.contains(&appointment.statement.new_broker)
+                || retired.contains(&appointment.holder())
+            {
                 return Err(StoreError::Fenced);
             }
             tx.put(retired_key, store_encode(&retired)?).await?;

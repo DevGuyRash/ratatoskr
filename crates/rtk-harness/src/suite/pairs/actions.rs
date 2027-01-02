@@ -615,6 +615,7 @@ pub(super) fn succession(rng: &mut SeededRng) -> Result<(), Error> {
             second: p(2),
         },
         devices,
+        released_by: Default::default(),
     };
     let mut view = SequencerView::new(space(), Generation(1), old);
     if view.succeed(&statement, &votes[..1], &policy).is_ok() || !view.accepts(old, Generation(1)) {

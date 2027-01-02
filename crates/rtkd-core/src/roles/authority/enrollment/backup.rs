@@ -1,10 +1,12 @@
 //! OPAQUE backup retrieval over the pinned organization connection (§4.11, §7.9).
-//! The OPAQUE export key protects the complete portable file, including its plan.
-//! The server has the session key but never receives the export key or passphrase.
+//! The complete portable file is sealed, its plan included ([`crate::authority_backup`]): under the
+//! OPAQUE export key, and to the person's code. The server has the session key but never receives
+//! the export key or passphrase.
 use super::super::{OpaqueOperation as Op, domain};
 use super::{
     AuthorityResponse as Response, Client, DaemonResult as Result, EndpointRuntime, Error,
 };
+use crate::authority_backup::{self, AuthorityBackup};
 use rtk_authority::{OpaquePurpose::BackupRetrieval, OpaqueRegistration, OpaqueRegistrationUpload};
 use rtk_crypto::{
     AeadKey, AeadNonce, KeyStore, OpaqueClientLogin, OpaqueClientRegistration, OsRng, Passphrase,
@@ -64,21 +66,22 @@ fn uncertain(error: Error) -> Error {
     }
 }
 
-pub(crate) async fn control(
+fn request(
     runtime: &EndpointRuntime,
     remove: Option<u64>,
-) -> Result<rtk_authority::BackupStatus> {
-    let client = Client::new(runtime.enrollment()?)?;
+    read: bool,
+) -> Result<Signed<rtk_authority::BackupControl>> {
     let signer = runtime
         .identity_keys()?
         .signing_key(rtk_sdk::DEVICE_KEY)
         .map_err(domain)?
         .ok_or_else(|| Error::denied("the backup needs this device's signature"))?;
-    let request = Signed::sign(
+    Signed::sign(
         rtk_authority::BackupControl {
             principal: runtime.principal(),
             device: runtime.device(),
             remove,
+            read,
             expiry: runtime
                 .endpoint()
                 .now()
@@ -86,7 +89,15 @@ pub(crate) async fn control(
         },
         &signer,
     )
-    .map_err(domain)?;
+    .map_err(domain)
+}
+
+pub(crate) async fn control(
+    runtime: &EndpointRuntime,
+    remove: Option<u64>,
+) -> Result<rtk_authority::BackupStatus> {
+    let client = Client::new(runtime.enrollment()?)?;
+    let request = request(runtime, remove, false)?;
     let result = match exchange(&client, Op::Backup(request), None).await {
         Ok(Response::BackupStatus(status)) => Ok(status),
         Ok(_) => Err(Error::malformed("authority backup status")),
@@ -102,13 +113,16 @@ pub(crate) async fn control(
 pub(crate) async fn store(
     runtime: &EndpointRuntime,
     phrase: Passphrase,
+    envelope: &rtk_sdk::BackupEnvelope,
     bytes: &[u8],
     previous: u64,
 ) -> Result<()> {
     use rand_core::RngCore;
-    if bytes.len() + rtk_crypto::AEAD_NONCE_LEN + rtk_crypto::AEAD_TAG_LEN
-        > rtk_authority::MAX_ENCRYPTED_BACKUP
-    {
+    let code = envelope
+        .plan
+        .recovery
+        .ok_or_else(|| Error::absent("a code that opens this backup"))?;
+    if bytes.len() + authority_backup::OVERHEAD > rtk_authority::MAX_ENCRYPTED_BACKUP {
         return Err(Error::refused(
             Outcome::Overloaded,
             "the authority holds up to 15 MiB including encryption. Choose less history or keep the file locally",
@@ -154,13 +168,12 @@ pub(crate) async fn store(
     .await
     .map_err(|_| Error::refused(Outcome::TargetUnavailable, "OPAQUE registration"))?
     .map_err(domain)?;
-    let iv = AeadNonce::random(&mut OsRng);
-    let mut encrypted = iv.0.to_vec();
-    encrypted.extend(
-        wrapping_key(&export, principal)?
-            .seal(&iv, principal.as_bytes(), bytes)
-            .map_err(domain)?,
-    );
+    let encrypted = authority_backup::seal(
+        principal,
+        (code, envelope.backup_code),
+        &wrapping_key(&export, principal)?,
+        bytes,
+    )?;
     let mut nonce = [0; 16];
     OsRng.fill_bytes(&mut nonce);
     let authorization = Signed::sign(
@@ -240,8 +253,7 @@ pub(crate) async fn fetch(
     })?;
     let malformed = || Error::malformed("OPAQUE backup");
     let mut response = exchange(&client, Op::FinishBackup(id), Some(&proof)).await?;
-    let mut assembled = Vec::new();
-    let mut expected = None;
+    let mut parts = Parts::new(principal);
     let bytes = loop {
         match response {
             Response::OpaqueAccess {
@@ -250,51 +262,102 @@ pub(crate) async fn fetch(
                 encrypted_backup: Some(bytes),
                 ..
             } if owner == principal
-                && expected.is_none()
+                && parts.assembled.is_empty()
                 && bytes.len() <= rtk_authority::BACKUP_PART =>
             {
                 break bytes;
             }
-            Response::BackupPart {
-                principal: owner,
-                total,
-                digest,
-                bytes,
-            } => {
-                let length = total as usize;
-                if owner != principal
-                    || length > rtk_authority::MAX_ENCRYPTED_BACKUP
-                    || bytes.is_empty()
-                    || bytes.len()
-                        != length
-                            .saturating_sub(assembled.len())
-                            .min(rtk_authority::BACKUP_PART)
-                    || *expected.get_or_insert((length, digest)) != (length, digest)
-                {
-                    return Err(malformed());
+            part => {
+                if let Some(whole) = parts.take(part)? {
+                    break whole;
                 }
-                assembled.extend_from_slice(&bytes);
-                if assembled.len() == length {
-                    if sha256(&assembled) != digest {
-                        return Err(malformed());
-                    }
-                    break assembled;
-                }
-                let offset = assembled.len() as u32;
+                let offset = parts.assembled.len() as u32;
                 let proof = id.part_proof(&session, offset);
                 response =
                     exchange(&client, Op::ReadBackup { login: id, offset }, Some(&proof)).await?;
             }
-            _ => return Err(malformed()),
         }
     };
-    let (nonce, ciphertext) = bytes
-        .split_first_chunk()
-        .ok_or_else(|| Error::malformed("OPAQUE backup"))?;
-    let file = wrapping_key(&export, principal)?
-        .open(&AeadNonce(*nonce), principal.as_bytes(), ciphertext)
-        .map_err(domain)?;
+    let key = wrapping_key(&export, principal)?;
+    let file = match AuthorityBackup::parse(&bytes)? {
+        Some(backup) => backup.open(&backup.key_under(&key)?)?,
+        None => {
+            let (nonce, ciphertext) = bytes.split_first_chunk().ok_or_else(malformed)?;
+            key.open(&AeadNonce(*nonce), principal.as_bytes(), ciphertext)
+                .map_err(domain)?
+        }
+    };
     Ok((file, phrase))
+}
+
+/// The parts of one sealed backup, in order.
+struct Parts {
+    principal: PrincipalId,
+    expected: Option<(usize, [u8; 32])>,
+    assembled: Vec<u8>,
+}
+
+impl Parts {
+    fn new(principal: PrincipalId) -> Self {
+        Self {
+            principal,
+            expected: None,
+            assembled: Vec::new(),
+        }
+    }
+
+    /// The whole file once its last part is here.
+    fn take(&mut self, response: Response) -> Result<Option<Vec<u8>>> {
+        let malformed = || Error::malformed("OPAQUE backup");
+        let Response::BackupPart {
+            principal,
+            total,
+            digest,
+            bytes,
+        } = response
+        else {
+            return Err(malformed());
+        };
+        let length = total as usize;
+        if principal != self.principal
+            || length > rtk_authority::MAX_ENCRYPTED_BACKUP
+            || bytes.is_empty()
+            || bytes.len()
+                != length
+                    .saturating_sub(self.assembled.len())
+                    .min(rtk_authority::BACKUP_PART)
+            || *self.expected.get_or_insert((length, digest)) != (length, digest)
+        {
+            return Err(malformed());
+        }
+        self.assembled.extend_from_slice(&bytes);
+        if self.assembled.len() < length {
+            return Ok(None);
+        }
+        if sha256(&self.assembled) != digest {
+            return Err(malformed());
+        }
+        Ok(Some(std::mem::take(&mut self.assembled)))
+    }
+}
+
+/// The start of the sealed copy, or all of it. This device's signature is enough to get it, and only
+/// the passphrase or the person's code opens it.
+pub(crate) async fn sealed(runtime: &EndpointRuntime, whole: bool) -> Result<Vec<u8>> {
+    let client = Client::new(runtime.enrollment()?)?;
+    let mut parts = Parts::new(runtime.principal());
+    loop {
+        let step = Op::FetchBackup {
+            request: request(runtime, None, true)?,
+            offset: parts.assembled.len() as u32,
+        };
+        if let Some(backup) = parts.take(exchange(&client, step, None).await?)? {
+            return Ok(backup);
+        }
+        if !whole {
+            return Ok(parts.assembled);
+        }
+    }
 }
 
 #[cfg(test)]

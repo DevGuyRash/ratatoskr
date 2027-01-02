@@ -302,6 +302,102 @@ async fn different_roles_of_the_same_key_keep_independent_kt_status() {
     assert_eq!(roles(&next).len(), 2);
 }
 
+/// §4.11, §7.9: an external recovery key only signs, so its person has a backup code that the key
+/// granted. The code goes on when the grant of the role ended by itself and not when it was revoked.
+#[tokio::test]
+async fn an_external_recovery_key_grants_a_backup_code() {
+    use rtk_identity::{BACKUP_CODE_GRANT, RecoveryCode};
+    use rtk_sdk::BackupRecipient;
+    use rtk_types::{HasOutcome, Outcome};
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 9403, PrincipalKind::Human).await;
+    let (a, b, e) = (key(1), key(2), key(3));
+    let controllers = set(&[&a, &b], &[]);
+    let start = pki.now();
+    let expiry = start.saturating_add(DurationMs::from_days(2));
+    let at = JournalPoint {
+        at: start,
+        position: 10,
+    };
+    let statement = ControllerStatement {
+        principal: member.principal,
+        signed_at: start,
+        body: ControllerStatementBody::RoleBinding(RoleBinding {
+            role: BindingRole::RecoverySigner,
+            key: material(&e),
+            validity_start: start,
+            expiry,
+            status_sources: vec![],
+        }),
+    };
+    let attested = IdentityAttestation::sign_ed25519(
+        member.principal,
+        material(&e),
+        start,
+        expiry,
+        &a,
+        &e,
+        None,
+    );
+    let role = StoredBinding {
+        authorization: SignedControllerStatement::sign_ed25519(statement, &[&a, &b]).unwrap(),
+        evidence: attested.unwrap().evidence(None, None),
+        set: controllers,
+        installed_at: start,
+        kt_head_at: start,
+        renewals: vec![],
+        revocations: vec![],
+        authorized: Some(at),
+    };
+    let granted = |by: &SigningKey, seed| {
+        let code = RecoveryCode::generate(&mut SeededRng::from_u64(seed));
+        let grant = code.backup_code_grant(member.principal, pki.now());
+        let signature = by.sign(BACKUP_CODE_GRANT, &grant).unwrap();
+        code.bind_backup_code(
+            member.principal,
+            pki.now(),
+            Some(ControllerSignature::Ed25519(signature)),
+        )
+        .unwrap()
+    };
+    let sdk = &member.endpoint;
+    let named = granted(&e, 61);
+    let refused = sdk.bind_backup_key(named.clone(), false).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    assert_eq!(read(&member, &[&role]).await.len(), 1);
+    let forged = sdk.bind_backup_key(granted(&a, 62), false).await;
+    assert_eq!(forged.unwrap_err().outcome(), Outcome::SignatureInvalid);
+    // An installed service takes it too.
+    sdk.bind_backup_key(named.clone(), false).await.unwrap();
+    let own = BackupRecipient::Own(named.statement.key);
+    assert_eq!(sdk.backup_recipient().await.unwrap(), own);
+
+    let mut revoked = role.clone();
+    revoke(
+        &mut revoked,
+        None,
+        JournalPoint {
+            at: start,
+            position: 11,
+        },
+    );
+    assert_eq!(read(&member, &[&revoked]).await.len(), 1);
+    assert_eq!(
+        sdk.backup_recipient().await.unwrap(),
+        BackupRecipient::Unknown
+    );
+
+    read(&member, &[&role]).await;
+    clock.advance(DurationMs::from_days(3));
+    sdk.apply_feeds(pki.feeds(12)).await.unwrap();
+    assert_eq!(sdk.backup_recipient().await.unwrap(), own);
+    let late = sdk.bind_backup_key(granted(&e, 63), false).await;
+    assert_eq!(late.unwrap_err().outcome(), Outcome::SignatureInvalid);
+}
+
 #[tokio::test]
 async fn an_unappliable_revocation_refuses_the_stored_record() {
     let member = Member::enroll(&system_pki(), 9401, PrincipalKind::Human).await;
@@ -655,4 +751,182 @@ async fn the_authority_replays_the_evidence_before_counting_an_external_controll
     };
     assert!(!replay(&entries[1..]).keys().contains(&next));
     assert!(replay(&entries).keys().contains(&next));
+}
+
+/// §4.6, §4.11. Later controllers than the enrolled ones grant a recovery role. Its use is checked by
+/// people who know only the enrolled ones, so it counts with the authority's word on the set that
+/// granted it, at the binding and at every use, and without that word at neither.
+#[tokio::test]
+async fn a_recovery_role_of_changed_controllers_counts_by_the_authoritys_word() {
+    use rtk_identity::{
+        ControllerStatus, DeviceSet, IdentityAuthorityKeyCertificate, IdentityContext,
+        IdentityEvent, IdentityRecord, JournaledIdentity, OrgRoot, RECOVERY_MANDATE,
+        RecoveryAction, RecoveryControllerVeto, RecoveryMandate, RecoveryRoleUse, StatementState,
+    };
+    use rtk_proto::{ControllerSetChange, Signed};
+    let pki = system_pki();
+    let member = Member::enroll(&pki, 9511, PrincipalKind::Human).await;
+    let principal = member.principal;
+    let first = &member.facts.chain[0];
+    let devices = DeviceSet::from_initial(
+        first.certificate.clone(),
+        &first.signer,
+        member.facts.recovery_key,
+    )
+    .unwrap();
+    let (one, two, recovery, added, other) = (key(21), key(22), key(23), key(24), key(25));
+    let native = [&one, &two];
+    let enrolled = set(&native, &[]);
+    let root = OrgRoot::new(pki.org, pki.root.verifying_key());
+    let mut credential = member.facts.credential.statement.clone();
+    credential.controller_set = Some(enrolled.clone());
+    let devices = devices
+        .with_enrolled_controllers(&credential)
+        .unwrap()
+        .with_history_root(&root);
+    let change = |base_version, added: &SigningKey, at: Timestamp, signers: &[&SigningKey]| {
+        SignedControllerStatement::sign_ed25519(
+            ControllerStatement {
+                principal,
+                signed_at: at,
+                body: ControllerStatementBody::ControllerChange {
+                    base_version,
+                    change: ControllerSetChange::AddKey(KeyMaterial::Ed25519(
+                        added.verifying_key(),
+                    )),
+                    proposed_at: at,
+                },
+            },
+            signers,
+        )
+        .unwrap()
+    };
+    let entry = |position, event| JournaledIdentity {
+        position,
+        sequenced_at: point(position, 0).at,
+        event,
+    };
+    let grown = entry(
+        1,
+        IdentityEvent::Statement(change(1, &added, point(1, 0).at, &native)),
+    );
+    let now = point(2000, 0).at;
+    let context = IdentityContext {
+        owner: principal,
+        initial_set: &enrolled,
+        device_set: &devices,
+        root: Some(&root),
+        bindings: &[],
+        kt_head_at: now,
+        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        windows: &rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW.into(),
+        suspect: &[],
+        recorded: &[],
+        verifier: None,
+    };
+    let in_force = rtk_sdk::replay_authority(std::slice::from_ref(&grown), &context, now)
+        .unwrap()
+        .controller_set
+        .unwrap();
+    assert_ne!(in_force, enrolled);
+
+    let mut grant = record(
+        principal,
+        &recovery,
+        &in_force,
+        &native,
+        &[],
+        &one,
+        point(3, 3),
+        1000,
+    );
+    let ControllerStatementBody::RoleBinding(role) = &mut grant.authorization.statement.body else {
+        unreachable!()
+    };
+    role.role = BindingRole::RecoverySigner;
+    let authorization = SignedControllerStatement::sign_ed25519(
+        grant.authorization.statement.clone(),
+        &[&one, &added],
+    )
+    .unwrap();
+    let authority = IdentityAuthorityKeyCertificate::sign(
+        pki.org,
+        pki.authority.verifying_key(),
+        point(0, 0).at,
+        now,
+        &pki.root,
+    )
+    .unwrap();
+    let word = |set: &ControllerSet, signer: &SigningKey| {
+        let status = ControllerStatus {
+            principal,
+            set: set.clone(),
+            deciding: None,
+            authority: authority.clone(),
+            at: point(2, 0).at,
+        };
+        Some(Box::new(Signed::sign(status, signer).unwrap()))
+    };
+
+    // Somebody with one controller key wants another one in, and the role objects.
+    let disputed = change(in_force.version(), &other, point(4, 0).at, &[&one]);
+    let digest = disputed.digest().unwrap();
+    let delegate = SigningKey::generate(&mut SeededRng::from_u64(26), KeyClass::RecoverySigner);
+    let replayed = |status: Option<Box<Signed<ControllerStatus>>>| {
+        let evidence = BindingEvidence {
+            status,
+            ..grant.evidence.clone()
+        };
+        let mandate = RecoveryMandate {
+            authorization: authorization.clone(),
+            evidence: evidence.clone(),
+            action: RecoveryAction::Object(digest),
+            delegate: delegate.verifying_key(),
+            next: None,
+        };
+        let role = RecoveryRoleUse {
+            signature: ControllerSignature::Ed25519(
+                recovery.sign(RECOVERY_MANDATE, &mandate).unwrap(),
+            ),
+            mandate,
+        };
+        let used = role.verify(
+            principal,
+            &role.mandate.action,
+            point(5, 0).at,
+            &enrolled,
+            Some(&root),
+        );
+        let veto = RecoveryControllerVeto {
+            principal,
+            change: digest,
+            role: Some(Box::new(role)),
+        };
+        let evidence = IdentityRecord::BindingEvidence {
+            principal,
+            statement: authorization.digest().unwrap(),
+            evidence,
+        };
+        let entries = [
+            grown.clone(),
+            entry(2, IdentityEvent::Record(evidence)),
+            entry(3, IdentityEvent::Statement(authorization.clone())),
+            entry(4, IdentityEvent::Statement(disputed.clone())),
+            entry(
+                5,
+                IdentityEvent::Record(IdentityRecord::RecoveryVeto(
+                    Signed::sign(veto, &delegate).unwrap(),
+                )),
+            ),
+        ];
+        let state = rtk_sdk::replay_authority(&entries, &context, now).unwrap();
+        let vetoed = state.statements.last().unwrap().state == StatementState::Vetoed;
+        (used.is_ok(), vetoed)
+    };
+    assert_eq!(replayed(word(&in_force, &pki.authority)), (true, true));
+    // Without the word, with one on other controllers, or with somebody else's.
+    assert_eq!(replayed(None), (false, false));
+    assert_eq!(replayed(word(&enrolled, &pki.authority)), (false, false));
+    let stranger = SigningKey::generate(&mut SeededRng::from_u64(27), KeyClass::IdentityAuthority);
+    assert_eq!(replayed(word(&in_force, &stranger)), (false, false));
 }

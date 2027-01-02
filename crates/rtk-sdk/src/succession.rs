@@ -87,10 +87,9 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
     let mut result = Vec::new();
     for (installed, votes) in &letter.appointments {
         let statement = Installed::verify(installed).map_err(refused)?;
-        if votes.len() != required
-            || statement.anchor.seq <= after
-            || previous == installed.statement.2
-        {
+        let named = installed.statement.voted_key();
+        crate::server_keys::require_uncontradicted(ctx.tx, installed.statement.changes())?;
+        if votes.len() != required || statement.anchor.seq <= after || previous == named {
             return Err(Outcome::Fenced.into());
         }
         let mut devices = std::collections::BTreeMap::new();
@@ -114,29 +113,27 @@ pub(crate) fn invited_moves(ctx: &Ctx<'_>, letter: &space::Invitation) -> Result
                 }
             }
         }
-        verify_succession(
-            statement,
-            votes,
-            &SuccessionPolicy {
-                space: letter.space,
-                generation,
-                eligible_brokers: plan
-                    .eligible(&letter.appointed_keys, installed.statement.2)
-                    .map_err(refused)?,
-                quorum: quorum.clone(),
-                devices,
-            },
-        )
-        .map_err(|e| SdkError::from(e.outcome()))?;
+        let mut rule = SuccessionPolicy {
+            space: letter.space,
+            generation,
+            eligible_brokers: plan
+                .eligible(&letter.appointed_keys, named)
+                .map_err(refused)?,
+            released_by: Default::default(),
+            quorum: quorum.clone(),
+            devices,
+        };
+        plan.count_releases(votes, &mut rule).map_err(refused)?;
+        verify_succession(statement, votes, &rule).map_err(|e| SdkError::from(e.outcome()))?;
         result.push(Move {
             votes: votes.clone(),
             proof: None,
             previous,
             eligible: plan.brokers.clone(),
-            successor: installed.statement.2,
+            successor: named,
             installed: installed.clone(),
         });
-        previous = installed.statement.2;
+        previous = named;
         generation = statement.generation;
         after = statement.anchor.seq;
     }
@@ -181,7 +178,7 @@ fn invited_partner(
     let appointed = letter
         .appointments
         .iter()
-        .map(|(installed, _)| installed.statement.2);
+        .map(|(installed, _)| installed.statement.voted_key());
     for key in std::iter::once(plan.origin).chain(appointed) {
         let named = Some(rtk_proto::BrokerId::from_key(&key));
         match sequencer::named(ctx, named) {
@@ -233,6 +230,9 @@ pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Resul
         retirement::remember(ctx.tx, entry.votes.iter())?;
     }
     crate::server_keys::take_appointed(ctx.tx, &letter.appointed_keys)?;
+    for entry in &incoming {
+        crate::server_keys::take_appointed(ctx.tx, entry.installed.statement.changes())?;
+    }
     ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
     ctx.inner.route_change.send_replace(());
     Ok(())
@@ -536,6 +536,7 @@ impl Endpoint {
                     return Err(Outcome::PolicyStaleSyncRequired.into());
                 }
                 let proposal = &inspection.proposal;
+                crate::server_keys::require_present(ctx.tx, proposal.successor)?;
                 let (_, _, decision) = check_history(ctx, proposal, None, false, Some(inspection))?;
                 if let Some(old) = ctx
                     .tx
@@ -571,6 +572,7 @@ impl Endpoint {
                         continuity: crate::pair_service::held(ctx.tx, &statement)?,
                         statement,
                         votes,
+                        changes: Default::default(),
                     },
                 )
                 .map_err(refused)
@@ -634,6 +636,7 @@ impl Endpoint {
                         continuity: crate::pair_service::held(ctx.tx, &statement)?,
                         statement,
                         votes,
+                        changes: Default::default(),
                     },
                 )
                 .map_err(refused)?;
@@ -802,6 +805,7 @@ impl Endpoint {
         confirmation: Option<Signed<CeremonyConfirmation>>,
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
+            crate::server_keys::require_present(ctx.tx, proposal.successor)?;
             let (policy, devices, statement) = check(ctx, &proposal, None)?;
             require_voting_device(ctx, proposal.space, &devices)?;
             // Only another signature needs retirement. A different quorum
@@ -901,15 +905,17 @@ impl Endpoint {
             }) {
                 return Ok(());
             }
-            let proof = installed.verify(&proposal.successor)?;
+            Installed::verify(&installed).map_err(refused)?;
+            let proof = &installed.statement;
             let (policy, devices, statement) =
                 check_history(ctx, &proposal, Some(proof.1), true, None)?;
             proposal
                 .verify(&policy, &devices, &decision)
                 .map_err(refused)?;
-            if proof.0 != statement || proof.2 != proposal.successor {
+            if proof.0 != statement || proof.voted_key() != proposal.successor {
                 return Err(Outcome::Fenced.into());
             }
+            crate::server_keys::take_appointed(ctx.tx, proof.changes())?;
             retirement::remember(ctx.tx, decision.votes.iter())?;
             // The comparison was with the server as it is now, under a later key perhaps.
             let present = crate::server_keys::newest(ctx.tx, proposal.successor)?;
@@ -1340,7 +1346,8 @@ fn compare_state(
         checkpoint_generation: None,
         key_status: rtk_identity::KeyAdmissionStatus::Active,
     })?;
-    let confirmed = if elsewhere.is_some() {
+    // A server that began without the lost stores can't know what this device told the lost one.
+    let confirmed = if elsewhere.is_some() || fresh::began_anew(ctx, *space)? {
         Some(0)
     } else if crate::pair_service::space(ctx.tx)? == Some(*space) {
         Some(crate::pair_service::confirmed(ctx.tx, *space)?)

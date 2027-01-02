@@ -659,8 +659,7 @@ impl Endpoint {
             .request(&change, std::time::Duration::from_secs(10))
             .await?;
         self.run_changed(move |ctx| {
-            ctx.tx
-                .put("native-broker-policy", space.as_bytes(), &change.policy)
+            crate::succession::past::published(ctx.tx, space, &change.policy)
         })
         .await
     }

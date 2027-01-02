@@ -85,7 +85,13 @@ pub async fn retire(config: &Path, text: &str) -> Result<serde_json::Value> {
     let request = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
     let receipt = rtk_broker::retire_vote(&config, request)
         .await
-        .map_err(refusal)?;
+        .map_err(|error| match error.outcome() {
+            Outcome::Fenced => Error::refused(
+                Outcome::Fenced,
+                "This server didn't withdraw the vote. Most likely the move that it is for has begun or is done. Inspect the space here, and if so, go on with the move. Otherwise another process uses the state directory, or this server has an older state than the vote names. Stop that process, or give the server the complete state, and ask again.",
+            ),
+            _ => refusal(error),
+        })?;
     let encoded = rtk_codec::to_vec(&receipt).map_err(|_| invalid())?;
     Ok(serde_json::json!({"retirement":BASE64.encode(&encoded)}))
 }
@@ -169,7 +175,7 @@ pub async fn operator(
             let votes = files.iter().map(decode).collect::<Result<Vec<_>>>()?;
             let statement = votes[0].statement.decision.clone();
             let mut seen = std::collections::BTreeSet::new();
-            if statement.new_broker != keys.broker_id()
+            if !keys.answers_to(&statement.new_broker)
                 || votes
                     .iter()
                     .any(|v| v.statement.decision != statement || !seen.insert(v.statement.device))
@@ -186,6 +192,7 @@ pub async fn operator(
                     statement,
                     votes,
                     continuity,
+                    changes: Default::default(),
                 },
             )
             .await
