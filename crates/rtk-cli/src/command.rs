@@ -1551,6 +1551,19 @@ pub enum OperatorCommand {
         #[arg(long, conflicts_with_all=["space","vote","appointment","agreements","open"])]
         retire: Option<PathBuf>,
     },
+    /// Make a further node of the cluster that took conversations over, in the empty state
+    /// directory that its configuration names.
+    AddNode {
+        /// The new node's configuration, with the same successor number and a [lease].
+        #[arg(long)]
+        config: PathBuf,
+        /// The state directory of the node that the appointment was installed in.
+        #[arg(long)]
+        from: PathBuf,
+        /// That node's audit log, if it lies beside its retained witnessed heads.
+        #[arg(long)]
+        audit: Option<PathBuf>,
+    },
     /// Take over a space whose server is lost with its stores, from a member's rebuild step. Shows
     /// what will be missing. Nothing is signed without --accept.
     Rebuild {
@@ -5712,6 +5725,19 @@ where
                     Some("Give the JSON result of retire-vote.".into()),
                 )),
             };
+            Some((result, "succession"))
+        }
+        Command::Operator {
+            command:
+                OperatorCommand::AddNode {
+                    config,
+                    from,
+                    audit,
+                },
+        } => {
+            let result = rtkd_core::succession::add_node(config, from, audit.as_deref())
+                .await
+                .map_err(LocalRefusal::from);
             Some((result, "succession"))
         }
         Command::Operator {

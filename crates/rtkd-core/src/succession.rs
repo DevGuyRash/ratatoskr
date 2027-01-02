@@ -15,6 +15,12 @@ fn refusal(error: BrokerError) -> Error {
             reason,
         };
     }
+    if let BrokerError::Config(reason) = &error {
+        return Error::Explained {
+            outcome: error.outcome(),
+            reason: reason.clone(),
+        };
+    }
     let reason = match &error {
         BrokerError::Failed("missing or changed member feed projection") => {
             "Ask the storage operator to restore the original private member-feed.key. Replacing it would break the chain of burn and authority records."
@@ -37,7 +43,7 @@ fn refusal(error: BrokerError) -> Error {
                 "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
             }
             Outcome::CapabilityAbsent => {
-                "The operator must provide live E1 durability, the original local or PostgreSQL journals, and single coordination. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
+                "The operator must provide live E1 durability and set state.successor. This build may also lack a feature that the configuration asks for, such as Raft, ACME or the oblivious gateway."
             }
             Outcome::Fenced | Outcome::JournalUnavailable => {
                 "The storage operator must supply the live primary, both complete journals, the original place and the current generation. A backup, a missing position or a conflicting history cannot be used."
@@ -54,6 +60,21 @@ fn refusal(error: BrokerError) -> Error {
         },
     };
     Error::refused(error.outcome(), reason)
+}
+
+/// Make the state directory of `config` a further node of an appointed server's cluster.
+pub async fn add_node(
+    config: &Path,
+    first: &Path,
+    audit: Option<&Path>,
+) -> Result<serde_json::Value> {
+    let config = BrokerConfig::load(config).map_err(refusal)?;
+    rtk_broker::add_node(&config, first, audit)
+        .await
+        .map_err(refusal)?;
+    Ok(
+        serde_json::json!({"node":config.state.dir,"guidance":"Mount the volume with the attachments of the first node at blobs in this directory. Then start the node with this configuration. With Raft its first start prints the member ID and the key that the other nodes need. Only one node serves at a time, and the others stand by."}),
+    )
 }
 
 /// Carry the appointed server's refusal back to the withdrawing voter.

@@ -643,6 +643,13 @@ impl BrokerKeys {
         // What the old key vouched for, and its words for the new one, lie beside the new key.
         let first = given.parent().ok_or_else(invalid)?;
         crate::cluster_node::share(first, dir, Some(LINE_FILE))?;
+        Cut::read(dir, rotation.verify()?).inspect_err(|_| {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Broker,
+                "the list of what the old key vouched for is not beside the given broker.seed, name the one in the first node's own directory or copy the .rce files with it"
+            );
+        })?;
         next.history = own.history;
         next.history.push(Retirement {
             rotation: rotation.clone(),

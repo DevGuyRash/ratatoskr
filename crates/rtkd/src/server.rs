@@ -33,6 +33,7 @@ pub enum Step {
         #[arg(long)]
         config: PathBuf,
         /// The new cluster.seed that the first node's change made. Leave it out on the first node.
+        /// For a cluster that took conversations over it is the new sequencer-N/broker.seed there.
         #[arg(long)]
         cluster_seed: Option<PathBuf>,
         /// Finish publishing the last step without generating more keys.

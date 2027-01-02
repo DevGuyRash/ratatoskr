@@ -210,6 +210,10 @@ fn serve() -> ExitCode {
         let stopped = tokio::select! {
             result = tokio::signal::ctrl_c() => result,
             result = rtk_broker::parent_closed(), if parent_stdin => result,
+            () = broker.stood_down() => {
+                eprintln!("rtk-broker: {}", rtk_broker::STOOD_DOWN);
+                Err(std::io::Error::other(rtk_broker::STOOD_DOWN))
+            }
         };
         broker.shutdown().await;
         if stopped.is_err() {

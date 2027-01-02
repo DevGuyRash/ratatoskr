@@ -132,7 +132,7 @@ mod unproven;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
-pub use cluster_node::add_node;
+pub use cluster_node::{STOOD_DOWN, add_node};
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).

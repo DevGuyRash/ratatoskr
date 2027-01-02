@@ -16,6 +16,10 @@ use crate::config::{BrokerConfig, LeaseConfig};
 use crate::error::{BrokerError, BrokerResult};
 use crate::place::{self, Standing};
 
+/// What a node says that no longer leads. Its service manager starts it again, and it stands by.
+pub const STOOD_DOWN: &str =
+    "this node no longer leads its cluster, so it stopped. Started again it stands by";
+
 fn unusable(path: &Path, error: impl std::fmt::Display) -> BrokerError {
     BrokerError::Config(format!("{}: {error}", path.display()))
 }

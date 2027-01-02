@@ -1746,7 +1746,9 @@ where
         keys.join_cluster(&signing)?;
         crate::cluster_node::require_files(&config.state.dir)?;
     }
-    let (appointed, holder) = (keys.broker_id(), keys.node_id());
+    let holder = keys.node_id();
+    #[cfg(feature = "ohttp")]
+    let appointed = keys.broker_id();
     let leases = match &config.lease {
         LeaseConfig::Single => Leases::single(holder),
         #[cfg(feature = "raft")]

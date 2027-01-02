@@ -22,6 +22,8 @@ A server files what it knows of a partner under the oldest key it met the partne
 
 `rtkd server rotate-node-keys --config` also works on a server that took over conversations. Before the change it stores its acknowledgment and the receipt, signed with the key that the votes name. At the next start it moves the register of the designated broker, the fence of the files and an archive's lease to its new name. `rtkd server rotate-keys` is for a personal server and refuses an appointed one.
 
+The nodes of a cluster that took conversations over share one key. Stop them all and change it on one node. On each other node run the same command with `--cluster-seed FIRST_DIR/sequencer-N/broker.seed`, where `FIRST_DIR` is the first node's state directory or a private copy of it. Use a copy of the directory and not of the single file, because the list of what the old key vouched for lies beside the seed. The node takes the new key from there and closes its own audit log under the old one. Start the nodes when all have changed.
+
 ## What is signed before the old key goes
 
 Two files are written with the old key and read at the next start, so a stop in between loses nothing:
