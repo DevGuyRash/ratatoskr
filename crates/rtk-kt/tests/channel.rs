@@ -290,6 +290,14 @@ fn installer_version_is_an_immutable_floor_before_the_first_update() {
     assert_eq!(channel.accepted().unwrap(), None);
     let newer = update(&mut log, 4, b"release four", None, now);
     channel.accept(&newer, b"release four", now).unwrap();
+    drop(channel);
+    let channel = ReleaseChannel::open(&path, trust()).unwrap();
+    assert!(
+        channel
+            .wrote(&rtk_crypto::sha256(b"installer release three"))
+            .unwrap()
+    );
+    assert!(!channel.wrote(&rtk_crypto::sha256(b"unrelated")).unwrap());
     assert_eq!(channel.installed_artifact().unwrap(), Some(newer.artifact));
 }
 

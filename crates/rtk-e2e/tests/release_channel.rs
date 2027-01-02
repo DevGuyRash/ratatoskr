@@ -227,6 +227,17 @@ async fn native_installer_verifies_delivered_bytes_and_persisted_downgrade_autho
     assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
     let newest = package(&mut log, 4, b"release four", None);
     channel.serve(&newest);
+    let interrupted = first_update()
+        .env("RTK_FAILPOINTS", "release.accepted=crash")
+        .output()
+        .await
+        .unwrap();
+    assert!(!interrupted.status.success());
+    assert_eq!(std::fs::read(&existing).unwrap(), installer.artifact);
+    assert_eq!(
+        ReleaseChannel::accepted_at(fresh_state.join("release.db")).unwrap(),
+        Some(newest.update.artifact.clone())
+    );
     let accepted = first_update().output().await.unwrap();
     assert!(
         accepted.status.success(),
