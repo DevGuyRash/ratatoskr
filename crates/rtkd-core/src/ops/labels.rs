@@ -258,7 +258,7 @@ pub(super) async fn dispatch(
                 ));
             }
             let outbox = endpoint
-                .reattest_admission(input.space, input.device)
+                .reattest_admission(input.space, input.device, input.principal)
                 .await
                 .map_err(domain)?;
             let seq = runtime

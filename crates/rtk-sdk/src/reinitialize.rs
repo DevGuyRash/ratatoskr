@@ -211,7 +211,7 @@ fn check(ctx: &mut Ctx<'_>, plan: &ReinitializationPlan) -> Result<Reinitializat
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    let signer = crate::facts::principal_of(ctx.tx, checkpoint.signer)?
+    let signer = crate::facts::signed_by(ctx.tx, checkpoint.signer, &plan.checkpoint)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     if !plan.survivors.contains(&signer) {
         return Err(Outcome::PolicyDenied.into());

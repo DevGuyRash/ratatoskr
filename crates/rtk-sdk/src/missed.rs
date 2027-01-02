@@ -112,7 +112,10 @@ pub(crate) fn patience(asked: u32) -> DurationMs {
 /// still have restricted the sender's own messages even after all the holders agreed.
 const MISSING_RESTRICTION: &str = "missing-derivative-restriction";
 /// This admission's committer can account for a departed author's control.
-const COPY_SOURCE: &str = "copy-policy-committer";
+const COPY_SOURCE: &str = "copy-policy-committing-member";
+fn copy_source(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(PrincipalId, DeviceId)>> {
+    tx.get(COPY_SOURCE, space.as_bytes())
+}
 const PAGE: &str = "derivative-restrictions-page";
 /// By space for the main list, or space and author for unsettled positions.
 const NEXT_PAGE: &str = "missing-derivative-page";
@@ -1075,7 +1078,7 @@ pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
-    committer: DeviceId,
+    committer: (PrincipalId, DeviceId),
     (handed, hole): (&Missed, Option<Seq>),
     back: bool,
 ) -> Result<()> {
@@ -1261,7 +1264,7 @@ pub(crate) fn due(
         lacks,
         page,
         restrictions,
-        source: ctx.tx.get(COPY_SOURCE, space.as_bytes())?,
+        source: copy_source(ctx.tx, space)?.map(|(_, device)| device),
     })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }
@@ -1517,7 +1520,7 @@ pub(crate) fn given(
                     return Ok(());
                 };
                 if sender != gap.author
-                    && (ctx.tx.get::<DeviceId>(COPY_SOURCE, space.as_bytes())? != Some(device)
+                    && (copy_source(ctx.tx, space)? != Some((sender, device))
                         || present(ctx, space, gap.author)?)
                 {
                     return Ok(());

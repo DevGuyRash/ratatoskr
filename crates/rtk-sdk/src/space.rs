@@ -1838,13 +1838,18 @@ fn member_classes(
     .map(|posture| posture.declaration.custodian);
     Ok(MemberClasses {
         declared_custody: custody,
-        join_notice: crate::contact::join_notice(ctx, record.space, member.device)?,
+        join_notice: crate::contact::join_notice(ctx, record.space, member)?,
         since: seen_since(
             ctx.tx,
             record,
             crate::chain::slot(ctx.tx, record.space, member.principal, member.device)?,
         )?,
-        comparison: crate::verification::member_view(ctx, record.space, epoch, member.device)?,
+        comparison: crate::verification::member_view(
+            ctx,
+            record.space,
+            epoch,
+            (member.principal, member.device),
+        )?,
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
@@ -2878,6 +2883,25 @@ fn roster_devices(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DeviceId
 pub(crate) fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<DeviceCertificate>> {
     crate::succession::require_ready(ctx, space)?;
     shown_roster(ctx, space)
+}
+
+/// Whom an envelope for `device` in `space` can mean: the members whose devices have that number, or
+/// whoever is known to have it if none of them is there any more.
+pub(crate) fn holders(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<Vec<PrincipalId>> {
+    let mut here = Vec::new();
+    for member in shown_roster(ctx, space)? {
+        if member.device == device {
+            here.push(member.principal);
+        }
+    }
+    if here.is_empty() {
+        here.extend(crate::facts::principal_of(ctx.tx, device)?);
+    }
+    Ok(here)
 }
 
 /// [`roster`] for what only shows the space. A device that was started again and has not reached its

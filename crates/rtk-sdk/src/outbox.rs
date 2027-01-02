@@ -1303,7 +1303,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         // What this device seals to itself is no gift: a bridge's own platform credential.
         let given = secret.envelopes.iter();
         for envelope in given.filter(|envelope| envelope.device != ctx.inner.device) {
-            if let Some(recipient) = crate::facts::principal_of(ctx.tx, envelope.device)? {
+            for recipient in crate::space::holders(ctx, compose.space, envelope.device)? {
                 crate::secret_consent::require_recipient(ctx, recipient)?;
             }
         }

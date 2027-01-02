@@ -829,9 +829,10 @@ fn signers(ctx: &Ctx<'_>, state: &State) -> Result<BTreeSet<PrincipalId>> {
         .chain(crate::join_link::signers(policy))
         .collect();
     // Whoever waits to be readmitted is not in the group either.
-    signers.extend(crate::facts::principal_of(
+    signers.extend(crate::facts::signed_by(
         ctx.tx,
         state.statement.statement.creator_device,
+        &state.statement,
     )?);
     Ok(signers)
 }
@@ -949,7 +950,14 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, committer.0, handed, held.is_some())?;
+    missed::replace(
+        ctx,
+        space,
+        commit,
+        (committer.1, committer.0),
+        handed,
+        held.is_some(),
+    )?;
     handoff.restrictions.clone().unwrap_or_default().take(
         ctx.tx,
         space,

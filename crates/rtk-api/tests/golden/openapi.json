@@ -381,6 +381,17 @@
           "out_of_band_verified": {
             "type": "boolean"
           },
+          "principal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whose device it is. Only needed where two members' devices have the same number."
+          },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           }

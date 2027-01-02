@@ -524,7 +524,11 @@ pub(crate) fn for_invitation(
     let mut signers = BTreeSet::from([invitation.inviter, invitation.policy.creator]);
     if invitation.link.is_none() {
         let author = invitation.policy_statement.statement.creator_device;
-        signers.extend(facts::principal_of(ctx.tx, author)?);
+        signers.extend(facts::signed_by(
+            ctx.tx,
+            author,
+            &invitation.policy_statement,
+        )?);
     }
     signers
         .into_iter()

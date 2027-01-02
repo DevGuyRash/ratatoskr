@@ -653,6 +653,7 @@ async fn a_member_renews_and_vouches_through_the_daemon() {
     let mut vouch = AdmissionReattestRequest {
         space,
         device: up.device,
+        principal: None,
         out_of_band_verified: false,
     };
     let unchecked = daemon.call::<ops::AdmissionReattest>(&vouch).await;

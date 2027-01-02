@@ -2151,7 +2151,7 @@ fn evaluate_gate(
 /// Queue a receipt for the broker.
 pub(crate) fn queue_receipt(ctx: &Ctx<'_>, receipt: Signed<rtk_proto::Receipt>) -> Result<()> {
     let id = rtk_proto::tagged_digest("ratatoskr.sdk.receipt-out", &receipt)?;
-    crate::activation::keep_receipt(ctx.tx, &receipt)?;
+    crate::activation::keep_receipt(ctx, &receipt)?;
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
 

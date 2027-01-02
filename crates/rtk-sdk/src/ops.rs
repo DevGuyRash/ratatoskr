@@ -1478,7 +1478,10 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 rtk_kt::ComparisonArtifacts {
                     checkpoint: checkpoint.clone(),
-                    kt_checkpoint: crate::verification::note_for(ctx, checkpoint.statement.signer)?,
+                    kt_checkpoint: crate::verification::note_for(
+                        ctx,
+                        crate::facts::signed_by(ctx.tx, checkpoint.statement.signer, checkpoint)?,
+                    )?,
                 },
                 Some(at),
             )?;

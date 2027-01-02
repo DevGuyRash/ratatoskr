@@ -61,8 +61,8 @@ impl Binding {
         };
         if let Some(other) = self.spoke_on
             && (head(other).is_none_or(|h| h.position == 0)
-                || crate::facts::principal_of(tx, other)?
-                    .is_some_and(|owner| owner != member.principal))
+                || crate::facts::principal_of(tx, other)?.is_some()
+                    && !crate::facts::has_device(tx, member.principal, other)?)
         {
             return Ok(false);
         }

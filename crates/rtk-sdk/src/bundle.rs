@@ -824,10 +824,14 @@ struct Opened {
 /// kept, as if a space had said it: it is signed by devices of the principal that are known here.
 fn exporter_keys(
     ctx: &Ctx<'_>,
-    exporter: rtk_types::DeviceId,
-    proof: &[u8],
+    bundle: &UnverifiedBundle,
 ) -> Result<(Vec<rtk_crypto::VerifyingKey>, Option<DeviceProof>)> {
-    if exporter == ctx.inner.device {
+    let (exporter, proof) = (bundle.exporter(), bundle.exporter_proof());
+    // Another person's device can have this one's number.
+    let signer = facts::signer(ctx.tx, exporter, |key| bundle.is_signed_by(key))?;
+    if exporter == ctx.inner.device
+        && signer.is_none_or(|by| ctx.principal().is_ok_and(|me| me == by))
+    {
         let identity = ctx.identity()?;
         let keys = facts::device_keys_at(
             ctx.tx,
@@ -854,8 +858,11 @@ fn exporter_keys(
         crate::device_history::hear_all(ctx, named.principal, proof.changes)?;
         certificate = Some(proof.certificate);
     }
-    let principal =
-        facts::principal_of(ctx.tx, exporter)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let signer = match facts::signer(ctx.tx, exporter, |key| bundle.is_signed_by(key))? {
+        Some(signer) => Some(signer),
+        None => facts::principal_of(ctx.tx, exporter)?,
+    };
+    let principal = signer.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let keys = facts::device_keys_at(ctx.tx, ctx.now, &ctx.inner.trust, principal, exporter)?;
     let entry = facts::load(ctx.tx, principal)?
         .and_then(|facts| facts.entry(exporter).map(|entry| entry.certificate.clone()));
@@ -874,8 +881,7 @@ fn exporter_keys(
 /// the exporter's last key change, so any key it had while it was active will do.
 fn open(ctx: &Ctx<'_>, bytes: &[u8]) -> Result<Opened> {
     let unverified = UnverifiedBundle::decode(bytes)?;
-    let (keys, certificate) =
-        exporter_keys(ctx, unverified.exporter(), unverified.exporter_proof())?;
+    let (keys, certificate) = exporter_keys(ctx, &unverified)?;
     let key = (keys.iter())
         .find(|key| unverified.is_signed_by(key))
         .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
@@ -1322,9 +1328,8 @@ impl Endpoint {
     ) -> Result<(Vec<u8>, crate::Welcome)> {
         self.run(move |ctx| {
             let space = welcome.invitation.statement.space;
-            let principal = crate::facts::principal_of(ctx.tx, invitee_device)?
-                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if principal != welcome.invitation.statement.invitee {
+            let invitee = welcome.invitation.statement.invitee;
+            if !crate::facts::has_device(ctx.tx, invitee, invitee_device)? {
                 return Err(Outcome::NotAdmitted.into());
             }
             let binding = crate::identity_card::portable(ctx, welcome)?;

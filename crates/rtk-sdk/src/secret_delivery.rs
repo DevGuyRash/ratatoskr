@@ -51,7 +51,7 @@ pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
     let gift = crate::secret_proof::source(ctx, gift)?;
-    if gift.device == ctx.inner.device && gift.space != message.space {
+    if crate::secret_standing::made_here(ctx, &gift)? && gift.space != message.space {
         // The maker carries its own gift. Its original message stays the record of it.
         return Ok(());
     }
@@ -111,18 +111,14 @@ pub(crate) fn receive(
             // The sealed control authenticates its sender. Bind the report
             // to the exact destination device and message, never the handle
             // alone. It is advisory and cannot authorize a refund.
-            if message.space == space
-                && ctx
-                    .tx
-                    .scan::<Sent>(SENT, &[])?
-                    .into_iter()
-                    .any(|(_, (sent, gift, to, _))| {
-                        sent == message
-                            && device == to
-                            && gift.space == space
-                            && gift.device != ctx.inner.device
-                    })
-            {
+            let mut relayed = false;
+            for (_, (sent, gift, to, _)) in ctx.tx.scan::<Sent>(SENT, &[])? {
+                relayed |= sent == message
+                    && device == to
+                    && gift.space == space
+                    && !crate::secret_standing::made_here(ctx, &gift)?;
+            }
+            if message.space == space && relayed {
                 ctx.tx.put(REFUSED, &rtk_codec::to_vec(&message)?, &())?;
                 tracing::warn!(target:"rtk_sdk", %device, ?message, "recipient refused the relay; transferred uses remain spent");
             }
@@ -144,7 +140,7 @@ pub(crate) fn receive(
                 // A receipt may have crossed a delayed request. No authority
                 // is granted by answering that this sealer has nothing left.
                 if r.next.is_some()
-                    && r.gift.device == ctx.inner.device
+                    && crate::secret_standing::made_here(ctx, &r.gift)?
                     && r.gift.space == space
                     && r.recipient == principal
                     && r.device == device
@@ -166,7 +162,8 @@ pub(crate) fn receive(
                 return Ok(());
             };
             // The maker carried it here itself, and the recipient answers to it directly.
-            let own = gift.device == ctx.inner.device
+            let made = crate::secret_standing::made_here(ctx, &gift)?;
+            let own = made
                 && gift.space != space
                 && crate::secret_proof::carried_into(ctx, message, space)?;
             if r.receipt.is_some() == r.next.is_some()
@@ -190,10 +187,7 @@ pub(crate) fn receive(
                 return Ok(());
             }
             if device != r.device {
-                if own
-                    || gift.device != ctx.inner.device
-                    || crate::secret_proof::subject(ctx, message)?.is_none()
-                {
+                if own || !made || crate::secret_proof::subject(ctx, message)?.is_none() {
                     return Ok(());
                 }
                 ctx.tx.put(VIA, &r.id, &(space, principal))?;
@@ -462,7 +456,8 @@ impl Endpoint {
                 if row.onward
                     && message.space == row.gift.space
                     && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
-                    && held.header.statement.sender_device != row.gift.device
+                    && (held.sender, held.header.statement.sender_device)
+                        != (row.gift.creator, row.gift.device)
                 {
                     queue(
                         ctx,

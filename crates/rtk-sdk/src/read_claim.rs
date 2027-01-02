@@ -237,7 +237,7 @@ pub(crate) fn checked_views(
         let rtk_proto::Issuer::Device(device) = view.statement.issuer() else {
             return Err(Outcome::PolicyDenied.into());
         };
-        if crate::facts::principal_of(ctx.tx, device)? != Some(principal) {
+        if crate::facts::signed_by(ctx.tx, device, view)? != Some(principal) {
             return Err(Outcome::PolicyDenied.into());
         }
         let key = crate::evidence::historical_signer(ctx, device, view)?;

@@ -1827,6 +1827,25 @@ pub(crate) fn signer(
     Ok(None)
 }
 
+/// Whether `principal` has, or had, a device with this number. Two people can.
+pub(crate) fn has_device(tx: &Tx<'_>, principal: PrincipalId, device: DeviceId) -> Result<bool> {
+    Ok(load(tx, principal)?.is_some_and(|facts| facts.keys_of(device).next().is_some()))
+}
+
+/// Everybody known here who has, or had, a device with this number.
+pub(crate) fn holders(tx: &Tx<'_>, device: DeviceId) -> Result<Vec<PrincipalId>> {
+    let mut all = Vec::from_iter(principal_of(tx, device)?);
+    if all.is_empty() {
+        return Ok(all);
+    }
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        if !all.contains(&facts.principal()) && facts.keys_of(device).next().is_some() {
+            all.push(facts.principal());
+        }
+    }
+    Ok(all)
+}
+
 /// The principal a device belongs to, from the recorded chains: `Ok(None)` for a device no
 /// recorded chain certifies. An `Err` is this endpoint's own storage failing to be read, which
 /// says nothing about the device, and is never "not certified".

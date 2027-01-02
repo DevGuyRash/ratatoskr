@@ -1630,7 +1630,10 @@ fn content_hold(
         crate::receive::behind(ctx, space)? || crate::missed::hole(ctx.tx, space)?.is_some();
     if !uncertain
         && let Some(state) = ctx.tx.get::<CallSession>(STATE, space.as_bytes())?
-        && let Some(owner) = crate::facts::principal_of(ctx.tx, state.call.owner())?
+        && let Some(owner) = match crate::receive::message(ctx.tx, space, state.announcement.seq)? {
+            Some(announced) => Some(announced.sender),
+            None => crate::facts::principal_of(ctx.tx, state.call.owner())?,
+        }
     {
         uncertain =
             crate::missed::may_have_taken_back(ctx.tx, space, owner, state.announcement.seq)?;

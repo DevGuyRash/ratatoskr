@@ -713,8 +713,9 @@ impl Endpoint {
             for given in given {
                 let mut to_others = false;
                 for device in given.recipients {
-                    to_others |= crate::facts::principal_of(ctx.tx, device)?
-                        .is_some_and(|recipient| recipient != creator);
+                    to_others |= crate::space::holders(ctx, space, device)?
+                        .iter()
+                        .any(|recipient| *recipient != creator);
                 }
                 shared += u32::from(to_others);
             }

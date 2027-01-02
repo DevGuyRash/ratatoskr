@@ -665,7 +665,14 @@ impl Endpoint {
     ) -> Result<rtk_types::ProposalId> {
         self.run_changed(move |ctx| hold_proposal(ctx, space)).await
     }
-    pub async fn reattest_admission(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
+    /// Vouch for a member's device after a comparison outside this program. Two members' devices can
+    /// have one number, and then `member` says whose was compared.
+    pub async fn reattest_admission(
+        &self,
+        space: SpaceId,
+        device: DeviceId,
+        member: Option<rtk_types::PrincipalId>,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -675,20 +682,26 @@ impl Endpoint {
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
                 Ok(rtk_mls::Group::from_space(space).info(p, v)?)
             })?;
-            // Where two members share the number, the second is meant by its slot. The bare number
-            // would vouch for one on the strength of a comparison with the other.
-            let mut slots = Vec::new();
-            let mut shared = 0;
+            // The statement names the place. A bare number would vouch for one of two on the strength
+            // of a comparison with the other.
+            let mut meant = Vec::new();
             for m in &snapshot.members {
-                shared += usize::from(m.device == device);
-                slots.push(crate::chain::slot(ctx.tx, space, m.principal, m.device)?);
+                let place = crate::chain::slot(ctx.tx, space, m.principal, m.device)?;
+                if (m.device == device || place == device)
+                    && member.is_none_or(|member| member == m.principal)
+                {
+                    meant.push(place);
+                }
             }
-            if !slots.contains(&device) {
-                return Err(Outcome::NotFound.into());
-            }
-            if shared > 1 {
-                return Err(Outcome::PolicyDenied.into());
-            }
+            let device = match meant.as_slice() {
+                [] => return Err(Outcome::NotFound.into()),
+                [one] => *one,
+                _ => {
+                    return Err(SdkError::Invalid(
+                        "two members' devices have this number, so name the person too",
+                    ));
+                }
+            };
             // This public method is a caller's explicit out-of-band verification assertion;
             // its signature identifies the inviter who made that assertion to every peer.
             let record_signed = Signed::sign(

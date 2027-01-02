@@ -333,7 +333,7 @@ impl Endpoint {
             if package.entries.len() > 64 || package.shares.len() > 64 {
                 return Err(Outcome::Overloaded.into());
             }
-            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
+            let issuer = crate::facts::signed_by(ctx.tx, package.issuer, &signed)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let record = crate::space::load(ctx.tx, package.plan.space)?;
             if !record.policy.holds_at(issuer, "declassify", ctx.now) {

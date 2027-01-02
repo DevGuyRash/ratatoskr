@@ -7,7 +7,7 @@ use crate::{Result, SdkError, StartupState};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_mls::Group;
 use rtk_proto::{Signed, Statement};
-use rtk_types::{DeviceId, Outcome, SpaceId, Timestamp};
+use rtk_types::{DeviceId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Device-signed monotonic state registered with the broker at every send/commit.
@@ -450,9 +450,15 @@ const SEEN: &str = "generation-seen";
 const RETURNED: &str = "generation-returned";
 const BROKER: &[u8] = b"startup-broker-generation";
 
-fn reader(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<rtk_crypto::VerifyingKey> {
-    let principal = crate::facts::principal_of(ctx.tx, device)?.ok_or(Outcome::NotAdmitted)?;
-    if device == ctx.inner.device
+/// A member's device. Two members' devices can have one number.
+type Reader = (PrincipalId, DeviceId);
+
+fn reader(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (principal, device): Reader,
+) -> Result<rtk_crypto::VerifyingKey> {
+    if (principal, device) == (ctx.principal()?, ctx.inner.device)
         || !crate::space::load(ctx.tx, space)?
             .policy
             .holds_at(principal, "read", ctx.now)
@@ -467,7 +473,9 @@ fn verify_peer(ctx: &Ctx<'_>, peer: &Signed<PeerGeneration>) -> Result<u64> {
     if p.device != ctx.inner.device {
         return Err(Outcome::NotAdmitted.into());
     }
-    peer.verify(&reader(ctx, p.space, p.observer)?)?;
+    let observer =
+        crate::facts::signed_by(ctx.tx, p.observer, peer)?.ok_or(Outcome::NotAdmitted)?;
+    peer.verify(&reader(ctx, p.space, (observer, p.observer))?)?;
     Ok(p.generation)
 }
 
@@ -511,7 +519,7 @@ impl Endpoint {
     async fn exchange_for(
         &self,
         space: SpaceId,
-        recipient: DeviceId,
+        recipient: Reader,
     ) -> Result<rtk_proto::GenerationExchange> {
         self.run(move |ctx| {
             let key = reader(ctx, space, recipient)?;
@@ -538,7 +546,7 @@ impl Endpoint {
                 None
             };
             Ok(rtk_proto::GenerationExchange {
-                recipient,
+                recipient: recipient.1,
                 current,
                 witnessed,
             })
@@ -549,7 +557,7 @@ impl Endpoint {
     async fn receive_exchange(
         &self,
         space: SpaceId,
-        other: DeviceId,
+        other: Reader,
         answer: Signed<rtk_proto::GenerationExchange>,
     ) -> Result<()> {
         self.run(move |ctx| {
@@ -557,8 +565,8 @@ impl Endpoint {
             let exchange = answer.verify(&key)?;
             let current = exchange.current.verify(&key)?;
             if exchange.recipient != ctx.inner.device
-                || current.device != other
-                || current.observer != other
+                || current.device != other.1
+                || current.observer != other.1
                 || current.space != space
             {
                 return Err(Outcome::NotAdmitted.into());
@@ -570,7 +578,7 @@ impl Endpoint {
                 && proof.statement.device == ctx.inner.device
                 && proof.statement.observer == ctx.inner.device
                 && proof.statement.space == space
-                && peer.statement.observer == other
+                && peer.statement.observer == other.1
                 && peer.statement.space == space
                 && verify_peer(ctx, peer)? == proof.statement.generation
             {
@@ -583,7 +591,7 @@ impl Endpoint {
 }
 
 impl crate::BrokerClient {
-    async fn exchange_with(&self, space: SpaceId, other: DeviceId) -> Result<()> {
+    async fn exchange_with(&self, space: SpaceId, other: Reader) -> Result<()> {
         let request = self.endpoint.exchange_for(space, other).await?;
         let frame = self
             .domain_request(
@@ -618,9 +626,11 @@ impl crate::BrokerClient {
                         }
                     };
                     if here && space.state == crate::SpaceState::Active {
+                        let own = (ctx.principal()?, ctx.inner.device);
                         for member in crate::space::shown_roster(ctx, space.space)? {
-                            if member.device != ctx.inner.device {
-                                pairs.push((space.space, member.device));
+                            let member = (member.principal, member.device);
+                            if member != own {
+                                pairs.push((space.space, member));
                             }
                         }
                     }

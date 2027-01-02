@@ -96,10 +96,16 @@ enum Due {
     Now(State),
 }
 
-fn heard_key(space: SpaceId, handle: SecretHandleId, device: DeviceId) -> Vec<u8> {
+/// The device comes last: [`unread`] finds the rows of a sender by it.
+fn heard_key(
+    space: SpaceId,
+    handle: SecretHandleId,
+    (maker, device): (PrincipalId, DeviceId),
+) -> Vec<u8> {
     [
         space.as_bytes().as_slice(),
         handle.as_bytes(),
+        maker.as_bytes(),
         device.as_bytes(),
     ]
     .concat()
@@ -128,9 +134,10 @@ pub(crate) fn ended_here(ctx: &Ctx<'_>, space: SpaceId, handle: SecretHandleId) 
 
 /// Whether the device that made `gift` gave its word lately that this generation stands.
 pub(crate) fn vouched(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<bool> {
-    let heard: Option<(Generation, Timestamp)> = ctx
-        .tx
-        .get(HEARD, &heard_key(gift.space, gift.handle, gift.device))?;
+    let heard: Option<(Generation, Timestamp)> = ctx.tx.get(
+        HEARD,
+        &heard_key(gift.space, gift.handle, (gift.creator, gift.device)),
+    )?;
     Ok(heard.is_some_and(|(generation, at)| {
         generation == gift.generation
             && at <= ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
@@ -185,7 +192,7 @@ fn hear(
 ) -> Result<()> {
     let gifts = secret_standing::gifts(ctx, space, handle)?;
     let mut given = gifts.iter().filter(|row| row.gift.creator == sender);
-    let key = heard_key(space, handle, device);
+    let key = heard_key(space, handle, (sender, device));
     match claim {
         Claim::End(through) => {
             if given.next().is_some() {
@@ -431,8 +438,8 @@ impl Endpoint {
     /// for good. Only then is it sure that it vouches for it no more, whatever the broker says.
     pub async fn secret_end_confirmed(&self, gift: SecretGift) -> Result<bool> {
         self.run(move |ctx| {
-            let key = heard_key(gift.space, gift.handle, gift.device);
-            Ok(gift.device == ctx.inner.device
+            let key = heard_key(gift.space, gift.handle, (gift.creator, gift.device));
+            Ok(secret_standing::made_here(ctx, &gift)?
                 || ctx.tx.get::<Option<Generation>>(END_HEARD, &key)? == Some(None))
         })
         .await
@@ -441,7 +448,7 @@ impl Endpoint {
     /// When the device that made `gift` said last that it stands, as far as this device heard.
     pub async fn secret_last_vouched(&self, gift: SecretGift) -> Result<Option<Timestamp>> {
         self.run(move |ctx| {
-            let key = heard_key(gift.space, gift.handle, gift.device);
+            let key = heard_key(gift.space, gift.handle, (gift.creator, gift.device));
             let heard: Option<(Generation, Timestamp)> = ctx.tx.get(HEARD, &key)?;
             Ok(heard.map(|(_, at)| at))
         })

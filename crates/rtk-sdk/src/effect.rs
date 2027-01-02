@@ -3067,7 +3067,7 @@ pub(crate) fn apply_reconciliation(
     record: &Signed<ReconciliationRecord>,
 ) -> Result<()> {
     let reconciler = record.statement.reconciler;
-    let principal = crate::facts::principal_of(ctx.tx, reconciler)?
+    let principal = crate::facts::signed_by(ctx.tx, reconciler, record)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, reconciler, record)?;
     let held = space::load(ctx.tx, space)?;

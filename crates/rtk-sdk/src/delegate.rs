@@ -806,7 +806,7 @@ pub(crate) fn keep_attribution(
             .capability_ref
             .as_ref()
             .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
-        || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
+        || crate::facts::signed_by(ctx.tx, a.device, signed)? != Some(a.gateway)
     {
         return Err(Outcome::PolicyDenied.into());
     }
