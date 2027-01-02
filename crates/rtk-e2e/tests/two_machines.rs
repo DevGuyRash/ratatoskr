@@ -2599,32 +2599,13 @@ fn successor_statements_need_both_organizations_members_and_transfer_no_membersh
     }
 }
 
-/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
-/// the commands and the files they send each other. Then a person of one writes to a person of the
-/// other by their name there.
-#[test]
-fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
-    let there = Machine::new();
-    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
-    let _watching = [watched(&mut here), watched(&mut there)];
-    let running = peer_operators(&here, &there);
-    let (_, said) = monitor(&here);
-    assert!(
-        said.contains("ok      The certificate served to example.net"),
-        "{said}"
-    );
-    let (petra, petra_daemon, petra_id) = partner_member(&here);
-    let (nils, nils_daemon, nils_id) = partner_member(&there);
-    let status = petra.done(&["daemon", "status"]);
-    let there_org = status["partners"][0]["org"].as_str().unwrap().to_owned();
-    let here_org = nils.done(&["daemon", "status"])["partners"][0]["org"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(status["partners"][0]["domain"], "example.net", "{status}");
-    assert_eq!(status["partners"][0]["witnesses"], 2, "{status}");
-
+/// A person of this server writes to one of `there` by their name, and that one accepts. Returns
+/// their conversation, which the first one's server runs.
+fn meet(
+    there: &Server,
+    (petra, petra_id): (&Machine, &str),
+    (nils, nils_id): (&Machine, &str),
+) -> String {
     let give = json!({ "principal": nils_id, "handle": "nils@example.net" }).to_string();
     there.machine.done(&["handle", "issue", "--args", &give]);
     let ask = json!({ "handle": "nils@example.net" }).to_string();
@@ -2654,9 +2635,128 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
     let (_, code) = decision.rsplit_once("Code: ").unwrap();
     let said = nils.rtk(&["confirm", &proposal, "--code", code]);
     assert_eq!(said["reply"]["outcome"], "durably-queued", "{said}");
-    let space = petra.wait_for(&["dm", "nils@example.net"], |opened| {
+    petra.wait_for(&["dm", "nils@example.net"], |opened| {
         opened["space"].as_str().map(str::to_owned)
-    });
+    })
+}
+
+/// The server of `server` replaces its keys with everything of its own stopped, and its witnesses
+/// take the change. Nobody else is given anything.
+fn replace_server_keys(
+    server: &mut Server,
+    service: Service,
+    watching: Vec<(Machine, Service)>,
+) -> (Service, Vec<(Machine, Service)>) {
+    service.stop();
+    step(
+        &server.machine,
+        &[
+            "server",
+            "rotate-keys",
+            "--dir",
+            server.directory.to_str().unwrap(),
+        ],
+    );
+    let change = server.directory.join("server-keys.rce");
+    let watching = watching
+        .into_iter()
+        .map(|(party, witness)| {
+            witness.stop();
+            let path = party.receive(&change, "change.rce");
+            let state = party.disk.path().join("witness");
+            let state = state.to_str().unwrap();
+            let follow = ["server", "follow-keys", "--change", &path];
+            step(
+                &party,
+                &[&follow[..], &["--state-dir", state, "--witness"]].concat(),
+            );
+            let mut witness = party.command(rtkd());
+            witness.args(["witness", "--state-dir", state]);
+            let service = Service(witness.stdin(Stdio::null()).spawn().unwrap());
+            (party, service)
+        })
+        .collect();
+    let file = server.directory.join("connection.toml");
+    let shown = Machine::new().rtk(&["connect", file.to_str().unwrap()]);
+    let fingerprint = shown["connection"]["fingerprint"].as_str().unwrap();
+    assert_ne!(fingerprint, server.fingerprint);
+    server.fingerprint = fingerprint.to_owned();
+    (server.run(), watching)
+}
+
+/// PRD §§7.6, 18.1. Each of two partner servers replaces its keys in turn: first the one that runs
+/// the conversation, then the other. No operator or member of the partner is given anything. The
+/// partner's server takes the change from the greeting, its member from the other server, and both
+/// only with the word of the witnesses they pinned for that organization.
+#[test]
+fn a_conversation_between_organizations_goes_on_after_each_server_changed_its_keys() {
+    let mut here = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
+    let there = Machine::new();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let (watching_here, watching_there) = (watched(&mut here), watched(&mut there));
+    let [home, away] = peer_operators(&here, &there);
+    let (petra, petra_daemon, petra_id) = partner_member(&here);
+    let (nils, nils_daemon, nils_id) = partner_member(&there);
+    let space = meet(&there, (&petra, &petra_id), (&nils, &nils_id));
+    say(&petra, &space, "under the first keys");
+    hears(&nils, "under the first keys");
+
+    let (home, watching_here) = replace_server_keys(&mut here, home, watching_here);
+    say(&petra, &space, "the home server has a new key");
+    hears(&nils, "the home server has a new key");
+    say(&nils, &space, "an answer to the new key");
+    hears(&petra, "an answer to the new key");
+
+    let (away, watching_there) = replace_server_keys(&mut there, away, watching_there);
+    say(&nils, &space, "the other server has a new key too");
+    hears(&petra, "the other server has a new key too");
+    say(&petra, &space, "an answer across both changes");
+    hears(&nils, "an answer across both changes");
+
+    // What came in under the first keys still opens, and a later start needs no second proof.
+    nils_daemon.stop();
+    away.stop();
+    let away = there.run();
+    let (nils_daemon, still_nils) = nils.up();
+    assert_eq!(still_nils, nils_id);
+    hears(&nils, "under the first keys");
+    say(&petra, &space, "after another start");
+    hears(&nils, "after another start");
+    for daemon in [petra_daemon, nils_daemon, home, away] {
+        daemon.stop();
+    }
+    for (_, witness) in watching_here.into_iter().chain(watching_there) {
+        witness.stop();
+    }
+}
+
+/// Two operators peer their servers and list each other's organization (§18.1), with nothing but
+/// the commands and the files they send each other. Then a person of one writes to a person of the
+/// other by their name there.
+#[test]
+fn people_of_two_servers_talk_once_their_operators_peered() {
+    let mut here = Server::set_up_on(Machine::new(), rtk_testkit::free_port());
+    let there = Machine::new();
+    let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
+    let _watching = [watched(&mut here), watched(&mut there)];
+    let running = peer_operators(&here, &there);
+    let (_, said) = monitor(&here);
+    assert!(
+        said.contains("ok      The certificate served to example.net"),
+        "{said}"
+    );
+    let (petra, petra_daemon, petra_id) = partner_member(&here);
+    let (nils, nils_daemon, nils_id) = partner_member(&there);
+    let status = petra.done(&["daemon", "status"]);
+    let there_org = status["partners"][0]["org"].as_str().unwrap().to_owned();
+    let here_org = nils.done(&["daemon", "status"])["partners"][0]["org"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(status["partners"][0]["domain"], "example.net", "{status}");
+    assert_eq!(status["partners"][0]["witnesses"], 2, "{status}");
+
+    let space = meet(&there, (&petra, &petra_id), (&nils, &nils_id));
     say(&petra, &space, "greetings from example.org");
     hears(&nils, "greetings from example.org");
     say(&nils, &space, "greetings from example.net");
