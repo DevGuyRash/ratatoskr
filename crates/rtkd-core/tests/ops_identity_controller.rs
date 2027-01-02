@@ -8119,7 +8119,16 @@ async fn a_touch_approves_for_a_person_only_where_no_agent_reaches_them() {
             .cloned()
     };
     assert_eq!(listed(&touched).await, None);
+    // A change that only a person decides is proposed just where the key can confirm it.
+    let rotate = async || {
+        a.call::<ops::DeviceRotate>(&DeviceRequest {
+            device: daemon.runtime.device(),
+        })
+        .await
+    };
+    reported(rotate().await, Outcome::SeparationRequired);
     state(true).await;
+    proposed(rotate().await, Outcome::CeremonyRequired);
     // A touch over another text than the one it is given for decides nothing.
     let other = touch(proposal, Some(rtk_proto::RenderedDigest([7; 32]))).await;
     assert!(by_key(proposal, &other).await.is_err());
@@ -8131,6 +8140,7 @@ async fn a_touch_approves_for_a_person_only_where_no_agent_reaches_them() {
     // ---- It takes its word back when an administrator changed that ----
     let proposal = approval().await;
     state(false).await;
+    reported(rotate().await, Outcome::SeparationRequired);
     let touched = touch(proposal, None).await;
     assert_eq!(listed(&touched).await, None);
     ways_out(by_key(proposal, &touched).await.unwrap_err());

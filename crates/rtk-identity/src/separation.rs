@@ -604,6 +604,13 @@ impl CustodyRecords {
         }
     }
 
+    /// Whether a person whose controllers are `set` can confirm a decision on `device` with a
+    /// security key that is one of them ([`Self::touch_separation`]).
+    pub fn touch_decides(&self, set: &rtk_proto::ControllerSet, device: DeviceId) -> bool {
+        self.touch_separation(device) != ControllerSeparation::Cc3
+            && set.keys().iter().any(needs_a_person)
+    }
+
     /// The standing in force for `device`.
     pub fn latest(&self, device: DeviceId) -> Option<&DeviceStanding> {
         self.standings.get(&device)?.last()

@@ -1138,6 +1138,28 @@ pub(crate) fn complete_as(
     )
 }
 
+/// The controllers of `principal`, as far as this endpoint knows them.
+fn controllers(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<rtk_proto::ControllerSet>> {
+    Ok(
+        match crate::identity_journal::set_in_force(ctx.tx, principal)? {
+            Some(set) => Some(set),
+            None => crate::facts::load(ctx.tx, principal)?
+                .and_then(|facts| facts.credential.statement.controller_set),
+        },
+    )
+}
+
+/// Whether a person of `principal` can decide on `device` by touching a security key, apart from
+/// their agents.
+pub(crate) fn touch_decides(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    let (records, _) = crate::identity_journal::custody(ctx, principal)?;
+    Ok(controllers(ctx, principal)?.is_some_and(|set| records.touch_decides(&set, device)))
+}
+
 /// What a confirmation is worth that a person of `principal` gave by touching a security key, as it
 /// stood at `at` (§20.1, §25 B3). Refused if no key that is their controller signed exactly it.
 fn touched(
@@ -1146,12 +1168,7 @@ fn touched(
     confirmed: &CeremonyConfirmation,
     at: Timestamp,
 ) -> Result<ControllerSeparation> {
-    let set = match crate::identity_journal::set_in_force(ctx.tx, principal)? {
-        Some(set) => set,
-        None => crate::facts::load(ctx.tx, principal)?
-            .and_then(|facts| facts.credential.statement.controller_set)
-            .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
-    };
+    let set = controllers(ctx, principal)?.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
     // A key that was lost and taken back confirms nothing any more, whatever date it was given.
     let mut bindings = crate::identity_bindings::live(ctx, principal)?;
     bindings.retain(|binding| binding.revocation().is_none());

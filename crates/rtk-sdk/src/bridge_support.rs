@@ -728,7 +728,8 @@ impl Endpoint {
         .await
     }
 
-    /// Whether `principal` has an active device that [`Self::confirming_device`] accepts.
+    /// Whether `principal` has an active device that [`Self::confirming_device`] accepts, by itself
+    /// or with a touch of their security key.
     pub async fn has_confirming_device(&self, principal: PrincipalId) -> Result<bool> {
         self.run(move |ctx| {
             let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
@@ -739,7 +740,9 @@ impl Endpoint {
                 .active_devices()
             {
                 let separated = crate::ceremony::separated_device(ctx, principal, device);
-                if crate::receive::verdict(separated)?.is_ok() {
+                if crate::receive::verdict(separated)?.is_ok()
+                    || crate::ceremony::touch_decides(ctx, principal, device)?
+                {
                     return Ok(true);
                 }
             }
