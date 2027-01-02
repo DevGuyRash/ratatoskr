@@ -149,6 +149,15 @@ fn an_smime_key_is_bound_to_mail_and_nothing_else() {
             .unwrap_err(),
         IdentityError::SignatureInvalid
     );
+    // A separate certificate can hold the reading role for this same principal.
+    let encryption = KeyMaterial::X509 { spki: other.spki() };
+    let separate = holder
+        .bind(&other, &encryption, BindingRole::MailEncryption, soon)
+        .unwrap();
+    assert_eq!(separate.key(), &encryption);
+    assert_ne!(binding.key(), separate.key());
+    assert_eq!(binding.role(), BindingRole::MailSigning);
+    assert_eq!(separate.role(), BindingRole::MailEncryption);
     // The certificate lasts 20 days, and the binding no longer than that.
     assert_eq!(
         holder

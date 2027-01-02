@@ -690,7 +690,14 @@ impl Endpoint {
             if journal_report(ctx.tx, &key)?.is_some_and(|held| held.at >= signed.statement.at) {
                 return Ok(());
             }
-            ctx.tx.put(JOURNALS, &key.to_bytes(), &signed.statement)
+            ctx.tx.put(JOURNALS, &key.to_bytes(), &signed.statement)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "accepted the pinned server's newer signed journal report",
+                retention_reported = signed.statement.dedup_retention.is_some()
+            );
+            Ok(())
         })
         .await
     }

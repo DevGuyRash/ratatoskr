@@ -708,7 +708,21 @@ pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         }
         let config = std::fs::read_to_string(layout.broker().join("broker.toml"))?;
         let config = rtk_broker::BrokerConfig::parse(&config).map_err(domain)?;
-        let change = rtk_broker::change_keys(&config, None, lock.broker()?)
+        let pins = [connection.clone(), operator.clone()];
+        let change = rtk_broker::change_keys(&config, None, lock.broker()?, move |rotation| {
+            for mut proposed in pins {
+                if let Err(error) = follow(&mut proposed, rotation)
+                    .and_then(|()| proposed.to_toml().map_err(domain))
+                {
+                    let outcome = rtk_types::HasOutcome::outcome(&error);
+                    note!(Refused, Step::Session,
+                        "kept both server signers because their signed change would leave an invalid or oversized connection file",
+                        outcome = outcome);
+                    return Err(rtk_broker::BrokerError::refused(outcome));
+                }
+            }
+            Ok(())
+        })
             .await
             .map_err(domain)?;
         note!(
@@ -755,7 +769,7 @@ pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) ->
         rtk_broker::BrokerKeys::load_or_create(state, rtk_broker::KT_KEY_NAME)
             .and_then(|keys| keys.latest_rotation())
     } else {
-        rtk_broker::change_keys(&config, cluster, &held).await
+        rtk_broker::change_keys(&config, cluster, &held, |_| Ok(())).await
     }
     .map_err(domain)?;
     let name = "server-keys.rce";

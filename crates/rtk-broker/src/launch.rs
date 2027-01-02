@@ -594,6 +594,8 @@ fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
     Ok(false)
 }
 
+type CheckRotation = Box<dyn FnOnce(&crate::ServerKeyRotation) -> BrokerResult<()> + Send + Sync>;
+
 // Both operator steps use the configured stores and their ordinary opening
 // rules. They never start a listener or run the home broker's services.
 enum Job {
@@ -609,7 +611,7 @@ enum Job {
     Install(Box<crate::succession::Appointment>),
     Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
-    ChangeKeys(Option<std::path::PathBuf>),
+    ChangeKeys(Option<std::path::PathBuf>, CheckRotation),
 }
 enum Opened {
     Changed(Box<crate::ServerKeyRotation>),
@@ -668,10 +670,12 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
 /// (§7.6). The change says what the old key had vouched for, so the stores have to be whole.
 /// `cluster` is the new `cluster.seed` that the first node's change made; that node gives none.
 /// The caller holds the broker's directory, so that nothing serves from it meanwhile.
+/// Check that the exact signed transition can be published before retiring either signer.
 pub async fn change_keys(
     config: &BrokerConfig,
     cluster: Option<&std::path::Path>,
     _held: &place::Held,
+    check: impl FnOnce(&crate::ServerKeyRotation) -> BrokerResult<()> + Send + Sync + 'static,
 ) -> BrokerResult<crate::ServerKeyRotation> {
     if config.state.successor.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
@@ -682,7 +686,7 @@ pub async fn change_keys(
         return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
     }
     let personal = succession_progress(config)?;
-    let job = Job::ChangeKeys(cluster.map(std::path::Path::to_path_buf));
+    let job = Job::ChangeKeys(cluster.map(std::path::Path::to_path_buf), Box::new(check));
     match launch_stores(
         config,
         &mut copied,
@@ -1149,7 +1153,7 @@ where
     let (authority, evidence) = (authority?, evidence?);
     let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
     recovery.require_finished(Some(&config.state.dir))?;
-    if let Job::ChangeKeys(cluster) = job {
+    if let Job::ChangeKeys(cluster, check) = job {
         let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
         let journals = crate::journal::Journals::new(
             primary,
@@ -1175,12 +1179,13 @@ where
             .map(|path| self::witnessing(&config.state_path(path)))
             .transpose()?;
         let cut = everything_vouched(&journals, &keys).await?;
-        let change = keys.rotate(
+        let change = keys.rotate_checked(
             &config.state.dir,
             cluster.as_deref(),
             witnessing.as_ref(),
             &cut,
             now,
+            check,
         )?;
         return Ok(Opened::Changed(Box::new(change)));
     }
@@ -1351,7 +1356,7 @@ where
             .await?;
             Ok(Opened::Installed)
         }
-        Job::Serve { .. } | Job::ChangeKeys(_) => {
+        Job::Serve { .. } | Job::ChangeKeys(..) => {
             Err(BrokerError::Failed("expected offline action"))
         }
     }

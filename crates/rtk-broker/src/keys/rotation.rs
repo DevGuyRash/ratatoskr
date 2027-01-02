@@ -522,6 +522,18 @@ impl BrokerKeys {
         cut: &Cut,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
+        self.rotate_checked(dir, cluster, witnessing, cut, now, |_| Ok(()))
+    }
+
+    pub(crate) fn rotate_checked(
+        &self,
+        dir: &Path,
+        cluster: Option<&Path>,
+        witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        cut: &Cut,
+        now: rtk_types::Timestamp,
+        check: impl FnOnce(&ServerKeyRotation) -> BrokerResult<()>,
+    ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
         let held = shared(&dir.join(CLUSTER_FILE))?;
         if held.is_some() != self.cluster
@@ -573,6 +585,7 @@ impl BrokerKeys {
         let rotation = ServerKeyRotation::issue(self, &new, cut)?;
         // The log key a cluster was given has to be the one its first step names.
         rotation.verify()?;
+        check(&rotation)?;
         let step = Retirement {
             rotation: rotation.clone(),
             audit: audit.heads()?,

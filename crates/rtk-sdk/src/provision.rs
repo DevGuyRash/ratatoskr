@@ -354,11 +354,15 @@ impl Connection {
             },
         };
         let body = toml::to_string(&file).map_err(malformed)?;
-        Ok(format!(
+        let text = format!(
             "# Ratatoskr connection file. Everything in it is public.\n\
              # Whoever changes it decides whom your machine trusts, so compare its fingerprint with\n\
              # the operator over another channel (`rtk connect FILE` shows it).\n{body}"
-        ))
+        );
+        if text.len() > MAX_CONNECTION {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(text)
     }
 
     /// Read and check a connection file.

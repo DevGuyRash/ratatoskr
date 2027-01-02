@@ -7206,14 +7206,16 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
     use rtk_custodian::ingest::CreationApproval;
     use rtk_custodian::protocol::{AttemptReport, CreatorContext};
     use std::process::{Command, Stdio};
-    for (profile, minting, granted) in [
-        ("gcp", true, 3600),
-        ("gcp", false, 3599),
+    for (profile, minting, granted, abort) in [
+        ("gcp", true, 3600, false),
+        ("gcp", false, 3599, false),
+        // Withdraw the parent after the issuer has received its assertion.
+        ("gcp", false, 3599, true),
         // What Microsoft may grant by default, and longer than an assertion may live.
-        ("gcp", false, 5400),
-        ("azure", false, 3600),
+        ("gcp", false, 5400, false),
+        ("azure", false, 3600, false),
         // The issuer refuses the assertion.
-        ("gcp", false, 0),
+        ("gcp", false, 0, false),
     ] {
         let mut env = Env::new();
         if profile == "azure" {
@@ -7252,7 +7254,9 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         let token = data_encoding::HEXLOWER.encode(&random32());
         let ca = rtk_testkit::TestCa::new();
         let issuer_origin = Arc::new(std::sync::Mutex::new(String::new()));
+        let release = Arc::new(tokio::sync::Notify::new());
         let issuer = Fake::start(&ca, {
+            let release = release.clone();
             let (token, issuer_origin) = (token.clone(), issuer_origin.clone());
             let signature_path = env.dir.path().join("signature");
             let message_path = env.dir.path().join("message");
@@ -7280,7 +7284,8 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 if granted == 0 {
                     return Reply::Json(400, json!({"error":"invalid_grant"}));
                 }
-                Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":granted,"scope":"read"}))
+                let answer = Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":granted,"scope":"read"}));
+                if abort { Reply::Wait(release.clone(), Box::new(answer)) } else { answer }
             }
         }).await;
         *issuer_origin.lock().unwrap() = issuer.origin.clone();
@@ -7522,6 +7527,35 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 c.attempt_report(creator.principal, ext_key).await.unwrap(),
                 AttemptReport::Refused(Outcome::PolicyDenied)
             );
+            gate.close().await;
+            continue;
+        }
+        if abort {
+            let revoke = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while issuer.seen().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    c.revoke(p.handle).await.unwrap();
+                })
+                .await
+                .unwrap();
+                release.notify_one();
+            };
+            let (answer, ()) = tokio::join!(gate.call(call), revoke);
+            no_value(&answer, token.as_bytes());
+            assert_eq!(
+                c.attempt_report(creator.principal, ext_key).await.unwrap(),
+                AttemptReport::Refused(Outcome::PolicyDenied)
+            );
+            assert_eq!(
+                c.explain(child.handle).await.unwrap_err().outcome,
+                Outcome::NotFound
+            );
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(granted));
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 1);
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 0);
             gate.close().await;
             continue;
         }

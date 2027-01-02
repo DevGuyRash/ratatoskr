@@ -1485,6 +1485,32 @@ pub async fn stopped(client: &BrokerClient) {
     tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
 }
 
+pub async fn shared_space(pki: &Pki, creator: &Member) -> SpaceId {
+    creator
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "shared history".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    history: rtk_mls::HistoryPolicy::ReShare,
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {

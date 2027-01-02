@@ -658,3 +658,29 @@ fn veiled_uses_name_where_the_value_goes() {
         }
     );
 }
+
+#[test]
+fn a_new_attestation_of_the_same_key_does_not_reset_its_nonces() {
+    let mut rng = SeededRng::from_seed([7; 32]);
+    let key = SigningKey::generate(&mut rng, KeyClass::Session);
+    let mut proof = attestation(&key);
+    let mut book = PassportBook::default();
+    let original = request(&policy(), &key, 1);
+    let id = original.statement.request_id;
+    book.redeem(&original, &proof, principal(2), id, now())
+        .unwrap();
+    let later = proof.valid_until;
+    let mut next = original.statement;
+    next.attestation.push(4);
+    proof.attestation_digest = rtk_crypto::sha256(&next.attestation);
+    proof.valid_until = Timestamp::from_millis(later.as_millis() + 1000);
+    let mut reopened: PassportBook =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&book).unwrap()).unwrap();
+    let signed = rtk_proto::Signed::sign(next, &key).unwrap();
+    assert!(
+        reopened
+            .redeem(&signed, &proof, principal(2), id, later)
+            .is_err()
+    );
+    assert_eq!(reopened.retained_nonces(), 1);
+}

@@ -28,6 +28,10 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+mod agent_tickets;
+pub use agent_tickets::{
+    AgentFamilies, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+};
 mod controller;
 mod controller_recovery;
 mod core;

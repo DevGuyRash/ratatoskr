@@ -4,6 +4,8 @@
 //! one without the member whose own signatures contradicted it, and with whom they decide where
 //! nothing proves who lied; and a person accepts what a restored broker lost.
 #![cfg(unix)]
+#[path = "support/live_log.rs"]
+mod live_log;
 mod support;
 #[path = "../../rtkd-core/tests/support/governance.rs"]
 mod team;
@@ -371,7 +373,9 @@ async fn honest_members_go_on_after_a_false_anchor() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     // Alice, an agent, administers a team space with Bob, a human, and has just admitted Mallory.
-    let mut f = Fixture::with_humans(3, &[1]).await;
+    let first = tempfile::tempdir().unwrap();
+    let witnesses = live_log::start(&first.path().join("broker")).await;
+    let mut f = Fixture::with_witnesses(first, witnesses.config.clone()).await;
     let config = f.dirs[1].path().join("daemon.toml");
     let previous = std::fs::read_to_string(&config).unwrap_or_default();
     std::fs::write(
@@ -765,6 +769,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         Outcome::PolicyDenied,
         "the member the evidence names stays out"
     );
+    f.broker.shutdown().await;
 }
 
 /// The broker behind the daemons, on an address that survives it.

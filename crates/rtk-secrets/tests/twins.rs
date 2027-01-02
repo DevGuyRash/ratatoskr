@@ -350,6 +350,7 @@ fn prepared_twin_call_survives_restart_and_refunds_only_explicit_unobserved_abor
     let mut recovered: TwinGate = rtk_codec::from_slice(&bytes).unwrap();
     assert!(recovered.prepare(&charge, &mut ledgers).is_err());
     recovered.abort_unobserved(&mut ledgers).unwrap();
+    assert_eq!(recovered.completed_releases(), 1);
     assert!(ledgers.values().all(|l| l.reserved_factor() == 1));
     assert!(recovered.prepare(&charge, &mut ledgers).is_err());
     charge.release = ReleaseId([2; 16]);

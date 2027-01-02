@@ -1,14 +1,13 @@
 //! Re-sharing with a newcomer against a dishonest member (PRD §7.3, §9.4): the newcomer checks the
 //! author's commitment and signature itself, whatever the member who shares sends it.
 mod common;
-use common::{Member, introduce, join};
+use common::{Member, introduce, join, shared_space};
 use rtk_crypto::FrankingKey;
-use rtk_policy::SpaceTemplate;
 use rtk_proto::{
     Audience, ExternalPayload, Payload, PrincipalKind, SealedBody, SignedAnnotation, SignedHeader,
     TextPayload,
 };
-use rtk_sdk::{BrokerClient, Compose, SpaceKind};
+use rtk_sdk::{BrokerClient, Compose};
 use rtk_types::{
     DurationMs, HasOutcome, MessageRef, Outcome, PrincipalId, RequestId, RetentionClass, SpaceId,
 };
@@ -580,32 +579,6 @@ async fn a_shared_title_brings_the_threads_retention() {
     next_client.close().await;
     n.close().await;
     a.close().await;
-}
-
-async fn shared_space(pki: &common::Pki, creator: &Member) -> SpaceId {
-    creator
-        .endpoint
-        .create_named_space(
-            pki.template(SpaceTemplate::Team),
-            SpaceKind::Group,
-            rtk_sdk::space_management::CreationOptions {
-                name: "shared history".into(),
-                policy: None,
-                confidentiality: rtk_types::Confidentiality::Sealed,
-                discoverability: rtk_types::Discoverability::Private,
-                default_burn: None,
-                retention: None,
-                group: rtk_mls::GroupPolicy {
-                    history: rtk_mls::HistoryPolicy::ReShare,
-                    ..Default::default()
-                },
-                witness_k: None,
-                kt_max_staleness: None,
-                verified_within: None,
-            },
-        )
-        .await
-        .unwrap()
 }
 
 /// The author wrote from a phone that is out of the space again. The newcomer knows the author by an

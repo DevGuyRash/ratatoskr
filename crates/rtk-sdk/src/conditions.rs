@@ -165,17 +165,6 @@ fn settings(ctx: &Ctx<'_>, facts: &mut Observations) -> Result<()> {
             facts.observe_bound(parameter, holds, seen);
         }
     }
-    // The server keeps the keys of finished effects, and the bound relates its retention to its
-    // own retry horizon (§10.2).
-    let mut seen = Basis::now(format!(
-        "this endpoint counts on {}; how long the server keeps them is not reported",
-        Value::Duration(bounds.dedup_retention())
-    ));
-    seen.bound = Some(format!(
-        "the limit is {}",
-        Param::DedupRetention.spec().bound
-    ));
-    facts.unknown_bound(Param::DedupRetention, seen);
     Ok(())
 }
 
@@ -386,6 +375,11 @@ fn journals(ctx: &Ctx<'_>, facts: &mut Observations) -> Result<()> {
         basis::LEDGER_DURABLE,
     ];
     let limit = ctx.bounds()?.kt_max_staleness();
+    let parameter = Param::DedupRetention;
+    facts.unknown_bound(
+        parameter,
+        Basis::now("no signed server retention setting is held here"),
+    );
     let Some(report) = crate::transparency::journal_report(ctx.tx, &ctx.inner.trust.broker)? else {
         for name in names {
             facts.unknown(
@@ -395,6 +389,23 @@ fn journals(ctx: &Ctx<'_>, facts: &mut Observations) -> Result<()> {
         }
         return Ok(());
     };
+    if let Some(retention) = report.dedup_retention {
+        let value = rtk_types::defaults::Value::Duration(retention);
+        let seen = Basis::since(
+            format!("the server signed a deduplication setting of {value}. Only its operator can check actual storage. External systems have separate contracts. The limit is {}", parameter.spec().bound),
+            report.at,
+            ctx.now,
+        ).within(limit);
+        if report.at.is_fresh(ctx.now, limit) {
+            // Apply the same retry, redrive and skew bound as the server at startup.
+            let holds = rtk_types::SecurityBounds::default()
+                .set(parameter, value)
+                .is_ok();
+            facts.observe_bound(parameter, holds, seen);
+        } else {
+            facts.unknown_bound(parameter, seen);
+        }
+    }
     // The disclosure ledger is kept in the evidence journal (§7.10).
     for (name, which, seen) in [
         (names[0], "evidence", report.evidence),

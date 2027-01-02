@@ -2,8 +2,8 @@
 //! principal issues").
 //!
 //! A member that doesn't hold its organization's identity authority asks for the ticket the way an
-//! enrollment travels: its device signs, the broker relays, and the authority's daemon issues. A
-//! separately run authority isn't asked here: there a person approves the agent's device code.
+//! enrollment travels: its device signs, the broker relays, and the authority's daemon issues. An
+//! authority with its own log answers through the broker's native enrollment channel.
 use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
 use crate::{Error, Result};
@@ -33,6 +33,12 @@ enum Answer {
     NotGiven(AgentTicketRefusal),
 }
 
+/// As for recovery registration, the pinned log identifies the authority.
+pub(crate) fn separate(runtime: &EndpointRuntime) -> bool {
+    runtime.enrollment().is_ok()
+        && runtime.endpoint().kt_trust().log_key.name() != rtk_broker::KT_KEY_NAME
+}
+
 /// Have `parent`'s organization issue a ticket whose bearer token only `recipient` opens.
 pub(crate) async fn request(
     parent: &EndpointRuntime,
@@ -44,6 +50,9 @@ pub(crate) async fn request(
         .request_agent_ticket(recipient, may_add_agents)
         .await
         .map_err(domain)?;
+    if separate(parent) {
+        return crate::roles::enrollment::agent_ticket(parent, asked).await;
+    }
     let asked = Relayed::AgentTicket(
         Rce::new(&asked).map_err(|_| Error::malformed("agent ticket request"))?,
     );

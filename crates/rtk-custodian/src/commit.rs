@@ -1135,8 +1135,30 @@ impl Durable {
         if let Some(v) = changes.registry {
             state.registry = v;
         }
+        // Warn on growth, never evict evidence. Neither attestation expiry nor
+        // a restart prevents the same key and nonce from naming the same release.
+        const INTERVAL: usize = 16_384;
         if let Some(v) = changes.passports {
+            if v.retained_nonces() / INTERVAL > state.passports.retained_nonces() / INTERVAL {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "passport replay history grew by another 16384 entries, retaining it to prevent nonce reuse"
+                );
+            }
             state.passports = v;
+        }
+        for (id, gate) in &changes.twins {
+            if let Some(gate) = gate
+                && gate.completed_releases() / INTERVAL
+                    > state.twins.get(id).map_or(0, TwinGate::completed_releases) / INTERVAL
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "twin replay history grew by another 16384 entries, retaining it to prevent release reuse"
+                );
+            }
         }
         if let Some(v) = changes.releases {
             state.releases = v;

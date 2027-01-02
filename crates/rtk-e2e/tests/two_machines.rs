@@ -685,6 +685,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     // Ada's machine can't certify a further agent. It asks the organization as the agent's parent
     // (§4.2), and what it got for that doesn't stay on the disk. Bob's agent wasn't allowed to.
     let refused = bob.rtk(&["--agent", "erin", "up"]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     assert!(
         refused.to_string().contains("--may-add-agents"),
         "{refused}"
@@ -3158,6 +3159,41 @@ fn members_and_witnesses_follow_a_server_key_change() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    // A public connection can have much larger witness routes than the operator's.
+    // Leave room for the old pins but not the signed change. The stopped server
+    // must still have its old keys, so a normal rotation succeeds after trimming.
+    let public = server.directory.join("connection.toml");
+    let mut full = rtkd_core::connection::read(&public).unwrap();
+    let saved = full.to_toml().unwrap();
+    let (mut low, mut high) = (0, rtk_sdk::provision::MAX_CONNECTION);
+    let mut text = saved.clone();
+    while low + 1 < high {
+        let size = low + (high - low) / 2;
+        for route in full.witness_routes.values_mut() {
+            route.ca.resize(size, 0);
+        }
+        // Use the reader's limit independently of the writer under test.
+        match full.to_toml() {
+            Ok(candidate) if candidate.len() <= rtk_sdk::provision::MAX_CONNECTION => {
+                text = candidate;
+                low = size;
+            }
+            _ => high = size,
+        }
+    }
+    assert!(rtk_sdk::provision::MAX_CONNECTION - text.len() < 32);
+    std::fs::write(&public, &text).unwrap();
+    rtkd_core::connection::read(&public).unwrap();
+    let blocked = server
+        .machine
+        .command(rtkd())
+        .args(["server", "rotate-keys", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), text);
+    std::fs::write(&public, saved).unwrap();
     rotate(false);
     let change = server.directory.join("server-keys.rce");
     let bytes = std::fs::read(&change).unwrap();
@@ -3270,7 +3306,11 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before two changes");
     hears(&bob, "before two changes");
-    for daemon in [first, second, service] {
+    second.stop();
+    // The receiver will first meet this old-key annotation under the new pin.
+    say(&ada, &space, "accepted while away");
+    hears(&ada, "accepted while away");
+    for daemon in [first, service] {
         daemon.stop();
     }
     for _ in 0..2 {
@@ -3290,6 +3330,7 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let running = server.run();
     let (first, _) = ada.up();
     let (second, _) = bob.up();
+    hears(&bob, "accepted while away");
     say(&ada, &space, "after two changes");
     hears(&bob, "after two changes");
     hears(&bob, "before two changes");

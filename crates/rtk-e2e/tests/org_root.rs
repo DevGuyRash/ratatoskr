@@ -65,8 +65,14 @@ impl Member {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        // Each successful named up binds its working directory to that device (§4.4).
+        let workspace = match args {
+            ["--agent", name, ..] => self.workspace.path().join(name),
+            _ => self.workspace.path().to_owned(),
+        };
+        std::fs::create_dir_all(&workspace).unwrap();
         command
-            .current_dir(self.workspace.path())
+            .current_dir(workspace)
             .env_clear()
             .env("RTKD_BIN", support::binary())
             .args(["--json", "--start-daemon", "--state-dir"])
@@ -1759,4 +1765,38 @@ async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
         note.contains("cannot confirm") && !note.contains("check-code"),
         "{note}"
     );
+}
+
+/// §4.2. Only the operator uses the authority socket. The parent reaches its broker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invited_parent_adds_an_agent_under_the_separate_authoritys_live_limit() {
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let path = org.state.path().join("daemon.toml");
+    let mut config = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(config, "\n[agent-tickets]\nlive = 1").unwrap();
+    drop(config);
+    let running = host(&org).await;
+    let parent = Member::new(&provision, &kt);
+    let (id, _) = offline.invite(&org, &parent);
+    assert_eq!(parent.up(&provision)["result"]["principal"], id);
+    let agent = parent.done(&["--agent", "first", "up"]);
+    let refused = parent.run(&["--agent", "second", "up"]);
+    assert_eq!(refused["outcome"], "overloaded", "{refused}");
+    assert!(refused["retry_after"].is_number(), "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("`live`"),
+        "{refused}"
+    );
+    let roster = org_commands::operator(&org, &offline.path("operator"), "members", &[]);
+    let members = roster["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[1]["principal"], agent["principal"]);
+    assert_eq!(members[1]["agent_of"], id);
+    parent.stop();
+    running.stop().await;
 }
