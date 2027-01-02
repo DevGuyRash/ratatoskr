@@ -1933,6 +1933,15 @@ fn a_daemon_command_that_waits_for_another_daemon_can_be_stopped() {
 #[test]
 fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
     let mut machine = Installation::new();
+    // F3 pauses both agents on any unapproved destination, including the
+    // diagnostic log declared even when the first agent names no model.
+    let logs = "RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account";
+    operator_edits(
+        machine.state.path(),
+        &format!(
+            "[consent]\ninitial_direct_introductions = true\napproved_destinations = [\"{logs}\", \"local model\", \"Example AI\"]\n"
+        ),
+    );
     machine.done(None, &["up"]);
     let bob = text(&machine.done(Some("bob"), &["up"]), "principal").to_owned();
     machine.run_daemon();
@@ -1957,7 +1966,7 @@ fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
     assert!(hint.contains(&command), "{hint}");
     // What the device adds itself is in the hint, so that nobody has to look for it.
     // The daemon built by bin_path has dev-logs, independently of this test process.
-    assert!(hint.contains("RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account"), "{hint}");
+    assert!(hint.contains(logs), "{hint}");
     let answer = || {
         let guarantee = ["--guarantee", "host-confidentiality"];
         let asked = [&["security", "guarantee", id][..], &guarantee].concat();
