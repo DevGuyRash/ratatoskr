@@ -20,6 +20,17 @@ use tokio_util::sync::CancellationToken;
 
 struct Executor(Arc<rtkd_core::ops::DispatchContext>);
 impl ApiExecutor for Executor {
+    async fn decide_in_shell(
+        &self,
+        caller: ApiCaller,
+        proposal: rtk_types::ProposalId,
+        decision: rtkd_core::ceremony::ShellDecision,
+    ) -> rtkd_core::Result<serde_json::Value> {
+        self.0
+            .clone()
+            .decide_in_shell(caller, proposal, decision)
+            .await
+    }
     async fn execute(
         &self,
         _: ApiCaller,
@@ -473,7 +484,7 @@ impl Socket {
             join_driver: Default::default(),
             changes,
             tokens: tokens.clone(),
-            agents: Default::default(),
+            agents: rtkd_core::api::AgentDirectory::new(token.id()),
             caller: None,
             lifecycle: Default::default(),
         })));
@@ -2264,6 +2275,30 @@ async fn approved_copy(separate_export: bool) {
         rendered.text.contains("may outlive the source"),
         separate_export
     );
+    // Even with the right code the shared shell can only decline (§25 F1).
+    let decide = async |code| {
+        rtkd_core::api::decide_locally(
+            &a._directory.path().join("api.sock"),
+            nix::unistd::geteuid().as_raw(),
+            &a.authorization,
+            proposal,
+            &rtkd_core::ceremony::ShellDecision {
+                code,
+                decline: false,
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let shown = decide(None).await;
+    let prompt = shown["reply"]["reason"].as_str().unwrap();
+    assert!(prompt.contains("Here you can only decline it."));
+    let code = prompt.rsplit_once("Code: ").unwrap().1.trim();
+    let refused_here = decide(Some(code.to_owned())).await;
+    assert_eq!(refused_here["reply"]["outcome"], "separation-required");
+    let reason = refused_here["reply"]["reason"].as_str().unwrap();
+    assert!(reason.contains("a device of theirs that no agent can reach"));
+    assert!(reason.contains("rtkd device confirm"));
     let confirmation = team
         .alice
         .endpoint
