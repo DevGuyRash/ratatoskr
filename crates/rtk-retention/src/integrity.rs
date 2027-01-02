@@ -25,13 +25,59 @@ pub struct DeviceAuthority {
 }
 pub type DeviceRoster = BTreeMap<DeviceId, DeviceAuthority>;
 
+/// Put `authority` on the roster as a holder of `device`. Two principals can have one device number
+/// (§4.1). The second stands at its qualified number, and [`holder`] finds it.
+pub fn enroll(devices: &mut DeviceRoster, device: DeviceId, authority: DeviceAuthority) {
+    let slot = match devices.get(&device) {
+        Some(first) if first.principal != authority.principal => {
+            rtk_proto::qualified_device(authority.principal, device)
+        }
+        _ => device,
+    };
+    devices.insert(slot, authority);
+}
+
+/// The holder of `device` whose key `verifies`, or else the one that had the number first, whose
+/// key then fails the check that the caller makes with it.
+pub fn holder(
+    devices: &DeviceRoster,
+    device: DeviceId,
+    verifies: impl Fn(&VerifyingKey) -> bool,
+) -> Option<&DeviceAuthority> {
+    let first = devices.get(&device)?;
+    if verifies(&first.key) {
+        return Some(first);
+    }
+    devices
+        .iter()
+        .find(|(slot, other)| {
+            other.principal != first.principal
+                && **slot == rtk_proto::qualified_device(other.principal, device)
+                && verifies(&other.key)
+        })
+        .map(|(_, other)| other)
+        .or(Some(first))
+}
+
+/// Whether `principal` is a holder of `device`.
+pub fn holds(devices: &DeviceRoster, device: DeviceId, principal: PrincipalId) -> bool {
+    [device, rtk_proto::qualified_device(principal, device)]
+        .iter()
+        .any(|slot| {
+            devices
+                .get(slot)
+                .is_some_and(|known| known.principal == principal)
+        })
+}
+
 pub(crate) fn verify_sender<'a>(
     header: &'a SignedHeader,
     devices: &DeviceRoster,
 ) -> Result<&'a rtk_proto::PublicHeader, Error> {
-    let device = devices
-        .get(&header.statement.sender_device)
-        .ok_or(Error::Unverifiable("sender device missing from roster"))?;
+    let device = holder(devices, header.statement.sender_device, |key| {
+        header.verify(key).is_ok()
+    })
+    .ok_or(Error::Unverifiable("sender device missing from roster"))?;
     Ok(header.verify(&device.key)?)
 }
 
@@ -238,10 +284,10 @@ fn verify_authorization(
     header_authenticated: bool,
 ) -> Result<(BurnCause, Option<PrincipalId>), Error> {
     let h = &t.signed_header.statement;
-    let sender = c
-        .devices
-        .get(&h.sender_device)
-        .ok_or(Error::Unverifiable("unknown sender"))?;
+    let sender = holder(c.devices, h.sender_device, |key| {
+        t.signed_header.verify(key).is_ok()
+    })
+    .ok_or(Error::Unverifiable("unknown sender"))?;
     if !header_authenticated {
         t.signed_header.verify(&sender.key)?;
     }
@@ -363,10 +409,10 @@ fn verify_authorization(
             cause = BurnCause::Explicit;
         }
         BurnAuthorization::Explicit(request) => {
-            let d = c
-                .devices
-                .get(&request.statement.requester)
-                .ok_or(Error::Unverifiable("unknown burner"))?;
+            let d = holder(c.devices, request.statement.requester, |key| {
+                request.verify(key).is_ok()
+            })
+            .ok_or(Error::Unverifiable("unknown burner"))?;
             let request = request.verify(&d.key)?;
             require(
                 request.target == target && asked_in_time(request, a.delivered_at, t.time),
@@ -374,11 +420,9 @@ fn verify_authorization(
             )?;
             if c.own_copy_principal == Some(d.principal) {
                 require(
-                    c.recipient_endpoints.iter().any(|id| {
-                        c.devices
-                            .get(id)
-                            .is_some_and(|device| device.principal == d.principal)
-                    }),
+                    c.recipient_endpoints
+                        .iter()
+                        .any(|id| holds(c.devices, *id, d.principal)),
                     "own-copy nonrecipient",
                 )?;
                 cause = BurnCause::OwnCopy;
@@ -535,9 +579,7 @@ fn resolve_receipts(
             c.recipient_endpoints.contains(&device),
             "nonrecipient receipt",
         )?;
-        let authority = c
-            .devices
-            .get(&device)
+        let authority = holder(c.devices, device, |key| receipt.verify(key).is_ok())
             .ok_or(Error::Unverifiable("unknown receipt device"))?;
         let r = receipt.verify(&authority.key)?;
         require(
@@ -560,10 +602,10 @@ fn verify_state_message<'a>(
     let m = index
         .get(&digest)
         .ok_or(Error::Unverifiable("state message missing"))?;
-    let d = c
-        .devices
-        .get(&m.header.statement.sender_device)
-        .ok_or(Error::Unverifiable("state signer unknown"))?;
+    let d = holder(c.devices, m.header.statement.sender_device, |key| {
+        m.header.verify(key).is_ok()
+    })
+    .ok_or(Error::Unverifiable("state signer unknown"))?;
     m.header.verify(&d.key)?;
     let a = m
         .annotation
@@ -790,8 +832,7 @@ fn authenticate_checkpoint<'a>(
     devices: &DeviceRoster,
 ) -> Result<&'a Checkpoint, Error> {
     let c = &signed.statement;
-    let d = devices
-        .get(&c.signer)
+    let d = holder(devices, c.signer, |key| signed.verify(key).is_ok())
         .ok_or(Error::Unverifiable("checkpoint signer unknown"))?;
     signed.verify(&d.key)?;
     if !c.chain_heads.windows(2).all(|p| p[0].sender < p[1].sender)
@@ -852,7 +893,8 @@ pub fn covering_checkpoint(
     let mut first = None;
     for signed in checkpoints {
         let c = verify_checkpoint(signed, devices, space, epoch, authenticator)?;
-        let d = devices.get(&c.signer).ok_or(Error::CompactionPending)?;
+        let d = holder(devices, c.signer, |key| signed.verify(key).is_ok())
+            .ok_or(Error::CompactionPending)?;
         require(members.contains(&d.principal), "nonmember checkpoint")?;
         signed_by.insert(d.principal);
         if let Some(f) = first {

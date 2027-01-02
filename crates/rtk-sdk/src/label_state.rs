@@ -147,10 +147,7 @@ fn cached_inputs(
         );
     }
     for member in members {
-        if let Some(posture) = ctx
-            .tx
-            .get::<Signed<crate::MemberPosture>>("member-posture", member.device.as_bytes())?
-        {
+        if let Some(posture) = crate::posture::held(ctx.tx, (member.principal, member.device))? {
             boundary(posture.statement.at);
             boundary(posture.statement.expires);
         }
@@ -290,7 +287,12 @@ pub(crate) fn record_admission(
     // keep their original provenance even if policy or a join link has since changed.
     ctx.tx.put(
         ADMISSION,
-        &admission_key(record.space, certificate.device),
+        &crate::chain::member_key(
+            ctx.tx,
+            record.space,
+            certificate.principal,
+            certificate.device,
+        )?,
         &value,
     )
 }
@@ -335,12 +337,11 @@ fn member_host_parties(
     let mut parties: BTreeMap<_, _> = crate::gateway_inventory::records(ctx, space)?
         .into_iter()
         .map(|inventory| {
-            (
-                inventory.statement.declaration.statement.device,
-                inventory.statement.host_parties,
-            )
+            let of = &inventory.statement.declaration.statement;
+            let slot = crate::chain::slot(ctx.tx, space, of.member, of.device)?;
+            Ok((slot, inventory.statement.host_parties))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     for (key, value) in ctx
         .tx
         .scan::<BTreeSet<rtk_types::OperatingParty>>(MEMBER_HOST_PARTIES, space.as_bytes())?
@@ -476,20 +477,28 @@ pub(crate) fn inputs(
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<LabelInputs> {
     let marks = crate::facts::marks_in(ctx, space)?;
-    let present: BTreeSet<_> = certificates.iter().map(|c| c.device).collect();
+    let present: BTreeSet<_> = certificates
+        .iter()
+        .map(|c| (c.principal, c.device))
+        .collect();
     let inventories: Vec<_> = declarations
         .iter()
-        .filter(|i| present.contains(&i.declaration().device))
+        .filter(|i| present.contains(&(i.declaration().member, i.declaration().device)))
         .collect();
     let mut roster = Vec::new();
     let planned = !ctx.tx.exists(crate::store::kind::SPACE, space.as_bytes())?;
     for certificate in certificates {
-        let class = crate::posture::current(ctx.tx, &ctx.inner.trust, certificate.device, ctx.now)?
-            .map(|p| p.declaration.custodian);
-        let admission = match ctx
-            .tx
-            .get(ADMISSION, &admission_key(space, certificate.device))?
-        {
+        let class = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (certificate.principal, certificate.device),
+            ctx.now,
+        )?
+        .map(|p| p.declaration.custodian);
+        let admission = match ctx.tx.get(
+            ADMISSION,
+            &crate::chain::member_key(ctx.tx, space, certificate.principal, certificate.device)?,
+        )? {
             Some(admission) => admission,
             None if planned
                 && epoch == 0
@@ -608,7 +617,7 @@ pub(crate) fn snapshot(
     roster: &[DeviceCertificate],
 ) -> Result<LabelStateSnapshot> {
     space::load(ctx.tx, space)?;
-    let devices: BTreeSet<_> = roster.iter().map(|m| m.device).collect();
+    let devices: BTreeSet<_> = roster.iter().map(|m| (m.principal, m.device)).collect();
     let admissions = ctx
         .tx
         .scan::<AdmissionProvenance>(ADMISSION, space.as_bytes())?
@@ -650,7 +659,7 @@ pub(crate) fn snapshot(
             )?
             .into_iter()
             .map(|(_, v)| v)
-            .filter(|(_, d)| devices.contains(&d.statement.device))
+            .filter(|(_, d)| devices.contains(&(d.statement.member, d.statement.device)))
             .collect(),
     })
 }
@@ -736,7 +745,7 @@ pub(crate) fn accept_snapshot(
     for (seq, d) in &snapshot.declarations {
         ctx.tx.put(
             "egress-sequenced",
-            &[space.as_bytes().as_slice(), d.statement.device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, d.statement.member, d.statement.device)?,
             &(*seq, d),
         )?;
     }
@@ -829,8 +838,8 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let present: BTreeSet<_> = snapshot
         .members
         .iter()
-        .map(|member| member.device)
-        .collect();
+        .map(|member| crate::chain::slot(ctx.tx, space, member.principal, member.device))
+        .collect::<Result<_>>()?;
     if ctx
         .tx
         .get::<BTreeSet<DeviceId>>("label-current-devices", space.as_bytes())?
@@ -1115,10 +1124,14 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     if !members.is_empty() {
         observe(ctx, space, record.policy.generation, &input, &current)?;
     }
-    let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
+    let present: BTreeSet<_> = input
+        .roster
+        .iter()
+        .map(|m| (m.certificate.principal, m.certificate.device))
+        .collect();
     let signed_declarations: Vec<_> = declarations
         .iter()
-        .filter(|d| present.contains(&d.declaration().device))
+        .filter(|d| present.contains(&(d.declaration().member, d.declaration().device)))
         .map(|d| (d.sequence(), d.signed_declaration().clone()))
         .collect();
     let egress_changes = ctx

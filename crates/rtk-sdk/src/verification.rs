@@ -632,6 +632,7 @@ fn sign_checkpoint(
             signer: ctx.inner.device,
             readmission,
             burns,
+            later_holders: Vec::new(),
         },
         ctx.inner.keys().signing(),
     )?))

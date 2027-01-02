@@ -281,8 +281,12 @@ impl Endpoint {
     > {
         self.run(|ctx| {
             let set = crate::identity_journal::settle(ctx)?.controller_set;
-            let posture =
-                crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?;
+            let posture = crate::posture::current(
+                ctx.tx,
+                &ctx.inner.trust,
+                (ctx.principal()?, ctx.inner.device),
+                ctx.now,
+            )?;
             Ok(set
                 .iter()
                 .flat_map(|set| set.keys())

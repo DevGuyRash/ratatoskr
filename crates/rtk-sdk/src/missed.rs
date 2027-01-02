@@ -868,7 +868,7 @@ pub(crate) fn note(
         return Ok(());
     }
     let sender = match signed {
-        true => crate::facts::principal_of(ctx.tx, header.statement.sender_device)?,
+        true => crate::facts::sender(ctx.tx, header)?,
         false => None,
     };
     // What an earlier hole changed may have given its sender the right.

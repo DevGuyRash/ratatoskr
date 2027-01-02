@@ -425,7 +425,7 @@ pub(crate) fn flush_closures(ctx: &mut Ctx<'_>) -> Result<()> {
         {
             return ctx.tx.delete("handling-close-pending", key);
         }
-        let Some(claim) = held.claim.filter(|claim| claim.device == ctx.inner.device) else {
+        let Some(claim) = held.claim.filter(|claim| claim.is_own(ctx)) else {
             return Ok(());
         };
         crate::request_lifecycle::queue(
@@ -535,9 +535,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
             if held.claim.is_none_or(|claim| {
-                claim.device != ctx.inner.device
-                    || claim.generation != generation
-                    || claim.expires() <= ctx.now
+                !claim.is_own(ctx) || claim.generation != generation || claim.expires() <= ctx.now
             }) {
                 return Err(Outcome::Fenced.into());
             }

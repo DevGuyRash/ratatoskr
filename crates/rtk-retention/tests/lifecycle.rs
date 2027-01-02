@@ -225,6 +225,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
     let checkpoint = Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(2),
         chain_heads: vec![chain.head()],

@@ -86,7 +86,7 @@ pub(crate) fn prove(
     {
         return Err(Outcome::Malformed.into());
     }
-    let Some(sender) = crate::facts::principal_of(ctx.tx, device)? else {
+    let Some(sender) = crate::facts::sender(ctx.tx, header)? else {
         return Ok(());
     };
     if is_statement(header)

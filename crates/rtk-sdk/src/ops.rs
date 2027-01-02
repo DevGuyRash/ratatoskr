@@ -66,9 +66,7 @@ pub(crate) fn queue_result(
     let held = crate::request::require(ctx.tx, space, request)?;
     let claim = held
         .claim
-        .filter(|claim| {
-            claim.device == ctx.inner.device && expected.is_none_or(|g| claim.generation == g)
-        })
+        .filter(|claim| claim.is_own(ctx) && expected.is_none_or(|g| claim.generation == g))
         .ok_or(SdkError::Outcome(Outcome::Fenced))?;
     let mut compose = Compose::new(space, thread, Payload::Result(result));
     compose.reply_to = reply_to;
@@ -1477,7 +1475,7 @@ pub(crate) fn apply_sequenced(
             crate::effect::receive_attempt_copy(
                 ctx,
                 record.space,
-                header.statement.sender_device,
+                (sender, header.statement.sender_device),
                 attempt,
             )?;
         }
@@ -1624,7 +1622,7 @@ pub(crate) fn apply_sequenced(
                 ctx,
                 &header.statement,
                 result,
-                message,
+                (message, sender),
                 annotation.statement.delivered_at,
             )?;
         }
@@ -3324,8 +3322,7 @@ impl Endpoint {
             }
             if change.is_renewal() {
                 let claim = held.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
-                if claim.device != ctx.inner.device
-                    || claim.principal != ctx.principal()?
+                if !claim.is_own(ctx)
                     || claim.generation != generation
                     || claim.expires() <= ctx.now
                     || held.deadline <= ctx.now

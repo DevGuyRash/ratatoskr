@@ -476,6 +476,20 @@ pub struct ChainHead {
     pub link: ChainLink,
 }
 
+/// Where whoever comes in under a device number that another principal had first is filed in a space.
+/// It confers no authority. Every use checks the certificate's full identity.
+pub fn qualified_device(principal: rtk_types::PrincipalId, device: DeviceId) -> DeviceId {
+    let mut pair = [0; 32];
+    pair[..16].copy_from_slice(principal.as_bytes());
+    pair[16..].copy_from_slice(device.as_bytes());
+    let mut input = Vec::new();
+    rtk_codec::write_bytes(&mut input, b"member-slot");
+    rtk_codec::write_bytes(&mut input, &pair);
+    let mut id = [0; 16];
+    id.copy_from_slice(&rtk_crypto::sha256(&input)[..16]);
+    DeviceId::from_bytes(id)
+}
+
 /// A checkpoint (§9.1): signed sender-chain heads and the MLS epoch authenticator, for one space
 /// position, signed by the checkpointing device. Two different signed checkpoints for the same
 /// position are a fork (§7.7).
@@ -501,6 +515,11 @@ pub struct Checkpoint {
     /// Unlike a journal anchor this commits to what the server actually disclosed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub burns: Option<crate::FeedHead>,
+    /// The chains of members who came in under a device number that somebody else had held before
+    /// ([`qualified_device`]). Somebody who joins after the first holder left can't see that there
+    /// was one, and would file the chain under the number alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_holders: Vec<DeviceId>,
 }
 
 impl Checkpoint {

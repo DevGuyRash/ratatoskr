@@ -264,7 +264,12 @@ pub(crate) fn postures(
             continue;
         }
         let facts = crate::facts::load(ctx.tx, member.principal)?.ok_or(Outcome::NotAdmitted)?;
-        match crate::posture::signed(ctx.tx, &ctx.inner.trust, member.device, ctx.now)? {
+        match crate::posture::signed(
+            ctx.tx,
+            &ctx.inner.trust,
+            (member.principal, member.device),
+            ctx.now,
+        )? {
             Some(posture) => postures.push(posture),
             None if floor.without_separation() => {
                 crate::posture::enough_keys(&floor, &facts)?;
@@ -671,8 +676,7 @@ pub(crate) fn device_member(
     device: DeviceId,
     rules: &AuthorityRules,
 ) -> Result<Option<MemberDeclaration>> {
-    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
-        .filter(|p| p.principal == principal)
+    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
         .map(|p| p.declaration);
     if rules
         .member

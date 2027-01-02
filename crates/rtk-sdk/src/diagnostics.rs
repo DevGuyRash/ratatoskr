@@ -184,7 +184,7 @@ impl Endpoint {
                     let posture = crate::posture::current(
                         ctx.tx,
                         &ctx.inner.trust,
-                        ctx.inner.device,
+                        (me, ctx.inner.device),
                         ctx.now,
                     )?;
                     let keys = set
@@ -472,8 +472,7 @@ impl Endpoint {
             match held.claim {
                 None => Ok(None),
                 Some(claim)
-                    if claim.device == ctx.inner.device
-                        && claim.principal == ctx.principal()?
+                    if claim.held_by(ctx.principal()?, ctx.inner.device)
                         && claim.expires() > ctx.now =>
                 {
                     Ok(Some(claim.generation))

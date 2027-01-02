@@ -85,13 +85,32 @@ pub(crate) fn presented(
     }
     Ok(posture.clone())
 }
-/// The posture this device stores for `device`, and which root of its org stands behind it.
+/// The row for `device` of `principal`. Two principals can have one device number (§4.1), and the
+/// second has a row of its own, so neither speaks for the other.
+fn row(tx: &Tx<'_>, principal: PrincipalId, device: DeviceId) -> Result<DeviceId> {
+    Ok(
+        match tx.get::<Signed<MemberPosture>>(POSTURE, device.as_bytes())? {
+            Some(held) if held.statement.principal != principal => {
+                rtk_proto::qualified_device(principal, device)
+            }
+            _ => device,
+        },
+    )
+}
+/// The declaration held for a device, whatever its age: its reader judges that.
+pub(crate) fn held(
+    tx: &Tx<'_>,
+    (principal, device): (PrincipalId, DeviceId),
+) -> Result<Option<Signed<MemberPosture>>> {
+    tx.get(POSTURE, row(tx, principal, device)?.as_bytes())
+}
+/// The posture this device stores for a device, and which root of its org stands behind it.
 fn stored(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
-    device: DeviceId,
+    (principal, device): (PrincipalId, DeviceId),
 ) -> Result<Option<(Signed<MemberPosture>, SignedBy)>> {
-    let Some(value) = tx.get::<Signed<MemberPosture>>(POSTURE, device.as_bytes())? else {
+    let Some(value) = held(tx, (principal, device))? else {
         return Ok(None);
     };
     let facts = crate::facts::load(tx, value.statement.principal)?
@@ -106,7 +125,7 @@ fn stored(
         }
         return Err(crate::store::corrupt("member posture"));
     }
-    if value.statement.device != device {
+    if (value.statement.principal, value.statement.device) != (principal, device) {
         return Err(crate::store::corrupt("member posture device"));
     }
     Ok(Some((value, by)))
@@ -116,10 +135,10 @@ fn stored(
 pub(crate) fn signed(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
-    device: DeviceId,
+    of: (PrincipalId, DeviceId),
     now: Timestamp,
 ) -> Result<Option<Signed<MemberPosture>>> {
-    Ok(stored(tx, trust, device)?
+    Ok(stored(tx, trust, of)?
         .filter(|(value, by)| {
             // One signed later than `now` renewed what was in force then: none is recorded early.
             *by == SignedBy::Live && now < value.statement.expires
@@ -131,23 +150,18 @@ pub(crate) fn signed(
 pub(crate) fn current(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
-    device: DeviceId,
+    of: (PrincipalId, DeviceId),
     now: Timestamp,
 ) -> Result<Option<MemberPosture>> {
-    let Some(mut posture) = declared(tx, trust, device, now)? else {
+    let Some(mut posture) = declared(tx, trust, of, now)? else {
         return Ok(None);
     };
     if let Some(issued) = &posture.issued
-        && let Ok(key) = crate::receive::verdict(crate::facts::device_key(
-            tx,
-            now,
-            trust,
-            posture.principal,
-            device,
-        ))?
+        && let Ok(key) =
+            crate::receive::verdict(crate::facts::device_key(tx, now, trust, of.0, of.1))?
     {
         posture.declaration =
-            crate::declaration::with_stated(posture.declaration, issued, device, &key);
+            crate::declaration::with_stated(posture.declaration, issued, of.1, &key);
     }
     Ok(Some(posture))
 }
@@ -155,10 +169,10 @@ pub(crate) fn current(
 pub(crate) fn declared(
     tx: &Tx<'_>,
     trust: &crate::TrustAnchors,
-    device: DeviceId,
+    of: (PrincipalId, DeviceId),
     now: Timestamp,
 ) -> Result<Option<MemberPosture>> {
-    Ok(signed(tx, trust, device, now)?.map(|value| value.statement))
+    Ok(signed(tx, trust, of, now)?.map(|value| value.statement))
 }
 /// Whether the principal has the controller keys `floor` asks for, counted from its credential: for
 /// a space without separation, where nobody has to declare a posture.
@@ -198,10 +212,12 @@ pub(crate) fn floor(
     }
     // A root this endpoint learned of before the org's new posture leaves it without one for a
     // while. That is no word against the device: whatever needs the posture waits for it.
-    let posture = current(tx, trust, device, now)?.ok_or(match stored(tx, trust, device)? {
-        Some((_, SignedBy::Earlier | SignedBy::Replaced)) => Outcome::PolicyInputStale,
-        _ => Outcome::SeparationRequired,
-    })?;
+    let posture = current(tx, trust, (principal, device), now)?.ok_or(
+        match stored(tx, trust, (principal, device))? {
+            Some((_, SignedBy::Earlier | SignedBy::Replaced)) => Outcome::PolicyInputStale,
+            _ => Outcome::SeparationRequired,
+        },
+    )?;
     let set = crate::declaration::set_of(tx, &facts, &posture)?
         .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
     if posture.principal != principal
@@ -292,28 +308,24 @@ pub(crate) fn keep(ctx: &Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    current(ctx.tx, &ctx.inner.trust, value.device, ctx.now)?;
+    let of = (value.principal, value.device);
+    current(ctx.tx, &ctx.inner.trust, of, ctx.now)?;
     crate::declaration::may_replace(ctx, value)?;
-    if let Some(old) = ctx
-        .tx
-        .get::<Signed<MemberPosture>>(POSTURE, value.device.as_bytes())?
+    if let Some(old) = held(ctx.tx, of)?
         && old != signed
         && old.statement.generation >= value.generation
     {
         return Err(Outcome::PolicyInputStale.into());
     }
     crate::trust::keep_under(ctx, facts.credential.statement.org)?;
-    ctx.tx.put(POSTURE, value.device.as_bytes(), &signed)
+    ctx.tx
+        .put(POSTURE, row(ctx.tx, of.0, of.1)?.as_bytes(), &signed)
 }
 /// [`keep`] a posture declaration, and take up what waited for it.
 pub(crate) fn record(ctx: &mut Ctx<'_>, signed: Signed<MemberPosture>) -> Result<()> {
     keep(ctx, signed)?;
     ctx.next_generation()?;
     crate::receive::retry_waiting(ctx)
-}
-/// The declaration held for `device`, whatever its age: its reader judges that.
-pub(crate) fn held(ctx: &Ctx<'_>, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
-    ctx.tx.get(POSTURE, device.as_bytes())
 }
 impl Endpoint {
     /// Record classifier/deployment facts authenticated by the principal's pinned org root.
@@ -324,8 +336,17 @@ impl Endpoint {
     /// Current signed declaration for an exact known device.
     pub async fn posture(&self, device: DeviceId) -> Result<Option<Signed<MemberPosture>>> {
         self.run(move |ctx| {
-            current(ctx.tx, &ctx.inner.trust, device, ctx.now)?;
-            ctx.tx.get(POSTURE, device.as_bytes())
+            let own = device == ctx.inner.device;
+            let principal = if own {
+                Some(ctx.principal()?)
+            } else {
+                crate::facts::principal_of(ctx.tx, device)?
+            };
+            let Some(principal) = principal else {
+                return Ok(None);
+            };
+            current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?;
+            held(ctx.tx, (principal, device))
         })
         .await
     }

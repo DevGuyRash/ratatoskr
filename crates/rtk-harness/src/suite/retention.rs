@@ -334,6 +334,7 @@ pub(super) fn compare_winners(
                     Checkpoint {
                         readmission: None,
                         burns: None,
+                        later_holders: Vec::new(),
                         space: space(),
                         position: Seq(1),
                         chain_heads: vec![chain.head()],

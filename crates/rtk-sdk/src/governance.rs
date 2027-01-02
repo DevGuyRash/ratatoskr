@@ -1968,7 +1968,8 @@ pub(crate) fn continues(
     if statement != last && statement != read {
         let device = statement.statement.creator_device;
         let later = statement.statement.generation > last.statement.generation;
-        let Some(author) = crate::facts::principal_of(ctx.tx, device)?.filter(|_| later) else {
+        let Some(author) = crate::facts::signed_by(ctx.tx, device, statement)?.filter(|_| later)
+        else {
             return Ok(false);
         };
         return entitled(&mut states, author, "space:admin", current);
@@ -2543,8 +2544,13 @@ pub(crate) fn bridge_signer(ctx: &Ctx<'_>, statement: &SignedControllerStatement
         }
         _ => return Ok(()),
     }
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .ok_or(Outcome::SeparationRequired)?;
     // Applying a journal entry already runs inside settle. Replay only
     // the controller facts here, without applying the entry again.
     let set = crate::identity_journal::state_of(ctx, ctx.principal()?)?

@@ -824,7 +824,7 @@ pub(crate) fn receive_shared(
                 || !matches!(&h.audience, Audience::Principals(owners) if owners.contains(&signal.subject))))
         || (matches!(signal.kind, SignalKind::Bounce | SignalKind::Quarantine)
             && matches!(&h.audience, Audience::Principals(to) if !to.contains(&sender)))
-        || (!defect && crate::facts::principal_of(ctx.tx, h.sender_device)? != Some(signal.subject))
+        || (!defect && crate::facts::sender(ctx.tx, &header)? != Some(signal.subject))
         || receive::message(ctx.tx, evidence.space, evidence.seq)?
             .is_some_and(|held| held.reference() != evidence)
     {

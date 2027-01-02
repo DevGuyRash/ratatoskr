@@ -1801,8 +1801,7 @@ pub(crate) fn declared_classes(
     key: &rtk_crypto::VerifyingKey,
 ) -> Result<Option<rtk_identity::DeviceClasses>> {
     Ok(
-        crate::posture::declared(ctx.tx, &ctx.inner.trust, device, ctx.clock)?
-            .filter(|posture| posture.principal == principal)
+        crate::posture::declared(ctx.tx, &ctx.inner.trust, (principal, device), ctx.clock)?
             .and_then(|posture| match posture.issued {
                 Some(issued) => issued.device_classes(device, key).cloned(),
                 None => Some(rtk_identity::DeviceClasses {
@@ -1826,9 +1825,13 @@ fn member_classes(
     member: &DeviceCertificate,
 ) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
-    let custody = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
-        .filter(|posture| posture.principal == member.principal)
-        .map(|posture| posture.declaration.custodian);
+    let custody = crate::posture::declared(
+        ctx.tx,
+        &ctx.inner.trust,
+        (member.principal, member.device),
+        ctx.clock,
+    )?
+    .map(|posture| posture.declaration.custodian);
     Ok(MemberClasses {
         declared_custody: custody,
         join_notice: crate::contact::join_notice(ctx, record.space, member.device)?,
@@ -2924,7 +2927,7 @@ fn growth_proposal(
 ) -> Result<rtk_proto::Proposal> {
     let mut known = BTreeSet::new();
     for device in &record.acknowledged_devices {
-        known.extend(facts::principal_of(ctx.tx, *device)?);
+        known.extend(facts::principal_at(ctx.tx, *device)?);
     }
     let decision =
         crate::ceremony::TypedDecision::DestinationGrowth(crate::ceremony::GrowthDecision {
@@ -3892,7 +3895,7 @@ pub(crate) fn readmit(
     let invitation = invite_by(ctx, space, certificate.principal, Way::Return)?;
     let egress = ctx.tx.get(
         "admission-egress",
-        &[space.as_bytes().as_slice(), certificate.device.as_bytes()].concat(),
+        &crate::chain::member_key(ctx.tx, space, certificate.principal, certificate.device)?,
     )?;
     admit_device(
         ctx,
@@ -5421,11 +5424,7 @@ pub(crate) fn check_admission(
     };
     let declaration = tx.get(
         "admission-egress",
-        &[
-            record.space.as_bytes().as_slice(),
-            candidate.device.as_bytes(),
-        ]
-        .concat(),
+        &crate::chain::member_key(tx, record.space, candidate.principal, candidate.device)?,
     )?;
     crate::egress::check_join_declaration(
         declaration.as_ref(),
@@ -5737,11 +5736,12 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",
-            &[
-                space.as_bytes().as_slice(),
-                offer.certificate.statement.device.as_bytes(),
-            ]
-            .concat(),
+            &crate::chain::member_key(
+                ctx.tx,
+                space,
+                offer.certificate.statement.principal,
+                offer.certificate.statement.device,
+            )?,
             d,
         )?;
     }
@@ -6369,6 +6369,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     crate::space_archive::joined(ctx, space, &welcome.checkpoint.statement.chain_heads)?;
     // What was sequenced of this device's own chain, as far as it knows.
     let members = shown_roster(ctx, space)?;
+    crate::chain::learn_later(ctx.tx, space, &welcome.checkpoint.statement)?;
     crate::chain::remember(ctx.tx, space, &members)?;
     let own_slot = crate::chain::slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)?;
     let own_sequenced = crate::chain::load(ctx.tx, space, own_slot)?;
@@ -7328,11 +7329,8 @@ pub(crate) fn record_admission_data(
     }
     facts::record_committer_admission(ctx, at, data.committer.clone())?;
     if let Some(d) = &data.egress {
-        let key = [
-            space.as_bytes().as_slice(),
-            data.certificate.statement.device.as_bytes(),
-        ]
-        .concat();
+        let of = &data.certificate.statement;
+        let key = crate::chain::member_key(ctx.tx, space, of.principal, of.device)?;
         ctx.tx.put("admission-egress", &key, d)?;
         crate::egress::applied(ctx, space, seq, d)?;
         ctx.tx.put("egress-sequenced", &key, &(seq, d))?;

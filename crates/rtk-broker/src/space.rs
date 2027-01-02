@@ -1852,25 +1852,10 @@ where
                 .custody
                 .clone()
                 .map(|anchor| rtk_proto::custody::CustodyHead {
-                    anchor,
-                    members: self
-                        .roster
-                        .members
-                        .iter()
-                        .map(|(id, entry)| {
-                            (
-                                *id,
-                                rtk_proto::custody::CustodyMember {
-                                    principal: entry.principal,
-                                    key: entry.key(),
-                                    since: entry.joined_at,
-                                },
-                            )
-                        })
-                        .collect(),
                     controls,
                     through,
                     more,
+                    ..self.roster.custody_head(anchor)
                 })
         } else {
             None
@@ -3061,9 +3046,8 @@ where
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
             None => Roster {
-                departed: BTreeMap::new(),
                 epoch: create.epoch,
-                members: BTreeMap::new(),
+                ..Roster::default()
             },
         };
         // The policy journal may already have installed the creator. The
@@ -3335,7 +3319,7 @@ where
                         if let Some(claim) = record.claim
                             && let Some(holder) = self.roster.members.get(&claim.holder)
                         {
-                            devices.insert((holder.principal, claim.holder));
+                            devices.insert((holder.principal, holder.certificate.statement.device));
                         }
                         if change == StateChange::Decline
                             && let Some(bytes) =
@@ -3347,7 +3331,10 @@ where
                                     && let Some(entry) = self.roster.members.get(device)
                                     && self.authorize_claim(entry.principal, now).is_ok()
                                 {
-                                    devices.insert((entry.principal, *device));
+                                    devices.insert((
+                                        entry.principal,
+                                        entry.certificate.statement.device,
+                                    ));
                                 }
                             }
                         }
@@ -4881,12 +4868,11 @@ where
         // A claim held by a device that was revoked or left the space is fenced (§4.7): the
         // next claimant takes the request at the next generation without waiting for the lease.
         if !requester_cancel && let Some(claim) = record.claim {
-            let holder = self.roster.members.get(&claim.holder).map(|e| e.principal);
-            let lapsed = match holder {
+            let holder = self.roster.members.get(&claim.holder);
+            let lapsed = match holder.map(|e| (e.principal, e.certificate.statement.device)) {
                 None => true,
-                Some(principal) => {
-                    self.standing_at(txn, enrollment, principal, claim.holder)
-                        .await?
+                Some((principal, device)) => {
+                    self.standing_at(txn, enrollment, principal, device).await?
                         == Standing::Inactive
                 }
             };
@@ -5079,12 +5065,16 @@ where
         txn.put(StateTable::Registers, claim_key(request), encode(&record)?)
             .await?;
         let effect_class = request_record.effect_class.unwrap_or(EffectClass::E1);
-        let executor = record.claim.map_or(slot, |claim| claim.holder);
-        let executor_key = self
+        // Attempts name the number that the device signs with. Its key tells it from another
+        // person's device of the same number, whose place in the roster differs (`slot`).
+        let holder = record.claim.map_or(slot, |claim| claim.holder);
+        let (executor, executor_key) = self
             .roster
             .members
-            .get(&executor)
-            .map_or(caller.key, RosterEntry::key);
+            .get(&holder)
+            .map_or((caller.device, caller.key), |entry| {
+                (entry.certificate.statement.device, entry.key())
+            });
         let previous = txn.get_claim(request).await?;
         // Cancellation closes the existing generation. A requester cancelling between
         // workers must not replace the executor and key recorded for that generation.
@@ -5780,6 +5770,22 @@ where
         let mut change = crate::membership::Change::default();
         for cert in &commit.adds {
             let statement = &cert.statement;
+            if self.roster.forgot(statement.device)
+                && let Some(left) = txn
+                    .get(
+                        StateTable::Registers,
+                        crate::wire::departure_key(statement.device),
+                    )
+                    .await?
+                && let first = decode::<crate::wire::Departure>(&left)?.entry.principal
+                && first != statement.principal
+            {
+                change.first_holders.insert(statement.device, first);
+                // True whether or not this commit is accepted.
+                Arc::make_mut(&mut self.roster)
+                    .first_holders
+                    .insert(statement.device, first);
+            }
             // A commit that both removes and adds a device replaces its leaf (§4.6 step 4): only
             // on that device's own request, open for an hour, under the key the roster holds.
             let slot = self.roster.slot(statement.principal, statement.device);
@@ -8734,7 +8740,8 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         };
-        let executor = caller.device;
+        // A claim is held by a place in the roster, which two people who share a number don't share.
+        let holder = self.roster.slot(caller.principal, caller.device);
         let approvals = match &event {
             EvidenceEvent::Attempt(attempt) => attempt.approvals().clone(),
             _ => BTreeSet::new(),
@@ -8781,7 +8788,7 @@ where
                     let held = record
                         .filter(|record| record.closed_at.is_none())
                         .and_then(|record| record.claim)
-                        .is_some_and(|claim| claim.accepts(executor, generation, now));
+                        .is_some_and(|claim| claim.accepts(holder, generation, now));
                     if held {
                         Ok(())
                     } else {

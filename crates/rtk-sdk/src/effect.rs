@@ -701,7 +701,7 @@ pub(crate) fn verify_local_permit(
         .ok_or_else(|| crate::store::missing("request record"))?;
     let claim = request.claim.ok_or(SdkError::Outcome(Outcome::Fenced))?;
     if request.op != op
-        || claim.device != permit.executor
+        || !claim.is_own(ctx)
         || claim.generation != permit.claim_generation
         || claim.expires() <= ctx.now
         || request.deadline <= ctx.now
@@ -1110,7 +1110,7 @@ impl EffectRunner {
                 let claim = crate::request::require(ctx.tx, space, request)?
                     .claim
                     .ok_or(SdkError::Outcome(Outcome::Fenced))?;
-                if claim.device != ctx.inner.device || claim.generation != generation {
+                if !claim.is_own(ctx) || claim.generation != generation {
                     return Err(Outcome::Fenced.into());
                 }
                 let lease_expires = claim.expires();
@@ -2246,9 +2246,7 @@ impl EffectRunner {
                         || held.result.is_some()
                         || held.header.statement.sender_device != ctx.inner.device
                         || crate::outbound::effect_id(ctx.tx, space, request)? != effect
-                        || held
-                            .claim
-                            .is_some_and(|claim| claim.device != ctx.inner.device)
+                        || held.claim.is_some_and(|claim| !claim.is_own(ctx))
                         || held.last_generation(ctx.tx)?.0 > 1
                         || (held.deadline > ctx.now
                             && held.claim.is_none_or(|claim| claim.expires() > ctx.now))
@@ -2606,7 +2604,7 @@ impl EffectRunner {
                 let posture = crate::posture::signed(
                     ctx.tx,
                     &ctx.inner.trust,
-                    confirmation.statement.device,
+                    (pending.principal, confirmation.statement.device),
                     ctx.now,
                 )?
                 .ok_or(Outcome::SeparationRequired)?;
@@ -3160,7 +3158,7 @@ pub(crate) fn record_attempt(
 pub(crate) fn receive_attempt_copy(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    sender: DeviceId,
+    (principal, sender): (rtk_types::PrincipalId, DeviceId),
     attempt: &Signed<AttemptRecord>,
 ) -> Result<()> {
     let record = &attempt.statement;
@@ -3178,14 +3176,11 @@ pub(crate) fn receive_attempt_copy(
     let Some(request) = crate::request::load(ctx.tx, space, record.request_id)? else {
         return Ok(());
     };
-    if !request
-        .claim
-        .is_some_and(|claim| claim.device == sender && claim.generation == record.claim_generation)
-    {
+    if !request.claim.is_some_and(|claim| {
+        claim.held_by(principal, sender) && claim.generation == record.claim_generation
+    }) {
         return Ok(());
     }
-    let principal = crate::facts::principal_of(ctx.tx, sender)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, sender, attempt)?;
     replay::changed(ctx.tx, space, record.request_id);
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
@@ -5447,7 +5442,7 @@ pub(crate) fn give_back(
     let held = crate::request::require(ctx.tx, space, request)?;
     if held
         .claim
-        .is_none_or(|claim| claim.device != ctx.inner.device || claim.generation != generation)
+        .is_none_or(|claim| !claim.is_own(ctx) || claim.generation != generation)
     {
         return Err(Outcome::Fenced.into());
     }
@@ -5476,7 +5471,7 @@ pub(crate) fn give_back(
 /// See [`Begun`].
 pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     let (space, request) = (held.space, held.request_id());
-    let other = held.claim.filter(|claim| claim.device != ctx.inner.device);
+    let other = held.claim.filter(|claim| !claim.is_own(ctx));
     if other.is_some_and(|claim| claim.expires() > ctx.now) {
         return Ok(Begun::Perhaps);
     }

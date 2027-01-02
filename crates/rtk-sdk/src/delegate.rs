@@ -601,7 +601,7 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
         // broker sees one device and cannot tell them apart.
         if let Some(held) = crate::request::load(ctx.tx, compose.space, request)?
             && let Some(claim) = held.claim
-            && claim.device == ctx.inner.device
+            && claim.is_own(ctx)
             && (claim.generation >= generation || claim.expires() > ctx.now)
             && claimant(ctx, compose.space, request, claim.generation)? != Some(delegate.principal)
         {

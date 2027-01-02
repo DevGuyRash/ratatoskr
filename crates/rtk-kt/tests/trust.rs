@@ -1619,6 +1619,7 @@ fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArt
             rtk_proto::Checkpoint {
                 readmission: None,
                 burns: None,
+                later_holders: Vec::new(),
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 position: rtk_types::Seq(position),
                 chain_heads: vec![],

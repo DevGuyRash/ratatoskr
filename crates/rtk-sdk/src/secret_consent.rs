@@ -844,11 +844,11 @@ impl Endpoint {
             .await?;
         let device = found.device;
         let declared = self
-            .run(move |ctx| crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now))
+            .run(move |ctx| {
+                crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)
+            })
             .await?;
-        if let Some(posture) = declared
-            && posture.principal == principal
-        {
+        if let Some(posture) = declared {
             found.enforcement = posture.declaration.enforcement;
         }
         Ok(found)

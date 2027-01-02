@@ -92,7 +92,7 @@ impl IdentityCard {
             postures.extend(crate::posture::signed(
                 ctx.tx,
                 &ctx.inner.trust,
-                device,
+                (facts.principal(), device),
                 ctx.now,
             )?);
         }

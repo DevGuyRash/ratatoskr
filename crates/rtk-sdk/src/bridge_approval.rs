@@ -2098,7 +2098,7 @@ fn carry(
                 Some(evidence) => crate::posture::signed(
                     ctx.tx,
                     &ctx.inner.trust,
-                    evidence.confirmation.statement.device,
+                    (approval.principal, evidence.confirmation.statement.device),
                     ctx.now,
                 )?,
                 None => None,

@@ -603,8 +603,8 @@ fn authenticated(
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
-    let sender = crate::facts::principal_of(ctx.tx, device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender =
+        crate::facts::sender(ctx.tx, header)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     // The sender may have rotated its key or left since.
     let key = crate::evidence::historical_signer(ctx, device, header)?;
     let roster = [(

@@ -10,6 +10,7 @@
 //! processed); from the committer-signed checkpoint carried in a Welcome for devices that sent
 //! before this endpoint joined.
 
+use rtk_broker::wire::qualified_device;
 use rtk_proto::{ChainHead, ChainLink, Checkpoint, SignedHeader};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
@@ -38,9 +39,21 @@ fn chain_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     key
 }
 
+/// Where a space keeps what it knows of one member's device ([`slot`]).
+pub(crate) fn member_key(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Vec<u8>> {
+    Ok(chain_key(space, slot(tx, space, principal, device)?))
+}
+
 // A signed header names the device number. The MLS leaf and device
 // signature establish which principal's independent chain it advances.
 const FIRST: &str = "chain-first-principal";
+/// Under the slots of everybody who came in under a number after its first holder.
+const LATER: &str = "chain-later-principal";
 
 pub(crate) fn slot(
     tx: &Tx<'_>,
@@ -50,12 +63,37 @@ pub(crate) fn slot(
 ) -> Result<DeviceId> {
     Ok(
         match tx.get::<PrincipalId>(FIRST, &chain_key(space, device))? {
-            Some(first) if first != principal => {
-                rtk_broker::wire::qualified_device(principal, device)
+            Some(first) if first != principal => qualified_device(principal, device),
+            Some(_) => device,
+            None => {
+                let own = qualified_device(principal, device);
+                if tx.exists(LATER, &chain_key(space, own))? {
+                    own
+                } else {
+                    device
+                }
             }
-            _ => device,
         },
     )
+}
+
+/// The chains that are not filed under the sender's device number, for whoever joins.
+fn later_holders(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<DeviceId>> {
+    let mut slots = Vec::new();
+    for (key, ()) in tx.scan::<()>(LATER, space.as_bytes())? {
+        let slot: [u8; 16] =
+            crate::store::exact(key.get(16..32).unwrap_or_default(), "later device holder")?;
+        slots.push(DeviceId::from_bytes(slot));
+    }
+    Ok(slots)
+}
+
+/// What the committer's checkpoint says of them, before this device files anybody's chain.
+pub(crate) fn learn_later(tx: &Tx<'_>, space: SpaceId, checkpoint: &Checkpoint) -> Result<()> {
+    for slot in &checkpoint.later_holders {
+        tx.put(LATER, &chain_key(space, *slot), &())?;
+    }
+    Ok(())
 }
 
 /// The first holder retains the pre-existing chain through departures,
@@ -67,7 +105,10 @@ pub(crate) fn remember(
 ) -> Result<()> {
     for member in members {
         let key = chain_key(space, member.device);
-        if !tx.exists(FIRST, &key)? {
+        let slot = slot(tx, space, member.principal, member.device)?;
+        if slot != member.device {
+            tx.put(LATER, &chain_key(space, slot), &())?;
+        } else if !tx.exists(FIRST, &key)? {
             tx.put(FIRST, &key, &member.principal)?;
         }
     }
@@ -332,6 +373,7 @@ pub(crate) fn checkpoint(
             signer: ctx.inner.device,
             readmission: readmission(ctx, space)?,
             burns: None,
+            later_holders: later_holders(ctx.tx, space)?,
         },
         ctx.inner.keys().signing(),
     )?)

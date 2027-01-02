@@ -680,11 +680,12 @@ impl crate::Endpoint {
     pub async fn deciding_device_named(&self) -> Result<bool> {
         self.run(|ctx| {
             let trust = &ctx.inner.trust;
-            let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
+            let me = ctx.principal()?;
+            let facts = crate::facts::load(ctx.tx, me)?
                 .ok_or(crate::SdkError::Outcome(rtk_types::Outcome::NotAdmitted))?;
             let devices = facts.device_set_with_trust(ctx.tx, ctx.now, trust)?;
             for device in devices.active_devices() {
-                let named = crate::posture::signed(ctx.tx, trust, device, ctx.now)?
+                let named = crate::posture::signed(ctx.tx, trust, (me, device), ctx.now)?
                     .and_then(|posture| posture.statement.issued?.named);
                 if named.is_some_and(|named| !named.statement.controllers.is_empty()) {
                     return Ok(true);
@@ -707,9 +708,9 @@ impl crate::Endpoint {
     ) -> Result<NamedKey> {
         let issued = self
             .run(move |ctx| {
-                let posture = crate::posture::signed(ctx.tx, &ctx.inner.trust, device, ctx.now)?
-                    .map(|signed| signed.statement)
-                    .filter(|posture| posture.principal == principal);
+                let posture =
+                    crate::posture::signed(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
+                        .map(|signed| signed.statement);
                 Ok(posture.and_then(|posture| posture.issued))
             })
             .await?;

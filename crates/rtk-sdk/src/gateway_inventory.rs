@@ -126,17 +126,24 @@ pub(crate) fn draft(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Draft>> {
             }));
         }
     }
+    let me = ctx.principal()?;
     // The Welcome can supply the device's own admission declaration before
     // it has published a standalone gateway inventory.
     let Some(own) = crate::egress::declarations(ctx, space)?
         .into_iter()
-        .find(|d| d.declaration().device == ctx.inner.device)
+        .find(|d| {
+            let d = d.declaration();
+            d.device == ctx.inner.device && d.member == me
+        })
     else {
         return Ok(None);
     };
     let host_parties = records(ctx, space)?
         .into_iter()
-        .find(|v| v.statement.declaration.statement.device == ctx.inner.device)
+        .find(|v| {
+            let d = &v.statement.declaration.statement;
+            d.device == ctx.inner.device && d.member == me
+        })
         .map(|v| v.statement.host_parties)
         .unwrap_or_default();
     Ok(Some(Draft {
@@ -680,7 +687,7 @@ fn renew_inventory(
     let keys = ctx.inner.keys();
     // A preceding draft can have been renewed after this one was written.
     // It may already be sequenced or just sealed ahead of us in the same batch.
-    let floor = crate::egress::last_issue(ctx, record.space, d.device)?
+    let floor = crate::egress::last_issue(ctx, record.space, (d.member, d.device))?
         .map_or(*prior, |old| old.max(*prior));
     let renew = d.issued_at < floor
         || verified.freshness(record.policy.generation, ctx.now.max(d.issued_at))
@@ -738,7 +745,7 @@ pub(crate) fn apply(
     }
     crate::egress::check_publication(ctx, space, &value.declaration)?;
     crate::egress::applied(ctx, space, seq, &value.declaration)?;
-    let attestation_key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    let attestation_key = crate::chain::member_key(ctx.tx, space, sender, d.device)?;
     // A fresh sequenced statement replaces this member's assertions, including
     // conservative observations imported from an inviter (PRD §3.5 input 3, §7.5).
     ctx.tx.put(
@@ -752,8 +759,9 @@ pub(crate) fn apply(
             .credential
             .statement
             .org;
-        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?
-            .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+        let posture =
+            crate::posture::declared(ctx.tx, &ctx.inner.trust, (sender, d.device), ctx.now)?
+                .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
         SequencedDeclaration::verify(
             value.declaration.clone(),
             &key,
@@ -774,12 +782,8 @@ pub(crate) fn apply(
     }
     ctx.tx.put(
         "egress-sequenced",
-        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+        &attestation_key,
         &(seq, &value.declaration),
     )?;
-    ctx.tx.put(
-        RECORD,
-        &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
-        &signed,
-    )
+    ctx.tx.put(RECORD, &attestation_key, &signed)
 }

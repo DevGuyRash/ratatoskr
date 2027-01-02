@@ -106,10 +106,11 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
         let org = member.credential.statement.org;
         // A locally enforced egress policy is the org's to declare (§7.5): what the device says of
         // its own class does not establish one.
-        let posture = crate::posture::declared(ctx.tx, &ctx.inner.trust, d.device, ctx.now)?;
+        let posture =
+            crate::posture::declared(ctx.tx, &ctx.inner.trust, (d.member, d.device), ctx.now)?;
         let attestation: Option<Signed<OrgEgressAttestation>> = ctx.tx.get(
             "egress-org-attestation",
-            &[space.as_bytes().as_slice(), d.device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, d.member, d.device)?,
         )?;
         let org_key = crate::trust::root(ctx, org)?.key();
         let local = attestation
@@ -170,13 +171,13 @@ pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Sequence
 pub(crate) fn last_issue(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    (member, device): (rtk_types::PrincipalId, DeviceId),
 ) -> Result<Option<rtk_types::Timestamp>> {
     Ok(ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>(
             "egress-sequenced",
-            &[space.as_bytes().as_slice(), device.as_bytes()].concat(),
+            &crate::chain::member_key(ctx.tx, space, member, device)?,
         )?
         .map(|(_, old)| old.statement.issued_at))
 }
@@ -200,7 +201,7 @@ pub(crate) fn check_publication(
     if let Some(approved) = &record.policy.labels.approved_destinations {
         verified.check_admission(approved).map_err(error)?;
     }
-    if last_issue(ctx, space, d.device)?.is_some_and(|old| old > d.issued_at) {
+    if last_issue(ctx, space, (d.member, d.device))?.is_some_and(|old| old > d.issued_at) {
         return Err(Outcome::PolicyInputStale.into());
     }
     let host = crate::label_state::host_parties(ctx, space, &record.policy)?;
@@ -219,7 +220,7 @@ pub(crate) fn applied(
     declaration: &Signed<EgressDeclaration>,
 ) -> Result<()> {
     let d = &declaration.statement;
-    let key = [space.as_bytes().as_slice(), d.device.as_bytes()].concat();
+    let key = crate::chain::member_key(ctx.tx, space, d.member, d.device)?;
     let old = ctx
         .tx
         .get::<(Seq, Signed<EgressDeclaration>)>("egress-sequenced", &key)?
@@ -237,7 +238,9 @@ pub(crate) fn applied(
             .map(|dest| (dest.id, dest.clone()))
             .collect(),
     };
-    if d.device != ctx.inner.device && (!event.added.is_empty() || !event.paths.is_empty()) {
+    if (d.device != ctx.inner.device || d.member != ctx.principal()?)
+        && (!event.added.is_empty() || !event.paths.is_empty())
+    {
         record_growth(ctx, space, event)?;
     }
     Ok(())
@@ -417,11 +420,15 @@ pub(crate) fn posture_allows(
         let mut peer = crate::consent::world(ctx, record, member.principal, thread)?;
         if check_class {
             peer.peer_enforcement = Some(
-                crate::posture::current(ctx.tx, &ctx.inner.trust, member.device, ctx.now)?
-                    .filter(|p| p.principal == member.principal)
-                    .map_or(rtk_types::EnforcementClass::X0, |p| {
-                        p.declaration.enforcement
-                    }),
+                crate::posture::current(
+                    ctx.tx,
+                    &ctx.inner.trust,
+                    (member.principal, member.device),
+                    ctx.now,
+                )?
+                .map_or(rtk_types::EnforcementClass::X0, |p| {
+                    p.declaration.enforcement
+                }),
             );
         }
         if !allows(&peer)? {
@@ -668,8 +675,19 @@ impl Endpoint {
             let snapshot = crate::endpoint::with_mls_read(ctx, |p, v| {
                 Ok(rtk_mls::Group::from_space(space).info(p, v)?)
             })?;
-            if !snapshot.members.iter().any(|m| m.device == device) {
+            // Where two members share the number, the second is meant by its slot. The bare number
+            // would vouch for one on the strength of a comparison with the other.
+            let mut slots = Vec::new();
+            let mut shared = 0;
+            for m in &snapshot.members {
+                shared += usize::from(m.device == device);
+                slots.push(crate::chain::slot(ctx.tx, space, m.principal, m.device)?);
+            }
+            if !slots.contains(&device) {
                 return Err(Outcome::NotFound.into());
+            }
+            if shared > 1 {
+                return Err(Outcome::PolicyDenied.into());
             }
             // This public method is a caller's explicit out-of-band verification assertion;
             // its signature identifies the inviter who made that assertion to every peer.

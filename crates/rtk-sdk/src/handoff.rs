@@ -498,8 +498,13 @@ fn check_minimum(ctx: &Ctx<'_>, minimum: Option<rtk_types::EnforcementClass>) ->
     let Some(minimum) = minimum else {
         return Ok(());
     };
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
+    let posture = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .ok_or(SdkError::Outcome(Outcome::UnsupportedForRecipient))?;
     if posture.declaration.enforcement < minimum
         || posture.declaration.custodian == rtk_types::CustodianClass::Sc3
     {

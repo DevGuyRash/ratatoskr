@@ -1447,8 +1447,7 @@ pub(crate) fn separated_device(
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<()> {
-    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
-        .filter(|p| p.principal == principal)
+    let posture = crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
         .ok_or(Outcome::SeparationRequired)?;
     check_separation(ctx, &posture)
 }

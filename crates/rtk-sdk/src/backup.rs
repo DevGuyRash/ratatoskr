@@ -671,7 +671,7 @@ impl Endpoint {
                 let statement = &header.statement;
                 messages.push(RestoredMessage {
                     message: annotation.statement.message_ref(),
-                    sender: crate::facts::principal_of(ctx.tx, statement.sender_device)?
+                    sender: crate::facts::sender(ctx.tx, &header)?
                         .ok_or_else(|| crate::store::missing("restored author"))?,
                     on_behalf_of: crate::delegate::writer(ctx, statement)?,
                     thread: statement.thread,

@@ -842,7 +842,7 @@ fn build_page(
             }
             messages += 1;
             size += body.len();
-            if let Some(author) = crate::facts::principal_of(ctx.tx, sender)?
+            if let Some(author) = crate::facts::sender(ctx.tx, &entry.header)?
                 && let std::collections::btree_map::Entry::Vacant(slot) = authors.entry(author)
                 && let Some(mut facts) = crate::facts::load(ctx.tx, author)?
             {
@@ -1361,7 +1361,7 @@ impl Endpoint {
                 let body = crate::store::stored_body(&bytes)?;
                 messages.push(ArchivedMessage {
                     message,
-                    sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
+                    sender: crate::facts::sender(ctx.tx, &entry.header)?
                         .ok_or_else(|| crate::store::missing("archived author"))?,
                     on_behalf_of: crate::delegate::writer(ctx, header)?,
                     thread: header.thread,

@@ -1141,9 +1141,9 @@ impl Endpoint {
                     op: held.op.clone(),
                     requester: held.requester,
                     deadline: held.deadline,
-                    claimed: held.claim.is_some_and(|claim| {
-                        claim.device == ctx.inner.device && claim.expires() > ctx.now
-                    }),
+                    claimed: held
+                        .claim
+                        .is_some_and(|claim| claim.is_own(ctx) && claim.expires() > ctx.now),
                 });
             }
             Ok(page)

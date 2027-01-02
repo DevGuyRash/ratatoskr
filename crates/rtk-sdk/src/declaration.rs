@@ -413,7 +413,7 @@ pub(crate) fn bases_match(posture: &MemberPosture) -> bool {
 /// An authority's declaration does not replace one the org root signed itself that still stands.
 pub(crate) fn may_replace(ctx: &Ctx<'_>, posture: &MemberPosture) -> Result<()> {
     if posture.issued.is_some()
-        && let Some(held) = held(ctx, posture.device)?
+        && let Some(held) = held(ctx.tx, (posture.principal, posture.device))?
         && root_declared(ctx, &held)?
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -487,7 +487,9 @@ pub(crate) fn catch_up(ctx: &mut Ctx<'_>, principal: PrincipalId) -> Result<()> 
         }
     }
     for (device, (generation, entry)) in latest {
-        if held(ctx, device)?.is_none_or(|held| held.statement.generation < generation) {
+        if held(ctx.tx, (principal, device))?
+            .is_none_or(|held| held.statement.generation < generation)
+        {
             learn(ctx, &entry)?;
         }
     }
@@ -506,7 +508,7 @@ pub(crate) fn has_separate_device(ctx: &Ctx<'_>, principal: PrincipalId) -> Resu
     };
     // What the org declared of a device that was removed since, or did not renew, still counts.
     for entry in &facts.chain {
-        if held(ctx, entry.certificate.statement.device)?.is_some_and(|posture| {
+        if held(ctx.tx, (principal, entry.certificate.statement.device))?.is_some_and(|posture| {
             posture.statement.declaration.controller_separation != ControllerSeparation::Cc3
         }) {
             return Ok(true);
@@ -553,7 +555,7 @@ fn owed(
         .copied()
         .filter(|device| records.latest(*device).is_some())
     {
-        let previous = held(ctx, device)?;
+        let previous = held(ctx.tx, (principal, device))?;
         if let Some(held) = &previous
             && root_declared(ctx, held)?
         {
@@ -627,7 +629,7 @@ impl Endpoint {
             let Some(standing) = records.latest(ctx.inner.device) else {
                 return Ok(None);
             };
-            let young = held(ctx, ctx.inner.device)?.is_some_and(|held| {
+            let young = held(ctx.tx, (principal, ctx.inner.device))?.is_some_and(|held| {
                 held.statement.at >= standing.at && stands(held.statement.at, ctx.now)
             });
             if young && custodian_published {

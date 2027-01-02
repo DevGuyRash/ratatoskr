@@ -99,8 +99,7 @@ fn check_device_key(
     devices: &crate::integrity::DeviceRoster,
 ) -> Result<(), Error> {
     if let Issuer::Device(device) = issuer {
-        let authority = devices
-            .get(&device)
+        let authority = crate::integrity::holder(devices, device, |known| known == key)
             .ok_or(Error::Unverifiable("receipt signer unavailable"))?;
         if authority.key != *key {
             return Err(Error::Refused(Outcome::SignatureInvalid));

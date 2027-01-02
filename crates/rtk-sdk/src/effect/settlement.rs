@@ -837,7 +837,7 @@ impl EffectRunner {
                 move |ctx| {
                     let held = crate::request::require(ctx.tx, space, request)?;
                     if !held.claim.is_some_and(|claim| {
-                        claim.device == ctx.inner.device
+                        claim.is_own(ctx)
                             && claim.generation == generation
                             && claim.expires() > ctx.now
                     }) {

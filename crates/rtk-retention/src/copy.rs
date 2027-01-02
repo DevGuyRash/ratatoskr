@@ -420,8 +420,7 @@ impl ReadClaims {
         let rtk_proto::Issuer::Device(device) = signed.statement.issuer() else {
             return Err(Error::Refused(Outcome::PolicyDenied));
         };
-        let authority = devices
-            .get(&device)
+        let authority = crate::integrity::holder(devices, device, |key| signed.verify(key).is_ok())
             .ok_or(Error::Unverifiable("read signer unavailable"))?;
         let receipt = signed.verify(&authority.key)?;
         if receipt.kind() != rtk_proto::ReceiptKind::DispatchAttempted
@@ -490,8 +489,7 @@ fn recipient_receipt(
     let rtk_proto::Issuer::Device(device) = signed.statement.issuer() else {
         return Err(Error::Refused(Outcome::PolicyDenied));
     };
-    let authority = devices
-        .get(&device)
+    let authority = crate::integrity::holder(devices, device, |key| signed.verify(key).is_ok())
         .ok_or(Error::Unverifiable("receipt device unavailable"))?;
     let receipt = signed.verify(&authority.key)?;
     if authority.principal != principal

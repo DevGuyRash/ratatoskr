@@ -543,6 +543,7 @@ fn judge_item(
                 &header,
                 payload,
                 opened.annotation().statement.message_ref(),
+                sender.principal,
             )
             .map_err(at_step(4))?;
             RequestChecked::not_a_request(&opened).map_err(|e| (4, e.outcome()))?
@@ -894,8 +895,13 @@ pub(crate) fn authority(
         } else {
             rtk_policy::InheritedConstraints::default()
         };
-        let member = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
-            .map(|p| p.declaration);
+        let member = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (sender.principal, sender.device),
+            ctx.now,
+        )?
+        .map(|p| p.declaration);
         if !inherited.permits(
             &operation,
             member.as_ref(),

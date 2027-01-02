@@ -1770,6 +1770,40 @@ pub(crate) fn is_active(
     Ok(crate::receive::verdict(key)?.is_ok())
 }
 
+/// The member at `slot` of a space ([`crate::chain::slot`]).
+pub(crate) fn principal_at(tx: &Tx<'_>, slot: DeviceId) -> Result<Option<PrincipalId>> {
+    if let Some(principal) = principal_of(tx, slot)? {
+        return Ok(Some(principal));
+    }
+    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
+        let principal = facts.principal();
+        if facts.chain.iter().any(|entry| {
+            rtk_proto::qualified_device(principal, entry.certificate.statement.device) == slot
+        }) {
+            return Ok(Some(principal));
+        }
+    }
+    Ok(None)
+}
+
+/// Who sent `header` ([`signed_by`]).
+pub(crate) fn sender(tx: &Tx<'_>, header: &rtk_proto::SignedHeader) -> Result<Option<PrincipalId>> {
+    signed_by(tx, header.statement.sender_device, header)
+}
+
+/// Who signed `statement` as `device`, a number that two people can have. If no key that this
+/// endpoint knows verifies it, the one who had the number first.
+pub(crate) fn signed_by<T: rtk_proto::Statement>(
+    tx: &Tx<'_>,
+    device: DeviceId,
+    statement: &Signed<T>,
+) -> Result<Option<PrincipalId>> {
+    match signer(tx, device, |key| statement.verify(key).is_ok())? {
+        Some(principal) => Ok(Some(principal)),
+        None => principal_of(tx, device),
+    }
+}
+
 /// Resolve a signed device number against its certified keys (§4.1).
 /// On a collision the cached owner is only a hint.
 pub(crate) fn signer(
@@ -2250,21 +2284,23 @@ pub(crate) fn verify_tombstone_with(
     let verified_generation: Option<rtk_types::Generation> =
         ctx.tx.get("burn-policy-generation", &proof_digest)?;
     let mut roster = if verified_generation.is_some() {
-        historical_burn_roster(ctx.tx, statement)?
+        let mut roster = rtk_retention::integrity::DeviceRoster::new();
+        historical_burn_roster(ctx.tx, statement, &mut roster)?;
+        roster
     } else {
         let mut roster = crate::dispatch::roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
-        if held.is_some()
-            && !roster.contains_key(&statement.signed_header.statement.sender_device)
-            && matches!(
-                statement.burn_authorization,
-                rtk_proto::BurnAuthorization::Ceiling { .. }
-                    | rtk_proto::BurnAuthorization::Projection(_)
-                    | rtk_proto::BurnAuthorization::TimeBased { .. }
-            )
-        {
+        if held.as_ref().is_some_and(|held| {
+            let device = statement.signed_header.statement.sender_device;
+            !rtk_retention::integrity::holds(&roster, device, held.sender)
+        }) && matches!(
+            statement.burn_authorization,
+            rtk_proto::BurnAuthorization::Ceiling { .. }
+                | rtk_proto::BurnAuthorization::Projection(_)
+                | rtk_proto::BurnAuthorization::TimeBased { .. }
+        ) {
             // The held header was authenticated before retirement. Automatic expiry needs
             // its historical signature, not a currently active sender (PRD §8.5–§8.6).
-            roster.extend(historical_burn_roster(ctx.tx, statement)?);
+            historical_burn_roster(ctx.tx, statement, &mut roster)?;
         }
         roster
     };
@@ -2324,26 +2360,29 @@ pub(crate) fn verify_tombstone_with(
     );
     if verified_generation.is_some()
         && let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
-        && let Some(requester) = roster.get(&request.statement.requester)
+        && let Some(requester) =
+            rtk_retention::integrity::holder(&roster, request.statement.requester, |key| {
+                request.verify(key).is_ok()
+            })
     {
         // The exact proof was already authorized, before any later rights withdrawal.
         burners.insert(requester.principal);
     }
     if let rtk_proto::BurnAuthorization::Explicit(request) = &statement.burn_authorization
-        && roster
-            .get(&request.statement.requester)
-            .is_none_or(|known| request.verify(&known.key).is_err())
+        && rtk_retention::integrity::holder(&roster, request.statement.requester, |key| {
+            request.verify(key).is_ok()
+        })
+        .is_none_or(|known| request.verify(&known.key).is_err())
         && let Some(principal) = signer(ctx.tx, request.statement.requester, |key| {
             request.verify(key).is_ok()
         })?
-        && roster
-            .get(&request.statement.requester)
-            .is_none_or(|known| known.principal != principal)
+        && !rtk_retention::integrity::holds(&roster, request.statement.requester, principal)
         && let Some(key) = device_at(ctx, principal, request.statement.requester, statement.time)?
     {
         // A removed device or another principal with the same device number.
         // Its signature identifies the principal. Check standing at the burn.
-        roster.insert(
+        rtk_retention::integrity::enroll(
+            &mut roster,
             request.statement.requester,
             rtk_retention::integrity::DeviceAuthority { principal, key },
         );
@@ -2390,7 +2429,8 @@ pub(crate) fn verify_tombstone_with(
         _ => None,
     };
     for (device, principal, key) in acknowledged.iter().flat_map(|a| &a.issuers) {
-        roster.insert(
+        rtk_retention::integrity::enroll(
+            &mut roster,
             *device,
             rtk_retention::integrity::DeviceAuthority {
                 principal: *principal,
@@ -2420,15 +2460,15 @@ pub(crate) fn verify_tombstone_with(
         .collect();
     for (header, _, principal) in &statements {
         let device = header.statement.sender_device;
-        if roster
-            .get(&device)
+        if rtk_retention::integrity::holder(&roster, device, |key| header.verify(key).is_ok())
             .is_some_and(|known| header.verify(&known.key).is_ok())
         {
             continue;
         }
         match historical_key(ctx.tx, device, header)? {
-            Some(key) if !roster.contains_key(&device) => {
-                roster.insert(
+            Some(key) if !rtk_retention::integrity::holds(&roster, device, *principal) => {
+                rtk_retention::integrity::enroll(
+                    &mut roster,
                     device,
                     rtk_retention::integrity::DeviceAuthority {
                         principal: *principal,
@@ -2637,63 +2677,49 @@ fn replaced_key(
     .then_some(held.rotation.old_key))
 }
 
-/// Resolve authenticated historical keys for an already verified proof or the held header
+/// Put the authenticated historical keys on `roster`, for an already verified proof or the held header
 /// of an automatic expiry (PRD §8.6). New explicit proofs still need active devices.
 fn historical_burn_roster(
     tx: &Tx<'_>,
     tombstone: &Tombstone,
-) -> Result<rtk_retention::integrity::DeviceRoster> {
-    let sender = tombstone.signed_header.statement.sender_device;
-    let request = match &tombstone.burn_authorization {
-        rtk_proto::BurnAuthorization::Explicit(request) => Some(request),
-        _ => None,
-    };
-    let mut needed = BTreeSet::from([sender]);
-    if let Some(request) = request {
-        needed.insert(request.statement.requester);
-    }
-    let mut roster = rtk_retention::integrity::DeviceRoster::new();
-    for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
-        for device in &needed {
-            if facts.entry(*device).is_none() {
-                continue;
-            }
-            // The key it held when it signed, which it may have replaced since (§4.5).
-            let signed = |key: &VerifyingKey| match request {
-                Some(request) if request.statement.requester == *device => {
-                    request.verify(key).is_ok()
-                }
-                _ => tombstone.signed_header.verify(key).is_ok(),
-            };
+    roster: &mut rtk_retention::integrity::DeviceRoster,
+) -> Result<()> {
+    let header = &tombstone.signed_header;
+    // The key each held when it signed, which it may have replaced since (§4.5).
+    let mut add = |device, signed: &dyn Fn(&VerifyingKey) -> bool| {
+        for (_, facts) in tx.scan::<PrincipalFacts>(kind::PEER, &[])? {
             let certified = facts
                 .chain
                 .iter()
                 .map(|entry| &entry.certificate.statement)
-                .filter(|certificate| certificate.device == *device)
+                .filter(|certificate| certificate.device == device)
                 .map(|certificate| certificate.device_key);
             let rotated = facts
                 .rotations
                 .iter()
                 .map(|record| &record.rotation)
-                .filter(|rotation| rotation.device == *device)
+                .filter(|rotation| rotation.device == device)
                 .map(|rotation| rotation.new_key);
-            if let Some(key) = certified.chain(rotated).find(signed) {
-                roster.insert(
-                    *device,
-                    rtk_retention::integrity::DeviceAuthority {
-                        principal: facts.principal(),
-                        key,
-                    },
-                );
+            if let Some(key) = certified.chain(rotated).find(|key| signed(key)) {
+                let principal = facts.principal();
+                let authority = rtk_retention::integrity::DeviceAuthority { principal, key };
+                rtk_retention::integrity::enroll(roster, device, authority);
+                return Ok(());
             }
         }
+        Err(SdkError::from(rtk_retention::Error::Unverifiable(
+            "historical burn signer unavailable",
+        )))
+    };
+    add(header.statement.sender_device, &|key| {
+        header.verify(key).is_ok()
+    })?;
+    if let rtk_proto::BurnAuthorization::Explicit(request) = &tombstone.burn_authorization {
+        add(request.statement.requester, &|key| {
+            request.verify(key).is_ok()
+        })?;
     }
-    if roster.len() != needed.len() {
-        return Err(
-            rtk_retention::Error::Unverifiable("historical burn signer unavailable").into(),
-        );
-    }
-    Ok(roster)
+    Ok(())
 }
 
 /// Exact proof identity in the trusted endpoint store preserves a committed burn (PRD §8.6).

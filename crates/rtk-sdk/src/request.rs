@@ -41,6 +41,17 @@ impl ClaimRecord {
         // A pre-upgrade claim has no proven broker deadline. Fence it until a sequenced renewal.
         self.expires_at.unwrap_or(self.at)
     }
+
+    /// Whether `principal` holds it with `device`. Two people can have the same device number.
+    pub fn held_by(self, principal: PrincipalId, device: DeviceId) -> bool {
+        self.principal == principal && self.device == device
+    }
+
+    /// Whether this device holds it.
+    pub fn is_own(self, ctx: &Ctx<'_>) -> bool {
+        ctx.principal()
+            .is_ok_and(|principal| self.held_by(principal, ctx.inner.device))
+    }
 }
 
 /// A request this endpoint holds, sent or received. Its arguments are content and live in the
@@ -458,7 +469,7 @@ pub(crate) fn apply_claim(
         }
         StateChange::Renew | StateChange::RenewFor(_) => {
             if let Some(claim) = held.claim.as_mut()
-                && claim.device == header.sender_device
+                && claim.held_by(principal, header.sender_device)
                 && claim.generation == header.claim_generation
             {
                 claim.expires_at = Some(claim.expires().max(expires()?));
@@ -467,7 +478,8 @@ pub(crate) fn apply_claim(
         }
         StateChange::Decline => {
             if held.claim.is_some_and(|claim| {
-                claim.device == header.sender_device && claim.generation == header.claim_generation
+                claim.held_by(principal, header.sender_device)
+                    && claim.generation == header.claim_generation
             }) {
                 tx.put(
                     "released-generation",
@@ -529,6 +541,7 @@ pub(crate) fn check_result(
     header: &PublicHeader,
     payload: &ResultPayload,
     message: MessageRef,
+    sender: PrincipalId,
 ) -> Result<()> {
     if header.parent_request != Some(payload.request)
         || header.claimed_state_change != Some(StateChange::Complete)
@@ -538,7 +551,7 @@ pub(crate) fn check_result(
     let held = load(tx, header.space, payload.request)?.ok_or(Outcome::PolicyDenied)?;
     crate::safety::boundary_for_result(tx, header.space, payload.request)?;
     let claim = held.claim.ok_or(Outcome::Fenced)?;
-    if claim.device != header.sender_device || claim.generation != header.claim_generation {
+    if !claim.held_by(sender, header.sender_device) || claim.generation != header.claim_generation {
         return Err(Outcome::Fenced.into());
     }
     match &held.result {
@@ -587,11 +600,11 @@ pub(crate) fn close(
     ctx: &Ctx<'_>,
     header: &PublicHeader,
     payload: &ResultPayload,
-    message: MessageRef,
+    (message, sender): (MessageRef, PrincipalId),
     at: Timestamp,
 ) -> Result<()> {
     let tx = ctx.tx;
-    check_result(tx, header, payload, message)?;
+    check_result(tx, header, payload, message, sender)?;
     let mut held = require(tx, header.space, payload.request)?;
     if held.result.is_some() {
         return Ok(());
