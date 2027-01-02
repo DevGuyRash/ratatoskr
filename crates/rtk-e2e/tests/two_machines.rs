@@ -3305,7 +3305,11 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before two changes");
     hears(&bob, "before two changes");
-    for daemon in [first, second, service] {
+    second.stop();
+    // The receiver will first meet this old-key annotation under the new pin.
+    say(&ada, &space, "accepted while away");
+    hears(&ada, "accepted while away");
+    for daemon in [first, service] {
         daemon.stop();
     }
     for _ in 0..2 {
@@ -3325,6 +3329,7 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let running = server.run();
     let (first, _) = ada.up();
     let (second, _) = bob.up();
+    hears(&bob, "accepted while away");
     say(&ada, &space, "after two changes");
     hears(&bob, "after two changes");
     hears(&bob, "before two changes");
