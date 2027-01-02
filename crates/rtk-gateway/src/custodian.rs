@@ -581,7 +581,10 @@ pub(crate) async fn parent_closed() {
     #[cfg(windows)]
     let mut pipe = tokio::io::stdin();
     #[cfg(unix)]
-    let Ok(mut pipe) = tokio::net::unix::pipe::OpenOptions::new().open_receiver("/dev/stdin")
+    // By its handle, because the App Sandbox of a macOS service refuses to open it by any name.
+    let Ok(mut pipe) = std::os::fd::AsFd::as_fd(&std::io::stdin())
+        .try_clone_to_owned()
+        .and_then(tokio::net::unix::pipe::Receiver::from_owned_fd)
     else {
         return;
     };

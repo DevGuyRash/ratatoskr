@@ -591,6 +591,8 @@ impl AgentDirectory {
         let directory = Self::new(owner);
         let root = state_dir.join("agents");
         rtk_ipc::ensure_secure_socket_dir(&root)?;
+        rtk_env::failpoint!("agents.open")
+            .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
         let mut state = directory.0.lock().await;
         state.installation = Some(installation.clone());
         for entry in std::fs::read_dir(root)? {
@@ -610,8 +612,6 @@ impl AgentDirectory {
             let Some(_id) = id else {
                 continue;
             };
-            rtk_env::failpoint!("agents.open")
-                .map_err(|_| Error::refused(Outcome::Failed, "agent identity directory"))?;
             state.reopen(tokens, &entry.path(), &installation).await;
         }
         crate::secret_state::clear_staging(state_dir);
