@@ -493,7 +493,7 @@ fn reserved_for(
 
 /// Issue a ticket for a new principal of this endpoint's org, its bearer token sealed to
 /// `recipient`.
-fn issue(
+pub(crate) fn issue(
     ctx: &mut Ctx<'_>,
     recipient: X25519Public,
     principal_kind: PrincipalKind,
@@ -653,6 +653,12 @@ pub(crate) fn enrollable(
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    // An expelled member brings in nobody with a ticket it got before.
+    if let TicketIssuer::Principal(parent) = ticket.issuer
+        && crate::departure::expelled(ctx.tx, &ctx.inner.trust, ctx.now, parent)?
+    {
+        return Err(not_usable());
+    }
     let key = claim_key(ctx)?;
     let token = rtk_crypto::hpke_open(
         &key,
@@ -667,7 +673,7 @@ pub(crate) fn enrollable(
         &token,
         presentation,
         rendering.as_deref(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
         at,
     )?;
     let principal = ticket.principal.ok_or_else(not_usable)?;
@@ -916,9 +922,22 @@ impl Endpoint {
                 None
             };
             let nonce = reserved.unwrap_or_else(|| opening(&ticket));
+            let added = match &reissue {
+                // Whose agent it is outlasts the loss of its keys.
+                Some((previous, _)) => crate::facts::load(ctx.tx, *previous)?
+                    .map(|facts| facts.credential.statement)
+                    .map(|held| crate::AddedAgent {
+                        agent_of: held.agent_of,
+                        may_add_agents: held.may_add_agents,
+                    })
+                    .unwrap_or_default(),
+                None => crate::parent_ticket::added(ctx, ticket.id)?,
+            };
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    agent_of: added.agent_of,
+                    may_add_agents: added.may_add_agents,
                     recovery_receipts: Vec::new(),
                     external_roles: Vec::new(),
                     enrollment_passkey: presentation
@@ -965,6 +984,8 @@ impl Endpoint {
                 rotations: Vec::new(),
             };
             crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone())?;
+            let from = reissue.as_ref().map(|(previous, _)| *previous);
+            crate::probation::inherit(ctx, principal, from.or(added.agent_of), &authority)?;
             let approval = LinkApproval {
                 certificate: presentation.certificate.clone(),
                 certificate_signer: enrolled.device_key,

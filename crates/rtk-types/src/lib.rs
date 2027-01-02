@@ -17,7 +17,8 @@
 //!   [`IntroductionId`] (128-bit), [`EffectId`], [`HeaderDigest`] (256-bit),
 //!   [`Seq`], [`Generation`], [`MessageRef`]. Built from bytes the caller supplies; text form
 //!   `<prefix>:<base32>`.
-//! - **Time:** [`Timestamp`] (ms since the Unix epoch) and [`DurationMs`].
+//! - **Time:** [`Timestamp`] (ms since the Unix epoch), [`DurationMs`], and [`Received`] with [`Uptime`]
+//!   for the age of what another machine dated.
 //! - **Data model:** [`Kind`]/[`ExtensionKind`], [`OpClass`], [`EffectClass`], [`E3Stance`],
 //!   [`WakeLevel`], [`Discoverability`], [`Confidentiality`], [`BurnTrigger`]/[`BurnClass`],
 //!   [`RetentionClass`].
@@ -76,4 +77,4 @@ pub use outcome::{
 };
 pub use quiet_hours::QuietHours;
 pub use secret_handle::{HandleUse, REVEAL_EQUIVALENT_LABEL, SECRET_END_NOTICE, SecretHandle};
-pub use time::{DurationMs, Timestamp};
+pub use time::{DurationMs, Received, Timestamp, Uptime};

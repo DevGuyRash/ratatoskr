@@ -104,12 +104,38 @@ impl Endpoint {
         self.run(move |ctx| gate_state(ctx, space, &right)).await
     }
 
-    /// Activation accepts only an active, separately enrolled device of this principal, which its
+    /// A reveal goes only to an active, separately enrolled device of this principal, which its
     /// org declares out of its agents' reach (§12.9, §20.1): one that is not enrolled is
     /// `not-admitted`, and one on the agent's own machine `separation-required`. Its current key comes from the authenticated device-set chain already held by the SDK.
     pub async fn secret_confirming_device(&self, device: DeviceId) -> Result<VerifyingKey> {
+        self.secret_confirming(device, None).await
+    }
+
+    /// The key of the device that confirmed `confirmed`, an activation: one that
+    /// [`Self::secret_confirming_device`] accepts, or this one where a security key that is a
+    /// controller of its person was touched and no agent reaches them (§25 B3).
+    pub async fn secret_activating_device(
+        &self,
+        confirmed: rtk_proto::CeremonyConfirmation,
+    ) -> Result<VerifyingKey> {
+        self.secret_confirming(confirmed.device, Some(confirmed))
+            .await
+    }
+
+    async fn secret_confirming(
+        &self,
+        device: DeviceId,
+        activation: Option<rtk_proto::CeremonyConfirmation>,
+    ) -> Result<VerifyingKey> {
         self.run(move |ctx| {
-            if device == ctx.inner.device {
+            if device == ctx.inner.device
+                && !activation.as_ref().is_some_and(|confirmed| {
+                    matches!(
+                        confirmed.channel,
+                        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+                    )
+                })
+            {
                 return Err(Outcome::SeparationRequired.into());
             }
             let facts = crate::facts::load(ctx.tx, ctx.principal()?)?
@@ -120,7 +146,13 @@ impl Endpoint {
                 .filter(|device| device.is_active())
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
                 .current_key();
-            crate::ceremony::separated_device(ctx, ctx.principal()?, device)?;
+            let principal = ctx.principal()?;
+            match &activation {
+                None => crate::ceremony::separated_device(ctx, principal, device)?,
+                Some(confirmed) => {
+                    crate::ceremony::separated_by(ctx, principal, confirmed, ctx.now)?;
+                }
+            }
             Ok(key)
         })
         .await
@@ -185,8 +217,9 @@ impl Endpoint {
     }
     /// Check a creator's confirmation that came with a secret (§7.11 CI-3′, §25 D4, §20.1): signed
     /// by a device its KT entry lists, on a separate-device channel, where the creator's org
-    /// declares that device out of its agents' reach. Returns that device's key and the
-    /// controller set in force for the creator; the caller compares what was confirmed.
+    /// declares that device out of its agents' reach, or by a security key that the entry says
+    /// separates a decision there. Returns that device's key and the controller set in force for
+    /// the creator; the caller compares what was confirmed.
     pub async fn check_creator_ceremony(
         &self,
         creator: PrincipalId,
@@ -203,13 +236,26 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
         let confirmed = confirmation.verify(&key)?;
         if confirmed.decision != rtk_proto::CeremonyDecision::Confirm
-            || confirmed.channel != rtk_proto::CeremonyChannel::SeparateDevice
             || confirmed.class != rtk_proto::CeremonyClass::SecretActivation
         {
             return Err(Outcome::CeremonyRequired.into());
         }
-        self.run(move |ctx| crate::ceremony::separated_device(ctx, creator, device))
-            .await?;
+        match &confirmed.channel {
+            rtk_proto::CeremonyChannel::SeparateDevice => {
+                self.run(move |ctx| crate::ceremony::separated_device(ctx, creator, device))
+                    .await?;
+            }
+            // The creator's journal need not have reached this endpoint; their entry has.
+            rtk_proto::CeremonyChannel::HardwareAuthenticator(_) => {
+                let key = entry
+                    .touch_key(confirmed, self.now())
+                    .ok_or(SdkError::Outcome(Outcome::SeparationRequired))?;
+                rtk_identity::verify_listed_presence(key, confirmed)?;
+            }
+            rtk_proto::CeremonyChannel::SharedShell => {
+                return Err(Outcome::CeremonyRequired.into());
+            }
+        }
         let controllers = entry
             .controller_set
             .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;

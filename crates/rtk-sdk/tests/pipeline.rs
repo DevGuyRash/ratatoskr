@@ -206,6 +206,87 @@ where
         Some(bob.principal)
     );
 
+    // An authenticated sender can still supply a range ending inside a character.
+    // It must not produce a badge or an injectable message.
+    let request = RequestId::from_bytes([112; 16]);
+    let header = PublicHeader {
+        request_id: request,
+        ancestry_digest: AncestryDigest::root(&space, &request),
+        idempotency_key: IdempotencyKey([112; 16]),
+        ..header_template.clone()
+    };
+    let mut body = SealedBody::new(
+        Payload::Text(TextPayload {
+            text: "é".into(),
+            supersedes: None,
+        }),
+        raw.franking(),
+    );
+    body.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(bob.principal),
+        start: 0,
+        end: 1,
+    });
+    let send = raw.seal(&pki, space, header, &body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let malformed = accepted.annotation.statement.message_ref();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history_entry(malformed)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(malformed)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::Malformed)
+    );
+    assert!(bob.endpoint.inbox_entry(malformed).await.unwrap().is_none());
+
+    // A sealed note cannot displace the latest report for a different request.
+    let header = PublicHeader {
+        kind: Kind::Progress,
+        claim_generation: Generation(1),
+        idempotency_key: IdempotencyKey([113; 16]),
+        ..header_template.clone()
+    };
+    let body = SealedBody::new(
+        Payload::Progress(rtk_proto::ProgressPayload {
+            request,
+            note: "other work".into(),
+        }),
+        raw.franking(),
+    );
+    let send = raw.seal(&pki, space, header, &body);
+    let accepted: rtk_proto::SendAccepted =
+        broker.sequence_raw(raw.device, send).await.open().unwrap();
+    let misplaced = accepted.annotation.statement.message_ref();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .history_entry(misplaced)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(misplaced)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Denied(Outcome::HeaderMismatch)
+    );
+    assert!(bob.endpoint.inbox_entry(misplaced).await.unwrap().is_none());
+
     // T-HON-1: a request whose registry `op_class` is `act` under a header saying `inform`.
     let request = RequestId::from_bytes([4; 16]);
     let header = PublicHeader {
@@ -723,6 +804,79 @@ where
                 .unwrap()
                 .is_none()
         );
+    }
+    // PC-24 (§6.7 rule 8): the words are the target's own, and the reply would keep them for an hour
+    // although the target ends after ten minutes. The sender's own endpoint inherits the class, so
+    // only a device that does not can send this.
+    let mut short = Compose::new(
+        space,
+        info.main_thread,
+        Payload::Text(TextPayload {
+            text: "gone in ten minutes".into(),
+            supersedes: None,
+        }),
+    );
+    short.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterDuration {
+            after: DurationMs::from_mins(10),
+        }]),
+        hide_until_floor: false,
+    });
+    let short = alice.endpoint.send(short).await.unwrap();
+    a.wait_accepted(short, WAIT).await.unwrap();
+    let short = alice.endpoint.sent_ref(short).await.unwrap();
+    for (key, burn_class, refused) in [
+        (47, HeaderBurnClass::default(), true),
+        (
+            48,
+            HeaderBurnClass {
+                triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                    after: DurationMs::from_mins(10),
+                }]),
+                hide_until_floor: false,
+            },
+            false,
+        ),
+    ] {
+        let request_id = RequestId::from_bytes([key; 16]);
+        let header = PublicHeader {
+            request_id,
+            ancestry_digest: AncestryDigest::root(&space, &request_id),
+            idempotency_key: IdempotencyKey([key; 16]),
+            burn_class,
+            ..header_template.clone()
+        };
+        let mut body = SealedBody::new(
+            Payload::Text(TextPayload {
+                text: "a quoting reply".into(),
+                supersedes: None,
+            }),
+            raw.franking(),
+        );
+        body.reply_to = Some(short);
+        let excerpt = rtk_proto::Excerpt::Text("ten minutes".into());
+        body.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reply = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.refusal(reply).await.unwrap().is_some()
+                    || member.endpoint.inbox_entry(reply).await.unwrap().is_some()
+            })
+            .await;
+            let refusal = member.endpoint.refusal(reply).await.unwrap();
+            assert_eq!(
+                refusal.map(|refusal| refusal.outcome),
+                refused.then_some(Outcome::QuoteWeakensClass)
+            );
+            let shown = member.endpoint.inbox_entry(reply).await.unwrap();
+            assert_eq!(shown.is_none(), refused);
+        }
     }
     // A reference to another message than the one at that position, or to one that comes later:
     // the reply arrives, flagged, and its excerpt is not shown although the held message holds

@@ -21,6 +21,46 @@ fn websocket_broker_configuration_accepts_the_shipped_session_path() {
     );
 }
 
+/// The ceilings an operator writes into `daemon.toml` are the ones that count for its agents. What it
+/// leaves out caps nothing (PRD §12.9).
+#[test]
+fn the_consent_ceilings_of_the_file_reach_the_agents() {
+    use rtk_proto::{ConsentAction, DerivativeValue};
+    let org = rtk_types::OrgId::from_bytes([7; 16]);
+    let read = |text: &str| {
+        DaemonConfig::from_toml(text).map(|config| {
+            let again = DaemonConfig::from_toml(&config.to_toml().unwrap()).unwrap();
+            assert_eq!(again.consent(), config.consent());
+            config.consent().policy(org)
+        })
+    };
+    let none = read("").unwrap();
+    assert_eq!(none.wake_ceiling, None);
+    assert_eq!(none.derivative_ceiling(), DerivativeValue::Allow);
+    assert!(none.refused.is_empty() && none.allows_bridge(Some("slack")));
+
+    let capped = read(
+        "[consent]\nwake_ceiling = \"normal\"\nderivatives = \"within-space\"\n\
+         bridge_platforms = [\"slack\"]\nrefuse = [\"observation\", \"reply-notification\"]\n",
+    )
+    .unwrap();
+    assert_eq!(capped.wake_ceiling, Some(rtk_types::WakeLevel::Normal));
+    assert_eq!(capped.derivative_ceiling(), DerivativeValue::WithinSpace);
+    assert!(capped.allows_bridge(Some("slack")) && !capped.allows_bridge(Some("discord")));
+    let refused = [ConsentAction::ReplyNotification, ConsentAction::Observation];
+    assert_eq!(capped.refused, refused.into());
+
+    for refused in [
+        "wake_ceiling = \"loud\"",
+        "derivatives = \"some\"",
+        "refuse = [\"space-posture\"]",
+        "refuse = [\"everything\"]",
+    ] {
+        let text = format!("[consent]\n{refused}\n");
+        assert!(read(&text).is_err(), "{refused}");
+    }
+}
+
 #[test]
 fn call_provisioning_has_no_defaults_and_refuses_unusable_values() {
     // B4 sets the participant cap from a measurement, and only the operator knows which address
@@ -350,6 +390,10 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
         );
         assert_eq!(report.sc.class, CustodianClass::Sc3);
         assert_eq!(report.x.class, EnforcementClass::X1);
+        // §25 B3: a security key's touch can separate only where an installation holds the accounts
+        // of the person and of their agents apart.
+        assert!(!row.person_apart || row.install == InstallType::System);
+        assert!(!row.person_apart || row.platform != Platform::Windows);
         assert!(
             report
                 .unmediated_paths
@@ -961,6 +1005,7 @@ fn a_system_installation_requires_root_before_mutation() {
         container: false,
         root: root.path().to_owned(),
         operator: Some("nobody".into()),
+        person: None,
         executable: Some("/usr/bin/true".into()),
         release: Some("/dev/null".into()),
         conformance: None,

@@ -90,6 +90,7 @@ impl<T> Bridge<T> {
         signer: Arc<SigningKey>,
         milestones: Milestones,
     ) -> Self {
+        let store = store.for_endpoint(&endpoint);
         Self {
             pairs: None,
             endpoint,

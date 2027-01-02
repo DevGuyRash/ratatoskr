@@ -327,12 +327,28 @@ async fn partner_marks(env: Env) {
     );
     let event = EvidenceEvent::Reconciliation(Signed::sign(archived, &id.key).unwrap());
     assert!(matches!(
-        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await),
+        open_or_refusal::<AttemptAck>(
+            &owner
+                .call(&AttemptAppend {
+                    space,
+                    event,
+                    approvals_through: None
+                })
+                .await
+        ),
         Err(Outcome::PolicyDenied)
     ));
     let event = EvidenceEvent::Reconciliation(Signed::sign(resolution, &id.key).unwrap());
-    let settled =
-        open_or_refusal::<AttemptAck>(&owner.call(&AttemptAppend { space, event }).await).unwrap();
+    let settled = open_or_refusal::<AttemptAck>(
+        &owner
+            .call(&AttemptAppend {
+                space,
+                event,
+                approvals_through: None,
+            })
+            .await,
+    )
+    .unwrap();
     assert_eq!(settled.position, 3);
     owner.close().await;
     broker.stop().await;
@@ -1072,6 +1088,7 @@ async fn keyed_lookup(env: Env) {
                 pending.remove(&record.request_id);
             }
             let result = AttemptAppend {
+                approvals_through: None,
                 space,
                 event: EvidenceEvent::Outcome(Signed::sign(record, &holder.key).unwrap()),
             };
@@ -1491,7 +1508,7 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
-    let expired = signed_until(&phone, &phone, yes, apart, now());
+    let expired = signed_until(&phone, &phone, yes, apart.clone(), now());
     let mut extended = expired.clone();
     if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
         *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
@@ -1502,9 +1519,9 @@ async fn decided_removal(env: Env) {
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
-        confirmed(&further, &phone, yes, apart),
-        confirmed(&phone, &further, yes, apart),
-        confirmed(&phone, &phone, CeremonyDecision::Decline, apart),
+        confirmed(&further, &phone, yes, apart.clone()),
+        confirmed(&phone, &further, yes, apart.clone()),
+        confirmed(&phone, &phone, CeremonyDecision::Decline, apart.clone()),
         confirmed(&phone, &phone, yes, CeremonyChannel::SharedShell),
     ] {
         let reply = stolen
@@ -2553,9 +2570,32 @@ async fn expelled(env: Env) {
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
+    // It listed itself. Nobody else could unlist it afterwards (§13.1).
+    let mut listed = Client::connect(broker.addr, &env.ca, &member).await;
+    let card = principal_card(&member, 1, rtk_types::WakeTier::B, "reviewer");
+    let reply = listed.call(&rtk_broker::wire::CardPublish { card }).await;
+    open_or_refusal::<rtk_broker::wire::CardAck>(&reply).unwrap();
+    listed.close().await;
+    let cards = async |broker: &TestBroker| {
+        let reply = Https::new(broker.addr, &env.ca)
+            .request("GET", "/v1/directory?q=reviewer", Vec::new(), &[])
+            .await;
+        rtk_codec::from_slice::<Vec<rtk_proto::Signed<rtk_proto::Card>>>(&reply.body)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(cards(&broker).await, 1);
+
     let decision = expel(member.principal, member.principal);
     let reply = session.call(&decision).await;
     let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    assert_eq!(cards(&broker).await, 0);
+    // Nobody takes an expelled principal off probation (§13.3).
+    let released = env.org.principal_status(member.principal, 1, false);
+    assert_eq!(
+        refused(&session.call(&released).await),
+        Outcome::PolicyDenied
+    );
     // The issuer goes away without submitting a second frame. The very entry
     // that barred the member must carry its signed expulsion.
     session.close().await;
@@ -2615,7 +2655,8 @@ async fn expelled(env: Env) {
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
-    // Expulsion also withdraws the listing. After a restart the certificate
+    assert_eq!(cards(&broker).await, 0);
+    // Expulsion also withdraws the device's log entry. After a restart the certificate
     // therefore fails admission before the separate revocation check.
     let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
     let current: KtCurrent = open_or_refusal(
@@ -3880,6 +3921,8 @@ async fn recorded_codes(env: Env) {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding};
     use rtk_proto::Signed;
     let broker = env.start(Start::default()).await;
+    let trace = std::sync::Arc::new(rtk_env::MemorySink::new());
+    assert!(broker.running.trace_decisions(trace.clone()));
     let founder = env.org.identity();
     let principal = founder.principal;
     let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
@@ -4017,6 +4060,22 @@ async fn recorded_codes(env: Env) {
     let (_, at) = journaled(&env, &mut session, record).await;
     assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
     assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
+    // §15.4. Either store gave the server the same journal that decides it again.
+    let limits = rtk_codec::Limits {
+        max_size: rtk_proto::MAX_FRAME_LEN,
+        max_depth: 48,
+        max_seq_len: 65_536,
+    };
+    let mut decided = std::collections::BTreeSet::new();
+    for record in trace.take() {
+        if record.machine == rtk_broker::identity_trace::MACHINE {
+            let again = rtk_broker::identity_trace::replay(&record.input, limits, record.at);
+            assert_eq!(again.unwrap(), record.decision);
+            decided.insert(record.decision);
+        }
+    }
+    // Before the first recovery, after it and after the second.
+    assert!(decided.len() >= 3, "{}", decided.len());
 }
 
 /// §4.6. A device listed by the authority before this journal has a key

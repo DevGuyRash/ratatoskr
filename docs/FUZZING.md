@@ -74,6 +74,6 @@ These have no public entry that takes the bytes alone, or none that a crate with
 
 ## Read by someone else's parser
 
-HTTP heads and WebSocket frames are read by `hyper`, `h2` and `tungstenite`, TLS records by `rustls`, SSH by `russh`, and packets of a call by `str0m`. Their own projects fuzz them or not, as `docs/DEPENDENCIES.md` records for each. The bodies and headers they hand over are in the tables above.
+HTTP heads and WebSocket frames are read by `hyper`, `h2` and `tungstenite`, TLS records by `rustls`, SSH by `russh`, and packets of a call by `str0m`. Their own projects fuzz them or not, as `docs/DEPENDENCIES.md` records for each. The bodies and headers they hand over are in the tables above. The encrypted events of a Matrix room that a relay-sealed bridge receives are read by `matrix-sdk-crypto` and `vodozemac`, in the custodian (`rtk-custodian/src/adapter/platform/sealed.rs`).
 
 The differential campaign of §16.8 is a condition for an interpreter of the project's own. There is none: `select_runtime("first-party")` refuses with `Error::InterpreterGate`, and `rtk-labels` accepts no evidence for one without a completed campaign. The two adopted interpreters run the same corpus against each other in `rtk-wasm/tests/runtime.rs`.

@@ -420,6 +420,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
     let setup_directory = directory.clone();
     let (configuration, state, tls, prefix) = pool
         .submit(move || -> Result<_> {
+            rtk_env::failpoint!("witness.before_configuration").map_err(domain)?;
             let path = setup_directory.join("configuration.rce");
             let metadata = std::fs::symlink_metadata(&path)?;
             if !metadata.is_file() || metadata.len() > 256 * 1024 {
@@ -604,10 +605,7 @@ pub async fn witness(mut context: RoleContext) -> Result<()> {
 }
 
 fn response(status: http::StatusCode, content_type: &'static str, bytes: Vec<u8>) -> Response {
-    let mut response =
-        (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response();
-    rtk_net::tls::insert_hsts(response.headers_mut());
-    response
+    (status, [(http::header::CONTENT_TYPE, content_type)], bytes).into_response()
 }
 async fn add_checkpoint(
     State(shared): State<Shared>,

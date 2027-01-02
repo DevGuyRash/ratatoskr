@@ -363,13 +363,13 @@ async fn grant_issue_list_and_revoke_refuse_unauthorized_members() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
+async fn andon_controls_merge_and_name_only_members() {
     let f = Fixture::new().await;
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let andon = |control, raised| AndonRequest {
         space: f.space,
-        scope: rtk_proto::AndonScope::Space,
+        scope: AndonTarget::Space,
         control,
         raised,
     };
@@ -422,7 +422,7 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
     .await;
     // Whoever works in the space can see what holds it, and a preflight says so too.
     let held = vec![AndonView {
-        scope: rtk_proto::AndonScope::Space,
+        scope: AndonScope::Space,
         pause_dispatch: false,
         stop_execution: true,
     }];
@@ -435,23 +435,129 @@ async fn andon_controls_merge_and_thread_scope_has_a_typed_refusal() {
         held
     );
     assert_eq!(preflight_send(&b, f.space).await.andons, held);
-    reported(
-        a.call::<ops::Andon>(&AndonRequest {
-            scope: rtk_proto::AndonScope::Thread(
-                f.members[0]
-                    .endpoint()
-                    .space_info(f.space)
-                    .await
-                    .unwrap()
-                    .main_thread,
-            ),
-            ..andon(rtk_proto::AndonControl::PauseDispatch, true)
-        })
-        .await,
-        Outcome::TargetUnavailable,
+    let nobody = rtk_types::PrincipalId::from_bytes([0xee; 16]);
+    for scope in [
+        AndonTarget::Principals(vec![f.members[1].principal(), nobody]),
+        AndonTarget::Principals(vec![]),
+        AndonTarget::Role("nobody-holds-this".into()),
+    ] {
+        reported(
+            a.call::<ops::Andon>(&AndonRequest {
+                scope,
+                ..andon(rtk_proto::AndonControl::PauseDispatch, true)
+            })
+            .await,
+            Outcome::TargetUnavailable,
+        );
+    }
+    assert_eq!(
+        api::completed(
+            a.call::<ops::AndonList>(&SpaceRequest { space: f.space })
+                .await
+        )
+        .andons,
+        held
     );
     a.close().await;
     b.close().await;
+    f.close().await;
+}
+
+/// One command stops whoever holds a role (§14.5). The answer names them, the list names who came to
+/// the role since, and lifting it reaches those who left the role and nobody who was stopped apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_andon_for_a_role_reaches_its_holders_and_names_who_joins_later() {
+    let f = Fixture::new().await;
+    let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let [owner, worker, apart] = [0, 1, 2].map(|index| f.members[index].principal());
+    let workers = |generation, holders: &[rtk_types::PrincipalId]| RoleWriteRequest {
+        holders: holders.to_vec(),
+        ..role(f.space, generation, "send")
+    };
+    let control = rtk_proto::AndonControl::StopExecution;
+    let send = async |scope, raised| {
+        let request = AndonRequest {
+            space: f.space,
+            scope,
+            control,
+            raised,
+        };
+        match a.call::<ops::Andon>(&request).await.reply {
+            Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                result: Some(sent),
+                ..
+            } => sent.scopes.into_iter().collect::<Vec<_>>(),
+            reply => panic!("a queued andon: {reply:?}"),
+        }
+    };
+    let list = async || {
+        api::completed(
+            a.call::<ops::AndonList>(&SpaceRequest { space: f.space })
+                .await,
+        )
+    };
+    let stopped = async |expected: &[rtk_types::PrincipalId]| {
+        let expected: std::collections::BTreeSet<_> = expected.iter().copied().collect();
+        until(async || {
+            for member in &f.members {
+                let held: std::collections::BTreeSet<_> = member
+                    .endpoint()
+                    .andons(f.space)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter_map(|(scope, andon)| match scope {
+                        rtk_sdk::AndonScope::Principal(held) if andon.stop_execution => Some(held),
+                        _ => None,
+                    })
+                    .collect();
+                if held != expected {
+                    return false;
+                }
+            }
+            true
+        })
+        .await;
+    };
+    let mut both = vec![AndonScope::Principal(worker), AndonScope::Principal(apart)];
+    both.sort_by_key(|scope| match scope {
+        AndonScope::Principal(principal) => Some(*principal),
+        AndonScope::Space => None,
+    });
+
+    reported(
+        a.call::<ops::RoleCreate>(&workers(0, &[worker, apart]))
+            .await,
+        Outcome::DurablyQueued,
+    );
+    assert_eq!(
+        send(AndonTarget::Principals(vec![apart]), true).await,
+        [AndonScope::Principal(apart)]
+    );
+    stopped(&[apart]).await;
+    assert_eq!(send(AndonTarget::Role("worker".into()), true).await, both);
+    stopped(&[worker, apart]).await;
+    assert_eq!(list().await.joined_later, []);
+
+    reported(
+        a.call::<ops::RoleEdit>(&workers(1, &[owner, apart])).await,
+        Outcome::DurablyQueued,
+    );
+    let later = [AndonJoinedLater {
+        role: "worker".into(),
+        control,
+        principals: vec![owner],
+    }];
+    until(async || list().await.joined_later == later).await;
+
+    assert_eq!(
+        send(AndonTarget::Role("worker".into()), false).await,
+        [AndonScope::Principal(worker)]
+    );
+    stopped(&[apart]).await;
+    assert_eq!(list().await.joined_later, []);
+    a.close().await;
     f.close().await;
 }
 
@@ -465,7 +571,7 @@ async fn andon_controls_issued_together_both_take_effect() {
     let other = a.another_client();
     let andon = |control| AndonRequest {
         space: f.space,
-        scope: rtk_proto::AndonScope::Space,
+        scope: AndonTarget::Space,
         control,
         raised: true,
     };
@@ -2206,7 +2312,21 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
     let TypedAnswer::Guarantee(answer) = guarantee.answer() else {
         panic!("UX-18")
     };
-    assert_eq!(answer.guarantees.len(), 28);
+    let ids: std::collections::BTreeSet<_> = answer
+        .guarantees
+        .iter()
+        .map(|line| line.id.as_str())
+        .collect();
+    assert_eq!(ids.len(), answer.guarantees.len());
+    assert_eq!(
+        ids,
+        rtk_labels::guarantees::catalog()
+            .map(|entry| entry.id)
+            .collect()
+    );
+    for id in ["burn-and-expiry", "burn-receipts", "burn-key-erasure"] {
+        assert!(ids.contains(id), "{id}");
+    }
     let effects = answer
         .guarantees
         .iter()

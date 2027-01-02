@@ -432,7 +432,7 @@ fn grant(
             &record.set,
             earlier,
             &record.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             record.installed_at,
             owner.authorized(at),
             record.kt_head_at,
@@ -700,7 +700,7 @@ fn renew(
             &renewal.set,
             earlier,
             &renewal.authorization,
-            verifier.ok_or(SdkError::Outcome(Outcome::CapabilityAbsent))?,
+            verifier.unwrap_or(&rtk_identity::SecurityKeysOnly),
             renewal.at,
             owner.authorized(at),
             renewal.kt_head_at,
@@ -798,7 +798,7 @@ fn verified(
         },
         records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     ))
 }
 
@@ -856,9 +856,53 @@ pub(crate) fn import(ctx: &Ctx<'_>, bindings: Vec<StoredBinding>) -> Result<()> 
 /// principal's journal. Any other principal's external controller keys verify only through
 /// bindings this endpoint holds, so without them its statements by external keys fail closed.
 pub(crate) fn live(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<ExternalRoleBinding>> {
-    Ok(verified(ctx, principal)?
+    live_with(ctx, principal, Some(ctx.inner.webauthn()))
+}
+
+/// [`live`], with passkeys checked by `verifier`.
+pub(crate) fn live_with(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<Vec<ExternalRoleBinding>> {
+    let (records, histories) = stored(ctx, principal)?;
+    let windows = windows(ctx, principal)?;
+    let owner = Owner {
+        id: principal,
+        windows: &windows,
+    };
+    Ok(rebuild(owner, &records, &histories, None, verifier)
         .into_iter()
-        .map(|(_, _, binding)| binding)
+        .flatten()
+        .collect())
+}
+
+/// Every stored binding of `principal`, also one that does not verify: a compromise it declares
+/// counts against the others.
+pub(crate) fn held(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Vec<StoredBinding>> {
+    Ok(stored(ctx, principal)?
+        .0
+        .into_iter()
+        .map(|(id, record)| StoredBinding { id, record })
+        .collect())
+}
+
+/// What [`live_with`] says of the bindings that [`held`] gave.
+pub(crate) fn of_stored(
+    facts: &crate::PrincipalFacts,
+    held: Vec<StoredBinding>,
+    journal: &[rtk_identity::JournaledIdentity],
+    verifier: Option<&dyn rtk_identity::WebAuthnVerifier>,
+) -> Result<Vec<ExternalRoleBinding>> {
+    let records = held.into_iter().map(|held| (held.id, held.record));
+    let (records, histories) = ordered(records.collect(), journal)?;
+    let owner = Owner {
+        id: facts.principal(),
+        windows: &facts.credential.statement.objection_windows,
+    };
+    Ok(rebuild(owner, &records, &histories, None, verifier)
+        .into_iter()
+        .flatten()
         .collect())
 }
 
@@ -916,7 +960,7 @@ pub(crate) fn publication(
         &records,
         &histories,
         None,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     );
     let mut installed = Vec::new();
     let mut voided = Vec::new();
@@ -941,8 +985,15 @@ pub(crate) fn suspect(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
+    suspects(&live(ctx, principal)?)
+}
+
+/// The compromised keys among `bindings`, each with the time from which on it counts for nothing.
+pub(crate) fn suspects(
+    bindings: &[ExternalRoleBinding],
+) -> Result<Vec<(ControllerKeyId, Timestamp)>> {
     let mut suspect = Vec::new();
-    for binding in live(ctx, principal)? {
+    for binding in bindings {
         if let Some(since) = binding.compromised_since() {
             suspect.push((binding.key().id()?, since));
         }
@@ -1127,7 +1178,7 @@ fn binding_record(
         kt_head_at,
         &records,
         &histories,
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )
 }
 
@@ -1596,7 +1647,7 @@ impl Endpoint {
                                 ctx.now.max(requested_at),
                                 requested_at,
                                 ctx.bounds()?.kt_max_staleness(),
-                                ctx.inner.webauthn(),
+                                Some(ctx.inner.webauthn()),
                             )?;
                             statement.clone()
                         }

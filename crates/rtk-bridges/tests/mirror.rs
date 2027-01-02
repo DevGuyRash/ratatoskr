@@ -312,6 +312,34 @@ async fn burning_a_mirrored_message_requests_deletion_with_the_platforms_own_pos
     s.opts_in(&s.alice, &s.a).await;
     let message = s.says(&s.alice, &s.a, "short-lived thought").await;
     assert_eq!(s.bridge.mirror_pass(&registration).await.unwrap().posted, 1);
+    // §10.6: the copy, its deletion and the bridge's own words about the message are three effects.
+    // Under one identity a decision about the first is refused once the next was attempted.
+    {
+        use rtk_bridges::outbound::Delivery;
+        let request = rtk_types::RequestId::from_bytes([9; 16]);
+        let now = rtk_env::Clock::now(&clock);
+        let config = registration.config();
+        let copy = rtk_delivery::outbound_event_id(config.id, message, request, config.generation)
+            .unwrap();
+        let deletion = Delivery::burn_delete(&registration, message, now)
+            .await
+            .unwrap()
+            .event_id(request)
+            .unwrap();
+        let words = Delivery::direct(&registration, message, "U1", "about it", now)
+            .unwrap()
+            .event_id(request)
+            .unwrap();
+        assert_eq!(BTreeSet::from([copy, deletion, words]).len(), 3);
+        let again = Delivery::burn_delete(&registration, message, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            again.event_id(rtk_types::RequestId::from_bytes([10; 16])),
+            Ok(deletion),
+            "a repeated deletion is the same effect"
+        );
+    }
     let request = s.alice.endpoint.request_burn(message).await.unwrap();
     s.a.burn(request).await.unwrap();
     sdk::eventually(&s.member.endpoint, || async {
@@ -1075,7 +1103,24 @@ async fn an_opt_in_withdrawn_after_the_ledger_entry_stops_the_resumed_post() {
     })
     .await;
     // Consent is decided again at every attempt, so the resumed post does not leave.
+    let sink = Arc::new(rtk_env::MemorySink::new());
+    let registration = registration.with_trace(sink.clone());
     let resumed = s.bridge.mirror_pass(&registration).await.unwrap();
+    let gates: Vec<_> = sink
+        .take()
+        .into_iter()
+        .filter(|row| row.machine == rtk_bridges::trace::GATE)
+        .map(|row| {
+            let decision = rtk_bridges::trace::replay(&row, Default::default()).unwrap();
+            assert_eq!(row.decision, decision);
+            rtk_codec::from_slice::<Result<(), rtk_types::Outcome>>(&decision).unwrap()
+        })
+        .collect();
+    // Kind and standing still hold, but the author no longer opts in.
+    assert!(
+        matches!(gates.as_slice(), [Ok(()), Ok(()), Err(_)]),
+        "{gates:?}"
+    );
     assert_eq!(resumed.posted, 0, "{resumed:?}");
     assert_eq!(
         s.fake.count(),

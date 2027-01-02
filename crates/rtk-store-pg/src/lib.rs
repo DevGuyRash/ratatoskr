@@ -180,11 +180,17 @@ pub struct Topology {
     pub synchronous_commit: String,
     /// `synchronous_standby_names` setting.
     pub synchronous_standby_names: String,
+    /// Whether the server writes through to its disk: `fsync` and `full_page_writes` are on.
+    /// Without them a power cut can take back what it acknowledged, or damage it.
+    pub flushes: bool,
 }
 
 impl Topology {
     /// Whether the observed settings meet C3's durability gate.
     pub fn durability(&self) -> Durability {
+        if !self.flushes {
+            return Durability::Unflushed;
+        }
         let sync = matches!(self.synchronous_commit.as_str(), "on" | "remote_apply");
         if self.server_major >= 17
             && sync
@@ -227,7 +233,7 @@ impl PostgresPrimaryStore {
         weights: std::collections::BTreeMap<SpaceId, std::num::NonZeroU16>,
     ) -> StoreResult<Self> {
         let client = checked_client(&pool).await?;
-        topology(&client).await?; // Reject unsupported versions before migration.
+        warn_unflushed(&topology(&client).await?); // Reject unsupported versions before migration.
         let cluster_id = cluster_id(&client).await?;
         let durability = Self::migrate(client).await?;
         Ok(Self {
@@ -437,7 +443,9 @@ async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
     let row = client
         .query_one(
             "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'),
-                current_setting('synchronous_standby_names'), replication_seen,
+                current_setting('synchronous_standby_names'),
+                current_setting('fsync')='on' AND current_setting('full_page_writes')='on',
+                replication_seen,
                 EXISTS (SELECT FROM pg_stat_replication) OR
                 EXISTS (SELECT FROM pg_replication_slots WHERE slot_type = 'physical')
          FROM restore_gate WHERE id = 1",
@@ -446,9 +454,9 @@ async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
         .await
         .map_err(pg_error)?;
     let topology = parse_topology(&row)?;
-    let seen: bool = row.get(3);
-    let replicated = row.get::<_, bool>(4) || !topology.synchronous_standby_names.trim().is_empty();
-    let durability = if seen || replicated {
+    let seen: bool = row.get(4);
+    let replicated = row.get::<_, bool>(5) || !topology.synchronous_standby_names.trim().is_empty();
+    let durability = if seen || replicated || !topology.flushes {
         topology.durability()
     } else {
         Durability::Standalone
@@ -1009,6 +1017,7 @@ impl PostgresJournalStore {
     pub async fn from_pool(pool: Pool, primary: &PostgresPrimaryStore) -> StoreResult<Self> {
         let client = checked_client(&pool).await.map_err(journal_failure)?;
         let observed = topology(&client).await.map_err(journal_failure)?;
+        warn_unflushed(&observed);
         let separate = cluster_id(&client).await.map_err(journal_failure)? != primary.cluster_id;
         let qualification = if separate && observed.durability() == Durability::SynchronousQuorum {
             Qualification::Independent {
@@ -2222,7 +2231,7 @@ async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
     Ok(client)
 }
 async fn topology(client: &Pooled) -> StoreResult<Topology> {
-    let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
+    let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names'), current_setting('fsync')='on' AND current_setting('full_page_writes')='on'", &[]).await.map_err(pg_error)?;
     parse_topology(&row)
 }
 
@@ -2241,7 +2250,20 @@ fn parse_topology(row: &Row) -> StoreResult<Topology> {
         server_major,
         synchronous_commit: row.get(1),
         synchronous_standby_names: row.get(2),
+        flushes: row.get(3),
     })
+}
+
+/// §19. A commit that a power cut can take back is no commit point, and only the operator can
+/// change these settings.
+fn warn_unflushed(topology: &Topology) {
+    if !topology.flushes {
+        rtk_env::note!(
+            Warn,
+            rtk_env::log::Step::Storage,
+            "this PostgreSQL server runs with fsync or full_page_writes off: acknowledged writes may be lost on a crash. Neither E1 on this primary nor independent journals on this server qualify. Turn both on"
+        );
+    }
 }
 async fn cluster_id(client: &Pooled) -> StoreResult<String> {
     Ok(client

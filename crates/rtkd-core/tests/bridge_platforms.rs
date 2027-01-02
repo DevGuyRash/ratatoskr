@@ -2801,7 +2801,17 @@ async fn start_talking() {
     ];
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
-    let carols_worker = BridgeWorker::start(carols.context.clone());
+    // Carol is served as a named local agent. No separate bridge worker runs for her.
+    r.alice
+        .context
+        .agents
+        .adopt(
+            carols.context.endpoint().unwrap(),
+            carols.context.state_dir.clone(),
+        )
+        .await;
+    let carols_worker =
+        rtkd_core::agent_services::AgentServices::start(r.alice.context.clone(), r.custody.gate());
     let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r
@@ -3473,7 +3483,11 @@ struct NoticeSetup {
 }
 
 async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
-    let base = Base::build_for(Arc::new(rtk_env::SystemClock), terms.platform).await;
+    notice_on(terms, Arc::new(rtk_env::SystemClock)).await
+}
+
+async fn notice_on(terms: &'static Terms, clock: Arc<dyn rtk_env::Clock>) -> NoticeSetup {
+    let base = Base::build_for(clock, terms.platform).await;
     let ca = TestCa::new();
     let fake = ProviderFake::start(&ca, terms.provider).await;
     let custody = Custody::start(&ca, &[fake.url()]).await;
@@ -3542,6 +3556,47 @@ async fn notice_setup(terms: &'static Terms) -> NoticeSetup {
         add,
         _state: state,
     }
+}
+
+#[test]
+fn a_stale_authority_cannot_start_a_notification_destination() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let clock = world::OffsetClock::default();
+        let NoticeSetup {
+            base,
+            bob,
+            custody,
+            add,
+            _state,
+            ..
+        } = notice_on(&DISCORD, Arc::new(clock.clone())).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        base.b.stop().await.unwrap();
+        clock.advance(rtk_types::DurationMs::from_mins(31));
+        let reply = bob.call::<ops::NotifyAdd>(&add).await.reply;
+        assert!(
+            matches!(
+                reply,
+                Reply::Reported {
+                    outcome: Outcome::PolicyInputStale,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        let page = rtk_api::dto::PageRequest {
+            space: Some(base.space),
+            ..Default::default()
+        };
+        assert!(
+            completed(bob.call::<ops::NotifyList>(&page).await.reply)
+                .items
+                .is_empty()
+        );
+        bob.close().await;
+        custody.close().await;
+    });
 }
 
 struct HoldFirstUse {
@@ -3641,8 +3696,26 @@ fn a_named_agent_is_sent_its_notices() {
         world::acknowledge_pending(&base.bob, base.space).await;
         completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
         world::catch_up(&base.alice, base.space, &base.bob).await;
-        world::review_destinations(&base.alice, base.space).await;
         let alice = Daemon::start_for(&base, &base.alice, base.a.clone()).await;
+        let ask = rtk_api::dto::SpaceRequest { space: base.space };
+        let offered = completed(alice.call::<ops::EgressAcknowledge>(&ask).await.reply);
+        let proposal = offered.proposal.decode().unwrap();
+        assert_eq!(
+            proposal.id,
+            base.alice
+                .endpoint
+                .propose_egress_acknowledgment(base.space)
+                .await
+                .unwrap()
+        );
+        world::review_destinations(&base.alice, base.space).await;
+        assert!(matches!(
+            alice.call::<ops::EgressAcknowledge>(&ask).await.reply,
+            Reply::Reported {
+                outcome: Outcome::NotFound,
+                ..
+            }
+        ));
         let services =
             rtkd_core::agent_services::AgentServices::start(alice.context.clone(), custody.gate());
         let agents = &alice.context.agents;

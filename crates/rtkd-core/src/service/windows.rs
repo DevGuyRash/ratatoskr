@@ -443,6 +443,14 @@ impl Installation {
     pub fn operator_uid(&self) -> u32 {
         self.operator
     }
+    /// No installation keeps an account apart for the person here yet, so a security key never
+    /// counts as apart from the agents.
+    pub fn person_uid(&self) -> Option<u32> {
+        None
+    }
+    pub(crate) fn agents_apart(&self) -> bool {
+        false
+    }
     /// Whether `uid` is an account of this installation's services and custodians.
     pub(crate) fn is_service(&self, uid: u32) -> bool {
         self.launcher_clients()

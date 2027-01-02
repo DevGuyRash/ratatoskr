@@ -302,27 +302,41 @@ fn instance_output_budget_survives_invocation_cleanup() {
     // Each run spends five bytes that it emits and the four of the value it returns (§16.3): both
     // runs' emissions fit, and the second value does not.
     b.instance.output = 16;
-    let instance = install(
-        &WasmiHost::new(),
-        manifest([Capability::Output]),
-        &module(
-            &["emit"],
-            "i64.const 0 i64.const 5 i64.const 0 call $emit drop i32.const 0",
+    let clock = rtk_env::ManualClock::new(rtk_types::Timestamp::from_millis(1_000_000));
+    let instance = ExtensionInstance::install(
+        RegistrationId::from_bytes([4; 16]),
+        compiled(
+            &WasmiHost::new(),
+            manifest([Capability::Output]),
+            &module(
+                &["emit"],
+                "i64.const 0 i64.const 5 i64.const 0 call $emit drop i32.const 0",
+            ),
         ),
+        Placement::Endpoint,
         b,
-    );
+        HostServices {
+            clock: std::sync::Arc::new(clock.clone()),
+            ..HostServices::default()
+        },
+    )
+    .unwrap();
     authorize(&instance, [Capability::Output]);
-    instance.invoke(scope(), InvocationInput::Empty).unwrap();
-    assert_eq!(
+    let runs = || {
         instance
             .invoke(scope(), InvocationInput::Empty)
-            .err()
-            .unwrap()
-            .outcome(),
-        Outcome::ExtensionBudgetExceeded {
-            axis: MeterAxis::Output
-        }
-    );
+            .map_err(|error| error.outcome())
+    };
+    let spent = Outcome::ExtensionBudgetExceeded {
+        axis: MeterAxis::Output,
+    };
+    runs().unwrap();
+    assert_eq!(runs().err(), Some(spent.clone()));
+    clock.advance(BUDGET_WINDOW.saturating_sub(DurationMs::from_millis(1)));
+    assert_eq!(runs().err(), Some(spent));
+    // An endpoint's extension serves for as long as the daemon runs, not for a fixed number of calls.
+    clock.advance(DurationMs::from_millis(1));
+    runs().unwrap();
 }
 
 #[test]

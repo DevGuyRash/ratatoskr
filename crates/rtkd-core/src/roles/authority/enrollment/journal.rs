@@ -147,6 +147,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
         let news = expelled(service, principal, record).await?;
         return Ok(AuthorityResponse::Followed {
             through: head,
+            status: None,
             news: Some(Box::new(news)),
         });
     }
@@ -175,6 +176,7 @@ pub(in super::super) async fn journal<P: JournalApplier, J: JournalStore>(
     };
     Ok(AuthorityResponse::Followed {
         through: held.through,
+        status: service.link_status(principal).await?.map(Box::new),
         news,
     })
 }

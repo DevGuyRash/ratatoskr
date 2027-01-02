@@ -947,6 +947,7 @@ async fn give(
         require_attested: false,
         q_l: Some(16),
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     };
     let mut seed = Zeroizing::new([0; 32]);

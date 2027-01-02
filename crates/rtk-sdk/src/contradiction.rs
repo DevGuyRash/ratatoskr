@@ -721,6 +721,9 @@ pub enum Acknowledge {
 pub struct Trouble {
     /// The contradiction, and when its human acknowledged it.
     pub contradiction: Option<(Fork, Option<Timestamp>)>,
+    /// Two records the broker signed that cannot both be true. They convict it before anybody who
+    /// has its key.
+    pub broker_records: Option<(SignedAnnotation, SignedAnnotation)>,
     /// Whose statement or act this device disagreed with there. Where the evidence names nobody,
     /// it does not show which of them is wrong.
     pub disputed_with: BTreeSet<PrincipalId>,
@@ -804,6 +807,10 @@ impl Endpoint {
                 }
                 None => None,
             };
+            let broker_records = match contradiction {
+                Some(_) => broker_proof(ctx.tx, space)?,
+                None => None,
+            };
             let mut regressions = Vec::new();
             for key in [Some(space), None] {
                 if let Some(regressed) =
@@ -819,6 +826,7 @@ impl Endpoint {
                 }
             }
             Ok(Trouble {
+                broker_records,
                 disputed_with: concerned(ctx.tx, space)?,
                 contradiction,
                 regressions,

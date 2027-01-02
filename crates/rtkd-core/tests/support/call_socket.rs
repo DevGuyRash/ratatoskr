@@ -219,7 +219,11 @@ pub async fn hears(
     hears_within(Duration::from_secs(20), speaker, listener, request, from).await
 }
 /// Start a call from `a`, known to B's endpoint before anything is asked of it.
-pub async fn call_of(a: &Socket, t: &crate::fixture::Team, hidden: bool) -> CallRequest {
+pub async fn call_of(
+    a: &Socket,
+    t: &crate::fixture::Team,
+    hidden: impl Into<Option<bool>>,
+) -> CallRequest {
     let started = completed(
         a.call::<rtk_api::ops::CallStart>(&start_request(t, hidden))
             .await,
@@ -231,11 +235,14 @@ pub async fn call_of(a: &Socket, t: &crate::fixture::Team, hidden: bool) -> Call
     .await;
     CallRequest { announcement }
 }
-pub fn start_request(t: &crate::fixture::Team, hidden: bool) -> CallStartRequest {
+pub fn start_request(
+    t: &crate::fixture::Team,
+    hidden: impl Into<Option<bool>>,
+) -> CallStartRequest {
     CallStartRequest {
         space: t.space,
         thread: t.thread,
-        hidden_speaking: hidden,
+        hidden_speaking: hidden.into(),
         wake: Default::default(),
         wake_targets: vec![],
     }

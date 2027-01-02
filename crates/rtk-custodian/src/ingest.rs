@@ -193,7 +193,8 @@ impl Custodian {
         .unwrap_or_else(|e| IngestAnswer::Refused(e.outcome))
     }
 
-    /// The person's confirmation of exactly this creation, on a separate device (§20.1).
+    /// Check the signature and binding for this creation (§20.1). The caller checks the
+    /// deciding device or security key against the evidence for that channel.
     pub(crate) fn confirmed_creation<'a>(
         &self,
         creator: &CreatorContext,
@@ -205,7 +206,6 @@ impl Custodian {
             .verify(&approval.device_key)
             .map_err(|_| Error::from(Outcome::SignatureInvalid))?;
         if statement.class != rtk_proto::CeremonyClass::SecretActivation
-            || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
             || statement.confirmed_at > self.now()
             || !activates(statement, policy, &approval.grants)
             || statement.rendered != activation_grant_digest(policy, &approval.grants)
@@ -240,6 +240,15 @@ impl Custodian {
         let statement = self.confirmed_creation(creator, &policy, approval)?;
         policy.validate(self.now())?;
         if local {
+            if crate::named::touches(statement) {
+                self.touching_person(
+                    creator.principal,
+                    statement,
+                    &approval.device_key,
+                    &approval.delivery.named,
+                )
+                .await?;
+            }
             return Ok(None);
         }
         self.delivery_targets(
@@ -1108,28 +1117,31 @@ impl Custodian {
                     target.custodian_key = current.custodian_key;
                 }
             }
-        } else if remote_entry || own_import || others {
+        } else if remote_entry || own_import || others || crate::named::touches(statement) {
             if !activates(statement, policy, grants)
-                || statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
                 || statement.rendered != activation_grant_digest(policy, grants)
             {
                 return Err(Error::new(
                     Outcome::CeremonyRequired,
-                    "confirmation must show the policy and grants on a separate device",
+                    "confirmation must show the policy and grants, on a separate device or to a security key",
                 ));
             }
             let confirming = evidence
                 .iter()
                 .find(|e| e.named.statement.device == statement.device);
-            let named = self
-                .deciding_device(
+            let named = if crate::named::touches(statement) {
+                self.touching_person(creator.principal, statement, device_key, evidence)
+                    .await?
+            } else {
+                self.deciding_device(
                     creator.principal,
                     statement.device,
                     device_key,
                     confirming,
                     admitted.filter(|pin| own_import && pin.principal == creator.principal),
                 )
-                .await?;
+                .await?
+            };
             if remote_entry || own_import {
                 if statement.class != rtk_proto::CeremonyClass::SecretActivation
                     || statement.proposal != proposal_id(policy)?
@@ -1683,6 +1695,13 @@ fn creation_handle(
     )
 }
 
+/// Whether `confirmed` names a channel that can separate a person from their agents (§20.1). Whether
+/// it did is for whoever knows that person: [`Custodian::deciding_device`] for a separate device,
+/// [`Custodian::touching_person`] for a security key.
+fn claims_separation(confirmed: &CeremonyConfirmation) -> bool {
+    confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
+}
+
 /// Whether `confirmed` is the creator's separate ceremony over this exact import (CI-3′), where
 /// it was staged and at every custodian it is sealed to. A pass-through use is granted at
 /// activation, so its confirmation must show the whole policy and the controller's grants; the
@@ -1698,7 +1717,7 @@ pub(crate) fn activates(
         .iter()
         .any(|clause| clause.class == UseClass::Mediated(MraClass::Mra4));
     confirmed.decision == rtk_proto::CeremonyDecision::Confirm
-        && confirmed.channel != rtk_proto::CeremonyChannel::SharedShell
+        && claims_separation(confirmed)
         && (confirmed.rendered == activation_grant_digest(policy, grants)
             || !pass_through
                 && policy

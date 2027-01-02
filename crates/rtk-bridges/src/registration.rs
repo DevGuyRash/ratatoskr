@@ -15,6 +15,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
+/// Where the store counts possible duplicates of a registration's deliveries, with the last requests
+/// counted.
+pub(crate) const DUPLICATES: &str = "possible-duplicates";
+const COUNTED: usize = 16;
+
 /// The control name a notify registration's sequenced declaration carries.
 pub use rtk_sdk::NOTIFY_CONTROL as DECLARATION;
 /// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
@@ -186,7 +191,6 @@ struct Stored {
 }
 #[derive(Clone)]
 pub struct Registration {
-    trace: Option<Arc<dyn rtk_env::TraceSink>>,
     pub(crate) config: Config,
     pub(crate) store: BridgeStore,
     lock: Arc<RwLock<bool>>,
@@ -263,45 +267,37 @@ impl Registration {
         journal: &impl RegistrationJournal,
         now: Timestamp,
     ) -> Result<Self> {
-        checks.authority.map_err(Error)?;
-        checks.space_policy.map_err(Error)?;
-        check_id(&config.namespace)?;
-        config.check_target()?;
-        check_id(&config.destination_name)?;
-        if config.expires <= now {
-            return Err(Outcome::PolicyInputStale.into());
-        }
         let notify = matches!(config.mode, Mode::Notify { .. });
-        if checks.caller != config.registrant {
-            return Err(Outcome::PolicyDenied.into());
+        crate::trace::Gate::Declare {
+            authority: checks.authority,
+            policy: checks.space_policy,
+            target: check_id(&config.namespace)
+                .and_then(|()| config.check_target())
+                .and_then(|()| check_id(&config.destination_name))
+                .map_err(|e| e.0),
+            expires: config.expires,
+            same_caller: checks.caller == config.registrant,
+            notify,
+            approval: checks.approval,
+            wording: !notify
+                && checks.approved_text.as_deref() == Some(config.approval_text().as_str()),
+            locked: checks.locked,
+            public_repository: config.platform == Platform::Github && !checks.private_repository,
+            qualified: milestones.has(
+                config.platform,
+                if notify {
+                    Stage::NotifyEgress
+                } else {
+                    Stage::IngestMirror
+                },
+            ),
+            available: !matches!(config.mode, Mode::RelaySealed)
+                || relay_sealed_built(config.platform),
         }
-        if !notify {
-            checks.approval.map_err(Error)?;
-            if checks.approved_text.as_deref() != Some(config.approval_text().as_str()) {
-                return Err(Outcome::CeremonyRequired.into());
-            }
-            if checks.locked || (config.platform == Platform::Github && !checks.private_repository)
-            {
-                return Err(Outcome::PolicyDenied.into());
-            }
-        }
-        if !milestones.has(
-            config.platform,
-            if notify {
-                Stage::NotifyEgress
-            } else {
-                Stage::IngestMirror
-            },
-        ) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(config.platform) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
+        .check(&store, now)?;
         let lock = store.gate(config.id, false)?;
         let ingest = store.ingest_gate(config.id)?;
         let reg = Self {
-            trace: None,
             config,
             store,
             lock,
@@ -362,9 +358,6 @@ impl Registration {
             BridgeMode::RelaySealed => Mode::RelaySealed,
             BridgeMode::Notify => return Err(Outcome::PolicyDenied.into()),
         };
-        if declared != platform.name() || declaration.expires <= now {
-            return Err(Outcome::PolicyDenied.into());
-        }
         let config = Config {
             id: declaration.registration,
             generation: declaration.generation,
@@ -380,20 +373,22 @@ impl Registration {
             placement: declaration.destination.placement.clone(),
             expires: declaration.expires,
         };
-        platform.require(config.credential)?;
-        check_id(&config.namespace)?;
-        config.check_target()?;
-        if declaration.approval_text != config.approval_text()
-            || declaration.destination != Self::destination_of(&config)?
-        {
-            return Err(Outcome::PolicyDenied.into());
+        crate::trace::Gate::Adopt {
+            platform: declared == platform.name(),
+            expires: declaration.expires,
+            target: platform
+                .require(config.credential)
+                .and_then(|_| check_id(&config.namespace))
+                .and_then(|()| config.check_target())
+                .map_err(|e| e.0),
+            wording: declaration.approval_text == config.approval_text(),
+            destination: Self::destination_of(&config)
+                .map(|d| declaration.destination == d)
+                .map_err(|e| e.0),
+            qualified: milestones.has(platform, Stage::IngestMirror),
+            available: !matches!(config.mode, Mode::RelaySealed) || relay_sealed_built(platform),
         }
-        if !milestones.has(platform, Stage::IngestMirror) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
-        if matches!(config.mode, Mode::RelaySealed) && !relay_sealed_built(platform) {
-            return Err(Outcome::CapabilityAbsent.into());
-        }
+        .check(&store, now)?;
         Self::persisted(config, store).await
     }
     /// A bridged pair's registration (PRD §6.11): made by the bridge itself when the pair space
@@ -454,7 +449,6 @@ impl Registration {
     }
     async fn persisted(config: Config, store: BridgeStore) -> Result<Self> {
         let reg = Self {
-            trace: None,
             lock: store.gate(config.id, false)?,
             ingest: store.ingest_gate(config.id)?,
             config,
@@ -488,7 +482,6 @@ impl Registration {
         let lock = store.gate(s.config.id, s.removed)?;
         let ingest = store.ingest_gate(s.config.id)?;
         Ok(Self {
-            trace: None,
             config: s.config,
             store,
             lock,
@@ -497,7 +490,7 @@ impl Registration {
     }
     /// Record admission facts without platform credentials or destination names.
     pub fn with_trace(mut self, sink: Arc<dyn rtk_env::TraceSink>) -> Self {
-        self.trace = Some(sink);
+        self.store = self.store.with_trace(sink);
         self
     }
 
@@ -621,6 +614,36 @@ impl Registration {
     ) -> Result<()> {
         self.store.put(key(name, &self.config.id)?, value).await
     }
+    /// Count how often the delivery `request` carried may have reached the platform more than once
+    /// (PRD §10.2, §10.6), before anything else says that it is over. Counted once for each request.
+    pub(crate) async fn count_duplicates(
+        &self,
+        runner: &rtk_sdk::EffectRunner,
+        carrier: SpaceId,
+        request: rtk_types::RequestId,
+    ) -> Result<()> {
+        let more = runner
+            .duplicates(carrier, request)
+            .await
+            .map_err(crate::error::mapped)?;
+        if more == 0 {
+            return Ok(());
+        }
+        let row = key(DUPLICATES, &self.config.id)?;
+        self.store
+            .transaction(move |tx| {
+                let (total, mut counted): (u64, Vec<rtk_types::RequestId>) =
+                    crate::store::get(tx, &row)?.unwrap_or_default();
+                if counted.contains(&request) {
+                    return Ok(());
+                }
+                // One flight of each part is open at a time, so only the last ones can come back.
+                counted.push(request);
+                counted.drain(..counted.len().saturating_sub(COUNTED));
+                crate::store::put(tx, &row, &(total.saturating_add(more), counted))
+            })
+            .await
+    }
     /// Whether the bridge of this attachment has been admitted to the space.
     pub async fn admitted(&self) -> Result<bool> {
         Ok(self
@@ -730,7 +753,7 @@ impl Registration {
             .ok_or(Error(Outcome::NotFound))?;
         let same = stored.config == self.config;
         let live = live(removed, stored.removed, same, self.config.expires, now);
-        if let Some(sink) = &self.trace {
+        if let Some(sink) = &self.store.trace {
             sink.record(rtk_env::TraceRecord::new(
                 "runtime.bridge.live",
                 rtk_codec::to_vec(&(removed, stored.removed, same, self.config.expires))

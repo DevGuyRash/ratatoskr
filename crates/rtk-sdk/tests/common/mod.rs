@@ -940,6 +940,8 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                agent_of: None,
+                may_add_agents: false,
                 recovery_receipts: Vec::new(),
                 external_roles: Vec::new(),
                 enrollment_passkey: None,
@@ -1483,6 +1485,32 @@ pub async fn stopped(client: &BrokerClient) {
     tokio::time::timeout(WAIT, closed).await.unwrap().unwrap();
 }
 
+pub async fn shared_space(pki: &Pki, creator: &Member) -> SpaceId {
+    creator
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            rtk_sdk::space_management::CreationOptions {
+                name: "shared history".into(),
+                policy: None,
+                confidentiality: rtk_types::Confidentiality::Sealed,
+                discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
+                retention: None,
+                group: rtk_mls::GroupPolicy {
+                    history: rtk_mls::HistoryPolicy::ReShare,
+                    ..Default::default()
+                },
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap()
+}
+
 /// Create a direct space from `a` to `b` through the consent-gated join flow and return it once
 /// `b` has joined.
 pub async fn direct_space(pki: &Pki, a: &Member, a_client: &BrokerClient, b: &Member) -> SpaceId {
@@ -1680,9 +1708,12 @@ pub async fn confirm_airlock(
 }
 
 /// A clock that runs as the system's does, by so many milliseconds off: what another machine takes the
-/// time to be. Clones run alike.
+/// time to be. Clones run alike. What it was advanced by has passed, and what it was set by has not.
 #[derive(Clone, Default)]
-pub struct OffClock(Arc<std::sync::atomic::AtomicI64>);
+pub struct OffClock(
+    Arc<std::sync::atomic::AtomicI64>,
+    Arc<std::sync::atomic::AtomicU64>,
+);
 impl OffClock {
     pub fn new(ms: i64) -> Self {
         let clock = Self::default();
@@ -1694,6 +1725,8 @@ impl OffClock {
             i64::try_from(by.as_millis()).unwrap(),
             std::sync::atomic::Ordering::SeqCst,
         );
+        self.1
+            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
     }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
@@ -1704,6 +1737,12 @@ impl Clock for OffClock {
         let right = rtk_env::SystemClock.now().as_millis();
         let off = self.0.load(std::sync::atomic::Ordering::SeqCst);
         Timestamp::from_millis(right.checked_add_signed(off).unwrap())
+    }
+    fn uptime(&self) -> rtk_types::Uptime {
+        let passed = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        rtk_env::SystemClock
+            .uptime()
+            .later(DurationMs::from_millis(passed))
     }
 }
 

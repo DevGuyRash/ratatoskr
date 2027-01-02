@@ -143,6 +143,13 @@ async fn status(
             missing: lost.missing,
             guidance: "Some files of earlier messages were lost when the server changed or since then. The messages and all other files stay readable. The server cannot tell which files these are. Where a file does not open, ask whoever shared it to share it again. A copy already saved on a device stays there.".into(),
         });
+    let server_records = trouble
+        .broker_records
+        .iter()
+        .flat_map(|(first, second)| [first, second])
+        .map(rtk_api::dto::Rce::new)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Error::malformed("the server's records"))?;
     let nothing_known = format!("{} {SPACE_LOST}", super::ONLY_THE_SERVER_SAYS);
     Ok(SpaceRecoveryView {
         space,
@@ -172,6 +179,7 @@ async fn status(
                 evidence: fork.kind,
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
+                server_records,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
                 guidance: match pending {
                     Some(id) => format!("{guidance}{details} Pending proposal {id}. Use the propose step without members or carry to retrieve its invitations. Nobody has agreed yet by acknowledging the conflict."),

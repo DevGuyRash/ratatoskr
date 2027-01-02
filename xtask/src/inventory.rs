@@ -9,9 +9,35 @@ use std::process::Command;
 #[derive(Deserialize)]
 pub struct Metadata {
     pub packages: Vec<Package>,
+    pub resolve: Option<Resolution>,
+}
+
+#[derive(Deserialize)]
+pub struct Resolution {
+    nodes: Vec<Node>,
+}
+
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    features: BTreeSet<String>,
+    deps: Vec<Edge>,
+}
+
+#[derive(Deserialize)]
+struct Edge {
+    pkg: String,
+    dep_kinds: Vec<Kind>,
+}
+
+#[derive(Deserialize)]
+struct Kind {
+    kind: Option<String>,
 }
 #[derive(Deserialize)]
 pub struct Package {
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub version: String,
     pub manifest_path: PathBuf,
@@ -57,6 +83,10 @@ pub struct Assessment {
     /// `unsafe` blocks, functions, impls, traits and extern blocks in its source. An indicator for
     /// a review, not an audit.
     pub unsafe_sites: usize,
+    /// Total Rust source under src/, including code gated out of a particular target.
+    pub rust_lines: usize,
+    /// Unified features in the all-features graph, not the features of a single binary.
+    pub features: BTreeSet<String>,
     /// It compiles or links C, assembly or a system library.
     pub native: bool,
     pub build_script: bool,
@@ -109,13 +139,32 @@ fn has_target(package: &Package, kind: &str) -> bool {
         .any(|target| target.kind.iter().any(|k| k == kind))
 }
 
-fn assess(packages: &[Package]) -> Result<Vec<Assessment>, String> {
-    let mut needed_by = BTreeMap::<&str, BTreeSet<&str>>::new();
+fn assess(metadata: &Metadata) -> Result<Vec<Assessment>, String> {
+    let packages = &metadata.packages;
+    if packages.iter().all(|p| p.source.is_none()) {
+        return Ok(Vec::new());
+    }
+    let nodes = &metadata
+        .resolve
+        .as_ref()
+        .ok_or("missing resolved dependency graph")?
+        .nodes;
+    let resolved: BTreeMap<_, _> = nodes.iter().map(|node| (&node.id, node)).collect();
+    let mut needed_by = BTreeMap::<_, BTreeSet<String>>::new();
     for package in packages {
-        for dependency in &package.dependencies {
-            if dependency.kind.as_deref() != Some("dev") {
-                let users = needed_by.entry(dependency.name.as_str()).or_default();
-                users.insert(package.name.as_str());
+        let caller = resolved
+            .get(&package.id)
+            .ok_or_else(|| format!("no resolved node for {}", package.name))?;
+        for edge in &caller.deps {
+            if edge
+                .dep_kinds
+                .iter()
+                .any(|d| d.kind.as_deref() != Some("dev"))
+            {
+                needed_by
+                    .entry(&edge.pkg)
+                    .or_default()
+                    .insert(format!("{}@{}", package.name, package.version));
             }
         }
     }
@@ -128,20 +177,23 @@ fn assess(packages: &[Package]) -> Result<Vec<Assessment>, String> {
                 .parent()
                 .ok_or("a package without a folder")?
                 .join("src");
+            let (unsafe_sites, rust_lines) = source_counts(&source)?;
             Ok(Assessment {
                 component: format!("{}@{}", package.name, package.version),
                 license: package.license.clone(),
                 repository: package.repository.clone(),
                 authors: package.authors.clone(),
-                unsafe_sites: unsafe_sites(&source)?,
+                unsafe_sites,
+                rust_lines,
+                features: resolved[&package.id].features.clone(),
                 native: native(package),
                 build_script: has_target(package, "custom-build"),
                 proc_macro: has_target(package, "proc-macro"),
                 needed_by: needed_by
-                    .get(package.name.as_str())
+                    .get(&package.id)
                     .into_iter()
                     .flatten()
-                    .map(|name| (*name).to_owned())
+                    .cloned()
                     .collect(),
             })
         })
@@ -152,7 +204,7 @@ fn assess(packages: &[Package]) -> Result<Vec<Assessment>, String> {
 
 /// Counted as in `docs/DEPENDENCIES.md`. A package without `src` has its code elsewhere and counts
 /// nothing here.
-fn unsafe_sites(directory: &Path) -> Result<usize, String> {
+fn source_counts(directory: &Path) -> Result<(usize, usize), String> {
     const SITES: [&str; 5] = [
         "unsafe {",
         "unsafe fn",
@@ -161,24 +213,33 @@ fn unsafe_sites(directory: &Path) -> Result<usize, String> {
         "unsafe extern",
     ];
     if !directory.is_dir() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let read = |e: std::io::Error| format!("{}: {e}", directory.display());
     let mut sites = 0;
+    let mut lines = 0;
     for entry in std::fs::read_dir(directory).map_err(read)? {
-        let path = entry.map_err(read)?.path();
-        if path.is_dir() {
-            sites += unsafe_sites(&path)?;
+        let entry = entry.map_err(read)?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(read)?;
+        if kind.is_symlink() {
+            return Err(format!("symlink in dependency source: {}", path.display()));
+        }
+        if kind.is_dir() {
+            let (nested_sites, nested_lines) = source_counts(&path)?;
+            sites += nested_sites;
+            lines += nested_lines;
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             let bytes = std::fs::read(&path).map_err(read)?;
             let text = String::from_utf8_lossy(&bytes);
+            lines += text.lines().count();
             sites += SITES
                 .iter()
                 .map(|site| text.matches(site).count())
                 .sum::<usize>();
         }
     }
-    Ok(sites)
+    Ok((sites, lines))
 }
 
 /// Generate from a resolved locked graph, tracked files, compiler identity, and actual PG
@@ -367,7 +428,7 @@ pub fn generate(
             &std::fs::read(root.join("Cargo.lock")).map_err(|e| e.to_string())?,
         ),
         categories,
-        dependencies: assess(&metadata.packages)?,
+        dependencies: assess(metadata)?,
         absent,
         rustc: rustc.into(),
         reproducibility: reproducibility.into(),

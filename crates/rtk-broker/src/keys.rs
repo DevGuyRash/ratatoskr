@@ -315,33 +315,29 @@ impl BrokerKeys {
         VrfKey::from_secret(&self.kt_vrf)
     }
 
-    /// The key a ping registration's sink pins at `generation` (§17.3). It is derived, so
-    /// rotating is a new generation and no signing key is ever written to the database.
+    /// The key a ping registration's sink pins (§17.3). `key` names one generation of it and is
+    /// drawn anew at each rotation, so neither the seed nor the database alone gives the key away,
+    /// and a rotation shuts out whoever copied the seed before it.
     pub(crate) fn webhook_signer(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<rtk_webhooks::WebhookSigner> {
-        let mut info = b"ratatoskr.broker.webhook.".to_vec();
-        info.extend_from_slice(registration.as_bytes());
-        info.extend_from_slice(&generation.0.to_be_bytes());
-        let mut seed = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(SALT, self.webhook.as_slice(), &info, seed.as_mut())
-            .map_err(|e| BrokerError::from_outcome(&e))?;
+        let seed = self.webhook_key(b"ratatoskr.broker.webhook.", registration, key)?;
         Ok(rtk_webhooks::WebhookSigner::Ed25519(
             rtk_webhooks::Ed25519SigningKey::generate(&mut SeededRng::from_seed(*seed)),
         ))
     }
 
-    /// The Standard Webhooks secret of a registration at `generation` (§17.3), in the text its other
-    /// holder pastes. Like a signing key it is derived when it is used and never stored: the reply
-    /// that makes a generation is the only place it is shown.
+    /// The Standard Webhooks secret of a registration (§17.3), in the text its other holder pastes.
+    /// Like a signing key it is derived when it is used and never stored: the reply that makes it
+    /// is the only place it is shown.
     pub(crate) fn webhook_secret(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<Zeroizing<String>> {
-        let key = self.webhook_mac_key(registration, generation)?;
+        let key = self.webhook_mac_key(registration, key)?;
         // Assembled here so that no secret-shaped text is in the source.
         let mut text = Zeroizing::new(["whs", "ec_"].concat());
         text.push_str(&Zeroizing::new(data_encoding::BASE64.encode(key.as_ref())));
@@ -350,15 +346,23 @@ impl BrokerKeys {
     fn webhook_mac_key(
         &self,
         registration: rtk_types::RegistrationId,
-        generation: rtk_types::Generation,
+        key: rtk_types::SecretHandleId,
     ) -> BrokerResult<Zeroizing<[u8; 32]>> {
-        let mut info = b"ratatoskr.broker.webhook-mac.".to_vec();
+        self.webhook_key(b"ratatoskr.broker.webhook-mac.", registration, key)
+    }
+    fn webhook_key(
+        &self,
+        label: &[u8],
+        registration: rtk_types::RegistrationId,
+        key: rtk_types::SecretHandleId,
+    ) -> BrokerResult<Zeroizing<[u8; 32]>> {
+        let mut info = label.to_vec();
         info.extend_from_slice(registration.as_bytes());
-        info.extend_from_slice(&generation.0.to_be_bytes());
-        let mut key = Zeroizing::new([0u8; 32]);
-        hkdf_sha256(SALT, self.webhook.as_slice(), &info, key.as_mut())
+        info.extend_from_slice(key.as_bytes());
+        let mut derived = Zeroizing::new([0u8; 32]);
+        hkdf_sha256(SALT, self.webhook.as_slice(), &info, derived.as_mut())
             .map_err(|e| BrokerError::from_outcome(&e))?;
-        Ok(key)
+        Ok(derived)
     }
     /// Domain-separated key for commitments to broker-executed ping arguments.
     pub(crate) fn ping_effect_key(&self) -> BrokerResult<rtk_crypto::EffectKey> {
@@ -402,24 +406,24 @@ impl BrokerKeys {
     }
 }
 
-/// Signs a registration's pings and judges what a provider sends it, with keys derived per
-/// generation. A generation is named in the place of a custodian handle: the broker is no member
-/// and has no custodian (§7.11), and these keys leave it only when they are shown once.
+/// The name of a new webhook key.
+pub(crate) fn new_webhook_key() -> rtk_types::SecretHandleId {
+    let mut name = [0; 16];
+    rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut name);
+    rtk_types::SecretHandleId::from_bytes(name)
+}
+
+/// Signs a registration's pings and judges what a provider sends it, with derived keys.
+///
+/// §17.3 has a `compat-hmac` secret held as a sealed secret and used only through the
+/// webhook-signing bound adapter of §7.11. That binds a member's egress. A sealed secret is a
+/// message in a space, sealed to a key that a member's device certifies, and §7.11 says that the
+/// broker holds no such key and gains no secret use when it is breached. The broker signs its own
+/// pings (§17.3), as the default Ed25519 mode does with a broker key, and verifies what ends at the
+/// host (I-2). So these are broker keys (§17.5): shown once, never stored, named by a handle.
 pub(crate) struct WebhookMacs<'a> {
     keys: &'a BrokerKeys,
     registration: rtk_types::RegistrationId,
-}
-impl WebhookMacs<'_> {
-    pub(crate) fn handle(generation: rtk_types::Generation) -> rtk_types::SecretHandleId {
-        let mut bytes = [0; 16];
-        bytes[8..].copy_from_slice(&generation.0.to_be_bytes());
-        rtk_types::SecretHandleId::from_bytes(bytes)
-    }
-    fn generation(handle: rtk_types::SecretHandleId) -> rtk_types::Generation {
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&handle.as_bytes()[8..]);
-        rtk_types::Generation(u64::from_be_bytes(bytes))
-    }
 }
 fn mac_failed(error: BrokerError) -> rtk_webhooks::Error {
     rtk_webhooks::Error::new(
@@ -437,7 +441,7 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
     ) -> rtk_webhooks::Result<[u8; 32]> {
         let key = self
             .keys
-            .webhook_mac_key(self.registration, Self::generation(handle))
+            .webhook_mac_key(self.registration, handle)
             .map_err(mac_failed)?;
         let content = rtk_webhooks::signing::signed_content(id, timestamp, body)?;
         Ok(hmac_sha256(key.as_ref(), &content))
@@ -449,21 +453,20 @@ impl rtk_webhooks::signing::MacAdapter for WebhookMacs<'_> {
         tag: &[u8],
     ) -> rtk_webhooks::Result<bool> {
         use rtk_webhooks::signing::MacInput;
-        let generation = Self::generation(handle);
         let content = input.signed_bytes()?;
         // Standard Webhooks keys its MAC with what the secret encodes, every other with its text.
         Ok(match input {
             MacInput::Body { .. } => {
                 let secret = self
                     .keys
-                    .webhook_secret(self.registration, generation)
+                    .webhook_secret(self.registration, handle)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(secret.as_bytes(), &content, tag).is_ok()
             }
             MacInput::Standard { .. } => {
                 let key = self
                     .keys
-                    .webhook_mac_key(self.registration, generation)
+                    .webhook_mac_key(self.registration, handle)
                     .map_err(mac_failed)?;
                 rtk_crypto::verify_hmac_sha256(key.as_ref(), &content, tag).is_ok()
             }

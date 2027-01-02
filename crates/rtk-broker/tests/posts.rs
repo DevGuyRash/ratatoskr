@@ -765,6 +765,9 @@ async fn standing(env: Env) {
     let mut elsewhere = quiet;
     elsewhere.header_digest = liked.header_digest;
     post(&mut carol, forum, reaction(elsewhere, Agree)).await;
+    elsewhere = quiet;
+    elsewhere.space = SpaceId::from_bytes(random16());
+    post(&mut carol, forum, reaction(elsewhere, Agree)).await;
 
     let ranked = SpaceSearch {
         order: PostOrder::Reactions,

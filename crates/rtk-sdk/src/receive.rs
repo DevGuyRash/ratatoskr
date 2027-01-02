@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rtk_mls::Group;
-use rtk_policy::{Boundary, ConsentResult, OperationRequest, verify_capability};
+use rtk_policy::{Boundary, ConsentResult, OperationRequest, verify_capability_within};
 use rtk_proto::{
     AdmissionChecked, BurnNotice, ConsentApplied, Deliver, Denial, DeviceCertificate, HeaderHonest,
     Issuer, Opened, OperationClasses, Payload, Receipt, ReceiptKind, ReceiptSubject,
@@ -445,7 +445,17 @@ fn judge_item(
     record
         .check_thread(header.thread, &opened.body().payload)
         .map_err(at_step(3))?;
+    crate::mention::check_ranges(&opened.body().payload, &opened.body().mentions)
+        .map_err(at_step(3))?;
     if crate::state_control::hides_what_it_takes(header, &opened.body().payload) {
+        return Err(Rejection::Step(3, Outcome::HeaderMismatch));
+    }
+    if let Some(rtk_proto::StateChange::Subscription(follow)) = header.claimed_state_change
+        && !matches!(&opened.body().payload,
+            Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+                if name == crate::ops::SUBSCRIPTION_CONTROL
+                    && rtk_codec::from_slice(body).ok() == Some((header.thread, follow)))
+    {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }
     // A control of the space's own state is judged where it is applied, by the control and the
@@ -1020,7 +1030,7 @@ pub(crate) fn operation_authority_constraints(
     // The authenticated sender (or the proxy's signed attribution) fixes the presenting
     // key. Only the token's own delegation proofs may extend its set of holders (§4.10).
     let issuer = crate::capability::issuer(ctx, record, &token)?;
-    let verification = verify_capability(
+    let verification = verify_capability_within(
         registry,
         &token,
         issuer.root,
@@ -1030,6 +1040,7 @@ pub(crate) fn operation_authority_constraints(
         holder.to_bytes(),
         &revoked,
         revocation_as_of,
+        ctx.bounds()?.revocation_feed_freshness(),
     )
     .map_err(|error| error.outcome())?;
     crate::capability::require_lifetime(
@@ -2876,7 +2887,7 @@ fn applies_in_order(payload: &Payload) -> bool {
         return true;
     }
     match payload {
-        Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
+        Payload::State(_) | Payload::Control(rtk_proto::ControlPayload::Attempt(_)) => true,
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. }) => [
             crate::acceptance::CONTROL,
             crate::admission_key::KEY_CONTROL,
@@ -3033,7 +3044,7 @@ fn foreign_delivery(
         } else {
             record.policy.policy.min_label
         };
-        crate::endpoint::with_space_mls(ctx, space_id, |p, v| {
+        crate::endpoint::with_space_mls_judged(ctx, space_id, |ctx, p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, frame, &header, v)? {
                 rtk_mls::Processed::Application(app) => {
@@ -3064,9 +3075,8 @@ fn foreign_delivery(
                         .collect::<std::collections::BTreeSet<_>>()
                         .len() as u64;
                     let consents = space::process_commit(
-                        tx,
+                        ctx,
                         (now, at),
-                        &inner.trust,
                         (record, label),
                         header.statement.policy_generation,
                         &before,
@@ -4195,14 +4205,17 @@ impl Endpoint {
     pub async fn visible_message(&self, message: MessageRef) -> Result<VisibleMessage> {
         self.run_changed(move |ctx| {
             if let Err(outcome) = crate::dispatch::retention_gate(ctx, message)? {
-                return Err(SdkError::Outcome(outcome));
+                return Ok(Err(outcome));
             }
             let held = self::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            if let Err(outcome) = crate::dispatch::uncounted_read(&held) {
+                return Ok(Err(outcome));
+            }
             let body = held_body(ctx.tx, &held)?;
             let payload = visible_payload(ctx, message.space, &body.payload)?;
-            Ok(VisibleMessage {
+            Ok(Ok(VisibleMessage {
                 message,
                 author: held.sender,
                 thread: held.header.statement.thread,
@@ -4219,9 +4232,10 @@ impl Endpoint {
                 reply_to: body.reply_to,
                 refs: body.refs,
                 at: held.received_at,
-            })
+            }))
         })
-        .await
+        .await?
+        .map_err(SdkError::Outcome)
     }
 
     /// Why a message was refused before injection, if it was (§21.1 `rtk explain`).

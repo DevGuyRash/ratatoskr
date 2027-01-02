@@ -40,11 +40,11 @@ pub use authority::{
 /// The holder key [`CapabilityToken::attenuate_to`] takes, and its algorithm.
 pub use biscuit_auth::{PrivateKey, builder::Algorithm};
 pub use consent::{
-    AgentConsentPolicy, BrokerConsentFilter, ConsentProjection, ConsentResult, ConsentWorld,
-    DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent, RuleRef,
-    agent_opt_in_bounded, combine_executor_results, default_consent, denial_rule, evaluate_consent,
-    evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
-    evaluate_published_consent, evaluate_within_space_derivative,
+    AgentConsentPolicy, BridgeConsent, BrokerConsentFilter, ConsentProjection, ConsentResult,
+    ConsentWorld, DerivativeExportDecision, DerivativeKind, ProjectionStore, PublishedConsent,
+    RuleRef, agent_opt_in_bounded, combine_executor_results, default_consent, denial_rule,
+    evaluate_consent, evaluate_derivative_export, evaluate_derivative_export_kind,
+    evaluate_private_consent, evaluate_published_consent, evaluate_within_space_derivative,
     format_subject as format_consent_subject, loosenings, merge_narrowings, org_reissue, org_role,
     reference_agent_manifest, renew_allow_rule, restrictions_of, revert_consent_to_floor,
     rule_live as consent_rule_live, ruled_consent, validate_agent_bridge_opt_in,
@@ -76,6 +76,7 @@ pub use token::{
     Attenuation, BearerClass, CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken,
     MAX_FACTS, MAX_ITERATIONS, MAX_STEPS, MAX_TIME, MAX_TOKEN_BYTES, TokenVerification,
     capability_constraints, capability_expiry, sensitive_lifetime, verify_capability,
+    verify_capability_within,
 };
 pub use withdrawal::{
     ADAPTER_PREFIX, CAPABILITY_WITHDRAWAL, CapabilityWithdrawal, MAX_WITHDRAWAL_REASON,

@@ -368,7 +368,7 @@ impl Progress {
 }
 fn database(state: &Path) -> Result<Connection> {
     let db = Connection::open(state.join("authority/verifier/service.db")).map_err(storage)?;
-    db.execute_batch("PRAGMA synchronous=FULL;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;
         CREATE TABLE IF NOT EXISTS transitions (phase BLOB PRIMARY KEY, evidence BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS service (id INTEGER PRIMARY KEY CHECK(id=1), config BLOB NOT NULL, progress BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS releases (id BLOB PRIMARY KEY, commitment BLOB NOT NULL, redeemed INTEGER NOT NULL);").map_err(storage)?;

@@ -540,7 +540,7 @@ fn twice_attenuated_tokens_keep_holder_scope_and_lifetime_narrowing() {
 
 #[test]
 fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
-    let now = Timestamp::from_millis(110_000);
+    let now = Timestamp::from_millis(10_000_000);
     let issuer = CapabilityIssuer::from_bytes(&[103; 32]);
     let holder = public([104; 32]);
     let token = issuer
@@ -615,6 +615,26 @@ fn revocation_ancestor_expiry_and_audience_are_checked_at_use() {
         ),
         Err(PolicyError::PolicyInputStale)
     ));
+    // A deployment, or the policy of a secret, chooses within the bound how old they may be.
+    for (minutes, age, stands) in [(15, 10, true), (15, 16, false), (1, 2, false)] {
+        let checked = rtk_policy::verify_capability_within(
+            &OperationRegistry::core(),
+            &token,
+            issuer.root().unwrap(),
+            now,
+            &OperationRequest::new("send", vec![]),
+            "endpoint",
+            holder,
+            &[],
+            now.checked_sub(rtk_types::DurationMs::from_mins(age))
+                .unwrap(),
+            rtk_types::DurationMs::from_mins(minutes),
+        );
+        assert_eq!(checked.is_ok(), stands, "{minutes} {age}");
+        if !stands {
+            assert!(matches!(checked, Err(PolicyError::PolicyInputStale)));
+        }
+    }
     // News of revocations may be dated a minute ahead, and no more (§3.9).
     verify_capability(
         &OperationRegistry::core(),
@@ -758,6 +778,77 @@ fn a_space_role_named_like_a_kind_of_principal_is_not_that_kind() {
     ));
 }
 
+/// An operator can take back every action a manifest knows, whatever a controller allowed, and says
+/// nothing about the others (§12.9: an org sets consent ceilings and can force nothing).
+#[test]
+fn an_operator_can_cap_every_action_of_a_manifest() {
+    let me = rtk_types::PrincipalId::from_bytes([45; 16]);
+    let now = Timestamp::UNIX_EPOCH;
+    let world = ConsentWorld {
+        sender: Some(rtk_types::PrincipalId::from_bytes([43; 16])),
+        shared_space: true,
+        ..Default::default()
+    };
+    let mut manifest = reference_agent_manifest(now, me, &AgentConsentPolicy::default()).unwrap();
+    let actions = [
+        ConsentAction::ReplyNotification,
+        ConsentAction::Mention,
+        ConsentAction::Wake,
+        ConsentAction::Derivatives,
+        ConsentAction::Observation,
+    ];
+    manifest.rules = actions
+        .map(|action| {
+            ConsentRule::new(
+                ConsentSubject::Anyone,
+                action,
+                rtk_proto::ConsentDecision::Allow,
+                None,
+                rtk_proto::ConsentScope::Global,
+                Some(now.saturating_add(rtk_types::DurationMs::from_days(1))),
+                false,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+        .into();
+    let ask = |action, policy: &AgentConsentPolicy, manifest: Option<&ConsentManifest>| {
+        evaluate_private_consent(
+            now,
+            manifest,
+            action,
+            &world,
+            PrincipalKind::Agent,
+            Some(policy),
+        )
+        .is_allow()
+    };
+    for action in actions {
+        let policy = AgentConsentPolicy {
+            refused: [action].into(),
+            ..Default::default()
+        };
+        for other in actions {
+            assert_eq!(ask(other, &policy, Some(&manifest)), other != action);
+        }
+        assert!(!ask(action, &policy, None), "without a manifest either");
+    }
+
+    use rtk_proto::DerivativeValue as Copies;
+    let open = AgentConsentPolicy::default();
+    assert_eq!(open.derivative_ceiling(), Copies::Allow);
+    assert!(open.allows_bridge(Some("slack")) && open.allows_bridge(None));
+    let capped = AgentConsentPolicy {
+        derivatives: Some(Copies::WithinSpace),
+        bridge_platforms: Some(["matrix".to_owned()].into()),
+        ..Default::default()
+    };
+    assert_eq!(capped.derivative_ceiling(), Copies::WithinSpace);
+    assert!(capped.allows_bridge(Some("matrix")));
+    assert!(!capped.allows_bridge(Some("slack")) && !capped.allows_bridge(None));
+}
+
 #[test]
 fn consent_defaults_are_action_specific_and_missing_manifest_is_not_allow() {
     let sender_org = rtk_types::OrgId::from_bytes([42; 16]);
@@ -825,6 +916,7 @@ fn f3_defaults_enforce_admission_secret_dispatch_and_posture_inputs() {
         contained_secret_principals: BTreeSet::new(),
         operation_allow_list: ["send".to_owned()].into_iter().collect(),
         approved_destinations: ["approved.example".to_owned()].into_iter().collect(),
+        ..Default::default()
     };
     let mut world = ConsentWorld {
         sender: Some(sender),
@@ -2058,6 +2150,34 @@ fn regression_unsigned_template_tampering_must_not_load() {
         template.verify(&key.verifying_key()).is_err(),
         "tampered policy must fail signature verification"
     );
+}
+
+#[test]
+fn a_signed_template_must_load_before_its_defaults_can_be_edited() {
+    let mut rng = SeededRng::from_u64(312);
+    let key = SigningKey::generate(&mut rng, KeyClass::ReleaseSigner);
+    let load = |document: TemplateDocument| {
+        document
+            .sign(&key)
+            .unwrap()
+            .load(&key.verifying_key(), Timestamp::UNIX_EPOCH)
+    };
+    for template in SpaceTemplate::ALL {
+        load(TemplateDocument::builtin(template)).unwrap();
+    }
+    let mut direct = TemplateDocument::builtin(SpaceTemplate::Direct);
+    direct.policy.discoverability = rtk_types::Discoverability::Listed;
+    let mut forum = TemplateDocument::builtin(SpaceTemplate::Forum);
+    forum.policy.min_label = rtk_types::ConfidentialityLabel::HostConfidential;
+    for document in [direct, forum] {
+        assert!(matches!(
+            load(document),
+            Err(PolicyError::ProhibitedCombination(_))
+        ));
+    }
+    let mut team = TemplateDocument::builtin(SpaceTemplate::Team);
+    team.policy.checkpoint_before.insert("a".repeat(257));
+    assert!(matches!(load(team), Err(PolicyError::InvalidTemplate)));
 }
 
 #[test]

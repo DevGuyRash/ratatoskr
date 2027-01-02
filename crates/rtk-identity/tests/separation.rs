@@ -255,8 +255,52 @@ fn an_authenticator_and_the_organizations_services_are_their_own_grounds() {
     )
     .unwrap();
     let held = controller_custody(&passkey, AGENT, &both(), &records);
-    assert_eq!(held[0].basis, CustodyBasis::Authenticator);
-    assert_eq!(held[0].basis.separation(), ControllerSeparation::Cc2);
+    // It shows that somebody was there, not what they read (§25 B3).
+    assert_eq!(held[0].basis, CustodyBasis::AuthenticatorInReach);
+    assert_eq!(held[0].basis.separation(), ControllerSeparation::Cc3);
+    // The installation's own custodian, under an account no agent can drive, says that none reaches
+    // the person's session. Nobody else can say it, nor for another custodian.
+    let mut rng = SeededRng::from_seed([61; 32]);
+    let custodian = SigningKey::generate(&mut rng, KeyClass::Device);
+    let mut stated = |signer: &SigningKey, named: u8, class| {
+        records.custodians.insert(
+            AGENT,
+            rtk_identity::DeviceCustodian {
+                principal: PRINCIPAL,
+                certificate: Signed::sign(
+                    rtk_proto::CustodianKeyCertificate {
+                        device: AGENT,
+                        custodian_key: rtk_crypto::X25519Public::from_bytes([8; 32]),
+                        custodian_class: class,
+                        issued_at: Timestamp::from_millis(1),
+                    },
+                    &custodian,
+                )
+                .unwrap(),
+                statement_key: custodian.verifying_key(),
+                earlier: Vec::new(),
+                conformance: [9; 32],
+                apart: Some(
+                    Signed::sign(
+                        rtk_identity::AgentsApart {
+                            custodian: rtk_crypto::X25519Public::from_bytes([named; 32]),
+                        },
+                        signer,
+                    )
+                    .unwrap(),
+                ),
+            },
+        );
+        controller_custody(&passkey, AGENT, &both(), &records)[0]
+            .basis
+            .separation()
+    };
+    use rtk_types::CustodianClass::{Sc2, Sc3};
+    let another = SigningKey::generate(&mut rng, KeyClass::Device);
+    assert_eq!(stated(&custodian, 8, Sc2), ControllerSeparation::Cc2);
+    assert_eq!(stated(&another, 8, Sc2), ControllerSeparation::Cc3);
+    assert_eq!(stated(&custodian, 7, Sc2), ControllerSeparation::Cc3);
+    assert_eq!(stated(&custodian, 8, Sc3), ControllerSeparation::Cc3);
 }
 
 #[test]

@@ -288,7 +288,13 @@ pub async fn upgrades(site: &Site, tls: Tls) -> Option<WebSocketStream<Tls>> {
         .await
         .ok()?
         .ok()
-        .map(|(ws, _)| ws)
+        .map(|(ws, response)| {
+            assert_eq!(
+                response.headers()["strict-transport-security"],
+                "max-age=31536000; includeSubDomains"
+            );
+            ws
+        })
 }
 
 /// A scripted peer: it completes the mutual TLS handshake and the signed hello like a broker,

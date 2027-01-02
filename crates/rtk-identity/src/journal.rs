@@ -808,7 +808,26 @@ pub struct JournaledIdentity {
     pub event: IdentityEvent,
 }
 
+/// A [`JournaledIdentity`] as the sequencer holds it, for a record of what was decided from it.
+pub type RecordedIdentity = (u64, Timestamp, AuthorityEvent);
+
 impl JournaledIdentity {
+    /// The entry as the sequencer holds it.
+    pub fn recorded(&self) -> Result<RecordedIdentity, IdentityError> {
+        Ok((self.position, self.sequenced_at, self.event.to_authority()?))
+    }
+
+    /// Read a recorded entry again.
+    pub fn of_recorded(entry: &RecordedIdentity) -> Result<Self, IdentityError> {
+        let (position, sequenced_at, event) = entry;
+        Ok(Self {
+            position: *position,
+            sequenced_at: *sequenced_at,
+            event: IdentityEvent::from_authority(event)?
+                .ok_or(IdentityError::Invalid("recorded entry"))?,
+        })
+    }
+
     /// Where it stands in the principal's history.
     pub(crate) fn point(&self) -> JournalPoint {
         JournalPoint {
@@ -2249,7 +2268,7 @@ pub fn replay_custody(
                     && signed.verify(&key).is_ok()
                     && certificate.verify(&key).is_ok()
                 {
-                    records.custodians.insert(device, signed.statement.clone());
+                    records.state_custodian(device, signed.statement.clone());
                 }
             }
             _ => {}

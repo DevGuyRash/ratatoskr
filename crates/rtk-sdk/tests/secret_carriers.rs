@@ -1106,3 +1106,71 @@ async fn an_unreadable_proof_waits_alone_and_retries_without_the_maker() {
     gifts::read(p.user(), carrier.0, p.delivery).await;
     assert!(p.as_of(first).await > old_first, "retry of the first proof");
 }
+
+/// PC-40 and PC-60: a secret leaves its space only as the gift it is ([`forward`]). Neither a fork
+/// nor a link takes its message, and both take an ordinary one of the same author.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_copy_is_made_of_a_secret() {
+    let p = Parties::meet(1, 0, false).await;
+    let secret = p.give(7300).await;
+    let endpoint = &p.creator.endpoint;
+    let thread = endpoint.space_info(p.source).await.unwrap().main_thread;
+    let text = rtk_proto::TextPayload {
+        text: "may be copied".into(),
+        supersedes: None,
+    };
+    let mut compose = rtk_sdk::Compose::new(p.source, thread, Payload::Text(text));
+    compose.derivative_policy.project = rtk_proto::DerivativeValue::Allow;
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let sent = endpoint.send(compose).await.unwrap();
+    p.creators.wait_accepted(sent, WAIT).await.unwrap();
+    let text = endpoint.sent_ref(sent).await.unwrap();
+    let allowed = endpoint
+        .publish_derivative_consent(p.source, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    let seq = p.creators.wait_accepted(allowed, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(p.source).await.unwrap().cursor >= seq
+    })
+    .await;
+    for (message, expected) in [(text, None), (secret, Some(Outcome::PolicyDenied))] {
+        let link = rtk_sdk::links::LinkCreate {
+            space: p.source,
+            level: rtk_types::LinkLevel::L1,
+            verb: rtk_links::LinkVerb::View,
+            mode: rtk_links::RetrievalMode::Repeatable,
+            messages: vec![message],
+            expiry: endpoint.now().saturating_add(DurationMs::from_hours(2)),
+            rights: Default::default(),
+            paste: false,
+            drop: None,
+            shortener: None,
+            join: None,
+            enroll: None,
+        };
+        let origin = format!("https://127.0.0.1:{}", p.world.port);
+        let linked = endpoint.prepare_link(link, origin, None).await;
+        assert_eq!(linked.err().map(|error| error.outcome()), expected, "link");
+        let forked = endpoint
+            .fork_space(
+                vec![message],
+                p.world.pki.template(rtk_policy::SpaceTemplate::Team),
+                rtk_sdk::space_management::CreationOptions {
+                    name: "copy".into(),
+                    policy: None,
+                    confidentiality: rtk_types::Confidentiality::Sealed,
+                    discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
+                    retention: None,
+                    group: Default::default(),
+                    witness_k: None,
+                    kt_max_staleness: None,
+                    verified_within: None,
+                },
+                false,
+            )
+            .await;
+        assert_eq!(forked.err().map(|error| error.outcome()), expected, "fork");
+    }
+}

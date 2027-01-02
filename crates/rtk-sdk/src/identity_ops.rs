@@ -38,8 +38,18 @@ pub enum IdentityDecision {
     RotateDevice { device: DeviceId },
     /// Remove a device of this principal (§4.6, §4.7), where one of its devices decides.
     RemoveDevice { device: DeviceId },
-    /// As the org's identity authority, expel another member for good (§4.7).
-    Expel { member: PrincipalId },
+    /// As the org's identity authority, expel another member for good (§4.7), and with it the
+    /// `agents` that came in through it.
+    Expel {
+        member: PrincipalId,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<PrincipalId>,
+        /// Only the agents go: whoever added them has recovered its own identity.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays: bool,
+    },
+    /// As the org's identity authority, end the probation of members (§13.3).
+    EndProbation { members: Vec<PrincipalId> },
     /// Replace lost devices of this principal with a device this device admitted (§4.6, first
     /// loss case): the lost devices are removed and the replacement is announced in an
     /// objection window.
@@ -75,7 +85,8 @@ impl IdentityDecision {
             | Self::RotateDevice { .. }
             | Self::AcceptAlerts { .. }
             | Self::RemoveDevice { .. }
-            | Self::Expel { .. } => CeremonyClass::DeviceLinking,
+            | Self::Expel { .. }
+            | Self::EndProbation { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
             Self::AcknowledgeReissue { .. } => CeremonyClass::AcknowledgeReissue,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
@@ -102,9 +113,33 @@ impl IdentityDecision {
             Self::RemoveDevice { device } => {
                 rtk_identity::render_device_removal(owner, *device, expiry)
             }
-            Self::Expel { member } => format!(
-                "Expel {member} from the organization that {owner} runs. The server takes nothing from it and gives it nothing any more, and it leaves every space. This cannot be taken back: to return, it enrolls with a new invitation, as somebody new.\n"
-            ),
+            Self::Expel {
+                member,
+                agents,
+                stays,
+            } => {
+                let ids: Vec<_> = agents.iter().map(ToString::to_string).collect();
+                let whom = match (stays, ids.is_empty()) {
+                    (_, true) => member.to_string(),
+                    (true, _) => format!("the agents that came in through {member}, which stays"),
+                    (false, _) => format!("{member} and the agents that came in through it"),
+                };
+                let list = if ids.is_empty() {
+                    String::new()
+                } else {
+                    format!("Agents: {}.\n", ids.join(", "))
+                };
+                format!(
+                    "Expel {whom} from the organization that {owner} runs. The server takes nothing from whoever is expelled and gives them nothing any more, and they leave every space. This cannot be taken back: to return, they enroll with a new invitation, as somebody new.\n{list}"
+                )
+            }
+            Self::EndProbation { members } => {
+                let ids: Vec<_> = members.iter().map(ToString::to_string).collect();
+                format!(
+                    "End the probation of {} in the organization that {owner} runs. They came in through an invitation link or were added by somebody who did. From then on they may give secrets to people of other organizations and introduce themselves to them, wake several members at once, be listed and attach bridges, at the usual limits. This cannot be taken back short of expelling them, so check first that each of them is who you think.\n",
+                    ids.join(", ")
+                )
+            }
             Self::Recover {
                 principal,
                 lost_devices,
@@ -798,16 +833,32 @@ impl Endpoint {
                     *device != ctx.inner.device
                         && crate::facts::has_device(ctx.tx, principal, *device)?
                 }
-                IdentityDecision::Expel { member } => {
-                    if crate::facts::load(ctx.tx, *member)?.is_none()
-                        && ctx
-                            .tx
-                            .get::<PrincipalId>(crate::resumption::UNMET, member.as_bytes())?
-                            .is_none()
-                    {
+                IdentityDecision::Expel {
+                    member,
+                    agents,
+                    stays,
+                } => {
+                    if *stays && agents.is_empty() {
                         return Err(Outcome::NotFound.into());
                     }
-                    *member != principal
+                    for who in std::iter::once(member).chain(agents) {
+                        if crate::facts::load(ctx.tx, *who)?.is_none()
+                            && ctx
+                                .tx
+                                .get::<PrincipalId>(crate::resumption::UNMET, who.as_bytes())?
+                                .is_none()
+                        {
+                            return Err(Outcome::NotFound.into());
+                        }
+                    }
+                    (*stays || *member != principal) && !agents.contains(&principal)
+                }
+                IdentityDecision::EndProbation { members } => {
+                    let mut may = !members.is_empty();
+                    for who in members {
+                        may &= crate::probation::may_end(ctx, *who)?;
+                    }
+                    may
                 }
                 IdentityDecision::RotateDevice { device } => {
                     *device == ctx.inner.device

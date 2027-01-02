@@ -1792,6 +1792,7 @@ fn judge_in_space(
         verify_posture(ctx, carried, signer.principal, ctx.now, judgment)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
+                ctx,
                 evidence,
                 &carried.approval,
                 &devices,

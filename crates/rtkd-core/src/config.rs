@@ -100,6 +100,9 @@ impl LoopbackDecision {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(into = "RawConfig")]
 pub struct DaemonConfig(RawConfig);
+fn default_tickets(rules: &rtk_sdk::AgentTicketRules) -> bool {
+    *rules == Default::default()
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -109,6 +112,9 @@ struct RawConfig {
     install: InstallType,
     socket_directory: Option<PathBuf>,
     broker_endpoint: Option<String>,
+    /// The origin of the short-link server this deployment's operator shares (PRD §25 E5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_shortener: Option<String>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     required_proven_broker: BTreeSet<rtk_types::CapabilityId>,
     credentials: BTreeMap<String, SecretHandleId>,
@@ -125,6 +131,8 @@ struct RawConfig {
     activation: ActivationLimits,
     #[serde(skip_serializing_if = "ConsentConfig::is_default")]
     consent: ConsentConfig,
+    #[serde(rename = "agent-tickets", skip_serializing_if = "default_tickets")]
+    agent_tickets: rtk_sdk::AgentTicketRules,
     trust: TrustConfig,
     custodian: Option<RemoteCustodian>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -190,6 +198,18 @@ pub struct ConsentConfig {
     pub approved_destinations: BTreeSet<String>,
     /// Principals whose contained secrets these agents accept.
     pub contained_secrets_from: BTreeSet<rtk_types::PrincipalId>,
+    /// The highest level at which anybody may wake these agents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_ceiling: Option<rtk_types::WakeLevel>,
+    /// What nobody may be allowed, whatever an agent's controller signs.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub refuse: BTreeSet<rtk_proto::ConsentAction>,
+    /// The most others may do with these agents' messages, apart from bridges.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub derivatives: Option<rtk_proto::DerivativeValue>,
+    /// The only platforms whose bridges these agents may opt in to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bridge_platforms: Option<BTreeSet<String>>,
 }
 /// A principal's role in its org: the kind its credential certifies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -208,6 +228,10 @@ impl Default for ConsentConfig {
             operations: BTreeSet::new(),
             approved_destinations: BTreeSet::new(),
             contained_secrets_from: BTreeSet::new(),
+            wake_ceiling: None,
+            refuse: BTreeSet::new(),
+            derivatives: None,
+            bridge_platforms: None,
         }
     }
 }
@@ -216,7 +240,19 @@ impl ConsentConfig {
         *self == Self::default()
     }
     fn validate(&self) -> Result<()> {
-        let texts = || self.operations.iter().chain(&self.approved_destinations);
+        let texts = || {
+            self.operations
+                .iter()
+                .chain(&self.approved_destinations)
+                .chain(self.bridge_platforms.iter().flatten())
+        };
+        // The conditions under which an agent stays are its own, and `approved_destinations` caps them.
+        if self
+            .refuse
+            .contains(&rtk_proto::ConsentAction::SpacePosture)
+        {
+            return Err(Error::malformed("consent.refuse: space-posture"));
+        }
         if self.partner_orgs.len() > 64
             || self.contained_secrets_from.len() > 256
             || texts().count() > 512
@@ -259,6 +295,10 @@ impl ConsentConfig {
             contained_secret_principals: self.contained_secrets_from.clone(),
             operation_allow_list: self.operations.clone(),
             approved_destinations: self.approved_destinations.clone(),
+            wake_ceiling: self.wake_ceiling,
+            refused: self.refuse.clone(),
+            derivatives: self.derivatives,
+            bridge_platforms: self.bridge_platforms.clone(),
         }
     }
 }
@@ -653,7 +693,7 @@ impl DaemonConfig {
         &self.0.credentials
     }
     /// Refuse a tier D agent without a command, where this daemon starts its agents itself. On a
-    /// system install the command is in the operator's own file ([`crate::agent::starter`]).
+    /// system install it comes from the administrator or the session ([`crate::agent::starter`]).
     pub fn require_commands(&self) -> Result<()> {
         if self
             .0
@@ -687,16 +727,21 @@ impl DaemonConfig {
         Ok(())
     }
     /// Refuse a new configuration, written through an installed service's local API, that changes
-    /// who may sign in as a person or where webhooks reach (§17.5): the operator's agents can
-    /// call that API. The administrator writes those sections in the service's own file.
+    /// who may sign in as a person, where webhooks reach or which short-link server is shared
+    /// (§17.5): the operator's agents can call that API. The administrator writes those settings in
+    /// the service's own file.
     pub fn require_reach_of(&self, current: &Self) -> Result<()> {
         let reach = |config: &Self| {
-            serde_json::to_value((&config.0.webauthn, &config.0.webhooks))
-                .map_err(|_| Error::malformed("daemon configuration"))
+            serde_json::to_value((
+                &config.0.webauthn,
+                &config.0.webhooks,
+                &config.0.shared_shortener,
+            ))
+            .map_err(|_| Error::malformed("daemon configuration"))
         };
         if reach(self)? != reach(current)? {
             return Err(Error::denied(
-                "on a system install the webauthn and webhooks settings are the administrator's, in the service's daemon.toml",
+                "on a system install the webauthn, webhooks and shared_shortener settings are the administrator's, in the service's daemon.toml",
             ));
         }
         Ok(())
@@ -725,6 +770,10 @@ impl DaemonConfig {
     pub fn bounds(&self) -> &BTreeMap<Param, String> {
         &self.0.bounds
     }
+    /// Which members of the organization this daemon runs add agents, and how many (§4.2).
+    pub fn agent_tickets(&self) -> rtk_sdk::AgentTicketRules {
+        self.0.agent_tickets
+    }
     /// The security bounds this deployment chose (§3.9), active on the next start.
     pub fn security_bounds(&self) -> Result<rtk_types::SecurityBounds> {
         let mut chosen = rtk_types::SecurityBounds::default();
@@ -733,8 +782,9 @@ impl DaemonConfig {
             if *parameter == Param::BackupRetention {
                 continue;
             }
-            // The age of a log's head counts here as well as in the custodian.
-            let elsewhere = *parameter != Param::KtMaxStaleness
+            // The age of a log's head and of a recipient's consent count here as well as in the
+            // custodian.
+            let elsewhere = !matches!(parameter, Param::KtMaxStaleness | Param::ConsentFreshness)
                 && rtk_types::CUSTODIAN_BOUNDS.contains(parameter);
             if elsewhere || !rtk_types::SecurityBounds::is_setting(*parameter) {
                 note!(
@@ -824,6 +874,13 @@ impl DaemonConfig {
                 || ingest.origin.trim_end_matches('/') != origin.origin().as_str()
             {
                 return Err(Error::malformed("webhook ingest origin"));
+            }
+        }
+        if let Some(shared) = &self.0.shared_shortener {
+            let origin = rtk_net::Destination::parse(shared)
+                .map_err(|_| Error::malformed("shared shortener origin"))?;
+            if origin.protocol() != rtk_net::Protocol::Https || shared != origin.origin().as_str() {
+                return Err(Error::malformed("shared shortener origin"));
             }
         }
         self.0.calls.validate()?;
@@ -1061,6 +1118,25 @@ impl ConfigStore {
             .webhooks()
             .clone())
     }
+    /// Refuse a use of the short-link server the operator shares under a policy that calls it the
+    /// person's own (PRD §25 E5): nothing would ask whether that server keeps people's links apart.
+    pub(crate) fn require_shared_hosting(
+        &self,
+        clause: &rtk_secrets::policy::UseClause,
+    ) -> Result<()> {
+        use rtk_secrets::policy::{Destination, ParameterRule};
+        let shared = self.active()?.0.shared_shortener;
+        if clause.name.starts_with("bound:shlink:")
+            && matches!(&clause.destination, Destination::Origin { origin, .. } if Some(origin) == shared.as_ref())
+            && !matches!(clause.parameters.get("hosting"), Some(ParameterRule::Enumeration(modes)) if modes.iter().all(|mode| mode == "shared-operator"))
+        {
+            return Err(Error::refused(
+                rtk_types::Outcome::PolicyDenied,
+                "your operator shares this short-link server: put the key with `hosting` fixed to `shared-operator`",
+            ));
+        }
+        Ok(())
+    }
     pub fn active_calls(&self) -> Result<CallConfig> {
         Ok(self.active()?.calls().clone())
     }
@@ -1114,7 +1190,7 @@ impl ConfigStore {
     }
 
     /// Without a published artifact return only the running identity and obligations.
-    /// Empty status sets and no signature mean no evidence, including for implementation.
+    /// The unsigned baseline grants no evidence, including for implementation.
     pub async fn evidence(&self, state_dir: &Path) -> Result<rtk_labels::EvidenceManifest> {
         Ok(self.evidence_for(state_dir, Vec::new()).await?.manifest)
     }
@@ -1157,11 +1233,15 @@ impl ConfigStore {
             .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
             .await
             .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence worker"))??;
-        let mut missing = rtk_labels::EvidenceManifest::new(build, self.evidence_configuration());
-        for evidence in missing.capabilities.values_mut() {
-            evidence.statuses.clear();
-        }
-        Ok(missing)
+        note!(
+            Info,
+            Step::Policy,
+            "no installed evidence manifest, reporting the unsigned obligations"
+        );
+        Ok(rtk_labels::EvidenceManifest::new(
+            build,
+            self.evidence_configuration(),
+        ))
     }
 
     /// Only an installer-pinned signature over this executable and active configuration
@@ -1199,6 +1279,12 @@ impl ConfigStore {
             if published.manifest.build_hash != build
                 || published.manifest.configuration != configuration
             {
+                note!(
+                    Refused,
+                    Step::Policy,
+                    "evidence belongs to another build or active configuration",
+                    outcome = rtk_types::Outcome::PolicyInputStale
+                );
                 return Err(Error::refused(
                     rtk_types::Outcome::PolicyInputStale,
                     "evidence build or active configuration mismatch",
@@ -1208,11 +1294,21 @@ impl ConfigStore {
                 .manifest
                 .verify_threshold(&signers.keys, signers.threshold, &build, &configuration)
                 .map_err(|e| {
-                    Error::refused(
-                        rtk_types::HasOutcome::outcome(&e),
-                        "evidence release signers",
-                    )
+                    let outcome = rtk_types::HasOutcome::outcome(&e);
+                    note!(
+                        Refused,
+                        Step::Policy,
+                        "release signatures or evidence records did not verify",
+                        outcome
+                    );
+                    Error::refused(outcome, "evidence release signers")
                 })?;
+            note!(
+                Debug,
+                Step::Policy,
+                "release evidence verified for the running build and configuration",
+                threshold = signers.threshold
+            );
             Ok(Some(verified))
         })
         .map_err(|e| Error::refused(rtk_types::HasOutcome::outcome(&e), "evidence queue"))?
@@ -1249,6 +1345,11 @@ impl ConfigStore {
                 if next.consent() != current.config.consent() {
                     return Err(Error::denied(
                         "only the operator changes [consent], in the daemon.toml file (PRD §12.9)",
+                    ));
+                }
+                if next.agent_tickets() != current.config.agent_tickets() {
+                    return Err(Error::denied(
+                        "only the operator changes [agent-tickets], in the daemon.toml file (PRD §4.2)",
                     ));
                 }
                 let parent = this

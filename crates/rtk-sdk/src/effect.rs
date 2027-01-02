@@ -1281,8 +1281,10 @@ impl EffectRunner {
                         .require(kind::SPACE, message.space.as_bytes(), "space record")?;
                 crate::receive::held(ctx.tx, message)?;
                 let burn = crate::dispatch::retention_gate(ctx, message)?;
+                let claims = crate::dispatch::still_claims(ctx, &record)?;
                 let authority = crate::dispatch::revalidate_execution(ctx, &record, message)?
                     .map(|_| ())
+                    .and(claims)
                     .and_then(|()| {
                         crate::coordination::execution_gate(ctx, message.space, request_id)
                             .map_err(|error| rtk_types::HasOutcome::outcome(&error))
@@ -1331,8 +1333,9 @@ impl EffectRunner {
         client: &BrokerClient,
         space: SpaceId,
         event: EvidenceEvent,
+        approvals_through: Option<Seq>,
     ) -> Result<(JournalResult, Option<rtk_proto::AttemptAck>)> {
-        match client.append_evidence(space, event).await {
+        match client.append_checked(space, event, approvals_through).await {
             Ok(ack) => Ok((JournalResult::DurableApplied, Some(ack))),
             Err(SdkError::Outcome(Outcome::Fenced)) => Ok((JournalResult::Fenced, None)),
             Err(SdkError::Outcome(Outcome::JournalUnavailable)) => {
@@ -1993,7 +1996,7 @@ impl EffectRunner {
         log.answer_shown = false;
         self.save(log).await?;
         let dedup = event.dedup_key()?;
-        let (journaled, _) = self.append(client, log.space, event).await?;
+        let (journaled, _) = self.append(client, log.space, event, None).await?;
         let state = machine.journal_result(dedup, journaled)?;
         log.outcome_acked = true;
         self.save(log).await?;
@@ -2027,7 +2030,12 @@ impl EffectRunner {
             return Ok(());
         }
         match self
-            .append(client, log.space, EvidenceEvent::Outcome(outcome.clone()))
+            .append(
+                client,
+                log.space,
+                EvidenceEvent::Outcome(outcome.clone()),
+                None,
+            )
             .await?
             .0
         {
@@ -2751,14 +2759,33 @@ impl EffectRunner {
             Err(error) => return Err(error),
         };
         machine.mark_evidence_gap(&key);
-        let event = machine.reconcile(
+        let binding = self.binding_of_self();
+        let sink = self.endpoint.inner.trace.get();
+        let observation = sink.map(|sink| {
+            let input = rtk_delivery::trace::Input::Reconcile {
+                machine: Box::new(machine.clone()),
+                record: Box::new(record.clone()),
+                binding: binding.clone(),
+            };
+            (sink, input)
+        });
+        let resolved = machine.reconcile(
             record.clone(),
-            &self.binding_of_self(),
+            &binding,
             ReconcilerDecision::Authorized,
             now,
-        )?;
+        );
+        if let Some((sink, input)) = observation {
+            sink.record(rtk_env::TraceRecord::new(
+                input.machine(),
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_delivery::trace::encode(&resolved).unwrap_or_default(),
+                now,
+            ));
+        }
+        let event = resolved?;
         let dedup = event.dedup_key()?;
-        let (journaled, ack) = self.append(client, space, event).await?;
+        let (journaled, ack) = self.append(client, space, event, None).await?;
         machine.journal_result(dedup, journaled)?;
         let signature = ack
             .and_then(|ack| ack.reconciliation)
@@ -3051,6 +3078,10 @@ fn check_confirmation_posture(
     confirmation: &rtk_proto::CeremonyConfirmation,
     signed: &Signed<crate::MemberPosture>,
 ) -> Result<()> {
+    if confirmation.channel != rtk_proto::CeremonyChannel::SeparateDevice {
+        let at = confirmation.confirmed_at;
+        return crate::ceremony::separated_by(ctx, principal, confirmation, at).map(drop);
+    }
     let posture = crate::posture::presented(
         ctx,
         signed,
@@ -3626,14 +3657,15 @@ impl<S: ExternalSystem> Run<'_, S> {
         &self.runner.endpoint
     }
 
-    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<()> {
+    async fn recheck_approvals(&self, log: &AttemptLog) -> Result<Option<Seq>> {
         let held = self.held.clone();
         let selected = log.approvals.clone();
         self.endpoint()
             .run(move |ctx| {
                 let record = space::load(ctx.tx, held.space)?;
                 let args = crate::request::args(ctx.tx, held.space, held.request_id())?;
-                crate::approval::recheck(ctx, &record, &held, &args, &selected)
+                crate::approval::recheck(ctx, &record, &held, &args, &selected)?;
+                Ok((!selected.is_empty()).then_some(record.cursor))
             })
             .await
     }
@@ -3856,7 +3888,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         event: EvidenceEvent,
     ) -> Result<RunStep> {
-        self.recheck_approvals(&log).await?;
         if let Some(disclosure) = self.system.disclosure().filter(|d| d.host_operated) {
             let space = disclosed_space(Some(&disclosure.object), log.space);
             self.endpoint()
@@ -3889,7 +3920,13 @@ impl<S: ExternalSystem> Run<'_, S> {
             .clone()
             .ok_or(SdkError::Invalid("journal without an attempt"))?;
         let dedup = event.dedup_key()?;
-        let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
+        // Capture the cursor in the very transaction that rechecks the approvals.
+        // A later cursor could include a withdrawal that this decision never saw.
+        let through = self.recheck_approvals(&log).await?;
+        let (journaled, position) = self
+            .runner
+            .append(self.client, log.space, event, through)
+            .await?;
         log.record_position = position.map(|ack| Seq(ack.position));
         log.commit = position.and_then(|ack| ack.commit);
         machine.journal_result(dedup, journaled)?;

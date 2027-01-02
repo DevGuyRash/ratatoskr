@@ -691,7 +691,36 @@ impl Endpoint {
             if journal_report(ctx.tx, &key)?.is_some_and(|held| held.at >= signed.statement.at) {
                 return Ok(());
             }
-            ctx.tx.put(JOURNALS, &key.to_bytes(), &signed.statement)
+            ctx.tx.put(JOURNALS, &key.to_bytes(), &signed.statement)?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Control,
+                "accepted the pinned server's newer signed journal report",
+                retention_reported = signed.statement.dedup_retention.is_some()
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// What this endpoint's broker last said it refuses because its journals cannot be shown
+    /// complete, and when it said so (§19). The answer to one refused message cannot tell that
+    /// nothing will be taken until somebody at the server acts.
+    pub async fn server_restriction(&self) -> Result<Option<String>> {
+        use rtk_broker::ServingMode;
+        self.run(|ctx| {
+            let report = journal_report(ctx.tx, &ctx.inner.trust.broker)?;
+            Ok(report.and_then(|report| {
+                let what = match report.mode {
+                    ServingMode::Serving => return None,
+                    ServingMode::EvidenceGap => "The server cannot show that its record of work with outside effects is complete. Messages still pass. It starts no work with outside effects and takes no revocation, removal or change of rights. Work that may have happened is listed by `rtk reconcile` and is not run again.",
+                    ServingMode::FailClosed => "The server cannot show that its record of removals, revocations and deletions is complete. You can read what it has. It takes no message, file, decision or work with outside effects, and serves no links. What you send waits on this device.",
+                };
+                Some(format!(
+                    "{what} Only whoever runs the server can end this. Ask them, outside this server, whether it was restored from a backup. The server said so on {}.",
+                    report.at.rfc3339()
+                ))
+            }))
         })
         .await
     }

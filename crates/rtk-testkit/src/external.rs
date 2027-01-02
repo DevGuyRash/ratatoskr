@@ -5,6 +5,11 @@
 //!   `200 {"outcome":N}`, where `N` numbers the effects this system has performed.
 //! - `GET /outcome/<key>`, with the key percent-encoded, looks the outcome up:
 //!   `200 {"outcome":N}` when the system holds a record for the key, `404` when it does not.
+//! - `PUT /v1/enabled` is the same effect behind a credential: the request the `acme-http` adapter
+//!   makes for `set_enabled`. It answers `200` with `"applied":true` and, as a careless system
+//!   would, the credential it was called with, in another field and in a header. To any other bearer
+//!   value than the one [`ExternalFake::require_bearer`] named it answers `401`, without counting an
+//!   effect.
 //!
 //! A conforming system (E2) keeps each key durably for its stated retention window: a repeated
 //! request with a retained key replays the recorded outcome (with `Idempotent-Replayed: true`)
@@ -26,7 +31,7 @@ use tokio::time::Instant;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Extension, Router};
 
 use crate::https::{CloseConnection, HttpsServer};
@@ -103,6 +108,7 @@ impl ExternalFake {
         let router = Router::new()
             .route("/effect", post(effect))
             .route("/outcome/{key}", get(lookup))
+            .route("/v1/enabled", put(enabled))
             .with_state(Shared {
                 mode,
                 ledger: Arc::clone(&state),
@@ -113,6 +119,21 @@ impl ExternalFake {
             state,
             performed: receiver,
         }
+    }
+
+    /// `https://127.0.0.1:<port>`.
+    pub fn origin(&self) -> String {
+        self.server.base_url()
+    }
+
+    /// The pin of the certificate it serves with.
+    pub fn spki(&self) -> [u8; 32] {
+        self.server.spki()
+    }
+
+    /// The one credential `PUT /v1/enabled` takes from now on.
+    pub fn require_bearer(&self, value: &[u8]) {
+        lock(&self.state).bearer = Some([b"Bearer ", value].concat());
     }
 
     /// `https://127.0.0.1:<port>/effect`.
@@ -211,6 +232,7 @@ struct Ledger {
     retained: HashMap<String, (u64, Instant)>,
     queued: VecDeque<Disposition>,
     absent: std::collections::HashSet<String>,
+    bearer: Option<Vec<u8>>,
 }
 
 impl Ledger {
@@ -286,6 +308,30 @@ async fn effect(
         }
         None | Some(Disposition::FailBefore(_)) => response,
     }
+}
+
+async fn enabled(
+    state: State<Shared>,
+    close: Extension<CloseConnection>,
+    headers: HeaderMap,
+) -> Response {
+    let given = headers.get(header::AUTHORIZATION).cloned();
+    let known = {
+        let ledger = lock(&state.ledger);
+        ledger.bearer.is_some() && given.as_ref().map(|v| v.as_bytes()) == ledger.bearer.as_deref()
+    };
+    let Some(given) = given.filter(|_| known) else {
+        return status_response(401);
+    };
+    let mut response = effect(state, close, headers).await;
+    if response.status().is_success() {
+        let received = String::from_utf8_lossy(given.as_bytes());
+        let body = serde_json::json!({"applied": true, "received": received});
+        *response.body_mut() = body.to_string().into();
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        response.headers_mut().insert("x-received", given);
+    }
+    response
 }
 
 /// Acts on (or replays) one effect request as `mode` says.

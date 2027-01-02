@@ -136,6 +136,7 @@ impl Store {
                     let conn = conn
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    rtk_env::failpoint!("custodian.store.before_head")?;
                     optional_blob(&conn, "SELECT head FROM custodian_head WHERE id = 1")?
                         .map(|bytes| rtk_codec::from_slice(&bytes).map_err(Error::unreadable))
                         .transpose()
@@ -196,6 +197,9 @@ fn open_sqlite(path: &Path) -> Result<rusqlite::Connection> {
         .map_err(store_error("custodian store journal mode"))?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(store_error("custodian store synchronous"))?;
+    // On macOS a plain fsync leaves the drive's own cache unwritten.
+    conn.pragma_update(None, "fullfsync", true)
+        .map_err(store_error("custodian store full sync"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .map_err(store_error("custodian store busy timeout"))?;
     conn.execute_batch(SQLITE_SCHEMA)

@@ -28,6 +28,10 @@
 #![forbid(unsafe_code)]
 
 mod admission;
+mod agent_tickets;
+pub use agent_tickets::{
+    AgentFamilies, AgentTicketRefusal, AgentTicketRequest, AgentTicketRules, MayAddAgents,
+};
 mod controller;
 mod controller_recovery;
 mod core;
@@ -70,7 +74,8 @@ pub use controller::{
     apply_controller_change, check_template_floor, controller_set_class, default_org_managed_set,
     effective_without_window, evaluate_controller_change, evaluate_high_risk_statement,
     objection_window_end, require_human_separation, revert_suspect_range, statement_risk,
-    valid_controller_signature_count, valid_controller_signers,
+    valid_controller_signature_count, valid_controller_signers, verify_listed_presence,
+    verify_presence,
 };
 pub use controller_recovery::{CONTROLLER_RECOVERY, ControllerRecovery, RecoveredControllers};
 pub use core::{
@@ -102,9 +107,10 @@ pub use join::{JoinState, VerifiedJoinConsent, WelcomeAuthorization, sign_join_c
 pub use journal::{
     AnnouncementSigner, BindingRevocationRecord, DeviceSetChange, EXPULSION, Expulsion,
     IdentityContext, IdentityEvent, IdentityRecord, IdentityState, JournaledIdentity,
-    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecoveryAnnouncement,
-    RecoveryContest, RecoveryRecord, RecoveryState, RevocationState, SpentCode, StatementRecord,
-    StatementState, replay_custody, replay_identity, replay_observed_identity, replay_recoveries,
+    RECOVERY_ANNOUNCEMENT_AUTHORITY, RECOVERY_ANNOUNCEMENT_DEVICE, RecordedIdentity,
+    RecoveryAnnouncement, RecoveryContest, RecoveryRecord, RecoveryState, RevocationState,
+    SpentCode, StatementRecord, StatementState, replay_custody, replay_identity,
+    replay_observed_identity, replay_recoveries,
 };
 pub use markings::*;
 pub use objections::{ContestedDevices, JournalIndex, Objections};
@@ -136,11 +142,11 @@ pub use rotation::{
     revocation_effects, role_allowed, rotation_text, verify_openpgp_binding_evidence,
 };
 pub use separation::{
-    CONTROLLER_HOLDING, ControllerHolding, ControllerStatus, CustodyBasis, CustodyRecords,
-    DEVICE_CLASSES, DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses, DeviceCustodian,
-    DeviceStanding, HostMark, KeyCustodyClass, NAMED_DEVICE, NamedDevice, ORG_CONTROLLER_CUSTODY,
-    OrgControllerCustody, OrgHolder, SettledReveal, SignedOrgCustody, controller_custody,
-    render_device_removal,
+    AGENTS_APART, AgentsApart, CONTROLLER_HOLDING, ControllerHolding, ControllerStatus,
+    CustodyBasis, CustodyRecords, DEVICE_CLASSES, DEVICE_CUSTODIAN, DEVICE_STANDING, DeviceClasses,
+    DeviceCustodian, DeviceStanding, HostMark, KeyCustodyClass, NAMED_DEVICE, NamedDevice,
+    ORG_CONTROLLER_CUSTODY, OrgControllerCustody, OrgHolder, SettledReveal, SignedOrgCustody,
+    controller_custody, render_device_removal,
 };
 pub use settlement::{RecoverySettlement, SettlementProof, SettlementRequest};
 pub use successor::*;

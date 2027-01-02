@@ -607,7 +607,7 @@ pub fn run_program(
     let started = Instant::now();
     write(Outcome::Unfinished, started)?;
     let id = program.id();
-    if crate::evidence::reach::tracked(&id) {
+    if crate::evidence::tracked(&program) {
         let hash = crate::supply::digest(&std::fs::read(executable).map_err(|e| e.to_string())?);
         std::fs::write(directory.join(format!("{id}.sha256")), hash).map_err(|e| e.to_string())?;
     }

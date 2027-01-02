@@ -40,7 +40,6 @@ struct Run {
 
 /// Write `components-evidence.json` beside the manifests. `binaries` are the audited programs.
 pub fn publish(metadata: &Metadata, binaries: &[PathBuf], results: &Path) -> Result<(), String> {
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mut built = BTreeMap::new();
     for binary in binaries {
         let file = binary.file_name().unwrap_or_default().to_string_lossy();
@@ -55,7 +54,6 @@ pub fn publish(metadata: &Metadata, binaries: &[PathBuf], results: &Path) -> Res
             },
         );
     }
-    let released: BTreeSet<String> = built.values().map(|b| b.sha256.clone()).collect();
     let mut runs = Vec::new();
     let scopes = results.join("capability-runs");
     if scopes.is_dir() {
@@ -65,12 +63,12 @@ pub fn publish(metadata: &Metadata, binaries: &[PathBuf], results: &Path) -> Res
                 let ResultTarget::Capability(capability) = &run.target else {
                     continue;
                 };
-                let build = hex(&run.build_hash);
+                let build = supply::hex(&run.build_hash);
                 runs.push(Run {
                     capability: capability.to_string(),
                     case: run.case.clone(),
                     outcome: run.outcome,
-                    released: released.contains(&build),
+                    released: false,
                     build,
                     configuration: run.configuration.clone(),
                 });
@@ -96,18 +94,26 @@ pub fn publish(metadata: &Metadata, binaries: &[PathBuf], results: &Path) -> Res
         } else {
             component.capabilities.iter().copied().collect()
         };
+        let programs: Vec<_> = component
+            .programs()
+            .filter_map(|program| built.remove(&program.file_name()))
+            .collect();
+        let observations = runs
+            .iter()
+            .filter(|run| covers.contains(run.capability.as_str()))
+            .cloned()
+            .map(|mut run| {
+                run.released = programs
+                    .iter()
+                    .any(|p| p.sha256 == run.build && p.configuration == run.configuration);
+                run
+            })
+            .collect();
         components.push(Component {
             name: component.name,
             version: package::version(metadata, component)?,
-            programs: component
-                .programs()
-                .filter_map(|program| built.remove(&program.file_name()))
-                .collect(),
-            runs: runs
-                .iter()
-                .filter(|run| covers.contains(run.capability.as_str()))
-                .cloned()
-                .collect(),
+            programs,
+            runs: observations,
             covers,
         });
     }

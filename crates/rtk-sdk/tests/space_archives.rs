@@ -25,7 +25,7 @@ use rtk_policy::SpaceTemplate;
 use rtk_proto::{DerivativePolicy, DerivativeValue, Payload, PrincipalKind, TextPayload};
 use rtk_sdk::space_management::CreationOptions;
 use rtk_sdk::{BrokerClient, Compose, SpaceArchive, SpaceKind, SpaceState};
-use rtk_types::{DurationMs, RetentionClass, Seq, SpaceId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome as _, RetentionClass, Seq, SpaceId, Timestamp};
 use sdk::{Member, WAIT, close_broker_client, eventually, introduce};
 use std::sync::Arc;
 
@@ -269,6 +269,84 @@ async fn an_archive_is_complete_only_when_everything_sent_is_accounted_for_by_ev
     assert_eq!(archive.omitted, withheld - 1);
     assert_eq!(texts(&erin, space).await, ["first", "second"]);
     for client in [a, b, c, d, e] {
+        close_broker_client(client).await;
+    }
+}
+
+/// PRD §6.12: a reference opens for whoever can see its target, and a member that joined later sees
+/// in its archive what was said before. The key that sealed the reference was replaced by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_from_before_a_join_opens_what_the_archive_holds() {
+    use rtk_sdk::LocatorResolution::{Resolved, Superseded};
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, carol] = world.members(7321).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let first = say((&alice, &a), space, "first", |_| {}).await;
+    let second = say((&alice, &a), space, "second", |_| {}).await;
+    archived(&bob, space, 2).await;
+    let held = bob
+        .endpoint
+        .archived_messages(space, Seq(0), 64)
+        .await
+        .unwrap();
+    let at = |seq| held.iter().find(|held| held.message.seq == seq).unwrap();
+    let (first, second) = (at(first).message, at(second).message);
+    let links = [
+        alice.endpoint.create_locator(first).await.unwrap(),
+        alice.endpoint.create_locator(second).await.unwrap(),
+    ];
+    let edit = async |text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .edit(first, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap()
+    };
+    let before = edit("first, corrected").await;
+    let rotated = alice.endpoint.rotate_locator_key(space).await.unwrap();
+    a.wait_accepted(rotated, WAIT).await.unwrap();
+    archived(&bob, space, 3).await;
+
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let opened = async |link: &String| carol.endpoint.resolve_locator(link.clone()).await;
+    // It holds neither message yet, and is not told that they exist.
+    assert_eq!(
+        opened(&links[1]).await.unwrap_err().outcome(),
+        rtk_types::Outcome::NotVisible
+    );
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    world.answered(&carol, &bob, &seats, space).await;
+    eventually(&carol.endpoint, || async {
+        matches!(opened(&links[1]).await, Ok(Resolved(found)) if found == second)
+    })
+    .await;
+    let shown = carol.endpoint.archived_message(second).await.unwrap();
+    assert!(matches!(shown.body.payload, Payload::Text(text) if text.text == "second"));
+    let Superseded { original, latest } = opened(&links[0]).await.unwrap() else {
+        panic!("the first message was edited");
+    };
+    assert_eq!((original, latest.seq), (first, before));
+    // An edit after the join is an ordinary message there.
+    let after = edit("first, corrected again").await;
+    eventually(&carol.endpoint, || async {
+        matches!(opened(&links[0]).await, Ok(Superseded { latest, .. }) if latest.seq == after)
+    })
+    .await;
+
+    // A member of another space sent a key of its own under the same ID, which anybody reads in
+    // a locator. The space's reference still opens.
+    let planted = "INSERT INTO sdk_records(kind, key, value, secret)
+        SELECT kind, zeroblob(16) || substr(key, 17), value, zeroblob(32)
+        FROM sdk_records WHERE kind = 'locator-key'";
+    assert!(entries(&carol).execute(planted, []).unwrap() >= 2);
+    assert_eq!(opened(&links[1]).await.unwrap(), Resolved(second));
+    for client in [a, b, c] {
         close_broker_client(client).await;
     }
 }

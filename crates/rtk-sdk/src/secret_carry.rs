@@ -71,6 +71,7 @@ impl Endpoint {
                 .filter(|m| payload.envelopes.iter().any(|e| e.device == m.device))
             {
                 crate::secret_consent::require_recipient(ctx, member.principal)?;
+                crate::probation::require_no_stranger(ctx, member.principal)?;
                 recipients.insert(member.principal);
             }
             if source.space != space {

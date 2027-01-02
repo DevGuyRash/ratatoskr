@@ -457,6 +457,92 @@ async fn a_bridge_opt_in_is_withdrawn_from_one_thread() {
     new.close().await;
 }
 
+/// What an operator allows at most for copies of its agent's messages narrows what the agent published
+/// and what its next messages say, and withholds its bridges. No controller opens it meanwhile. Without
+/// the ceiling the narrower decision stays until a controller signs a wider one (§12.9).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operators_ceiling_on_copies_closes_what_was_open() {
+    use rtk_types::HasOutcome;
+    let new = NewPhone::after(541, 1).await;
+    let space = new.space;
+    let bob = &new.bob.endpoint;
+    let named = || {
+        vec![rtk_sdk::BridgeCandidate::new(
+            BRIDGE,
+            "slack".into(),
+            "acme",
+        )]
+    };
+    let seen = async |reader: &Member, author| {
+        let held = reader.endpoint.consent_projections(space, [author].into());
+        let held = held.await.unwrap();
+        held.fresh(
+            author,
+            space,
+            reader.endpoint.now(),
+            rtk_types::defaults::CONSENT_FRESHNESS,
+        )
+        .map(|held| (held.value, held.names_a_bridge()))
+    };
+    let opted = bob.sync_bridge_consent(space, named()).await.unwrap();
+    let opted = opted.expect("the opt-in");
+    new.b.wait_accepted(opted, WAIT).await.unwrap();
+    eventually(&new.alice.endpoint, || async {
+        seen(&new.alice, new.bob.principal).await == Some((DerivativeValue::Allow, true))
+    })
+    .await;
+
+    let before = bob.agent_policy().await.unwrap().unwrap_or_default();
+    let ceiling = rtk_policy::AgentConsentPolicy {
+        derivatives: Some(DerivativeValue::WithinSpace),
+        bridge_platforms: Some(["matrix".to_owned()].into()),
+        ..before.clone()
+    };
+    bob.set_agent_policy(ceiling).await.unwrap();
+    let says = bob.default_derivative_policy(space, None).await.unwrap();
+    assert_eq!(says, rtk_proto::DerivativePolicy::default());
+    let renews = async || bob.renew_derivative_consent(&new.b).await.unwrap();
+    eventually(bob, || async { renews().await }).await;
+    let withheld = bob.sync_bridge_consent(space, named()).await.unwrap();
+    let withheld = withheld.expect("the bridge is withheld");
+    new.b.wait_accepted(withheld, WAIT).await.unwrap();
+    let narrow = Some((DerivativeValue::WithinSpace, false));
+    for reader in [&new.alice, &new.bob] {
+        eventually(&reader.endpoint, || async {
+            seen(reader, new.bob.principal).await == narrow
+        })
+        .await;
+    }
+    assert!(!renews().await, "it was said once");
+    let widening = bob.derivative_widening(space, DerivativeValue::Allow);
+    assert_eq!(
+        widening.await.unwrap_err().outcome(),
+        rtk_types::Outcome::DeclinedByRecipientPolicy
+    );
+
+    bob.set_agent_policy(before).await.unwrap();
+    assert!(!renews().await);
+    assert_eq!(seen(&new.alice, new.bob.principal).await, narrow);
+    bob.derivative_widening(space, DerivativeValue::Allow)
+        .await
+        .expect("a controller can sign it now");
+
+    // Of somebody who published nothing the default holds, until the operator allows less.
+    let alice = &new.alice.endpoint;
+    let mut nothing = alice.agent_policy().await.unwrap().unwrap_or_default();
+    nothing.refused = [rtk_proto::ConsentAction::Derivatives].into();
+    alice.set_agent_policy(nothing).await.unwrap();
+    eventually(alice, || async {
+        alice.renew_derivative_consent(&new.a).await.unwrap()
+    })
+    .await;
+    eventually(bob, || async {
+        seen(&new.bob, new.alice.principal).await == Some((DerivativeValue::Deny, false))
+    })
+    .await;
+    new.close().await;
+}
+
 const BRIDGE: rtk_types::RegistrationId = rtk_types::RegistrationId::from_bytes([9; 16]);
 
 /// Alice and Bob in a space where Bob published `allow`, and a phone he linked and brought in after.
@@ -1477,14 +1563,7 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
     peer.know(&author.facts);
     broker.register_device(peer.device, peer.signer.verifying_key().unwrap());
     let client = common::consent::online(&broker, &author).await;
-    let space = author
-        .endpoint
-        .create_space(
-            pki.template(rtk_policy::SpaceTemplate::Team),
-            SpaceKind::Group,
-        )
-        .await
-        .unwrap();
+    let space = common::shared_space(&pki, &author).await;
     let invitation = author.endpoint.invite(space, peer.principal).await.unwrap();
     let pending = author
         .endpoint
@@ -1516,14 +1595,43 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
         .header
         .statement;
 
-    // The ordinary SDK would stop the first quote at send time. Exercise
-    // the recipient independently with real MLS messages from the peer.
-    let mut quote = async |n: u8| {
+    let device = peer.device;
+    let header_for = |n: u8| {
         let mut header = template.clone();
-        header.sender_device = peer.device;
+        header.sender_device = device;
         header.request_id = RequestId::from_bytes([n; 16]);
         header.ancestry_digest = rtk_proto::AncestryDigest::root(&space, &header.request_id);
         header.idempotency_key = rtk_proto::IdempotencyKey([n; 16]);
+        header
+    };
+
+    // The peer writes the same words under the same restriction. The local
+    // member can share them but cannot then authorize quoting the peer (§8.8).
+    let mut original = SealedBody::new(text("original"), peer.franking());
+    original.derivative_policy.quote = DerivativeValue::Deny;
+    let sent = peer.seal(&pki, space, header_for(9), &original);
+    let accepted: rtk_proto::SendAccepted = broker.sequence_raw(device, sent).await.open().unwrap();
+    let other = accepted.annotation.statement.message_ref();
+    eventually(&author.endpoint, || async {
+        author.endpoint.body(other).await.is_ok()
+    })
+    .await;
+    let shared = author
+        .endpoint
+        .reshare(
+            vec![other],
+            [peer.principal].into(),
+            RequestId::from_bytes([10; 16]),
+            [10; 32],
+        )
+        .await
+        .unwrap()[0];
+    client.wait_accepted(shared, WAIT).await.unwrap();
+    let copy = author.endpoint.sent_ref(shared).await.unwrap();
+
+    // The ordinary SDK would stop the first quote at send time. Exercise
+    // the recipient independently with real MLS messages from the peer.
+    let mut quote = async |target, n: u8| {
         let mut body = SealedBody::new(text("reply"), peer.franking());
         body.reply_to = Some(target);
         body.reply_depth = 1;
@@ -1532,7 +1640,7 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
             excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
             excerpt,
         });
-        let send = peer.seal(&pki, space, header, &body);
+        let send = peer.seal(&pki, space, header_for(n), &body);
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(peer.device, send).await.open().unwrap();
         let reply = accepted.annotation.statement.message_ref();
@@ -1552,7 +1660,7 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
             .unwrap();
         reply
     };
-    let relax = async |value| {
+    let relax = async |target, value| {
         let policy = DerivativePolicy {
             quote: value,
             ..Default::default()
@@ -1578,25 +1686,32 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
     };
     let hidden = ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteDeniedByAuthor)));
     let visible = ReplyState::Resolved(Some(Quoted::Verified("original".into())));
-    let early = quote(11).await;
+    let early = quote(target, 11).await;
     assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
-    relax(DerivativeValue::WithinSpace).await;
-    let allowed = quote(12).await;
+    relax(target, DerivativeValue::WithinSpace).await;
+    let allowed = quote(target, 12).await;
     assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
-    relax(DerivativeValue::Allow).await;
+    relax(target, DerivativeValue::Allow).await;
     assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
     assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
 
+    relax(copy, DerivativeValue::Allow).await;
+    let quoted_copy = quote(copy, 15).await;
+    assert_eq!(
+        author.endpoint.reply_state(quoted_copy).await.unwrap(),
+        hidden
+    );
+
     // A valid withdrawal applies to later quotes only.
-    relax(DerivativeValue::Deny).await;
-    let after_withdrawal = quote(13).await;
+    relax(target, DerivativeValue::Deny).await;
+    let after_withdrawal = quote(target, 13).await;
     assert_eq!(
         author.endpoint.reply_state(after_withdrawal).await.unwrap(),
         hidden
     );
     // Reopen before the veto. The veto suspends its signing key
     // for the rest of the window, so no later signing is possible.
-    relax(DerivativeValue::Allow).await;
+    relax(target, DerivativeValue::Allow).await;
     // A device can relay a proposal even after its controller window
     // was vetoed. It must not displace the preceding valid decision.
     let body = ControllerStatementBody::DerivativeRelax {
@@ -1637,7 +1752,7 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
         .await
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
-    let after_veto = quote(14).await;
+    let after_veto = quote(target, 14).await;
     assert_eq!(
         author.endpoint.reply_state(after_veto).await.unwrap(),
         visible
@@ -1662,6 +1777,10 @@ async fn quote_authority_is_the_decision_before_the_reply_even_after_restart() {
     );
     assert_eq!(author.endpoint.reply_state(allowed).await.unwrap(), visible);
     assert_eq!(author.endpoint.reply_state(early).await.unwrap(), hidden);
+    assert_eq!(
+        author.endpoint.reply_state(quoted_copy).await.unwrap(),
+        hidden
+    );
 }
 
 /// A key outside the software that the author binds and adds to their controllers. What it signs counts

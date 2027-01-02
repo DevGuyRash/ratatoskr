@@ -1330,7 +1330,7 @@ fn guarantee_rejects_unknown_unmet_conditions() {
 #[test]
 fn guarantee_evidence_uses_registered_capabilities() {
     let mut manifest = EvidenceManifest::new([6; 32], "sqlite");
-    let claim_capability = manifest.capabilities.keys().next().cloned().unwrap();
+    let claim_capability = "core.signature-binding".parse().unwrap();
     let ids: Vec<_> = manifest.capabilities.keys().cloned().collect();
     for id in ids {
         manifest.set_status(&id, EvidenceStatus::Rehearsed).unwrap();
@@ -2059,6 +2059,12 @@ fn normative_catalogs_and_status_registries_are_complete() {
         rtk_labels::HOST_VISIBLE_METADATA
             .iter()
             .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
+    );
+    // §3.3: a push provider isn't the host, and learns something all the same.
+    assert!(
+        rtk_labels::HOST_VISIBLE_METADATA
+            .iter()
+            .any(|entry| entry.contains("Push providers") && entry.contains("when"))
     );
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
@@ -3846,6 +3852,7 @@ fn host_confidential_render_keeps_label_reduction_notes() {
         &mut label,
         &ConfigFacts {
             member_declaration_missing: true,
+            witnesses_independent: true,
             ..ConfigFacts::default()
         },
     );

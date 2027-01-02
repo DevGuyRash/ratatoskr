@@ -97,6 +97,8 @@ pub(crate) fn queue_result(
     outbox::queue(ctx, compose)
 }
 pub(crate) const LOCATOR_KEY_CONTROL: &str = "rtk-sdk.locator-key";
+/// The keys a space used before, for members that can read what was said then.
+pub(crate) const EARLIER_LOCATOR_KEYS_CONTROL: &str = "rtk-sdk.locator-keys-earlier";
 
 /// Stored, unfiltered state for review, replication and restrictions. For permission
 /// decisions use [`crate::consent::for_decision`] so a withdrawn mechanism cannot grant.
@@ -536,21 +538,25 @@ pub(crate) const SUBSCRIPTION_CONTROL: &str = "rtk-sdk.subscription";
 pub(crate) const SUBSCRIPTION_OFFER_CONTROL: &str = "rtk-sdk.subscription-offer";
 
 /// Tell a mentioner, sealed and addressed to it alone, how its mention of this principal ended:
-/// one uniform result for every refusal, `valid, not delivered` for an unfollowed thread.
+/// a uniform refusal unless the target explicitly revealed its rule (§12.9).
 pub(crate) fn report_mention(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
     mentioner: PrincipalId,
     message: MessageRef,
     status: rtk_wake::MentionStatus,
+    reason: Option<rtk_crypto::HpkeEnvelope>,
 ) -> Result<()> {
-    let result = MentionResult::from(status);
+    let body = match reason {
+        Some(sealed) => rtk_codec::to_vec(&(message, sealed))?,
+        None => rtk_codec::to_vec(&(message, MentionResult::from(status)))?,
+    };
     let mut compose = Compose::new(
         record.space,
         record.main_thread,
         Payload::Control(ControlPayload::Domain {
             name: MENTION_RESULT_CONTROL.into(),
-            body: rtk_codec::to_vec(&(message, result))?,
+            body,
         }),
     );
     compose.audience = Audience::Principals(BTreeSet::from([mentioner]));
@@ -604,23 +610,55 @@ fn register_key(space: SpaceId, name: &str) -> Vec<u8> {
 // The space-scoped digest allows matching a later name without listing old names.
 pub(crate) type RegisterSnapshot = std::collections::BTreeMap<[u8; 32], BTreeSet<Seq>>;
 const INHERITED: &str = "register-inherited";
+const INHERITED_ENDS: &str = "register-inherited-ends";
+pub(crate) type RegisterEnds = std::collections::BTreeMap<Seq, Timestamp>;
 
 fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
     Ok(tx.get(INHERITED, space.as_bytes())?.unwrap_or_default())
 }
 
-pub(crate) fn register_snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<RegisterSnapshot> {
+pub(crate) fn register_snapshot(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+) -> Result<(RegisterSnapshot, RegisterEnds)> {
+    let tx = ctx.tx;
     let mut snapshot = inherited(tx, space)?;
+    let mut ends: RegisterEnds = tx
+        .get(INHERITED_ENDS, space.as_bytes())?
+        .unwrap_or_default();
+    let record = space::load(tx, space)?;
+    for &seq in snapshot.values().flatten() {
+        if let Some(end) = replacement_deadline(ctx, &seq_key(space, seq))? {
+            ends.entry(seq)
+                .and_modify(|at| *at = (*at).min(end))
+                .or_insert(end);
+        }
+    }
     for name in register_names(tx, space)? {
         let key = register_key(space, &name);
         let tag = rtk_crypto::sha256(&key);
         for (seq, _, burned) in register_log(tx, &key)?.writes {
             if !burned {
                 snapshot.entry(tag).or_default().insert(seq);
+                if let Some(held) = receive::message(tx, space, seq)? {
+                    let header = &held.header.statement;
+                    let envelope = crate::space_management::message_envelope(tx, &record, header)?;
+                    let class =
+                        crate::dispatch::effective_burn(ctx, &record, held.reference(), header)?;
+                    if let Some(at) = rtk_retention::policy::next_deadline(
+                        &envelope,
+                        &class,
+                        held.annotation.statement.delivered_at,
+                        None,
+                        None,
+                    )? {
+                        ends.insert(seq, at);
+                    }
+                }
             }
         }
     }
-    Ok(snapshot)
+    Ok((snapshot, ends))
 }
 
 pub(crate) fn inherit_registers(
@@ -628,6 +666,7 @@ pub(crate) fn inherit_registers(
     space: SpaceId,
     commit: Seq,
     mut snapshot: RegisterSnapshot,
+    mut ends: RegisterEnds,
 ) -> Result<()> {
     let mut seen = BTreeSet::new();
     for versions in snapshot.values() {
@@ -644,26 +683,56 @@ pub(crate) fn inherit_registers(
         if let Some(versions) = snapshot.get_mut(&rtk_crypto::sha256(&key)) {
             for (seq, _, _) in register_log(tx, &key)?.writes {
                 versions.remove(&seq);
+                ends.remove(&seq);
             }
         }
     }
     snapshot.retain(|_, versions| !versions.is_empty());
+    if !ends.keys().all(|seq| seen.contains(seq)) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
     tx.put(INHERITED, space.as_bytes(), &snapshot)
 }
 
 pub(crate) fn forget_inherited(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let mut snapshot = inherited(tx, space)?;
     if snapshot.values_mut().any(|versions| versions.remove(&seq)) {
+        if let Some(mut ends) = tx.get::<RegisterEnds>(INHERITED_ENDS, space.as_bytes())?
+            && ends.remove(&seq).is_some()
+        {
+            tx.put(INHERITED_ENDS, space.as_bytes(), &ends)?;
+        }
         snapshot.retain(|_, versions| !versions.is_empty());
         tx.put(INHERITED, space.as_bytes(), &snapshot)?;
     }
     Ok(())
 }
 
-fn inherited_head(tx: &Tx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
-    Ok(inherited(tx, space)?
-        .get(&rtk_crypto::sha256(key))
-        .and_then(|versions| versions.last().copied()))
+fn inherited_head(ctx: &Ctx<'_>, space: SpaceId, key: &[u8]) -> Result<Option<Seq>> {
+    let snapshot = inherited(ctx.tx, space)?;
+    if let Some(versions) = snapshot.get(&rtk_crypto::sha256(key)) {
+        let ends: RegisterEnds = ctx
+            .tx
+            .get(INHERITED_ENDS, space.as_bytes())?
+            .unwrap_or_default();
+        for &seq in versions.iter().rev() {
+            // There is no local message for the usual retention gate to expire.
+            if ends.get(&seq).is_none_or(|end| *end > ctx.now)
+                && replacement_deadline(ctx, &seq_key(space, seq))?.is_none_or(|end| end > ctx.now)
+            {
+                return Ok(Some(seq));
+            }
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Message,
+                "the retention deadline for an inherited register position passed",
+                space,
+                seq
+            );
+        }
+    }
+    Ok(None)
 }
 
 // A fallback can be replaced repeatedly (§6.13). Keep the earliest known deadline
@@ -698,6 +767,13 @@ pub(crate) fn retire_by(
             &key,
             &(BurnTrigger::AtTime { at: deadline }, deadline, replacement),
         )?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Message,
+            "a replacement set an earlier deadline for the previous register write",
+            space = replacement.space,
+            seq = prior
+        );
     }
     Ok(())
 }
@@ -718,7 +794,7 @@ fn register_through(
     ctx: &Ctx<'_>,
     space: SpaceId,
     register: &str,
-    through: Option<Seq>,
+    mut through: Option<Seq>,
 ) -> Result<std::result::Result<Option<RegisterValue>, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_named(ctx.tx, "register"))? {
         return Ok(Err(outcome));
@@ -748,11 +824,20 @@ fn register_through(
         let Some(current) = current else {
             return Ok(Ok(None));
         };
-        if inherited_head(ctx.tx, space, &key)?.is_some_and(|seq| seq > current.seq) {
+        if inherited_head(ctx, space, &key)?.is_some_and(|seq| seq > current.seq) {
             return Ok(Ok(None));
         }
         let decision = match receive::message(ctx.tx, space, current.seq)? {
-            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?,
+            Some(held) => crate::dispatch::retention_gate(ctx, held.reference())?
+                .and_then(|()| crate::dispatch::uncounted_read(&held)),
+            // Original register logs could stand alone. An indexed write must
+            // still have its message to establish the applicable burn class.
+            None if ctx
+                .tx
+                .exists(kind::REGISTER_INDEX, &seq_key(space, current.seq))? =>
+            {
+                Err(Outcome::NotVisible)
+            }
             None => Ok(()),
         };
         match decision {
@@ -762,7 +847,8 @@ fn register_through(
                     value: current.value,
                 })));
             }
-            Err(Outcome::TargetBurned) => continue,
+            // A preview evaluates expiry without changing the stored log.
+            Err(Outcome::TargetBurned) => through = Some(Seq(current.seq.0.saturating_sub(1))),
             Err(outcome) => return Ok(Err(outcome)),
         }
     }
@@ -1211,6 +1297,13 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::admission_key::REQUESTS_CONTROL if !own && !history_only => {
+                if let Err(error) =
+                    crate::admission_key::receive_requests(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::reporting::OFFER_CONTROL if !history_only => {
                 crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
             }
@@ -1418,6 +1511,17 @@ pub(crate) fn apply_sequenced(
                 let rotation = record.policy.holds_at(sender, "space:admin", at);
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
             }
+            EARLIER_LOCATOR_KEYS_CONTROL if locators_enabled(ctx.tx)? => {
+                let (keys, []) = bytes.as_chunks::<EARLIER_KEY>() else {
+                    return Err(Outcome::Malformed.into());
+                };
+                for key in keys {
+                    let (id, key) = key.split_at(16);
+                    let id = LocatorKeyId(crate::store::exact(id, "locator key ID")?);
+                    let key = Zeroizing::new(crate::store::exact(key, "locator key")?);
+                    keep_locator_key(ctx.tx, record.space, id, &key, false)?;
+                }
+            }
             crate::request_lifecycle::CONTROL if !history_only => {
                 if let Err(error) = crate::request_lifecycle::receive(
                     ctx,
@@ -1518,7 +1622,17 @@ pub(crate) fn apply_sequenced(
             let key = register_key(record.space, &write.register);
             let mut log = register_log(ctx.tx, &key)?;
             let mut register = register_state(&log, &write.register);
-            if let Some(seq) = inherited_head(ctx.tx, record.space, &key)?
+            // Expiry does not depend on whether somebody read the register
+            // between the deadline and this conditional write.
+            while let Some(prior) = register.current()
+                && let Some(held) = receive::message(ctx.tx, record.space, prior.seq)?
+                && let Err(Outcome::TargetBurned) =
+                    crate::dispatch::retention_gate(ctx, held.reference())?
+            {
+                register.burn(prior.seq)?;
+                log = register_log(ctx.tx, &key)?;
+            }
+            if let Some(seq) = inherited_head(ctx, record.space, &key)?
                 && register.current().is_none_or(|current| seq > current.seq)
             {
                 // A comparison base only. Never persist or expose a synthetic value.
@@ -1547,7 +1661,7 @@ pub(crate) fn apply_sequenced(
             let mode: rtk_delivery::RegisterHistory = ctx
                 .tx
                 .get(
-                    "register-history-mode",
+                    crate::coordination::HISTORY,
                     &rtk_codec::to_vec(&(record.space, &write.register))?,
                 )?
                 .unwrap_or(rtk_delivery::RegisterHistory::All);
@@ -1608,6 +1722,16 @@ pub(crate) fn apply_sequenced(
                 ctx.tx
                     .put(EDIT_ROOT, &seq_key(record.space, message.seq), &root)?;
                 ctx.tx.put(EDIT_TAIL, &key, &message.seq)?;
+            } else if target.space == record.space
+                && target.seq < record.joined_at
+                && receive::message(ctx.tx, target.space, target.seq)?.is_none()
+            {
+                // What this member can read of that time is in its archive (§7.3).
+                ctx.tx.put(
+                    EDIT_OF_ARCHIVED,
+                    &archived_edit(*target, sender),
+                    &message.seq,
+                )?;
             }
         }
         Payload::Request(request) => {
@@ -1659,7 +1783,7 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Reaction(reaction) => {
             // Reactions coalesce per principal and carry no authority (§6.9).
-            let mut key = seq_key(reaction.target.space, reaction.target.seq);
+            let mut key = reaction_key(reaction.target);
             key.extend_from_slice(sender.as_bytes());
             if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
                 .is_none_or(|held| held.status != MessageStatus::Burned)
@@ -1741,6 +1865,12 @@ pub(crate) fn addressed(
     })
 }
 
+pub(crate) fn reaction_key(target: MessageRef) -> Vec<u8> {
+    let mut key = seq_key(target.space, target.seq);
+    key.extend_from_slice(target.header_digest.as_bytes());
+    key
+}
+
 fn subscription_key(space: SpaceId, thread: ThreadId, principal: PrincipalId) -> Vec<u8> {
     let mut key = space::thread_key(space, thread);
     key.extend_from_slice(principal.as_bytes());
@@ -1808,7 +1938,16 @@ pub(crate) fn human_approval(
 
 fn record_locator_key(tx: &Tx<'_>, space: SpaceId, bytes: &[u8], current: bool) -> Result<()> {
     let (id, key): (LocatorKeyId, [u8; 32]) = rtk_codec::from_slice(bytes)?;
-    let key = Zeroizing::new(key);
+    keep_locator_key(tx, space, id, &Zeroizing::new(key), current)
+}
+
+fn keep_locator_key(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    id: LocatorKeyId,
+    key: &Zeroizing<[u8; 32]>,
+    current: bool,
+) -> Result<()> {
     let mut storage_key = space.as_bytes().to_vec();
     storage_key.extend_from_slice(&id.0);
     // Members keep every locator key the space has had (append-only, §6.12).
@@ -2008,6 +2147,13 @@ fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
 
 const EDIT_ROOT: &str = "edit-root";
 const EDIT_TAIL: &str = "edit-tail";
+/// A member's latest edit that names a message from before this device joined, by
+/// `space ‖ seq ‖ editor`: whether the editor wrote that message shows once it is opened.
+const EDIT_OF_ARCHIVED: &str = "edit-of-archived";
+
+fn archived_edit(target: MessageRef, editor: PrincipalId) -> Vec<u8> {
+    [&seq_key(target.space, target.seq)[..], editor.as_bytes()].concat()
+}
 
 fn edit_root(tx: &Tx<'_>, message: MessageRef) -> Result<Seq> {
     Ok(tx
@@ -2439,7 +2585,7 @@ impl Endpoint {
     }
 
     /// Follow or stop following a thread (§6.1, §6.8). The change is this principal's at once
-    /// and reaches every member as a sealed control: a message to the thread's subscribers is
+    /// and reaches every member as a control with the choice in its signed header. A message to the thread's subscribers is
     /// not addressed to an unsubscribed member, and a mention of it there is `valid, not
     /// delivered`. Either choice settles an open offer to subscribe.
     pub async fn set_subscription(
@@ -2462,17 +2608,16 @@ impl Endpoint {
             )?;
             ctx.tx
                 .delete(kind::SUBSCRIPTION_OFFER, &space::thread_key(space, thread))?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: SUBSCRIPTION_CONTROL.into(),
-                        body: rtk_codec::to_vec(&(thread, subscribed))?,
-                    }),
-                ),
-            )
+            let mut compose = Compose::new(
+                space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: SUBSCRIPTION_CONTROL.into(),
+                    body: rtk_codec::to_vec(&(thread, subscribed))?,
+                }),
+            );
+            compose.state_change = Some((StateChange::Subscription(subscribed), Generation(0)));
+            outbox::queue(ctx, compose)
         })
         .await
     }
@@ -2539,7 +2684,7 @@ impl Endpoint {
     /// stays plain text and its result is `mention-unresolved`. A roster member who does not
     /// follow the thread is `valid, not delivered` (offer it a subscription with
     /// [`offer_subscription`](Self::offer_subscription)). A target whose consent blocks the
-    /// mention reports `mention-unresolved` too, the same result whatever the cause, through
+    /// mention reports `mention-unresolved` unless its denying rule opts into disclosure, through
     /// [`mention_results`](Self::mention_results). A mention never grants wake.
     pub async fn send_mentions(
         &self,
@@ -2553,11 +2698,7 @@ impl Endpoint {
             let mut sealed = Vec::new();
             let mut results = Vec::new();
             for (principal, start, end) in mentions {
-                let in_text =
-                    start <= end && usize::try_from(end).is_ok_and(|end| end <= text.len());
-                if !in_text {
-                    return Err(SdkError::Outcome(Outcome::Malformed));
-                }
+                crate::mention::check_range(&text, start, end)?;
                 if !info.members.contains(&principal) {
                     results.push(MentionResult::Unresolved);
                     continue;
@@ -2973,7 +3114,8 @@ impl Endpoint {
     /// the exact operation, arguments and resolved scope. An operation whose registry entry
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
-    /// The answer goes to whoever the question was put to, or without one as
+    /// Where this principal's controllers have to sign, `expiry` is put off by the time their
+    /// objection window may take. The answer goes to whoever the question was put to, or without one as
     /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
@@ -2987,6 +3129,11 @@ impl Endpoint {
             let controllers = !human
                 && decision == ApprovalDecision::Approve
                 && crate::approval::controller_required(ctx, &request)?;
+            let expiry = if controllers {
+                expiry.saturating_add(crate::approval::settling_time(ctx)?)
+            } else {
+                expiry
+            };
             let approval = approval_statement(ctx, &request, decision, expiry)?;
             let resumed = if controllers {
                 crate::approval::pending_decision(ctx, &approval, &audience)?
@@ -3198,7 +3345,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let all = ctx
                 .tx
-                .scan::<(Seq, ReactionToken)>(kind::REACTION, &seq_key(target.space, target.seq))?;
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &reaction_key(target))?;
             Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await
@@ -3872,7 +4019,8 @@ pub struct NoticeView {
 /// How a locator resolved (§6.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocatorResolution {
-    /// The holder can see the target and the digest matches: open it in place.
+    /// The holder can see the target and the digest matches: open it in place. A message from
+    /// before the holder joined, as any version of it, may be in its archive (§7.3).
     Resolved(MessageRef),
     /// The target was edited: open the latest version, marked as edited.
     Superseded {
@@ -3905,17 +4053,7 @@ fn locators_enabled(tx: &Tx<'_>) -> Result<bool> {
 fn new_locator_key(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<OutboxId> {
     crate::withdrawal::require_named(ctx.tx, "locator")?;
     let body = new_locator_key_body(ctx, record.space)?;
-    outbox::queue(
-        ctx,
-        Compose::new(
-            record.space,
-            record.main_thread,
-            Payload::Control(ControlPayload::Domain {
-                name: LOCATOR_KEY_CONTROL.into(),
-                body: body.to_vec(),
-            }),
-        ),
-    )
+    queue_locator_keys(ctx, record, LOCATOR_KEY_CONTROL, &body)
 }
 
 /// A fresh locator key recorded as the space's current one; the encoded `(id, key)`.
@@ -3947,18 +4085,52 @@ pub(crate) fn redistribute_locator_key(ctx: &mut Ctx<'_>, space: SpaceId) -> Res
     let record = space::load(ctx.tx, space)?;
     let key: [u8; 32] = crate::store::exact(&key, "locator key")?;
     let body = Zeroizing::new(rtk_codec::to_vec(&(id, key))?);
+    queue_locator_keys(ctx, &record, LOCATOR_KEY_CONTROL, &body)?;
+    // Who may read what was said before also opens the references made then. Anybody else would
+    // only learn from the earlier keys which positions such references name.
+    if !matches!(record.group.history, rtk_mls::HistoryPolicy::Archive { .. }) {
+        return Ok(());
+    }
+    let mut earlier = Zeroizing::new(Vec::new());
+    for (at, other) in ctx
+        .tx
+        .scan::<LocatorKeyId>(kind::LOCATOR_KEY, space.as_bytes())?
+    {
+        if other != id
+            && let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &at)?
+        {
+            earlier.extend_from_slice(&other.0);
+            earlier.extend_from_slice(&key);
+        }
+    }
+    for keys in earlier.chunks(EARLIER_KEYS * EARLIER_KEY) {
+        queue_locator_keys(ctx, &record, EARLIER_LOCATOR_KEYS_CONTROL, keys)?;
+    }
+    Ok(())
+}
+
+/// An earlier locator key as that control carries it: its ID, then the key.
+const EARLIER_KEY: usize = 16 + 32;
+/// How many earlier locator keys one control carries.
+const EARLIER_KEYS: usize = 128;
+
+fn queue_locator_keys(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    name: &str,
+    body: &[u8],
+) -> Result<OutboxId> {
     outbox::queue(
         ctx,
         Compose::new(
-            space,
+            record.space,
             record.main_thread,
             Payload::Control(ControlPayload::Domain {
-                name: LOCATOR_KEY_CONTROL.into(),
+                name: name.into(),
                 body: body.to_vec(),
             }),
         ),
-    )?;
-    Ok(())
+    )
 }
 
 fn current_locator_key(
@@ -4025,27 +4197,24 @@ pub fn web_locator(text: &str, home_broker: &str) -> Result<String> {
 pub(crate) fn open_locator(ctx: &Ctx<'_>, locator: &Locator) -> Result<LocatorTarget> {
     crate::withdrawal::require_named(ctx.tx, "locator")?;
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
-    // Find the key by ID in any space this endpoint is a member of.
+    // Whoever sees a locator sees its key's ID, and any member of another space can send a key
+    // under that ID there. Such a key opens nothing, and must not hide the one that does.
     let keys: Vec<(Vec<u8>, LocatorKeyId)> = ctx.tx.scan(kind::LOCATOR_KEY, &[])?;
-    let (storage_key, _) = keys
-        .into_iter()
-        .find(|(_, id)| *id == locator.key_id)
-        .ok_or_else(not_visible)?;
-    let key = ctx
-        .tx
-        .get_secret(kind::LOCATOR_KEY, &storage_key)?
-        .ok_or_else(not_visible)?;
-    let key = Zeroizing::new(key.as_slice().try_into().map_err(|_| not_visible())?);
-    let target = LocatorKey::from_sealed_control(locator.key_id, key)
-        .open(locator)
-        .map_err(|_| not_visible())?;
-    if !storage_key.starts_with(target.space.as_bytes()) {
-        return Err(not_visible());
+    for (storage_key, _) in keys.into_iter().filter(|(_, id)| *id == locator.key_id) {
+        let Some(key) = ctx.tx.get_secret(kind::LOCATOR_KEY, &storage_key)? else {
+            continue;
+        };
+        let key = Zeroizing::new(crate::store::exact(&key, "locator key")?);
+        if let Ok(target) = LocatorKey::from_sealed_control(locator.key_id, key).open(locator)
+            && storage_key.starts_with(target.space.as_bytes())
+        {
+            return Ok(target);
+        }
     }
-    Ok(target)
+    Err(not_visible())
 }
 
-fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
+fn resolve_locator(ctx: &mut Ctx<'_>, text: &str) -> Result<LocatorResolution> {
     let not_visible = || SdkError::Outcome(Outcome::NotVisible);
     let locator = locator::parse(text).map_err(|_| not_visible())?;
     let target = open_locator(ctx, &locator)?;
@@ -4083,7 +4252,7 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
                 thread,
             });
         }
-        return Err(not_visible());
+        return archived_target(ctx, &record, &target)?.ok_or_else(not_visible);
     };
     // Header possession is not receipt of the target (§6.12). A burned body retains its
     // authenticated sender certificate; metadata-only burn notices never acquire one.
@@ -4123,6 +4292,45 @@ fn resolve_locator(ctx: &Ctx<'_>, text: &str) -> Result<LocatorResolution> {
         },
         None => LocatorResolution::Resolved(held.reference()),
     })
+}
+
+/// The same for a message from before this member joined, which it holds in its archive (§7.3).
+fn archived_target(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    target: &LocatorTarget,
+) -> Result<Option<LocatorResolution>> {
+    let Some(held) = crate::space_archive::held(ctx, record, target.seq)? else {
+        return Ok(None);
+    };
+    if held.message.header_digest != target.header_digest {
+        return Err(SdkError::Outcome(Outcome::TargetMismatch));
+    }
+    let versions = crate::space_archive::versions(ctx, record, held.message, held.sender)?;
+    // An edit made since is among the messages this member received.
+    let mut since = None;
+    for version in &versions {
+        since = since.max(
+            ctx.tx
+                .get::<Seq>(EDIT_OF_ARCHIVED, &archived_edit(*version, held.sender))?,
+        );
+    }
+    let mut latest = versions.last().copied();
+    if let Some(seq) = since
+        && let Some(edit) = receive::message(ctx.tx, target.space, seq)?
+    {
+        if edit.has_content() && crate::dispatch::retention_gate(ctx, edit.reference())?.is_ok() {
+            latest = Some(edit.reference());
+        }
+        latest = latest_version(ctx, &edit)?.or(latest);
+    }
+    Ok(Some(match latest {
+        Some(latest) if latest != held.message => LocatorResolution::Superseded {
+            original: held.message,
+            latest,
+        },
+        _ => LocatorResolution::Resolved(held.message),
+    }))
 }
 
 /// Edit chains followed at most this far (each step is one keyed read).

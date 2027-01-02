@@ -71,6 +71,8 @@ const WRAP_INFO: &[u8] = b"ratatoskr.sdk.link-credential/1";
 /// The most unexpired links one endpoint keeps state for.
 const MAX_LINKS: usize = 4096;
 const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a new holder's link waits for the broker to be told of the right.
+const RIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a creator asks for.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1328,6 +1330,24 @@ impl Endpoint {
         .await
     }
 
+    /// The creator's committed declaration (§20). A draft or another member's
+    /// announcement cannot establish creation. Even a commit says nothing about serving now.
+    pub async fn committed_link_declaration(&self, link: LinkId) -> Result<Option<Declaration>> {
+        self.run(move |ctx| {
+            let Some(state) = ctx.tx.get::<Saved>(RECORD, link.as_bytes())? else {
+                return Ok(None);
+            };
+            if !state.committed || state.draft.creator != ctx.principal()? {
+                return Ok(None);
+            }
+            if state.draft.link != link || state.draft.space != state.input.space {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            Ok(Some(state.draft))
+        })
+        .await
+    }
+
     /// The space of a link this endpoint created, imported, listed or saw declared, so that
     /// an administrator can inspect and revoke another member's link (§13.8).
     pub async fn link_scope(&self, link: LinkId) -> Result<Option<SpaceId>> {
@@ -2222,6 +2242,10 @@ impl BrokerClient {
             })
             .await?;
         let space = state.input.space;
+        // What may already stand at the broker is looked up, whatever it knows of the right by now.
+        if !state.committed && state.creation.is_none() && state.handle.is_none() {
+            self.await_link_right(space, state.input.level).await?;
+        }
         if state.input.level == LinkLevel::L0 {
             return self.create_handle(link, state).await;
         }
@@ -2298,6 +2322,59 @@ impl BrokerClient {
             summary,
             credential,
         })
+    }
+
+    /// Wait until the broker knows that this member may make links of `level`. A role gives the right
+    /// in the space's sealed policy, and the broker, which asks for it too, hears of that from a
+    /// device that may tell it. Until then it would refuse the link.
+    async fn await_link_right(&self, space: SpaceId, level: LinkLevel) -> Result<()> {
+        let until = tokio::time::Instant::now() + RIGHT_WAIT;
+        let mut changes = self.endpoint.changes();
+        loop {
+            changes.borrow_and_update();
+            let known = self
+                .endpoint
+                .run(move |ctx| {
+                    let right = format!("link:create:{level:?}");
+                    let record = crate::space::load(ctx.tx, space)?;
+                    let me = ctx.principal()?;
+                    if !crate::authority::may(ctx, &record, me, &rtk_policy::Right::new(&right)?)? {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    Ok(ctx
+                        .tx
+                        .get::<rtk_broker::SpacePolicy>(
+                            crate::join::BROKER_POLICY,
+                            space.as_bytes(),
+                        )?
+                        .is_none_or(|held| {
+                            rtk_broker::policy::holds(&held.rights_at(me, ctx.now), &right)
+                        }))
+                })
+                .await?;
+            // Where this device may tell the broker itself, nobody else has to.
+            if known
+                || matches!(
+                    self.endpoint.align_broker_rights(self, space).await,
+                    Ok(true)
+                )
+            {
+                return Ok(());
+            }
+            if tokio::time::timeout_at(until, changes.changed())
+                .await
+                .is_err()
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Policy,
+                    "the broker was not told of the right to make this link",
+                    space,
+                    outcome = Outcome::PolicyInputStale
+                );
+                return Err(SdkError::LinkRightUntold);
+            }
+        }
     }
 
     /// Hold the claim on a creation request: this device's own unexpired claim stands, another

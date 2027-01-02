@@ -337,22 +337,19 @@ pub(super) async fn dispatch(
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
                 rtk_api::dto::MessageStateView::AwaitingView => {
-                    if endpoint
+                    let client = if endpoint
                         .endpoint()
                         .view_shared(input.message)
                         .await
                         .map_err(domain)?
                     {
-                        endpoint
-                            .retention_client(input.message.space)
-                            .await?
-                            .claim_view(input.message)
-                            .await
-                            .map_err(domain)?;
-                    }
+                        Some(endpoint.retention_client(input.message.space).await?)
+                    } else {
+                        None
+                    };
                     view = endpoint
                         .endpoint()
-                        .take_view(input.message)
+                        .take_inbox_view(input.message, client.as_deref())
                         .await
                         .map_err(domain)?;
                     context

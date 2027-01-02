@@ -1057,6 +1057,7 @@ async fn an_answer_about_journals_rests_on_the_servers_newest_signed_report() {
             authority: seen,
             evidence: seen,
             mode: ServingMode::Serving,
+            dedup_retention: None,
             at,
         }
     };
@@ -1085,17 +1086,73 @@ async fn an_answer_about_journals_rests_on_the_servers_newest_signed_report() {
         assert_eq!(held.bases[JOURNAL_DURABLE].at, Some(clock.now()));
     }
 
+    // §19, §20. A server that takes nothing since a restore says so by itself: a member's
+    // message only waits, and no refusal ever tells why.
+    assert_eq!(endpoint.server_restriction().await.unwrap(), None);
+    for (mode, stopped) in [
+        (ServingMode::FailClosed, "takes no message"),
+        (ServingMode::EvidenceGap, "Messages still pass"),
+    ] {
+        clock.advance(DurationMs::from_mins(1));
+        let restricted = JournalReport {
+            mode,
+            ..report(independent, clock.now())
+        };
+        endpoint
+            .record_journal_report(rtk_proto::Signed::sign(restricted, &pki.broker).unwrap())
+            .await
+            .unwrap();
+        let told = endpoint.server_restriction().await.unwrap().unwrap();
+        assert!(told.contains(stopped), "{told}");
+        assert!(told.contains("whoever runs the server"), "{told}");
+    }
+
     clock.advance(DurationMs::from_mins(1));
-    let moved = report(independent, clock.now());
+    let parameter = rtk_types::Param::DedupRetention;
+    assert_eq!(
+        endpoint
+            .checked_conditions(space)
+            .await
+            .unwrap()
+            .parameters
+            .get(&parameter),
+        None
+    );
+    let mut moved = report(independent, clock.now());
+    moved.dedup_retention = Some(DurationMs::from_days(60));
     endpoint
         .record_journal_report(rtk_proto::Signed::sign(moved, &pki.broker).unwrap())
         .await
         .unwrap();
+    assert_eq!(endpoint.server_restriction().await.unwrap(), None);
     let held = endpoint.checked_conditions(space).await.unwrap();
     assert_eq!(held.conditions.get(JOURNAL_DURABLE), Some(&true));
+    assert_eq!(held.parameters.get(&parameter), Some(&true));
+    assert!(
+        held.bases["bound:dedup-retention"]
+            .seen
+            .contains("5184000000ms")
+    );
+    clock.advance(DurationMs::from_mins(1));
+    let mut short = report(independent, clock.now());
+    short.dedup_retention = Some(DurationMs::from_days(1));
+    endpoint
+        .record_journal_report(rtk_proto::Signed::sign(short, &pki.broker).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        endpoint
+            .checked_conditions(space)
+            .await
+            .unwrap()
+            .parameters
+            .get(&parameter),
+        Some(&false)
+    );
 
     clock.advance(DurationMs::from_hours(25));
     let old = endpoint.checked_conditions(space).await.unwrap();
     assert_eq!(old.conditions.get(JOURNAL_DURABLE), None);
+    assert_eq!(old.parameters.get(&parameter), None);
     assert!(old.bases[JOURNAL_DURABLE].age.is_some());
 }

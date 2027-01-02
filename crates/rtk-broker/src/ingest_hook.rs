@@ -9,14 +9,16 @@
 use crate::{
     BrokerError, BrokerResult,
     context::{Caller, Shared, authority},
-    keys::WebhookMacs,
+    keys::new_webhook_key,
     member_hook::{Operation, denied, mapped},
     partner_hook::{self, Ask, Place},
     wire::{self, HostVerified, IngestHookAction, IngestHookStatus},
 };
 use rtk_proto::DedupKey;
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{Generation, HasOutcome, Outcome, RegistrationId, SpaceId, Timestamp, defaults};
+use rtk_types::{
+    Generation, HasOutcome, Outcome, RegistrationId, SecretHandleId, SpaceId, Timestamp, defaults,
+};
 use rtk_webhooks::{
     Ed25519VerifyingKey,
     ingest::{
@@ -70,7 +72,7 @@ struct Hook {
 enum Key {
     Public([u8; 32]),
     /// A secret this broker derives for the sender.
-    Shared(Generation),
+    Shared(SecretHandleId),
 }
 
 impl Hook {
@@ -99,9 +101,7 @@ impl Hook {
             })
             .map(|(key, _)| match key {
                 Key::Public(key) => Ed25519VerifyingKey::from_bytes(key).map(TrustedKey::Ed25519),
-                Key::Shared(generation) => {
-                    Ok(TrustedKey::CompatHmac(WebhookMacs::handle(*generation)))
-                }
+                Key::Shared(key) => Ok(TrustedKey::CompatHmac(*key)),
             })
             .collect::<rtk_webhooks::Result<Vec<_>>>()
             .map_err(mapped)?;
@@ -133,23 +133,18 @@ impl Hook {
             event: None,
         }
     }
-    /// The key of the next generation, and the secret to show for it once.
+    /// A new key, and the secret to show for it once.
     fn next_key<P, J>(
         &self,
         shared: &Arc<Shared<P, J>>,
-        generation: Generation,
         given: Option<[u8; 32]>,
     ) -> BrokerResult<(Key, Option<String>)> {
         match (self.sender.shares_secret(), given) {
-            (true, None) if !self.sender.makes_secret() => Ok((
-                Key::Shared(generation),
-                Some(
-                    shared
-                        .keys
-                        .webhook_secret(self.config.id, generation)?
-                        .to_string(),
-                ),
-            )),
+            (true, None) if !self.sender.makes_secret() => {
+                let key = new_webhook_key();
+                let secret = shared.keys.webhook_secret(self.config.id, key)?;
+                Ok((Key::Shared(key), Some(secret.to_string())))
+            }
             (false, Some(key)) => {
                 Ed25519VerifyingKey::from_bytes(&key).map_err(mapped)?;
                 Ok((Key::Public(key), None))
@@ -263,7 +258,7 @@ where
                 keys: Vec::new(),
                 pending: Vec::new(),
             };
-            let (key, secret) = hook.next_key(shared, Generation(1), *key)?;
+            let (key, secret) = hook.next_key(shared, *key)?;
             hook.keys.push((key, None));
             // Refused here if anything of it could not be verified under later.
             hook.registration(&shared.bounds, now)?;
@@ -348,8 +343,7 @@ where
                 if hook.keys.len() >= KEYS {
                     return Err(BrokerError::refused(Outcome::Overloaded));
                 }
-                let generation = Generation(hook.generation.0 + 1);
-                let (key, shown) = hook.next_key(shared, generation, *key)?;
+                let (key, shown) = hook.next_key(shared, *key)?;
                 if hook.keys.iter().any(|(held, _)| *held == key) {
                     return Err(BrokerError::refused(Outcome::CasConflict));
                 }
@@ -357,7 +351,7 @@ where
                     retired.get_or_insert(now);
                 }
                 hook.keys.insert(0, (key, None));
-                hook.generation = generation;
+                hook.generation = Generation(hook.generation.0 + 1);
                 secret = shown;
                 None
             }

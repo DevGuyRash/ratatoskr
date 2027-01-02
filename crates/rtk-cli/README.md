@@ -88,7 +88,7 @@ A `secret-use` grant names one secret and one of its uses. The extension decides
 
 `rtk operator show KIND` prints one of this machine's provisioning files as JSON: its `value`, in which a byte string is `base64:…`, and the `digest` of the file. Save that, edit `value` and give it back with `rtk operator write KIND --from FILE`. It replaces the file once the program that reads it accepts it. If somebody changed the file since you read it, the answer is `cas-conflict` and nothing is written. For a file that does not exist yet `digest` is `null`. For one that the programs cannot read `value` is `null` and `unreadable` says so: put a whole new `value` beside its `digest` and write it. The kinds are `kt-trust`, `monitoring`, `public-fetch`, `public-fetch-proof`, `monitor-network`, `extensions`, `metadata-extension`, `custodian-network` and `journal-witnessing`. Files are found in the state directory; an identity authority and a separate broker keep theirs elsewhere, so give `--file PATH` for `monitor-network` and `journal-witnessing`. To start a `monitoring` file, use the `value` of `rtk operator show kt-trust` as its `kt`. Restart the program to use a new file.
 
-A custodian reaches public servers on port 443 alone. To open more for mail, SSH or PostgreSQL, write a `custodian-network` file whose `value` is `{"ports": ["smtps:465", "imaps:993"]}`; each port is open to the protocol it is named with. A file that names `destinations` reaches those servers alone and takes no `ports`.
+A custodian reaches public servers on port 443 alone. To open more for mail, SSH or PostgreSQL, write a `custodian-network` file whose `value` is `{"ports": ["smtps:465", "imaps:993"]}`; each port is open to the protocol it is named with. A file that names `destinations` reaches those servers alone and takes no `ports`. Only such a file opens a private, loopback or link-local address. Without one, a secret that names such an address is refused when it is made.
 
 ## Waking a local agent
 
@@ -137,6 +137,8 @@ A wake asks to start each distinct named member. Use `"wake": "none"` to send qu
 
 The worker reads the request in its briefing, claims it with `rtk claim` and returns the answer with `rtk result` using the claim's generation. Check the result with `rtk request get --args '{"space":"space:…","request":"request:…"}'`. A wake grant alone does not prove the worker ran.
 
+Members who keep waking each other in a loop are stopped in that space, and nobody else is. Their messages still arrive, without a wake, and their senders read `wake-downgraded: rate-limit`. They can wake again once none of them has tried to wake another for two minutes.
+
 ### Limit which agents a role can wake
 
 In `rtk role create` or `rtk role edit`, include `{"WakeTargets":["principal:…"]}` and `{"WakeBudget":2}` in the `constraints` array to let each holder wake only the listed member, at most twice per sender budget window in this space. The signed `WakeBudget` counts one minute from the first charge. For another interval use `{"WakeBudgetOver":{"maximum":2,"window":120000}}` for two wakes in 120,000 milliseconds. The window must be positive. The broker’s own traffic limits have a separate clock. Use the recipient’s principal ID. The broker sees the effective list and limit. These restrictions confer no rights and cannot increase the operator’s budget.
@@ -161,7 +163,9 @@ An agent that needs its provider's network, such as `claude -p` or `codex exec`,
 
 ### On a Linux system install
 
-The installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
+For an agent managed by the administrator, follow [the installed launcher setup](../../docs/operations.md#start-an-agent-under-the-installed-launcher). Leave that agent out of your session list.
+
+For a session agent, the installed service runs under an account of its own and starts nothing in yours. A small program in your session does it: `rtkd agent-starter`, run by the user unit that the installation brings. Say to the service which agents a wake may start, and to your own session what is started for them:
 
 1. Edit the complete `toml` string from `rtk --service endpoint config get`. Add the table below without `command` or `workspace`. Save just `{"toml":"…"}` with the complete updated string in `config.json`. Run `rtk --service endpoint config set --args @config.json` and have an administrator restart the service with `systemctl restart rtkd-run`.
 
@@ -183,7 +187,7 @@ The installed service runs under an account of its own and starts nothing in you
 
 3. `systemctl --user enable --now rtkd-starter`. On macOS and Windows the installer has done this.
 
-The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
+A `command` in the service’s own configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
 
 Hooks and file drop work with both kinds of install. For file drop choose a protected parent directory the daemon can write to. It mirrors up to 256 eligible messages at once, skips limited views and removes acknowledged or burned entries. Check the inbox for the rest.
 
@@ -464,6 +468,8 @@ An archive starts with opt-in. Shortening its retention cannot admit messages th
 `rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
 
 `rtk backup create --with-history --output-dir DIR` writes a backup that your recovery code opens. It holds contacts, verification state, the consent manifest and, with `--with-history`, up to 1,024 of the newest eligible messages per space (`--space` for one), at most 65,536 overall and up to 16 MiB of content. The backup and history restored from it expire by default 365 days after creation. Set `--expire DURATION` when creating it and replace it before it expires. All retained peer comparisons go into the backup. If the metadata alone cannot fit, creation fails with `overloaded`. Restoring a comparison can reveal a contradiction in a space you have rejoined but cannot by itself verify a peer. Each such space shows that your device keeps a user backup. Before the file is written, and again on restore, the command lists by space how many messages it holds and why it holds no more. The answer says what opens the backup. With `--passphrase-file FILE` that passphrase opens it as well, or alone where this device knows no code of yours, as after a plain `rtk up`.
+
+`rtk enroll --security-key` makes a FIDO2 security key your controller, and `rtk confirm PROPOSAL --security-key` answers a proposal by touching it. [What the touch counts for](../../docs/operations.md#controller-decisions) depends on where your agents run. With several keys plugged in, name one with `--key-device`. If you lost one, `rtk enroll --security-key --lost-key KEY` replaces it. `rtk enroll --add-device` lets a device of yours decide beside your keys.
 
 With a FIDO2 security key that supports hmac-secret, run `rtk backup create --passkey CREDENTIAL --output-dir DIR`. Plug in one key, enter its PIN when asked and touch it. Keep the new credential file with the backup. On another enrolled device of the same identity, plug in the same key and run `rtk backup restore --backup DIR --passkey CREDENTIAL`. The file holds the credential ID and salt. Without the key it cannot open the backup. A recovery code can still open it if the creating device knew the code's public key.
 

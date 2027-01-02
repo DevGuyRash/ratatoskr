@@ -12,6 +12,7 @@ const TABLE: &str = "export-registration";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
+    /// The registrant's place in the space ([`crate::chain::slot`]).
     device: DeviceId,
     id: RegistrationId,
     destination: DestinationId,
@@ -40,7 +41,7 @@ pub(crate) fn webhook(ctx: &Ctx<'_>, config: &rtk_webhooks::registration::Config
         return Ok(());
     };
     Registration {
-        device: config.device,
+        device: crate::chain::slot(ctx.tx, config.space, config.registrant, config.device)?,
         id: config.id,
         destination: destination.id,
         expires: config.expires,
@@ -57,14 +58,10 @@ pub(crate) fn notify(
     device: DeviceId,
     body: &[u8],
 ) -> Result<()> {
+    let place = crate::chain::slot(ctx.tx, space, sender, device)?;
     // Withdrawing a schedule does not withdraw a destination another schedule uses.
     if let Ok(id) = rtk_codec::from_slice::<RegistrationId>(body) {
-        let key = [
-            space.as_bytes().as_slice(),
-            device.as_bytes(),
-            id.as_bytes(),
-        ]
-        .concat();
+        let key = [space.as_bytes().as_slice(), place.as_bytes(), id.as_bytes()].concat();
         if let Some(mut row) = ctx.tx.get::<Registration>(TABLE, &key)?
             && row.notify
         {
@@ -83,7 +80,7 @@ pub(crate) fn notify(
         return Ok(());
     }
     Registration {
-        device,
+        device: place,
         id: d.registration,
         destination: d.destination.id,
         expires: d.expires,
@@ -102,6 +99,25 @@ pub(crate) fn rows(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Registration>> {
         .collect())
 }
 
+/// The destinations in `space` that this device registered and whose every registration ended.
+pub(crate) fn ended(ctx: &Ctx<'_>, space: SpaceId) -> Result<BTreeSet<DestinationId>> {
+    let place = crate::chain::own_slot(ctx, space)?;
+    let own = rows(ctx, space)?
+        .into_iter()
+        .filter(|row| row.device == place);
+    let (mut live, mut ended) = (BTreeSet::new(), BTreeSet::new());
+    for row in own {
+        // Two notify schedules can share one destination.
+        if row.removed || row.expires <= ctx.now {
+            ended.insert(row.destination);
+        } else {
+            live.insert(row.destination);
+        }
+    }
+    ended.retain(|destination| !live.contains(destination));
+    Ok(ended)
+}
+
 pub(crate) fn count(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -112,6 +128,7 @@ pub(crate) fn count(
     let mut bridges = BTreeSet::new();
     for (_, signed) in declarations {
         let d = &signed.statement;
+        let place = crate::chain::slot(ctx.tx, space, d.member, d.device)?;
         for destination in &d.destinations {
             let name = match &destination.kind {
                 DestinationKind::Notify { .. } => "notify registration",
@@ -122,7 +139,7 @@ pub(crate) fn count(
                 }
                 _ => continue,
             };
-            destinations.insert((d.device, destination.id), name);
+            destinations.insert((place, destination.id), name);
         }
     }
     let mut counted = BTreeSet::new();
@@ -189,7 +206,7 @@ pub(crate) fn recipient(ctx: &Ctx<'_>, space: SpaceId, id: RegistrationId) -> Re
     if let Some(row) = rows(ctx, space)?.into_iter().find(|r| r.id == id) {
         for signed in crate::egress::declarations(ctx, space)? {
             let d = signed.declaration();
-            if d.device != row.device {
+            if crate::chain::slot(ctx.tx, space, d.member, d.device)? != row.device {
                 continue;
             }
             if let Some(destination) = d

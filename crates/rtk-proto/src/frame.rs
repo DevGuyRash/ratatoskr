@@ -296,6 +296,10 @@ pub struct CursorEnd {
 /// one append), an outcome, a reconciliation, or an approval consumption.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptAppend {
+    /// Last applied space sequence at approval recheck. Outside the event so a
+    /// retry may refresh its standing without changing the attempt's identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals_through: Option<Seq>,
     /// The space whose journal scope it goes to.
     pub space: SpaceId,
     /// The event.

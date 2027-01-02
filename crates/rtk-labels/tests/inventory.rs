@@ -70,96 +70,134 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
     second.certificate.device = DeviceId::from_bytes([4; 16]);
     let d = declaration(&first, "acme".into(), "Slack".into(), "plugin".into());
     let org = OrgId::from_bytes([5; 16]);
-    let attestation = Signed::sign(
-        OrgEgressAttestation {
-            org_managed_policy: true,
-            org,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &d)
-                .unwrap(),
-        },
-        &org_key,
-    )
-    .unwrap();
-    let signed = Signed::sign(d.clone(), &key).unwrap();
-    let verified = SequencedDeclaration::verify(
-        signed.clone(),
-        &key.verifying_key(),
-        Seq(1),
-        Some((
-            &attestation,
-            &org_key.verifying_key(),
-            EnforcementClass::X2,
-            true,
-            &org,
-        )),
-    )
-    .unwrap();
+    let day = DurationMs::from_days(1);
+    let statement = OrgEgressAttestation::sign_for(org, &d, d.issued_at, day).unwrap();
+    let attestation = Signed::sign(statement.clone(), &org_key).unwrap();
+    let org_verifier = org_key.verifying_key();
+    let verify = |declaration: &EgressDeclaration, evidence: OrgEvidence<'_>| {
+        SequencedDeclaration::verify(
+            Signed::sign(declaration.clone(), &key).unwrap(),
+            &key.verifying_key(),
+            Seq(1),
+            Some(evidence),
+        )
+        .unwrap()
+    };
+    let evidence = || OrgEvidence {
+        attestation: &attestation,
+        org,
+        key: &org_verifier,
+        class: Some(EnforcementClass::X2),
+        now: d.issued_at,
+    };
+    let verified = verify(&d, evidence());
     assert_eq!(verified.assurance(), EgressAssurance::LocallyEnforced);
+    // The device renews what it says.
+    let mut renewed = d.clone();
+    renewed.issued_at = d.issued_at.saturating_add(DurationMs::from_hours(1));
+    renewed.policy_generation = Generation(7);
+    assert_eq!(
+        verify(&renewed, evidence()).org_signature(),
+        Some(OrgSignature::Counts)
+    );
+    let mut two = d.clone();
+    two.destinations
+        .extend(declaration(&first, "beta".into(), "Slack".into(), "plugin".into()).destinations);
+    let mut turned = two.clone();
+    turned.destinations.reverse();
+    assert_eq!(
+        two.content_digest().unwrap(),
+        turned.content_digest().unwrap()
+    );
+    let mut altered = d.clone();
+    altered.user_backup = true;
+    let mut elsewhere = d.clone();
+    elsewhere.space = SpaceId::from_bytes([77; 16]);
+    let mut other_device = d.clone();
+    other_device.device = DeviceId::from_bytes([78; 16]);
+    for declaration in [&altered, &elsewhere, &other_device] {
+        assert_eq!(
+            verify(declaration, evidence()).org_signature(),
+            Some(OrgSignature::OtherContent)
+        );
+    }
     let unmanaged = Signed::sign(
         OrgEgressAttestation {
             org_managed_policy: false,
-            ..attestation.statement.clone()
+            ..statement.clone()
         },
         &org_key,
     )
     .unwrap();
-    assert_eq!(
-        SequencedDeclaration::verify(
-            signed.clone(),
-            &key.verifying_key(),
-            Seq(1),
-            Some((
-                &unmanaged,
-                &org_key.verifying_key(),
-                EnforcementClass::X2,
-                true,
-                &org
-            ))
-        )
-        .unwrap_err()
-        .outcome(),
-        Outcome::PolicyDenied
-    );
-    for (class, managed, managing_org) in [
-        (EnforcementClass::X1, true, org),
-        (EnforcementClass::X2, false, org),
-        (EnforcementClass::X2, true, OrgId::from_bytes([6; 16])),
+    let endless = Signed::sign(
+        OrgEgressAttestation {
+            expires: d.issued_at.saturating_add(DurationMs::from_days(31)),
+            ..statement
+        },
+        &org_key,
+    )
+    .unwrap();
+    let successor = SigningKey::generate(&mut rng, KeyClass::OrgRoot).verifying_key();
+    for (evidence, expected) in [
+        (
+            OrgEvidence {
+                attestation: &unmanaged,
+                ..evidence()
+            },
+            OrgSignature::Invalid,
+        ),
+        (
+            OrgEvidence {
+                attestation: &endless,
+                ..evidence()
+            },
+            OrgSignature::Invalid,
+        ),
+        (
+            OrgEvidence {
+                org: OrgId::from_bytes([6; 16]),
+                ..evidence()
+            },
+            OrgSignature::Invalid,
+        ),
+        // The organization has another root by now.
+        (
+            OrgEvidence {
+                key: &successor,
+                ..evidence()
+            },
+            OrgSignature::Invalid,
+        ),
+        (
+            OrgEvidence {
+                now: d.issued_at.saturating_add(day),
+                ..evidence()
+            },
+            OrgSignature::Expired,
+        ),
+        (
+            OrgEvidence {
+                class: Some(EnforcementClass::X1),
+                ..evidence()
+            },
+            OrgSignature::Unconfined,
+        ),
+        (
+            OrgEvidence {
+                class: None,
+                ..evidence()
+            },
+            OrgSignature::Unconfined,
+        ),
     ] {
-        assert_eq!(
-            SequencedDeclaration::verify(
-                signed.clone(),
-                &key.verifying_key(),
-                Seq(1),
-                Some((
-                    &attestation,
-                    &org_key.verifying_key(),
-                    class,
-                    managed,
-                    &managing_org
-                ))
-            )
-            .unwrap_err()
-            .outcome(),
-            Outcome::PolicyDenied
-        );
+        // The member's own statement stands whatever the signature is worth.
+        let declaration = verify(&d, evidence);
+        assert_eq!(declaration.org_signature(), Some(expected));
+        assert_eq!(declaration.assurance(), EgressAssurance::Declared);
     }
-    let mut altered = d.clone();
-    altered.user_backup = true;
-    assert!(
-        SequencedDeclaration::verify(
-            Signed::sign(altered, &key).unwrap(),
-            &key.verifying_key(),
-            Seq(1),
-            Some((
-                &attestation,
-                &org_key.verifying_key(),
-                EnforcementClass::X2,
-                true,
-                &org
-            ))
-        )
-        .is_err()
-    );
+    for lifetime in [DurationMs::ZERO, DurationMs::from_days(31)] {
+        assert!(OrgEgressAttestation::sign_for(org, &d, d.issued_at, lifetime).is_err());
+    }
     let generations = BTreeMap::from([((d.member, d.device), Generation(1))]);
     for (now, generation, expected) in [
         (
@@ -307,24 +345,26 @@ fn declaration_assurance_is_rendered_and_unapproved_destinations_are_refused() {
     let org = OrgId::from_bytes([5; 16]);
     let signed = Signed::sign(d.clone(), &key).unwrap();
     let attestation = Signed::sign(
-        OrgEgressAttestation {
-            org_managed_policy: true,
-            org,
-            declaration_digest: rtk_proto::tagged_digest("ratatoskr.egress-declaration", &d)
-                .unwrap(),
-        },
+        OrgEgressAttestation::sign_for(org, &d, d.issued_at, DurationMs::from_days(30)).unwrap(),
         &org_key,
     )
     .unwrap();
     let org_verifier = org_key.verifying_key();
-    for local in [false, true] {
-        let att = local.then_some((
-            &attestation,
-            &org_verifier,
-            EnforcementClass::X2,
-            true,
-            &org,
-        ));
+    for (class, text) in [
+        (None, "; declared. Endpoint encryption"),
+        (Some(EnforcementClass::X2), "; locally-enforced."),
+        (
+            Some(EnforcementClass::X1),
+            "; declared. Its organization's signature does not count: the device's agents are not known to run confined.",
+        ),
+    ] {
+        let att = class.map(|_| OrgEvidence {
+            attestation: &attestation,
+            org,
+            key: &org_verifier,
+            class,
+            now: d.issued_at,
+        });
         let sequenced =
             SequencedDeclaration::verify(signed.clone(), &key.verifying_key(), Seq(1), att)
                 .unwrap();
@@ -356,10 +396,6 @@ fn declaration_assurance_is_rendered_and_unapproved_destinations_are_refused() {
             &BTreeMap::from([((d.member, d.device), d.policy_generation)]),
             d.issued_at,
         );
-        assert!(inventory.render().contains(if local {
-            "; locally-enforced."
-        } else {
-            "; declared."
-        }));
+        assert!(inventory.render().contains(text), "{}", inventory.render());
     }
 }

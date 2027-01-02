@@ -418,6 +418,14 @@ impl Route {
     }
 }
 
+/// Whether the server that runs `space` signed a statement of what it runs that is held here.
+pub(crate) fn sequencer_stated(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    Ok(observations(ctx, space)?
+        .iter()
+        .any(|statement| statement.verify(&sequencer).is_ok()))
+}
+
 pub(crate) fn observations(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -619,6 +627,7 @@ fn describe(
             })
             .map(str::to_owned)
             .collect(),
+        held: false,
     };
     for party in std::iter::once(&statement.operator)
         .chain(std::iter::once(&statement.independence.controlling_entity))

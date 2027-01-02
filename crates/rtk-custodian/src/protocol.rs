@@ -778,6 +778,9 @@ pub enum GateCall {
         space: rtk_types::SpaceId,
         moves: Vec<crate::follow::Moved>,
     },
+    /// The endpoint was restored from an earlier state, found at this time (§4.6 step 2): the
+    /// slices held until now are discarded.
+    EndpointRestored { at: Timestamp },
     /// Refresh a carried gift without granting access to its source journal.
     Standing(Box<Signed<rtk_proto::SecretProof>>),
     ApplyFeed {
@@ -933,6 +936,11 @@ pub enum GateCall {
     ExplainPage { handle: SecretHandleId, after: u64 },
     /// Signed uses still awaiting durable enqueue by this principal.
     Unposted { principal: PrincipalId, after: u64 },
+    /// Compare this principal's own use history with its declaration (§2 P2).
+    UsedDestinations {
+        principal: PrincipalId,
+        space: SpaceId,
+    },
     /// The endpoint has durably queued these ledger sequence numbers.
     Queued {
         principal: PrincipalId,
@@ -991,8 +999,10 @@ impl GateCall {
                 | Self::RefreshFeed { .. }
                 | Self::ApplyFeed { .. }
                 | Self::Follow { .. }
+                | Self::EndpointRestored { .. }
                 | Self::FollowKeys(_)
                 | Self::Inventory { .. }
+                | Self::UsedDestinations { .. }
                 | Self::Explain { .. }
                 | Self::ExplainPage { .. }
                 | Self::Ledger { .. }
@@ -1045,6 +1055,7 @@ pub enum GateAnswer {
     ReserveProposal(Signed<rtk_secrets::sealed_register::SpendProposal>),
     /// Current metadata only.
     Inventory(Vec<(SecretHandle, Generation)>),
+    UsedDestinations(Vec<String>),
     AdapterClasses(Vec<Option<(rtk_types::UseClass, rtk_types::EffectClass)>>),
     AdmissibleClasses(Vec<rtk_types::UseClass>),
     /// The handle a delivered secret shows.

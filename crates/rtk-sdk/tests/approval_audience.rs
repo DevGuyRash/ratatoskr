@@ -324,7 +324,13 @@ impl<C> World<C> {
                 Payload::Approval(_) => "answer",
                 Payload::Control(ControlPayload::Domain { name, .. }) => match name.as_str() {
                     "rtk-sdk.ceremony" => "proof",
-                    "rtk-sdk.approval-revoke" => "revocation",
+                    "rtk-sdk.approval-revoke" => {
+                        assert_eq!(
+                            item.header.statement.claimed_state_change,
+                            Some(rtk_proto::StateChange::RevokeApproval)
+                        );
+                        "revocation"
+                    }
                     _ => continue,
                 },
                 _ => continue,
@@ -1247,7 +1253,8 @@ async fn managed_e3_approval_waits_for_controllers() {
     .await;
     let agent = &w.robot.endpoint;
     let question = agent.approval_request(w.space, id(8)).await.unwrap();
-    let until = agent.now().saturating_add(DurationMs::from_days(4));
+    // Shorter than the objection window: the endpoint adds the time that one key waits.
+    let until = agent.now().saturating_add(DurationMs::from_mins(10));
     let approve = async || {
         agent
             .approve(question.clone(), ApprovalDecision::Approve, until)

@@ -493,15 +493,6 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
-    // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
-    // intersects these broker rights with the stricter MLS policy.
-    policy
-        .roles
-        .get_mut("owner")
-        .ok_or(Outcome::PolicyDenied)?
-        .extend(broker_rights(&crate::space::rights(
-            &crate::space::LINK_RIGHTS,
-        )));
     policy.external_rejoin = record.group.external_rejoin;
     policy.lock = crate::space::admission_lock(&record.group);
     let mut policy = project_rights(ctx, record, &policy)?;
@@ -534,13 +525,8 @@ pub(crate) fn broker_rights<'a>(
     use rtk_broker::policy::rights;
     let mut result: Vec<_> = rights::ALL
         .into_iter()
+        .chain(rights::LINKS)
         .chain(rights::TOLD)
-        .chain([
-            "link:create:L0",
-            "link:create:L1",
-            "link:create:L2",
-            "link:create:L3",
-        ])
         .filter_map(|name| rtk_policy::Right::new(name).ok())
         .filter(|right| grants.into_iter().any(|g| g.covers(right)))
         .collect();
@@ -573,7 +559,11 @@ pub(crate) fn project_rights(
             wake_limits.insert(*principal, limits);
         }
         let mut departure = Departure::default();
-        for name in rights::ALL.into_iter().chain(rights::TOLD) {
+        for name in rights::ALL
+            .into_iter()
+            .chain(rights::LINKS)
+            .chain(rights::TOLD)
+        {
             if name == rights::SPEND && !base.budgets.is_empty() {
                 // Drop even the broker owner's broad default. Preserve each permitted ledger
                 // separately so a stopped member cannot consume another slice at the sequencer.
@@ -664,6 +654,32 @@ pub(crate) fn project_rights(
     policy.expires = expires;
     policy.wake_limits = wake_limits;
     Ok(policy)
+}
+
+impl BrokerClient {
+    /// Tell the sequencer of every space of this session what a role, a grant or its expiry changed
+    /// in the rights it enforces, where this member may (§11.3, §12.2). A device that has not read a
+    /// space to its end knows no better than the sequencer, and leaves it to a later call.
+    pub async fn align_rights(&self) {
+        for space in self.endpoint.spaces().await.unwrap_or_default() {
+            if self.successor_space.is_some_and(|own| own != space)
+                || !self.endpoint.inner.read_to_end.contains(&space, None)
+            {
+                continue;
+            }
+            if let Err(error) = self.endpoint.align_broker_rights(self, space).await
+                && !matches!(error, SdkError::PublisherNeeded)
+            {
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Policy,
+                    "broker rights update pending",
+                    space,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+            }
+        }
+    }
 }
 
 /// High-water mark for a projection, never the cursor of an unrelated later message.

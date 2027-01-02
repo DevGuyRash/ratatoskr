@@ -962,7 +962,16 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     assert_eq!(seen.path,"/v1/messages");
                 }
                 let request:serde_json::Value=serde_json::from_slice(&seen.body).unwrap();
-                assert_eq!(request["max_tokens"],12);
+                // OpenAI's reasoning models refuse `max_tokens`, and its account may be set to
+                // another tier than the one the price table states.
+                let limits = if provider == "openai" {
+                    assert_eq!(request["service_tier"], "default");
+                    ["max_completion_tokens", "max_tokens"]
+                } else {
+                    ["max_tokens", "max_completion_tokens"]
+                };
+                assert_eq!(request[limits[0]], 12);
+                assert!(request[limits[1]].is_null());
                 assert_eq!(request["stream"],stream);
                 assert_eq!(request["messages"],json!([{"role":"user","content":"Say hello"}]));
                 if stream {
@@ -974,6 +983,10 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     } else {
                         [
                             json!({"type":"message_start", "message":{"usage":{"input_tokens":7}}}),
+                            json!({"type":"content_block_start", "content_block":{"type":"thinking","thinking":""}}),
+                            json!({"type":"content_block_delta", "delta":{"type":"thinking_delta","thinking":"unsaid"}}),
+                            json!({"type":"content_block_delta", "delta":{"type":"signature_delta","signature":"c2ln"}}),
+                            json!({"type":"content_block_stop"}),
                             json!({"type":"content_block_start", "content_block":{"type":"text","text":"Hello"}}),
                             json!({"type":"content_block_delta", "delta":{"type":"text_delta","text":"\nworld"}}),
                             json!({"type":"content_block_stop"}),
@@ -984,7 +997,7 @@ async fn provider_keys_stay_in_custody_and_usage_settles_the_reserved_budget() {
                     return Reply::Raw(200, vec![("content-type","text/event-stream".into())],body.into_bytes());
                 }
                 if provider=="openai" {Reply::Json(200,json!({"choices":[{"message":{"content":"Hello\nworld"}}],"usage":{"prompt_tokens":7,"completion_tokens":9},"ignored":key}))}
-                else {Reply::Json(200,json!({"content":[{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
+                else {Reply::Json(200,json!({"content":[{"type":"thinking","thinking":"unsaid","signature":"c2ln"},{"type":"redacted_thinking","data":"c2ln"},{"type":"text","text":"Hello\nworld"}],"usage":{"input_tokens":7,"output_tokens":9},"ignored":key}))}
             }
         }).await;
         let mut config = env.config();
@@ -7195,14 +7208,16 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
     use rtk_custodian::ingest::CreationApproval;
     use rtk_custodian::protocol::{AttemptReport, CreatorContext};
     use std::process::{Command, Stdio};
-    for (profile, minting, granted) in [
-        ("gcp", true, 3600),
-        ("gcp", false, 3599),
+    for (profile, minting, granted, abort) in [
+        ("gcp", true, 3600, false),
+        ("gcp", false, 3599, false),
+        // Withdraw the parent after the issuer has received its assertion.
+        ("gcp", false, 3599, true),
         // What Microsoft may grant by default, and longer than an assertion may live.
-        ("gcp", false, 5400),
-        ("azure", false, 3600),
+        ("gcp", false, 5400, false),
+        ("azure", false, 3600, false),
         // The issuer refuses the assertion.
-        ("gcp", false, 0),
+        ("gcp", false, 0, false),
     ] {
         let mut env = Env::new();
         if profile == "azure" {
@@ -7241,7 +7256,9 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
         let token = data_encoding::HEXLOWER.encode(&random32());
         let ca = rtk_testkit::TestCa::new();
         let issuer_origin = Arc::new(std::sync::Mutex::new(String::new()));
+        let release = Arc::new(tokio::sync::Notify::new());
         let issuer = Fake::start(&ca, {
+            let release = release.clone();
             let (token, issuer_origin) = (token.clone(), issuer_origin.clone());
             let signature_path = env.dir.path().join("signature");
             let message_path = env.dir.path().join("message");
@@ -7269,7 +7286,8 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 if granted == 0 {
                     return Reply::Json(400, json!({"error":"invalid_grant"}));
                 }
-                Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":granted,"scope":"read"}))
+                let answer = Reply::Json(200, json!({"access_token":token,"token_type":"Bearer","expires_in":granted,"scope":"read"}));
+                if abort { Reply::Wait(release.clone(), Box::new(answer)) } else { answer }
             }
         }).await;
         *issuer_origin.lock().unwrap() = issuer.origin.clone();
@@ -7511,6 +7529,35 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
                 c.attempt_report(creator.principal, ext_key).await.unwrap(),
                 AttemptReport::Refused(Outcome::PolicyDenied)
             );
+            gate.close().await;
+            continue;
+        }
+        if abort {
+            let revoke = async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while issuer.seen().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    c.revoke(p.handle).await.unwrap();
+                })
+                .await
+                .unwrap();
+                release.notify_one();
+            };
+            let (answer, ()) = tokio::join!(gate.call(call), revoke);
+            no_value(&answer, token.as_bytes());
+            assert_eq!(
+                c.attempt_report(creator.principal, ext_key).await.unwrap(),
+                AttemptReport::Refused(Outcome::PolicyDenied)
+            );
+            assert_eq!(
+                c.explain(child.handle).await.unwrap_err().outcome,
+                Outcome::NotFound
+            );
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 0);
+            env.clock.advance(rtk_types::DurationMs::from_secs(granted));
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 1);
+            assert_eq!(c.discard_closed_issuance().await.unwrap(), 0);
             gate.close().await;
             continue;
         }

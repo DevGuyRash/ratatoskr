@@ -12,7 +12,7 @@ use rtk_proto::{
     Signed,
     endpoint_feeds::{FeedQuery, FeedSnapshot, verified},
 };
-use rtk_types::{Outcome, SecretHandleId, Seq, Timestamp};
+use rtk_types::{Outcome, Received, SecretHandleId, Seq, Timestamp, Uptime};
 use serde::{Deserialize, Serialize};
 
 /// Per delivery, so a later arrival always starts at the beginning, even
@@ -22,7 +22,7 @@ pub(crate) struct Progress {
     key: VerifyingKey,
     next: FeedQuery,
     log: Seq,
-    read: Option<Timestamp>,
+    read: Option<Received>,
     complete: bool,
     /// Who may do what in the space, and what is stopped, as far as it was read (§7.11 step 3).
     #[serde(default)]
@@ -44,8 +44,8 @@ impl Progress {
         }
     }
 
-    /// When the space's log was last read to its end.
-    pub(crate) fn read_at(&self) -> Option<Timestamp> {
+    /// The last complete read, including the uptime needed to judge its age.
+    pub(crate) fn complete_read(&self) -> Option<Received> {
         self.read.filter(|_| self.complete)
     }
 
@@ -80,7 +80,7 @@ impl Progress {
 pub(crate) struct Carried {
     pub gift: rtk_proto::SecretGift,
     pub binding: [u8; 32],
-    pub read: Option<Timestamp>,
+    pub read: Option<Received>,
     pub ended: bool,
 }
 
@@ -89,7 +89,7 @@ impl Carried {
         &mut self,
         policy: &rtk_secrets::policy::UsePolicy,
         signed: &Signed<rtk_proto::SecretProof>,
-        now: Timestamp,
+        (now, up): (Timestamp, Uptime),
     ) -> Result<()> {
         let key = policy
             .carry_key
@@ -108,8 +108,8 @@ impl Carried {
             return Err(Outcome::SecretUseDenied { reason: None }.into());
         }
         rtk_secrets::budget::check_freshness(proof.as_of, now, policy.revocation_freshness)?;
-        if self.read.is_none_or(|prior| prior < proof.as_of) {
-            self.read = Some(proof.as_of);
+        if self.read.is_none_or(|prior| prior.at() < proof.as_of) {
+            self.read = Some(Received::new(proof.as_of, now, up));
         }
         Ok(())
     }
@@ -242,7 +242,7 @@ impl Custodian {
             let record = txn.handle(&handle).ok_or(Outcome::NotFound)?;
             let prior = record.carried.as_ref().ok_or(Outcome::SignatureInvalid)?;
             let mut carried = prior.clone();
-            carried.observe(&record.bundle.policy, proof, self.now())?;
+            carried.observe(&record.bundle.policy, proof, (self.now(), self.uptime()))?;
             if &carried != prior {
                 txn.handle_mut(&handle).ok_or(Outcome::NotFound)?.carried = Some(carried);
             }
@@ -257,11 +257,7 @@ impl Custodian {
             if carried.ended {
                 return Err(Outcome::SecretUseDenied { reason: None }.into());
             }
-            rtk_secrets::budget::check_freshness(
-                carried.read.ok_or(Outcome::PolicyInputStale)?,
-                now,
-                record.bundle.policy.revocation_freshness,
-            )?;
+            self.check_age(carried.read, record, now)?;
         }
         let Some(key) = self.feed_key()? else {
             return if record.feed.is_none() && record.carried.is_none() {
@@ -274,10 +270,25 @@ impl Custodian {
         let at = record
             .feed
             .as_ref()
-            .filter(|p| p.key == key && p.complete)
-            .and_then(|p| p.read)
-            .ok_or(Outcome::PolicyInputStale)?;
-        rtk_secrets::budget::check_freshness(at, now, record.bundle.policy.revocation_freshness)?;
+            .filter(|p| p.key == key)
+            .and_then(Progress::complete_read);
+        self.check_age(at, record, now)
+    }
+
+    /// Whether what was read of a secret's end is recent enough for a use of it. Neither a clock that
+    /// was set back nor a restart makes it younger.
+    fn check_age(
+        &self,
+        read: Option<Received>,
+        record: &HandleRecord,
+        now: Timestamp,
+    ) -> Result<()> {
+        let bound = record.bundle.policy.revocation_freshness;
+        let read = read.ok_or(Outcome::PolicyInputStale)?;
+        rtk_secrets::budget::check_freshness(read.at(), now, bound)?;
+        if !read.is_fresh(now, self.uptime(), bound) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
         Ok(())
     }
 
@@ -312,10 +323,14 @@ impl Custodian {
                 let now = self.now();
                 if scheduled
                     && progress.complete
-                    && let Some(at) = progress.read
-                    && !at.is_ahead_of(now)
-                    && now.saturating_since(at).as_millis()
-                        < record.bundle.policy.revocation_freshness.as_millis() / 2
+                    && let Some(read) = progress.read
+                    && read.is_fresh(
+                        now,
+                        self.uptime(),
+                        rtk_types::DurationMs::from_millis(
+                            record.bundle.policy.revocation_freshness.as_millis() / 2,
+                        ),
+                    )
                 {
                     return Ok(GateAnswer::Done);
                 }
@@ -486,12 +501,12 @@ impl Custodian {
                 // Only a log length can renew the time of the last proven read.
                 if let (Some(at), Some(&(_, log))) = (read, page.logs.first()) {
                     if log < progress.log
-                        || progress.read.is_some_and(|old| at < old)
+                        || progress.read.is_some_and(|old| at < old.at())
                         || at.is_ahead_of(now)
                     {
                         return Err(Outcome::PolicyInputStale.into());
                     }
-                    progress.read = Some(at.min(now));
+                    progress.read = Some(Received::new(at.min(now), now, self.uptime()));
                     progress.log = log;
                 }
                 progress.complete = read.is_some() && !evidence.more;

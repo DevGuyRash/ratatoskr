@@ -579,6 +579,7 @@ async fn pending_e1_blocks_stale_writes(env: Env) {
     let first = reserve(6);
     open_or_refusal::<SendAccepted>(&client.call(&first).await).unwrap();
     let operation = ApprovedBudgetSettle {
+        approvals_through: None,
         operation: BudgetSettle {
             space,
             ledger: "compute".into(),

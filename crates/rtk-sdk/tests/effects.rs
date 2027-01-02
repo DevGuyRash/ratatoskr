@@ -2948,6 +2948,17 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
 
 /// A team space of Alice (owner), Bob and Carol, connected, under a manual clock that starts
 /// behind real time.
+/// PRD §15.4: the pure attempt decides a recorded resolution as this endpoint did.
+fn resolution_replays(records: &[rtk_env::TraceRecord]) {
+    let mut records = records
+        .iter()
+        .filter(|record| record.machine == "runtime.reconcile");
+    let record = records.next().expect("the endpoint recorded the decision");
+    let input: rtk_delivery::trace::Input = rtk_codec::from_slice(&record.input).unwrap();
+    let decision = input.settled(record.at).unwrap().unwrap();
+    assert_eq!(decision, record.decision);
+}
+
 /// Reconcile as `member`, a person: where the evidence is incomplete, with the confirmation of a
 /// verified client on a separate device.
 async fn reconcile(
@@ -2958,12 +2969,19 @@ async fn reconcile(
     resolution: Resolution,
 ) -> rtk_sdk::Result<()> {
     let runner = EffectRunner::new(member.endpoint.clone());
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    let traced = member.endpoint.trace_decisions(trace.clone());
     let proposal = match runner
         .reconcile(client, space, request, resolution, String::new())
         .await
     {
         Err(SdkError::CeremonyRequired(proposal)) => proposal,
-        other => return other,
+        other => {
+            if traced && other.is_ok() {
+                resolution_replays(&trace.take());
+            }
+            return other;
+        }
     };
     member
         .endpoint
@@ -3343,7 +3361,37 @@ async fn approved_operation(approver: PrincipalKind) {
         .await
         .unwrap();
     t.a.wait_accepted(own, WAIT).await.unwrap();
-    // Carol, a named approver, approves the exact request.
+    // The server's clock may be a little ahead of the machine that acts (§3.9).
+    let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
+    // Carol, a named approver, approves the same request with another amount. An approval is for
+    // the exact arguments it was given for (PC-78), so this one lets nothing run.
+    let mut other = t
+        .carol
+        .endpoint
+        .approval_request(t.space, request)
+        .await
+        .unwrap();
+    other.args = rtk_codec::to_vec(&5u32).unwrap();
+    let other = t
+        .carol
+        .endpoint
+        .approve(other, ApprovalDecision::Approve, expiry)
+        .await
+        .unwrap();
+    let seq = t.c.wait_accepted(other, WAIT).await.unwrap();
+    eventually(&t.bob.endpoint, || async {
+        t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    t.bob.endpoint.apply_feeds(news).await.unwrap();
+    let refused = runner
+        .run(&t.b, t.space, request, &system)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(fake.counts().requests, 0);
+    // She approves the exact request.
     let ask = t
         .carol
         .endpoint
@@ -3361,9 +3409,8 @@ async fn approved_operation(approver: PrincipalKind) {
         t.bob.endpoint.space_info(t.space).await.unwrap().cursor >= seq
     })
     .await;
-    // The server's clock may be a little ahead of the machine that acts (§3.9).
     let ahead = t.clock.now().saturating_add(DurationMs::from_secs(50));
-    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 2);
+    let news = common::Pki::feeds_at(&t.pki.broker, ahead, 3);
     t.bob.endpoint.apply_feeds(news).await.unwrap();
     let outcome = runner.run(&t.b, t.space, request, &system).await.unwrap();
     assert!(matches!(outcome, EffectOutcome::Done { .. }), "{outcome:?}");

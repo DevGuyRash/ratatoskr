@@ -43,6 +43,8 @@ struct Acme {
     oversize: bool,
     order_refusal: Option<u16>,
     hangup: bool,
+    /// The one key whose requests are read and never answered.
+    unanswered: Option<String>,
     delay_ms: u64,
     /// While set, orders meet in flight: the first one's answer waits on it until the next
     /// order arrives, which releases it.
@@ -107,7 +109,7 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
         let Some(key) = key.filter(|k| s.keys.contains(k)) else {
             return Reply::Json(401, json!({"error": "unauthorized"}));
         };
-        if s.hangup {
+        if s.hangup || s.unanswered.as_ref() == Some(&key) {
             return Reply::Hangup;
         }
         let reply = if let Some(order) = seen.path.strip_prefix("/v1/orders/") {
@@ -415,6 +417,25 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     // signature. A different principal cannot discharge this obligation.
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     use rtk_custodian::serve::answer_gate;
+    let destinations = async |principal, space| {
+        answer_gate(
+            &world.custodian,
+            GateCall::UsedDestinations { principal, space },
+        )
+        .await
+    };
+    assert_eq!(
+        destinations(principal(AGENT), space()).await,
+        GateAnswer::UsedDestinations(vec![world.fake.origin.clone()])
+    );
+    assert_eq!(
+        destinations(principal(7), space()).await,
+        GateAnswer::UsedDestinations(vec![])
+    );
+    assert_eq!(
+        destinations(principal(AGENT), rtk_types::SpaceId::from_bytes([8; 16])).await,
+        GateAnswer::UsedDestinations(vec![])
+    );
     let pending = GateCall::Unposted {
         principal: principal(AGENT),
         after: 0,
@@ -1963,10 +1984,136 @@ async fn appendix_g_runs_from_the_exchanged_pair_to_its_replacement() {
     done(&ask(&primary, read_name, ("order", "o1")).await);
 }
 
+/// §3.2, §3.6, §7.11: what a custodian answers for its conditions follows from the secrets it holds:
+/// one bound to a write, one compared with a twin, one placed into a request as it is.
+#[tokio::test]
+async fn assurance_tells_a_bound_a_twin_gated_and_a_contained_secret_apart() {
+    use rtk_custodian::assurance::{CustodyCondition, CustodyCondition::*, CustodyFact};
+    use rtk_secrets::policy::{ContainedForm, UseForm};
+    let world = World::start(true).await;
+    let agent = principal(AGENT);
+    let facts = async || {
+        world
+            .custodian
+            .assurance(agent, Some(space()))
+            .await
+            .unwrap()
+    };
+    let of = |facts: &[CustodyFact], condition: CustodyCondition| {
+        let fact = facts.iter().find(|fact| fact.condition == condition);
+        fact.unwrap_or_else(|| panic!("{condition:?}: {facts:?}"))
+            .clone()
+    };
+    let bounds = [
+        ReflectionCurrent,
+        TwinIndependent,
+        ComparedCovered,
+        RevealAcknowledged,
+    ];
+
+    // Without a secret there is nothing to see, which is not the same as a condition that holds.
+    let empty = facts().await;
+    for condition in bounds.into_iter().chain([ClosedSet, AdapterReviewed]) {
+        assert_eq!(of(&empty, condition).holds, None, "{condition:?}");
+    }
+    let class = of(&empty, CustodianClass);
+    assert_eq!(class.holds, None, "a class nobody attested is not known");
+
+    let write = create_order(world.fake.destination());
+    let (bound_policy, _) = world.secret(vec![write.clone()], Some(5)).await;
+    let bound_only = facts().await;
+    assert_eq!(of(&bound_only, ClosedSet).holds, Some(true));
+    assert_eq!(of(&bound_only, ReflectionCurrent).holds, Some(true));
+    for condition in [TwinIndependent, ComparedCovered, RevealAcknowledged] {
+        assert_eq!(of(&bound_only, condition).holds, None, "{condition:?}");
+    }
+
+    let (twin_gated, _) = exchanged_pair(&world).await;
+    let mut contained = write;
+    contained.name = "http-header".into();
+    contained.form = UseForm::Contained {
+        form: ContainedForm::HttpHeader,
+        position: "authorization".into(),
+        method: Some("GET".into()),
+        path_prefix: Some("/v1/".into()),
+    };
+    contained.parameters = BTreeMap::from([(
+        "content_sha256".to_owned(),
+        ParameterRule::Text { max_bytes: 64 },
+    )]);
+    contained.class = rtk_types::UseClass::Mediated(MraClass::Mra4);
+    let now = world.env.now();
+    let mut pass_through = policy(
+        &world.creator,
+        world.key(),
+        SecretKind::Token,
+        vec![contained],
+        Some(5),
+        now,
+    );
+    pass_through.acknowledgments.reveal_equivalent = true;
+    import(
+        &world.custodian,
+        &world.creator,
+        &pass_through,
+        &bearer(),
+        now,
+    )
+    .await;
+    let all = facts().await;
+    for condition in bounds {
+        assert_eq!(of(&all, condition).holds, Some(true), "{condition:?}");
+    }
+    // Nothing was used yet, so no passport and no destination was checked.
+    for condition in [PassportCurrent, DestinationMatches] {
+        assert_eq!(
+            (of(&all, condition).holds, of(&all, condition).at),
+            (None, None)
+        );
+    }
+
+    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let read = cell.call(
+        &world.creator,
+        &twin_gated,
+        "bound:acme-http:get_order",
+        &params(&[("order", text("o1"))]),
+        UseEffect::Internal,
+        None,
+        world.env.now(),
+    );
+    done(&world.custodian.use_secret(read).await);
+    let used = facts().await;
+    for condition in [PassportCurrent, DestinationMatches] {
+        let fact = of(&used, condition);
+        assert_eq!(fact.holds, Some(true));
+        assert_eq!(fact.at, Some(world.env.now()));
+    }
+    // A value that left in another form is not recognized, so this stays open for good.
+    assert_eq!(of(&used, ValueInside).holds, None);
+
+    // Another principal and another space learn nothing of these secrets.
+    let stranger = world.custodian.assurance(principal(9), None).await.unwrap();
+    assert_eq!(of(&stranger, ClosedSet).holds, None);
+    let elsewhere = rtk_types::SpaceId::from_bytes([77; 16]);
+    let elsewhere = world.custodian.assurance(agent, Some(elsewhere)).await;
+    assert_eq!(of(&elsewhere.unwrap(), ClosedSet).holds, None);
+    for facts in [&all, &used] {
+        let shown = format!("{facts:?}");
+        for private in [
+            world.fake.origin.as_str(),
+            &format!("{:?}", bound_policy.handle),
+        ] {
+            assert!(!shown.contains(private), "{shown}");
+        }
+    }
+}
+
 /// R10-2 (§7.11 scrubbing and fixed schema refusal): both twin executions scan their own
-/// credential, including raw fields discarded by projection. Either or both schema rejections
-/// remain `failed`, with either execution's echo in the signed use record. Successful pairs
-/// keep the same matched projection and also record an echo from either discarded raw field.
+/// credential, including raw fields discarded by projection. Two schema rejections are the one
+/// fixed `failed`, and only one is a mismatch (MRA-2), whichever credential got it. Either
+/// execution's echo is in the signed use record. Successful pairs keep the same matched
+/// projection and also record an echo from either discarded raw field.
 #[tokio::test]
 async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() {
     for rejected in [[true, true], [true, false], [false, true], [false, false]] {
@@ -2007,9 +2154,12 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
                 world.env.now(),
             );
             let answer = world.custodian.use_secret(call).await;
-            let failed = rejected[0] || rejected[1];
+            let failed = rejected[0] && rejected[1];
+            let differed = rejected[0] != rejected[1];
             if failed {
                 assert_eq!(refusal(&answer), Outcome::Failed);
+            } else if differed {
+                assert_eq!(done(&answer), rtk_custodian::protocol::SEALED);
             } else {
                 assert_eq!(
                     json_of(&done(&answer)),
@@ -2046,9 +2196,11 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
                 .collect();
             assert_eq!(
                 reads.len(),
-                2,
-                "neither rejection nor echo reissues the pair"
+                if differed { 4 } else { 2 },
+                "only a difference reissues the pair, and once"
             );
+            let explanation = world.custodian.explain(primary.handle).await.unwrap();
+            assert_eq!(explanation.spent_bits, f64::from(u8::from(differed)));
             assert_eq!(
                 reads
                     .iter()
@@ -2058,6 +2210,84 @@ async fn twin_gated_replies_record_either_credentials_echo_even_when_rejected() 
                 2,
                 "the two executions present distinct credentials"
             );
+        }
+    }
+}
+
+/// §7.11 MRA-2. Whether the destination's answer is one the adapter takes can depend on the
+/// credential, so an answer refused for one of the two keys only is a mismatch, also one that is too
+/// long. Afterwards the secret reads nothing more, or each read would tell it again, until a new
+/// pair replaces it. A connection that ends before an answer stays an ordinary failure.
+#[tokio::test]
+async fn an_answer_refused_for_one_twin_alone_seals_the_read_until_a_new_pair() {
+    for too_long in [false, true] {
+        let world = World::start(true).await;
+        let (primary, twin) = exchanged_pair(&world).await;
+        let cell = Cell::each_use(&world.custodian, world.env.now()).await;
+        let read = async || {
+            let call = cell.call(
+                &world.creator,
+                &primary,
+                "bound:acme-http:get_order",
+                &params(&[("order", text("o1"))]),
+                UseEffect::Internal,
+                None,
+                world.env.now(),
+            );
+            world.custodian.use_secret(call).await
+        };
+        let sent = || {
+            let seen = world.fake.seen();
+            seen.iter().filter(|s| s.path == "/v1/orders/o1").count()
+        };
+        let shown = async |handle| world.custodian.explain(handle).await.unwrap();
+        let says = |explanation: &rtk_custodian::Explanation, words: &str| {
+            let labels = explanation.handle.labels();
+            labels.iter().any(|label| label.contains(words))
+        };
+
+        let one = world.acme.lock().unwrap().issued[0].clone();
+        world.acme.lock().unwrap().unanswered = Some(one.clone());
+        for _ in 0..3 {
+            refusal(&read().await);
+        }
+        assert_eq!(sent(), 6);
+        assert_eq!(shown(primary.handle).await.spent_bits, 0.0);
+        world.acme.lock().unwrap().unanswered = None;
+        done(&read().await);
+        let before = shown(primary.handle).await;
+        assert!(says(&before, "counts as a failure, not as a difference"));
+        assert!(!says(&before, "were answered differently twice"));
+
+        let mut body = json!({
+            "id": "o1", "status": "paid", "total_cents": 4200, "items": ["sku-1"],
+            "request_id": "request-o1"
+        });
+        if too_long {
+            body["request_id"] = json!("x".repeat(70_000));
+        } else {
+            body["status"] = json!(17);
+        }
+        world.acme.lock().unwrap().read_replies = BTreeMap::from([(one, body)]);
+        let reads = sent();
+        for _ in 0..3 {
+            assert_eq!(done(&read().await), rtk_custodian::protocol::SEALED);
+        }
+        assert_eq!(
+            sent(),
+            reads + 4,
+            "the pair, once more, and then no request"
+        );
+        for handle in [primary.handle, twin.handle] {
+            assert_eq!(shown(handle).await.spent_bits, 1.0);
+        }
+        let after = shown(primary.handle).await;
+        for words in [
+            "were answered differently twice",
+            "No more reads are made with it",
+            "replace the secret with a newly issued pair",
+        ] {
+            assert!(says(&after, words), "{words}: {:?}", after.handle.labels());
         }
     }
 }
@@ -6201,6 +6431,82 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
             .filter(|e| e.statement.event == LedgerEvent::Revocation)
             .count(),
         1
+    );
+}
+
+/// §3.9, §7.11 "Offline". What was read of ended secrets ages by the time that passes. A clock that is
+/// set back makes it no younger, also for a custodian that was started again, and after a restart of
+/// the machine nobody can tell its age.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn neither_a_clock_set_back_nor_a_restart_makes_a_read_feed_younger() {
+    let world = World::start(true).await;
+    let c = &world.custodian;
+    let reports_fresh = async || {
+        use rtk_custodian::assurance::CustodyCondition;
+        let bound = CustodyCondition::Bound(rtk_types::Param::RevocationFeedFreshness);
+        c.assurance(principal(AGENT), None)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|fact| fact.condition == bound)
+            .unwrap()
+            .holds
+    };
+    let clock = &world.env.clock;
+    let broker = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let (policy, _) = world
+        .secret(vec![create_order(world.fake.destination())], Some(10))
+        .await;
+    let calls = |cell: &Cell| {
+        let call = cell.call(
+            &world.creator,
+            &policy,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            world.env.now(),
+        );
+        journaled_call(call, cell, &broker, world.env.now())
+    };
+    c.pin_feed(broker.verifying_key()).unwrap();
+    let cell = Cell::each_use(c, world.env.now()).await;
+    fixture_feed(c, policy.handle, &broker, world.env.now()).await;
+    done(&c.use_secret(calls(&cell)).await);
+
+    let past = |passes: bool| {
+        let read = world.env.now();
+        if passes {
+            clock.advance(policy.revocation_freshness);
+            clock.advance(DurationMs::from_secs(1));
+        } else {
+            clock.restart();
+        }
+        clock.set(read);
+    };
+    for passes in [true, false] {
+        assert_eq!(reports_fresh().await, Some(true));
+        past(passes);
+        assert_eq!(reports_fresh().await, Some(false));
+        assert_eq!(
+            refusal(&c.use_secret(calls(&cell)).await),
+            Outcome::PolicyInputStale,
+            "time passed: {passes}"
+        );
+        fixture_feed(c, policy.handle, &broker, world.env.now()).await;
+        done(&c.use_secret(calls(&cell)).await);
+    }
+    assert_eq!(world.orders_sent(), 3);
+
+    drop(world.custodian);
+    let reopened = world.env.open().await;
+    reopened.pin_feed(broker.verifying_key()).unwrap();
+    let cell = Cell::each_use(&reopened, world.env.now()).await;
+    past(true);
+    assert_eq!(
+        refusal(&reopened.use_secret(calls(&cell)).await),
+        Outcome::PolicyInputStale
     );
 }
 

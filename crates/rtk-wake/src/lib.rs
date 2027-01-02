@@ -888,10 +888,18 @@ pub fn grant_wake(input: WakeGrantInput<'_>) -> Result<WakeGrant, WakeError> {
             coalesced_level: None,
         });
     }
-    let authorized = if cycles.is_quarantined(sender)
-        || cycles.is_quarantined(recipient)
-        || !rights.is_effective_for(message_seq)
-    {
+    // The sender may hold the right and gets it back once the loop is quiet, so the
+    // receipt must not send it to ask for a role.
+    if cycles.is_quarantined(sender) || cycles.is_quarantined(recipient) {
+        return Ok(WakeGrant {
+            requested,
+            granted: WakeLevel::None,
+            reason: Some(WakeReason::RateLimit),
+            coalesced: false,
+            coalesced_level: None,
+        });
+    }
+    let authorized = if !rights.is_effective_for(message_seq) {
         WakeLevel::None
     } else {
         rights.authorized_level(requested, recipient)
@@ -1558,32 +1566,58 @@ impl WakeCycleDetector {
         self.quarantined.contains(&principal)
     }
 
-    /// A device sees only edges to and from its own principal. A pair stays
-    /// stopped until both directions have been quiet for the detection window.
-    /// Broker graphs can have longer paths and use their own release policy.
-    pub fn release_quiet_peers(&mut self, now: Timestamp, me: PrincipalId) -> Vec<PrincipalId> {
-        let mut released = Vec::new();
-        self.quarantined.retain(|&peer| {
-            let recent = |from, to| {
-                self.edges
-                    .get(&from)
-                    .and_then(|edges| edges.get(&to))
-                    .is_some_and(|&(at, _)| at <= now && now.saturating_since(at) < self.window)
-            };
-            if peer == me || recent(me, peer) || recent(peer, me) {
-                return true;
+    /// A quarantine ends once no stopped participant has tried to wake another for a whole
+    /// detection window. A device sees only its own edges, a broker those of the whole space; the
+    /// rule is the same. Old observations of the loop go with it, so they cannot stop it again.
+    pub fn release_quiet(&mut self, now: Timestamp) -> Vec<PrincipalId> {
+        let stopped = &self.quarantined;
+        let recent = |from: &PrincipalId, to: &PrincipalId| {
+            self.edges
+                .get(from)
+                .and_then(|edges| edges.get(to))
+                .is_some_and(|&(at, _)| at <= now && now.saturating_since(at) < self.window)
+        };
+        let released: Vec<_> = stopped
+            .iter()
+            .filter(|one| {
+                !stopped
+                    .iter()
+                    .any(|other| recent(one, other) || recent(other, one))
+            })
+            .copied()
+            .collect();
+        for one in &released {
+            self.edges.remove(one);
+            for outgoing in self.edges.values_mut() {
+                outgoing.remove(one);
             }
-            released.push(peer);
-            false
-        });
-        if self.quarantined.len() == 1 {
-            self.quarantined.remove(&me);
+            self.quarantined.remove(one);
         }
-        for peer in &released {
-            self.edges.remove(peer);
-            if let Some(outgoing) = self.edges.get_mut(&me) {
-                outgoing.remove(peer);
-            }
+        self.edges.retain(|_, outgoing| !outgoing.is_empty());
+        released
+    }
+
+    /// A broker calls this before it grants a wake. It ends a quarantine that has been quiet long
+    /// enough, and an attempt between two participants that are still stopped breaks the quiet.
+    pub fn attempt(
+        &mut self,
+        now: Timestamp,
+        sender: PrincipalId,
+        recipient: PrincipalId,
+    ) -> Vec<PrincipalId> {
+        let released = self.release_quiet(now);
+        if sender != recipient
+            && self.is_quarantined(sender)
+            && self.is_quarantined(recipient)
+            && self.can_track(now, sender, recipient)
+        {
+            let (last, _) = self
+                .edges
+                .entry(sender)
+                .or_default()
+                .entry(recipient)
+                .or_insert((now, 0));
+            *last = (*last).max(now);
         }
         released
     }
@@ -1765,8 +1799,8 @@ impl MentionStatus {
 /// What a mention resolves to for the mentioner (§6.8, Appendix C). Every failure cause
 /// (not in the roster, out of scope, the target's consent, a flood limit) is the one uniform
 /// `mention-unresolved`; a roster member who does not follow the thread is `valid, not
-/// delivered`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// delivered`. Only a target that explicitly reveals its rule can identify a refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MentionResult {
     /// Valid: the target is in the roster at this epoch and its endpoint reported nothing else.
     Valid,
@@ -1775,15 +1809,18 @@ pub enum MentionResult {
     ValidNotDelivered,
     /// `mention-unresolved`: plain text that never notifies and never admits.
     Unresolved,
+    /// A refusal the named recipient chose to explain to the mentioning device (§12.9).
+    Revealed { reason: String },
 }
 
 impl MentionResult {
     /// The typed outcome the mentioner is shown, if any.
-    pub fn outcome(self) -> Option<Outcome> {
+    pub fn outcome(&self) -> Option<Outcome> {
         match self {
             MentionResult::Valid => None,
             MentionResult::ValidNotDelivered => Some(Outcome::ValidNotDelivered),
             MentionResult::Unresolved => Some(Outcome::MentionUnresolved),
+            MentionResult::Revealed { .. } => Some(Outcome::NotNotifiedRecipientPolicy),
         }
     }
 }

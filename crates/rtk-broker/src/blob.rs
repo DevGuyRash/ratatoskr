@@ -171,7 +171,7 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
 
 /// The encrypted primary register is the only recoverable use map.
 #[derive(Default, Serialize, Deserialize)]
-struct Binding {
+pub struct Binding {
     uses: Vec<Use>,
     recovery: Option<(Timestamp, Timestamp)>,
     retired: Option<Timestamp>,
@@ -192,6 +192,49 @@ impl Use {
 }
 
 impl Binding {
+    /// Record an already admitted use of this immutable upload (§7.9).
+    pub fn bind(
+        &mut self,
+        message: rtk_types::MessageRef,
+        accepted: Timestamp,
+        class: rtk_types::RetentionClass,
+        end: Option<Timestamp>,
+    ) {
+        self.uses.push(Use {
+            message: Some(message),
+            accepted,
+            class,
+            end,
+        });
+    }
+
+    /// Per-chunk use gate after authority, message visibility and view admission.
+    pub fn readable(
+        &self,
+        message: rtk_types::MessageRef,
+        changes: &AttachmentFloors,
+        now: Timestamp,
+    ) -> bool {
+        self.uses
+            .iter()
+            .find(|u| u.message == Some(message))
+            .is_some_and(|usage| {
+                usage.end.is_none_or(|end| end > now) && usage.lifetime(changes).0 > now
+            })
+    }
+
+    /// After settling the primary backup against replayed burns, preserve
+    /// surviving bytes without inventing uses from the missing interval (§19).
+    pub fn preserve(
+        &mut self,
+        changes: &AttachmentFloors,
+        start: Timestamp,
+        until: Timestamp,
+    ) -> Timestamp {
+        self.recovery = Some((start, until));
+        self.lifetime(changes).1.max(until)
+    }
+
     fn lifetime(&self, changes: &AttachmentFloors) -> (Timestamp, Timestamp) {
         let recovery = self
             .recovery
@@ -715,12 +758,7 @@ impl BlobStore {
                     Binding::default()
                 }
             };
-            binding.uses.push(Use {
-                message: Some(reference),
-                accepted: sent,
-                class,
-                end,
-            });
+            binding.bind(reference, sent, class, end);
             tx.put(
                 StateTable::Registers,
                 key,
@@ -799,11 +837,6 @@ impl BlobStore {
         let binding = self
             .binding(get.space, binding_key(&get.blob), &bytes)
             .map_err(|_| BrokerError::not_found())?;
-        let usage = binding
-            .uses
-            .iter()
-            .find(|u| u.message == Some(message))
-            .ok_or_else(BrokerError::not_found)?;
         let changes: AttachmentFloors = tx
             .get(StateTable::Registers, floors_key())
             .await?
@@ -811,7 +844,7 @@ impl BlobStore {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if usage.end.is_some_and(|end| end <= now) || usage.lifetime(&changes).0 <= now {
+        if !binding.readable(message, &changes, now) {
             return Err(BrokerError::not_found());
         }
         self.chunk(get, visibility).await
@@ -1151,7 +1184,8 @@ impl Binding {
             .collect()
     }
 
-    fn end(&mut self, burned: &Burned, changes: &AttachmentFloors, now: Timestamp) -> bool {
+    /// Apply burns and time limits independently for each message (§§7.9, 8).
+    pub fn end(&mut self, burned: &Burned, changes: &AttachmentFloors, now: Timestamp) -> bool {
         let mut changed = false;
         for usage in &mut self.uses {
             if let Some(message) = usage.message {
@@ -1176,8 +1210,18 @@ impl Binding {
 
 impl BlobStore {
     async fn complete(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<bool> {
+        self.check_chunks(space, blob, true).await
+    }
+
+    async fn check_chunks(
+        &self,
+        space: SpaceId,
+        blob: &BlobName,
+        seal_required: bool,
+    ) -> BrokerResult<bool> {
         let Some(count) = self.sealed(space, blob).await? else {
-            return Ok(false);
+            // An unfinished upload has no final count or digest to check yet.
+            return Ok(!seal_required);
         };
         let mut hash = rtk_crypto::Sha256Stream::new();
         for index in 0..count {
@@ -1267,11 +1311,17 @@ impl BlobStore {
                     } else {
                         Binding::default()
                     };
-                binding.settle(&mut tx, &changes, now).await?;
+                // Even a draft in the backup could have been accepted before the
+                // loss. Check its sealed bytes even if replay ends the last use.
                 let missing = match blob {
                     None => true,
-                    Some(blob) => !binding.uses.is_empty() && !self.complete(space, &blob).await?,
+                    Some(blob) => {
+                        !self
+                            .check_chunks(space, &blob, !binding.uses.is_empty())
+                            .await?
+                    }
                 };
+                binding.settle(&mut tx, &changes, now).await?;
                 if missing {
                     report.missing += 1;
                     binding.withhold(now);
@@ -1279,8 +1329,7 @@ impl BlobStore {
                 if !binding.uses.iter().any(|usage| usage.message.is_some()) {
                     report.withheld += 1;
                 }
-                binding.recovery = Some((start, until));
-                let due = binding.lifetime(&changes).1.max(until);
+                let due = binding.preserve(&changes, start, until);
                 report.deferred_until = Some(report.deferred_until.map_or(due, |old| old.max(due)));
                 tx.put_sequenced(
                     StateTable::Registers,
@@ -1290,6 +1339,15 @@ impl BlobStore {
                 .await?;
             }
             tx.commit().await?;
+        }
+        if report.missing > 0 {
+            rtk_env::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "restore withheld files with absent or damaged bytes, including sealed drafts",
+                missing = report.missing,
+                withheld = report.withheld
+            );
         }
         Ok(report)
     }

@@ -105,6 +105,8 @@ A verdict stays in force when the file is removed. It can only take away, so it 
 
 A use of an adapter nobody independent reviewed counts as pass-through (MRA-4). That rules it out for a high-value secret, and for a key that decrypts or issues credentials. An accepted review changes that for exactly the build it names: the class comes from the adapter's manifest when a secret is created, and each custodian checks its own build again at every use.
 
+A twin-gated read (MRA-2) asks with both keys. If the answers differ twice, or the adapter refuses the answer to only one key twice, both lineages are charged one bit, the read falls to MRA-3 and what differed is never released. If nothing comparable is left, no request is made any more and each read answers `sealed`. The handle says so, and that a newly issued pair brings the comparison back. A status other than success counts as a refused answer, also `401`. A connection that ends before the first answer byte is an ordinary failure: the custodian cannot tell whether the destination ended it on purpose.
+
 A high-value secret that a reviewed adapter sends to write something needs a controller's grant for each such use, which names the residual "write side effects: reviewed, not tested (T-ORP-CHANNEL)". The handle keeps saying so from then on. Its answers are always charged.
 
 A build with the fixture feature `adapter-reference` also takes the adapter names in `custodian/reviewed-adapters` for reviewed. Releases refuse that feature.

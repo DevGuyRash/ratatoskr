@@ -7,6 +7,7 @@ mod bridge;
 mod controllers;
 mod exports;
 mod external_binding;
+pub(crate) mod files;
 mod links;
 mod membership;
 mod mls;
@@ -322,6 +323,10 @@ pub(crate) fn run(seed: u64, services: bool) -> Result<Results, Error> {
             ),
         ],
     );
+    results
+        .entry("H-EFF-2")
+        .or_default()
+        .extend(files::file_scenario_on(seed, crate::canonical::sqlite()?)?);
     // Label inputs are the authenticated facts a driver must supply, not mocked decisions.
     let mut labels = label_input(now);
     let strong =

@@ -36,9 +36,10 @@ async fn call(
         .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_role_restart() {
-    let state = rtk_testkit::private_tempdir().unwrap();
+async fn configure(
+    state: &tempfile::TempDir,
+    ca: &rtk_testkit::TestCa,
+) -> (WitnessConfiguration, TransparencySigningKey) {
     let public = rtkd_core::roles::witness_public_key(state.path(), "runtime-witness")
         .await
         .unwrap();
@@ -47,7 +48,6 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
     let address = listener.local_addr().unwrap();
     drop(listener);
     let origin = format!("https://{address}");
-    let ca = rtk_testkit::TestCa::new();
     let certificate = ca.issue_localhost();
     let mut key = rtk_crypto::private_fs::create(directory.join("tls-key.der")).unwrap();
     key.write_all(certificate.key_der().secret_der()).unwrap();
@@ -56,7 +56,7 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
     let declaration = SigningKey::generate(&mut SeededRng::from_seed([51; 32]), KeyClass::Witness);
     let record = WitnessRecord {
         name: "runtime-witness".into(),
-        public_key: public.clone(),
+        public_key: public,
         declared_operator: "Witness test operator".into(),
         declared_infrastructure: "Witness test infrastructure".into(),
         cosigning_endpoint: format!("{origin}/witness"),
@@ -91,11 +91,86 @@ async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_rol
         rtk_codec::to_vec(&configuration).unwrap(),
     )
     .unwrap();
+    (configuration, log)
+}
+
+fn binary() -> std::path::PathBuf {
+    option_env!("CARGO_BIN_EXE_rtkd")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_slow_witness_reports_each_half_minute_until_it_is_running() {
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let logs = rtk_testkit::private_tempdir().unwrap();
+    let (configuration, _) = configure(&state, &rtk_testkit::TestCa::new()).await;
+    let mut child = tokio::process::Command::new(binary())
+        .args(["witness", "--state-dir"])
+        .arg(state.path())
+        .env("RTK_LOG_DIRECTORY", logs.path())
+        .env(
+            "RTK_FAILPOINTS",
+            "witness.before_configuration=sleep(63000)",
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let reminders = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "witness exited during startup"
+            );
+            let rows =
+                rtk_crypto::log::read(rtk_crypto::log::PRIVATE, logs.path(), Default::default())
+                    .unwrap();
+            if rows
+                .iter()
+                .any(|row| row["sentence"] == "the witness is running")
+            {
+                break rows
+                    .iter()
+                    .filter(|row| row["sentence"] == "the witness has not started yet")
+                    .map(|row| row["fields"]["seconds"].as_u64().unwrap())
+                    .collect::<Vec<_>>();
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let listening = tokio::net::TcpStream::connect(configuration.listen)
+        .await
+        .is_ok();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id().unwrap() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(listening);
+    assert!(reminders.starts_with(&[30, 60]), "{reminders:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_witness_persists_log_pins_and_actual_cosigned_checkpoints_after_role_restart() {
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let ca = rtk_testkit::TestCa::new();
+    let (configuration, log) = configure(&state, &ca).await;
+    let public = configuration.record.public_key;
+    let address = configuration.listen;
+    let origin = format!("https://{address}");
     let supervisor = Supervisor::start_in(
         SupervisorPlan {
-            executable: option_env!("CARGO_BIN_EXE_rtkd")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| rtk_testkit::bin_path("rtkd", "rtkd")),
+            executable: binary(),
             children: vec![ChildSpec {
                 role: ProcessRole::Witness,
                 required: true,

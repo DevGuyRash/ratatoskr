@@ -110,7 +110,18 @@ pub(super) async fn dispatch(
                     );
                 }
             };
-            let message = super::message::read(&endpoint, message).await?;
+            let message = match super::message::read(&endpoint, message).await {
+                Err(error) if error.outcome() == Outcome::NotFound => {
+                    // What was said before this member joined is in its archive.
+                    let sdk = endpoint.endpoint();
+                    let held = sdk.archived_message(message).await.map_err(domain)?;
+                    super::message::archived(sdk, vec![held])
+                        .await?
+                        .pop()
+                        .ok_or(error)?
+                }
+                message => message?,
+            };
             crate::api::completed(
                 operation,
                 LocatorView::Message {
@@ -593,10 +604,11 @@ async fn refresh_card(endpoint: &EndpointRuntime) {
 /// or SC-2 custody and X1 or X2 on the path of use (§7.11, §12.6): the refusal `secret.use`
 /// gives, before anything is created. Whether the request itself is well formed is decided
 /// first, so a ticket or a handle with a shortener is refused as the policy refuses it,
-/// whatever the custody.
-pub(super) fn shortener_of(
+/// whatever the custody. So is a key for the operator's shared server that was made as one for the
+/// person's own, before the operator named the server; what it shortened is still removed with it.
+pub(super) async fn shortener_of(
     input: &rtk_api::dto::LinkCreateRequest,
-    classes: &rtk_api::dto::ClassReport,
+    context: &DispatchContext,
 ) -> Result<Option<rtk_sdk::links::ShortenSpec>> {
     let Some(shortener) = &input.shortener else {
         return Ok(None);
@@ -609,6 +621,17 @@ pub(super) fn shortener_of(
         tags: shortener.tags.clone(),
     };
     spec.check(input.level, input.verb).map_err(domain)?;
+    match crate::secret_state::briefing_policy(&context.state_dir, spec.credential) {
+        Ok(policy) => {
+            for clause in &policy.uses {
+                context.config.require_shared_hosting(clause)?;
+            }
+        }
+        // A key this device doesn't know is refused where it would be used.
+        Err(error) if error.outcome() == Outcome::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let classes = context.current_classes().await;
     if classes.custodian == rtk_types::CustodianClass::Sc3
         || classes.enforcement == rtk_types::EnforcementClass::X0
     {
@@ -756,7 +779,7 @@ async fn create(
         }
         _ => return Err(Error::malformed("drop offer size")),
     };
-    let shortener = shortener_of(&input, &context.current_classes().await)?;
+    let shortener = shortener_of(&input, context).await?;
     let gateway = gateway_of(&input)?;
     if matches!(
         input.verb,
@@ -1082,10 +1105,16 @@ async fn create_native(
     })
 }
 
-/// Why no link was made, for a person who did not decide yet, or not in time for this message, that
-/// what they write may leave its space (§12.9).
+/// Why no link was made: for a person who did not decide yet, or not in time for this message, that
+/// what they write may leave its space (§12.9), and for a holder whose right the server does not know.
 fn uncopied(error: rtk_sdk::SdkError) -> Error {
     let outcome = error.outcome();
+    if matches!(error, rtk_sdk::SdkError::LinkRightUntold) {
+        return Error::refused(
+            outcome,
+            "you may make this link, but the server does not know that yet. The device of an administrator or role editor of the space tells it, soon after it is connected. Nothing was made. Repeat the same command then",
+        );
+    }
     let reason = match outcome {
         Outcome::PolicyStaleSyncRequired => {
             "a link copies a message out of its space, and there is no decision in force of whoever wrote it that this is allowed. For what you write yourself, run `rtk consent publish-derivatives --args '{\"space\": \"SPACE\", \"value\": \"allow\"}'`. It counts for what you send there from then on, so send the message again and make the link of that one. Somebody else decides for their own messages, and that counts while their daemon is connected"

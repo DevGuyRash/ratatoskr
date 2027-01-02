@@ -17,6 +17,18 @@ use rtk_store::{
 use rtk_types::{DurationMs, Generation, LinkId, Outcome, Seq};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
+/// A space whose owner may make web links. No role holds that right unless it is given (§13.8).
+async fn publishing_space(client: &mut Client) -> rtk_types::SpaceId {
+    let space = create_space(client).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(client.id.principal);
+    policy.generation = Generation(2);
+    let right = rtk_policy::Right::new("link:create:L3").unwrap();
+    policy.roles.get_mut("owner").unwrap().insert(right);
+    let change = rtk_broker::wire::PolicyChange { space, policy };
+    assert!(!client.call(&change).await.is::<rtk_proto::Refused>());
+    space
+}
+
 async fn seed<P, J>(
     primary: P,
     authority: J,
@@ -215,7 +227,7 @@ async fn scenario(env: Env) {
         &["link.l3".parse().unwrap()],
     )
     .await;
-    let space = create_space(&mut client).await;
+    let space = publishing_space(&mut client).await;
     let stores = Stores::main(&env);
     let (declaration, creation) = match env.backend {
         Backend::Sqlite => {
@@ -602,7 +614,7 @@ async fn post_scenario(env: Env) {
         &["link.l3".parse().unwrap()],
     )
     .await;
-    let space = create_space(&mut client).await;
+    let space = publishing_space(&mut client).await;
     let stores = Stores::main(&env);
     let (declaration, creation) = match env.backend {
         Backend::Sqlite => {
@@ -763,7 +775,7 @@ async fn post_scenario(env: Env) {
     // A live member and declared gateway loses both read and evidence access when read is
     // removed from its current role, even though its device/session remains valid.
     let mut policy = rtk_broker::SpacePolicy::new_private(identity.principal);
-    policy.generation = Generation(2);
+    policy.generation = Generation(3);
     policy
         .roles
         .get_mut("owner")
@@ -836,7 +848,7 @@ async fn a_restarted_broker_deletes_what_lapsed_unasked() {
     let identity = env.org.identity();
     let l3 = ["link.l3".parse().unwrap()];
     let mut client = Client::connect_offering(broker.addr, &env.ca, &identity, &l3).await;
-    let space = create_space(&mut client).await;
+    let space = publishing_space(&mut client).await;
     let stores = Stores::main(&env);
     let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
     let (declaration, creation) = seed(

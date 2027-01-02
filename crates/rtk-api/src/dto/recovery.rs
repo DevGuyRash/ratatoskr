@@ -64,6 +64,11 @@ pub struct ContradictionView {
     /// SHA-256 of the evidence this device keeps, in hex.
     pub evidence_digest: String,
     pub fault: ForkFault,
+    /// Two positions of the space that the server signed and that cannot both be true. Whoever has
+    /// the server's key can check them without this device's word. They name the space, the digest
+    /// of each item's header and the server's times, and nothing of what was said.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_records: Vec<crate::dto::Rce<rtk_proto::SignedAnnotation>>,
     /// Whose statement or act this device disagreed with. Where `fault` names nobody, that does not
     /// show which of them is wrong.
     #[schemars(with = "Vec<Via<PrincipalId>>")]

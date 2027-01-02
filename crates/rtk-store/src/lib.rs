@@ -121,7 +121,7 @@ pub enum StoreError {
     #[error("committed; endpoint WAL checkpoint pending")]
     CommittedCheckpointPending,
     /// E1 exactly-once is unavailable on asynchronous replication (§19).
-    #[error("E1 unavailable: acknowledged writes may be lost on failover")]
+    #[error("E1 unavailable: acknowledged writes may be lost")]
     E1Unavailable,
     #[error("outcome-unknown: evidence-gap")]
     EvidenceGap,
@@ -154,6 +154,10 @@ pub enum StoreError {
         path: std::path::PathBuf,
         reason: String,
     },
+    /// The disk under the store refused. When `sent`, a COMMIT was under way, so the change may
+    /// stand: retry with the same deduplication key, as after [`Self::CommitUnknown`].
+    #[error("{fault}")]
+    Medium { fault: Medium, sent: bool },
     /// A backend returned a non-protocol error. Its text is for diagnostics only.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -174,24 +178,62 @@ impl HasOutcome for StoreError {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
             },
             Self::Unavailable => Outcome::JournalUnavailable,
-            Self::CommitUnknown | Self::CommittedCheckpointPending => {
-                Outcome::OutcomeUnknown { reason: None }
-            }
+            Self::CommitUnknown
+            | Self::CommittedCheckpointPending
+            | Self::Medium { sent: true, .. } => Outcome::OutcomeUnknown { reason: None },
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) | Self::Progress { .. } => {
-                Outcome::Failed
-            }
+            Self::Invalid(_)
+            | Self::Forged(_)
+            | Self::Backend(_)
+            | Self::Medium { sent: false, .. }
+            | Self::Progress { .. } => Outcome::Failed,
         }
     }
 
     fn explanation(&self) -> Option<String> {
-        matches!(self, Self::IncompatiblePrimary | Self::Newer(_)).then(|| self.to_string())
+        match self {
+            Self::IncompatiblePrimary | Self::Newer(_) => Some(self.to_string()),
+            Self::Medium { fault, sent: false } => Some(format!("{fault} Nothing was changed.")),
+            Self::Medium { fault, sent: true } => Some(format!(
+                "{fault} The last change may have been kept. Look before you repeat it, and repeat it with the same idempotency key."
+            )),
+            _ => None,
+        }
     }
 }
 
+/// What is wrong with the disk that holds a store (§19), for whoever can repair it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
+pub enum Medium {
+    #[error("The disk with this data is full, or its quota is used up. Free some space first.")]
+    Full,
+    #[error(
+        "This data cannot be written. Check its owner, and whether the disk is mounted read-only: some systems do that after a fault."
+    )]
+    ReadOnly,
+    #[error(
+        "The disk reported a fault while this data was read or written. Check the disk and the system's log before you go on."
+    )]
+    Failing,
+    #[error(
+        "The file with this data is damaged. Keep it as it is, check the disk, and restore a backup."
+    )]
+    Damaged,
+}
+
 impl StoreError {
+    /// The error of a statement on a SQLite store, with the disk's fault named if it was one.
+    pub fn from_sqlite(error: rusqlite::Error) -> Self {
+        sqlite::error(error)
+    }
+
+    /// Whether the change may have become durable although no answer said so.
+    pub fn may_have_committed(&self) -> bool {
+        matches!(self, Self::CommitUnknown | Self::Medium { sent: true, .. })
+    }
+
     /// Why the stored record `what` does not decode: a newer build wrote it, or it is damaged.
     pub fn unreadable(what: &str, error: &rtk_codec::Error) -> Self {
         if error.is_from_newer() {
@@ -454,12 +496,14 @@ pub enum Durability {
     SynchronousQuorum,
     /// Acknowledged writes may be lost on failover; E1 is unavailable.
     AsyncOnly,
+    /// The server can lose acknowledged writes even without a failover.
+    Unflushed,
 }
 
 impl Durability {
     /// Whether this deployment can commit transactional internal effects.
     pub const fn supports_e1(self) -> bool {
-        !matches!(self, Self::AsyncOnly)
+        !matches!(self, Self::AsyncOnly | Self::Unflushed)
     }
 
     /// Reject operations that depend on E1 when the deployment cannot provide it.
@@ -478,6 +522,7 @@ impl Durability {
             Self::Standalone => "no replication observed; local durability only",
             Self::SynchronousQuorum => "synchronous quorum",
             Self::AsyncOnly => "acknowledged writes may be lost on failover",
+            Self::Unflushed => "acknowledged writes may be lost on a crash",
         }
     }
 }

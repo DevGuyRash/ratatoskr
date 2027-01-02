@@ -500,6 +500,7 @@ pub fn policy(
         require_attested: false,
         q_l: None,
         carry_key: None,
+        leak_holders: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }
@@ -1264,4 +1265,35 @@ pub async fn fixture_feed(
     };
     let page = SignedSpace::default().page(handle, q, broker, now);
     assert_eq!(answer_gate(c, page).await, GateAnswer::Done);
+}
+
+/// Decide everything `trace` holds about uses, relays and reveals again (PRD §15.4), and return how
+/// many of them were allowed and how many refused.
+#[cfg(feature = "test-support")]
+pub fn decided_again(trace: &rtk_env::MemorySink) -> (usize, usize) {
+    let (mut allowed, mut refused) = (0, 0);
+    for record in trace.take() {
+        if record.machine != rtk_secrets::trace::MACHINE {
+            continue;
+        }
+        let again =
+            rtk_secrets::trace::replay(&record.input, rtk_codec::Limits::DEFAULT, record.at);
+        assert!(again.unwrap() == record.decision, "{record:?}");
+        // A policy is verified for one moment, and counts at no other.
+        let late = record.at.saturating_add(DurationMs::from_mins(1));
+        let late = rtk_secrets::trace::replay(&record.input, rtk_codec::Limits::DEFAULT, late);
+        assert!(!permits(&late.unwrap()));
+        match permits(&record.decision) {
+            true => allowed += 1,
+            false => refused += 1,
+        }
+    }
+    (allowed, refused)
+}
+
+/// Whether an encoded decision is not a refusal. Its first part is a `Result`, which is encoded as the
+/// name of its variant and what that holds.
+#[cfg(feature = "test-support")]
+fn permits(decision: &[u8]) -> bool {
+    decision.starts_with(&rtk_codec::to_vec(&"Ok").unwrap())
 }

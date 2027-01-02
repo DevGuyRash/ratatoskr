@@ -20,7 +20,7 @@ use crate::custodian::Custodian;
 use crate::error::{Error, Result};
 use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
 use rtk_proto::{CustodianRecipient, Signed};
-use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
+use rtk_types::{HasOutcome, Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
 
 /// Only the organization can attest the principal kind and current controller
@@ -30,6 +30,14 @@ pub(crate) struct DecidingDevice {
     pub kind: Option<rtk_proto::PrincipalKind>,
     pub controller_set: Option<rtk_proto::ControllerSet>,
     pub settled: Vec<rtk_identity::SettledReveal>,
+}
+
+/// Whether a security key's touch is what `confirmed` rests on.
+pub(crate) fn touches(confirmed: &rtk_proto::CeremonyConfirmation) -> bool {
+    matches!(
+        confirmed.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    )
 }
 
 /// What root pinned for this custodian.
@@ -349,9 +357,9 @@ impl Custodian {
                             ));
                         }
                     }
-                    None if pin
-                        .admitted_at
-                        .is_some_and(|at| at.is_fresh(self.now(), defaults::KT_MAX_STALENESS)) => {}
+                    None if pin.admitted_at.is_some_and(|at| {
+                        at.is_fresh(self.now(), self.inner.bounds.kt_max_staleness())
+                    }) => {}
                     None => {
                         return Err(Error::new(
                             Outcome::PolicyInputStale,
@@ -414,6 +422,51 @@ impl Custodian {
             controllers: named.controllers,
             kind: named.kind,
             controller_set: named.controller_set,
+            settled: named.settled,
+        })
+    }
+
+    /// Check that the person of `principal` gave `confirmed` by touching a security key that is their
+    /// controller, on a device where no agent reaches them (§20.1, §25 B3): `key` is that device's,
+    /// and the log says the rest. No controller is on such a device itself, so nobody there signs
+    /// a grant.
+    pub(crate) async fn touching_person(
+        &self,
+        principal: PrincipalId,
+        confirmed: &rtk_proto::CeremonyConfirmation,
+        key: &rtk_crypto::VerifyingKey,
+        evidence: &[KeyEvidence],
+    ) -> Result<DecidingDevice> {
+        self.can_check_named_keys()?;
+        let evidence = evidence
+            .iter()
+            .find(|evidence| evidence.named.statement.device == confirmed.device)
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "no evidence for the device a security key confirmed on",
+                )
+            })?;
+        let named = self.named_device(principal, evidence).await?;
+        if named.device != confirmed.device || named.key != *key {
+            return Err(Error::policy("the evidence is for another key"));
+        }
+        let entry = &evidence.lookup.entry;
+        let touched = entry
+            .touch_key(confirmed, self.now())
+            .filter(|_| named.kind == Some(rtk_proto::PrincipalKind::Human))
+            .ok_or_else(|| {
+                Error::new(
+                    Outcome::SeparationRequired,
+                    "a security key's touch does not separate this decision from the agents",
+                )
+            })?;
+        rtk_identity::verify_listed_presence(touched, confirmed)
+            .map_err(|error| Error::new(error.outcome(), "the security key's signature"))?;
+        Ok(DecidingDevice {
+            controllers: Vec::new(),
+            kind: named.kind,
+            controller_set: entry.controller_set.clone(),
             settled: named.settled,
         })
     }
@@ -512,7 +565,10 @@ impl Custodian {
             let proof = acceptance
                 .verify(&named.key)
                 .map_err(|_| Error::from(Outcome::DeclinedByRecipientPolicy))?;
-            if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
+            if !proof
+                .at
+                .is_fresh(self.now(), self.inner.bounds.consent_freshness())
+            {
                 return Err(missing());
             }
             let expected = if policy.carry_key.is_some() {

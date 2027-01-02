@@ -468,16 +468,7 @@ impl Endpoint {
     ) -> Result<Option<Generation>> {
         self.run(move |ctx| {
             let held = crate::request::require(ctx.tx, space, request)?;
-            match held.claim {
-                None => Ok(None),
-                Some(claim)
-                    if claim.held_by(ctx.principal()?, ctx.inner.device)
-                        && claim.expires() > ctx.now =>
-                {
-                    Ok(Some(claim.generation))
-                }
-                Some(_) => Err(Outcome::Fenced.into()),
-            }
+            held.owned_generation(ctx)
         })
         .await
     }

@@ -225,6 +225,53 @@ async fn rights_and_issuer_keys_belong_to_the_person() {
     t.close().await;
 }
 
+/// §13.9. Each of the two who may admit gets the key that join requests are sealed to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn both_holders_of_a_number_read_join_requests() {
+    let mut t = Shared::new(15_640, SpaceTemplate::Team, None).await;
+    for member in [&t.first, &t.second] {
+        let rights = ["read", "send", "admit"].map(|right| rtk_policy::Right::new(right).unwrap());
+        let rules = rtk_sdk::AuthorityRules {
+            rights: Some(rights.into()),
+            ..Default::default()
+        };
+        let alice = &t.alice().endpoint;
+        let given = alice.publish_authority(t.space, member.principal, rules);
+        let seq = t.world.client.wait_accepted(given.await.unwrap(), WAIT);
+        t.all_read(seq.await.unwrap()).await;
+    }
+    for (member, client) in [
+        (t.alice(), &t.world.client),
+        (&t.first, &t.first_client),
+        (&t.second, &t.second_client),
+    ] {
+        let published = member.endpoint.publish_admission_receiver(t.space);
+        let seq = client.wait_accepted(published.await.unwrap(), WAIT).await;
+        t.all_read(seq.unwrap()).await;
+    }
+    let shared = t.alice().endpoint.rotate_admission_key(t.space).await;
+    let seq = t.world.client.wait_accepted(shared.unwrap(), WAIT).await;
+    t.all_read(seq.unwrap()).await;
+
+    t.world.pki.same_number = None;
+    let outsider = Member::enroll(&t.world.pki, 15_650, rtk_proto::PrincipalKind::Human).await;
+    let key = t.alice().endpoint.admission_public_key(t.space).await;
+    let key = key.unwrap();
+    let package = rtk_proto::KeyPackageRef([1; 32]);
+    let asked = outsider
+        .endpoint
+        .seal_join_request(key.clone(), package, "let me in".into());
+    let asked = asked.await.unwrap();
+    for member in [t.alice(), &t.first, &t.second] {
+        common::introduce(member, &outsider).await;
+        let held = member.endpoint.admission_public_key(t.space).await;
+        assert_eq!(held.unwrap(), key);
+        let read = member.endpoint.open_join_request(asked.clone()).await;
+        assert_eq!(read.unwrap().requester, outsider.principal);
+    }
+    t.close().await;
+}
+
 /// Alice reports `source` to the declared moderator. Returns the report's own message.
 async fn report(t: &Shared, source: MessageRef, moderator: &Member) -> MessageRef {
     let (alice, client) = (&t.alice().endpoint, &t.world.client);

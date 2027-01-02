@@ -77,6 +77,10 @@ pub mod gateway;
 mod hub;
 mod identity;
 pub mod identity_admission;
+/// Deciding a traced reading of a principal's journal again (§15.4).
+pub mod identity_trace {
+    pub use crate::identity::trace::{MACHINE, replay};
+}
 mod ingest_hook;
 mod introduction;
 mod journal;
@@ -137,7 +141,7 @@ pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).
 pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
-pub use directory::Directory;
+pub use directory::{Directory, MAX_RESULTS as DIRECTORY_BATCH};
 pub use error::{BrokerError, BrokerResult};
 pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use journal_move::move_journals;

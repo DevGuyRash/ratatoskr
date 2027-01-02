@@ -146,6 +146,28 @@ pub struct Authorized {
     briefing: String,
 }
 
+/// Inputs to Tier D admission, without the briefing or the power to launch.
+#[derive(Serialize, Deserialize)]
+pub struct WakeBatch {
+    agent: PrincipalId,
+    wakes: Vec<(
+        rtk_types::WakeLevel,
+        std::collections::BTreeSet<PrincipalId>,
+    )>,
+}
+
+impl WakeBatch {
+    pub const MACHINE: &'static str = "runtime.activation.authorize";
+
+    pub fn decide(&self) -> bool {
+        !self.wakes.is_empty()
+            && self
+                .wakes
+                .iter()
+                .all(|(level, targets)| WakeCleared::starts_from(*level, targets, self.agent))
+    }
+}
+
 impl Authorized {
     /// Authorize a run of `agent` for `wakes`, which must all have reached it as wakes.
     pub fn by<'a>(
@@ -153,8 +175,40 @@ impl Authorized {
         wakes: impl IntoIterator<Item = &'a WakeCleared>,
         briefing: &Rendered,
     ) -> Result<Self, AdapterError> {
-        let mut wakes = wakes.into_iter().peekable();
-        if wakes.peek().is_none() || !wakes.all(|wake| wake.starts(agent)) {
+        Self::by_traced(agent, wakes, briefing, None)
+    }
+
+    /// Observe the same admission that supplies the launch capability.
+    pub fn by_traced<'a>(
+        agent: PrincipalId,
+        wakes: impl IntoIterator<Item = &'a WakeCleared>,
+        briefing: &Rendered,
+        trace: Option<(&dyn rtk_env::TraceSink, rtk_types::Timestamp)>,
+    ) -> Result<Self, AdapterError> {
+        let batch = WakeBatch {
+            agent,
+            wakes: wakes
+                .into_iter()
+                .map(|wake| (wake.level(), wake.targets().clone()))
+                .collect(),
+        };
+        let allowed = batch.decide();
+        if let Some((sink, at)) = trace {
+            sink.record(rtk_env::TraceRecord::new(
+                WakeBatch::MACHINE,
+                rtk_codec::to_vec(&batch).unwrap_or_default(),
+                rtk_codec::to_vec(&allowed).unwrap_or_default(),
+                at,
+            ));
+        }
+        if !allowed {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Agent,
+                "activation requires a nonempty batch of wakes for this agent",
+                agent,
+                count = batch.wakes.len()
+            );
             return Err(AdapterError::NotValidated);
         }
         Ok(Self {
@@ -240,6 +294,9 @@ pub enum RunEnd {
     TimeLimit,
     /// The daemon stopped or failed while the command ran, and the command was stopped.
     Interrupted,
+    /// A stop of execution was raised over the command's work, and the daemon ended it (§14.5).
+    /// The keeper only knows that it was told to end; whoever told it says this.
+    Stopped,
 }
 
 impl RunEnd {
@@ -266,6 +323,10 @@ impl RunEnd {
             Self::BriefingUnread => "the command did not read the briefing".into(),
             Self::TimeLimit => "the command ran past its time limit".into(),
             Self::Interrupted => "the daemon stopped while the command ran".into(),
+            Self::Stopped => {
+                "work was stopped in a space it was woken from; the wakes wait for the stop to be lifted"
+                    .into()
+            }
         }
     }
 }
@@ -362,6 +423,7 @@ enum ExitCode {
     BriefingUnread,
     TimeLimit,
     Interrupted,
+    Stopped,
 }
 
 impl RecoveryInput {

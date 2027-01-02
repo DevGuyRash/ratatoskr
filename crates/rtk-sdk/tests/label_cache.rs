@@ -170,6 +170,11 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     shortener.kind = DestinationKind::Shortener;
     shortener.placement = Placement::EndpointLocal;
     shortener.id = shortener.expected_id().unwrap();
+    let mut local = shortener.clone();
+    local.kind = DestinationKind::Delegate {
+        class: rtk_types::DelegateClass::D1,
+    };
+    local.id = local.expected_id().unwrap();
     let id = s
         .bob
         .endpoint
@@ -181,7 +186,7 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
                 policy_generation: info.policy_generation,
                 issued_at: s.pki.now(),
                 refresh_interval: DurationMs::from_days(1),
-                destinations: vec![destination, shortener],
+                destinations: vec![destination, shortener, local],
                 persists_plaintext_to_disk: false,
                 user_backup: false,
                 backup_includes_custodian_keys: false,
@@ -198,6 +203,14 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     assert_eq!(&after[..before.len()], &before);
     let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
     assert_eq!(inventory.exported.host_readable_disclosures, 1);
+    assert!(
+        !inventory
+            .combinations
+            .reductions
+            .iter()
+            .any(|r| r.id.as_str() == "LR-08"),
+        "a local delegate does not disclose plaintext to a gateway"
+    );
     let reason = inventory
         .combinations
         .reductions
@@ -436,4 +449,37 @@ async fn the_sequencers_signed_offer_qualifies_e1() {
     connected.connected(WAIT).await.unwrap();
     assert!(reduced().await);
     connected.close().await;
+}
+
+/// PRD §23.3 LR-19. A controller sharing the agent's account says nothing about where the custodian runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_controller_does_not_turn_a_separate_custodian_into_sc3() {
+    let s = Space::new(11242, false).await;
+    for member in [&s.alice, &s.bob] {
+        let mut posture = member
+            .endpoint
+            .posture(member.device)
+            .await
+            .unwrap()
+            .unwrap()
+            .statement;
+        posture.generation = Generation(2);
+        posture.declaration.custodian = CustodianClass::Sc2;
+        posture.declaration.controller_separation = rtk_types::ControllerSeparation::Cc3;
+        s.alice
+            .endpoint
+            .record_posture(Signed::sign(posture, &s.pki.root).unwrap())
+            .await
+            .unwrap();
+    }
+    let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    let reduction = inventory
+        .combinations
+        .reductions
+        .iter()
+        .find(|r| r.id.as_str() == "LR-19")
+        .unwrap();
+    assert!(reduction.description.contains("CC-3"));
+    assert!(!reduction.description.contains("SC-3"));
+    s.sender.close().await;
 }

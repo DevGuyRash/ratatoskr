@@ -785,6 +785,17 @@ pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &P
     org_root::sign_destinations(anchor.org, &root, generation, ids, out).await
 }
 
+/// Sign what the founder's managed devices declare (§7.5).
+pub async fn declaration(
+    state: &Path,
+    days: u64,
+    declarations: &[String],
+    out: &Path,
+) -> Result<()> {
+    let (_runtime, root, anchor) = founder(state).await?;
+    org_root::sign_declarations(anchor.org, &root, days, declarations, out).await
+}
+
 /// Once the founder takes the root offline this file is the commit point. It
 /// contains only public, signed data. The root pin stays in the existing bootstrap.
 #[derive(serde::Serialize, serde::Deserialize)]

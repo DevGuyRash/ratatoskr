@@ -299,6 +299,8 @@ pub(crate) fn apply_decision(
         return Err(Outcome::PolicyDenied.into());
     }
     if crate::join::find(ctx, Some(space), notice.request)?.is_none() {
+        // Without the request itself, its end is all that matters here.
+        crate::join::forget_unread(ctx, space, Some(notice.request))?;
         return Ok(());
     }
     ctx.tx.put(
@@ -357,6 +359,7 @@ pub(crate) fn came_in(
     space: SpaceId,
     member: &rtk_proto::DeviceCertificate,
 ) -> Result<()> {
+    crate::join::forget_unread_of(ctx, space, member)?;
     let asked = ctx.tx.scan::<crate::join::PendingJoinRequest>(
         crate::store::kind::JOIN_REQUEST,
         space.as_bytes(),

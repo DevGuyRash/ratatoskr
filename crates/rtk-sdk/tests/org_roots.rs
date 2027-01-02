@@ -832,3 +832,242 @@ async fn reissued_across_a_replacement(kept: bool) {
         assert_eq!(delivered, Err(Outcome::PolicyDenied));
     }
 }
+
+/// §4.2: a parent principal gets a ticket for an agent of its own. Only its device can ask, each
+/// request counts once and for ten minutes, and nobody fills the authority's store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_holds_no_authority_brings_in_an_agent_of_its_own() {
+    let clock = common::OffClock::default();
+    let pki = common::Pki::new(std::sync::Arc::new(clock.clone()));
+    let operator = Member::enroll(&pki, 9381, PrincipalKind::Human).await;
+    let parent = Member::enroll(&pki, 9382, PrincipalKind::Human).await;
+    let stranger = Member::enroll(&pki, 9383, PrincipalKind::Agent).await;
+    let mut rng = SeededRng::from_u64(9384);
+    let mut recipient = || rtk_crypto::X25519Secret::generate(&mut rng);
+    let issue = async |request: Signed<rtk_sdk::AgentTicketRequest>| {
+        operator
+            .endpoint
+            .issue_agent_ticket(request)
+            .await
+            .map_err(|error| error.outcome())
+    };
+
+    // The authority knows no device of somebody it never met.
+    let key = recipient();
+    let asked = stranger
+        .endpoint
+        .request_agent_ticket(key.public_key(), true)
+        .await
+        .unwrap();
+    assert_eq!(issue(asked.clone()).await.err(), Some(Outcome::NotAdmitted));
+    introduce(&operator, &parent).await;
+    introduce(&operator, &stranger).await;
+    // Nobody allowed this agent to add agents.
+    let refused = issue(asked.clone()).await.unwrap().err();
+    assert_eq!(refused, Some(rtk_sdk::AgentTicketRefusal::NotAllowed));
+    // A member can't ask in another one's name.
+    let mut forged = asked;
+    forged.statement.parent = parent.principal;
+    forged.statement.device = parent.device;
+    assert_eq!(issue(forged).await.err(), Some(Outcome::NotAdmitted));
+
+    let asked = parent
+        .endpoint
+        .request_agent_ticket(key.public_key(), true)
+        .await
+        .unwrap();
+    let grant = issue(asked.clone()).await.unwrap().unwrap();
+    assert_eq!(
+        grant.ticket.issuer,
+        rtk_identity::TicketIssuer::Principal(parent.principal)
+    );
+    assert_eq!(issue(asked).await.err(), Some(Outcome::CasConflict));
+    let late = parent
+        .endpoint
+        .request_agent_ticket(recipient().public_key(), false)
+        .await
+        .unwrap();
+    clock.advance(DurationMs::from_mins(11));
+    assert_eq!(issue(late).await.err(), Some(Outcome::PolicyInputStale));
+
+    // The agent makes its keys, and the operator's authority certifies it from the claim.
+    let handoff = rtk_sdk::TicketHandoff::open(grant, &key).unwrap();
+    let device = common::NewDevice::create(&pki, 9385).await;
+    let principal = handoff.ticket.principal.unwrap();
+    let presented = device
+        .endpoint
+        .present_enrollment_ticket(
+            handoff.ticket,
+            common::controllers(principal),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = presented else {
+        panic!("an agent needs no ceremony of its own")
+    };
+    let approval = operator
+        .endpoint
+        .redeem_enrollment_ticket(
+            handoff.bearer.claim(*presentation).unwrap(),
+            pki.authority.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approval.credential.statement.kind, PrincipalKind::Agent);
+    let identity = device.endpoint.install_link(approval).await.unwrap();
+    assert_eq!(identity.credential.statement.principal_id, principal);
+
+    // Everybody reads whose agent it is.
+    let who = operator.endpoint.who(principal).await.unwrap();
+    assert_eq!(
+        who.agent_of,
+        Some(rtk_sdk::AgentOf::Member(parent.principal, None))
+    );
+    assert!(
+        who.to_string()
+            .contains(&format!("added by {}", parent.principal))
+    );
+
+    // Its parent allowed it to add agents. What it adds counts as its parent's, in one family.
+    let mut ask = async |member: &rtk_sdk::Endpoint| {
+        let key = recipient().public_key();
+        issue(member.request_agent_ticket(key, false).await.unwrap())
+            .await
+            .unwrap()
+            .err()
+    };
+    let choose = async |from, per_day, live| {
+        let rules = rtk_sdk::AgentTicketRules {
+            from,
+            per_day,
+            live,
+        };
+        let set = operator.endpoint.configure_agent_tickets(rules).await;
+        set.unwrap();
+    };
+    use rtk_sdk::{AgentTicketRefusal as Refusal, MayAddAgents::*};
+    choose(Operator, 16, 64).await;
+    assert_eq!(ask(&parent.endpoint).await, Some(Refusal::OperatorAdds));
+    choose(People, 16, 64).await;
+    assert_eq!(ask(&device.endpoint).await, Some(Refusal::PeopleAdd));
+    choose(PeopleAndAllowedAgents, 16, 1).await;
+    assert_eq!(ask(&parent.endpoint).await, Some(Refusal::Live(1)));
+    choose(PeopleAndAllowedAgents, 16, 64).await;
+    for asked in 1..16 {
+        let member = if asked % 2 == 0 {
+            &parent.endpoint
+        } else {
+            &device.endpoint
+        };
+        assert_eq!(ask(member).await, None);
+    }
+    for member in [&parent.endpoint, &device.endpoint] {
+        assert_eq!(ask(member).await, Some(Refusal::Day(16)));
+    }
+
+    let through = async |since| {
+        let agents = operator.endpoint.agents_through(parent.principal, since);
+        agents.await.unwrap()
+    };
+    assert_eq!(through(None).await, [principal]);
+    let later = operator
+        .endpoint
+        .now()
+        .saturating_add(DurationMs::from_mins(1));
+    assert!(through(Some(later)).await.is_empty());
+}
+
+/// §4.2 and §4.7. The parent's authority must still hold when its agent arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expulsion_ends_both_pending_requests_and_unused_agent_tickets() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    broker.keep_journal(vec![]);
+    let operator = Member::enroll(&pki, 9391, PrincipalKind::Human).await;
+    let parent = Member::enroll(&pki, 9392, PrincipalKind::Human).await;
+    introduce(&operator, &parent).await;
+    let mut rng = SeededRng::from_u64(9393);
+    let recipient = rtk_crypto::X25519Secret::generate(&mut rng);
+    let ask = async |key| {
+        parent
+            .endpoint
+            .request_agent_ticket(key, false)
+            .await
+            .unwrap()
+    };
+    let authority = &operator.endpoint;
+    let grant = authority
+        .issue_agent_ticket(ask(recipient.public_key()).await)
+        .await
+        .unwrap()
+        .unwrap();
+    let waiting = ask(rtk_crypto::X25519Secret::generate(&mut rng).public_key()).await;
+    let handoff = rtk_sdk::TicketHandoff::open(grant, &recipient).unwrap();
+    let agent = common::NewDevice::create(&pki, 9394).await;
+    let id = handoff.ticket.principal.unwrap();
+    let rtk_sdk::TicketPresented::Presentation(presentation) = agent
+        .endpoint
+        .present_enrollment_ticket(handoff.ticket, common::controllers(id), None, None, None)
+        .await
+        .unwrap()
+    else {
+        panic!("agent presentation")
+    };
+    let claim = handoff.bearer.claim(*presentation).unwrap();
+    let client = BrokerClient::start(authority.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let access = AuthorityAccess {
+        access: Signed::sign(
+            IdentityAuthorityAccess {
+                org: pki.org,
+                principal: parent.principal,
+                issued_at: pki.now(),
+            },
+            &pki.authority,
+        )
+        .unwrap(),
+        authority: pki.authority_cert.clone(),
+    };
+    authority
+        .authority_submit(
+            &client,
+            access,
+            rtk_identity::IdentityRecord::Expulsion {
+                expulsion: Signed::sign(
+                    rtk_identity::Expulsion {
+                        org: pki.org,
+                        principal: parent.principal,
+                        device: None,
+                        at: pki.now(),
+                    },
+                    &pki.authority,
+                )
+                .unwrap(),
+                authority: pki.authority_cert.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        authority
+            .issue_agent_ticket(waiting)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(
+        authority
+            .redeem_enrollment_ticket(claim, pki.authority.clone())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    client.stop().await.unwrap();
+}

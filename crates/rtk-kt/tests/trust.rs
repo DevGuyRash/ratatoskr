@@ -1486,8 +1486,8 @@ fn curation_preserves_witness_only_signatures_and_binds_a_verifier_key() {
 }
 
 #[test]
-fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
-    let mut pool = pool();
+fn pool_counts_only_signed_qualified_history() {
+    let pool = pool();
     assert_eq!(pool.eligible(now()).len(), 6);
     assert_eq!(
         pool.eligible(Timestamp::from_millis(
@@ -1504,16 +1504,6 @@ fn pool_counts_only_signed_qualified_history_and_removes_actual_equivocation() {
     );
     assert_eq!(
         pool.policy(2, now(), record(1).independence)
-            .unwrap()
-            .count_independent(&note, now(), DurationMs::from_hours(1)),
-        1
-    );
-    assert!(pool.remove_equivocator("w1", &note, &note).is_err());
-    let (conflict, _) = logged(vec![2], "release.test/log", now(), &[1]);
-    pool.remove_equivocator("w1", &note, &conflict).unwrap();
-    assert_eq!(pool.eligible(now()).len(), 5);
-    assert_eq!(
-        pool.policy(2, now(), record(90).independence)
             .unwrap()
             .count_independent(&note, now(), DurationMs::from_hours(1)),
         1

@@ -459,7 +459,7 @@ fn non_independent_rotation_and_appendix_g_exact_strings() {
     );
     assert_eq!(
         carry_assurance(custody::CarryMode::S3, false),
-        "Advisory, no bound."
+        "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
     );
 }
 
@@ -1018,8 +1018,7 @@ fn key_authority_read_right_and_low_entropy_verifier_labels_follow_adapter() {
             },
         );
         let labels = panel.handle.labels();
-        assert!(labels.iter().any(|s| s
-            == "your agent can cause the gate to sign git commits as build account within budget"));
+        assert!(!labels.iter().any(|s| s.contains("cause the gate to sign")));
         assert_eq!(
             labels
                 .iter()

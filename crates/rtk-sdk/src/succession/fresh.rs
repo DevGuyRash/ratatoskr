@@ -723,7 +723,7 @@ pub struct FreshArchive {
     pub carried: Vec<rtk_types::MessageRef>,
 }
 
-pub(super) const ACTIVE: &str = "succession-open";
+pub(crate) const ACTIVE: &str = "succession-open";
 pub(super) const RETIRED: &str = "succession-closed";
 
 #[derive(Serialize, Deserialize)]

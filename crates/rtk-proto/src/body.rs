@@ -79,6 +79,8 @@ pub struct SealedBody {
     pub reply_depth: u32,
     /// Principal or role references with text ranges (§6.8).
     pub mentions: Vec<Mention>,
+    /// Return key of the mentioning device for a voluntarily disclosed refusal (§6.8).
+    pub mention_feedback: Option<X25519Public>,
     /// Locators carried as structured references (§6.12).
     pub refs: Vec<Locator>,
     /// Attachment keys and ciphertext hashes (§7.9).
@@ -165,6 +167,7 @@ impl SealedBody {
             quote: None,
             reply_depth: 0,
             mentions: Vec::new(),
+            mention_feedback: None,
             refs: Vec::new(),
             attachments: Vec::new(),
             franking_key,
@@ -923,6 +926,7 @@ struct WireBodyRef<'a> {
     quote: &'a Option<Quote>,
     reply_depth: u32,
     mentions: &'a [Mention],
+    mention_feedback: Option<X25519Public>,
     refs: &'a [Locator],
     attachments: Vec<WireAttachmentRef<'a>>,
     franking_key: KeyRef<'a>,
@@ -940,7 +944,9 @@ impl Serialize for WireBodyRef<'_> {
             if self.legacy {
                 10
             } else {
-                11 + usize::from(self.bridge_only) + usize::from(self.file_opening.is_some())
+                11 + usize::from(self.bridge_only)
+                    + usize::from(self.file_opening.is_some())
+                    + usize::from(self.mention_feedback.is_some())
             },
         )?;
         if !self.legacy {
@@ -951,6 +957,9 @@ impl Serialize for WireBodyRef<'_> {
         fields.serialize_field("quote", self.quote)?;
         fields.serialize_field("reply_depth", &self.reply_depth)?;
         fields.serialize_field("mentions", self.mentions)?;
+        if let Some(key) = self.mention_feedback {
+            fields.serialize_field("mention_feedback", &key)?;
+        }
         fields.serialize_field("refs", self.refs)?;
         fields.serialize_field("attachments", &self.attachments)?;
         fields.serialize_field("franking_key", &self.franking_key)?;
@@ -970,6 +979,7 @@ impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
             legacy: body.legacy_encoding
+                && body.mention_feedback.is_none()
                 && body.file_opening.is_none()
                 && !body.bridge_only
                 && body.lineage.parent_constraints.is_empty()
@@ -986,6 +996,7 @@ impl<'a> WireBodyRef<'a> {
             quote: &body.quote,
             reply_depth: body.reply_depth,
             mentions: &body.mentions,
+            mention_feedback: body.mention_feedback,
             refs: &body.refs,
             attachments: body
                 .attachments
@@ -1014,6 +1025,8 @@ impl<'a> WireBodyRef<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct WireBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mention_feedback: Option<X25519Public>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_opening: Option<KeyBytes>,
     lineage: MessageLineage,
@@ -1055,6 +1068,7 @@ impl WireBodyV1 {
             TrustFloor::MemberVerified
         };
         let mut body = WireBody {
+            mention_feedback: None,
             file_opening: None,
             lineage: MessageLineage {
                 parent_constraints: Vec::new(),
@@ -1085,6 +1099,7 @@ impl WireBody {
         SealedBody {
             legacy_encoding: false,
             lineage: self.lineage,
+            mention_feedback: self.mention_feedback,
             payload: self.payload,
             reply_to: self.reply_to,
             quote: self.quote,

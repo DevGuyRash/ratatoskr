@@ -598,7 +598,16 @@ impl BrokerKeys {
             witnessing, dir, None,
         )?)?;
         self.audit_history(&mut audit);
-        self.rotate_beside(dir, cluster, witnessing, audit, cut, Words::default(), now)
+        self.rotate_beside(
+            dir,
+            cluster,
+            witnessing,
+            audit,
+            cut,
+            Words::default(),
+            now,
+            |_| Ok(()),
+        )
     }
 
     /// Take the change over that the first node of an appointed cluster made (§18.4). `given` is its
@@ -674,6 +683,7 @@ impl BrokerKeys {
         cut: &Cut,
         words: Words,
         now: rtk_types::Timestamp,
+        check: impl FnOnce(&ServerKeyRotation) -> BrokerResult<()>,
     ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
         let held = shared(&dir.join(CLUSTER_FILE))?;
@@ -724,6 +734,7 @@ impl BrokerKeys {
         let rotation = ServerKeyRotation::issue(self, &new, cut)?;
         // The log key a cluster was given has to be the one its first step names.
         rotation.verify()?;
+        check(&rotation)?;
         let step = Retirement {
             rotation: rotation.clone(),
             audit: audit.heads()?,

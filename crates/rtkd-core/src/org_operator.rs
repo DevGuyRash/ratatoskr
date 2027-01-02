@@ -64,8 +64,21 @@ pub async fn revoke(
     directory: &Path,
     principal: PrincipalId,
     device: Option<DeviceId>,
+    agents: AgentsToo,
 ) -> Result<()> {
     let (org, signer) = operator(state, directory)?;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    let agents = if agents.all || agents.stolen_within.is_some() {
+        let since = agents
+            .stolen_within
+            .filter(|_| !agents.all)
+            .map(|within| now.checked_sub(within).unwrap_or_default());
+        let members = roster(state, org, &signer).await?;
+        through(&members, principal, since)
+    } else {
+        Vec::new()
+    };
+    let list: Vec<_> = agents.iter().map(ToString::to_string).collect();
     let (target, who) = match device {
         Some(device) => (
             RevocationTarget::Device { principal, device },
@@ -76,27 +89,124 @@ pub async fn revoke(
             format!("every device of {principal}"),
         ),
     };
-    confirmed(&mut DeviceInput::stdin(), format!("Revoke {who} in organization {org}. Sessions end and members remove the affected devices from their spaces. This is permanent.")).await?;
-    let mut id = [0; 16];
-    rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut id);
-    id[0] &= 0x7f;
-    let action = rtk_authority::Revoke {
-        id: rtk_proto::RevocationId::from_bytes(id),
-        target,
-        compromised_since: None,
+    let agents_too = if list.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " and every device of the agents that came in through it: {}",
+            list.join(", ")
+        )
     };
-    let command = crate::identity_authority::command(
-        org,
-        &signer,
-        action,
-        rtk_env::Clock::now(&rtk_env::SystemClock),
-    )?;
-    let (AuthorityResponse::Revoked(event), None) =
-        call(state, AuthorityRequest::Revoke(command)).await?
-    else {
-        return Err(Error::malformed("authority revocation reply"));
+    confirmed(&mut DeviceInput::stdin(), format!("Revoke {who}{agents_too} in organization {org}. Sessions end and members remove the affected devices from their spaces. This is permanent.")).await?;
+    for target in std::iter::once(target).chain(agents.into_iter().map(RevocationTarget::Principal))
+    {
+        let mut id = [0; 16];
+        rand_core::RngCore::fill_bytes(&mut rtk_crypto::OsRng, &mut id);
+        id[0] &= 0x7f;
+        let action = rtk_authority::Revoke {
+            id: rtk_proto::RevocationId::from_bytes(id),
+            target,
+            compromised_since: None,
+        };
+        let command = crate::identity_authority::command(
+            org,
+            &signer,
+            action,
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )?;
+        let (AuthorityResponse::Revoked(event), None) =
+            call(state, AuthorityRequest::Revoke(command)).await?
+        else {
+            return Err(Error::malformed("authority revocation reply"));
+        };
+        print(&serde_json::json!({"revoked": event}))?;
+    }
+    Ok(())
+}
+
+/// End the probation of a member that came in through an invitation link (§13.3), and with
+/// `with_agents` that of the agents that came in through it.
+pub async fn end_probation(
+    state: &Path,
+    directory: &Path,
+    principal: PrincipalId,
+    with_agents: bool,
+) -> Result<()> {
+    let (org, signer) = operator(state, directory)?;
+    let roster = roster(state, org, &signer).await?;
+    let on_probation = |who: &PrincipalId| {
+        roster
+            .iter()
+            .any(|member| member.principal == *who && member.probation_since.is_some())
     };
-    print(&serde_json::json!({"revoked": event}))
+    let mut agents = through(&roster, principal, None);
+    agents.retain(on_probation);
+    let mut members: Vec<_> = [principal].into_iter().filter(on_probation).collect();
+    let left = if with_agents {
+        members.append(&mut agents);
+        Vec::new()
+    } else {
+        agents
+    };
+    if members.is_empty() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "this member is not on probation. `rtkd org-root members` says who is",
+        ));
+    }
+    let list: Vec<_> = members.iter().map(ToString::to_string).collect();
+    confirmed(&mut DeviceInput::stdin(), format!("End the probation of {} in organization {org}. From then on they may give secrets to people of other organizations and introduce themselves to them, wake several members at once, be listed and attach bridges, at the usual limits. This cannot be taken back short of revoking them, so check first that each of them is who you think.", list.join(", "))).await?;
+    for principal in members {
+        let command = crate::identity_authority::command(
+            org,
+            &signer,
+            rtk_authority::EndProbation { principal },
+            rtk_env::Clock::now(&rtk_env::SystemClock),
+        )?;
+        let (AuthorityResponse::ProbationEnded(status), None) =
+            call(state, AuthorityRequest::EndProbation(command)).await?
+        else {
+            return Err(Error::malformed("probation reply"));
+        };
+        print(&serde_json::json!({"probation_ended": status}))?;
+    }
+    if !left.is_empty() {
+        print(&serde_json::json!({
+            "agents_on_probation": left,
+            "end_with": format!("rtkd org-root end-probation --principal {principal} --with-agents"),
+        }))?;
+    }
+    Ok(())
+}
+
+/// Which agents end with the member, or with its stolen device, that let them in (§4.2, §4.7).
+#[derive(Clone, Copy, Default)]
+pub struct AgentsToo {
+    pub all: bool,
+    /// Those let in within this time.
+    pub stolen_within: Option<rtk_types::DurationMs>,
+}
+
+/// The members that came in through `principal`, over all generations.
+fn through(
+    members: &[rtk_authority::Member],
+    principal: PrincipalId,
+    since: Option<rtk_types::Timestamp>,
+) -> Vec<PrincipalId> {
+    // An authority lists members in the order they came in, so whoever let one in stands before it.
+    let mut family = std::collections::BTreeSet::from([principal]);
+    let mut agents = Vec::new();
+    for member in members {
+        if member
+            .agent_of
+            .is_some_and(|parent| family.contains(&parent))
+            && family.insert(member.principal)
+            && since.is_none_or(|since| member.added_at >= since)
+        {
+            agents.push(member.principal);
+        }
+    }
+    agents
 }
 
 /// Sign a first-device invitation. The bearer goes only to a new private file.
@@ -146,12 +256,21 @@ pub async fn invite(state: &Path, directory: &Path, out: &Path) -> Result<()> {
 /// Follow private enrollment pages; no directory or public KT listing is involved.
 pub async fn members(state: &Path, directory: &Path) -> Result<()> {
     let (org, signer) = operator(state, directory)?;
+    let members = roster(state, org, &signer).await?;
+    print(&serde_json::json!({"members": members, "org": org}))
+}
+
+async fn roster(
+    state: &Path,
+    org: rtk_types::OrgId,
+    signer: &SigningKey,
+) -> Result<Vec<rtk_authority::Member>> {
     let mut from = 1;
     let mut members = Vec::new();
     loop {
         let command = crate::identity_authority::command(
             org,
-            &signer,
+            signer,
             rtk_authority::MemberQuery { from },
             rtk_env::Clock::now(&rtk_env::SystemClock),
         )?;
@@ -167,5 +286,5 @@ pub async fn members(state: &Path, directory: &Path) -> Result<()> {
             None => break,
         }
     }
-    print(&serde_json::json!({"members": members, "org": org}))
+    Ok(members)
 }

@@ -103,7 +103,16 @@ async fn controls(env: Env) {
     };
     let text = message(&client.id, space, 0, &spec, b"no control");
     open_or_refusal::<SendAccepted>(&client.call(&text).await).unwrap();
-    let second = control(&mut client, space, &held).await;
+    // This control goes through the authority journal, between two ordinary controls.
+    let change = Spec {
+        kind: Kind::Control,
+        op_class: OpClass::Control,
+        claim: Some((rtk_proto::StateChange::AuthorityChange, Generation(0))),
+        policy_generation: held.generation,
+        ..Spec::text()
+    };
+    let sent = message(&owner, space, 0, &change, b"sealed authority");
+    let second: SendAccepted = open_or_refusal(&client.call(&sent).await).unwrap();
     drop(client);
     broker.stop().await;
 

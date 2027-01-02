@@ -142,9 +142,13 @@ where
             .unwrap()
             .mentioned
     );
-    assert_eq!(
-        alice.endpoint.mention_results(message).await.unwrap(),
-        vec![(bob.principal, MentionResult::Valid)]
+    assert!(
+        alice
+            .endpoint
+            .mention_results(message)
+            .await
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         bob.endpoint
@@ -206,10 +210,13 @@ where
             .unwrap()
             .mentioned
     );
-    assert_eq!(
-        alice.endpoint.mention_results(group).await.unwrap(),
-        vec![(bob.principal, MentionResult::Valid)],
-        "a group mention reports on everybody but its sender"
+    assert!(
+        alice
+            .endpoint
+            .mention_results(group)
+            .await
+            .unwrap()
+            .is_empty()
     );
     let mut group_wake = text(
         space,
@@ -344,7 +351,32 @@ where
         .set_subscription(space, thread, false)
         .await
         .unwrap();
-    b.wait_accepted(id, WAIT).await.unwrap();
+    let left = b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor >= left
+    })
+    .await;
+    // Bob consented to being pulled in. A message to subscribers alone still
+    // gives him no flag, even though he can read the thread.
+    let (ordinary, _) = alice
+        .endpoint
+        .send_mentions(space, thread, "ask Bob".into(), vec![(bob.principal, 4, 7)])
+        .await
+        .unwrap();
+    a.wait_accepted(ordinary, WAIT).await.unwrap();
+    let ordinary = alice.endpoint.sent_ref(ordinary).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(ordinary).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .inbox_entry(ordinary)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
     let mut compose = rtk_sdk::Compose::new(
         space,
         thread,
@@ -412,6 +444,77 @@ where
         .allow_mention_pull(space, alice.principal, false)
         .await
         .unwrap();
+    // Refusing the sender's mentions turns only the references to Bob into plain
+    // text. Neither a role nor @all reports his refusal or even his membership.
+    use rtk_api::dto::MentionStateView::{MentionUnresolved, Valid};
+    use rtk_proto::{ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject};
+    let deny = ConsentRule::new(
+        ConsentSubject::Principal(alice.principal),
+        ConsentAction::Mention,
+        ConsentDecision::Deny,
+        None,
+        ConsentScope::Global,
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    bob.narrow_consent(
+        pki,
+        vec![deny],
+        &[
+            ConsentAction::Contact,
+            ConsentAction::Admission,
+            ConsentAction::Dispatch,
+            ConsentAction::Wake,
+        ],
+    )
+    .await;
+    let mut mixed = text(
+        space,
+        thread,
+        "ask @reviewers @all @author",
+        mention("reviewers", 0),
+    );
+    mixed.mentions.push(Mention {
+        target: MentionTarget::Role {
+            role: rtk_sdk::ALL_MEMBERS_ROLE.into(),
+            membership_epoch: 0,
+        },
+        start: 15,
+        end: 19,
+    });
+    mixed.mentions.push(Mention {
+        target: MentionTarget::Principal(alice.principal),
+        start: 20,
+        end: 27,
+    });
+    mixed.audience = rtk_proto::Audience::Principals([alice.principal, bob.principal].into());
+    let id = alice.endpoint.send(mixed).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let mixed = alice.endpoint.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(mixed).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .inbox_entry(mixed)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    let view = bob.endpoint.body(mixed).await.unwrap();
+    assert_eq!(
+        view.mentions.iter().map(|m| m.state).collect::<Vec<_>>(),
+        [MentionUnresolved, MentionUnresolved, Valid]
+    );
+    assert_eq!(
+        alice.endpoint.mention_results(mixed).await.unwrap(),
+        vec![(alice.principal, MentionResult::Valid)]
+    );
     a.close().await;
     b.close().await;
 }
@@ -538,6 +641,82 @@ async fn an_agents_controllers_let_a_mention_pull_it_in() {
     mentions("agent, after key change", false).await;
     a.close().await;
     b.close().await;
+}
+/// Group and role mentions are limited for each member and by when the space took them (§6.8, §15.2):
+/// one member's flood silences nobody else, and a member who was away finds what was said meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flood_of_role_mentions_silences_only_its_sender() {
+    let clock = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4811, PrincipalKind::Human).await;
+    let mut bob = Member::enroll(&pki, 4812, PrincipalKind::Human).await;
+    let carol = Member::enroll(&pki, 4813, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    introduce(&bob, &carol).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    let c = BrokerClient::start(carol.endpoint.clone(), broker.connector());
+    for client in [&a, &b, &c] {
+        client.connected(WAIT).await.unwrap();
+    }
+    let template = pki.template(SpaceTemplate::Team);
+    let space = alice.endpoint.create_space(template, SpaceKind::Group);
+    let space = space.await.unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    join(&pki, &alice, &a, &carol, space).await;
+    role(&alice, &a, &bob, space, 0, [bob.principal].into(), &[]).await;
+    eventually(&carol.endpoint, || async {
+        let held = carol.endpoint.role_record(space, "reviewers".into()).await;
+        held.is_ok()
+    })
+    .await;
+
+    b.close().await;
+    let window = rtk_types::DurationMs::from_secs(60);
+    let limits = rtk_sdk::WakeLimits {
+        per_sender: 1,
+        per_recipient: 64,
+        window,
+    };
+    bob.reopen_with_wake(&pki, limits).await;
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mentions = async |member: &Member, client: &BrokerClient| {
+        let mention = Mention {
+            target: MentionTarget::Role {
+                role: "reviewers".into(),
+                membership_epoch: 0,
+            },
+            start: 4,
+            end: 14,
+        };
+        let queued = text(space, thread, "ask @reviewers", mention);
+        let id = member.endpoint.send(queued).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        member.endpoint.sent_ref(id).await.unwrap()
+    };
+    let mut sent = vec![
+        (mentions(&alice, &a).await, true),
+        (mentions(&alice, &a).await, false),
+        (mentions(&carol, &c).await, true),
+    ];
+    clock.advance(window);
+    sent.push((mentions(&alice, &a).await, true));
+
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    for (message, mentioned) in sent {
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.inbox_entry(message).await.unwrap().is_some()
+        })
+        .await;
+        let entry = bob.endpoint.inbox_entry(message).await.unwrap().unwrap();
+        assert_eq!(entry.mentioned, mentioned, "{message:?}");
+    }
+    for client in [a, b, c] {
+        client.close().await;
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mention_roles_on_sqlite() {

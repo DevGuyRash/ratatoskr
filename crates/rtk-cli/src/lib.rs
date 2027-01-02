@@ -184,12 +184,15 @@ pub enum SurfaceError {
     #[error("this installation has no agent of that name: add one with `rtk up --agent NAME`")]
     NoAgent,
     #[error(
-        "this installation belongs to an organization somebody else runs, so it cannot add agents by itself: ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
+        "the organization, which somebody else runs, did not let this installation add an agent: repeat the command, or ask its operator for an invitation (`rtk enroll --issue-ticket`), then run `rtk up --agent NAME --ticket @INVITATION`"
     )]
     NotFounder,
     /// The daemon's words about directories that keep an agent from being reached or added.
     #[error("{0}")]
     AgentsOff(String),
+    /// The authority refused to give the parent a ticket for a named agent.
+    #[error("{1}")]
+    AgentRefused(Outcome, String),
     #[error(
         "the organization did not accept this invitation: it works once and lapses, so ask its operator for a new one"
     )]
@@ -203,7 +206,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::BackupPasskey(outcome, _) => outcome.clone(),
+            Self::BackupPasskey(outcome, _) | Self::AgentRefused(outcome, _) => outcome.clone(),
             Self::Malformed | Self::TwoAgents | Self::NoBackupKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {

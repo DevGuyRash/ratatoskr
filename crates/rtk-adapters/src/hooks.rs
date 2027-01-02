@@ -37,6 +37,14 @@ pub enum Harness {
 }
 
 impl Harness {
+    /// Who runs the models it uses, unless its user set it up otherwise.
+    pub fn provider(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Anthropic",
+            Self::Codex => "OpenAI",
+        }
+    }
+
     /// The directory the harness reads the user's settings from.
     pub fn directory(self, environment: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
         let (variable, name) = match self {

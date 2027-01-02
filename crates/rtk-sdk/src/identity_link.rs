@@ -81,6 +81,7 @@ pub(crate) fn complete_link(
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let mut set = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
     let rendered = crate::ceremony::render(proposal)?;
+    // A security key's touch was judged already, by `complete_own`, against this person's controllers.
     let approved = rtk_identity::validate_device_link(
         &rtk_identity::DeviceLinkRequest {
             approving_device: ctx.inner.device,

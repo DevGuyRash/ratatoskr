@@ -2,7 +2,7 @@
 //! Members exchange the proposal and signed votes outside the failed server. A vote
 //! never switches routes. The successor must first acknowledge the joint decision.
 
-mod fresh;
+pub(crate) mod fresh;
 pub(crate) mod late;
 mod lost;
 pub(crate) mod past;
@@ -35,7 +35,7 @@ pub(crate) const INSPECTED: &str = "succession-inspected";
 pub(crate) const VOTE: &str = "succession-vote";
 const OFFER: &str = "succession-review";
 const APPROVED: &str = "succession-approved";
-const MOVES: &str = "succession-moves";
+pub(crate) const MOVES: &str = "succession-moves";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Move {

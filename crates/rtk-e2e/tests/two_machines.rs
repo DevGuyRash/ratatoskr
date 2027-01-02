@@ -21,6 +21,10 @@ mod server_copies;
 #[path = "support/security_key.rs"]
 mod security_key;
 use first_device::Enrolling;
+#[cfg(target_os = "linux")]
+use rtk_env::{Clock, SystemClock};
+#[cfg(target_os = "linux")]
+use rtk_types::DurationMs;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -211,7 +215,10 @@ impl Machine {
     /// Expel `member` from the organization this machine runs, as its operator who read what that
     /// does.
     fn expel(&self, member: &str) -> Value {
-        let expel = ["enroll", "--expel", member];
+        self.expel_with(member, &[])
+    }
+    fn expel_with(&self, member: &str, options: &[&str]) -> Value {
+        let expel = [&["enroll", "--expel", member], options].concat();
         let asked = self.rtk(&expel);
         assert_eq!(asked["reply"]["outcome"], "ceremony-required", "{asked}");
         let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
@@ -229,6 +236,9 @@ impl Machine {
             confirmed["reply"]["outcome"], "durably-queued",
             "{confirmed}"
         );
+        if options.contains(&"--keep-principal") {
+            return confirmed;
+        }
         // Asked again, it finishes what might have been cut off.
         self.done(&expel)
     }
@@ -365,12 +375,15 @@ impl Server {
     }
     /// The same before anybody decided whom the agent hears.
     fn enroll_undecided_agent(&self) -> (Machine, Service, String) {
+        self.enroll_invited(&[])
+    }
+    fn enroll_invited(&self, kind: &[&str]) -> (Machine, Service, String) {
         let machine = self.join();
         let enrolled = machine.done(&[
             "--start-daemon",
             "enroll",
             "--ticket",
-            &self.invitation(&[]),
+            &self.invitation(kind),
         ]);
         assert!(enrolled["credential"].is_string(), "{enrolled}");
         let (service, principal) = machine.up();
@@ -458,6 +471,107 @@ fn enroll_command(machine: &Machine) -> Command {
     command
 }
 
+/// The key agent a person already has, with a new key of theirs. It ends with the test.
+#[cfg(target_os = "linux")]
+struct KeyAgent {
+    agent: std::process::Child,
+    socket: PathBuf,
+    selection: PathBuf,
+}
+#[cfg(target_os = "linux")]
+impl KeyAgent {
+    fn start(directory: &Path) -> Self {
+        let (socket, key) = (directory.join("agent"), directory.join("key"));
+        let agent = Command::new("ssh-agent")
+            .args(["-D", "-a"])
+            .arg(&socket)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let made = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        assert!(made.unwrap().success());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the key agent never listened");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let added = Command::new("ssh-add")
+            .arg("-q")
+            .arg(&key)
+            .env("SSH_AUTH_SOCK", &socket)
+            .status();
+        assert!(added.unwrap().success());
+        // The agent alone holds it now.
+        std::fs::remove_file(&key).unwrap();
+        let selection = directory.join("selection.json");
+        let public = json!({"agent": "ssh", "public_key": key.with_extension("pub")});
+        std::fs::write(&selection, public.to_string()).unwrap();
+        Self {
+            agent,
+            socket,
+            selection,
+        }
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for KeyAgent {
+    fn drop(&mut self) {
+        let _ = self.agent.kill();
+        let _ = self.agent.wait();
+    }
+}
+
+/// §3.9 and §4.11: a person binds a key they already have while they enroll, and the binding lasts no
+/// longer than their deployment allows, though no daemon ran on this computer before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_key_bound_at_enrollment_ends_with_the_deployments_bound() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let machine = server.join();
+    std::fs::write(
+        machine.state.join("daemon.toml"),
+        "[bounds]\nexternal-key-role-binding-lifetime = \"240h\"\n",
+    )
+    .unwrap();
+    std::fs::write(machine.invitation(), server.invitation(&["--human"])).unwrap();
+    let keys = KeyAgent::start(machine.disk.path());
+    let page = page_lock();
+    let mut command = enroll_command(&machine);
+    command
+        .arg("--attest")
+        .arg(&keys.selection)
+        .env("SSH_AUTH_SOCK", &keys.socket);
+    let mut client = Enrolling::start(command);
+    client.confirm();
+    drop(page);
+
+    let (_, shown) = client.line_with(r#"{"code":"#);
+    let shown: Value = serde_json::from_str(&format!(r#"{{"code":{shown}"#)).unwrap();
+    let rendered = shown["rendered"].as_str().unwrap();
+    let (_, dates) = rendered.split_once(", from ").unwrap();
+    let (_, rest) = dates.split_once(" until ").unwrap();
+    let (until, _) = rest.split_once(". ").unwrap();
+    // Dates in this form sort as text.
+    let latest = SystemClock.now().saturating_add(DurationMs::from_days(10));
+    let earliest = latest.checked_sub(DurationMs::from_mins(10)).unwrap();
+    assert!(
+        *until > *earliest.rfc3339() && *until <= *latest.rfc3339(),
+        "{rendered}"
+    );
+    let code = shown["code"].as_str().unwrap();
+    writeln!(client.client.stdin.as_mut().unwrap(), "CONFIRM {code}").unwrap();
+    let (_, code) = client.line_with("To confirm, type CONFIRM ");
+    writeln!(client.client.stdin.as_mut().unwrap(), "CONFIRM {code}").unwrap();
+    let (said, _) = client.line_with("Identity attestation submitted");
+    assert!(!said.contains("Recovery code"), "{said}");
+    client.finish();
+    running.stop();
+}
+
 /// How long an introduction takes at most. An entry of the log counts once its witnesses signed it,
 /// which they do once a minute, and one that came in meanwhile makes everybody wait another round.
 const INTRODUCED: Duration = Duration::from_secs(200);
@@ -517,7 +631,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         ],
     );
     let running = server.run();
-    let (ada, ada_daemon, _) = server.enroll_agent();
+    let (ada, ada_daemon, ada_id) = server.enroll_invited(&["--may-add-agents"]);
+    ada.review_consent(&[]);
     let (bob, bob_daemon, bob_id) = server.enroll_agent();
 
     let space = open_direct(&ada, &bob_id);
@@ -567,11 +682,36 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     });
     assert!(answered, "what a running server took is not called saved");
 
-    // Ada's machine cannot certify a further agent, so it says whom to ask and makes nothing.
-    let refused = ada.rtk(&["--agent", "carol", "up"]);
-    assert_eq!(refused["reply"]["outcome"], "not-admitted", "{refused}");
-    let made = std::fs::read_dir(ada.state.join("agents")).unwrap().count();
-    assert_eq!(made, 0);
+    // Ada's machine can't certify a further agent. It asks the organization as the agent's parent
+    // (§4.2), and what it got for that doesn't stay on the disk. Bob's agent wasn't allowed to.
+    let refused = bob.rtk(&["--agent", "erin", "up"]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    assert!(
+        refused.to_string().contains("--may-add-agents"),
+        "{refused}"
+    );
+    let erin = ada.done(&["--agent", "erin", "up"]);
+    let made: Vec<_> = std::fs::read_dir(ada.state.join("agents"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert!(!made[0].join("unfinished").exists());
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert!(
+        roster["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["principal"] == erin["principal"] && row["agent_of"] == ada_id),
+        "{roster}"
+    );
+    // A person or a service comes in by the operator's word alone.
+    let refused = ada.rtk(&["enroll", "--issue-ticket", "--human"]);
+    assert_eq!(
+        refused["reply"]["outcome"], "target-unavailable",
+        "{refused}"
+    );
     let invitation = ada.disk.path().join("invitation");
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
@@ -1256,6 +1396,41 @@ fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let refused = server.machine.rtk(&["enroll", "--expel", &myself]);
     assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     petra_daemon.stop();
+    ada_daemon.stop();
+    running.stop();
+}
+
+/// §4.2 and §4.7: what a member brought in goes with it in one step, or after it.
+#[test]
+fn an_expelled_members_agents_end_together() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (ada, ada_daemon, ada_id) = server.enroll_invited(&["--may-add-agents"]);
+    let added = |name: &str| {
+        let agent = ada.done(&["--agent", name, "up"]);
+        agent["principal"].as_str().unwrap().to_owned()
+    };
+    let (erin, frank) = (added("erin"), added("frank"));
+    let listed = || server.machine.done(&["org-root", "members"]).to_string();
+    let expelled = server.machine.expel(&ada_id);
+    let note = expelled["note"].as_str().unwrap();
+    assert!(note.contains(&erin) && note.contains(&frank), "{note}");
+    let roster = listed();
+    assert!(
+        roster.contains(&erin) && !roster.contains(&format!("\"principal\":\"{ada_id}\"")),
+        "{roster}"
+    );
+    // Whoever is expelled brings in nobody any more.
+    let refused = ada.rtk(&["--agent", "gina", "up"]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+
+    let both = ["--with-agents", "--keep-principal"];
+    server.machine.expel_with(&ada_id, &both);
+    let roster = listed();
+    assert!(
+        !roster.contains(&erin) && !roster.contains(&frank),
+        "{roster}"
+    );
     ada_daemon.stop();
     running.stop();
 }
@@ -3084,6 +3259,41 @@ fn members_and_witnesses_follow_a_server_key_change() {
             String::from_utf8_lossy(&result.stderr)
         );
     };
+    // A public connection can have much larger witness routes than the operator's.
+    // Leave room for the old pins but not the signed change. The stopped server
+    // must still have its old keys, so a normal rotation succeeds after trimming.
+    let public = server.directory.join("connection.toml");
+    let mut full = rtkd_core::connection::read(&public).unwrap();
+    let saved = full.to_toml().unwrap();
+    let (mut low, mut high) = (0, rtk_sdk::provision::MAX_CONNECTION);
+    let mut text = saved.clone();
+    while low + 1 < high {
+        let size = low + (high - low) / 2;
+        for route in full.witness_routes.values_mut() {
+            route.ca.resize(size, 0);
+        }
+        // Use the reader's limit independently of the writer under test.
+        match full.to_toml() {
+            Ok(candidate) if candidate.len() <= rtk_sdk::provision::MAX_CONNECTION => {
+                text = candidate;
+                low = size;
+            }
+            _ => high = size,
+        }
+    }
+    assert!(rtk_sdk::provision::MAX_CONNECTION - text.len() < 32);
+    std::fs::write(&public, &text).unwrap();
+    rtkd_core::connection::read(&public).unwrap();
+    let blocked = server
+        .machine
+        .command(rtkd())
+        .args(["server", "rotate-keys", "--dir"])
+        .arg(&server.directory)
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), text);
+    std::fs::write(&public, saved).unwrap();
     rotate(false);
     let change = server.directory.join("server-keys.rce");
     let bytes = std::fs::read(&change).unwrap();
@@ -3196,7 +3406,11 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before two changes");
     hears(&bob, "before two changes");
-    for daemon in [first, second, service] {
+    second.stop();
+    // The receiver will first meet this old-key annotation under the new pin.
+    say(&ada, &space, "accepted while away");
+    hears(&ada, "accepted while away");
+    for daemon in [first, service] {
         daemon.stop();
     }
     for _ in 0..2 {
@@ -3216,6 +3430,7 @@ fn members_who_were_away_through_two_key_changes_follow_by_connecting() {
     let running = server.run();
     let (first, _) = ada.up();
     let (second, _) = bob.up();
+    hears(&bob, "accepted while away");
     say(&ada, &space, "after two changes");
     hears(&bob, "after two changes");
     hears(&bob, "before two changes");

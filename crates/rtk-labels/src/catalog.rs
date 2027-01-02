@@ -107,13 +107,18 @@ pub const SEQUENCER_ASSURANCE: &str = "Sequencer equivocation (verified). A sequ
 /// §7.4: what renewed and deleted keys protect, and what they do not.
 pub const KEY_RENEWAL: &str = "Every device renews its keys here about once a week. That shuts out somebody who copied its keys and has lost access to it, and nobody who is still in it. An old message can't be opened with a device taken later once every device that received it has deleted its key. Secrets handed over here stay openable until they are revoked or their custodian's key changes.";
 
+pub(crate) const FILE_VISIBILITY: [&str; 2] = [
+    "Brokers and couriers see file presence. Only the designated sequencer sees the ordered references, reuse and each deadline on submission, even on submissions it opens and refuses. It can link files to senders, threads, audiences and other uses without a download. A successor, operators with replica access and anyone with readable backups can learn the associations.",
+    "Storage and transfer operators see ciphertext references, sizes, chunk counts, timing and any space, device, card purpose or deadline on their path. This includes proxies that terminate a transfer. Timing and size can suggest associations. A download does not establish a read.",
+];
+
 pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The space ID.",
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",
     "Recipients and timestamps, the thread ID, each message's audience and wake targets. Audience expansions and subscription changes are visible as such.",
     "Sizes, padded to the space's size buckets.",
-    "Brokers and couriers see file presence. The designated sequencer sees the ordered references, reuse and each deadline, even on submissions it opens and refuses. A successor and anyone with readable backups can learn the associations.",
-    "Storage and transfer operators see ciphertext references, sizes, chunk counts, timing and any space, device, card purpose or deadline on their path. Timing and size can suggest associations. A download does not establish a read.",
+    FILE_VISIBILITY[0],
+    FILE_VISIBILITY[1],
     "The message kind and operation class, including that a message carries a sealed secret (kind: secret) or a register write (kind: state), including the reservation writes of a sequenced secret budget (§7.11).",
     "Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.",
     "The requested wake level and the level the broker granted.",
@@ -129,10 +134,11 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables visible mode, speaking activity and video stream sizes and times (§6.14).",
     "Any consent rule a principal chose to have the broker enforce (§12.9).",
     "Connection IP addresses and session timing, except for unauthenticated reads made through an oblivious relay (§5).",
+    "Push providers (APNs, FCM), where a device uses one: which broker sent a ping to that device, and when. A ping carries nothing else (§11.4).",
 ];
 
 pub const HOST_INVISIBLE: &[&str] = &[
-    "Message bodies, operation arguments, attachment contents and filenames, thread titles, reply references, and mentions.",
+    "Message bodies, operation arguments, attachment contents, keys, names and media types, thread titles, reply references, and mentions.",
     "Sealed locator targets, register names and values, secret values, secret use policies and secret use budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
     "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes.",

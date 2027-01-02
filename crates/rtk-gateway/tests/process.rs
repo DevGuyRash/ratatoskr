@@ -623,6 +623,14 @@ async fn scenario(mut env: Env) {
         .signing_key(rtk_sdk::DEVICE_KEY)
         .unwrap()
         .unwrap();
+    // No role holds the right to make web links until it is given (§13.8).
+    let web = [rtk_policy::Right::new("link:create:L3").unwrap()];
+    let given = member
+        .endpoint
+        .extend_authority(&client, space, member.principal, web.into())
+        .await
+        .unwrap();
+    client.wait_accepted(given, WAIT).await.unwrap();
     let mut created_links = Vec::new();
     for (n, mode) in [
         (88, rtk_links::RetrievalMode::Repeatable),

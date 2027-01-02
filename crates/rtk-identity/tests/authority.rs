@@ -42,6 +42,8 @@ fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
     )
     .unwrap();
     let credential = PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
         recovery_receipts: Vec::new(),
         external_roles: Vec::new(),
         enrollment_passkey: None,

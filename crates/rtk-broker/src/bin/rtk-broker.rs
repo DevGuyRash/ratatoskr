@@ -9,6 +9,7 @@
 //! rtk-broker --export-mirror <owner> <new-file> <config.toml>
 //! rtk-broker --export-journal-key <state-dir> <new-file>
 //! rtk-broker --move-journals <new-config.toml> <config.toml>
+//! rtk-broker --version
 //! ```
 //!
 //! `--restore` marks a start after loading the primary store from a backup (§19): the broker
@@ -32,7 +33,8 @@ fn usage() -> ExitCode {
          rtk-broker --mirror-status <owner> <config.toml>\n       \
          rtk-broker --export-mirror <owner> <new-file> <config.toml>\n       \
          rtk-broker --export-journal-key <state-dir> <new-file>\n       \
-         rtk-broker --move-journals <new-config.toml> <config.toml>"
+         rtk-broker --move-journals <new-config.toml> <config.toml>\n       \
+         rtk-broker --version"
     );
     ExitCode::from(2)
 }
@@ -61,6 +63,16 @@ fn serve() -> ExitCode {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|arg| arg == "--export-journal-key").is_some() {
         return export_journal_key(args);
+    }
+    if args.next_if(|arg| arg == "--version").is_some() {
+        if args.next().is_some() {
+            return usage();
+        }
+        println!(
+            "{}",
+            rtk_env::build_description("rtk-broker", env!("CARGO_PKG_VERSION"))
+        );
+        return ExitCode::SUCCESS;
     }
     let action = args.next_if(|arg| {
         matches!(

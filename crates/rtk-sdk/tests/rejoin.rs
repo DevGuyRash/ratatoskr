@@ -12,6 +12,33 @@ use rtk_proto::{DispatchPayload, HeaderBurnClass, Payload, PrincipalKind, TextPa
 use rtk_sdk::{BrokerClient, Compose, InboxState, SdkError, SpaceKind, SpaceState, StartupState};
 use rtk_types::{BurnClass, BurnTrigger, DurationMs, HasOutcome, Outcome};
 
+/// §4.6 step 2: before anything is spent, the custodian hears of the restoration from the endpoint
+/// that found it, and from no other.
+#[cfg(feature = "secret-driver")]
+async fn tells_its_custodian(restored: &rtk_sdk::Endpoint, other: &rtk_sdk::Endpoint) {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<rtk_types::Timestamp>>);
+    impl rtk_sdk::secret_driver::Gate for Heard {
+        async fn ask(&self, call: GateCall) -> rtk_sdk::Result<GateAnswer> {
+            let GateCall::EndpointRestored { at } = call else {
+                panic!("only the restoration is told");
+            };
+            self.0.lock().unwrap().push(at);
+            Ok(GateAnswer::Done)
+        }
+    }
+    let gate = Heard::default();
+    rtk_sdk::secret_driver::tell_of_restore(other, &gate)
+        .await
+        .unwrap();
+    rtk_sdk::secret_driver::tell_of_restore(restored, &gate)
+        .await
+        .unwrap();
+    let found = restored.rejoin_state().await.unwrap().detected_at.unwrap();
+    assert_eq!(*gate.0.lock().unwrap(), [found]);
+}
+
 /// PRD §4.6: a queued normal write must not mix an old local generation with a new
 /// hardware counter during startup comparison. The one-worker pool fixes the ordering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -560,6 +587,8 @@ async fn restored_rejoin_case<P, J>(
     assert_eq!(info.state, SpaceState::Rejoining);
     assert!(info.devices.is_empty(), "no restored MLS state is used");
     assert!(bob.endpoint.resync_pending().await.unwrap());
+    #[cfg(feature = "secret-driver")]
+    tells_its_custodian(&bob.endpoint, &alice.endpoint).await;
     // Nothing is sealed under the discarded ratchet.
     assert!(
         bob.endpoint

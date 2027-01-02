@@ -1552,6 +1552,16 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
             alice.endpoint.erasure(targets[1]).await.unwrap(),
             Erasure::Held
         );
+    } else {
+        // A new explicit burn still needs an active authorized requester.
+        // Its target's authenticated header survives the sending device.
+        let feeds = pki.global_burn(&broker, &alice, targets[1], 3).await;
+        alice.endpoint.apply_feeds(feeds).await.unwrap();
+        assert_ne!(
+            alice.endpoint.erasure(targets[1]).await.unwrap(),
+            Erasure::Held
+        );
+        assert!(alice.endpoint.body(targets[1]).await.is_err());
     }
     a.close().await;
     b.close().await;

@@ -590,7 +590,7 @@ pub(crate) mod enabled {
         }
         let me = runtime.principal();
         let endpoint = runtime.endpoint();
-        let store = store(context)?;
+        let store = store(context)?.for_endpoint(endpoint);
         let now = rtk_env::SystemClock.now();
         let identity = endpoint.identity().await.map_err(domain)?;
         let unaware = endpoint
@@ -1456,7 +1456,7 @@ pub(crate) mod enabled {
         let confirmed = match principal::confirm_operation(
             endpoint,
             &client,
-            &store(context)?,
+            &store(context)?.for_endpoint(endpoint),
             view.space,
             view.principal,
             proposal.id,

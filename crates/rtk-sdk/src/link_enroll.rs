@@ -291,7 +291,7 @@ impl Waiting {
                     .ok_or(Outcome::NotAdmitted)?
                     .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let context = self.redemption.statement.context(&self.declaration);
-                approval.verify(&devices, &context, ctx.now)
+                approval.verify(ctx, &devices, &context, ctx.now)
             })
             .transpose()
     }
@@ -1129,6 +1129,9 @@ impl BrokerClient {
                 }
                 asked.taken = true;
                 let judged_at = asked.at;
+                if let Some(status) = asked.status.clone() {
+                    crate::probation::began(ctx, status, true)?;
+                }
                 ctx.tx.put(WAITING, link.as_bytes(), &held)?;
                 if !taken {
                     ctx.tx.delete(PROBLEM, link.as_bytes())?;

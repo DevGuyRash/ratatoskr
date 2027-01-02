@@ -326,7 +326,7 @@ async fn preflight_endpoint(
     else {
         return replay();
     };
-    let mut result = evaluated_preflight(&evaluated.report)?;
+    let mut result = evaluated_preflight(&evaluated.report, &evaluated.quiet)?;
     if draft.has_attachments {
         result.unknown.push("attachment transfer".into());
     }
@@ -423,6 +423,11 @@ async fn explain(
             let posts = mirror_history(endpoint, &view).await?;
             #[cfg(not(feature = "notify"))]
             let posts: Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)> = Vec::new();
+            // Counted where the bridge runs, and unknown everywhere else.
+            #[cfg(feature = "notify")]
+            let duplicates = possible_duplicates(context, *id).await?;
+            #[cfg(not(feature = "notify"))]
+            let duplicates: Option<u64> = None;
             let assurance = super::bridge::assurance(
                 endpoint,
                 view.space,
@@ -437,6 +442,7 @@ async fn explain(
                 "posts": posts.iter().map(|(message, at, placeholder)| serde_json::json!({
                     "message": message, "reported_at": at, "placeholder": placeholder,
                 })).collect::<Vec<_>>(),
+                "possible_duplicates": duplicates,
                 "bridge": view,
                 "plaintext_recipient": format!(
                     "{} (operated by {}): {}",
@@ -1125,6 +1131,25 @@ pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
         at,
         outcome: None,
     }
+}
+
+#[cfg(feature = "notify")]
+async fn possible_duplicates(
+    context: &DispatchContext,
+    id: rtk_types::RegistrationId,
+) -> Result<Option<u64>> {
+    if !context.state_dir.join("bridge-role/bridge.db").is_file() {
+        return Ok(None);
+    }
+    let store = crate::bridge_role::store(context)?;
+    if !store.attachments().await.map_err(domain)?.contains(&id) {
+        return Ok(None);
+    }
+    store
+        .possible_duplicates(id)
+        .await
+        .map(Some)
+        .map_err(domain)
 }
 
 /// Only the attached principal can attest to a post. Keep the newest 128 reports.
@@ -2422,6 +2447,7 @@ fn unavailable_guarantees(
 
 fn evaluated_preflight(
     report: &rtk_explain::preflight::PreflightReport,
+    quiet: &std::collections::BTreeSet<rtk_types::PrincipalId>,
 ) -> Result<rtk_api::dto::PreflightResult> {
     use rtk_explain::preflight::Decision;
     let outcome = match &report.decision {
@@ -2495,7 +2521,23 @@ fn evaluated_preflight(
         unknown.extend([
             "live broker wake budgets".into(),
             "recipient local wake ceilings".into(),
+            "quiet hours that recipients do not show".into(),
         ]);
+    }
+    let mut recipients = recipient_predictions(report);
+    for recipient in &mut recipients {
+        if quiet.contains(&recipient.principal)
+            && recipient
+                .wake
+                .is_some_and(|level| level > rtk_types::WakeLevel::None)
+        {
+            recipient.wake = None;
+            recipient.flagged = rtk_api::dto::Prediction::Unknown;
+            unknown.push(format!(
+                "wake of {}, who shows quiet hours now",
+                recipient.principal
+            ));
+        }
     }
     for recipient in &report.recipients {
         if matches!(recipient.decision, Decision::Unknown(_)) {
@@ -2547,7 +2589,7 @@ fn evaluated_preflight(
             .chain(&report.destinations.notify)
             .map(|destination| destination.destination.clone())
             .collect(),
-        recipients: recipient_predictions(report),
+        recipients,
         burn_conflicts: report.burn_conflicts.clone(),
         registration: None,
         secrets: vec![],
@@ -2720,7 +2762,7 @@ async fn preflight_other(
             let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let gateway = super::link::gateway_of(link)?;
             if link.shortener.is_some() {
-                super::link::shortener_of(link, &context.current_classes().await)?;
+                super::link::shortener_of(link, context).await?;
             }
             let (mut request, withheld) = endpoint
                 .preview_link(
@@ -3269,7 +3311,7 @@ async fn preflight_other(
     }
     .map_err(domain)?;
     let report = evaluated.report;
-    let mut result = evaluated_preflight(&report)?;
+    let mut result = evaluated_preflight(&report, &evaluated.quiet)?;
     if result.cached_only
         && let PreflightAction::Notify(notify) = &input.action
     {

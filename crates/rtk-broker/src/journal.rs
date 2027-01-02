@@ -2223,6 +2223,7 @@ fn journal_error(error: StoreError) -> BrokerError {
         StoreError::Invalid(_)
         | StoreError::Newer(_)
         | StoreError::Forged(_)
+        | StoreError::Medium { sent: false, .. }
         | StoreError::Backend(_) => BrokerError::refused(Outcome::JournalUnavailable),
         other => BrokerError::from(other),
     }
@@ -2405,6 +2406,9 @@ pub(crate) struct SpaceState {
     /// The latest message whose header says `op_class: control` ([`ControlEntry`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) controls: Option<rtk_types::Seq>,
+    /// An executor spending approvals must have checked through this withdrawal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) approval_revocation: Option<rtk_types::Seq>,
     /// The time of the latest item. Members judge an item by its time, so times never go back
     /// ([`Self::stamp`]).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2426,6 +2430,22 @@ pub(crate) struct SpaceState {
 }
 
 impl SpaceState {
+    pub(crate) fn check_approvals_through(
+        &self,
+        through: Option<rtk_types::Seq>,
+    ) -> rtk_store::StoreResult<()> {
+        if through < self.approval_revocation || through.is_some_and(|seq| seq >= self.next_seq) {
+            note!(
+                Refused,
+                Step::Policy,
+                "approval check must cover sequenced withdrawals",
+                outcome = Outcome::PolicyInputStale
+            );
+            return Err(StoreError::Refused(Outcome::PolicyInputStale));
+        }
+        Ok(())
+    }
+
     /// Nothing known accounts for `next_seq`. Without `slots` the journals were not asked yet.
     fn missing(&mut self, slots: Option<&ReplaySlots>) -> rtk_store::StoreResult<()> {
         if slots.is_none() {
@@ -2477,6 +2497,8 @@ impl<'de> Deserialize<'de> for SpaceState {
             #[serde(default)]
             controls: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
             #[serde(default)]
+            approval_revocation: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
+            #[serde(default)]
             last_at: crate::wire::compat::Newer<Option<Timestamp>>,
             #[serde(default)]
             wake_seq: crate::wire::compat::Newer<Option<rtk_types::Seq>>,
@@ -2499,6 +2521,7 @@ impl<'de> Deserialize<'de> for SpaceState {
             noticed_through: fields.noticed_through,
             changes: fields.changes.0,
             controls: fields.controls.0,
+            approval_revocation: fields.approval_revocation.0,
             last_at: fields.last_at.0,
             wake_seq: fields.wake_seq.0,
             retention_revision: fields.retention_revision.0,
@@ -2570,6 +2593,7 @@ impl Default for SpaceState {
             noticed_through: 0,
             changes: None,
             controls: None,
+            approval_revocation: None,
             last_at: None,
             wake_seq: None,
             retention_revision: None,

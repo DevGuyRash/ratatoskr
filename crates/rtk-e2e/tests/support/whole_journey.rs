@@ -1,18 +1,24 @@
 //! PRD §21.3. Two installed executors, one sequencer, two witnesses and independent HTTP
 //! observations. The extension exercises keyed HTTP, not custody (see the coverage table).
 use super::*;
-use common::{Backend, Binding, Client, Env, Stores};
-use rtk_broker::wire::{AuthorityAck, RevokeSubmit};
+use common::{Backend, Env, Stores};
 use rtk_env::Clock;
-use rtk_proto::{RevocationId, RevocationTarget, Scope};
+use rtk_proto::Scope;
 use rtk_testkit::{ExternalFake, ExternalMode, ExternalRequest};
 use std::{net::SocketAddr, path::Path, time::Duration};
 use support::Process;
 
 #[path = "join.rs"]
 mod join;
+#[path = "revocation.rs"]
+mod revocation;
+#[expect(
+    dead_code,
+    reason = "only canonical uses the second broker and its object endpoint"
+)]
 #[path = "journey_storage.rs"]
 mod storage;
+use revocation::{denied, revoke};
 
 const ARGUMENT: &str = "choose-the-blue-crate";
 const MESSAGE: &str = "warehouse dispatch";
@@ -566,6 +572,110 @@ async fn journey(backend: Backend, pb: u8, loss: Loss) {
         before.detail.unwrap()["request"]["possible_duplicates"],
         counts.duplicates
     );
+    if pb == 1 {
+        let attempts = explain(&b, ExplainTarget::Request(request)).await.attempts;
+        let [attempt] = attempts.as_slice() else {
+            panic!("B's one attempt: {attempts:?}")
+        };
+        let record = attempt.record.decode().unwrap();
+        drop(b.daemon.process.take());
+        arguments_stay_unknown(&b, record, &journals.evidence(space)).await;
+    }
+}
+
+/// PRD §10.3, §21.3. The operator holds the journal, knows the operation and its destination and has
+/// a short list of what the argument can be. Without the key that only the members hold, no entry
+/// of the list fits the commitment better than another. With the key the same check finds it.
+async fn arguments_stay_unknown(
+    b: &Endpoint,
+    record: rtk_proto::AttemptRecord,
+    journal: &storage::Evidence,
+) {
+    let state = b.daemon.state.path();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(state)
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let cell_key = endpoint.device_key();
+    let asked = rtk_proto::UseRequest {
+        handle: rtk_types::SecretHandleId::from_bytes([0; 16]),
+        use_name: String::new(),
+        parameters: Vec::new(),
+        space: b.space,
+        request_id: record.request_id,
+        effect: rtk_proto::UseEffect::Journaled {
+            class: rtk_proto::ExternalClass::E3,
+            attempt_id: record.attempt_id,
+            ext_key: rtk_proto::ExtKey([0; 32]),
+            claim_generation: None,
+        },
+        clause: String::new(),
+        nonce: [0; 32],
+        cell_key,
+        attestation: Vec::new(),
+        on_behalf_of: None,
+    };
+    let sequencer = endpoint.sequencer_key(b.space).await.unwrap();
+    let mut proof = endpoint.attempt_proof(&asked).await.unwrap().unwrap();
+    let guesses = ["choose-the-pink-crate", "choose-the-grey-crate", ARGUMENT].map(|guess| {
+        let at = proof.opening.args.windows(ARGUMENT.len());
+        let at = at.into_iter().position(|part| part == ARGUMENT.as_bytes());
+        let mut args = proof.opening.args.clone();
+        let at = at.expect("the argument as the request carries it");
+        args[at..at + guess.len()].copy_from_slice(guess.as_bytes());
+        args
+    });
+    // Who holds the key tells the one that was meant from the others.
+    let fits = guesses.each_ref().map(|args| {
+        proof.opening.args.clone_from(args);
+        proof.verify(&sequencer, &cell_key).is_ok()
+    });
+    assert_eq!(fits, [false, false, true]);
+
+    // Whatever stands in the journal, in any position, is tried as the key, and so is what
+    // everybody knows.
+    let target = rtk_proto::custody::bound_target(&proof.opening.target, None).into_owned();
+    let mut keys: std::collections::BTreeSet<[u8; 32]> = [
+        [0; 32],
+        rtk_crypto::sha256(b.space.as_bytes()),
+        rtk_crypto::sha256(record.request_id.as_bytes()),
+        rtk_crypto::sha256(record.attempt_id.as_bytes()),
+    ]
+    .into();
+    for object in journal.objects() {
+        assert!(
+            !object
+                .windows(ARGUMENT.len())
+                .any(|part| part == ARGUMENT.as_bytes())
+        );
+        keys.extend(
+            object
+                .windows(32)
+                .map(|part| <[u8; 32]>::try_from(part).unwrap()),
+        );
+    }
+    assert!(keys.len() > 1000, "the journal was read");
+    for args in &guesses {
+        let plain = (
+            proof.opening.op.as_str(),
+            args.as_slice(),
+            target.as_str(),
+            &record.effect_id.as_bytes()[..],
+        );
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&plain).unwrap());
+        assert_ne!(digest, record.args_commitment.0, "no key at all");
+        for key in &keys {
+            let tried = rtk_crypto::args_commitment(
+                &rtk_crypto::EffectKey::from_bytes(*key),
+                &proof.opening.op,
+                args.as_slice(),
+                target.as_str(),
+                &record.effect_id,
+            )
+            .unwrap();
+            assert_ne!(tried, record.args_commitment.0, "the journal holds the key");
+        }
+    }
 }
 
 fn operations(
@@ -988,70 +1098,6 @@ async fn settle_gap(
     gap.attempt
 }
 
-async fn denied(env: &Env, address: SocketAddr, phone: &common::Identity) {
-    assert_eq!(
-        Client::establish(address, &env.ca, phone, Binding::Exporter)
-            .await
-            .err(),
-        Some(Outcome::PolicyDenied),
-        "revoked device regained access"
-    );
-}
-
-async fn revoke(env: &Env, address: SocketAddr) -> common::Identity {
-    let owner = env.org.identity();
-    let phone = env.org.device_of(owner.principal);
-    let revoke = RevokeSubmit {
-        id: RevocationId::from_bytes(common::random16()),
-        target: RevocationTarget::Device {
-            principal: owner.principal,
-            device: phone.device,
-        },
-        compromised_since: None,
-        requested_at: common::now(),
-    };
-    for point in ["journal.before_append", "journal.after_append"] {
-        let mut broker = storage::restart(
-            env,
-            address,
-            Some(&format!("{point}=crash")),
-            false,
-            "Serving",
-        )
-        .await;
-        // The second establishment proves the first crash did not apply an uncommitted removal.
-        Client::connect(address, &env.ca, &phone)
-            .await
-            .close()
-            .await;
-        let mut client = Client::connect(address, &env.ca, &owner).await;
-        assert!(
-            client.try_call(&revoke).await.is_none(),
-            "acknowledged at {point}"
-        );
-        assert!(!broker.wait().await.success());
-        let scope =
-            common::SqlParam::Bytes(rtk_codec::to_vec(&Scope::Principal(owner.principal)).unwrap());
-        let applied=env.query_count(common::Db::Primary,
-            "SELECT count(*) FROM journal_progress WHERE kind = 'authority' AND scope = $1 AND position > 0",
-            &[scope]).await;
-        assert_eq!(applied, 0, "premature application at {point}");
-        assert!(
-            String::from_utf8_lossy(&broker.stderr())
-                .contains(&format!("rtk failpoint {point}: crash"))
-        );
-    }
-    let broker = storage::restart(env, address, None, false, "Serving").await;
-    denied(env, address, &phone).await;
-    let mut client = Client::connect(address, &env.ca, &owner).await;
-    let ack: AuthorityAck = common::open_or_refusal(&client.call(&revoke).await).unwrap();
-    assert!(ack.deduplicated);
-    assert_eq!(ack.position, 1);
-    client.close().await;
-    drop(broker);
-    phone
-}
-
 // Each device counts the generations of its own installation. Equal counts are the control.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn continuation_generations_equal() {
@@ -1365,7 +1411,7 @@ async fn an_extension_swap_preserves_a_live_two_way_call() {
             .call::<ops::CallStart>(&CallStartRequest {
                 space,
                 thread,
-                hidden_speaking: true,
+                hidden_speaking: Some(true),
                 wake: Default::default(),
                 wake_targets: vec![],
             })

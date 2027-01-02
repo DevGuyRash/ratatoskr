@@ -103,7 +103,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -119,7 +119,7 @@ impl SpaceTemplate {
                 history_none: true,
                 expansion_hold: true,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -151,7 +151,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -167,7 +167,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -183,7 +183,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: false,
@@ -199,7 +199,7 @@ impl SpaceTemplate {
                 history_none: false,
                 expansion_hold: false,
                 agents_only: false,
-                anycast: false,
+                anycast: true,
                 approvals_on_e3: false,
                 min_s2_enforcement: None,
                 publishers_only: true,
@@ -275,6 +275,8 @@ pub struct TemplatePolicy {
     pub history_none: bool,
     pub expansion_hold: bool,
     pub agents_only: bool,
+    /// A message to a role wakes one claimant. Every space does this (§11.5), so it is shown and
+    /// not chosen.
     pub anycast: bool,
     pub approvals_on_e3: bool,
     pub min_s2_enforcement: Option<EnforcementClass>,
@@ -284,6 +286,8 @@ pub struct TemplatePolicy {
     pub min_label: ConfidentialityLabel,
     pub floor: TemplateFloor,
     /// Optional policy details shown by previews for specialized templates.
+    /// `1` when a request to somebody else needs a budget claim. It is no amount: amounts are in
+    /// the ledgers the claims name (§14.3), and another number is refused.
     #[serde(default)]
     pub swarm_budget: Option<u32>,
     #[serde(default)]
@@ -314,6 +318,15 @@ fn default_leave_window(value: &u16) -> bool {
 }
 
 impl TemplatePolicy {
+    /// Bounds on the operations named by the checkpoint rule, for both the
+    /// publisher's document and a member's edited policy.
+    pub fn valid_checkpoint_names(&self) -> bool {
+        self.checkpoint_before.len() <= 256
+            && self.checkpoint_before.iter().all(|name| {
+                !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_whitespace)
+            })
+    }
+
     /// A space commits departures within one minute to one day.
     pub fn leave_window(&self) -> Result<rtk_types::DurationMs, PolicyError> {
         if !(1..=1440).contains(&self.leave_window_minutes) {
@@ -324,6 +337,16 @@ impl TemplatePolicy {
         )))
     }
 
+    /// Nobody but its members can read a sealed space, so none has a feed (PC-71, §17.5).
+    pub fn check_feed(&self) -> Result<(), PolicyError> {
+        if self.confidentiality == Confidentiality::Sealed && self.forum_feeds {
+            return Err(PolicyError::ProhibitedCombination(
+                "PC-71".parse().map_err(|_| PolicyError::InvalidTemplate)?,
+            ));
+        }
+        Ok(())
+    }
+
     /// Set where the space stands on the two axes of §6.2, with everything that follows from it, so
     /// that a policy shown before creation says what the space will do: the broker searches and
     /// moderates what it can read, and it feeds and ranks a transparent space that is Listed
@@ -331,6 +354,7 @@ impl TemplatePolicy {
     pub fn set_axes(&mut self, confidentiality: Confidentiality, discoverability: Discoverability) {
         self.confidentiality = confidentiality;
         self.discoverability = discoverability;
+        self.anycast = true;
         let readable = confidentiality == Confidentiality::Transparent;
         let public = readable && discoverability == Discoverability::Listed;
         self.forum_search = readable;
@@ -381,7 +405,7 @@ impl Default for TemplatePolicy {
             history_none: false,
             expansion_hold: false,
             agents_only: false,
-            anycast: false,
+            anycast: true,
             approvals_on_e3: false,
             min_s2_enforcement: None,
             publishers_only: false,
@@ -591,7 +615,22 @@ impl TemplateDocument {
         if !self.is_builtin() && self.signature.len() != 64 || !named {
             return Err(PolicyError::InvalidTemplate);
         }
-        if self.policy.floor.without_separation() {
+        // Check the signed choices before a caller can replace the axes.
+        // Locked spaces cannot be public and a sealed space has no feed.
+        let locked = matches!(
+            self.template,
+            SpaceTemplate::Direct | SpaceTemplate::Solo | SpaceTemplate::Paste
+        );
+        let sealed = self.policy.confidentiality == Confidentiality::Sealed;
+        if (locked && (!sealed || self.policy.discoverability != Discoverability::Private))
+            || (sealed && self.policy.forum_feeds)
+            || (!sealed && self.policy.min_label != ConfidentialityLabel::Transparent)
+        {
+            return Err(PolicyError::ProhibitedCombination(
+                "PC-81".parse().map_err(|_| PolicyError::InvalidTemplate)?,
+            ));
+        }
+        if self.policy.floor.without_separation() || !self.policy.valid_checkpoint_names() {
             return Err(PolicyError::InvalidTemplate);
         }
         self.policy.leave_window()?;

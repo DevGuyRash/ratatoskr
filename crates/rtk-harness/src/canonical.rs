@@ -2078,7 +2078,7 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 /// Passing the available machine checks must never erase these §21.3 obligations.
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
-        "AT-CAN-07/08: W5 remains open. Native keyed extensions do not prove bound-use HTTP, custodian relay, partitioned spending or projection across takeover and restore",
-        "INV-73: complete service/adversarial/federation fault combinations require their real drivers",
+        "AT-CAN-07/08: waits for the first green run of rtk-e2e --test canonical, which drives bound-use HTTP, custodian relay, partitioned spending and projection through takeover and restore, with the evidence kept and lost",
+        "INV-73: waits for the first green runs of rtk-e2e --test canonical, whose last cases have a server that tells two histories, and of rtk-e2e --test across_brokers two_histories, where a partner's server does",
     ].map(str::to_owned).to_vec()
 }

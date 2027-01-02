@@ -13,11 +13,6 @@ use std::collections::BTreeSet;
 /// How long a per-invocation grant may exist before it is consumed.
 const GRANT_WINDOW: DurationMs = DurationMs::from_secs(60);
 
-/// A broker policy can run indefinitely. Its instance-wide
-/// fuel, wall-clock and output budgets (§16.3) are renewed every window instead of being spent
-/// once: a long-running broker keeps admitting, and a module still cannot overrun any window.
-pub const BROKER_BUDGET_WINDOW: DurationMs = DurationMs::from_hours(1);
-
 /// Operator authority over one broker-side policy module.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerPolicy {
@@ -81,8 +76,6 @@ pub struct BrokerMetadataHost {
     instance: ExtensionInstance,
     runtime: crate::Runtime,
     policy: BrokerPolicy,
-    /// When the current budget window began.
-    window: std::sync::Mutex<rtk_types::Timestamp>,
 }
 impl BrokerMetadataHost {
     /// Install a module compiled for [`Placement::Broker`]. Installation grants nothing.
@@ -94,12 +87,10 @@ impl BrokerMetadataHost {
         policy: BrokerPolicy,
     ) -> Result<Self> {
         policy.validate(&module)?;
-        let window = std::sync::Mutex::new(services.clock.now());
         Ok(Self {
             runtime: module.runtime(),
             instance: ExtensionInstance::install(id, module, Placement::Broker, budgets, services)?,
             policy,
-            window,
         })
     }
 
@@ -200,13 +191,6 @@ impl BrokerMetadataHost {
 
     fn invoke(&self, scope: InvocationScope, input: InvocationInput, reducer: bool) -> Result<i32> {
         let now = self.instance.inner.services.clock.now();
-        {
-            let mut window = self.window.lock().map_err(|_| Error::Host)?;
-            if now.saturating_since(*window) >= BROKER_BUDGET_WINDOW {
-                *window = now;
-                self.instance.renew_cumulative_usage()?;
-            }
-        }
         let mut capabilities = BTreeSet::from([Capability::Metadata]);
         if reducer {
             capabilities.insert(Capability::State);

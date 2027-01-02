@@ -165,6 +165,29 @@ pub(crate) fn current(
     }
     Ok(Some(posture))
 }
+/// [`current`], and no confinement that `principal`'s own device has already taken back: its own
+/// journal says so before the org's next posture does (§12.6).
+pub(crate) fn enforced(
+    ctx: &crate::endpoint::Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+) -> Result<Option<MemberPosture>> {
+    let Some(mut posture) = current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)? else {
+        return Ok(None);
+    };
+    if posture.declaration.enforcement == rtk_types::EnforcementClass::X2
+        && principal == ctx.principal()?
+        && let Some(stated) = crate::identity_journal::custody(ctx, principal)?
+            .0
+            .latest(device)
+            .and_then(|standing| standing.classes.as_ref())
+        && stated.statement.enforcement < posture.declaration.enforcement
+    {
+        posture.declaration.enforcement = stated.statement.enforcement;
+        posture.declaration.unmediated_paths = stated.statement.unmediated_paths.clone();
+    }
+    Ok(Some(posture))
+}
 /// What the org itself declared of `device`, as it was signed.
 pub(crate) fn declared(
     tx: &Tx<'_>,

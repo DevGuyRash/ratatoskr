@@ -285,6 +285,7 @@ fn all_vectors() -> Vectors {
         &SessionReady {
             session: SessionId([50; 16]),
             expires: at(3_600_000),
+            probationary: false,
         },
     );
     v.add(
@@ -405,6 +406,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAppend {
+                    approvals_through: None,
                     space: space(),
                     event: evidence_events(&keys).remove(1).1,
                 },

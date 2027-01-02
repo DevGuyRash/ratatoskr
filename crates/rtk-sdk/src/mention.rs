@@ -24,6 +24,8 @@ const PULL_DECISION: &str = "mention-pull-decision";
 /// How long an allowance lasts (§12.9: every one has an end).
 pub const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
+/// Local notification decisions by position in the sealed mention list (§6.8).
+pub(crate) const LOCAL: &str = "mention-local";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
 pub(crate) fn track(
@@ -263,6 +265,42 @@ impl Endpoint {
     }
 }
 
+/// Check offsets before looking up a principal, including when it is outside the roster.
+pub(crate) fn check_range(text: &str, start: u32, end: u32) -> Result<()> {
+    if text
+        .get(start as usize..end as usize)
+        .is_none_or(str::is_empty)
+    {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Delivery,
+            "mention must cover nonempty UTF-8 text",
+            outcome = Outcome::Malformed
+        );
+        return Err(Outcome::Malformed.into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_ranges(payload: &Payload, mentions: &[Mention]) -> Result<()> {
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let text = match payload {
+        Payload::Text(value) => value.text.as_str(),
+        Payload::Notice(value) => value.text.as_str(),
+        Payload::Progress(value) => value.note.as_str(),
+        Payload::External(value) => {
+            std::str::from_utf8(&value.content).map_err(|_| Outcome::Malformed)?
+        }
+        _ => return Err(Outcome::Malformed.into()),
+    };
+    for mention in mentions {
+        check_range(text, mention.start, mention.end)?;
+    }
+    Ok(())
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is
@@ -273,14 +311,9 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
     }
     let record = space::load(ctx.tx, compose.space)?;
     let me = ctx.principal()?;
+    check_ranges(&compose.payload, &compose.mentions)?;
     let mut mentions = std::mem::take(&mut compose.mentions);
     for mention in &mut mentions {
-        if let Payload::Text(text) = &compose.payload {
-            let covered = (mention.start as usize)..(mention.end as usize);
-            if text.text.get(covered).is_none_or(str::is_empty) {
-                return Err(Outcome::Malformed.into());
-            }
-        }
         let MentionTarget::Role {
             role,
             membership_epoch,
@@ -365,31 +398,28 @@ pub(crate) fn record_sent(
     mentions: &[Mention],
     message: MessageRef,
 ) -> Result<()> {
-    let me = ctx.principal()?;
     for mention in mentions {
+        // A role or group names no individual to whom the sender can offer a subscription.
+        let MentionTarget::Principal(principal) = mention.target else {
+            continue;
+        };
         let members = members(ctx, record, &mention.target)?;
-        if let MentionTarget::Principal(principal) = mention.target
-            && !members.contains(&principal)
-        {
+        if !members.contains(&principal) {
             record_result(ctx.tx, message, principal, MentionResult::Unresolved)?;
+            continue;
         }
-        for target in members {
-            if target == me && !matches!(mention.target, MentionTarget::Principal(_)) {
-                continue;
+        let delivered = match &header.audience {
+            Audience::Principals(principals) => principals.contains(&principal),
+            Audience::ThreadSubscribers => {
+                subscribed(ctx.tx, header.space, header.thread, principal)?
             }
-            let delivered = match &header.audience {
-                Audience::Principals(principals) => principals.contains(&target),
-                Audience::ThreadSubscribers => {
-                    subscribed(ctx.tx, header.space, header.thread, target)?
-                }
-            };
-            let result = if delivered {
-                MentionResult::Valid
-            } else {
-                MentionResult::ValidNotDelivered
-            };
-            record_result(ctx.tx, message, target, result)?;
-        }
+        };
+        let result = if delivered {
+            MentionResult::Valid
+        } else {
+            MentionResult::ValidNotDelivered
+        };
+        record_result(ctx.tx, message, principal, result)?;
     }
     Ok(())
 }
@@ -455,6 +485,37 @@ pub(crate) fn record_result(
     tx.put(kind::MENTION_RESULT, &result_key(message, target), &result)
 }
 
+const FEEDBACK: &[u8] = b"ratatoskr.mention-feedback";
+
+/// The space can read a control even when addressed to only one member. Seal the
+/// volunteered reason to the mentioning device as for dispatch feedback (§12.9).
+pub(crate) fn seal_reason(
+    ctx: &Ctx<'_>,
+    validated: &rtk_proto::ValidatedMessage,
+    consent: &rtk_policy::ConsentResult,
+) -> Result<Option<rtk_crypto::HpkeEnvelope>> {
+    let rtk_policy::ConsentResult::Deny {
+        revealed_rule: Some(rule),
+    } = consent
+    else {
+        return Ok(None);
+    };
+    let Some(key) = validated.body().mention_feedback else {
+        return Ok(None);
+    };
+    let message = validated.annotation().statement.message_ref();
+    let aad = rtk_codec::to_vec(&(message, ctx.principal()?))?;
+    // An unusable return key cannot turn the refusal into a failed delivery.
+    let sealed = rtk_crypto::hpke_seal(&key, FEEDBACK, &aad, &rtk_codec::to_vec(rule)?).ok();
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Policy,
+        "mention rule permits a private explanation to the sending device",
+        message
+    );
+    Ok(sealed)
+}
+
 /// Record a target's report on one of this principal's mentions: only a principal the message
 /// mentioned reports on it, and only to the message's author.
 pub(crate) fn record_report(
@@ -463,7 +524,17 @@ pub(crate) fn record_report(
     reporter: PrincipalId,
     body: &[u8],
 ) -> Result<()> {
-    let (message, result): (MessageRef, MentionResult) = rtk_codec::from_slice(body)?;
+    let (message, mut result, sealed) =
+        match rtk_codec::from_slice::<(MessageRef, MentionResult)>(body) {
+            // Reasons never travel in clear, including in a transparent space.
+            Ok((_, MentionResult::Revealed { .. })) => return Err(Outcome::Malformed.into()),
+            Ok((message, result)) => (message, result, None),
+            Err(_) => {
+                let (message, sealed): (MessageRef, rtk_crypto::HpkeEnvelope) =
+                    rtk_codec::from_slice(body)?;
+                (message, MentionResult::Unresolved, Some(sealed))
+            }
+        };
     let me = ctx.principal()?;
     let mine = message.space == space
         && crate::receive::message(ctx.tx, message.space, message.seq)?
@@ -474,6 +545,24 @@ pub(crate) fn record_report(
             .tx
             .exists(kind::MENTION_RESULT, &result_key(message, reporter))?
     {
+        if let Some(sealed) = sealed
+            && let Some(secret) = ctx
+                .inner
+                .keystore
+                .agreement_key(crate::request::FEEDBACK_KEY)?
+            && let Ok(bytes) = rtk_crypto::hpke_open(
+                &secret,
+                FEEDBACK,
+                &rtk_codec::to_vec(&(message, reporter))?,
+                &sealed,
+            )
+            && let Ok(rule) = rtk_codec::from_slice::<rtk_policy::RuleRef>(&bytes)
+            && rule.action == rtk_proto::ConsentAction::Mention
+        {
+            result = MentionResult::Revealed {
+                reason: format!("Mention denied for {} ({})", rule.subject, rule.scope),
+            };
+        }
         record_result(ctx.tx, message, reporter, result)?;
     }
     Ok(())
@@ -597,9 +686,8 @@ impl Endpoint {
         .await
     }
 
-    /// The results of this principal's mentions in one of its own messages, per mentioned
-    /// principal: valid unless the target does not follow the thread, is outside the roster, or
-    /// its endpoint reported otherwise (§6.8).
+    /// Results for explicitly named principals only. Roles and groups never report their
+    /// holders or how many of them received a flag (§6.8).
     pub async fn mention_results(
         &self,
         message: MessageRef,
@@ -613,17 +701,22 @@ impl Endpoint {
                 return Ok(Err(outcome));
             }
             let prefix = seq_key(message.space, message.seq);
-            let rows: Vec<(Vec<u8>, MentionResult)> = ctx.tx.scan(kind::MENTION_RESULT, &prefix)?;
-            rows.into_iter()
-                .map(|(key, result)| {
-                    let principal = crate::store::exact(
-                        key.get(prefix.len()..).unwrap_or_default(),
-                        "mention result key",
-                    )?;
-                    Ok((PrincipalId::from_bytes(principal), result))
-                })
-                .collect::<Result<Vec<_>>>()
-                .map(Ok)
+            // Older stores also have rows for individual role holders. Only return
+            // results whose principal the original message explicitly addressed.
+            let Some(bytes) = ctx.tx.get_secret(kind::MESSAGE, &prefix)? else {
+                return Ok(Ok(Vec::new()));
+            };
+            let mut results = std::collections::BTreeMap::new();
+            for mention in crate::store::stored_body(&bytes)?.mentions {
+                if let MentionTarget::Principal(principal) = mention.target
+                    && let Some(result) = ctx
+                        .tx
+                        .get(kind::MENTION_RESULT, &result_key(message, principal))?
+                {
+                    results.insert(principal, result);
+                }
+            }
+            Ok(Ok(results.into_iter().collect()))
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -832,9 +925,19 @@ pub(crate) fn resolve_mentions(
     message: MessageRef,
     mentions: &mut [MentionView],
 ) -> Result<()> {
-    for mention in mentions {
+    let local: std::collections::BTreeMap<usize, rtk_wake::MentionStatus> = ctx
+        .tx
+        .get(LOCAL, &seq_key(message.space, message.seq))?
+        .unwrap_or_default();
+    for (index, mention) in mentions.iter_mut().enumerate() {
+        if local.get(&index) == Some(&rtk_wake::MentionStatus::NotNotified) {
+            continue;
+        }
         let result = held_result(ctx.tx, message, &mention.target)?;
-        if result == MentionResult::Unresolved {
+        if matches!(
+            result,
+            MentionResult::Unresolved | MentionResult::Revealed { .. }
+        ) {
             continue;
         }
         if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
@@ -850,7 +953,9 @@ pub(crate) fn resolve_mentions(
         mention.state = match result {
             MentionResult::Valid => MentionStateView::Valid,
             MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
-            MentionResult::Unresolved => MentionStateView::MentionUnresolved,
+            MentionResult::Unresolved | MentionResult::Revealed { .. } => {
+                MentionStateView::MentionUnresolved
+            }
         };
     }
     Ok(())

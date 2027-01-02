@@ -26,6 +26,7 @@ on_both! {
     a_member_removed_behind_a_gap_stays_removed => removed_behind_gap;
     a_space_closed_by_a_gap_still_deletes_and_answers_repeats => closed_still_decides;
     receipts_behind_a_backup_leave_no_gap => receipts_restored;
+    published_receipts_survive_a_restart_before_the_burn_floor => restart_before_floor;
     a_restored_server_issues_the_same_deletion_notices_again => same_notices;
     replay_reserves_the_deleted_message_number => restored_burn;
     a_lost_predecessor_of_a_close_closes_only_its_space => lost_before_close;
@@ -433,6 +434,68 @@ async fn space_close(env: Env) {
 
 /// PRD §8.4 `after-ack`: every recipient endpoint, and nobody else, decides. A recipient that
 /// leaves no longer holds the burn up.
+async fn restart_before_floor(env: Env) {
+    let (owner, reader) = (env.org.identity(), env.org.identity());
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start()).await;
+    let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut recipient = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut sender, &mut [&mut recipient]).await;
+    let floor = DurationMs::from_mins(1);
+    let sent = post(&mut sender, space, 1, &Spec::text(), |header| {
+        burns_on(header, BurnTrigger::AfterAck);
+        header.retention_class =
+            rtk_types::RetentionClass::new(floor, Some(DurationMs::from_hours(1))).unwrap();
+        header.burn_class.hide_until_floor = true;
+    })
+    .await
+    .unwrap();
+    let (target, at) = sequenced(&sent);
+    let receipt = Signed::sign(
+        Receipt::new(
+            ReceiptKind::AcknowledgedByAgent,
+            ReceiptSubject::Message(target),
+            Issuer::Device(reader.device),
+            clock_now(&clock),
+        )
+        .unwrap(),
+        &reader.key,
+    )
+    .unwrap();
+    let digest = rtk_retention::integrity::receipt_digest(&receipt).unwrap();
+    recipient
+        .call(&Receipts {
+            receipts: vec![receipt],
+        })
+        .await;
+    recipient.close().await;
+    sender.close().await;
+    let position = target.seq.0 + 1;
+    let before = notices(&env, &broker, &reader, space, position).await;
+    broker.stop().await;
+
+    let due = at.saturating_add(floor);
+    clock.set(due.checked_sub(DurationMs::from_millis(1)).unwrap());
+    let broker = env.start(start()).await;
+    let after = notices(&env, &broker, &reader, space, position).await;
+    assert!(before[&position].same_item(&after[&position]));
+    let mut sender = Client::connect(broker.addr, &env.ca, &owner).await;
+    assert_eq!(burned(&mut sender, &broker.key, target).await, None);
+    clock.set(due);
+    let BurnAuthorization::AcknowledgmentBased { acknowledgments } =
+        burns(&mut sender, &broker.key, target).await
+    else {
+        panic!("the published receipt must still authorize the burn");
+    };
+    assert_eq!(acknowledgments.into_iter().collect::<Vec<_>>(), [digest]);
+    sender.close().await;
+    broker.stop().await;
+}
+
 async fn after_ack(env: Env) {
     let broker = env.start(Start::default()).await;
     let ids: Vec<Identity> = (0..3).map(|_| env.org.identity()).collect();

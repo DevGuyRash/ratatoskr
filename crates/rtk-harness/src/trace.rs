@@ -705,6 +705,7 @@ impl Machines {
                     valid_from: i.valid_from,
                     valid_until: i.valid_until,
                 };
+                w.cycles.attempt(at, i.sender, i.recipient);
                 let grant = rtk_wake::grant_wake(rtk_wake::WakeGrantInput {
                     now: at,
                     sender: i.sender,

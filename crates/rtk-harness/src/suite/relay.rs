@@ -311,6 +311,7 @@ pub(super) fn run(
     let input = RelayContext {
         observed_capabilities: &policy.evidence,
         leakage: LeakTransfer {
+            lineage: child.lineage,
             source: source.id,
             owner: source.custodian,
             child: grant.id,
@@ -418,6 +419,7 @@ pub(super) fn run(
         register: Some(&conflict),
         grant: alternate.budget.slices[0].clone(),
         leakage: LeakTransfer {
+            lineage: child.lineage,
             child: alternate.budget.slices[0].id,
             ..input.leakage
         },
@@ -457,6 +459,7 @@ pub(super) fn run(
         source_custodian: other,
         source_slice: other_slice,
         leakage: LeakTransfer {
+            lineage: child.lineage,
             source: other_slice,
             owner: other,
             ..alternate_input.leakage

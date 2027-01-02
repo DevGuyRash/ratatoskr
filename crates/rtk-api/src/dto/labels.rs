@@ -22,6 +22,47 @@ pub struct EgressPublishRequest {
     pub org_attestation:
         Option<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
 }
+/// Declare anew where the content of a space goes from this device. What runs here is read here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRefreshRequest {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Who runs the models that read here, in the caller's own word: a provider's name, or `local`
+    /// for a model on this machine. An empty list says that no model reads here. Omit to keep what
+    /// was said before. The first declaration needs it, because this program cannot know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+    /// What this device's organization signed with `rtkd org-root declaration`: one of them has to
+    /// cover exactly what is declared here now. Later renewals carry it by themselves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 256))]
+    pub org_attestations: Vec<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
+    /// The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_destination: Option<SecretDestinationDeclaration>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDestinationDeclaration {
+    pub id: String,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub infrastructure: OperatingParty,
+}
+/// The declaration is out.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRefreshResult {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    /// What is still to change on this device before the organization's signature counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceInventoryResult {
     pub operator_statements: Vec<String>,
@@ -44,6 +85,11 @@ pub struct DeclarationStatus {
     #[schemars(with = "Option<Via<DurationMs>>")]
     pub age: Option<DurationMs>,
     pub assurance: Option<String>,
+    /// What the signature of the member's organization is worth, if there is one: `counts`, which
+    /// makes the declaration locally enforced, or why it does not (`invalid`, `other-content`,
+    /// `expired`, `unconfined`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_signature: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

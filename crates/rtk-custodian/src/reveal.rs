@@ -252,22 +252,27 @@ impl Custodian {
                 }
                 let grant = verified_grants.into_iter().next();
                 let mut state = record.state.clone();
-                state.reveal(
-                    &verified,
-                    call.recipient,
-                    RecipientPath {
-                        mode: CarryMode::S3,
-                        agent: call.facts.caller_is_agent,
-                        enforcement: EnforcementClass::X1,
-                        custody,
-                        veiled: false,
-                        signed_same_host_ack: false,
-                        require_attested: false,
-                    },
-                    &self.held_capabilities(&durable.state, &record),
-                    grant.as_ref(),
-                    now,
-                )?;
+                let path = RecipientPath {
+                    mode: CarryMode::S3,
+                    agent: call.facts.caller_is_agent,
+                    enforcement: EnforcementClass::X1,
+                    custody,
+                    veiled: false,
+                    signed_same_host_ack: false,
+                    require_attested: false,
+                };
+                let observed = self.held_capabilities(&durable.state, &record);
+                let (to, grant) = (call.recipient, grant.as_ref());
+                #[cfg(feature = "test-support")]
+                let asked = self.asked(|| {
+                    rtk_secrets::trace::Input::of_reveal(
+                        &state, &verified, to, path, &observed, grant,
+                    )
+                });
+                let revealed = state.reveal(&verified, to, path, &observed, grant, now);
+                #[cfg(feature = "test-support")]
+                self.answered(asked, &revealed, &state, None, now)?;
+                revealed?;
                 record.state = state;
                 let scope = record.scope(call.recipient);
                 txn.put_handle(call.handle, record);

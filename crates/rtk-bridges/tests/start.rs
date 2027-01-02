@@ -406,6 +406,20 @@ fn a_platform_user_chooses_a_summary_of_what_is_new() {
         assert_eq!(ask("U-eve", "hourly", "elsewhere").await, NO_CONVERSATION);
         assert_eq!(ask("U-eve", "sometimes", "channel").await, USAGE);
         // Any reader of the channel chooses for the channel.
+        assert_eq!(ask("U-dan", "hourly", "channel").await, HOURLY);
+        let reply = ask("U-eve", "mentions", "channel").await;
+        assert!(reply.contains("All mirrored messages still arrive"));
+        assert!(reply.contains("rtk notify add") && reply.contains("sealed content"));
+        s.bob_opts_in().await;
+        s.says(&s.bob, &s.b, "after the summary choice").await;
+        until(&s.member.endpoint, || async {
+            j.service.round().await;
+            j.told("channel")
+                .iter()
+                .any(|text| text.contains("after the summary choice"))
+                .then_some(())
+        })
+        .await;
         assert_eq!(ask("U-eve", "hourly", "channel").await, HOURLY);
         let news = |to: &str| {
             let told = j.told(to).into_iter();
@@ -1598,7 +1612,10 @@ async fn so_often_world() {
         hours: 3 * 24,
         ..Default::default()
     };
-    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let mut s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, terms).await;
+    let decisions = Arc::new(rtk_env::MemorySink::new());
+    assert!(s.member.endpoint.trace_decisions(decisions.clone()));
+    s.base.restart_bridge();
     let j = Journey::on(s).await;
     for blanks in 0..20 {
         let text = format!("nobody@test.example{}", " ".repeat(blanks));
@@ -1616,6 +1633,18 @@ async fn so_often_world() {
     j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
     j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
     assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
+    let mut starts = 0;
+    for record in decisions.take() {
+        if record.machine == rtk_bridges::trace::START {
+            assert!(record.digest_matches());
+            assert_eq!(
+                record.decision,
+                rtk_bridges::trace::replay(&record, Default::default()).unwrap()
+            );
+            starts += 1;
+        }
+    }
+    assert!(starts >= 23);
 }
 
 #[test]

@@ -160,12 +160,16 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
     policy.policy.leave_window()?;
+    if policy.policy.swarm_budget.is_some_and(|claims| claims != 1) {
+        return Err(SdkError::BudgetAmount);
+    }
     crate::auto_admit::check_shape(policy)?;
     if let Some(plan) = &policy.succession {
         plan.validate(&space::admission_lock(group))
             .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     }
     crate::transparent::check_agreement(policy, group)?;
+    policy.policy.check_feed()?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
     if policy.kind == SpaceKind::Group
         && policy.policy.history_none != matches!(group.history, rtk_mls::HistoryPolicy::None)
@@ -188,12 +192,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
-    let names = &policy.policy.checkpoint_before;
-    if names.len() > 256
-        || names.iter().any(|name| {
-            name.is_empty() || name.len() > 256 || name.chars().any(char::is_whitespace)
-        })
-    {
+    if !policy.policy.valid_checkpoint_names() {
         return Err(Outcome::Malformed.into());
     }
     if !rtk_proto::SizeBucket::valid(policy.padding()) {
@@ -361,6 +360,10 @@ fn plan_named(
     options: CreationOptions,
 ) -> Result<space::ProposedSpace> {
     let explicit = options.policy.is_some();
+    if let Some(asked) = &options.policy {
+        // The axes would quietly take the feed out again.
+        asked.check_feed()?;
+    }
     let mut policy = options.policy.unwrap_or_else(|| template.policy.clone());
     policy.set_axes(options.confidentiality, options.discoverability);
     if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
@@ -733,6 +736,7 @@ impl Endpoint {
                 next.labels = labels;
             }
             if let Some(policy) = options.policy {
+                policy.check_feed()?;
                 next.policy = policy;
             }
             next.policy.set_axes(

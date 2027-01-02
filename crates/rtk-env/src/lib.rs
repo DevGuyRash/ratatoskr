@@ -69,6 +69,11 @@ pub fn evidence_build() -> Option<[u8; 32]> {
     })
 }
 
+/// What a program says of itself when asked for its version: never without its evidence (§23.2).
+pub fn build_description(program: &str, version: &str) -> String {
+    format!("{program} {version}\n{}", evidence_reference())
+}
+
 /// A lookup reference grants no evidence by itself (§23.2).
 pub fn evidence_reference() -> String {
     let Some(build) = evidence_build() else {

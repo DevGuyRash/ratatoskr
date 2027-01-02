@@ -393,7 +393,8 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
                 .clone()
                 .with_custodian(Separated::Confined(peer.clone())),
         );
-        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone());
+        peer.watch(runtime.clone(), own.agents.clone(), own.config.clone())
+            .await;
         assert!(own.lifecycle.confinement.set(peer).is_ok());
         runtime
     };
@@ -404,11 +405,13 @@ async fn ordinary_installs_share_a_secret_while_every_agent_is_confined() {
             .clone()
             .with_custodian(Separated::Confined(confined.clone())),
     );
-    confined.watch(
-        runtime.clone(),
-        context.agents.clone(),
-        context.config.clone(),
-    );
+    confined
+        .watch(
+            runtime.clone(),
+            context.agents.clone(),
+            context.config.clone(),
+        )
+        .await;
     assert!(context.lifecycle.confinement.set(confined).is_ok());
     let class = async || context.current_classes().await;
     let first = class().await;
@@ -1829,6 +1832,174 @@ async fn giving_and_ending() {
         let leaks = scanner.scan_dir(root).unwrap();
         assert!(leaks.is_empty(), "the value is in {root:?}: {leaks:?}");
     }
+}
+
+/// §7.11 R-IND′: a person exchanged a code for a credential and gave an agent on another computer a
+/// share of it. It is replaced, and then its issuer revokes the old value. The agent's own daemon
+/// reads that in the space and hands it to its custodian, whose card says so from then on.
+#[test]
+fn a_recipients_custodian_learns_that_the_issuer_revoked_what_it_held() {
+    on_a_large_stack(revoked_at_its_issuer);
+}
+
+async fn revoked_at_its_issuer() {
+    use rtk_testkit::credential_api::{AUTHORIZATION_CODE, CredentialApi, OAUTH_CLIENT};
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let world = deployment::Deployment::start().await;
+    let held = || KeyCustody::PrincipalHeld;
+    let mut human = world.member(9411, PrincipalKind::Human, held()).await;
+    let phone = human.link_device(&world.pki, 9412).await;
+    let homes = [(); 2].map(|()| rtk_testkit::private_tempdir().unwrap());
+    let ca = rtk_testkit::TestCa::new();
+    let issued = Canary::generate(&mut OsRng);
+    let issuer = CredentialApi::start(&ca, issued.value()).await;
+    let network = rtkd_core::custody::NetworkProvision {
+        ca: ca.cert_der().to_vec(),
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin: issuer.origin(),
+            addresses: vec!["127.0.0.1".parse().unwrap()],
+            spki: issuer.spki(),
+        }],
+        postgres: None,
+        bounds: Default::default(),
+        ports: Vec::new(),
+    };
+    let network = rtk_codec::to_vec(&network).unwrap();
+    let reaches = |home: &std::path::Path| {
+        std::fs::write(home.join("custodian-network.rce"), &network).unwrap();
+    };
+    reaches(homes[0].path());
+    let supervisor = Supervisor::start_in(
+        SupervisorPlan::user(&rtkd),
+        RestartPolicy {
+            max_restarts: 0,
+            start_timeout: Duration::from_secs(180),
+            ..Default::default()
+        },
+        Arc::new(rtk_env::SystemClock),
+        homes[0].path().to_owned(),
+    )
+    .unwrap();
+    let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
+    role.wait_running().await.unwrap();
+    let (custodian, peer) = separate_custodian(homes[1].path(), true).await;
+    let peer = CustodianPeer::Remote(Arc::new(peer.assume_vouched()));
+    let mut person = Party::start(&world, human, Some(CustodianPeer::Local(role))).await;
+    reaches(person.state.path());
+    let agent = world.member(9413, PrincipalKind::Agent, held()).await;
+    let mut agent = Party::start(&world, agent, Some(peer)).await;
+    sdk::introduce(&person.member, &agent.member).await;
+    for party in [&person, &agent] {
+        eventually("this device's custodian to be certified", || async {
+            let entry = party.endpoint().kt_entry(None, 1).await.unwrap();
+            entry.is_some_and(|entry| !entry.custodian_keys.is_empty())
+        })
+        .await;
+    }
+    let space = team(&world, &person, &[&agent]).await;
+    publish(&world, &mut [&mut person, &mut agent]).await;
+    let declared = [
+        phone.endpoint.posture(phone.device).await.unwrap().unwrap(),
+        world
+            .pki
+            .posture(agent.endpoint(), 2, EnforcementClass::X1)
+            .await,
+    ];
+    for reader in [&person, &agent] {
+        for posture in &declared {
+            let endpoint = reader.endpoint();
+            endpoint.record_posture(posture.clone()).await.unwrap();
+        }
+    }
+    confer(&person, &person, space, &["secret:create", "secret:share"]).await;
+    custodian
+        .pin_feed(agent.endpoint().sequencer_key(space).await.unwrap())
+        .unwrap();
+    confer(&person, &agent, space, &["secret:use"]).await;
+    let to = [(agent.member.principal, 5)];
+
+    let mut metadata = credential(space, AUTHORIZATION_CODE.len(), &to, &[]);
+    metadata["origin"] = "exchange".into();
+    let reply = person
+        .daemon
+        .call::<ops::SecretPut>(&SecretPutRequest {
+            mint: None,
+            source: Default::default(),
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: None,
+            exchange: Some(SecretExchangeInput {
+                token_url: format!("{}/oauth/token", issuer.origin()),
+                client_id: OAUTH_CLIENT.into(),
+                redirect_uri: "https://localhost/callback".into(),
+                settlement_url: Some(format!("{}/oauth/settle", issuer.origin())),
+            }),
+            rotates: None,
+        })
+        .await
+        .reply;
+    let Reply::Completed {
+        result: SecretPutResult::Handoff(plan),
+    } = reply
+    else {
+        panic!("{reply:?}")
+    };
+    let handle = give(&person, &phone, plan, AUTHORIZATION_CODE.as_bytes()).await;
+    let holds = async |generation| {
+        eventually("the agent's custody", || async {
+            custodian
+                .explain(handle)
+                .await
+                .is_ok_and(|held| held.policy.generation == rtk_types::Generation(generation))
+        })
+        .await;
+    };
+    holds(1).await;
+    let next = credential(space, VALUE_LEN, &to, &[]);
+    let plan = replace(&person, next, Some(handle)).await.unwrap();
+    let value = Canary::generate(&mut OsRng);
+    give(&person, &phone, plan, value.value()).await;
+    holds(2).await;
+
+    // What the agent reads of the handle, from its own daemon.
+    let confirmed = async || {
+        let request = SecretRequest { handle };
+        match agent.daemon.call::<ops::SecretGet>(&request).await.reply {
+            Reply::Completed { result } => {
+                let shown = result.handle.decode().unwrap();
+                shown
+                    .labels()
+                    .iter()
+                    .any(|label| label == rtk_secrets::labels::ISSUER_CONFIRMED)
+            }
+            _ => false,
+        }
+    };
+    let retire = async |client: Option<&str>| {
+        let request = ReplacementRequest {
+            handle,
+            generation: rtk_types::Generation(1),
+            client_id: client.map(str::to_owned),
+            propagation_seconds: None,
+        };
+        let reply = person
+            .daemon
+            .call::<ops::SecretRetire>(&request)
+            .await
+            .reply;
+        assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
+    };
+    // The person's own claim asks nobody and tells nobody.
+    retire(None).await;
+    assert_eq!(issuer.revoked(), 0);
+    assert!(!confirmed().await);
+    retire(Some(OAUTH_CLIENT)).await;
+    assert_eq!(issuer.revoked(), 1);
+    eventually("the issuer's word in the agent's custody", confirmed).await;
+
+    for party in [person, agent] {
+        party.stop().await;
+    }
+    supervisor.shutdown().await.unwrap();
 }
 
 /// SEC-7.11-REGISTER, §4.9: two agents of one installation share its custodian, which holds a secret

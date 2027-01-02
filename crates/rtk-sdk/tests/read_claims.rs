@@ -107,6 +107,17 @@ where
     damage.lift();
     winner.dispatch(message).await.unwrap();
     assert!(
+        winner
+            .receipts(message)
+            .await
+            .unwrap()
+            .iter()
+            .any(|receipt| {
+                receipt.kind() == rtk_proto::ReceiptKind::DispatchAttempted
+                    && receipt.tier() == Some(rtk_types::WakeTier::A)
+            })
+    );
+    assert!(
         winner.apply_read_claim(grant).await.is_err(),
         "grant replay never mints another permit"
     );

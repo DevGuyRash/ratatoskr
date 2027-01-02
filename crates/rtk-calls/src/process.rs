@@ -582,6 +582,17 @@ async fn transmit(
 pub fn main_for(role: Role) -> std::process::ExitCode {
     let result = (|| {
         let args: Vec<_> = std::env::args_os().skip(1).collect();
+        if matches!(&args[..], [only] if only == "--version") {
+            let name = match role {
+                Role::Media => "rtk-calls-media",
+                Role::Forwarder => "rtk-forwarder",
+            };
+            println!(
+                "{}",
+                rtk_env::build_description(name, env!("CARGO_PKG_VERSION"))
+            );
+            return Ok(());
+        }
         if role == Role::Forwarder && args.first().is_none_or(|arg| arg != "--control") {
             return service::command(args);
         }

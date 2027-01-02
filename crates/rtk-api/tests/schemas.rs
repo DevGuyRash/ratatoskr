@@ -43,6 +43,21 @@ fn recovery_reports_an_incomplete_spend_register() {
 }
 
 #[test]
+fn carried_secret_answers_preserve_source_and_policy_refusals() {
+    let spec = ops::SecurityAnswer::spec();
+    for outcome in [
+        Outcome::TargetBurned,
+        Outcome::BurnedBeforeDelivery,
+        Outcome::UnsupportedForRecipient,
+        Outcome::SecretUseDenied { reason: None },
+    ] {
+        let reply = ops::SecurityAnswer::response(Reply::refused(outcome).unwrap()).unwrap();
+        spec.validate_response(&serde_json::to_vec(&reply).unwrap())
+            .unwrap();
+    }
+}
+
+#[test]
 fn managed_derivatives_and_reservations_keep_source_refusals_typed() {
     // PRD §6.6, §8.8 and §14.3: a source read/burn refusal must survive API encoding.
     for id in [

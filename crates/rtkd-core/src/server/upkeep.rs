@@ -53,6 +53,11 @@ fn day(at: Timestamp) -> String {
         .unwrap_or_default()
 }
 
+/// Below this a server's disk counts as full: SQLite needs room beside its files for what it has
+/// not yet folded into them.
+#[cfg(unix)]
+const LEAST_FREE_MIB: u64 = 512;
+
 /// What is right and wrong with the server, ending with whether its broker answers as members
 /// reach it.
 pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
@@ -142,7 +147,7 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
     let (state, text) = match (&config.journal.object_store, witnesses.is_member_operated()) {
         (None, _) => (
             State::Notable,
-            "The journals are on this server's own disk: if that is lost, the server is. Only a new server can keep them in an object store, with `rtkd server init --journals`.".into(),
+            "The journals are on this server's own disk: if that is lost, the server is. `rtkd server journals` moves them into an object store.".into(),
         ),
         (Some(store), true) => (
             State::Notable,
@@ -214,6 +219,24 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
                 layout.broker_configuration().display(),
                 super::UNDECLARED
             ),
+        );
+    }
+    #[cfg(unix)]
+    if let Ok(volume) = nix::sys::statvfs::statvfs(&layout.broker()) {
+        // What an ordinary account may still use: a file system keeps a rest for root. macOS
+        // counts in 32 bits.
+        #[allow(clippy::unnecessary_cast)]
+        let free =
+            (volume.blocks_available() as u64).saturating_mul(volume.fragment_size() as u64) >> 20;
+        found(
+            State::broken_unless(free >= LEAST_FREE_MIB),
+            if free >= LEAST_FREE_MIB {
+                format!("The server's disk has {free} MiB free.")
+            } else {
+                format!(
+                    "The server's disk has {free} MiB free. On a full disk the server refuses every message, removal and external effect until there is room, and loses nothing it accepted. Free some space, or move the server to a larger disk."
+                )
+            },
         );
     }
     let answer = reach(&connection).await;
@@ -690,7 +713,21 @@ pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
                 "members appointed this server. Replace its keys with rtkd server rotate-node-keys and its broker.toml",
             ));
         }
-        let change = rtk_broker::change_keys(&config, None, lock.broker()?)
+        let pins = [connection.clone(), operator.clone()];
+        let change = rtk_broker::change_keys(&config, None, lock.broker()?, move |rotation| {
+            for mut proposed in pins {
+                if let Err(error) = follow(&mut proposed, rotation)
+                    .and_then(|()| proposed.to_toml().map_err(domain))
+                {
+                    let outcome = rtk_types::HasOutcome::outcome(&error);
+                    note!(Refused, Step::Session,
+                        "kept both server signers because their signed change would leave an invalid or oversized connection file",
+                        outcome = outcome);
+                    return Err(rtk_broker::BrokerError::refused(outcome));
+                }
+            }
+            Ok(())
+        })
             .await
             .map_err(domain)?;
         note!(
@@ -739,7 +776,7 @@ pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) ->
         rtk_broker::BrokerKeys::load_or_create(&directory, rtk_broker::KT_KEY_NAME)
             .and_then(|keys| keys.latest_rotation())
     } else {
-        rtk_broker::change_keys(&config, cluster, &held).await
+        rtk_broker::change_keys(&config, cluster, &held, |_| Ok(())).await
     }
     .map_err(domain)?;
     let name = "server-keys.rce";

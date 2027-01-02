@@ -261,7 +261,8 @@ proptest! {
      let result = gate.compare(&primary, &twin, &BTreeMap::from([("id".into(), b"public".to_vec())]),
          &charge, &mut ledgers, &mut ReflectionBook::default());
      if bytes.len() > 128 {
-         prop_assert!(result.is_err());
+         // Refused for one of the two only: a difference.
+         prop_assert_eq!(result.unwrap(), TwinDecision::Reissue);
      } else {
          let TwinDecision::Release { fields, .. } = result.unwrap() else { prop_assert!(false); return Ok(()); };
          let expected = if scheme == 2 {
@@ -349,6 +350,7 @@ fn prepared_twin_call_survives_restart_and_refunds_only_explicit_unobserved_abor
     let mut recovered: TwinGate = rtk_codec::from_slice(&bytes).unwrap();
     assert!(recovered.prepare(&charge, &mut ledgers).is_err());
     recovered.abort_unobserved(&mut ledgers).unwrap();
+    assert_eq!(recovered.completed_releases(), 1);
     assert!(ledgers.values().all(|l| l.reserved_factor() == 1));
     assert!(recovered.prepare(&charge, &mut ledgers).is_err());
     charge.release = ReleaseId([2; 16]);

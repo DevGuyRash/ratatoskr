@@ -38,7 +38,7 @@ Every external entry of the root `[workspace.dependencies]` has one section here
 - **Versions and licenses.** A probe crate depending on every entry, with the features declared in the root `Cargo.toml`, was resolved on 2026-10-06 and checked with `cargo deny check licenses bans sources` under this repository's `deny.toml`; all three passed for the whole tree (596 crates). The license shown is the crate's SPDX expression; `cargo-deny` accepted each one under §22.1 (dual-licensed crates pass on an allowed alternative). Re-verify at integration: §22.6 says none of these is a settled fact.
 - **Crates beneath it** counts the distinct crates reachable through normal and build edges on `x86_64-unknown-linux-gnu` in that unified graph. It is the "publisher count" input of §22.2, not a risk metric, and it is inflated where other entries enable extra features of shared crates.
 - **`unsafe` sites** counts `unsafe {`, `unsafe fn`, `unsafe impl`, `unsafe trait` and `unsafe extern` in the crate's own `src/` at that version. It is an indicator for review, not an audit.
-- **The packages beneath these** have no section, because nobody here chose them. `cargo xtask inventory` measures every one of them and names what needs it, its license, repository and authors, its `unsafe` sites, and whether it has native code, a build script or a macro. Each release publishes the result as `inventory.json`. A new one also needs an entry in `xtask/supply-chain`, so it can't enter unseen.
+- **The packages beneath these** have no section, because nobody here chose them. `cargo xtask inventory` measures every one of them and names each resolved version’s normal and build dependents, unified features, license, repository and authors, Rust lines and `unsafe` sites under `src/`, and whether it has native code, a build script or a macro. For review, follow the versioned dependents to their [first-party consumers](COMPONENTS.md) and assume exposure to all the inputs and privileges of those consumers until the call sites narrow it. Build scripts and procedural macros have the builder’s privileges. Count distinct upstream packages as a proxy for publishing exposure. Authors listed in a manifest do not establish who can publish. Treat maintenance and response times as unknown wherever no assessment is recorded. Each release publishes the result as `inventory.json`. A new one also needs an entry in `xtask/supply-chain`, so it can't enter unseen.
 - **Maintenance and ownership** are assessments of the upstream project as of these versions; no §22.4 vetting record exists yet for any security component, so none is "vetted".
 
 ## Policy notes
@@ -735,10 +735,10 @@ MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used 
 
 ### `rustix`
 
-- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags.
+- **Why:** Safe ownership of `SCM_RIGHTS` listener descriptors passed from a confined Linux network namespace to the custodian. The sandbox also uses `open` and `statx` to check the mount ID of a pinned directory or file before changing its mount flags. `rtk-env` reads `CLOCK_BOOTTIME`, which nobody can set back, for how old an answer of the server is.
 - **Alternatives considered:** `nix` exposes received raw descriptors that require unsafe ownership conversion; a separate forwarding proxy would duplicate the custodian sidecar and its lifecycle.
 - **Attack surface:** Unix ancillary-message parsing and descriptor ownership, bounded to one loopback listener on authenticated local channels; upstream wraps OS calls and owns the unsafe implementation. Existing transitive version 1.1.5 is reused.
-- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`.
+- **Features:** `default-features = false` with `std`, `net` and `fs` on Linux in `rtkd-core`, and `time` on Linux in `rtk-env`.
 
 ### `nix`
 

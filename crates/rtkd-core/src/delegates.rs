@@ -766,11 +766,17 @@ impl Delegates {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
             let expiry = expiry(&live);
             tokio::pin!(expiry);
+            let halt = live
+                .endpoint
+                .endpoint()
+                .execution_stopped([live.delegate.scope.space].into());
+            tokio::pin!(halt);
             let reason = loop {
                 tokio::select! {
                     biased;
                     () = live.ended.cancelled() => break None,
                     () = &mut expiry => break Some(DelegateEnd::Expired),
+                    () = &mut halt => break Some(DelegateEnd::Halted),
                     read = gate.read(&mut buffer), if open => match read {
                         Ok(0) | Err(_) => open = false,
                         Ok(length) => keep_end(&mut output, &buffer[..length]),

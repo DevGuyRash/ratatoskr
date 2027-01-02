@@ -228,6 +228,14 @@ impl HeaderHonest {
         if body.payload.kind() != header.kind {
             return Err(ProtoError::HeaderMismatch("kind"));
         }
+        if let Payload::Progress(report) = &body.payload
+            && (report.request != header.subject_request()
+                || header
+                    .claimed_state_change
+                    .is_some_and(|change| !change.is_progress()))
+        {
+            return Err(ProtoError::HeaderMismatch("progress request"));
+        }
         if usize::try_from(header.size_bucket.0) != Ok(opened.padded_len) {
             return Err(ProtoError::HeaderMismatch("size bucket"));
         }
@@ -438,7 +446,21 @@ impl WakeCleared {
 
     /// Whether it starts `agent`: it names the agent, at a level that starts model work.
     pub fn starts(&self, agent: PrincipalId) -> bool {
-        matches!(self.level, WakeLevel::Normal | WakeLevel::Urgent) && self.targets.contains(&agent)
+        Self::starts_from(self.level, &self.targets, agent)
+    }
+
+    /// The message's wake targets, for replay without the message (§15.4).
+    pub fn targets(&self) -> &std::collections::BTreeSet<PrincipalId> {
+        &self.targets
+    }
+
+    /// The dispatch rule on recorded facts. This never mints a cleared wake.
+    pub fn starts_from(
+        level: WakeLevel,
+        targets: &std::collections::BTreeSet<PrincipalId>,
+        agent: PrincipalId,
+    ) -> bool {
+        matches!(level, WakeLevel::Normal | WakeLevel::Urgent) && targets.contains(&agent)
     }
 }
 

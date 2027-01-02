@@ -129,7 +129,7 @@ pub struct SqliteStore {
 impl SqliteStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, KtError> {
         let connection = Connection::open(path)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS kt_leaf (origin TEXT NOT NULL, position INTEGER NOT NULL, leaf BLOB NOT NULL, PRIMARY KEY(origin,position));
             CREATE INDEX IF NOT EXISTS kt_leaf_value ON kt_leaf(origin,leaf,position);
             CREATE TABLE IF NOT EXISTS kt_witness_head (witness TEXT NOT NULL, origin TEXT NOT NULL, size INTEGER NOT NULL, root BLOB NOT NULL, PRIMARY KEY(witness,origin));

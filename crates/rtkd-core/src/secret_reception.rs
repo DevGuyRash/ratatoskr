@@ -821,6 +821,10 @@ pub(crate) async fn carry_feed(
     handle: SecretHandleId,
     gift: Option<SecretGift>,
 ) -> Result<()> {
+    let gate = crate::secret_register::Transport(peer);
+    rtk_sdk::secret_driver::tell_of_restore(endpoint.endpoint(), &gate)
+        .await
+        .map_err(domain)?;
     if let Some(gift) = gift {
         let proof = endpoint
             .endpoint()
@@ -835,7 +839,6 @@ pub(crate) async fn carry_feed(
             _ => return Err(Error::malformed("gift standing reply")),
         }
     }
-    let gate = crate::secret_register::Transport(peer);
     let carry = || {
         rtk_sdk::secret_driver::carry_feed(&gate, handle, |query| async move {
             let broker = endpoint

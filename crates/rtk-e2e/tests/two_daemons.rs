@@ -10,6 +10,8 @@ mod common;
 mod forwarder;
 #[path = "support/join.rs"]
 mod join;
+#[path = "support/live_log.rs"]
+mod live_log;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 #[path = "support/secret_box.rs"]
@@ -79,15 +81,10 @@ async fn transport_pair(
     faults: Option<&str>,
     confidentiality: Confidentiality,
 ) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    let media = support::binary("rtk-calls", "rtk-calls-media").await;
-    support::binary("rtk-calls", "rtk-forwarder").await;
+    let config = call_config(calls).await;
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let config = format!(
-        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
-        media.parent().unwrap()
-    );
     let configs = vec![config.as_str(); 2 + more];
-    let (mut daemons, broker, remote) = if let Some(faults) = faults {
+    let (daemons, broker, remote) = if let Some(faults) = faults {
         provisioned::restricted_team(&env, &configs, faults).await
     } else if confidentiality == Confidentiality::Transparent {
         provisioned::moderated_team(&env, &configs, 0).await
@@ -96,6 +93,35 @@ async fn transport_pair(
     } else {
         provisioned::strangers(&env, &configs).await
     };
+    finish_pair(env, daemons, broker, remote, confidentiality).await
+}
+
+async fn call_config(calls: &str) -> String {
+    let media = support::binary("rtk-calls", "rtk-calls-media").await;
+    support::binary("rtk-calls", "rtk-forwarder").await;
+    format!(
+        "[calls]\nbind_ip=\"127.0.0.1\"\nmeasured_downlink_bps=160000\ncomponent_directory={:?}\n{calls}",
+        media.parent().unwrap()
+    )
+}
+
+async fn watched_pair() -> (Pair, live_log::Witnesses) {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let witnesses = live_log::start(&env.path("provisioned-broker")).await;
+    let config = call_config("").await;
+    let (daemons, broker, remote) =
+        provisioned::watched_team(&env, &config, &witnesses.config).await;
+    let (pair, _) = finish_pair(env, daemons, broker, remote, Confidentiality::Sealed).await;
+    (pair, witnesses)
+}
+
+async fn finish_pair(
+    env: Env,
+    mut daemons: Vec<Daemon>,
+    broker: Process,
+    remote: String,
+    confidentiality: Confidentiality,
+) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let mut others = Vec::new();
     for other in daemons.split_off(2) {
         let principal = up(&other, &remote).await.principal;
@@ -322,7 +348,7 @@ async fn a_person_admitted_during_a_call_finds_it_and_is_heard_in_it() {
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: true,
+        hidden_speaking: Some(true),
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -464,7 +490,7 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
     let start = CallStartRequest {
         space: pair.space,
         thread: threads.items[0].thread,
-        hidden_speaking: false,
+        hidden_speaking: Some(false),
         wake: Default::default(),
         wake_targets: vec![],
     };
@@ -537,7 +563,7 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn content_waits_for_a_recent_verification_and_leaves_with_it() {
-    let mut pair = pair().await;
+    let (mut pair, _witnesses) = watched_pair().await;
     pair.bob_joins().await;
     let minute = DurationMs::from_mins(1);
     let update = SpaceUpdateRequest {
@@ -1731,7 +1757,7 @@ fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
 /// §7.7. No age policy or queued content is needed to request an exchange.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
-    let pair = pair().await;
+    let (pair, _witnesses) = watched_pair().await;
     pair.bob_joins().await;
     let request = serde_json::to_string(&CheckpointRequest { space: pair.space }).unwrap();
     let (status, output) = pair

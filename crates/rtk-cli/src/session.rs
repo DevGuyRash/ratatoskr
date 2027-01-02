@@ -208,6 +208,19 @@ pub(crate) enum Decision {
         proposal: rtk_types::ProposalId,
         answer: rtkd_core::ceremony::ShellDecision,
     },
+    /// About a pending proposal, by touching a security key (`rtk confirm --security-key`).
+    Touch {
+        proposal: rtk_types::ProposalId,
+        /// The proposal itself, where it does not wait at this daemon.
+        given: Option<Box<rtk_api::dto::Rce<rtk_proto::Proposal>>>,
+        devices: Vec<String>,
+        decline: bool,
+    },
+    /// Which security keys decide (`rtk enroll --security-key`).
+    Keys {
+        devices: Vec<String>,
+        lost: Option<rtk_proto::ControllerKeyId>,
+    },
     /// About what the principal accepts (`rtk consent review`, `block`, `widen`, `allow-pull`).
     Consent(rtkd_core::consent::Request),
 }
@@ -227,12 +240,62 @@ pub(crate) async fn decide(
         Decision::Consent(request) => {
             rtkd_core::api::consent_locally(socket, uid, &token, &request).await
         }
+        Decision::Touch {
+            proposal,
+            given,
+            devices,
+            decline,
+        } => {
+            use rtkd_core::{ceremony, security_key};
+            let ask = async |key| {
+                let answer = ceremony::ShellDecision {
+                    code: None,
+                    decline,
+                    key: Some(key),
+                    given: given.as_deref().cloned(),
+                };
+                rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
+            };
+            let said = ask(ceremony::KeyAnswer::Show).await;
+            by_key(rtk_api::OperationId::Confirm, async {
+                let said = said?;
+                let Ok(shown) = serde_json::from_value(said.clone()) else {
+                    // It says itself why there is nothing to decide.
+                    return Ok(said);
+                };
+                match security_key::answer(&shown, &devices, decline)? {
+                    security_key::Answered::Decided(touched) => {
+                        ask(ceremony::KeyAnswer::Touched(touched)).await
+                    }
+                    security_key::Answered::Statement(signed) => {
+                        rtkd_core::api::signed_statement(&signed)
+                    }
+                }
+            })
+            .await
+        }
+        Decision::Keys { devices, lost } => {
+            by_key(
+                rtk_api::OperationId::Enroll,
+                rtkd_core::api::enroll_security_keys(socket, uid, &token, &devices, lost),
+            )
+            .await
+        }
     }
     .map_err(|error| match error.outcome() {
         Outcome::PolicyDenied => SurfaceError::Authentication,
         Outcome::TargetUnavailable => SurfaceError::TargetUnavailable,
         _ => SurfaceError::OutcomeUnknown,
     })
+}
+
+/// What a security key refused, or the person, is an answer with its reason, like the daemon's.
+async fn by_key(
+    operation: rtk_api::OperationId,
+    step: impl Future<Output = rtkd_core::Result<serde_json::Value>>,
+) -> rtkd_core::Result<serde_json::Value> {
+    step.await
+        .or_else(|error| rtkd_core::api::reported(operation, error.outcome(), None, error.reason()))
 }
 
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {
@@ -248,9 +311,12 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         agent.ticket,
     )
     .await
-    .map_err(|error| match (error.agents(), error.outcome()) {
-        (Some(reason), _) => SurfaceError::AgentsOff(reason.to_owned()),
-        (None, outcome) => match outcome {
+    .map_err(|error| match error {
+        rtkd_core::Error::Agents(reason) => SurfaceError::AgentsOff(reason),
+        rtkd_core::Error::Explained { outcome, reason } => {
+            SurfaceError::AgentRefused(outcome, reason)
+        }
+        error => match error.outcome() {
             Outcome::NotFound => SurfaceError::NoAgent,
             Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
             Outcome::NotAdmitted => SurfaceError::NotFounder,

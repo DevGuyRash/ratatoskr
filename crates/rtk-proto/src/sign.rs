@@ -225,6 +225,9 @@ pub mod classes {
     /// A ceremony confirmation over the digest of the rendered decision (§20.1).
     pub const CEREMONY_CONFIRMATION: StatementClass =
         StatementClass::new("ratatoskr.ceremony", KeyClass::Device);
+    /// A hardware authenticator's signature that a person was at it for one confirmation (§20.1).
+    pub const CEREMONY_PRESENCE: StatementClass =
+        StatementClass::new("ratatoskr.ceremony.presence", KeyClass::Controller);
     /// A bundle manifest with its freshness stamp (§5.1), signed by the exporting device.
     pub const BUNDLE_MANIFEST: StatementClass =
         StatementClass::new("ratatoskr.bundle", KeyClass::Device);
@@ -288,6 +291,7 @@ pub mod classes {
         CONTROLLER_APPROVAL,
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
+        CEREMONY_PRESENCE,
         BUNDLE_MANIFEST,
         BUNDLE_OUTBOUND,
         CARD,

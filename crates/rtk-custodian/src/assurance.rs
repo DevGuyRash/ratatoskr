@@ -182,21 +182,22 @@ impl Custodian {
                 format!("{echoes} of {total} recorded uses returned the value recognizably and were scrubbed; a value that leaves a use in changed form cannot be recognized"),
             ));
 
-            // Each secret is only as current as its own space's feed.
-            let feeds: Vec<_> = records
-                .iter()
-                .map(|record| record.feed.as_ref().and_then(crate::feed::Progress::read_at))
-                .collect();
+            // A restart or clock adjustment can make even a later-dated read stale.
+            // Report a missing read first, then a stale one, then the oldest fresh one.
             let freshness = bounds.revocation_feed_freshness();
-            let oldest = feeds.iter().copied().min().flatten();
+            let up = self.uptime();
+            let feed = records.iter().map(|record| {
+                let read = record.feed.as_ref()?.complete_read()?;
+                Some((read.is_fresh(now, up, freshness), read.at()))
+            }).min().flatten();
             let condition = Bound(Param::RevocationFeedFreshness);
             facts.push(CustodyFact {
-                at: oldest,
+                at: feed.map(|(_, at)| at),
                 within: Some(freshness),
-                ..if feeds.is_empty() {
+                ..if records.is_empty() {
                     fact(condition, None, "no secret is held here whose revocations would be read")
-                } else if let Some(at) = oldest {
-                    fact(condition, Some(at.is_fresh(now, freshness)), "the revocations of the secret read longest ago")
+                } else if let Some((fresh, _)) = feed {
+                    fact(condition, Some(fresh), "if any feed is stale, its read time is shown, otherwise the oldest read time")
                 } else {
                     fact(condition, Some(false), "the revocations of a secret held here were never read")
                 }

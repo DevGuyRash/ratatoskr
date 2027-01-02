@@ -60,6 +60,8 @@ pub struct CustodianConfig {
 }
 
 pub(crate) struct Inner {
+    #[cfg(feature = "test-support")]
+    pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     #[cfg(feature = "adapter-reference")]
     pub test_read: std::sync::OnceLock<crate::adapter::twin_review::Review>,
     #[cfg(feature = "adapter-platform")]
@@ -259,6 +261,8 @@ impl Custodian {
                 advance_counter(counter_store.as_ref(), first)?;
                 durable.state.hold_to(&bounds)?;
                 let inner = Arc::new(Inner {
+                    #[cfg(feature = "test-support")]
+                    trace: Default::default(),
                     counter,
                     #[cfg(feature = "adapter-platform")]
                     platform_sessions: Default::default(),
@@ -343,6 +347,8 @@ impl Custodian {
         let followed = std::sync::RwLock::new(durable.state.meta.followed.clone());
         let server_keys = std::sync::RwLock::new(durable.state.meta.server_keys.clone());
         let inner = Arc::new(Inner {
+            #[cfg(feature = "test-support")]
+            trace: Default::default(),
             counter,
             #[cfg(feature = "adapter-platform")]
             platform_sessions: Default::default(),
@@ -463,6 +469,37 @@ impl Custodian {
             custodian.discard_closed_issuance().await?;
         }
         Ok(custodian)
+    }
+
+    /// The endpoint found itself restored at `at` (§4.6 step 2). A snapshot of the whole machine
+    /// brings this custodian's counter back with its store, so it sees nothing itself: every slice
+    /// it holds is discarded on the endpoint's word. Told again of the same restoration, it keeps
+    /// what it was given since.
+    pub async fn endpoint_restored(&self, at: Timestamp) -> Result<()> {
+        let told = |last: Option<Timestamp>| last.is_some_and(|last| last >= at);
+        if self
+            .read(|state, _| Ok(told(state.meta.endpoint_restored_at)))
+            .await?
+        {
+            return Ok(());
+        }
+        let keys = self.keys();
+        self.transact(|txn, _| {
+            if told(txn.meta().endpoint_restored_at) {
+                return Ok(());
+            }
+            for id in txn.handle_ids() {
+                if let Some(record) = txn.handle_mut(&id) {
+                    let me = keys.named_in(&record.bundle.policy);
+                    record.state.discard_restored_slices(me);
+                }
+            }
+            txn.meta_mut().endpoint_restored_at = Some(at);
+            Ok(())
+        })
+        .await?;
+        tracing::warn!("the endpoint was restored from an earlier state: discarded its slices");
+        Ok(())
     }
 
     /// §7.11 (the fingerprint register): a register rolled back below its anchored head is
@@ -749,6 +786,10 @@ impl Custodian {
         self.inner.clock.now()
     }
 
+    pub(crate) fn uptime(&self) -> rtk_types::Uptime {
+        self.inner.clock.uptime()
+    }
+
     pub(crate) fn key_store(&self) -> &dyn KeyStore {
         self.inner.key_store.as_ref()
     }
@@ -1002,7 +1043,26 @@ impl Custodian {
         }
         // The pending write, full snapshot and quorum futures would otherwise
         // occupy space in every nested read, including local-only operations.
-        Box::pin(self.refresh_snapshot(durable)).await?;
+        // The installed caller waits ten seconds. Bound the whole refresh, including
+        // repeated reads and the vote to finish another member's prepared write.
+        let limit = std::time::Duration::from_secs(8);
+        let refresh = Box::pin(self.refresh_snapshot(durable));
+        match tokio::time::timeout(limit, refresh).await {
+            Ok(result) => result?,
+            Err(_) => {
+                // Dropping the wait cannot recall a COMMIT. Serialize the next read
+                // with it before trusting anything in memory. This call never began.
+                durable.uncertain = true;
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "deployment snapshot refresh exceeded its total wait, retry after reading the committed head",
+                    limit = limit,
+                    outcome = Outcome::Overloaded
+                );
+                return Err(Error::new(Outcome::Overloaded, "deployment snapshot wait"));
+            }
+        }
         if durable.handover.is_some() {
             return Err(Outcome::EpochStale.into());
         }

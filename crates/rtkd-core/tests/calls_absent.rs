@@ -58,7 +58,7 @@ async fn a_build_without_the_call_component_is_capability_absent() {
         Request::CallStart(CallStartRequest {
             space: SpaceId::from_bytes([1; 16]),
             thread: rtk_types::ThreadId::from_bytes([2; 16]),
-            hidden_speaking: true,
+            hidden_speaking: Some(true),
             wake: Default::default(),
             wake_targets: vec![],
         }),

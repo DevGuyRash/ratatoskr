@@ -744,7 +744,7 @@ fn device_link_requires_a_set_member_and_nonempty_derived_sas() {
         confirmed.confirmation = Signed::sign(
             CeremonyConfirmation {
                 device,
-                channel,
+                channel: channel.clone(),
                 ..confirmation.statement.clone()
             },
             key,
@@ -1546,6 +1546,8 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
         IdentityError::NotAdmitted
     );
     let credential = PrincipalCredential {
+        agent_of: None,
+        may_add_agents: false,
         recovery_receipts: Vec::new(),
         external_roles: Vec::new(),
         enrollment_passkey: None,

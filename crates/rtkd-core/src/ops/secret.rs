@@ -1283,6 +1283,9 @@ async fn plan_record(
         custodian,
     )
     .await?;
+    for clause in &policy.uses {
+        context.config.require_shared_hosting(clause)?;
+    }
     if policy.acknowledgments.accept_unevidenced_recovery {
         let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
             Error::refused(
@@ -1355,7 +1358,10 @@ async fn plan_record(
         }
         return Err(closed.refusal());
     }
-    if let Some(provision) = crate::custody::network_provision(provisioned)? {
+    // A file that only opens ports names no destination that a secret would have to be among.
+    let named = crate::custody::network_provision(provisioned)?
+        .filter(|provision| !provision.destinations.is_empty());
+    if let Some(provision) = named {
         for clause in &mut policy.uses {
             if sent_to(clause).is_none() {
                 continue;
@@ -1388,6 +1394,25 @@ async fn plan_record(
                     }
                     None => {}
                 }
+            }
+        }
+    } else if *local && !matches!(&context.custodian, Some(peer) if peer.names_own_network()) {
+        // The operator named no destination, so no internal one either (PC-76).
+        for origin in policy.uses.iter().filter_map(sent_to) {
+            let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+            if target.is_internal_address() {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Custodian,
+                    "the secret's destination is an internal address the operator did not name",
+                    port = target.port()
+                );
+                return Err(Error::refused(
+                    Outcome::ProhibitedCombination {
+                        rule: "PC-76".parse().map_err(domain)?,
+                    },
+                    "a secret goes to no internal address that the operator did not allow in the custodian's network file (`rtk operator show custodian-network`)",
+                ));
             }
         }
     }
@@ -2082,6 +2107,10 @@ async fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
+        // One budget for the whole life of a lineage: a rotation that keeps it divides nothing anew.
+        leak_holders: previous
+            .filter(|previous| previous.lineage == slot.lineage)
+            .map(UsePolicy::leak_holders),
         revocation_freshness,
     })
 }
@@ -3064,11 +3093,20 @@ async fn ceremony_inner(
                 .map_err(|_| Error::malformed("secret controller grant"))
         })
         .collect::<Result<Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>>>()?;
-    // Only an active, separately enrolled device of this principal may confirm; this
-    // device's own confirmation is `separation-required`.
+    // Apply the same grant rule to confirmations submitted directly through the API.
+    if matches!(
+        confirmation.statement.channel,
+        rtk_proto::CeremonyChannel::HardwareAuthenticator(_)
+    ) && needs_a_grant(&record.proposal)?
+    {
+        return Err(Error::refused(Outcome::SeparationRequired, GRANT_DEVICE));
+    }
+    // Only an active, separately enrolled device of this principal may confirm, or their
+    // security key where no agent reaches them. Any other confirmation of this device is
+    // `separation-required`.
     let key = endpoint
         .endpoint()
-        .secret_confirming_device(confirmation.statement.device)
+        .secret_activating_device(confirmation.statement.clone())
         .await
         .map_err(domain)?;
     let confirmed = confirmation.verify(&key).map_err(domain)?;
@@ -3086,10 +3124,10 @@ async fn ceremony_inner(
             "secret activation binding",
         ));
     }
-    // What the separate device showed and signed: the activation and these exact grants.
+    // What was shown and signed: the activation and these exact grants. The channel was judged with
+    // the key above.
     let (_, digest) = render_activation(&record.proposal, &grants)?;
-    let separated = confirmed.channel == rtk_proto::CeremonyChannel::SeparateDevice
-        && confirmed.rendered == digest;
+    let separated = confirmed.rendered == digest;
     let controllers = endpoint.endpoint().controller_set().await.map_err(domain)?;
     let grantees = grantees(&record.policy);
     let created = creation::activation_decision(&record.proposal.decision)?.1;
@@ -3604,7 +3642,7 @@ pub fn render_reveal(
     use std::fmt::Write;
     let policy = &decision.policy;
     let mut text = format!(
-        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} \"Directed not to read it\" is an instruction, not a control. Rotate the credential at its source afterwards.\n",
+        "Reveal secret {} (policy generation {}, reveal {:?}) to principal {} on device {}, sealed to its reveal key {}. Once shown, the value is readable (S3). {} Rotate the credential at its source afterwards.\n",
         policy.handle,
         policy.generation.0,
         policy.reveal,
@@ -3635,6 +3673,22 @@ pub fn render_reveal(
             grants,
         ),
     ))
+}
+
+pub(crate) const GRANT_DEVICE: &str = "this activation needs a controller's signed grant. Give the proposal to `rtkd device confirm` on another device of yours.";
+
+/// A touch confirms the decision, but the controller grants signed by a second device
+/// are separate statements (§7.11, §25 D4).
+pub(crate) fn needs_a_grant(proposal: &rtk_proto::Proposal) -> Result<bool> {
+    let (policy, created) = creation::activation_decision(&proposal.decision)?;
+    Ok(matches!(
+        created.map(|decision| decision.creation),
+        Some(Creation::Mint(_))
+    ) || rtk_secrets::policy::ControllerGrant::top_up(&policy).is_some()
+        || policy
+            .uses
+            .iter()
+            .any(|clause| policy.needed_grant(clause).is_some()))
 }
 
 /// `secret.reveal`: propose a reveal to the confirming device's key, or, once that device has
@@ -3733,8 +3787,7 @@ async fn reveal(
             record.disclosure.revealed_at = None;
             // Whoever holds one controller key can carry it out after the objection window (§12.9).
             let lasts = match record.policy.reveal {
-                Reveal::Controller => rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW
-                    .saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME),
+                Reveal::Controller => endpoint.endpoint().settling_time().await.map_err(domain)?,
                 _ => rtk_types::DurationMs::from_mins(15),
             };
             rtk_proto::Proposal {

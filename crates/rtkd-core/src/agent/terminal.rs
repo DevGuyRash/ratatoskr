@@ -12,12 +12,13 @@ use rtk_adapters::pty::{PtySession, TierCDecision, TierCWrapper, TierCWrapperInp
 use rtk_env::Clock;
 use rtk_env::log::{Step, note};
 use rtk_proto::DispatchableMessage;
-use rtk_types::{HasOutcome, WakeTier};
+use rtk_types::{HasOutcome, SpaceId, WakeTier};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 /// How often the terminal's output is read.
 const LOOK: Duration = Duration::from_millis(100);
@@ -35,6 +36,10 @@ enum Job {
 pub(super) struct Terminal {
     /// The thread that owns the harness, which ends with it, and the way to ask it.
     open: Option<(SyncSender<Job>, std::thread::JoinHandle<()>)>,
+    /// Ends the harness that is open.
+    halt: CancellationToken,
+    /// Waits for a stop of the work that the harness was last given, until it is idle again.
+    watch: Option<AbortOnDropHandle<()>>,
     retry: Instant,
     faults: u32,
 }
@@ -44,6 +49,8 @@ impl Terminal {
     pub(super) fn of(config: &AgentConfig) -> Option<Self> {
         (config.wake_tier == WakeTier::C && config.terminal.is_some()).then(|| Self {
             open: None,
+            halt: CancellationToken::new(),
+            watch: None,
             retry: Instant::now(),
             faults: 0,
         })
@@ -58,6 +65,7 @@ impl Terminal {
             .is_some_and(|(_, kept)| kept.is_finished())
         {
             self.open = None;
+            self.watch = None;
             self.fault(
                 agent,
                 adapters,
@@ -69,11 +77,16 @@ impl Terminal {
             return;
         }
         match open(&agent.config, agent.runtime.endpoint().clock()).await {
-            Ok(session) => {
+            Ok(mut session) => {
+                if let Some(sink) = agent.runtime.endpoint().decision_trace() {
+                    session.trace_decisions(sink.clone());
+                }
                 let (jobs, received) = sync_channel(1);
+                self.halt = CancellationToken::new();
+                let halt = self.halt.clone();
                 let kept = std::thread::Builder::new()
                     .name("agent-terminal".into())
-                    .spawn(move || keep(session, &received));
+                    .spawn(move || keep(session, &received, &halt));
                 let Ok(kept) = kept else {
                     self.fault(
                         agent,
@@ -130,6 +143,22 @@ impl Terminal {
         jobs.try_send(job(answer)).is_ok() && answered.await.unwrap_or(false)
     }
 
+    /// End the harness when execution is stopped for the work it is about to get (PRD §14.5): it
+    /// may ask this daemon nothing that a gate could refuse.
+    fn end_when_stopped(&self, agent: &Agent, space: SpaceId) -> AbortOnDropHandle<()> {
+        let (runtime, halt) = (agent.runtime.clone(), self.halt.clone());
+        AbortOnDropHandle::new(tokio::spawn(async move {
+            runtime.endpoint().execution_stopped([space].into()).await;
+            note!(
+                Info,
+                Step::Agent,
+                "a stop of execution ends the harness in a terminal",
+                principal = runtime.principal()
+            );
+            halt.cancel();
+        }))
+    }
+
     /// Write every wake that is due. `false` when some are left for another tier.
     pub(super) async fn deliver(&mut self, agent: &Agent) -> Result<bool> {
         let endpoint = agent.runtime.endpoint();
@@ -140,12 +169,14 @@ impl Terminal {
             if !self.ask(Job::Idle).await {
                 return Ok(false);
             }
+            self.watch = None;
             let Some(wake) = endpoint.take_terminal_wake().await.map_err(domain)? else {
                 return Ok(false);
             };
             let written = match endpoint.dispatch(wake.message).await {
                 Ok(dispatched) => {
                     let message = Box::new(dispatched.message_value);
+                    self.watch = Some(self.end_when_stopped(agent, wake.message.space));
                     self.ask(|answer| Job::Write(message, answer)).await
                 }
                 Err(error) => {
@@ -233,9 +264,9 @@ async fn open(config: &AgentConfig, clock: Arc<dyn Clock>) -> Result<PtySession>
     .map_err(|_| Error::absent("the terminal's task"))?
 }
 
-/// Own the harness until it ends or the daemon lets go of it. Its output is read all the time: a
+/// Own the harness until it ends, is to be halted or the daemon lets go of it. Its output is read all the time: a
 /// full terminal would stop it, and only a screen that has settled is judged.
-fn keep(mut session: PtySession, jobs: &Receiver<Job>) {
+fn keep(mut session: PtySession, jobs: &Receiver<Job>, halt: &CancellationToken) {
     loop {
         match jobs.recv_timeout(LOOK) {
             Err(RecvTimeoutError::Disconnected) => return,
@@ -250,6 +281,7 @@ fn keep(mut session: PtySession, jobs: &Receiver<Job>) {
                     }
                     if session.is_closed()
                         || answer.is_closed()
+                        || halt.is_cancelled()
                         || std::time::Instant::now() >= until
                     {
                         break false;
@@ -267,7 +299,7 @@ fn keep(mut session: PtySession, jobs: &Receiver<Job>) {
                 let _ = answer.send(written);
             }
         }
-        if session.is_closed() {
+        if session.is_closed() || halt.is_cancelled() {
             return;
         }
     }

@@ -29,6 +29,7 @@ on_both! {
     sender_heads_recover_after_upgrade => sender_upgrade;
     concurrent_preparations_share_one_sender_position => sender_position;
     member_transport_recovers_the_cursor_and_preserves_burn_and_epoch_order => member_transport;
+    pings_go_on_when_the_right_to_them_comes_back => returned_ping_right;
     legacy_burn_pages_redact_delivery_history_without_rewriting_the_journal => legacy_burn_page;
     legal_holds_supersede_old_ceilings_and_replay_before_expiry => hold_before_automatic_expiry;
     automatic_time_triggers_retain_checkable_proofs => automatic_time_burn;
@@ -56,6 +57,7 @@ on_both! {
     kept_files_survive_expiry_and_sweep_until_the_last_use => kept_uses;
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
     file_repair_restored_upload => restored_upload;
+    restore_counts_damaged_sealed_drafts => damaged_draft;
     lost_second_use_never_supplies_authority => lost_second_use;
     later_holds_cover_withheld_bytes => held_restore;
     repeat_restore_with_drafts_cards_and_a_returning_replica => mixed_restore;
@@ -1432,7 +1434,24 @@ async fn who_burns(env: Env) {
         };
         open_or_refusal::<AuthorityAck>(&client.call(&burn_of(id, space, &report)).await).unwrap();
     }
-    for client in [alice, bob, carol] {
+    let earlier = send_text(&mut bob, space, 1, b"from my first device").await;
+    let next_id = env.org.device_of(bob_id.principal);
+    let mut next = Client::connect(broker.addr, &env.ca, &next_id).await;
+    let replace = commit(
+        &alice.id,
+        space,
+        1,
+        Generation(1),
+        &[&next_id],
+        &[bob_id.device],
+    );
+    open_or_refusal::<SendAccepted>(&alice.call(&replace).await).unwrap();
+    assert_eq!(
+        refused(&carol.call(&burn_of(&carol_id, space, &earlier)).await),
+        Outcome::PolicyDenied
+    );
+    open_or_refusal::<AuthorityAck>(&next.call(&burn_of(&next_id, space, &earlier)).await).unwrap();
+    for client in [alice, bob, carol, next] {
         client.close().await;
     }
     broker.stop().await;
@@ -4404,6 +4423,97 @@ async fn member_transport(env: Env) {
     broker.stop().await;
 }
 
+/// PRD §10.6, §12.2: a ping goes out by its registration's capability. While that right is taken away
+/// none does, and once a role gives it back they go on, without a restart or a new registration.
+async fn returned_ping_right(env: Env) {
+    use rtk_broker::wire::{
+        PingHook, PingHookAction as Action, PingHookStatus, PolicyChange, SpaceCreate, SpaceCreated,
+    };
+    let sink = rtk_testkit::WebhookSink::start(&env.ca).await;
+    let network = rtk_net::Network::https(
+        &[sink.url()],
+        &[env.ca.cert_der().to_vec()],
+        &[(
+            sink.url().trim_end_matches("/hook").to_owned(),
+            vec!["127.0.0.1".parse().unwrap()],
+        )],
+        std::sync::Arc::new(rtk_env::SystemClock),
+    )
+    .unwrap();
+    let broker = env
+        .start(Start {
+            member_network: Some(network),
+            ..Start::default()
+        })
+        .await;
+    let owner = env.org.identity();
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = rtk_types::SpaceId::from_bytes(random16());
+    let policy = |generation, pings: bool| {
+        let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+        policy.generation = Generation(generation);
+        if pings {
+            let ping = rtk_policy::Right::new("webhook:register:ping").unwrap();
+            policy.roles.get_mut("owner").unwrap().insert(ping);
+        }
+        policy
+    };
+    open_or_refusal::<SpaceCreated>(
+        &client
+            .call(&SpaceCreate {
+                space,
+                epoch: 0,
+                policy: policy(1, true),
+                retention: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let id = rtk_types::RegistrationId::from_bytes(random16());
+    let request = |action| PingHook { space, action };
+    let declared = open_or_refusal::<PingHookStatus>(
+        &client
+            .call(&request(Action::Declare {
+                registration: id,
+                sink_url: sink.url(),
+                expires: now().saturating_add(DurationMs::from_hours(1)),
+                signing: Default::default(),
+                kind: false,
+                wake_granted: false,
+            }))
+            .await,
+    )
+    .unwrap();
+    sink.install_challenge(
+        format!("/.well-known/ratatoskr-sink/{id}"),
+        declared.challenge.unwrap().token,
+    );
+    open_or_refusal::<PingHookStatus>(&client.call(&request(Action::Verify(id))).await).unwrap();
+
+    let taken = PolicyChange {
+        space,
+        policy: policy(2, false),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&taken).await).unwrap();
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let said = message(&owner, space, 0, &spec, b"while the right is away");
+    open_or_refusal::<SendAccepted>(&client.call(&said).await).unwrap();
+    // Longer than a round, so the worker has met the refusal.
+    tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    assert!(sink.deliveries().is_empty());
+    let returned = PolicyChange {
+        space,
+        policy: policy(3, true),
+    };
+    open_or_refusal::<AuthorityAck>(&client.call(&returned).await).unwrap();
+    sink.wait_for(1, std::time::Duration::from_secs(90)).await;
+    client.close().await;
+    broker.stop().await;
+}
+
 async fn expiry_reports(env: Env) {
     use rtk_broker::wire::{KeptReports, Report, ReportsRead};
     use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject, Receipts};
@@ -5567,6 +5677,51 @@ async fn file_repair_live_sweep_does_not_block_upload() {
     writer.write_all(&u64::MAX.to_be_bytes()).unwrap();
     drop(writer);
     sent.unwrap();
+    a.close().await;
+    broker.stop().await;
+}
+
+// §19. A draft surviving only in part can have been used since the backup.
+async fn damaged_draft(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let floor = DurationMs::from_days(7);
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    let damaged = upload_file(&mut a, space).await;
+    let intact = upload_file(&mut a, space).await;
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    let chunk = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&damaged))
+        .join("0");
+    std::fs::write(&chunk, b"truncated").unwrap();
+    let broker = counting::restore_files(&env, &backup, space, Start::default())
+        .await
+        .unwrap();
+    assert_eq!(broker.report.files.missing, 1);
+    assert_eq!(broker.report.files.withheld, 2);
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    for blob in [damaged, intact] {
+        assert_eq!(
+            refused(
+                &a.call(&BlobGet {
+                    space,
+                    blob,
+                    index: 0
+                })
+                .await
+            ),
+            Outcome::NotFound
+        );
+    }
+    assert_eq!(std::fs::read(chunk).unwrap(), b"truncated");
     a.close().await;
     broker.stop().await;
 }

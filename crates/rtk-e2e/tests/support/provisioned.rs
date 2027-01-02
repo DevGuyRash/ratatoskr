@@ -346,6 +346,7 @@ async fn deployment(
         (None, ""),
         None,
         None,
+        None,
     )
     .await
 }
@@ -362,6 +363,7 @@ pub async fn restricted_team(
         None,
         &(EnrollAs::Agent, true),
         (Some(faults), ""),
+        None,
         None,
         None,
     )
@@ -391,6 +393,7 @@ pub async fn journal_team(
         (None, ""),
         None,
         Some(configure),
+        None,
     )
     .await
 }
@@ -407,6 +410,7 @@ pub async fn recovery_team(env: &Env) -> (Vec<Daemon>, Process, String) {
         (None, ""),
         Some(AgentDevice::Standalone(3)),
         None,
+        None,
     )
     .await
 }
@@ -419,6 +423,7 @@ pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Proce
         None,
         &(EnrollAs::Agent, true),
         (None, rates),
+        None,
         None,
         None,
     )
@@ -437,6 +442,27 @@ pub async fn named_team(env: &Env) -> (Vec<Daemon>, Process, String) {
         (None, ""),
         Some(AgentDevice::Named),
         None,
+        None,
+    )
+    .await
+}
+
+/// Two known agents whose devices can observe the broker's current head directly.
+pub async fn watched_team(
+    env: &Env,
+    config: &str,
+    witnesses: &rtk_broker::witnessing::JournalWitnessing,
+) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[config, config],
+        true,
+        None,
+        &(EnrollAs::Agent, true),
+        (None, ""),
+        None,
+        None,
+        Some(witnesses),
     )
     .await
 }
@@ -457,6 +483,7 @@ async fn deployment_with_faults(
     (faults, broker_extra): (Option<&str>, &str),
     agent: Option<AgentDevice>,
     journal: Option<&(dyn Fn(&Path) + Sync)>,
+    witnesses: Option<&rtk_broker::witnessing::JournalWitnessing>,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -545,6 +572,19 @@ async fn deployment_with_faults(
         &anchors,
         broker_extra,
     );
+    if let Some(watched) = witnesses {
+        let text = std::fs::read_to_string(&broker_config).unwrap();
+        let text = text.replace(
+            "[journal.authority]",
+            "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+        );
+        std::fs::write(&broker_config, text).unwrap();
+        std::fs::write(
+            broker_state.join("witnessing.rce"),
+            rtk_codec::to_vec(watched).unwrap(),
+        )
+        .unwrap();
+    }
     if let Some(configure) = journal {
         configure(&broker_config);
     }
@@ -592,7 +632,14 @@ async fn deployment_with_faults(
             rtk_codec::to_vec(&remote).unwrap(),
         )
         .unwrap();
-        if !known.is_empty() && log.is_none() {
+        if let Some(watched) = witnesses {
+            static_kt::pin_live(
+                state.path(),
+                &remote,
+                rtk_sdk::local_broker::kt_trust(&broker_state).unwrap(),
+                watched,
+            );
+        } else if !known.is_empty() && log.is_none() {
             static_kt::pin(state.path());
         }
         if let Some(log) = &log {
@@ -621,11 +668,17 @@ async fn deployment_with_faults(
             // Authenticate the same organization and allow contact through
             // day three. Only the deputies' administrative role should lapse.
             let lifetime = DurationMs::from_days(if agent.is_some() { 4 } else { 1 });
-            let live = log.as_ref().map(|_| {
-                let broker = format!("https://{address}");
-                let network = crate::support::local_https(remote.ca.clone(), &broker);
-                rtk_sdk::KtSource { broker, network }
-            });
+            let live = if witnesses.is_some() {
+                let source = runtime.kt_source().await.unwrap();
+                static_kt::observe(&runtime, &source).await;
+                Some(source)
+            } else {
+                log.as_ref().map(|_| {
+                    let broker = format!("https://{address}");
+                    let network = crate::support::local_https(remote.ca.clone(), &broker);
+                    rtk_sdk::KtSource { broker, network }
+                })
+            };
             let introduce = async |runtime: &EndpointRuntime| {
                 let endpoint = runtime.endpoint();
                 for (facts, identity) in known.iter().zip(&identities) {

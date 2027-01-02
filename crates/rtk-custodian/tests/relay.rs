@@ -1121,6 +1121,123 @@ async fn a_secret_handed_over_again_after_a_loss_brings_no_budget_back() {
     assert_eq!(b.custodian.explain(uncounted.handle).await.unwrap().cap, 0);
 }
 
+/// Import `value` at a custodian of the creator's that is no recipient, sealed to `to`.
+async fn import_for(
+    creator: &Creator,
+    policy: &UsePolicy,
+    value: &[u8],
+    to: &Party,
+) -> SecretPayload {
+    let home = Party::new(0xEE).await;
+    let mut request = creator.request(
+        policy,
+        IngestOrigin::ImportFromDevice,
+        home.custodian.identity().custodian_key,
+        value.len(),
+        home.env.now(),
+    );
+    request.recipients = vec![to.target()];
+    let value = zeroize::Zeroizing::new(value.to_vec());
+    let answer = home.custodian.put(&creator.context(), request, value).await;
+    assert!(
+        matches!(answer, IngestAnswer::PendingActivation { .. }),
+        "{answer:?}"
+    );
+    let device = device_key();
+    sealed(
+        home.custodian
+            .activate(
+                &creator.context(),
+                policy.handle,
+                &creator.confirm(&device, policy.handle, policy.generation, home.env.now()),
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    )
+}
+
+/// CI-3′, SEC-7.11 relay: a value given twice is one secret here, under the lineage it came with
+/// first. The second handle can be passed on too, and what goes along leaves the one budget.
+#[tokio::test]
+async fn a_value_held_twice_is_relayed_from_its_one_leakage_budget() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let value = random32();
+    let policies = [(); 2].map(|()| policy_for(&creator, &[(&b, 3)], &[&c], 1));
+    assert_ne!(policies[0].lineage, policies[1].lineage);
+    for policy in &policies {
+        let payload = import_for(&creator, policy, &value, &b).await;
+        b.custodian
+            .accept(payload, b.facts(&creator, &[]))
+            .await
+            .unwrap();
+    }
+    let second = &policies[1];
+    let whole = b.custodian.explain(second.handle).await.unwrap();
+    assert_eq!(whole.remaining_bits, f64::from(whole.cap));
+
+    let child = child_of(second, &c, 1);
+    let call = b.relay(second, &child, &c);
+    let (payload, _, _) = b.custodian.relay(call).await.unwrap();
+    c.custodian
+        .accept(payload, c.facts(&creator, &[&b]))
+        .await
+        .unwrap();
+    let given = c.custodian.explain(second.handle).await.unwrap();
+    for policy in &policies {
+        let kept = b.custodian.explain(policy.handle).await.unwrap();
+        assert!(kept.remaining_bits < whole.remaining_bits);
+        assert!(kept.remaining_bits + given.remaining_bits <= f64::from(whole.cap));
+    }
+}
+
+/// SEC-7.11-LEDGER, "one budget per lineage, held in slices": the custodians of one lineage together
+/// never hold more than its cap. One that a rotation adds may use the secret, and gets no part of a
+/// budget that is given out already; a rotation that divides it again is refused.
+#[tokio::test]
+async fn a_recipient_added_by_a_rotation_gets_no_second_leakage_budget() {
+    let creator = Creator::new(1);
+    let (b, c) = (Party::new(3).await, Party::new(4).await);
+    let first = policy_for(&creator, &[(&b, 2)], &[], 0);
+    b.custodian
+        .accept(seal(&creator, &first, &[&b]).await, b.facts(&creator, &[]))
+        .await
+        .unwrap();
+    let alone = b.custodian.explain(first.handle).await.unwrap();
+    assert_eq!(alone.remaining_bits, f64::from(alone.cap));
+
+    let both = policy_for(&creator, &[(&b, 2), (&c, 2)], &[], 0);
+    let mut second = first.clone();
+    second.generation = rtk_types::Generation(2);
+    second.recipients = both.recipients;
+    second.budget = both.budget;
+    let divided = seal(&creator, &second, &[&b, &c]).await;
+    let refused = b
+        .custodian
+        .accept(divided, b.facts(&creator, &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome, Outcome::PolicyDenied);
+
+    second.leak_holders = Some(first.leak_holders());
+    let payload = seal(&creator, &second, &[&b, &c]).await;
+    let mut held = 0.0;
+    for party in [&b, &c] {
+        party
+            .custodian
+            .accept(payload.clone(), party.facts(&creator, &[]))
+            .await
+            .unwrap();
+        let shown = party.custodian.explain(second.handle).await.unwrap();
+        assert_eq!(shown.cap, alone.cap);
+        held += shown.remaining_bits;
+        let cell = party.cell().await;
+        done(&party.custodian.use_secret(party.call(&cell, &second)).await);
+    }
+    assert!(held <= f64::from(alone.cap), "{held} bits are held");
+}
+
 /// SEC-7.11-LEDGER, R-IND': a creator that calls a value generated does not win a fresh leakage
 /// budget for one this custodian holds already, whatever lineage the rotation names.
 #[tokio::test]
@@ -1128,41 +1245,7 @@ async fn a_known_value_called_generated_starts_no_lineage_of_its_own() {
     let creator = Creator::new(1);
     let b = Party::new(3).await;
     let value = random32();
-    let sealed_again = async |policy: &UsePolicy| {
-        let home = Party::new(0xEE).await;
-        let mut request = creator.request(
-            policy,
-            IngestOrigin::ImportFromDevice,
-            home.custodian.identity().custodian_key,
-            value.len(),
-            home.env.now(),
-        );
-        request.recipients = vec![b.target()];
-        let answer = home
-            .custodian
-            .put(
-                &creator.context(),
-                request,
-                zeroize::Zeroizing::new(value.to_vec()),
-            )
-            .await;
-        assert!(
-            matches!(answer, IngestAnswer::PendingActivation { .. }),
-            "{answer:?}"
-        );
-        let device = device_key();
-        sealed(
-            home.custodian
-                .activate(
-                    &creator.context(),
-                    policy.handle,
-                    &creator.confirm(&device, policy.handle, policy.generation, home.env.now()),
-                    &device.verifying_key(),
-                    &[],
-                )
-                .await,
-        )
-    };
+    let sealed_again = async |policy: &UsePolicy| import_for(&creator, policy, &value, &b).await;
     let first = policy_for(&creator, &[(&b, 2)], &[], 0);
     let payload = sealed_again(&first).await;
     b.custodian

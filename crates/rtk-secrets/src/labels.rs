@@ -1,7 +1,7 @@
 //! Normative handle wording (§20, Appendix G) and honest assurance inputs. These are
 //! claims about the design; S2's protocol evidence remains `unreviewed` in this build.
 use crate::budget::BudgetMode;
-use crate::custody::{CarryMode, Custody, KindBasis};
+use crate::custody::{CarryMode, CryptoOutput, Custody, KindBasis};
 use crate::epoch::OperatorGuarantee;
 use crate::ledger::LeakageLedger;
 use crate::machine::UseState;
@@ -18,6 +18,13 @@ pub const OTHER_BEARER: &str = "never given to your agent; secret from it only i
 pub const PASS_THROUGH: &str = "never given to your agent, but not secret from it if it tries";
 pub const DESTINATION_HOLDS_VALUE: &str = "the destination holds the value.";
 pub const BEARER_AUTHORITY: &str = "the destination holds independently exercisable authority until the issuer expires or revokes it.";
+/// Why a read is no longer compared with its twin's.
+pub const TWINS_DIFFERED: &str = "this secret and its twin were answered differently twice, so the destination's answers may tell something about the value.";
+/// What brings the comparison back.
+pub const NEW_PAIR: &str =
+    "To have reads compared again, replace the secret with a newly issued pair.";
+/// What the comparison cannot tell from an ordinary failure.
+pub const UNANSWERED_IS_NO_MISMATCH: &str = "a connection that ends before the destination answers counts as a failure, not as a difference. A destination could end one on purpose, and that isn't noticed.";
 pub const MRA3_CONDITION: &str = "mediated writes/twinless reads: reviewed, not tested (T-DNR)";
 pub const WRITE_RESIDUAL: &str = "write side effects: reviewed, not tested (T-ORP-CHANNEL)";
 pub const CHARGED_SCOPE: &str = "Q_L covers charged channels only: veiled output, C1, C3, C4, declared predicates, and charged mode; it does not cover uncharged MRA-1/2/3 mediated responses.";
@@ -49,7 +56,9 @@ pub fn carry_assurance(mode: CarryMode, reviewed: bool) -> &'static str {
         CarryMode::S2Contained => {
             "Containment; opacity none: reveal-equivalent against an agent that tries; unreviewed."
         }
-        CarryMode::S3 => "Advisory, no bound.",
+        CarryMode::S3 => {
+            "Advisory, no bound. \"Directed not to read it\" is an instruction, not a control."
+        }
     }
 }
 /// Who may have the value shown, where the policy lets anybody (§7.11, S3).
@@ -197,6 +206,7 @@ pub fn use_labels(
     l: &LeakageLedger,
     adapters: Adapters<'_, '_>,
     colluding: bool,
+    enforcement: Option<EnforcementClass>,
 ) -> Vec<String> {
     let mut labels: Vec<_> = readable(p.reveal).into_iter().collect();
     if l.tier() == crate::ledger::Tier::L {
@@ -210,6 +220,10 @@ pub fn use_labels(
     }
     for u in &p.uses {
         let class = current_class(u, p, l, adapters);
+        labels.push(match enforcement {
+            Some(level) => format!("Use {:?} ({class}), enforcement {level}.", u.name),
+            None => format!("Use {:?} ({class}).", u.name),
+        });
         let adapter = adapters.and_then(|a| a.get(&u.name));
         if let Some(a) = adapter {
             if class == UseClass::Mediated(MraClass::Mra2)
@@ -224,17 +238,42 @@ pub fn use_labels(
                 ));
             }
 
-            if a.key_bound
-                && let Some((objects, principal)) = &a.signing_authority
-            {
-                labels.push(format!(
-                    "your agent can cause the gate to sign {objects} as {principal} within budget"
-                ));
+            if class == UseClass::Mediated(MraClass::Mra2) {
+                labels.push(format!("{}: {UNANSWERED_IS_NO_MISMATCH}", u.name));
             }
-            if a.crypto_output == Some(crate::custody::CryptoOutput::PublicDecryption)
-                && l.tier() != crate::ledger::Tier::L
+            if let Some(gate) = a
+                .twin
+                .filter(|gate| gate.fallback() && gate.matches(u, l.id(), p.creator))
             {
-                labels.push("read right over everything encrypted to that key".into());
+                let now = if gate.nothing_left() {
+                    "No more reads are made with it, and each one asked for answers `sealed`."
+                } else {
+                    "Its reads are no longer compared (MRA-3) and leave out what differed."
+                };
+                labels.push(format!("{}: {TWINS_DIFFERED} {now} {NEW_PAIR}", u.name));
+            }
+
+            match (a.crypto_output, &a.signing_authority) {
+                (Some(CryptoOutput::PublicDecryption), _) if l.tier() != crate::ledger::Tier::L => {
+                    labels.push("read right over everything encrypted to that key".into());
+                }
+                // A MAC comparison takes a candidate tag and releases only a verdict.
+                (Some(CryptoOutput::Mac), _) if a.whole_value_candidate => {
+                    labels.push("your agent can check a presented webhook signature, receiving only the verdict".into());
+                }
+                (
+                    Some(
+                        CryptoOutput::PublicSignature
+                        | CryptoOutput::AttachedSignature
+                        | CryptoOutput::Mac,
+                    ),
+                    Some((objects, principal)),
+                ) if a.key_bound => {
+                    labels.push(format!(
+                        "your agent can cause the gate to sign {objects} as {principal} within budget"
+                    ));
+                }
+                _ => {}
             }
             if l.tier() == crate::ledger::Tier::L && a.reads_own_verifier {
                 labels.push(rtk_types::REVEAL_EQUIVALENT_LABEL.into());
@@ -362,7 +401,13 @@ pub fn handle_panel(
             version.origin, version.importer
         ));
     }
-    labels.extend(use_labels(p, l, evidence.adapters, colluding));
+    labels.extend(use_labels(
+        p,
+        l,
+        evidence.adapters,
+        colluding,
+        Some(enforcement),
+    ));
     for agent in state.revealed_agents() {
         labels.push(format!("revealed by equivalence to {agent}"));
     }

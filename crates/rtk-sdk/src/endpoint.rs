@@ -204,13 +204,14 @@ impl Inner {
         }
     }
 
-    /// The adopted WebAuthn verifier, when the deployment supplied one: passkey assertions are
-    /// verified with it, and without it a passkey's statements and bindings are refused (§4.11).
-    pub(crate) fn webauthn(&self) -> Option<&dyn rtk_identity::WebAuthnVerifier> {
-        self.webauthn.get().map(|verifier| {
-            let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
-            verifier
-        })
+    /// The adopted WebAuthn verifier the deployment supplied for the passkeys of its relying party.
+    /// Without one their statements and bindings are refused, and only what a security key signed
+    /// for Ratatoskr's own programs is verified (§4.11).
+    pub(crate) fn webauthn(&self) -> &dyn rtk_identity::WebAuthnVerifier {
+        match self.webauthn.get() {
+            Some(verifier) => verifier.as_ref(),
+            None => &rtk_identity::SecurityKeysOnly,
+        }
     }
 
     pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {
@@ -388,8 +389,18 @@ pub(crate) fn with_space_mls<T>(
     space: SpaceId,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
+    with_space_mls_judged(ctx, space, |_, p, v| apply(p, v))
+}
+
+/// [`with_space_mls`] for a commit whose admissions are judged by what this endpoint holds. MLS has
+/// the endpoint's randomness meanwhile, and judging draws none.
+pub(crate) fn with_space_mls_judged<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
     crate::succession::require_ready(ctx, space)?;
-    with_mls_read(ctx, apply)
+    with_mls_judged(ctx, apply)
 }
 
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
@@ -397,6 +408,13 @@ pub(crate) fn with_space_mls<T>(
 pub(crate) fn with_mls_read<T>(
     ctx: &mut Ctx<'_>,
     apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    with_mls_judged(ctx, |_, p, v| apply(p, v))
+}
+
+fn with_mls_judged<T>(
+    ctx: &mut Ctx<'_>,
+    apply: impl FnOnce(&Ctx<'_>, &Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
 ) -> Result<T> {
     let tx = ctx.tx;
     let now = ctx.now;
@@ -408,8 +426,11 @@ pub(crate) fn with_mls_read<T>(
         profiles: &inner.profiles,
         verify_certificate: &check,
     };
-    let p = Provider::new(&inner.crypto, &mut *ctx.rng, tx);
-    apply(&p, &v)
+    // A type without a size: nothing is allocated, and nothing leaks.
+    let lent = std::mem::replace(&mut ctx.rng, Box::leak(Box::new(rtk_crypto::OsRng)));
+    let result = apply(ctx, &Provider::new(&inner.crypto, &mut *lent, tx), &v);
+    ctx.rng = lent;
+    result
 }
 
 /// The capabilities this build supports: every active mandatory-security capability plus the
@@ -1401,10 +1422,7 @@ impl Inner {
             if committed {
                 self.regressed
                     .store(hold, std::sync::atomic::Ordering::Release);
-            } else if matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            ) {
+            } else if matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed()) {
                 self.regressed
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -1419,10 +1437,7 @@ impl Inner {
         if committed && let Some(state) = startup_change.get() {
             *self.startup.lock().unwrap_or_else(PoisonError::into_inner) = state;
         } else if startup_change.get().is_some()
-            && matches!(
-                &result,
-                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
-            )
+            && matches!(&result, Err(SdkError::Store(e)) if e.may_have_committed())
         {
             // A lost commit reply cannot authorize using a possibly restored ratchet. A new
             // authenticated startup comparison recovers the durable state.

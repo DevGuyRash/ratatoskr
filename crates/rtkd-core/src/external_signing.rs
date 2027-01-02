@@ -338,7 +338,8 @@ impl Agent {
             .first()
             .ok_or_else(|| Error::denied("no local controller for identity attestation"))?;
         let now = endpoint.now();
-        let limit = now.saturating_add(rtk_types::defaults::EXTERNAL_KEY_ROLE_BINDING_LIFETIME);
+        let bounds = endpoint.security_bounds().await.map_err(domain)?;
+        let limit = now.saturating_add(bounds.external_key_role_binding_lifetime());
         let expiry = self.expires.map_or(limit, |t| t.min(limit));
         if expiry <= now {
             return Err(Error::denied("expired external key"));

@@ -155,6 +155,7 @@ fn view(
         Some((DelegateEnd::Expired, _)) => dto::DelegateState::Expired,
         Some((DelegateEnd::Revoked, _)) => dto::DelegateState::Revoked,
         Some((DelegateEnd::Stopped, _)) => dto::DelegateState::DaemonStopped,
+        Some((DelegateEnd::Halted, _)) => dto::DelegateState::WorkStopped,
     };
     dto::DelegateView {
         principal: delegate.principal,
@@ -194,7 +195,10 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
     let operation = request.operation();
     let context = &live.parent;
     if !live.is_confined() {
-        context.unconfined_agent(&live.delegate.principal.to_string());
+        context.unconfined_agent(
+            context.endpoint()?.principal(),
+            &live.delegate.principal.to_string(),
+        );
     }
     // The daemon may have stopped the endpoint since this delegate was created.
     let endpoint = context.endpoint()?;

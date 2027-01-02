@@ -178,6 +178,16 @@ fn canonical_whole_path_matrix_on_postgresql() {
         }
     };
     let pools = runtime.block_on(tls::TlsPools::configure(&mut cluster));
+    let files = rtk_harness::file_scenario_on(
+        0,
+        Postgres {
+            admin: pools.pool(cluster.config("postgres"), 1),
+            primary: pools.pool(cluster.config("canonical_live"), 4),
+        },
+    )
+    .unwrap();
+    assert_eq!(files.len(), 6);
+    assert!(files.iter().all(|(_, ok)| *ok), "{files:?}");
     let report = rtk_harness::scenario::canonical_scenario_on(0, || {
         Ok(Postgres {
             admin: pools.pool(cluster.config("postgres"), 1),
@@ -213,7 +223,7 @@ fn check_matrix(report: rtk_harness::Report) {
     assert!(report.cases.iter().all(|c| {
         c.missing
             .iter()
-            .any(|gap| gap.contains("W5") && gap.contains("bound-use") && gap.contains("relay"))
+            .any(|gap| gap.contains("first green run") && gap.contains("bound-use"))
     }));
     assert_eq!(report.cases.len(), 56);
     for case in &report.cases {

@@ -13,6 +13,7 @@ use rtk_types::{
     DeviceId, Discoverability, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Requester-signed admission intent. It carries no note or private consent rule.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +59,132 @@ pub(crate) struct PendingJoinRequest {
     pub client_class: rtk_types::ClientClass,
     /// What the requester's device declares about where it sends what it reads.
     pub egress: Option<Signed<rtk_labels::inventory::EgressDeclaration>>,
+    /// What the requester signed, for a holder that could not read it when it came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed: Option<Signed<crate::JoinRequestData>>,
+}
+
+/// A request that came while this device could not read it: only a holder of the key can.
+const UNREAD: &str = "join-request-unread";
+#[derive(Serialize, Deserialize)]
+struct Unread {
+    device: DeviceId,
+    principal: PrincipalId,
+    expires: Timestamp,
+}
+/// Remember that such a request came. The broker holds a space to a limited number of them.
+fn note_unread(ctx: &Ctx<'_>, sealed: &SealedJoinRequest) -> Result<()> {
+    let intent = &sealed.intent.statement;
+    let space = sealed.sealed.key.space;
+    for (key, unread) in ctx.tx.scan::<Unread>(UNREAD, space.as_bytes())? {
+        if unread.expires <= ctx.now {
+            ctx.tx.delete(UNREAD, &key)?;
+        }
+    }
+    let expires = intent
+        .expires
+        .min(crate::admission_key::request_expiry(ctx)?);
+    ctx.tx.put(
+        UNREAD,
+        &request_key(space, sealed.request),
+        &Unread {
+            device: sealed.sealed.device,
+            principal: sealed.sealed.requester,
+            expires,
+        },
+    )
+}
+/// Whether a request into `space` may wait that this device cannot read.
+pub(crate) fn unread_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let unread = ctx.tx.scan::<Unread>(UNREAD, space.as_bytes())?;
+    Ok(unread.iter().any(|(_, unread)| unread.expires > ctx.now))
+}
+/// `request`, or every request into `space`, needs nobody to read it for this device any more.
+pub(crate) fn forget_unread(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: Option<RequestId>,
+) -> Result<()> {
+    if let Some(request) = request {
+        return ctx.tx.delete(UNREAD, &request_key(space, request));
+    }
+    for (key, _) in ctx.tx.scan::<Unread>(UNREAD, space.as_bytes())? {
+        ctx.tx.delete(UNREAD, &key)?;
+    }
+    Ok(())
+}
+/// The same for whatever `member` asked, once it is in.
+pub(crate) fn forget_unread_of(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    for (key, unread) in ctx.tx.scan::<Unread>(UNREAD, space.as_bytes())? {
+        if (unread.principal, unread.device) == (member.principal, member.device) {
+            ctx.tx.delete(UNREAD, &key)?;
+        }
+    }
+    Ok(())
+}
+/// The requests into `space` that this device can read and nobody decided, as far as it knows.
+pub(crate) fn undecided(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<PendingJoinRequest>> {
+    let mut open = Vec::new();
+    for (_, asked) in ctx
+        .tx
+        .scan::<PendingJoinRequest>(kind::JOIN_REQUEST, space.as_bytes())?
+    {
+        if asked.expires > ctx.now
+            && crate::join_flow::decision(ctx, space, asked.request)? == Decision::None
+        {
+            open.push(asked);
+        }
+    }
+    Ok(open)
+}
+/// What an approver is told about the requests that it cannot read (§13.9), instead of nothing.
+fn unread_notice(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Option<String>> {
+    let mut waiting = BTreeMap::<SpaceId, usize>::new();
+    for (key, unread) in ctx.tx.scan::<Unread>(UNREAD, &[])? {
+        let Some(space) = key.get(..16).and_then(|id| id.try_into().ok()) else {
+            continue;
+        };
+        let space = SpaceId::from_bytes(space);
+        if unread.expires > ctx.now && only.is_none_or(|only| only == space) {
+            *waiting.entry(space).or_default() += 1;
+        }
+    }
+    let me = ctx.principal()?;
+    let mut notices = Vec::new();
+    for (space, count) in waiting {
+        let Some(record) = crate::space::find(ctx.tx, space)? else {
+            continue;
+        };
+        if !record.is_operational() || !may_decide(ctx, &record)? {
+            continue;
+        }
+        let (readers, _) = crate::admission_key::readers(ctx, space)?;
+        let mut earlier = BTreeSet::new();
+        for member in crate::space::roster(ctx, space)? {
+            if member.principal != me
+                && readers.contains(&crate::chain::slot_of(ctx.tx, space, &member)?)
+            {
+                earlier.insert(member.principal);
+            }
+        }
+        let mut names = Vec::new();
+        for principal in earlier {
+            names.push(crate::who::Who::of(ctx, principal)?.to_string());
+        }
+        let who = if names.is_empty() {
+            "whoever could decide before you".to_owned()
+        } else {
+            names.join("; ")
+        };
+        notices.push(format!(
+            "Join requests into {space} that came before you could read them, and may still wait: {count}. Who can decide them, and hands them on to you once online: {who}."
+        ));
+    }
+    Ok((!notices.is_empty()).then(|| notices.join(" ")))
 }
 
 /// The KeyPackage a pending request of this device named: approval adds exactly that one.
@@ -214,7 +341,7 @@ pub(crate) fn comparison_proof(
     let devices = crate::facts::load(ctx.tx, ctx.principal()?)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
         .device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-    approval.verify(&devices, &context_of(ctx, &asked)?, ctx.now)?;
+    approval.verify(ctx, &devices, &context_of(ctx, &asked)?, ctx.now)?;
     Ok(approval)
 }
 
@@ -264,6 +391,12 @@ pub(crate) struct SealedJoinRequest {
     pub request: RequestId,
     pub sealed: crate::EncryptedJoinRequest,
     pub intent: Signed<JoinIntent>,
+}
+impl SealedJoinRequest {
+    /// Whether this device sent it.
+    pub fn is_own(&self, ctx: &Ctx<'_>) -> Result<bool> {
+        Ok((self.sealed.requester, self.sealed.device) == (ctx.principal()?, ctx.inner.device))
+    }
 }
 
 /// A pending request as those who decide it see it. Everything the requester wrote is untrusted
@@ -444,6 +577,7 @@ impl Endpoint {
                         key_package,
                         client_class: certificate.client_class,
                         egress: ctx.tx.get("prepared-join-egress", space.as_bytes())?,
+                        signed: None,
                     },
                 )?;
                 let sealed = crate::admission_key::seal_join_request_ctx(
@@ -532,8 +666,14 @@ impl Endpoint {
                 "Admission decisions waiting. Join requests in `rtk join list` ({count}). Link redemptions in `rtk link list` ({links}). Compare codes independently before approving."
                 ));
             }
+            notices.extend(unread_notice(ctx, only)?);
             Ok((!notices.is_empty()).then(|| notices.join(" ")))
         }).await
+    }
+
+    /// The requests that this principal could decide and this device cannot read, in words.
+    pub async fn unread_join_requests(&self, only: Option<SpaceId>) -> Result<Option<String>> {
+        self.run(move |ctx| unread_notice(ctx, only)).await
     }
 
     /// Read one pending request by its stable surface identity.
@@ -611,9 +751,11 @@ impl Endpoint {
 pub(crate) fn store_join_request(
     ctx: &mut Ctx<'_>,
     request: RequestId,
-    data: crate::JoinRequestData,
+    signed: Signed<crate::JoinRequestData>,
     intent: Signed<JoinIntent>,
 ) -> Result<()> {
+    let data = signed.statement.clone();
+    let space = data.space;
     verify_intent(
         ctx.tx,
         ctx.now,
@@ -667,8 +809,10 @@ pub(crate) fn store_join_request(
             key_package: data.key_package,
             client_class: data.client_class,
             egress: data.egress,
+            signed: Some(signed),
         },
-    )
+    )?;
+    forget_unread(ctx, space, Some(request))
 }
 
 pub(crate) fn open_and_store_join_request(
@@ -691,11 +835,6 @@ pub(crate) fn receive_join_notice(
         return Ok(());
     }
     let record = crate::space::load(ctx.tx, space)?;
-    let holder = record.policy.holds_at(ctx.principal()?, "invite", ctx.now)
-        || record.policy.holds_at(ctx.principal()?, "admit", ctx.now);
-    if !holder {
-        return Ok(());
-    }
     // Rejected airlock items do not hold the ordered cursor. The shared notice handler
     // retains transient authority failures for retry when feeds or identity facts change.
     let sealed_request = rtk_codec::from_slice::<SealedJoinRequest>(sealed)
@@ -707,8 +846,12 @@ pub(crate) fn receive_join_notice(
         return Err(Outcome::Malformed.into());
     }
     // This device's own request, from before it came in.
-    if sealed_request.sealed.device == ctx.inner.device {
+    if sealed_request.is_own(ctx)? {
         return Ok(());
+    }
+    // Whoever cannot read it yet may be asked to decide it before it lapses.
+    if !may_decide(ctx, &record)? || !crate::admission_key::readers(ctx, space)?.1 {
+        return note_unread(ctx, &sealed_request);
     }
     open_and_store_join_request(ctx, sealed_request)
 }
@@ -1054,7 +1197,7 @@ pub(crate) fn card_current(
 
 /// Set the listing fields of the broker policy this endpoint publishes for `record` (§13.1,
 /// §13.9). The sealed discoverability is published as is, except that a Listed space stays
-/// Unlisted at the broker until its card can carry the admission key every current holder shares;
+/// Unlisted at the broker until its card can carry an admission key that only current holders have;
 /// the current card is reused, or a holder of `list` signs one for the current key.
 pub(crate) fn apply_listing(
     ctx: &mut Ctx<'_>,

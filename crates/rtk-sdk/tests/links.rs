@@ -409,7 +409,21 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     assert_eq!(again.link, prepared.link);
     assert_eq!(again.request, prepared.request);
 
+    assert!(
+        endpoint
+            .committed_link_declaration(prepared.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let created = world.client.create_link(prepared.link).await.unwrap();
+    let local = endpoint
+        .committed_link_declaration(prepared.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(local.link, prepared.link);
+    assert_eq!(local.expiry, created.summary.declaration.expiry);
     assert_eq!(created.summary.declaration.link, prepared.link);
     assert_eq!(created.summary.state, State::Live);
     assert!(created.summary.public_url.contains("/l/"));
@@ -822,6 +836,45 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         "the snapshot says what it skipped"
     );
     assert_eq!(made.created.summary.declaration.skipped, vec![withheld]);
+    shutdown(world).await;
+}
+
+/// PC-60: a link would show such a message as often as somebody opens it. One that only ends at a
+/// time is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_message_whose_views_are_counted() {
+    use rtk_types::BurnTrigger::{AfterDuration, AfterNReads, ViewOnce};
+    let world = world().await;
+    let (space, _) = space_with_message(&world, "beside a counted one").await;
+    let endpoint = &world.alice.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let day = DurationMs::from_days(1);
+    for (trigger, refused) in [
+        (AfterDuration { after: day }, false),
+        (ViewOnce, true),
+        (AfterNReads { n: 2 }, true),
+    ] {
+        let text = rtk_proto::TextPayload {
+            text: "counted or not".into(),
+            supersedes: None,
+        };
+        let mut compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let sent = endpoint.send(compose).await.unwrap();
+        world.client.wait_accepted(sent, WAIT).await.unwrap();
+        let message = endpoint.sent_ref(sent).await.unwrap();
+        let input = view(space, vec![message], LinkLevel::L1, &world);
+        let prepared = endpoint.prepare_link(input, world.origin(), None).await;
+        assert_eq!(
+            prepared.err().map(|error| error.outcome()),
+            refused.then_some(Outcome::PolicyDenied),
+            "{trigger:?}"
+        );
+    }
     shutdown(world).await;
 }
 
@@ -1579,6 +1632,13 @@ async fn a_member_learns_a_declared_link_and_only_those_who_may_can_revoke_it() 
         bob.endpoint.link_scope(boxed.link).await.unwrap() == Some(space)
     })
     .await;
+    assert!(
+        bob.endpoint
+            .committed_link_declaration(boxed.link)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // A member who neither made the link nor holds its right cannot end it.
     assert_eq!(
         bob_client
@@ -2268,48 +2328,85 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
 /// box (§12.2), and no longer once he is taken out of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_role_lets_a_member_create_links() {
-    let world = world().await;
+    let mut world = world().await;
     let space = bare_space(&world).await;
     let (bob, bob_client) = second_member(&world, space, 316).await;
     let input = drop_input(space, LinkLevel::L1, 2, &world);
-    let prepare = || {
-        bob.endpoint
-            .prepare_link(input.clone(), world.origin(), None)
-    };
-    assert_eq!(
-        prepare().await.unwrap_err().outcome(),
-        Outcome::PolicyDenied
-    );
-    let write = async |expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
-        let id = world
-            .alice
-            .endpoint
-            .write_role(
-                space,
-                rtk_sdk::RoleWrite {
-                    role: "publishers".into(),
-                    expected: rtk_types::Generation(expected),
-                    rights: ["link:create:L1", "declassify", "request:root"]
-                        .into_iter()
-                        .map(|right| rtk_policy::Right::new(right).unwrap())
-                        .collect(),
-                    constraints: Default::default(),
-                    holders: holders.iter().copied().collect(),
-                    parents: Vec::new(),
-                    expires: None,
-                    reason: "they publish for us".into(),
-                    stop: Default::default(),
-                },
-                mutation,
-            )
-            .await
-            .unwrap();
-        world.client.wait_accepted(id, WAIT).await.unwrap()
-    };
-    write(0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    let refused = bob
+        .endpoint
+        .prepare_link(input.clone(), world.origin(), None);
+    assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let write =
+        async |world: &World, expected: u64, holders: &[rtk_types::PrincipalId], mutation| {
+            let id = world
+                .alice
+                .endpoint
+                .write_role(
+                    space,
+                    rtk_sdk::RoleWrite {
+                        role: "publishers".into(),
+                        expected: rtk_types::Generation(expected),
+                        rights: ["link:create:L1", "declassify", "request:root"]
+                            .into_iter()
+                            .map(|right| rtk_policy::Right::new(right).unwrap())
+                            .collect(),
+                        constraints: Default::default(),
+                        holders: holders.iter().copied().collect(),
+                        parents: Vec::new(),
+                        expires: None,
+                        reason: "they publish for us".into(),
+                        stop: Default::default(),
+                    },
+                    mutation,
+                )
+                .await
+                .unwrap();
+            world.client.wait_accepted(id, WAIT).await.unwrap()
+        };
+    // Somebody else's link is not his to end.
+    let hers = made_drop(&world, drop_input(space, LinkLevel::L1, 2, &world), None).await;
+    let refused = bob_client.revoke_link(space, hers.link).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotFound);
+
+    let given = write(&world, 0, &[bob.principal], rtk_sdk::RoleMutation::Create).await;
+    for reader in [&bob.endpoint, &world.alice.endpoint] {
+        common::eventually(reader, || async {
+            reader.space_info(space).await.unwrap().cursor >= given
+        })
+        .await;
+    }
+    // Whoever gave the role stopped before the broker was told, and has only just come back: he is
+    // told that this is what is missing, and nothing is made.
+    let early = bob
+        .endpoint
+        .prepare_link(input.clone(), world.origin(), None);
+    let early = early.await.unwrap();
+    world.client.stop().await.unwrap();
+    world.client = connect(&world, &world.alice);
+    world.client.connected(WAIT).await.unwrap();
+    let untold = bob_client
+        .create_link(early.link)
+        .await
+        .map(drop)
+        .unwrap_err();
+    assert_eq!(untold.outcome(), Outcome::PolicyInputStale);
+    assert!(matches!(untold, rtk_sdk::SdkError::LinkRightUntold));
+    let listed = world.client.link_inventory(space).await.unwrap();
+    assert!(listed.contains_key(&hers.link) && !listed.contains_key(&early.link));
+    // The next look of any administrator's session makes up for it, and the same request goes through.
+    common::eventually(&world.alice.endpoint, || async {
+        world.client.align_rights().await;
+        bob_client.create_link(early.link).await.is_ok()
+    })
+    .await;
     let boxed = made_drop_by(&world, (&bob, &bob_client), input.clone(), None).await;
+    assert_eq!(boxed.link, early.link);
     assert!(world.fetch(&boxed.url, false).await.is_ok());
-    let taken_back = write(1, &[], rtk_sdk::RoleMutation::Edit).await;
+    // The same right ends another member's link of that level (§13.8).
+    bob_client.revoke_link(space, hers.link).await.unwrap();
+    let listed = world.client.link_inventory(space).await.unwrap();
+    assert!(!listed.contains_key(&hers.link) && listed.contains_key(&boxed.link));
+    let taken_back = write(&world, 1, &[], rtk_sdk::RoleMutation::Edit).await;
     common::eventually(&bob.endpoint, || async {
         bob.endpoint.space_info(space).await.unwrap().cursor >= taken_back
     })

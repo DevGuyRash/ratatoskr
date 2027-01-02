@@ -39,6 +39,11 @@ pub(super) async fn dispatch(
             }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
+            if view.closed.is_none() && !view.removed {
+                let missing = sdk.undeclared_egress(input.space).await.map_err(domain)?;
+                view.undeclared = missing.map(|missing| undeclared(input.space, &missing));
+                super::labels::check_secret_destinations(&context, &mut view).await;
+            }
             crate::api::completed(operation, view)
         }
         (OperationId::SpaceCreate, Request::SpaceCreate(input)) => {
@@ -311,12 +316,7 @@ pub(super) async fn dispatch(
                 .endpoint()
                 .invite_member(input.space, principal, input.note)
                 .await
-                .map_err(|error| match error.outcome() {
-                    Outcome::CapabilityAbsent => Error::absent(
-                        "a space holds people of at most two organizations in this version",
-                    ),
-                    _ => domain(error),
-                })?;
+                .map_err(domain)?;
             let elsewhere = std::time::Duration::ZERO;
             let sent = context
                 .decided(&endpoint, principal, input.space, elsewhere)
@@ -1626,17 +1626,45 @@ fn verified_within(policy: rtk_api::dto::VerifiedWithinPolicy) -> rtk_sdk::Verif
     }
 }
 
+/// How often the upkeep looks whether a declaration has to be renewed.
+const DECLARATIONS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the members are not told of this device, what follows, and the command that tells them with
+/// everything this device knows already in it (PRD §7.5).
+fn undeclared(space: rtk_types::SpaceId, missing: &rtk_sdk::Undeclared) -> String {
+    if !missing.never {
+        return "This device's statement of where the content of this space goes is out of date. It renews it by itself, at the latest before it next says something here. Until then the space's label says that a member's declaration is missing.".into();
+    }
+    let known = if missing.known.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It adds what it knows itself: {}.",
+            missing.known.join(", ")
+        )
+    };
+    format!(
+        "The members are not told where the content of this space goes from this device. So the space's label says that a member's declaration is missing, and whether the server's operator can read here stays unknown. Only you know which model reads here. Run `rtk egress declare --space {space} --model PROVIDER`, with `local` for a model on this machine and `none` if no model reads here.{known} Afterwards this device keeps the statement current by itself."
+    )
+}
+
 impl DispatchContext {
     /// Drive admission-key rotation (§13.9) for the owner and managed agents.
     pub async fn run_admission(self: Arc<Self>) {
         let stop = &self.lifecycle.shutdown;
         let mut beat = tokio::time::interval(std::time::Duration::from_secs(2));
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut declared = None::<tokio::time::Instant>;
         loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
                 _ = beat.tick() => {}
+            }
+            // Declarations get old by the hour (§7.5).
+            let declare = declared.is_none_or(|at| at.elapsed() >= DECLARATIONS);
+            if declare {
+                declared = Some(tokio::time::Instant::now());
             }
             let agents = self.agents.endpoints().await;
             for runtime in self.endpoint.iter().chain(&agents) {
@@ -1648,6 +1676,17 @@ impl DispatchContext {
                         result = runtime.endpoint().maintain_admission_keys(&client) => {
                             if let Err(error) = result {
                                 tracing::warn!(outcome = %error.outcome(), "admission key upkeep deferred");
+                            }
+                        }
+                    }
+                    // Only while the device is connected anyway.
+                    if declare && client.status().borrow().in_session() {
+                        tokio::select! {
+                            () = stop.cancelled() => return,
+                            result = runtime.endpoint().maintain_declarations() => {
+                                if let Err(error) = result {
+                                    tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "declaration upkeep deferred");
+                                }
                             }
                         }
                     }

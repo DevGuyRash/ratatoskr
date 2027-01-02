@@ -217,6 +217,25 @@ where
     Ok(())
 }
 
+/// Whether nothing brings the registration back: it was removed, or its owner's device was revoked. A right
+/// that is missing now is another matter, since a role can give it again.
+pub(crate) async fn ended<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    kept: SpaceId,
+    id: RegistrationId,
+    owner: &Caller,
+) -> BrokerResult<bool>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    Ok(authority(shared)
+        .registration_removed(kept, id)
+        .await?
+        .is_some()
+        || shared.is_revoked(owner.principal, owner.device).await?)
+}
+
 /// The registration is still its owner's, in the journal and by their current rights. With it, what `ask`
 /// wants to know.
 pub(crate) async fn live<P, J>(

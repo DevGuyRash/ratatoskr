@@ -426,6 +426,16 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
         root.recertify(certificate).map_err(domain)?;
     }
     let lease = acquire_lease(journal.as_ref(), org).await?;
+    let path = context
+        .state_directory
+        .as_ref()
+        .ok_or_else(|| Error::malformed("authority state directory"))?
+        .join("daemon.toml");
+    let rules = if path.try_exists()? {
+        crate::config::DaemonConfig::load(path)?.agent_tickets()
+    } else {
+        Default::default()
+    };
     let service = Authority::open(
         primary,
         journal,
@@ -442,7 +452,8 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     )
     .await
     .map_err(domain)?
-    .held_to(bounds);
+    .held_to(bounds)
+    .with_agent_tickets(rules);
     let service = if separate_approval {
         tracing::warn!("separate approval service uses software keys without HSM protection");
         service.with_separate_approval_service()
@@ -702,6 +713,9 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         }
         Request::PollDeviceCode(poll) => {
             Response::DeviceCodeResult(service.poll_device_code(poll).await?.map(Box::new))
+        }
+        Request::EndProbation(command) => {
+            Response::ProbationEnded(Box::new(service.end_probation(command).await?))
         }
         Request::Revoke(command) => Response::Revoked(Box::new(service.revoke(command).await?)),
         Request::Feed(request) => Response::Feed(Box::new(service.authority_feed(request).await?)),

@@ -527,9 +527,32 @@
         ],
         "type": "string"
       },
+      "AndonJoinedLater": {
+        "description": "Members who hold a role now and are not held by a control that was raised for the role before.",
+        "properties": {
+          "control": {
+            "$ref": "#/components/schemas/AndonControl"
+          },
+          "principals": {
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
+          },
+          "role": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "role",
+          "control",
+          "principals"
+        ],
+        "type": "object"
+      },
       "AndonRequest": {
         "additionalProperties": false,
-        "description": "Scoped pause/resume/force-close control interpreted by the domain evaluator.",
+        "description": "Pause new work or stop work that runs, or lift that again, for everybody named or nobody.",
         "properties": {
           "control": {
             "$ref": "#/components/schemas/AndonControl"
@@ -538,7 +561,7 @@
             "type": "boolean"
           },
           "scope": {
-            "$ref": "#/components/schemas/AndonScope"
+            "$ref": "#/components/schemas/AndonTarget"
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -553,27 +576,16 @@
         "type": "object"
       },
       "AndonScope": {
+        "description": "Whose work an andon holds (§14.5).",
         "oneOf": [
           {
-            "enum": [
-              "space"
-            ],
+            "const": "space",
+            "description": "The whole space's.",
             "type": "string"
           },
           {
             "additionalProperties": false,
-            "properties": {
-              "thread": {
-                "$ref": "#/components/schemas/ThreadId"
-              }
-            },
-            "required": [
-              "thread"
-            ],
-            "type": "object"
-          },
-          {
-            "additionalProperties": false,
+            "description": "One member's.",
             "properties": {
               "principal": {
                 "$ref": "#/components/schemas/PrincipalId"
@@ -581,6 +593,73 @@
             },
             "required": [
               "principal"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "AndonSent": {
+        "description": "Whom an andon command was sent out for. It holds once `andon.list` shows it.",
+        "properties": {
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/AndonScope"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "AndonTarget": {
+        "description": "Whom one andon command names. It holds single members: whoever gets the role later is not held.",
+        "oneOf": [
+          {
+            "const": "space",
+            "description": "The whole space, whoever joins it later included.",
+            "type": "string"
+          },
+          {
+            "additionalProperties": false,
+            "description": "One member.",
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              }
+            },
+            "required": [
+              "principal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Several members, 256 at most.",
+            "properties": {
+              "principals": {
+                "items": {
+                  "$ref": "#/components/schemas/PrincipalId"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "principals"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Whoever holds this named role now.",
+            "properties": {
+              "role": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "role"
             ],
             "type": "object"
           }
@@ -616,10 +695,18 @@
               "$ref": "#/components/schemas/AndonView"
             },
             "type": "array"
+          },
+          "joined_later": {
+            "description": "Who got a role after a control was raised for it from this device, and is not held by it.",
+            "items": {
+              "$ref": "#/components/schemas/AndonJoinedLater"
+            },
+            "type": "array"
           }
         },
         "required": [
-          "andons"
+          "andons",
+          "joined_later"
         ],
         "type": "object"
       },
@@ -3641,7 +3728,11 @@
         "description": "Start a call in a space; production availability is governed by call.sframe.",
         "properties": {
           "hidden_speaking": {
-            "type": "boolean"
+            "description": "`true` hides from the forwarder who speaks: everybody sends without a pause and receives\nevery voice. `false` shows it and saves bandwidth, where an administrator chose that for the\nspace with `call.set_speaking_mode`. Left out, the space's own choice counts, and without one\nit is hidden.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -3665,8 +3756,7 @@
         },
         "required": [
           "space",
-          "thread",
-          "hidden_speaking"
+          "thread"
         ],
         "type": "object"
       },
@@ -4471,6 +4561,9 @@
           "exported_objects": {
             "type": "string"
           },
+          "file_visibility": {
+            "type": "string"
+          },
           "history": {
             "type": "string"
           },
@@ -4515,6 +4608,7 @@
           "roster",
           "declared_destinations",
           "exported_objects",
+          "file_visibility",
           "operator_statement"
         ],
         "type": "object"
@@ -5702,6 +5796,13 @@
           "guidance": {
             "description": "What members can do now, in words.",
             "type": "string"
+          },
+          "server_records": {
+            "description": "Two positions of the space that the server signed and that cannot both be true. Whoever has\nthe server's key can check them without this device's word. They name the space, the digest\nof each item's header and the server's times, and nothing of what was said.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -6322,6 +6423,13 @@
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
+          "identity_alerts": {
+            "description": "What the key log says of an identity of this installation and no device here did, or two\nversions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the\nsame. Absent while there is nothing.",
+            "items": {
+              "$ref": "#/components/schemas/IdentityWarning"
+            },
+            "type": "array"
+          },
           "mirror_waits": {
             "items": {
               "$ref": "#/components/schemas/MirrorWait"
@@ -6352,6 +6460,17 @@
               }
             ],
             "description": "Why the installed list of partners does not count, so that nobody of another organization is\ntrusted. Absent while it counts, or none is installed."
+          },
+          "probation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Probation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The principal is on probation and may do less until that ends (§13.3)."
           },
           "rejoining": {
             "description": "Spaces this device, restored from an older copy, has not been readmitted to yet (PRD §4.6).\nUntil each took it back, no E2/E3 work and no secret use starts in any space. A space where\nnobody readmits it, because it was removed there meanwhile or no member it knew is left, is\ngiven up with `space.leave`; its members may invite the device again.",
@@ -6390,6 +6509,13 @@
           },
           "secrets_unavailable": {
             "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_restricted": {
+            "description": "What this device's server refuses since it was restored or lost part of its journals, and\nwho ends that (PRD §19). Absent while it serves everything, as far as it was last heard.",
             "type": [
               "string",
               "null"
@@ -6440,6 +6566,13 @@
           },
           "freshness": {
             "type": "string"
+          },
+          "org_signature": {
+            "description": "What the signature of the member's organization is worth, if there is one: `counts`, which\nmakes the declaration locally enforced, or why it does not (`invalid`, `other-content`,\n`expired`, `unconfined`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -6795,6 +6928,11 @@
           {
             "const": "daemon-stopped",
             "description": "The daemon that served it stopped.",
+            "type": "string"
+          },
+          {
+            "const": "work-stopped",
+            "description": "Work was stopped in its space, and the daemon ended its program (§14.5).",
             "type": "string"
           }
         ]
@@ -7488,6 +7626,72 @@
         ],
         "type": "object"
       },
+      "EgressRefreshRequest": {
+        "additionalProperties": false,
+        "description": "Declare anew where the content of a space goes from this device. What runs here is read here.",
+        "properties": {
+          "models": {
+            "description": "Who runs the models that read here, in the caller's own word: a provider's name, or `local`\nfor a model on this machine. An empty list says that no model reads here. Omit to keep what\nwas said before. The first declaration needs it, because this program cannot know it.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "org_attestations": {
+            "description": "What this device's organization signed with `rtkd org-root declaration`: one of them has to\ncover exactly what is declared here now. Later renewals carry it by themselves.",
+            "items": {
+              "$ref": "#/components/schemas/Rce"
+            },
+            "maxItems": 256,
+            "type": "array"
+          },
+          "secret_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretDestinationDeclaration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit."
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space"
+        ],
+        "type": "object"
+      },
+      "EgressRefreshResult": {
+        "additionalProperties": false,
+        "description": "The declaration is out.",
+        "properties": {
+          "generation": {
+            "$ref": "#/components/schemas/Generation"
+          },
+          "next_step": {
+            "description": "What is still to change on this device before the organization's signature counts.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seq": {
+            "$ref": "#/components/schemas/Seq"
+          }
+        },
+        "required": [
+          "generation",
+          "seq"
+        ],
+        "type": "object"
+      },
       "Empty": {
         "type": "object"
       },
@@ -7665,12 +7869,53 @@
             "additionalProperties": false,
             "description": "At the org's identity authority: expel a principal it certified (§4.1, §4.7). Its sessions\nend, nothing it sends is taken any more, and its credential is not renewed. What it already\nreceived stays with it.",
             "properties": {
+              "keep_principal": {
+                "description": "Expel these agents only. The principal stays, because its owner recovered it.",
+                "type": "boolean"
+              },
               "principal": {
                 "$ref": "#/components/schemas/PrincipalId"
               },
               "step": {
                 "const": "expel",
                 "type": "string"
+              },
+              "stolen_since": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Timestamp"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "When the principal was stolen. The agents that came in through it since are expelled too."
+              },
+              "with_agents": {
+                "description": "With all agents that came in through it, over all generations.",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "step",
+              "principal"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "At the org's identity authority: end the probation of a member that came in through an\ninvitation link, or was added by one that did (§13.3).",
+            "properties": {
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "step": {
+                "const": "end-probation",
+                "type": "string"
+              },
+              "with_agents": {
+                "description": "And that of all agents that came in through it, over all generations.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -7750,6 +7995,10 @@
                   }
                 ],
                 "description": "How long the ticket can be redeemed: 24 hours unless given, at most seven days."
+              },
+              "may_add_agents": {
+                "description": "For an agent: whether it may add agents of its own later (§4.2).",
+                "type": "boolean"
               },
               "principal": {
                 "$ref": "#/components/schemas/TicketPrincipal",
@@ -8916,6 +9165,11 @@
           {
             "const": "recovery-objection",
             "description": "The time in which a device that was there before can object to a recovery of the principal\nwith its recovery code (PRD §4.6).",
+            "type": "string"
+          },
+          {
+            "const": "statement-objection",
+            "description": "The time in which a device can object to a signed decision that waits: a change of who\ndecides for the principal, another key's role, or a secret to be shown (PRD §12.9).",
             "type": "string"
           }
         ]
@@ -10701,6 +10955,9 @@
           "evidence": {
             "type": "string"
           },
+          "failure_mode": {
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -10710,6 +10967,12 @@
               "boolean",
               "null"
             ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
           },
           "statement": {
             "type": "string"
@@ -10732,6 +10995,9 @@
         "required": [
           "id",
           "statement",
+          "scope",
+          "issuer",
+          "failure_mode",
           "unchecked",
           "evidence"
         ],
@@ -11198,6 +11464,33 @@
         },
         "required": [
           "proposal"
+        ],
+        "type": "object"
+      },
+      "IdentityWarning": {
+        "description": "A sign that somebody else acts for the identity `principal`, or that the key log lies.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What was found.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "remedy": {
+            "description": "Who can do what, in words for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description",
+          "remedy"
         ],
         "type": "object"
       },
@@ -11695,6 +11988,34 @@
             "description": "The Listed or Unlisted space to ask, unless a link says where to join."
           }
         },
+        "type": "object"
+      },
+      "JoinRequestPage": {
+        "description": "The requests that wait for the caller's decision.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/JoinRequestView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unread": {
+            "description": "Earlier requests may wait that this device cannot read: how many, into which space, and who\ncan decide them.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
         "type": "object"
       },
       "JoinRequestView": {
@@ -12284,7 +12605,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "host_proof_paths": {
             "description": "The opening paths on which the host cannot read it; empty when there is none.",
@@ -12300,8 +12624,11 @@
             "type": "string"
           },
           "live": {
-            "description": "Whether it serves anything now: neither revoked nor expired.",
-            "type": "boolean"
+            "description": "Whether the link is served now. If unknown, someone may still be able to open it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "readers": {
             "description": "Who can read what it opens.",
@@ -12311,7 +12638,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "retrieval_mode": {
             "type": "string"
@@ -12341,9 +12671,6 @@
           "verb",
           "retrieval_mode",
           "expiry",
-          "live",
-          "redemptions",
-          "fetches",
           "readers",
           "host_proof_paths"
         ],
@@ -13430,6 +13757,17 @@
       "MemberClassView": {
         "description": "One device of a member. Null declarations are unknown. Signatures authenticate\nthe declaration and do not establish the remote platform or its current availability.",
         "properties": {
+          "agent_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The member that added this agent (§4.2)."
+          },
           "comparison": {
             "anyOf": [
               {
@@ -13677,7 +14015,7 @@
         "type": "object"
       },
       "MentionReport": {
-        "description": "How one mention in a message of the caller's ended (PRD §6.8). It never says why a mention\nwas not notified.",
+        "description": "Result for an explicitly mentioned principal (PRD §6.8).",
         "properties": {
           "offer": {
             "anyOf": [
@@ -13699,10 +14037,17 @@
                 "type": "null"
               }
             ],
-            "description": "Nothing for a mention that reached its target, `valid, not delivered` for a member that\ndoes not follow the thread, `mention-unresolved` for everything else."
+            "description": "Refusals are uniform unless the recipient chose to disclose its rule."
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "published_reason": {
+            "description": "The recipient's explanation, only with explicit disclosure.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -15132,6 +15477,17 @@
       "OrgMember": {
         "description": "One member known to the organization's identity authority (§13.9).",
         "properties": {
+          "agent_of": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The member that added this agent (§4.2)."
+          },
           "first_device": {
             "anyOf": [
               {
@@ -15153,6 +15509,17 @@
           },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
+          },
+          "probation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Probation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The member is on probation (§13.3)."
           },
           "warning": {
             "type": [
@@ -15761,26 +16128,6 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/GrantView"
-            },
-            "type": "array"
-          },
-          "next_cursor": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "type": "object"
-      },
-      "Page_JoinRequestView": {
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/JoinRequestView"
             },
             "type": "array"
           },
@@ -17057,6 +17404,23 @@
             "type": "object"
           }
         ]
+      },
+      "Probation": {
+        "description": "A principal's probation (§13.3).",
+        "properties": {
+          "note": {
+            "description": "What it means and who ends it.",
+            "type": "string"
+          },
+          "since": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        },
+        "required": [
+          "since",
+          "note"
+        ],
+        "type": "object"
       },
       "ProgressPayload": {
         "properties": {
@@ -18762,6 +19126,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/AirlockView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_AndonSent": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/AndonSent"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/AndonSent"
                   },
                   {
                     "type": "null"
@@ -22011,6 +22448,79 @@
           }
         ]
       },
+      "Reply_EgressRefreshResult": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/EgressRefreshResult"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EgressRefreshResult"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_Empty": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -23369,6 +23879,79 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/InboxPage"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Reply_JoinRequestPage": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/JoinRequestPage"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/JoinRequestPage"
                   },
                   {
                     "type": "null"
@@ -25050,79 +25633,6 @@
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Page_GrantView"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "retry_after": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/DurationMs"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "status": {
-                "const": "reported",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "outcome"
-            ],
-            "type": "object"
-          }
-        ]
-      },
-      "Reply_Page_JoinRequestView": {
-        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
-        "oneOf": [
-          {
-            "properties": {
-              "result": {
-                "$ref": "#/components/schemas/Page_JoinRequestView"
-              },
-              "status": {
-                "const": "completed",
-                "type": "string"
-              }
-            },
-            "required": [
-              "status",
-              "result"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "outcome": {
-                "$ref": "#/components/schemas/Outcome"
-              },
-              "proposal_id": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/ProposalId"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "reason": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
-              "result": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Page_JoinRequestView"
                   },
                   {
                     "type": "null"
@@ -30256,6 +30766,26 @@
         ],
         "type": "object"
       },
+      "Response_AndonSent": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_AndonSent"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_AndonsInForce": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -31136,6 +31666,26 @@
         ],
         "type": "object"
       },
+      "Response_EgressRefreshResult": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_EgressRefreshResult"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_Empty": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -31504,6 +32054,26 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_InboxPage"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
+      "Response_JoinRequestPage": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_JoinRequestPage"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -31964,26 +32534,6 @@
           },
           "reply": {
             "$ref": "#/components/schemas/Reply_Page_GrantView"
-          },
-          "schema": {
-            "$ref": "#/components/schemas/CapabilityId"
-          }
-        },
-        "required": [
-          "operation",
-          "schema",
-          "reply"
-        ],
-        "type": "object"
-      },
-      "Response_Page_JoinRequestView": {
-        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
-        "properties": {
-          "operation": {
-            "type": "string"
-          },
-          "reply": {
-            "$ref": "#/components/schemas/Reply_Page_JoinRequestView"
           },
           "schema": {
             "$ref": "#/components/schemas/CapabilityId"
@@ -34080,6 +34630,10 @@
           "custodian_class": {
             "type": "string"
           },
+          "echoed": {
+            "description": "Whether this custodian recorded an echo on any page.",
+            "type": "boolean"
+          },
           "evidence": {
             "type": "string"
           },
@@ -34089,6 +34643,16 @@
           "leak_ledger": {
             "description": "The custodian's signed statement of that ledger, base64 of its canonical encoding. A later\none of the same lineage never shows less spent.",
             "type": "string"
+          },
+          "ledger_next": {
+            "description": "First sequence on the next page of this custodian's ledger, if any.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "lifetime_cap": {
             "format": "uint32",
@@ -34134,6 +34698,7 @@
           "leak_ledger",
           "statements",
           "use_ledger",
+          "echoed",
           "revoked",
           "evidence"
         ],
@@ -34401,6 +34966,26 @@
             "type": "object"
           }
         ]
+      },
+      "SecretDestinationDeclaration": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "infrastructure": {
+            "$ref": "#/components/schemas/OperatingParty"
+          },
+          "operator": {
+            "$ref": "#/components/schemas/OperatingParty"
+          }
+        },
+        "required": [
+          "id",
+          "operator",
+          "infrastructure"
+        ],
+        "type": "object"
       },
       "SecretEchoTrace": {
         "description": "The value or an encoding of it came back from a use and was withheld; never its bytes.",
@@ -37569,6 +38154,24 @@
             },
             "type": "array"
           },
+          "secret_destination_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the local comparison could not be completed."
+          },
+          "secret_destination_gaps": {
+            "description": "Local owner only. Secret-use destinations missing from this device's declaration.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "size_buckets": {
             "description": "What everything sealed for the space is padded to, in bytes (PRD §5).",
             "items": {
@@ -37592,6 +38195,13 @@
               }
             ],
             "description": "Full applied template policy (§6.15). Older daemons omit it."
+          },
+          "undeclared": {
+            "description": "What the members are not told of this device: where what it reads goes. Says what follows for\nthe space's label, and what to run. Shown when one space is asked for.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "verification": {
             "$ref": "#/components/schemas/SpaceVerification"
@@ -38745,6 +39355,37 @@
             },
             "required": [
               "secret"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "carried-secret": {
+                "properties": {
+                  "expiry": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "handle": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "mode",
+                  "expiry"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "carried-secret"
             ],
             "type": "object"
           },
@@ -41161,7 +41802,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_AndonSent"
                     },
                     {
                       "properties": {
@@ -41256,7 +41897,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Pause, resume or force-close a scope with canonical control data.",
+        "summary": "Pause new work or stop work that runs, or lift that again, in a space, of several members or of whoever holds a role now.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.andon/2",
         "x-rtk-outcome-families": [
@@ -41406,7 +42047,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "List the andons in force in a space, with each scope's raised controls.",
+        "summary": "List the andons in force in a space, with each scope's raised controls, and who got a stopped role later and is not held.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.andon.list/1",
         "x-rtk-outcome-families": [
@@ -56928,7 +57569,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SpaceRequest"
+                "$ref": "#/components/schemas/EgressRefreshRequest"
               }
             }
           },
@@ -56941,7 +57582,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Committed"
+                      "$ref": "#/components/schemas/Response_EgressRefreshResult"
                     },
                     {
                       "properties": {
@@ -57036,7 +57677,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Refresh the member declaration at the current time and policy generation.",
+        "summary": "Declare anew where the content of a space goes from this device, from what runs here. State the providers of the models that read here in models. This device renews the declaration by itself afterwards.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.egress.refresh/1",
         "x-rtk-outcome-families": [
@@ -63164,7 +63805,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Page_JoinRequestView"
+                      "$ref": "#/components/schemas/Response_JoinRequestPage"
                     },
                     {
                       "properties": {
@@ -77353,6 +77994,7 @@
         "x-rtk-json-capability": "cli.json.security.answer/5",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
           "decrypt-failed",
@@ -77368,12 +78010,15 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "secret-use-denied",
           "signature-invalid",
+          "target-burned",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unknown",
           "unsupported-for-reach-class",
+          "unsupported-for-recipient",
           "unsupported-requirement"
         ],
         "x-rtk-peer-credentials-required": true

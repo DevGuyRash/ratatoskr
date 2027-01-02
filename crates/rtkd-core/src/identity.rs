@@ -289,6 +289,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
     let Ok(store) = runtime.identity_keys() else {
         return Ok(());
     };
+    let classes = runtime.device_classes().await;
     let mut keys = Vec::new();
     for name in crate::second_device::CONTROLLER_KEYS {
         keys.extend(store.signing_key(name).map_err(domain)?);
@@ -298,7 +299,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            runtime.device_classes(),
+            classes,
             keys,
         )
         .await
@@ -392,13 +393,7 @@ async fn maintain_session(
     // A policy that the broker took late, or whose publication was cut off (§12.2).
     let _ = endpoint.publish_finished_changes(client).await;
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
-    for space in endpoint.spaces().await.unwrap_or_default() {
-        if let Err(error) = endpoint.align_broker_rights(client, space).await
-            && !matches!(error, rtk_sdk::SdkError::PublisherNeeded)
-        {
-            tracing::warn!(target: "rtk_service", outcome = %rtk_types::HasOutcome::outcome(&error), "broker rights update pending");
-        }
-    }
+    client.align_rights().await;
     published
 }
 
@@ -991,8 +986,17 @@ pub(crate) async fn confirm(
         IdentityOutcome::Recovered { left, .. } => crate::identity_authority::still_leaving(left),
         _ => None,
     };
-    if let IdentityOutcome::ExpulsionDecided(member) = outcome {
-        expel(runtime, &org_authority(runtime).await?, member).await?;
+    if let IdentityOutcome::ExpulsionDecided(members) = &outcome {
+        let authority = org_authority(runtime).await?;
+        for member in members {
+            expel(runtime, &authority, *member).await?;
+        }
+    }
+    if let IdentityOutcome::ProbationEndDecided(members) = &outcome {
+        let authority = org_authority(runtime).await?;
+        for member in members {
+            settle_probation(runtime.endpoint(), &client, &authority, *member).await?;
+        }
     }
     // Publish the grown or shrunk device set, or the binding, at once; a failed publication is
     // retried by the next maintenance round, so it does not undo the completed decision. A space
@@ -1023,6 +1027,7 @@ pub(crate) async fn confirm(
             leaving.as_deref(),
         ),
         IdentityOutcome::ExpulsionDecided(_)
+        | IdentityOutcome::ProbationEndDecided(_)
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
@@ -1031,6 +1036,42 @@ pub(crate) async fn confirm(
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
     }
+}
+
+/// Bring the broker what this authority says of the probation of `principal` (§13.3), unless it has
+/// that. What fails goes on with the next maintenance, which publishes every member.
+async fn settle_probation(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    authority: &SigningKey,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let Some(status) = endpoint
+        .unsent_probation(principal, authority.clone())
+        .await
+        .map_err(domain)?
+    else {
+        return Ok(());
+    };
+    let submit = rtk_broker::wire::PrincipalStatusSubmit {
+        status: status.clone(),
+    };
+    let sent: std::result::Result<rtk_broker::wire::AuthorityAck, _> =
+        client.request(&submit, REQUEST_TIMEOUT).await;
+    if let Err(error) = sent {
+        // Whoever was expelled meanwhile needs no end of it.
+        if status.statement.probationary || error.outcome() != Outcome::PolicyDenied {
+            return Err(domain(error));
+        }
+    }
+    note!(
+        Info,
+        Step::Enrollment,
+        "the server has the member's probation",
+        principal,
+        probationary = status.statement.probationary
+    );
+    endpoint.probation_sent(status).await.map_err(domain)
 }
 
 /// Finish the expulsions that were decided here and cut off (§4.7). The broker may have committed the decision before a reply arrived.
@@ -1224,7 +1265,7 @@ pub(crate) async fn founded_org(runtime: &EndpointRuntime, org: rtk_types::OrgId
     Ok(identity.credential.statement.org == org && org_authority(runtime).await.is_ok())
 }
 
-/// Refuse to add an agent where this installation cannot certify one, before anything is made.
+/// Refuse what only the installation that founded its organization can do.
 pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
     org_authority(owner).await.map(|_| ()).map_err(|_| {
         Error::refused(
@@ -1237,7 +1278,8 @@ pub(crate) async fn require_founder(owner: &EndpointRuntime) -> Result<()> {
 /// Enroll another agent of `owner`'s installation in the owner's org (§4.2). An owner that holds
 /// the org's identity authority issues the ordinary ticket itself, and its bearer token never
 /// leaves this process. On a machine that joined somebody else's org, `ticket` is the operator's
-/// invitation, and the authority answers through the broker.
+/// invitation or the one the owner got as the agent's parent, and the authority answers through the
+/// broker.
 pub(crate) async fn enroll_agent(
     owner: &EndpointRuntime,
     agent: &Endpoint,
@@ -1251,11 +1293,13 @@ pub(crate) async fn enroll_agent(
             let recipient = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
             let grant = owner
                 .endpoint()
-                .issue_enrollment_ticket(
+                .issue_operators_agent_ticket(
                     recipient.public_key(),
-                    rtk_proto::PrincipalKind::Agent,
-                    rtk_types::KeyCustody::PrincipalHeld,
                     None,
+                    rtk_sdk::AddedAgent {
+                        agent_of: Some(owner.principal()),
+                        may_add_agents: false,
+                    },
                 )
                 .await
                 .map_err(domain)?;
@@ -1288,6 +1332,9 @@ pub(crate) async fn redeem_remotely(
     runtime: &EndpointRuntime,
     claim: &rtk_identity::TicketClaim,
 ) -> Result<rtk_identity::LinkApproval> {
+    if crate::parent_ticket::separate(runtime) {
+        return crate::roles::enrollment::enroll_agent(runtime, claim.clone()).await;
+    }
     let step = EnrollLink::RedeemTicket {
         claim: artifact(claim, "ticket claim")?,
     };
@@ -1645,6 +1692,8 @@ async fn publish_principal(
     principal: rtk_types::PrincipalId,
     named: Option<&Named>,
 ) -> Result<Option<KtPublished>> {
+    // Before it can connect: an agent of somebody on probation begins on it.
+    settle_probation(endpoint, client, authority, principal).await?;
     let current: KtCurrent = client
         .request(&KtRead { principal }, REQUEST_TIMEOUT)
         .await
@@ -1934,6 +1983,9 @@ async fn answer_enrollment(
 ) -> Value {
     if let Some(taken) = crate::contradictions::take(runtime, body).await {
         return taken;
+    }
+    if let Some(answer) = crate::parent_ticket::take(runtime, body).await {
+        return answer;
     }
     let answer = match serde_json::from_slice::<EnrollLink>(body) {
         Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
@@ -2493,18 +2545,38 @@ pub(crate) async fn enroll_link(
             recipient,
             principal,
             lifetime,
+            may_add_agents,
         } => {
-            org_authority(runtime).await?;
-            let (kind, custody) = ticket_principal(principal)?;
-            let grant = endpoint
-                .issue_enrollment_ticket(
-                    rtk_crypto::X25519Public::from_bytes(recipient),
-                    kind,
-                    custody,
-                    lifetime,
-                )
-                .await
-                .map_err(domain)?;
+            if may_add_agents && !matches!(principal, TicketPrincipal::Agent) {
+                return Err(Error::malformed("only an agent is allowed to add agents"));
+            }
+            let recipient = rtk_crypto::X25519Public::from_bytes(recipient);
+            let founded = org_authority(runtime).await;
+            let grant = match (founded, &principal, lifetime) {
+                (Ok(_), TicketPrincipal::Agent, _) => {
+                    // The organization lets it in, so it is nobody's agent.
+                    let added = rtk_sdk::AddedAgent {
+                        agent_of: None,
+                        may_add_agents,
+                    };
+                    endpoint
+                        .issue_operators_agent_ticket(recipient, lifetime, added)
+                        .await
+                        .map_err(domain)?
+                }
+                (Ok(_), ..) => {
+                    let (kind, custody) = ticket_principal(principal)?;
+                    endpoint
+                        .issue_enrollment_ticket(recipient, kind, custody, lifetime)
+                        .await
+                        .map_err(domain)?
+                }
+                // A member brings in its own agents, for as long as the authority sets.
+                (Err(_), TicketPrincipal::Agent, None) => {
+                    crate::parent_ticket::request(runtime, recipient, may_add_agents).await?
+                }
+                (Err(error), ..) => return Err(error),
+            };
             completed(
                 operation,
                 EnrollmentResult {
@@ -2952,23 +3024,48 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
-        EnrollLink::Expel { principal } => {
+        EnrollLink::Expel {
+            principal,
+            with_agents,
+            stolen_since,
+            keep_principal,
+        } => {
             let authority = org_authority(runtime).await?;
-            if principal == runtime.principal() {
+            let agents = if with_agents || stolen_since.is_some() {
+                let since = stolen_since.filter(|_| !with_agents);
+                endpoint
+                    .agents_through(principal, since)
+                    .await
+                    .map_err(domain)?
+            } else {
+                Vec::new()
+            };
+            if keep_principal && agents.is_empty() {
+                return Err(Error::refused(
+                    Outcome::NotFound,
+                    "no agent came in through this principal in that time that is still a member",
+                ));
+            }
+            if principal == runtime.principal() && !keep_principal {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,
                     "the operator's own identity runs this organization",
                 ));
             }
-            if !crate::api::by_administrator()
-                && !endpoint
-                    .expulsion_decided(principal)
-                    .await
-                    .map_err(domain)?
-            {
+            let mut expelled = agents.clone();
+            if !keep_principal {
+                expelled.insert(0, principal);
+            }
+            let mut decided = true;
+            for who in &expelled {
+                decided &= endpoint.expulsion_decided(*who).await.map_err(domain)?;
+            }
+            if !crate::api::by_administrator() && !decided {
                 let proposal = endpoint
                     .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::Expel {
                         member: principal,
+                        agents,
+                        stays: keep_principal,
                     })
                     .await
                     .map_err(domain)?;
@@ -2981,13 +3078,95 @@ pub(crate) async fn enroll_link(
                     )),
                 );
             }
-            expel(runtime, &authority, principal).await?;
+            for who in &expelled {
+                expel(runtime, &authority, *who).await?;
+            }
+            // Whoever is left may be what a thief brought in, so the operator reads of them.
+            let left = match endpoint.agents_through(principal, None).await {
+                Ok(left) => left,
+                Err(error) => {
+                    rtk_env::log::failure(rtk_env::log::Step::Enrollment, &error.outcome());
+                    Vec::new()
+                }
+            };
+            let named = |of: &[rtk_types::PrincipalId]| {
+                let ids: Vec<_> = of.iter().map(ToString::to_string).collect();
+                ids.join(", ")
+            };
+            let mut note = format!(
+                "Expelled: {}. The server takes nothing from them and gives them nothing any more. They keep what they received before. In each of their spaces a member who may remove them does so by itself, within minutes of being online. `rtk space get` lists who still has to leave.",
+                named(&expelled)
+            );
+            if !left.is_empty() {
+                note.push_str(&format!(
+                    " Agents that came in through {principal} and are still members: {}. End them together with `rtk enroll --expel {principal} --with-agents --keep-principal`.",
+                    named(&left)
+                ));
+            }
             completed(
                 operation,
                 EnrollmentResult {
-                    note: Some(format!(
-                        "{principal} is expelled: the server takes nothing from it and gives it nothing any more. It keeps what it received before. In each of its spaces a member who may remove it does so by itself, within minutes of being online. `rtk space get` lists who still has to leave."
+                    note: Some(note),
+                    ..result(runtime)
+                },
+            )
+        }
+        EnrollLink::EndProbation {
+            principal,
+            with_agents,
+        } => {
+            let authority = org_authority(runtime).await?;
+            let agents_on_probation = async || -> Result<Vec<rtk_types::PrincipalId>> {
+                let on_probation = endpoint.members_on_probation().await.map_err(domain)?;
+                let mut agents = endpoint
+                    .agents_through(principal, None)
+                    .await
+                    .map_err(domain)?;
+                agents.retain(|agent| on_probation.contains_key(agent));
+                Ok(agents)
+            };
+            let mut members = vec![principal];
+            if with_agents {
+                members.extend(agents_on_probation().await?);
+            }
+            if !crate::api::by_administrator() {
+                let proposal = endpoint
+                    .prepare_identity_decision(
+                        rtk_sdk::identity_ops::IdentityDecision::EndProbation { members },
+                    )
+                    .await
+                    .map_err(domain)?;
+                return reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(&format!(
+                        "Nothing changed yet. Read what will happen with `rtk confirm {proposal}` and confirm it with the code that prints. If a device of yours decides for this installation, confirm it there."
                     )),
+                );
+            }
+            endpoint
+                .end_probation(members.clone())
+                .await
+                .map_err(domain)?;
+            let client = runtime.sequencer().await?;
+            for member in &members {
+                settle_probation(endpoint, &client, &authority, *member).await?;
+            }
+            let ended: Vec<_> = members.iter().map(ToString::to_string).collect();
+            let mut note = format!("No longer on probation: {}.", ended.join(", "));
+            let left = agents_on_probation().await?;
+            if !left.is_empty() {
+                let left: Vec<_> = left.iter().map(ToString::to_string).collect();
+                note.push_str(&format!(
+                    " Agents that came in through {principal} are still on it: {}. End it for them too with `rtk enroll --end-probation {principal} --with-agents`.",
+                    left.join(", ")
+                ));
+            }
+            completed(
+                operation,
+                EnrollmentResult {
+                    note: Some(note),
                     ..result(runtime)
                 },
             )

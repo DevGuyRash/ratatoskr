@@ -71,7 +71,7 @@ pub struct ScopeArgs {
     workspace: Option<std::path::PathBuf>,
 }
 
-fn duration(text: &str) -> Result<DurationMs, String> {
+pub(crate) fn duration(text: &str) -> Result<DurationMs, String> {
     crate::link::parse_expiry(text).ok_or_else(|| "a number with s, m, h or d".into())
 }
 

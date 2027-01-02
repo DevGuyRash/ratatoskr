@@ -677,8 +677,7 @@ pub(crate) fn device_member(
     device: DeviceId,
     rules: &AuthorityRules,
 ) -> Result<Option<MemberDeclaration>> {
-    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, (principal, device), ctx.now)?
-        .map(|p| p.declaration);
+    let declared = crate::posture::enforced(ctx, principal, device)?.map(|p| p.declaration);
     if rules
         .member
         .as_ref()

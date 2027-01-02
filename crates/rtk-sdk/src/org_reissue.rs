@@ -166,6 +166,7 @@ fn same_member(held: &PrincipalCredential, next: &PrincipalCredential) -> Result
         || held.principal_id != next.principal_id
         || held.home_nonce != next.home_nonce
         || held.kind != next.kind
+        || held.agent_of != next.agent_of
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -188,6 +189,160 @@ fn take_on(
     crate::facts::record_reissued(ctx.tx, &ctx.inner.trust, ctx.now, facts)
 }
 
+pub(crate) fn credentials(
+    ctx: &Ctx<'_>,
+    authority: VerifyingKey,
+    current: bool,
+) -> Result<OrgCredentials> {
+    let own = ctx.identity()?;
+    if current
+        && (ctx.tx.any_with_prefix(crate::resumption::UNREAD, &[])?
+            || ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
+            || ctx
+                .tx
+                .any_with_prefix(crate::identity_confirm::EXPULSION_OPEN, &[])?)
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    let principal = own.credential.statement.principal_id;
+    let mut credentials = OrgCredentials {
+        issued: vec![IssuedCredential {
+            enrolled_at: own.credential.statement.issued_at,
+            device: if current {
+                crate::facts::load(ctx.tx, principal)?.and_then(|facts| {
+                    facts
+                        .chain
+                        .first()
+                        .map(|entry| entry.certificate.statement.device)
+                })
+            } else {
+                Some(own.certificate.statement.device)
+            },
+            credential: own.credential.statement,
+            altered: false,
+        }],
+        ..Default::default()
+    };
+    for (_, (_, approval)) in ctx
+        .tx
+        .scan::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &[])?
+    {
+        let issued = approval.credential.statement;
+        let facts = crate::facts::load(ctx.tx, issued.principal_id)?;
+        // Issued under a key replaced since, and either signed again with this one or left
+        // out then.
+        let member = approval.authority.key == authority
+            || facts
+                .as_ref()
+                .is_some_and(|facts| facts.authority.key == authority);
+        if !member || issued.principal_id == principal {
+            continue;
+        }
+        let seen = facts.map(|facts| facts.credential.statement);
+        let renewed = seen
+            .as_ref()
+            .filter(|seen| renews(seen, &issued, ctx.now))
+            .cloned();
+        credentials.issued.push(IssuedCredential {
+            enrolled_at: issued.issued_at,
+            device: Some(approval.certificate.statement.device),
+            altered: seen.is_some() && renewed.is_none(),
+            credential: renewed.unwrap_or(issued),
+        });
+    }
+    for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
+        if facts.authority.key == authority
+            && credentials
+                .issued
+                .iter()
+                .all(|held| held.credential.principal_id != facts.principal())
+        {
+            credentials.strangers.push(IssuedCredential {
+                enrolled_at: facts.credential.statement.issued_at,
+                device: facts
+                    .chain
+                    .first()
+                    .map(|entry| entry.certificate.statement.device),
+                credential: facts.credential.statement,
+                altered: false,
+            });
+        }
+    }
+    if current {
+        for held in [&mut credentials.issued, &mut credentials.strangers] {
+            for record in std::mem::take(held) {
+                if record.credential.org == own.authority.org
+                    && !crate::identity_journal::ended(
+                        ctx.tx,
+                        &ctx.inner.trust,
+                        ctx.now,
+                        record.credential.principal_id,
+                    )?
+                {
+                    held.push(record);
+                }
+            }
+        }
+        return Ok(credentials);
+    }
+    let root = crate::trust::root(ctx, own.authority.org)?.for_history();
+    let mut expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
+    let mut seen = std::collections::BTreeSet::new();
+    for store in [kind::IDENTITY_JOURNAL, kind::IDENTITY_NOTICE] {
+        for (_, notice) in ctx.tx.scan::<crate::IdentityNotice>(store, &[])? {
+            let at = notice.receipt.statement;
+            let Some(event) = IdentityEvent::from_authority(&notice.event)? else {
+                continue;
+            };
+            let IdentityEvent::Record(record) = carried(ctx.tx, &at, event)? else {
+                continue;
+            };
+            let certificate = match &record {
+                IdentityRecord::Expulsion { expulsion, .. }
+                    if expulsion.statement.org == root.org() =>
+                {
+                    if expulsion.verify(&authority).is_ok() {
+                        let word = &expulsion.statement;
+                        expulsions
+                            .entry((word.principal, word.device))
+                            .or_insert_with(|| word.clone());
+                    }
+                    continue;
+                }
+                IdentityRecord::AuthorityVeto { authority, .. }
+                | IdentityRecord::Recovery {
+                    authority: Some(authority),
+                    ..
+                } => authority,
+                _ => continue,
+            };
+            if certificate.org != root.org() || !seen.insert((at.principal, at.position)) {
+                continue;
+            }
+            let decision = CarriedDecision { at, record };
+            if decision
+                .verify(&authority)
+                .is_ok_and(|cert| root.vouched(cert, decision.at.sequenced_at).is_ok())
+            {
+                credentials.decisions.push(decision);
+            } else {
+                credentials.unverified.push(decision.at);
+            }
+        }
+    }
+    for held in [&mut credentials.issued, &mut credentials.strangers] {
+        let (expelled, kept) = std::mem::take(held)
+            .into_iter()
+            .partition::<Vec<_>, _>(|held| {
+                expulsions.contains_key(&(held.credential.principal_id, None))
+            });
+        *held = kept;
+        credentials.expelled.extend(expelled);
+    }
+    credentials.expulsions = expulsions.into_values().collect();
+    Ok(credentials)
+}
+
 impl Endpoint {
     /// The credentials signed with `authority`, this endpoint's identity-authority key, told apart
     /// by this endpoint's own record of the tickets it redeemed. What the log or a peer says adds
@@ -203,157 +358,8 @@ impl Endpoint {
     }
 
     async fn credentials(&self, authority: VerifyingKey, current: bool) -> Result<OrgCredentials> {
-        self.run(move |ctx| {
-            let own = ctx.identity()?;
-            if current
-                && (ctx.tx.any_with_prefix(crate::resumption::UNREAD, &[])?
-                    || ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
-                    || ctx
-                        .tx
-                        .any_with_prefix(crate::identity_confirm::EXPULSION_OPEN, &[])?)
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let principal = own.credential.statement.principal_id;
-            let mut credentials = OrgCredentials {
-                issued: vec![IssuedCredential {
-                    enrolled_at: own.credential.statement.issued_at,
-                    device: if current {
-                        crate::facts::load(ctx.tx, principal)?.and_then(|facts| {
-                            facts
-                                .chain
-                                .first()
-                                .map(|entry| entry.certificate.statement.device)
-                        })
-                    } else {
-                        Some(own.certificate.statement.device)
-                    },
-                    credential: own.credential.statement,
-                    altered: false,
-                }],
-                ..Default::default()
-            };
-            for (_, (_, approval)) in ctx
-                .tx
-                .scan::<([u8; 32], LinkApproval)>(kind::TICKET_REDEEMED, &[])?
-            {
-                let issued = approval.credential.statement;
-                let facts = crate::facts::load(ctx.tx, issued.principal_id)?;
-                // Issued under a key replaced since, and either signed again with this one or left
-                // out then.
-                let member = approval.authority.key == authority
-                    || facts
-                        .as_ref()
-                        .is_some_and(|facts| facts.authority.key == authority);
-                if !member || issued.principal_id == principal {
-                    continue;
-                }
-                let seen = facts.map(|facts| facts.credential.statement);
-                let renewed = seen
-                    .as_ref()
-                    .filter(|seen| renews(seen, &issued, ctx.now))
-                    .cloned();
-                credentials.issued.push(IssuedCredential {
-                    enrolled_at: issued.issued_at,
-                    device: Some(approval.certificate.statement.device),
-                    altered: seen.is_some() && renewed.is_none(),
-                    credential: renewed.unwrap_or(issued),
-                });
-            }
-            for (_, facts) in ctx.tx.scan::<crate::PrincipalFacts>(kind::PEER, &[])? {
-                if facts.authority.key == authority
-                    && credentials
-                        .issued
-                        .iter()
-                        .all(|held| held.credential.principal_id != facts.principal())
-                {
-                    credentials.strangers.push(IssuedCredential {
-                        enrolled_at: facts.credential.statement.issued_at,
-                        device: facts
-                            .chain
-                            .first()
-                            .map(|entry| entry.certificate.statement.device),
-                        credential: facts.credential.statement,
-                        altered: false,
-                    });
-                }
-            }
-            if current {
-                for held in [&mut credentials.issued, &mut credentials.strangers] {
-                    for record in std::mem::take(held) {
-                        if record.credential.org == own.authority.org
-                            && !crate::identity_journal::ended(
-                                ctx.tx,
-                                &ctx.inner.trust,
-                                ctx.now,
-                                record.credential.principal_id,
-                            )?
-                        {
-                            held.push(record);
-                        }
-                    }
-                }
-                return Ok(credentials);
-            }
-            let root = crate::trust::root(ctx, own.authority.org)?.for_history();
-            let mut expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
-            let mut seen = std::collections::BTreeSet::new();
-            for store in [kind::IDENTITY_JOURNAL, kind::IDENTITY_NOTICE] {
-                for (_, notice) in ctx.tx.scan::<crate::IdentityNotice>(store, &[])? {
-                    let at = notice.receipt.statement;
-                    let Some(event) = IdentityEvent::from_authority(&notice.event)? else {
-                        continue;
-                    };
-                    let IdentityEvent::Record(record) = carried(ctx.tx, &at, event)? else {
-                        continue;
-                    };
-                    let certificate = match &record {
-                        IdentityRecord::Expulsion { expulsion, .. }
-                            if expulsion.statement.org == root.org() =>
-                        {
-                            if expulsion.verify(&authority).is_ok() {
-                                let word = &expulsion.statement;
-                                expulsions
-                                    .entry((word.principal, word.device))
-                                    .or_insert_with(|| word.clone());
-                            }
-                            continue;
-                        }
-                        IdentityRecord::AuthorityVeto { authority, .. }
-                        | IdentityRecord::Recovery {
-                            authority: Some(authority),
-                            ..
-                        } => authority,
-                        _ => continue,
-                    };
-                    if certificate.org != root.org() || !seen.insert((at.principal, at.position)) {
-                        continue;
-                    }
-                    let decision = CarriedDecision { at, record };
-                    if decision
-                        .verify(&authority)
-                        .is_ok_and(|cert| root.vouched(cert, decision.at.sequenced_at).is_ok())
-                    {
-                        credentials.decisions.push(decision);
-                    } else {
-                        credentials.unverified.push(decision.at);
-                    }
-                }
-            }
-            for held in [&mut credentials.issued, &mut credentials.strangers] {
-                let (expelled, kept) =
-                    std::mem::take(held)
-                        .into_iter()
-                        .partition::<Vec<_>, _>(|held| {
-                            expulsions.contains_key(&(held.credential.principal_id, None))
-                        });
-                *held = kept;
-                credentials.expelled.extend(expelled);
-            }
-            credentials.expulsions = expulsions.into_values().collect();
-            Ok(credentials)
-        })
-        .await
+        self.run(move |ctx| credentials(ctx, authority, current))
+            .await
     }
 
     /// Take on `credentials` and `expulsions`, signed again with the key `authority` certifies under

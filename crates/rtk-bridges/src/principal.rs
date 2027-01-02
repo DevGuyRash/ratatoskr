@@ -275,10 +275,11 @@ pub async fn confirm_operation(
         .ok_or(Error(Outcome::NotFound))?;
     let confirmation = confirmation.ok_or(Error(Outcome::CeremonyRequired))?;
     let (key, valid_until) = endpoint
-        .confirming_device(found.principal, confirmation.statement.device)
+        .confirming_device(found.principal, &confirmation.statement)
         .await
         .map_err(mapped)?;
     confirm(
+        store,
         &found,
         Some(confirmation),
         &EnrolledDevice {

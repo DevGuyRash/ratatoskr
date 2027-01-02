@@ -644,6 +644,8 @@ pub(crate) fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> 
     Ok(false)
 }
 
+type CheckRotation = Box<dyn FnOnce(&crate::ServerKeyRotation) -> BrokerResult<()> + Send + Sync>;
+
 // Both operator steps use the configured stores and their ordinary opening
 // rules. They never start a listener or run the home broker's services.
 enum Job {
@@ -661,7 +663,7 @@ enum Job {
     Rebuild(Box<Rebuild>),
     Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
-    ChangeKeys(Option<std::path::PathBuf>),
+    ChangeKeys(Option<std::path::PathBuf>, CheckRotation),
 }
 /// A member's account of a space whose server is lost with its stores (§18.4).
 pub struct Rebuild {
@@ -737,10 +739,12 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
 /// nodes of a cluster that took conversations over share no such file, so it is the first node's new
 /// `broker.seed` there.
 /// The caller holds the broker's directory, so that nothing serves from it meanwhile.
+/// Check that the exact signed transition can be published before retiring either signer.
 pub async fn change_keys(
     config: &BrokerConfig,
     cluster: Option<&std::path::Path>,
     _held: &place::Held,
+    check: impl FnOnce(&crate::ServerKeyRotation) -> BrokerResult<()> + Send + Sync + 'static,
 ) -> BrokerResult<crate::ServerKeyRotation> {
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
@@ -748,7 +752,7 @@ pub async fn change_keys(
         return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
     }
     let personal = succession_progress(config)?;
-    let job = Job::ChangeKeys(cluster.map(std::path::Path::to_path_buf));
+    let job = Job::ChangeKeys(cluster.map(std::path::Path::to_path_buf), Box::new(check));
     match launch_stores(
         config,
         &mut copied,
@@ -1245,7 +1249,8 @@ async fn open_sqlite<T>(
             rtk_store::StoreError::Progress { path, reason } => {
                 place::progress_error(&config.state.dir, &path, reason)
             }
-            rtk_store::StoreError::Backend(_) if config.state.embedded => BrokerError::Config(format!(
+            rtk_store::StoreError::Backend(_) | rtk_store::StoreError::Medium { .. }
+                if config.state.embedded => BrokerError::Config(format!(
                 "cannot open SQLite database {}: {error}. Check free space, quota, permissions and database integrity before retrying.",
                 path.display()
             )),
@@ -1312,7 +1317,7 @@ where
     let (authority, evidence) = (authority?, evidence?);
     let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
     recovery.require_finished(Some(&config.state.dir))?;
-    if let Job::ChangeKeys(cluster) = job {
+    if let Job::ChangeKeys(cluster, check) = job {
         let directory = config.signing_directory();
         let keys = BrokerKeys::load_or_create(&directory, KT_KEY_NAME)?;
         let former = crate::blob::succession::Files::new(
@@ -1369,6 +1374,7 @@ where
             &cut,
             crate::keys::Words { appointed, pages },
             now,
+            check,
         )?;
         change.verify()?;
         return Ok(Opened::Changed(Box::new(change)));
@@ -1661,7 +1667,7 @@ where
             .await?;
             Ok(Opened::Installed)
         }
-        Job::Serve { .. } | Job::ChangeKeys(_) => {
+        Job::Serve { .. } | Job::ChangeKeys(..) => {
             Err(BrokerError::Failed("expected offline action"))
         }
     }

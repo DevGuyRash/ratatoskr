@@ -362,7 +362,9 @@ impl Deployment {
         ))
         .unwrap();
         let held = rtk_broker::place::hold(&state).unwrap().unwrap();
-        let change = rtk_broker::change_keys(&config, None, &held).await.unwrap();
+        let change = rtk_broker::change_keys(&config, None, &held, |_| Ok(()))
+            .await
+            .unwrap();
         drop(held);
         self.restart().await;
         assert_eq!(self.broker.verifying_key(), change.verify().unwrap().broker);

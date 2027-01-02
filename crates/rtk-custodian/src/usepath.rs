@@ -35,7 +35,7 @@ use rtk_secrets::policy::{
     VerifiedControllerGrant,
 };
 use rtk_secrets::release::ObservationClass;
-use rtk_secrets::{CellId, CustodianId, SliceId};
+use rtk_secrets::{CellId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -1332,10 +1332,15 @@ impl Custodian {
                 {
                     return Err(Error::denied("external key is bound to another use"));
                 }
-                if let Err(error) = record
-                    .state
-                    .check_retry(&verified, &passport, &context, &ledger, now)
-                {
+                #[cfg(feature = "test-support")]
+                let asked = self.asked(|| {
+                    use rtk_secrets::trace::{Input, Step};
+                    Input::of_use(Step::Retry, &state, &verified, &passport, &context, &ledger)
+                });
+                let retry = state.check_retry(&verified, &passport, &context, &ledger, now);
+                #[cfg(feature = "test-support")]
+                self.answered(asked, &retry, &state, Some(&ledger), now)?;
+                if let Err(error) = retry {
                     let signed = txn.record(
                         keys,
                         UseLedgerEntry {
@@ -1437,12 +1442,23 @@ impl Custodian {
             let reserve = internal.filter(|_| {
                 !reserve_only && preflighted.as_ref().and_then(|p| p.internal).is_none()
             });
+            #[cfg(feature = "test-support")]
+            let asked = self.asked(|| {
+                use rtk_secrets::trace::{Input, Step};
+                let step = match reserve {
+                    Some(_) => Step::Reserve,
+                    None => Step::Admit,
+                };
+                Input::of_use(step, &state, &verified, &passport, &context, &ledger)
+            });
             let decision = if reserve.is_some() {
                 state.reserve_internal(&verified, &passport, &context, &mut ledger, now)
             } else {
                 state.admit(&verified, &passport, &context, &mut ledger, now)
-            }
-            .map_err(|error| {
+            };
+            #[cfg(feature = "test-support")]
+            self.answered(asked, &decision, &state, Some(&ledger), now)?;
+            let decision = decision.map_err(|error| {
                 if (error.outcome == outside().outcome
                     || error.reason == "contained request evidence missing")
                     && let Some(planning) = &prepared.plan_error
@@ -1940,6 +1956,24 @@ impl Custodian {
                 .await;
         }
         let twin_gated = class == UseClass::Mediated(MraClass::Mra2) && record.twin.is_some();
+        // A mismatch left this read nothing to release. Only whether it succeeds would show, and
+        // that may be what differed: it is not made.
+        let policy = &record.bundle.policy;
+        let nothing_left = !twin_gated
+            && self
+                .read(|state, _| {
+                    Ok(state.twins.get(&request.handle).is_some_and(|gate| {
+                        gate.nothing_left()
+                            && gate.matches(&prepared.clause, record.lineage, policy.creator)
+                    }))
+                })
+                .await?;
+        if nothing_left {
+            let sealed = Release::Ready(crate::protocol::SEALED.to_vec(), false);
+            return self
+                .finish_use(record, request, &admitted, attempt, sealed)
+                .await;
+        }
         let result = if twin_gated {
             match self
                 .twin_read(record, request, &prepared, &admitted, value)
@@ -2712,6 +2746,8 @@ pub(crate) struct Received {
     /// A request was sent that may have taken effect: nothing received since proves otherwise.
     taken: std::sync::atomic::AtomicBool,
     refused: std::sync::atomic::AtomicBool,
+    /// The last request was answered, even if its answer was then refused or broke off.
+    answered: std::sync::atomic::AtomicBool,
 }
 
 impl Received {
@@ -2724,7 +2760,18 @@ impl Received {
             echo: std::sync::atomic::AtomicBool::new(false),
             taken: std::sync::atomic::AtomicBool::new(false),
             refused: Default::default(),
+            answered: Default::default(),
         }
+    }
+
+    /// The destination began to answer the last request.
+    pub(crate) fn answer(&self) {
+        self.answered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn answered(&self) -> bool {
+        self.answered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether what was sent so far may have taken effect at the destination (§10.2).
@@ -2736,6 +2783,8 @@ impl Received {
     /// [`Self::taken`] said before it, for [`Self::untaken`].
     pub(crate) fn sending(&self) -> bool {
         self.refused
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.answered
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.taken.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
@@ -3228,7 +3277,6 @@ impl Custodian {
     ) -> Result<ReserveProgress> {
         let now = self.now();
         let key = reserve_preflight_key(passport)?;
-        let own = self.inner.keys.statement_key();
         self.transact(|txn, _| {
             let mut record = txn
                 .handle(&passport.statement.handle)
@@ -3245,9 +3293,7 @@ impl Custodian {
                 txn.meta().count_epoch,
                 now,
             )?;
-            let me = self.inner.keys.named_in(&record.bundle.policy);
-            let former = self.followed(&record.space).map_or(vec![], |at| at.former);
-            if record.advance_register(me, own, &former, terminal, items)? {
+            if self.advance_register(&mut record, terminal, items)? {
                 txn.put_handle(passport.statement.handle, record.clone());
             }
             Ok(reserve_progress(&record, &command))
@@ -3296,51 +3342,5 @@ impl HandleRecord {
                 rtk_secrets::sealed_register::SealedSpendLog::new(self.space, &self.bundle.policy)?
             }
         })
-    }
-
-    /// Verify and apply the space's next positions after this custodian's progress. Whether it
-    /// moved; positions already verified are skipped.
-    pub(crate) fn advance_register(
-        &mut self,
-        me: CustodianId,
-        own: rtk_crypto::VerifyingKey,
-        former: &[(rtk_types::Seq, rtk_crypto::VerifyingKey)],
-        terminal: rtk_types::Seq,
-        items: &[ReserveProofItem],
-    ) -> Result<bool> {
-        let broker = self.sequencer.ok_or_else(|| {
-            Error::new(
-                Outcome::PolicyInputStale,
-                "the space sequencer's key is unknown",
-            )
-        })?;
-        let mut log = self.register()?;
-        let through = log.through();
-        let fresh: Vec<_> = items
-            .iter()
-            .filter(|item| item.annotation.statement.seq > through)
-            .map(ReserveProofItem::borrowed)
-            .collect();
-        if terminal <= through || fresh.is_empty() {
-            return Ok(false);
-        }
-        let mut custodians = self.signers();
-        custodians.insert(me, own);
-        // Each server signed the part of the log that was its own.
-        let mut rest = fresh.as_slice();
-        for (end, key) in former {
-            let own = rest.partition_point(|item| item.annotation.statement.seq <= *end);
-            let (part, later) = rest.split_at(own);
-            if !part.is_empty() {
-                let end = terminal.min(*end);
-                log.replay_page(&self.bundle.policy, key, &custodians, end, part)?;
-            }
-            rest = later;
-        }
-        if !rest.is_empty() {
-            log.replay_page(&self.bundle.policy, &broker, &custodians, terminal, rest)?;
-        }
-        self.spend = Some(log);
-        Ok(true)
     }
 }

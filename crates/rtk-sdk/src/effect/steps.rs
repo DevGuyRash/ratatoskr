@@ -425,7 +425,7 @@ impl Steps {
         let space = self.held.space;
         let dedup = event.dedup_key()?;
         rtk_env::failpoint!("executor.pb1")?;
-        let (journaled, ack) = self.runner.append(client, space, event).await?;
+        let (journaled, ack) = self.runner.append(client, space, event, None).await?;
         machine.journal_result(dedup, journaled)?;
         let ack = ack.ok_or(Outcome::JournalUnavailable)?;
         unsettled.position = Some(Seq(ack.position));
@@ -511,7 +511,12 @@ impl Steps {
         let mut tries = 0;
         loop {
             // The same event each time: the journal takes it once.
-            match self.runner.append(client, space, event.clone()).await?.0 {
+            match self
+                .runner
+                .append(client, space, event.clone(), None)
+                .await?
+                .0
+            {
                 JournalResult::DurableApplied => break,
                 JournalResult::Fenced => return Err(Outcome::Fenced.into()),
                 JournalResult::Unavailable if tries < 3 => {

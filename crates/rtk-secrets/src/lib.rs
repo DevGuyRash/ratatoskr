@@ -29,6 +29,7 @@ pub use ids::*;
 
 pub mod release;
 pub mod sealed_register;
+pub mod trace;
 pub mod twin;
 
 pub mod issuance;

@@ -771,7 +771,7 @@ pub(crate) fn held_recoveries(
     let through = read_through_in(tx, principal, own)?;
     let device_set =
         match crate::identity_recovery::with_waiting(tx, trust, now, &facts, &held, through)? {
-            Some(shown) => shown,
+            Some((_, shown)) => shown,
             None => facts.device_set_with_trust(tx, now, trust)?,
         };
     let root = crate::receive::verdict(crate::trust::root_in(
@@ -1629,59 +1629,145 @@ fn replay(
     let trust = &ctx.inner.trust;
     let shown =
         crate::identity_recovery::with_waiting(ctx.tx, trust, ctx.now, &facts, &entries, through)?;
+    let trace = ctx.inner.trace.get();
+    let verifier = ctx.inner.webauthn();
+    let listening = trace.map(|_| crate::controller_trace::Listening::new(verifier));
+    let verifier = Some(match &listening {
+        Some(listening) => listening as &dyn rtk_identity::WebAuthnVerifier,
+        None => verifier,
+    });
+    // Only a principal with a controller set has statements that a binding could count for.
+    let (bindings, recorded) = match facts.credential.statement.controller_set {
+        Some(_) => (
+            crate::identity_bindings::live_with(ctx, principal, verifier)?,
+            crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?,
+        ),
+        None => Default::default(),
+    };
+    let kt_head_at = crate::facts::marks(ctx.tx)?
+        .kt_at
+        .unwrap_or(Timestamp::from_millis(0));
+    let evidence = Evidence {
+        facts: &facts,
+        device_set: &device_set,
+        waiting: shown.as_ref().map(|(_, set)| set),
+        root: root.as_ref(),
+        entries: &entries,
+        bindings: &bindings,
+        recorded: &recorded,
+        kt_head_at,
+        kt_max_staleness: ctx.bounds()?.kt_max_staleness(),
+        now,
+        read: rtk_identity::JournalPoint {
+            position: through,
+            at: completed_at(ctx, principal)?.unwrap_or(Timestamp::from_millis(0)),
+        },
+        verifier,
+    };
+    let state = decide(&evidence);
+    if let Some(sink) = trace {
+        use crate::controller_trace::{Input, MACHINE, encode};
+        let input = Input {
+            waiting: shown.as_ref().map(|(facts, _)| facts.clone()),
+            root: root.clone(),
+            behind: crate::trust::root_behind(
+                ctx.tx,
+                trust,
+                facts.credential.statement.org,
+                &facts.authority,
+            )
+            .ok(),
+            entries: entries
+                .iter()
+                .map(JournaledIdentity::recorded)
+                .collect::<core::result::Result<_, _>>()?,
+            bindings: match facts.credential.statement.controller_set {
+                Some(_) => crate::identity_bindings::held(ctx, principal)?,
+                None => Vec::new(),
+            },
+            recorded: recorded.clone(),
+            kt_head_at,
+            kt_max_staleness: evidence.kt_max_staleness,
+            now,
+            read: evidence.read,
+            assertions: listening.map(crate::controller_trace::Listening::heard),
+            facts: facts.clone(),
+        };
+        sink.record(rtk_env::TraceRecord::new(
+            MACHINE,
+            rtk_codec::to_vec(&input).unwrap_or_default(),
+            encode(&state).unwrap_or_default(),
+            ctx.now,
+        ));
+    }
+    state
+}
+
+/// All that says who controls a principal and what became of each statement of its journal.
+pub(crate) struct Evidence<'a> {
+    pub facts: &'a crate::PrincipalFacts,
+    pub device_set: &'a rtk_identity::DeviceSet,
+    /// The set with a recovery that nobody let in yet.
+    pub waiting: Option<&'a rtk_identity::DeviceSet>,
+    pub root: Option<&'a rtk_identity::OrgRoot>,
+    pub entries: &'a [JournaledIdentity],
+    pub bindings: &'a [rtk_identity::ExternalRoleBinding],
+    pub recorded: &'a [u64],
+    pub kt_head_at: Timestamp,
+    pub kt_max_staleness: rtk_types::DurationMs,
+    pub now: Timestamp,
+    pub read: rtk_identity::JournalPoint,
+    pub verifier: Option<&'a dyn rtk_identity::WebAuthnVerifier>,
+}
+
+/// The decision itself, which reads no store and no clock, so that a trace of it can be decided again.
+pub(crate) fn decide(evidence: &Evidence<'_>) -> Result<IdentityState> {
+    let credential = &evidence.facts.credential.statement;
     let recoveries = |device_set: &rtk_identity::DeviceSet| {
         rtk_identity::replay_recoveries(
-            &entries,
-            principal,
+            evidence.entries,
+            credential.principal_id,
             device_set,
-            root.as_ref(),
-            &facts.credential.statement.objection_windows,
-            now,
+            evidence.root,
+            &credential.objection_windows,
+            evidence.now,
         )
     };
     // A principal whose credential carries no controller set (§4.1 attaches one for agents and
     // services) has no controller statement in effect: its recovery events, their vetoes and
     // its device-set changes are what its journal decides, by the recovery evaluator alone.
-    let Some(initial) = facts.credential.statement.controller_set.as_ref() else {
+    let Some(initial) = credential.controller_set.as_ref() else {
         return Ok(IdentityState {
             controller_status: None,
             bindings: Vec::new(),
             controller_set: None,
             history: Vec::new(),
             statements: Vec::new(),
-            recoveries: recoveries(shown.as_ref().unwrap_or(&device_set))?,
+            recoveries: recoveries(evidence.waiting.unwrap_or(evidence.device_set))?,
             revocations: Vec::new(),
             contests: Vec::new(),
             void_codes: Vec::new(),
         });
     };
-    let bindings = crate::identity_bindings::live(ctx, principal)?;
-    let recorded = crate::identity_bindings::recorded_revocations(ctx, principal, &entries)?;
-    let suspect = crate::identity_bindings::suspect(ctx, principal)?;
-    let kt_head_at = crate::facts::marks(ctx.tx)?
-        .kt_at
-        .unwrap_or(Timestamp::from_millis(0));
+    let suspect = crate::identity_bindings::suspects(evidence.bindings)?;
     let cx = IdentityContext {
-        owner: principal,
+        owner: credential.principal_id,
         initial_set: initial,
-        device_set: &device_set,
-        root: root.as_ref(),
-        bindings: &bindings,
-        kt_head_at,
-        kt_max_staleness: ctx.bounds()?.kt_max_staleness(),
-        windows: &facts.credential.statement.objection_windows,
+        device_set: evidence.device_set,
+        root: evidence.root,
+        bindings: evidence.bindings,
+        kt_head_at: evidence.kt_head_at,
+        kt_max_staleness: evidence.kt_max_staleness,
+        windows: &credential.objection_windows,
         suspect: &suspect,
-        recorded: &recorded,
-        verifier: ctx.inner.webauthn(),
+        recorded: evidence.recorded,
+        verifier: evidence.verifier,
     };
-    let read = rtk_identity::JournalPoint {
-        position: through,
-        at: completed_at(ctx, principal)?.unwrap_or(Timestamp::from_millis(0)),
-    };
-    let mut state = rtk_identity::replay_observed_identity(&entries, &cx, now, read)?;
+    let mut state =
+        rtk_identity::replay_observed_identity(evidence.entries, &cx, evidence.now, evidence.read)?;
     // One that waits is shown, and decides nothing about the controllers yet.
-    if let Some(shown) = &shown {
-        state.recoveries = recoveries(shown)?;
+    if let Some(waiting) = evidence.waiting {
+        state.recoveries = recoveries(waiting)?;
     }
     Ok(state)
 }
@@ -2249,12 +2335,13 @@ impl Endpoint {
 
     /// Journal what this device, which serves agents, states about itself (§12.6, §12.9): the
     /// machine it runs on, its classes, and the controller keys it holds, each signing for it.
-    /// Only the keys of the principal's set in force are stated. Stating what is already journaled changes nothing.
+    /// Only the keys of the principal's set in force are stated. Without `classes` those it stated
+    /// last stand. Stating what is already journaled changes nothing.
     pub async fn state_standing(
         &self,
         client: &BrokerClient,
         host: rtk_identity::HostMark,
-        classes: rtk_identity::DeviceClasses,
+        classes: Option<rtk_identity::DeviceClasses>,
         keys: Vec<rtk_crypto::SigningKey>,
     ) -> Result<()> {
         let record = self
@@ -2270,10 +2357,11 @@ impl Endpoint {
                             .contains(&rtk_proto::KeyMaterial::Ed25519(key.verifying_key()))
                     })
                     .collect();
-                let standing = standing(ctx, principal, host, Some(classes), &keys)?;
                 let (records, _) = custody(ctx, principal)?;
-                Ok(records
-                    .latest(ctx.inner.device)
+                let held = records.latest(ctx.inner.device);
+                let classes = classes.or_else(|| Some(held?.classes.as_ref()?.statement.clone()));
+                let standing = standing(ctx, principal, host, classes, &keys)?;
+                Ok(held
                     .is_none_or(|held| !standing.statement.same_as(held))
                     .then_some(IdentityRecord::DeviceStanding(standing)))
             })

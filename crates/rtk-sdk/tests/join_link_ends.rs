@@ -3075,8 +3075,14 @@ async fn another_admin_can_decline_the_guests_other_device() {
     common::eventually(alice, || async {
         let _ = bob.endpoint.maintain_admission_keys(&bob_client).await;
         let _ = alice.maintain_admission_keys(&world.client).await;
-        alice.admission_public_key(space).await.is_ok()
-            && bob.endpoint.admission_public_key(space).await.is_ok()
+        // The first key can be hers alone.
+        let Ok(key) = alice.admission_public_key(space).await else {
+            return false;
+        };
+        let package = rtk_proto::KeyPackageRef([47; 32]);
+        let probe = phone.endpoint.seal_join_request(key, package, "".into());
+        let probe = probe.await.unwrap();
+        bob.endpoint.open_join_request(probe).await.is_ok()
     })
     .await;
     let key = alice.admission_public_key(space).await.unwrap();
@@ -3111,6 +3117,65 @@ async fn another_admin_can_decline_the_guests_other_device() {
         vec![carol.principal]
     );
     for session in [mobile, client, bob_client] {
+        session.stop().await.ok();
+    }
+    shutdown(world).await;
+}
+
+/// §13.9: everybody who can read the requests stays away. Whoever came after the key was shared
+/// makes the next one after an hour, and gets the earlier requests once somebody is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_administrator_makes_the_key_when_nobody_answers() {
+    let _turn = turn().await;
+    let clock = common::OffClock::new(-90_000_000);
+    let mut world = clocked_world(&clock).await;
+    let (space, _, bob, bob_client) = open_room(&world).await;
+    common::eventually(&world.alice.endpoint, || async {
+        let alice = &world.alice.endpoint;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        alice.space_listing(space).await.unwrap().card.is_some()
+    })
+    .await;
+    let (carol, client) = stranger(&world, 478).await;
+    let id = rtk_types::RequestId::from_bytes([48; 16]);
+    let key = world.alice.endpoint.admission_public_key(space).await;
+    let sealed = carol
+        .endpoint
+        .prepare_join_request_with_key(space, id, key.unwrap(), "please".into())
+        .await
+        .unwrap();
+    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    carol.endpoint.drive_pending_joins(&client).await.unwrap();
+    common::eventually(&world.alice.endpoint, || async {
+        let listed = world.alice.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == id)
+    })
+    .await;
+
+    let (dave, mut daves) = world::second_member(&world, space, 479).await;
+    empower(&world, space, &dave, &["invite"]).await;
+    for _ in 0..20 {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let early = dave.endpoint.admission_public_key(space).await;
+    assert_eq!(early.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    let away = DurationMs::from_hours(1).saturating_add(DurationMs::from_secs(60));
+    away_for(&mut world, &clock, &bob, (&dave, &mut daves), away).await;
+    common::eventually(&dave.endpoint, || async {
+        let _ = dave.endpoint.maintain_admission_keys(&daves).await;
+        dave.endpoint.admission_public_key(space).await.is_ok()
+    })
+    .await;
+
+    common::eventually(&dave.endpoint, || async {
+        let alice = &world.alice.endpoint;
+        let _ = alice.maintain_admission_keys(&world.client).await;
+        let listed = dave.endpoint.join_requests(space).await.unwrap();
+        listed.iter().any(|waiting| waiting.request == id)
+    })
+    .await;
+    for session in [client, daves, bob_client] {
         session.stop().await.ok();
     }
     shutdown(world).await;
