@@ -7,8 +7,8 @@ fn main() {
         .is_some_and(|argument| argument == "notices")
     {
         println!("{}", rtk_env::notices());
-        return;
+    } else {
+        #[cfg(target_os = "linux")]
+        rtk_custodian::cell_guest::main();
     }
-    #[cfg(target_os = "linux")]
-    rtk_custodian::cell_guest::main();
 }
