@@ -974,6 +974,42 @@ impl BrokerClient {
             (Err(_), OutboxStatus::Failed(outcome)) => {
                 Err(self.endpoint.send_refusal(id, outcome).await)
             }
+            (Err(error), OutboxStatus::Queued) => {
+                // Report the state once per wait. An unavailable diagnostic must
+                // never change what the caller knows about a durable submission.
+                let _ = self
+                    .endpoint
+                    .run(move |ctx| {
+                        let Some(entry) = outbox::load(ctx.tx, id)? else {
+                            return Ok(());
+                        };
+                        let space = entry.space;
+                        let record = crate::space::load(ctx.tx, space)?;
+                        let ahead =
+                            outbox::first_open(ctx, space)?.is_some_and(|first| first.id != id);
+                        let waiting = receive::waiting_at_cursor(ctx.tx, space)?;
+                        let regressed = crate::contradiction::lost(ctx.tx, space)?;
+                        rtk_env::log::note!(
+                            Warn,
+                            rtk_env::log::Step::Outbox,
+                            "the wait for sequencing ended with the submission still queued",
+                            space,
+                            earlier_submission = ahead,
+                            prepared = matches!(entry.state, outbox::EntryState::Prepared { .. }),
+                            pending_commit = record.pending_commit.is_some(),
+                            operational = record.is_operational(),
+                            read_to_end = ctx
+                                .inner
+                                .read_to_end
+                                .contains(&space, Some(record.joined_at)),
+                            waiting_at_cursor = waiting,
+                            regressed
+                        );
+                        Ok(())
+                    })
+                    .await;
+                Err(error)
+            }
             (accepted, _) => accepted,
         }
     }
