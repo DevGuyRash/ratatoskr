@@ -788,6 +788,52 @@ async fn a_refused_welcome_takes_the_device_out_again() {
     team.close().await;
 }
 
+/// §4.1. Carol's device has the number of Bob's, who is in the space. Her refusal is hers: it takes
+/// her device out again and leaves his.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_welcome_leaves_the_other_holder_of_the_number() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7391, 1).await;
+    team.world.pki.same_number = Some([66; 16]);
+    for seed in [7392, 7393] {
+        let (member, client) = enter(&team.world, seed).await;
+        team.members.push(member);
+        team.clients.push(client);
+    }
+    assert_eq!(team.members[BOB].device, team.members[CAROL].device);
+    team.let_bob_in().await;
+    team.until("Bob to join", async || team.is_in(BOB).await)
+        .await;
+
+    // A list of device numbers shows one for the two of them.
+    let inside = async || {
+        let info = team.members[ALICE].endpoint.space_info(team.space).await;
+        info.unwrap().members
+    };
+    let [alice, bob, carol] = [ALICE, BOB, CAROL].map(|who| team.members[who].principal);
+    team.invite(ALICE, CAROL).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(CAROL).await.unwrap();
+    team.until_alone(ALICE, async || inside().await.contains(&carol))
+        .await;
+    team.pass(ALICE).await.unwrap();
+    team.answer(CAROL, ConsentAction::Admission, ConsentDecision::Deny)
+        .await;
+    team.until("the removal", async || !inside().await.contains(&carol))
+        .await;
+    assert!(!team.is_in(CAROL).await);
+    assert_eq!(inside().await, [alice, bob].into());
+    let text = team.members[BOB].endpoint.space_info(team.space).await;
+    let text = team.members[BOB].endpoint.send_text(
+        team.space,
+        text.unwrap().main_thread,
+        "still here".into(),
+    );
+    let sent = team.clients[BOB].wait_accepted(text.await.unwrap(), sdk::WAIT);
+    sent.await.unwrap();
+    team.close().await;
+}
+
 /// The offer has expired locally, but the broker still has the signed answer about the Add.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_after_the_invitation_deadline_still_removes_the_device() {

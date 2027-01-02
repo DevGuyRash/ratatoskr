@@ -861,6 +861,7 @@ async fn shared_number_claims(env: Env) {
     open_or_refusal::<rtk_proto::AttemptAck>(&second.call(&own).await)
         .expect("the second holder's own claim");
 
+    let of_second = sender_head(space, &second_id);
     rewind_sender(space, &first_id, of_first);
     let mine = request_and_claim(&mut first, space, EffectClass::E3).await;
     let foreign = attempt(&second_id, space, mine, Generation(1), EffectClass::E3);
@@ -870,6 +871,22 @@ async fn shared_number_claims(env: Env) {
     );
     let own = attempt(&first_id, space, mine, Generation(1), EffectClass::E3);
     open_or_refusal::<rtk_proto::AttemptAck>(&first.call(&own).await).unwrap();
+
+    // Nor can one of the two close what the other holds, or give it up for them.
+    for change in [StateChange::Decline, StateChange::Complete] {
+        let held = request_and_claim(&mut first, space, EffectClass::E3).await;
+        let end = Spec::claim(held, change, Generation(1));
+        let of_holder = sender_head(space, &first_id);
+        rewind_sender(space, &second_id, of_second);
+        let foreign = send(&mut second, space, &end, b"not mine").await;
+        assert_eq!(refused(&foreign), Outcome::Fenced);
+        rewind_sender(space, &first_id, of_holder);
+        let own = attempt(&first_id, space, held, Generation(1), EffectClass::E3);
+        open_or_refusal::<rtk_proto::AttemptAck>(&first.call(&own).await)
+            .expect("the claim is still the first holder's");
+        let ended = send(&mut first, space, &end, b"mine").await;
+        open_or_refusal::<SendAccepted>(&ended).unwrap();
+    }
     broker.stop().await;
 }
 
