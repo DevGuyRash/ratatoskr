@@ -565,7 +565,7 @@ fn calls_carry_their_assurance_and_distinct_tool_descriptions() {
         .filter(|t| t.name.starts_with("call_"))
         .map(|t| t.description)
         .collect();
-    assert_eq!(descriptions.len(), 11);
+    assert_eq!(descriptions.len(), 14);
 }
 
 #[test]
