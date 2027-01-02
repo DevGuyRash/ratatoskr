@@ -193,6 +193,10 @@ rtk install --system --operator alice --release-trust release-trust.rce --execut
 
 SC-2 needs the release signers' record for `windows-virtual-service-account` and this exact build. Without it the installation works and reports SC-3.
 
+## Whose revocations an installed custodian reads
+
+An installed custodian uses a secret only while it can read the revocations of the secret's space, signed by the space's server. With `--broker SERVICE=connection.toml` the administrator names that server. Without it the service runs its own, and tells its custodian that server's key on first use. The custodian keeps the first key it was told, also through a restart, and lets it speak for that server's own spaces only. `rtk --service endpoint daemon status` says who named it. An administrator can name one at any time, and that counts from then on ([what the service could still do once taken over](../../docs/FOLLOWUPS.md)).
+
 ## Installed custody backups
 
 Link a [second device](#second-device). For a system service, `rtkd device join` shows a recovery sheet **before** it gives the answer to carry back. Write down the principal and code. Type the confirmation shown, then take only the final answer and comparison code to the administrator. Keep the sheet away from the agents' machine. The administrator compares the answer during `rtkd device admit`. Read its note to see whether the new paper counts. If admission was interrupted, use the same answer and comparison code again.

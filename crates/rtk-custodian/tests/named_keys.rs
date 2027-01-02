@@ -1479,7 +1479,7 @@ async fn a_broker_the_endpoint_named_itself_counts_only_for_its_own_spaces() {
         let accepted = c.accept(payload, facts).await;
         accepted
             .map(|_| policy.handle)
-            .map_err(|error| error.outcome())
+            .map_err(|error| error.outcome)
     };
     let feed = async |c: &Custodian, handle| answer_gate(c, GateCall::Feed { handle }).await;
 
