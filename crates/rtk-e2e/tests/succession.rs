@@ -1924,8 +1924,8 @@ async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + 
         "succession.after_primary",
         "succession.after_authority_fence",
         "succession.after_evidence_fence",
+        // Its entry is in the journal, so the next start applies it and goes on with the files.
         "journal.after_domain_write",
-        "succession.after_apply",
         "succession.after_files",
     ] {
         failpoints::set(point, Action::Error);
