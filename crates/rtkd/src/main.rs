@@ -2245,7 +2245,14 @@ fn execute(cli: Cli) -> Result<()> {
                     } else {
                         None
                     };
-                    let stop = shutdown_or_parent(parent_stdin);
+                    let stop = async {
+                        tokio::select! {
+                            stopped = shutdown_or_parent(parent_stdin) => stopped,
+                            () = broker.stood_down() => {
+                                Err(std::io::Error::other(rtk_broker::STOOD_DOWN))
+                            }
+                        }
+                    };
                     let stopped = match live {
                         Some(policy) => policy.serve_until(stop).await,
                         None => stop.await,

@@ -1080,6 +1080,139 @@ async fn files_are_sent_and_read_after_the_server_started_again() {
     broker.stop().await;
 }
 
+/// PRD §§7.6, 19. The messages come back from a backup made before the server replaced its keys,
+/// beside the present journals. The server completes them from records that two keys signed, and a
+/// device expelled since then stays out. With the private keys of that backup it doesn't start.
+async fn a_backup_from_before_a_key_change_comes_back(backend: Backend) {
+    let Some((world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let (env, space) = (&world.env, world.space);
+    let listen = broker.addr;
+    let expelled = env.org.identity();
+    let mut entry = common::kt_entry_of(
+        expelled.principal,
+        &expelled.credential,
+        &[&expelled.certificate],
+    );
+    let mut operator = common::Client::connect(listen, &env.ca, &env.org.identity()).await;
+    let first = publish(env, &mut operator, entry.clone(), None).await;
+    common::Client::connect(listen, &env.ca, &expelled)
+        .await
+        .close()
+        .await;
+    operator.close().await;
+    let before = world.owner_said(&author, "under the first key").await;
+    holds(&world.guest, before).await;
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+    let older = common::older_primary(env).await;
+
+    // The launcher reads its keys from the directory that the server in this process only used.
+    let main = Stores::main(env);
+    let state = env.path(&main.state);
+    common::private_file(&state.join("broker.seed"), &env.seed);
+    rtk_broker::place::claim(&state, &state.canonicalize().unwrap()).unwrap();
+    let configure = |stores: &Stores| {
+        let trust = world.options.trust.as_ref().unwrap();
+        let anchors: Vec<_> = trust.iter().collect();
+        let file = common::write_config_for(env, &state, stores, &anchors, "");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let anywhere = "listen = \"127.0.0.1:0\"";
+        assert_eq!(text.matches(anywhere).count(), 1);
+        let here = format!("listen = \"{listen}\"");
+        std::fs::write(&file, text.replace(anywhere, &here)).unwrap();
+        file
+    };
+    let config = configure(&main);
+    let change = {
+        let config = rtk_broker::BrokerConfig::load(&config).unwrap();
+        let held = rtk_broker::place::hold(&state).unwrap().unwrap();
+        rtk_broker::change_keys(&config, None, &held).await.unwrap()
+    };
+    let old = change.verify().unwrap().previous;
+
+    let changed = common::Process::spawn(&config, None, false).await;
+    assert_eq!(changed.mode, "Serving");
+    let mut operator = common::Client::connect(listen, &env.ca, &env.org.identity()).await;
+    entry.devices.clear();
+    publish(env, &mut operator, entry, Some(first.entry)).await;
+    operator.close().await;
+    changed.stop().await;
+
+    let config = configure(&older);
+    let restored = common::Process::spawn(&config, None, true).await;
+    assert_eq!(restored.mode, "Serving");
+    assert_eq!(
+        common::Client::establish(listen, &env.ca, &expelled, common::Binding::Exporter)
+            .await
+            .err(),
+        Some(rtk_types::Outcome::NotAdmitted)
+    );
+    // Their log names independent witnesses, so their operators hand these members the change.
+    for member in [&world.owner, &world.guest] {
+        let line = rtk_broker::KeyLine::new(vec![change.clone()]);
+        let present = member.endpoint.take_server_changes(old, line).await;
+        assert_eq!(present.unwrap(), change.verify().unwrap().broker);
+    }
+    let author = world.returns(&world.owner).await;
+    let reader = world.returns(&world.guest).await;
+    let after = world.owner_said(&author, "after the restore").await;
+    holds(&world.guest, after).await;
+    let answer = world.says(&world.guest, space, "an answer").await;
+    reader.wait_accepted(answer, WAIT).await.unwrap();
+    reader.close().await;
+    author.close().await;
+    restored.stop().await;
+
+    let present = std::fs::read(state.join("broker.seed")).unwrap();
+    common::private_file(&state.join("broker.seed"), &env.seed);
+    let program = rtk_testkit::bin_path("rtk-broker", "rtk-broker");
+    let started = tokio::process::Command::new(program)
+        .arg(&config)
+        .kill_on_drop(true)
+        .output();
+    let refused = tokio::time::timeout(WAIT, started).await.unwrap().unwrap();
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("fenced"), "{said}");
+    common::private_file(&state.join("broker.seed"), &present);
+    let again = common::Process::spawn(&config, None, false).await;
+    assert_eq!(again.mode, "Serving");
+    again.stop().await;
+}
+
+/// The organization's identity authority publishes `entry`.
+async fn publish(
+    env: &Env,
+    client: &mut common::Client,
+    entry: rtk_kt::KtEntry,
+    previous: Option<[u8; 32]>,
+) -> rtk_broker::wire::KtPublished {
+    let publication = env.org.sign_kt(rtk_broker::wire::KtPublication {
+        org: env.org.id,
+        entry,
+        previous,
+        journal: 0,
+        issued_at: common::now(),
+    });
+    let reply = client
+        .call(&rtk_broker::wire::KtPublish { publication })
+        .await;
+    common::open_or_refusal(&reply).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_a_key_change_comes_back_sqlite() {
+    a_backup_from_before_a_key_change_comes_back(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_from_before_a_key_change_comes_back_postgres() {
+    a_backup_from_before_a_key_change_comes_back(Backend::Postgres).await;
+}
+
 /// PRD §5.1: files wait on this device while the server is away. A message that went out without
 /// them, or one that never went out, would both be seen by the other member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

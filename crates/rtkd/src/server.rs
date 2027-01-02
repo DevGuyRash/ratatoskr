@@ -33,6 +33,7 @@ pub enum Step {
         #[arg(long)]
         config: PathBuf,
         /// The new cluster.seed that the first node's change made. Leave it out on the first node.
+        /// For a cluster that took conversations over it is the new sequencer-N/broker.seed there.
         #[arg(long)]
         cluster_seed: Option<PathBuf>,
         /// Finish publishing the last step without generating more keys.
@@ -395,7 +396,7 @@ pub async fn run(step: Step) -> Result<()> {
         } => {
             let file = upkeep::rotate_node(&config, cluster_seed.as_deref(), resume).await?;
             println!(
-                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. Give the change to every independent witness before you start the nodes. Members follow by themselves when they connect.",
+                "Wrote the signed change {}. After the first node, copy its new cluster.seed privately to each other node and name it there with --cluster-seed. With Raft, name the change in key_changes of this node's entry on each other node. Give it to every independent witness before you start the nodes. Members follow by themselves when they connect.",
                 file.display()
             );
             Ok(())

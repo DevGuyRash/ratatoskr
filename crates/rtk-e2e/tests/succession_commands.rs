@@ -4,8 +4,13 @@
 mod agreed_opening;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
+#[path = "support/deployments.rs"]
+mod deployments;
 #[path = "support/dropbox.rs"]
 mod dropbox;
+#[allow(dead_code)] // The fixture of the journal suite; the replacements here need part of it.
+#[path = "support/object_journals.rs"]
+mod journals;
 #[path = "../../rtk-broker/tests/support/live_links.rs"]
 mod live_links;
 #[path = "support/lost_stores.rs"]
@@ -1642,9 +1647,50 @@ async fn two_fresh_groups_keep_the_original_deletion_route() {
     fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::Again).await;
 }
 
+/// §§7.6, 18.4. The server replaced its key after both people had come in. The second one never
+/// held the record of the first one's admission, and the old key that signed it is retired. So that
+/// person can compare the two histories only by what the server's list vouches for in the offer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_start_counts_admissions_from_before_a_key_change() {
+    fresh_journey(Env::new(Backend::Sqlite).await.unwrap(), Loss::Rekeyed).await;
+}
+
+/// The server of `state` stops, replaces its keys and starts again at its address.
+async fn replace_keys(
+    env: &Env,
+    state: &std::path::Path,
+    remote: &str,
+    mut old: Process,
+) -> Process {
+    let (_, _, address) = replacement_config(env, remote);
+    let config = state.join("rekeyed.toml");
+    fs::write(&config, succession::returning_config(state, address)).unwrap();
+    old.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(old.wait().await.success());
+    let key = || {
+        rtk_broker::BrokerKeys::load(state, rtk_broker::KT_KEY_NAME)
+            .unwrap()
+            .verifying_key()
+    };
+    let before = key();
+    let output = tokio::process::Command::new(support::binary("rtkd", "rtkd").await)
+        .args(["server", "rotate-node-keys", "--config"])
+        .arg(&config)
+        .output()
+        .await
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert_ne!(key(), before);
+    let (broker, _, mode) = Process::broker(&config, &env.path("captures"), None, false).await;
+    assert_eq!(mode, "Serving");
+    broker
+}
+
 enum Loss {
     Again,
     Pair,
+    Rekeyed,
     Team,
     Fork,
     TwoPending,
@@ -1695,7 +1741,8 @@ async fn renew_answer(
 }
 
 async fn fresh_journey(env: Env, loss: Loss) {
-    let team = !matches!(loss, Loss::Pair);
+    let rekeyed = matches!(loss, Loss::Rekeyed);
+    let team = !matches!(loss, Loss::Pair | Loss::Rekeyed);
     let different = matches!(loss, Loss::Fork | Loss::Again);
     let two_pending = matches!(loss, Loss::TwoPending);
     let delayed = team && !different;
@@ -1893,6 +1940,9 @@ async fn fresh_journey(env: Env, loss: Loss) {
     if !archive.is_null() {
         assert_eq!(chunks(), if two_pending { 2 } else { 1 });
     }
+    if rekeyed {
+        old = replace_keys(&env, &state, &remote, old).await;
+    }
     succession::send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
     receives(&b, "agreed stretch").await;
     let agreed = dropbox::search(&b, space, "agreed stretch").await[0].message;
@@ -1985,6 +2035,16 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await;
     let end = offer["through"].as_u64().unwrap();
     assert!(end >= omitted.0);
+    if rekeyed {
+        let bytes = data_encoding::BASE64
+            .decode(offer["offer"].as_str().unwrap().as_bytes())
+            .unwrap();
+        let signed: rtk_broker::succession::Offer = rtk_codec::from_slice(&bytes).unwrap();
+        assert!(
+            !signed.vouched.is_empty(),
+            "the offer proves what the retired key signed"
+        );
+    }
     if two_pending {
         // The founder voted alone for a different server. The other
         // two administrators can form a quorum without that vote.

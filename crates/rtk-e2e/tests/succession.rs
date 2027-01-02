@@ -200,6 +200,10 @@ impl Seat {
 
 struct World<P, J> {
     listen: SocketAddr,
+    /// The state directory with the surviving files, under the directory of `env`.
+    state: &'static str,
+    /// The servers whose answers about originals this one passes on (§8.5).
+    replacements: Vec<rtk_broker::LogSource>,
     env: Env,
     pki: sdk::Pki,
     clock: sdk::OffClock,
@@ -222,6 +226,61 @@ impl World<SqlitePrimaryStore, SqliteJournalStore> {
     }
 }
 
+impl World<SqlitePrimaryStore, SqliteJournalStore> {
+    /// Replace the keys of a stopped server as its operator does, with whatever its stores show.
+    async fn change_keys(&self, seed: [u8; 32]) -> rtk_broker::ServerKeyRotation {
+        let state = self.env.path(self.state);
+        let trust = trusting(&self.pki).trust.unwrap();
+        let file = common::write_config_for(
+            &self.env,
+            &state,
+            &Stores::main(&self.env),
+            &[&trust[0]],
+            "",
+        );
+        let mut config = rtk_broker::BrokerConfig::load(&file).unwrap();
+        if seed == SECOND {
+            config.state.successor = std::num::NonZeroU32::new(2);
+        }
+        // The launcher claims the directory at the first start, which the servers here go without.
+        let place = state.canonicalize().unwrap();
+        rtk_broker::place::claim(&state, &place).unwrap();
+        let held = rtk_broker::place::hold(&state).unwrap().unwrap();
+        rtk_broker::change_keys(&config, None, &held).await.unwrap()
+    }
+
+    /// Everything the lost server left, a second time, for a replacement of its own.
+    fn copied(&self) -> (SqlitePrimaryStore, [SqliteJournalStore; 2]) {
+        let db = Stores::main(&self.env);
+        let [primary, authority, evidence] = [db.primary, db.authority, db.evidence].map(|name| {
+            let copy = self.env.path(&format!("other-{name}"));
+            rusqlite::Connection::open(self.env.path(&name))
+                .unwrap()
+                .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+                .unwrap();
+            copy
+        });
+        copy_files(&self.env.path(self.state), &self.env.path("other"));
+        (
+            SqlitePrimaryStore::open(primary).unwrap(),
+            [authority, evidence].map(|path| SqliteJournalStore::open(path).unwrap()),
+        )
+    }
+}
+
+fn copy_files(from: &std::path::Path, to: &std::path::Path) {
+    common::broker_directory(to);
+    for entry in std::fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let copy = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_files(&path, &copy);
+        } else {
+            std::fs::copy(&path, copy).unwrap();
+        }
+    }
+}
+
 impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> World<P, J> {
     fn with_stores(primary: P, authority: J, evidence: J, env: Env) -> Self {
         let clock = sdk::OffClock::default();
@@ -229,6 +288,8 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         pki.broker = signer(&env.seed);
         Self {
             listen: "127.0.0.1:0".parse().unwrap(),
+            state: "first",
+            replacements: Vec::new(),
             primary,
             authority,
             evidence,
@@ -244,13 +305,8 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         seed: [u8; 32],
         appointment: Option<Appointment>,
     ) -> rtk_broker::BrokerResult<Broker<P, J>> {
-        self.leave_seed(&seed);
-        let keys = if seed == self.env.seed {
-            // This server may have replaced its keys since.
-            BrokerKeys::load_or_create(&self.env.path("first"), "rtk.broker.kt")?
-        } else {
-            BrokerKeys::from_seed(&seed, "rtk.broker.kt")?
-        };
+        // The server may have replaced its keys since.
+        let keys = BrokerKeys::load_or_create(&self.leave_seed(&seed), "rtk.broker.kt")?;
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
             self.primary.clone(),
@@ -268,7 +324,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
                 Arc::new(rtk_broker::RecordingPush::new())
             },
             self.env.path(if seed == self.env.seed {
-                "first"
+                self.state
             } else if seed == SECOND {
                 "second"
             } else if seed == THIRD {
@@ -278,9 +334,10 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             }),
         )
         .postgres(self.env.pg.is_some())
+        .replacements(self.replacements.clone())
         .trust(trusting(&self.pki).trust.unwrap());
         if seed != self.env.seed {
-            builder = builder.surviving_files(self.env.path("first"));
+            builder = builder.surviving_files(self.env.path(self.state));
         }
         if let Some(decision) = appointment {
             builder = builder.succeed(decision);
@@ -288,10 +345,11 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         builder.start().await
     }
 
-    /// Every server leaves its seed with the surviving files, as the launcher does.
-    fn leave_seed(&self, seed: &[u8; 32]) {
+    /// Every server leaves its seed with the surviving files, as the launcher does. Returns where
+    /// its keys are.
+    fn leave_seed(&self, seed: &[u8; 32]) -> std::path::PathBuf {
         use std::io::Write;
-        let first = self.env.path("first");
+        let first = self.env.path(self.state);
         let dir = match *seed {
             SECOND => first.join("sequencer-2"),
             THIRD => first.join("sequencer-3"),
@@ -306,6 +364,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
                 .write_all(seed)
                 .unwrap();
         }
+        dir
     }
 
     async fn propose(&self, space: SpaceId, seed: [u8; 32]) -> rtk_broker::BrokerResult<Proposal> {
@@ -316,7 +375,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             &self.pki.pool,
             space,
             BrokerKeys::from_seed(&seed, "rtk.broker.kt")?.verifying_key(),
-            &self.env.path("first"),
+            &self.env.path(self.state),
         )
         .await
     }
@@ -680,6 +739,135 @@ fn a_custodian_takes_the_move_its_member_took() {
     });
 }
 
+/// The server changes its key and is lost before the member's device connects again. The device
+/// holds the server's last word about the space under the key before (§7.6, §7.11).
+#[test]
+fn a_custodian_takes_a_move_from_a_server_lost_right_after_its_key_change() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9269).await;
+        let owner = &a.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        let query = rtk_proto::endpoint_feeds::FeedQuery {
+            control_after: Some(Seq(u64::MAX)),
+            nonce: [8; 32],
+            device: a.member.device,
+            spaces: vec![space],
+            cursors: vec![],
+        };
+        a.client.custodian_feed(query).await.unwrap();
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        let old = first.verifying_key();
+        first.shutdown().await;
+
+        let change = world.change_keys(world.env.seed).await;
+        let present = change.verify().unwrap().broker;
+        let line = rtk_broker::KeyLine::new(vec![change.clone()]);
+        owner.take_server_changes(old, line).await.unwrap();
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let page: rtk_proto::Signed<rtk_proto::endpoint_feeds::FeedSnapshot> =
+            rtk_codec::from_slice(&proposal.custody_page).unwrap();
+        assert_eq!(page.verify(&present).unwrap().spaces, [space]);
+        moves(&world, &a, space, SECOND).await.shutdown().await;
+
+        let moves = owner.moved_from_home(space).await.unwrap();
+        assert_eq!(moves.len(), 1);
+        let home = rtk_testkit::private_tempdir().unwrap();
+        let custodian = custodian(home.path()).await;
+        custodian.pin_feed(old).unwrap();
+        custodian
+            .follow_history(present, std::slice::from_ref(&change))
+            .await
+            .unwrap();
+        let mut stale = moves.clone();
+        stale[0].page = Vec::new();
+        let call = |moves| GateCall::Follow { space, moves };
+        let without = rtk_custodian::serve::answer_gate(&custodian, call(stale)).await;
+        assert!(matches!(without, GateAnswer::Refused(_)), "{without:?}");
+        assert_eq!(
+            rtk_custodian::serve::answer_gate(&custodian, call(moves)).await,
+            GateAnswer::Done
+        );
+    });
+}
+
+/// The server serves on under its new key. The device keeps a fresh page signed with it, and that
+/// page alone leads the custodian to a later server: nothing is left of the last one that the old
+/// key gave out (§7.6, §7.11).
+#[test]
+fn a_page_kept_after_a_key_change_leads_a_custodian_to_the_next_server() {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut a = Seat::new(&world.env, &world.pki, &first, 9271).await;
+        let owner = a.member.endpoint.clone();
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        a.say(space, "under the first key").await;
+        let old = first.verifying_key();
+        sdk::eventually(&owner, || async {
+            owner.page_signed_by(space, old).await.unwrap()
+        })
+        .await;
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+
+        let change = world.change_keys(world.env.seed).await;
+        let present = change.verify().unwrap().broker;
+        let line = rtk_broker::KeyLine::new(vec![change.clone()]);
+        owner.take_server_changes(old, line).await.unwrap();
+        assert!(!owner.page_signed_by(space, present).await.unwrap());
+        let changed = world.start(world.env.seed, None).await.unwrap();
+        a.client = BrokerClient::start(
+            owner.clone(),
+            connector(&world.env, &world.pki, changed.local_addr()),
+        );
+        a.client.connected(sdk::WAIT).await.unwrap();
+        a.say(space, "under the second key").await;
+        sdk::eventually(&owner, || async {
+            owner.page_signed_by(space, present).await.unwrap()
+        })
+        .await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        changed.shutdown().await;
+
+        // What the change itself left for this case would hide a missing fresh page.
+        std::fs::remove_file(world.env.path("first").join("custody-pages.rce")).unwrap();
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        assert!(proposal.custody_page.is_empty());
+        moves(&world, &a, space, SECOND).await.shutdown().await;
+        let moves = owner.moved_from_home(space).await.unwrap();
+        assert_eq!(moves.len(), 1);
+        let home = rtk_testkit::private_tempdir().unwrap();
+        let custodian = custodian(home.path()).await;
+        custodian.pin_feed(old).unwrap();
+        custodian
+            .follow_history(present, std::slice::from_ref(&change))
+            .await
+            .unwrap();
+        assert_eq!(
+            rtk_custodian::serve::answer_gate(&custodian, GateCall::Follow { space, moves }).await,
+            GateAnswer::Done
+        );
+    });
+}
+
 async fn custodian(home: &std::path::Path) -> rtk_custodian::Custodian {
     use std::num::NonZeroUsize;
     let clock = Arc::new(rtk_env::SystemClock);
@@ -745,12 +933,33 @@ fn one_missing_file_is_withheld_alone_on_postgresql() {
 /// copy never comes back, and the only other reader of the copy has never seen the original's space.
 #[test]
 fn a_copy_ends_with_its_original_after_both_spaces_moved() {
-    run_journey(|| copy_follows(true));
+    run_journey(|| copy_follows(Move::Together));
 }
 
 #[test]
 fn a_copy_stays_when_the_former_key_is_lost() {
-    run_journey(|| copy_follows(false));
+    run_journey(|| copy_follows(Move::KeyLost));
+}
+
+/// Two replacements took the spaces. The server of the copy asks the one its operator listed.
+#[test]
+fn a_copy_ends_with_its_original_at_another_replacement() {
+    run_journey(|| copy_follows(Move::Apart));
+}
+
+/// The old key's word for the new one is beside the keys, and the server stopped before it reached
+/// the stores. The reader follows from the lost server to the last key.
+#[test]
+fn a_copy_ends_after_its_server_stopped_between_two_key_changes() {
+    run_journey(|| copy_follows(Move::Rekeyed));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Move {
+    Together,
+    KeyLost,
+    Apart,
+    Rekeyed,
 }
 
 /// Every group of a lost server has its own members and its own vote (§18.4).
@@ -909,8 +1118,59 @@ async fn groups_move_one_by_one() {
     third.shutdown().await;
 }
 
-async fn copy_follows(predecessor: bool) {
-    let world = World::new().await;
+/// The later server signed the log of these stores. A group that stayed at the first one waits until
+/// what the later one served has moved (§18.4).
+#[test]
+fn a_group_waits_for_the_one_that_a_later_server_served() {
+    run_journey(|| async {
+        use rtk_broker::{BrokerError, succession::HistoryGap};
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut seats = Vec::new();
+        for seed in [9331, 9332] {
+            let seat = Seat::new(&world.env, &world.pki, &first, seed).await;
+            let endpoint = &seat.member.endpoint;
+            let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+            let space = endpoint
+                .create_space(template, SpaceKind::Group)
+                .await
+                .unwrap();
+            endpoint.publish_space(&seat.client, space).await.unwrap();
+            name_successors_of(&seat, space, &[SECOND, THIRD]).await;
+            seat.say(space, "before").await;
+            seat.client.register_endpoint_state().await.unwrap();
+            seat.client.stop().await.unwrap();
+            seats.push((seat, space));
+        }
+        first.shutdown().await;
+        let [(mut moved, ours), (mut stayed, theirs)] =
+            <[_; 2]>::try_from(seats).unwrap_or_else(|_| panic!("two groups"));
+        let second = moves(&world, &moved, ours, SECOND).await;
+        second.shutdown().await;
+
+        let early = world.propose(theirs, THIRD).await.unwrap_err();
+        assert!(
+            matches!(
+                early,
+                BrokerError::SuccessionHistory(HistoryGap::EarlierServer)
+            ),
+            "{early:?}"
+        );
+        moves(&world, &moved, ours, THIRD).await.shutdown().await;
+        let third = moves(&world, &stayed, theirs, THIRD).await;
+        for (seat, space) in [(&mut moved, ours), (&mut stayed, theirs)] {
+            seat.connect(&world, space, third.local_addr()).await;
+            let seq = seat.say(space, "after").await;
+            seat.sees(space, seq, &["before", "after"]).await;
+            seat.client.stop().await.unwrap();
+        }
+        third.shutdown().await;
+    });
+}
+
+async fn copy_follows(kind: Move) {
+    let predecessor = kind != Move::KeyLost;
+    let mut world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut author = Seat::new(&world.env, &world.pki, &first, 9265).await;
     let copier = Seat::new(&world.env, &world.pki, &first, 9266).await;
@@ -925,7 +1185,7 @@ async fn copy_follows(predecessor: bool) {
             .unwrap();
         endpoint.publish_space(&owner.client, space).await.unwrap();
         joins(owner, &copier, space).await;
-        name_successor(owner, space).await;
+        name_successors_of(owner, space, &[SECOND, THIRD]).await;
         spaces.push(space);
     }
     let [source, destination] = <[_; 2]>::try_from(spaces).unwrap();
@@ -939,21 +1199,52 @@ async fn copy_follows(predecessor: bool) {
         std::fs::remove_file(world.env.path("first/broker.seed")).unwrap();
     }
 
-    // One server takes both, one after the other. The reader of the copy never belonged to the
+    // The spaces move one after the other. The reader of the copy never belonged to the
     // original's space.
-    moves(&world, &author, source, SECOND)
-        .await
-        .shutdown()
-        .await;
-    let second = moves(&world, &reader, destination, SECOND).await;
+    let copy_stores = (kind == Move::Apart).then(|| world.copied());
+    let mut second = moves(&world, &author, source, SECOND).await;
+    let mut third = None;
+    if let Some((primary, [authority, evidence])) = copy_stores {
+        world.state = "other";
+        (world.primary, world.authority, world.evidence) = (primary, authority, evidence);
+        let asked = second.local_addr();
+        world.replacements = vec![rtk_broker::LogSource {
+            origin: format!("https://{asked}"),
+            ca: world.env.ca.cert_der().as_ref().to_vec(),
+            addresses: vec![asked.ip()],
+        }];
+        third = Some(moves(&world, &reader, destination, THIRD).await);
+    } else {
+        second.shutdown().await;
+        second = moves(&world, &reader, destination, SECOND).await;
+    }
+    if kind == Move::Rekeyed {
+        let appointed = second.verifying_key();
+        second.shutdown().await;
+        for _ in 0..2 {
+            world.change_keys(SECOND).await;
+        }
+        second = world.start(SECOND, None).await.unwrap();
+        assert_ne!(second.verifying_key(), appointed);
+        let line =
+            BrokerKeys::load_or_create(&world.env.path("first/sequencer-2"), "rtk.broker.kt")
+                .unwrap()
+                .line();
+        for seat in [&author, &reader] {
+            let endpoint = &seat.member.endpoint;
+            endpoint
+                .take_server_changes(appointed, line.clone())
+                .await
+                .unwrap();
+        }
+    }
     author.connect(&world, source, second.local_addr()).await;
     let burn = author.member.endpoint.request_burn(original).await.unwrap();
     author.client.burn(burn).await.unwrap();
     // The first question about a copy is due by now.
     world.clock.set(120_000);
-    reader
-        .connect(&world, destination, second.local_addr())
-        .await;
+    let holder = third.as_ref().unwrap_or(&second).local_addr();
+    reader.connect(&world, destination, holder).await;
     let holds = &reader.member.endpoint;
     if predecessor {
         // The copy has a file of its own, which moved with the copy's space.
@@ -983,6 +1274,9 @@ async fn copy_follows(predecessor: bool) {
         seat.client.stop().await.unwrap();
     }
     second.shutdown().await;
+    if let Some(third) = third {
+        third.shutdown().await;
+    }
 }
 
 /// PRD §8.6, §18.4. A message that burned once everybody had read it leaves only its number and link.
@@ -3399,6 +3693,8 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
 ) {
     let World {
         listen: _,
+        state: _,
+        replacements: _,
         push,
         clock,
         env,

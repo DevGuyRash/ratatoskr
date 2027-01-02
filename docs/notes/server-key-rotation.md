@@ -18,9 +18,15 @@ Anybody can read the signed changes and the log's head at `GET /v1/kt/key-change
 
 A server files what it knows of a partner under the oldest key it met the partner by, so a change moves nothing. What it followed is kept in `peer-heads/partner-keys.rce`. The greeting between two servers carries each one's changes, and a partner that was away catches up over several at once. A second change away from the same key is refused with `fenced`. Where the partner's organization has independent witnesses, the log's head has to confirm the change. A request can name a parent that was ordered under an earlier key of another server. Its proof then also carries what the parent's server signed with the present key to say that the position is older than the change. Without that it is refused.
 
+## The nodes of a cluster
+
+Every node of a Raft cluster has a key of its own. Its member ID stays the one of its first key, because its vote and its leases are kept under that name. The nodes don't take each other's changes from the greeting. The operator stops them all, changes each one and names each signed change in `key_changes` of that node's entry on the others.
+
 ## A server that members appointed
 
 `rtkd server rotate-node-keys --config` also works on a server that took over conversations. Before the change it stores its acknowledgment and the receipt, signed with the key that the votes name. At the next start it moves the register of the designated broker, the fence of the files and an archive's lease to its new name. `rtkd server rotate-keys` is for a personal server and refuses an appointed one.
+
+The nodes of a cluster that took conversations over share one key. Stop them all and change it on one node. On each other node run the same command with `--cluster-seed FIRST_DIR/sequencer-N/broker.seed`, where `FIRST_DIR` is the first node's state directory or a private copy of it. Use a copy of the directory and not of the single file, because the list of what the old key vouched for lies beside the seed. The node takes the new key from there and closes its own audit log under the old one. Start the nodes when all have changed.
 
 ## What is signed before the old key goes
 

@@ -37,6 +37,18 @@ pub struct Leases {
     holder: BrokerId,
     backend: Backend,
     held: Mutex<BTreeMap<Scope, SequencerLease>>,
+    lead: Option<Lead>,
+}
+
+/// The nodes of an appointed cluster share one key (§18.4), so the stores know them under one name
+/// and only the coordinator tells them apart. One of them leads and serves. The others stand by.
+struct Lead {
+    /// The lease that a node needs before it may take any other.
+    scope: Scope,
+    /// The appointed server, whose name the stores' fences carry.
+    appointed: BrokerId,
+    /// Cancelled once this node led and no longer does.
+    lost: tokio_util::sync::CancellationToken,
 }
 
 enum Backend {
@@ -79,6 +91,7 @@ impl Leases {
                 coordinator: Box::default(),
             },
             held: Mutex::new(BTreeMap::new()),
+            lead: None,
         }
     }
 
@@ -164,6 +177,7 @@ impl Leases {
             holder,
             backend: Backend::Single,
             held: Mutex::new(BTreeMap::new()),
+            lead: None,
         }
     }
 
@@ -191,7 +205,69 @@ impl Leases {
             holder,
             backend: Backend::Postgres { pool, ttl, clock },
             held: Mutex::new(BTreeMap::new()),
+            lead: None,
         })
+    }
+
+    /// Let the node with `keys` take leases only while it leads its cluster, where other nodes
+    /// hold the same appointed key.
+    pub(crate) fn led(mut self, keys: &crate::BrokerKeys) -> BrokerResult<Self> {
+        if keys.is_shared() {
+            let digest = rtk_proto::tagged_digest("ratatoskr.broker.leading", &keys.original_id())?;
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            self.lead = Some(Lead {
+                scope: Scope::Org(rtk_types::OrgId::from_bytes(id)),
+                appointed: keys.broker_id(),
+                lost: Default::default(),
+            });
+        }
+        Ok(self)
+    }
+
+    /// Whether only the node that leads serves.
+    pub(crate) fn needs_lead(&self) -> bool {
+        self.lead.is_some()
+    }
+
+    /// Whether this node may serve.
+    pub(crate) fn leads(&self) -> bool {
+        self.lead
+            .as_ref()
+            .is_none_or(|lead| self.held(lead.scope).is_some())
+    }
+
+    /// Cancelled once this node led and no longer does.
+    pub(crate) fn lead_lost(&self) -> Option<&tokio_util::sync::CancellationToken> {
+        self.lead.as_ref().map(|lead| &lead.lost)
+    }
+
+    /// Wait until this node leads. It asks again at every renewal period.
+    pub(crate) async fn take_lead(&self) -> BrokerResult<()> {
+        let (Some(lead), Some(period)) = (&self.lead, self.renew_interval()) else {
+            return Ok(());
+        };
+        let period = std::time::Duration::from_millis(period.as_millis());
+        let mut waits = false;
+        loop {
+            match self.acquire(lead.scope, Generation(0)).await {
+                Ok(_) => return Ok(()),
+                // Another node leads, or the coordinator has no majority yet or can't be reached.
+                Err(
+                    BrokerError::Refused(Outcome::Fenced | Outcome::TargetUnavailable)
+                    | BrokerError::Overloaded { .. },
+                ) => {}
+                Err(error) => return Err(error),
+            }
+            if !std::mem::replace(&mut waits, true) {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Broker,
+                    "stands by: another node of this cluster serves, or the nodes have not agreed on one yet"
+                );
+            }
+            tokio::time::sleep(period).await;
+        }
     }
 
     #[cfg(feature = "postgres")]
@@ -285,6 +361,13 @@ impl Leases {
         if expulsion && !matches!(scope, Scope::Principal(_)) {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
+        if self
+            .lead
+            .as_ref()
+            .is_some_and(|lead| lead.scope != scope && !self.leads())
+        {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        }
         let floor = fenced.next().ok_or(BrokerError::refused(Outcome::Fenced))?;
         let generation = match &self.backend {
             Backend::Single => floor,
@@ -343,7 +426,11 @@ impl Leases {
                 )
             }
         };
-        let lease = SequencerLease::new(generation, self.holder);
+        let holder = self
+            .lead
+            .as_ref()
+            .map_or(self.holder, |lead| lead.appointed);
+        let lease = SequencerLease::new(generation, holder);
         self.held
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -413,6 +500,12 @@ impl Leases {
                 self.renew_rows(pool, *ttl, clock.as_ref(), &snapshot).await
             }
         };
+        if let Some(lead) = &self.lead
+            && lost.contains(&lead.scope)
+        {
+            lead.lost.cancel();
+            lost = snapshot.keys().copied().collect();
+        }
         if !lost.is_empty() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             lost.retain(|scope| {

@@ -4,7 +4,7 @@ use super::agreed_opening::{agree_and_open, elsewhere, handed, operator, take_re
 use super::succession::{done, receives, recovery_step, send_after_growth, until, up};
 use super::{
     common::{Backend, Env, Stores},
-    direct, dropbox, provisioned,
+    deployments, direct, dropbox, provisioned,
     support::Daemon,
 };
 use serde_json::json;
@@ -12,12 +12,43 @@ use std::fs;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_conversation_goes_on_without_the_stores_and_without_any_home() {
-    goes_on(false).await;
+    goes_on(Backend::Sqlite, false, Kind::Plain).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lost_servers_authority_journal_still_counts() {
-    goes_on(true).await;
+    goes_on(Backend::Sqlite, true, Kind::Plain).await;
+}
+
+// §18.4 and §19 leave out no kind of server, so a replacement without the old stores can be any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_with_object_store_journals_rebuilds_a_conversation() {
+    goes_on(Backend::Sqlite, false, Kind::Objects).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_personal_replacement_rebuilds_a_conversation() {
+    goes_on(Backend::Sqlite, false, Kind::Personal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witnessed_replacement_rebuilds_a_conversation() {
+    goes_on(Backend::Sqlite, false, Kind::Witnessed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_of_a_cluster_rebuilds_a_conversation() {
+    goes_on(Backend::Postgres, false, Kind::Cluster).await;
+}
+
+/// What the replacement is, besides a server with journals of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Plain,
+    Objects,
+    Personal,
+    Witnessed,
+    Cluster,
 }
 
 /// Two of three administrators don't wait for the third, who is away and alone knows of a stop.
@@ -199,8 +230,8 @@ async fn a_stop_that_only_an_absent_member_knew_still_counts_afterwards() {
     assert_ne!(twice["reply"]["status"], "completed", "{twice}");
 }
 
-async fn goes_on(journal: bool) {
-    let env = Env::new(Backend::Sqlite).await.unwrap();
+async fn goes_on(backend: Backend, journal: bool, kind: Kind) {
+    let env = Env::new(backend).await.unwrap();
     let (people, mut old, remote) = provisioned::direct_pair(&env).await;
     let [mut a, mut b]: [Daemon; 2] = people.try_into().unwrap_or_else(|_| panic!("two people"));
     let ka = provisioned::device_key(&mut a).await;
@@ -212,8 +243,28 @@ async fn goes_on(journal: bool) {
 
     let former = env.path("provisioned-broker");
     let config = elsewhere(&env, &former, &remote).await;
+    let dir = env.path("elsewhere");
+    let objects = if kind == Kind::Objects {
+        Some(deployments::objects(&env, &dir, &config, "").await)
+    } else {
+        None
+    };
+    match kind {
+        Kind::Personal => deployments::state(&config, "embedded = true\n"),
+        Kind::Cluster => {
+            fs::create_dir_all(dir.join("blobs")).unwrap();
+            deployments::append(&config, &deployments::postgres_lease(&env));
+        }
+        Kind::Plain | Kind::Objects | Kind::Witnessed => {}
+    }
+    let file = config.clone();
     let config = config.to_str().unwrap();
     let candidate = operator(&a, &["succession", "--config", config]).await;
+    let witnesses = if kind == Kind::Witnessed {
+        Some(deployments::witness(&env, &dir.join("sequencer-2"), &file, "replacement").await)
+    } else {
+        None
+    };
     let id = candidate["broker"].as_str().unwrap();
     until("both people have joined", async || {
         b.cli(&["space", "successors", name], None).await.1["reply"]["result"]["space"] == name
@@ -255,12 +306,15 @@ async fn goes_on(journal: bool) {
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
     drop(old);
-    let stores = Stores::main(&env);
-    fs::remove_file(env.path(&stores.primary)).unwrap();
-    fs::remove_file(env.path(&stores.evidence)).unwrap();
     fs::remove_file(former.join("broker.seed")).unwrap();
-    if !journal {
-        fs::remove_file(env.path(&stores.authority)).unwrap();
+    // On PostgreSQL nothing names the old databases any more.
+    if backend == Backend::Sqlite {
+        let stores = Stores::main(&env);
+        fs::remove_file(env.path(&stores.primary)).unwrap();
+        fs::remove_file(env.path(&stores.evidence)).unwrap();
+        if !journal {
+            fs::remove_file(env.path(&stores.authority)).unwrap();
+        }
     }
     b.restart().await;
 
@@ -315,6 +369,15 @@ async fn goes_on(journal: bool) {
     receives(&b, "on the new server").await;
     send_after_growth(&b, &kb, bob.device, next, "and back").await;
     receives(&a, "and back").await;
+    if let Some((heads, _running)) = &witnesses {
+        until("the witnesses sign the new journals", async || {
+            heads.exists()
+        })
+        .await;
+    }
+    if let Some(objects) = &objects {
+        assert!(!objects.store.objects.lock().unwrap().is_empty());
+    }
     for person in [&a, &b] {
         let (_, blocked) = person
             .cli(&["send", "--space", name, "--text", "to the old one"], None)
