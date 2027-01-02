@@ -1777,7 +1777,7 @@ impl Ingest {
             rtk_sdk::IngestAttachments {
                 mentions,
                 event: rtk_sdk::IngestEvent {
-                    thread: None,
+                    thread: crate::threads::of(&self.store, self.registration, &message).await?,
                     registration: self.registration,
                     event_id: event_id.clone(),
                     received_at: at,
