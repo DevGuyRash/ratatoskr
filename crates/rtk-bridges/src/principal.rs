@@ -128,16 +128,24 @@ pub async fn operation_proposals(
     space: SpaceId,
     bridge: PrincipalId,
 ) -> Result<Vec<(Proposal, Operation)>> {
+    operation_proposals_for(endpoint, store, space, bridge, None).await
+}
+
+/// Limit a bridge's proposals to the attachment being displayed, when specified.
+pub async fn operation_proposals_for(
+    endpoint: &Endpoint,
+    store: &BridgeStore,
+    space: SpaceId,
+    bridge: PrincipalId,
+    registration: Option<RegistrationId>,
+) -> Result<Vec<(Proposal, Operation)>> {
     let me = principal(endpoint).await?;
     let records = read_all(endpoint, space, Seq(0)).await?;
     let unread = endpoint.unreadable_controls(space).await.map_err(mapped)?;
     // What it proposed for an attachment that ended ended with it, also when it is attached again.
     let attached = endpoint.bridge_attachments(space).await.map_err(mapped)?;
-    let since = attached
-        .iter()
-        .filter(|held| held.attachment.bridge == bridge)
-        .map(|held| held.begun)
-        .min();
+    let pair = matches!(endpoint.space_info(space).await.map_err(mapped)?.kind,
+        rtk_sdk::SpaceKind::BridgedPair { bridge: member, .. } if member == bridge);
     // The bridge says whom the policy names; this member's own view of the policy decides.
     let named = endpoint
         .approvers(space, vec![bridge])
@@ -149,7 +157,12 @@ pub async fn operation_proposals(
         let Some(proposal) = dialogue
             .as_ref()
             .filter(|_| only_bridge(record.sender, bridge).is_ok())
-            .filter(|_| since.is_none_or(|since| record.message.seq > since))
+            .filter(|dialogue| {
+                let id = dialogue.registration();
+                registration.is_none_or(|wanted| wanted == id) && (pair || attached.iter().any(|held| {
+                    held.attachment.registration == id && held.attachment.bridge == bridge && record.message.seq > held.begun
+                }))
+            })
             .and_then(|dialogue| dialogue.operation_for(me))
         else {
             continue;
@@ -328,6 +341,7 @@ pub async fn confirm_operation(
     if taken(&records, bridge, proposal).map(|(by, _)| by)
         != Some((found.principal, endpoint.device()))
         || in_doubt(&records, &unread, bridge, proposal)
+        || !operation_proposals(endpoint, store, space, bridge).await?.iter().any(|(p, _)| *p == found)
     {
         return Err(Outcome::PolicyDenied.into());
     }

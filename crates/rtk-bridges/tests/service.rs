@@ -841,6 +841,11 @@ async fn a_proposal_ends_with_the_attachment_it_was_made_for() {
     .await;
     assert_eq!(stand().await.len(), 1);
     assert_eq!(waiting().await, 0);
+    attach::detach(alice, &s.a, &second).await.unwrap();
+    let ended = alice.announce_detached(s.space, second.config().id).await.unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    until(bob, || async { stand().await.is_empty().then_some(()) }).await;
+    assert_eq!(waiting().await, 0, "the last removal cannot revive a proposal");
 }
 
 /// A bridge whose service stays away for a day finds no Welcome any more. Whoever attached it is told,

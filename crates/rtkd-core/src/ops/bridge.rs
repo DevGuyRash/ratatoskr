@@ -1389,11 +1389,12 @@ pub(crate) mod enabled {
         let store = store(context)?;
         let mut found = Vec::new();
         for view in visible(runtime, only).await? {
-            let held = principal::operation_proposals(
+            let held = principal::operation_proposals_for(
                 runtime.endpoint(),
                 &store,
                 view.space,
                 view.principal,
+                Some(view.registration),
             )
             .await
             .map_err(domain)?;
