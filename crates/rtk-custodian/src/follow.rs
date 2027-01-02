@@ -92,22 +92,22 @@ impl Followed {
         {
             return Err(refused("the proposal does not continue this space"));
         }
-        // A rotation preserves an installed appointment. A retired key cannot
-        // sign a new installation or let a former server return under a new key.
-        if current != successor
-            || successor == self.key
-            || self
-                .former
-                .iter()
-                .any(|(_, key)| custodian.newest_key(*key) == successor)
+        Installed::verify(&step.installed).map_err(|_| refused("installation signature"))?;
+        let installed = &step.installed.statement;
+        // The successor can have replaced the key that it was voted for under. Then the
+        // installation shows how. A rotation preserves an installed appointment. A retired key
+        // cannot sign a new installation or let a former server return under a new key.
+        let signer = installed.2;
+        if (current != successor && current != signer)
+            || [successor, signer].contains(&self.key)
+            || self.former.iter().any(|(_, key)| {
+                let former = custodian.newest_key(*key);
+                former == successor || former == signer
+            })
         {
             return Err(Outcome::Fenced.into());
         }
-        let installed = step
-            .installed
-            .verify(&successor)
-            .map_err(|_| refused("installation signature"))?;
-        if &installed.0 != statement || installed.2 != successor {
+        if &installed.0 != statement || installed.voted_key() != successor {
             return Err(refused("the successor installed another appointment"));
         }
         let devices = head
@@ -146,7 +146,7 @@ impl Followed {
         let mut former = self.former;
         former.push((statement.anchor.seq, self.key));
         Ok(Self {
-            key: successor,
+            key: signer,
             generation: statement.generation,
             former,
         })
@@ -248,7 +248,11 @@ impl Custodian {
         let mut appointed = Vec::new();
         for line in moves[start..]
             .iter()
-            .filter_map(|step| step.proposal.successor_changes())
+            .flat_map(|step| {
+                let installed = &step.installed.statement;
+                [step.proposal.successor_changes(), installed.changes()]
+            })
+            .flatten()
         {
             let first = line.first().ok_or(Outcome::Malformed)?;
             let steps = line.since(&first).map_err(|_| Outcome::SignatureInvalid)?;

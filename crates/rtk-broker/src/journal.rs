@@ -3068,7 +3068,7 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
                     .await?
                     .as_deref()
-                    != Some(appointment.statement.new_broker.as_bytes().as_slice())
+                    != Some(appointment.holder().as_bytes().as_slice())
             {
                 return Err(StoreError::Fenced);
             }
@@ -3096,7 +3096,10 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 .map(|bytes| decode::<BTreeSet<rtk_proto::BrokerId>>(&bytes).map_err(store_invalid))
                 .transpose()?
                 .unwrap_or_default();
-            if !retired.insert(prior) || retired.contains(&appointment.statement.new_broker) {
+            if !retired.insert(prior)
+                || retired.contains(&appointment.statement.new_broker)
+                || retired.contains(&appointment.holder())
+            {
                 return Err(StoreError::Fenced);
             }
             tx.put(retired_key, store_encode(&retired)?).await?;

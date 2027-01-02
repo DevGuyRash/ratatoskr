@@ -169,7 +169,7 @@ pub async fn operator(
             let votes = files.iter().map(decode).collect::<Result<Vec<_>>>()?;
             let statement = votes[0].statement.decision.clone();
             let mut seen = std::collections::BTreeSet::new();
-            if statement.new_broker != keys.broker_id()
+            if !keys.answers_to(&statement.new_broker)
                 || votes
                     .iter()
                     .any(|v| v.statement.decision != statement || !seen.insert(v.statement.device))
@@ -186,6 +186,7 @@ pub async fn operator(
                     statement,
                     votes,
                     continuity,
+                    changes: Default::default(),
                 },
             )
             .await

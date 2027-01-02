@@ -10,7 +10,7 @@ use rtk_broker::succession::{
 };
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{BrokerId, DeviceCertificate, JournalHead, Scope, Signed};
-use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, Seq, SpaceId, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the members lose with the stores, for whoever decides or looks it up later.
@@ -171,14 +171,16 @@ pub(crate) fn home_key(
         return Err(Outcome::NotAdmitted.into());
     }
     // Entering the new space checked the device already, and closed the old one.
+    // Whoever took over can have replaced its key between that check and the opening.
+    let signer = crate::server_keys::of_kept(ctx.tx, proposal.successor, check)?;
     if fresh::live(ctx.tx, plan.destination)?.is_some() {
-        return Ok(proposal.successor);
+        return Ok(signer);
     }
     let at = plan.statement.anchor.seq;
     let later = fresh::agreed_later(offer, &certificate.ballots, at)?.unwrap_or_default();
     let (_, gone) = past::gone(&later);
     was_here(ctx, offer, (plan.organizer, device), at, &gone)?;
-    Ok(proposal.successor)
+    Ok(signer)
 }
 
 /// Whether `device` was in the old space at the agreed position with the key it has now, here and in
@@ -335,6 +337,9 @@ pub(crate) fn changes(later: &[LaterChange]) -> String {
     text
 }
 
+/// One agreement has to fit into the text that a person passes on.
+const DELETIONS: usize = 384 * 1024;
+
 /// The deletions of `space` that this device can prove, for members whom the lost server had not
 /// told yet. Each is signed by that server.
 pub(super) fn deletions(
@@ -342,16 +347,41 @@ pub(super) fn deletions(
     space: SpaceId,
     through: Seq,
 ) -> Result<Vec<Signed<rtk_proto::Tombstone>>> {
+    // A device takes the deletions before the messages, so nobody who has the agreed position can
+    // have missed one from long before it.
+    let since = receive::shown(ctx.tx, space, through)?.map_or(Timestamp::from_millis(0), |at| {
+        Timestamp::from_millis(
+            at.statement
+                .delivered_at
+                .as_millis()
+                .saturating_sub(DurationMs::from_days(1).as_millis()),
+        )
+    });
     let mut held: Vec<Signed<rtk_proto::Tombstone>> = ctx
         .tx
         .scan::<Signed<rtk_proto::Tombstone>>("burn-tombstone", space.as_bytes())?
         .into_iter()
         .map(|(_, tombstone)| tombstone)
-        .filter(|tombstone| tombstone.statement.seq <= through)
+        .filter(|tombstone| tombstone.statement.seq <= through && tombstone.statement.time >= since)
         .collect();
     // The newest are the ones that somebody may have missed.
     held.sort_by_key(|tombstone| std::cmp::Reverse(tombstone.statement.time));
-    held.truncate(1024);
+    let mut size = 0;
+    for (count, tombstone) in held.iter().enumerate() {
+        size += rtk_codec::to_vec(tombstone)?.len();
+        if size > DELETIONS {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Control,
+                "more deletions since the agreed position than one agreement can carry, the newest go",
+                space,
+                count = held.len(),
+                limit = count
+            );
+            held.truncate(count);
+            break;
+        }
+    }
     Ok(held)
 }
 

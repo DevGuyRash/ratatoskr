@@ -1506,8 +1506,11 @@ async fn make_late(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Resu
             said.extend(
                 list.refused
                     .into_iter()
-                    .map(|text| format!("Left to somebody with the right to do it: {text}.")),
+                    .map(|text| format!("Left to somebody else with the right to do it: {text}.")),
             );
+            said.extend(list.failed.into_iter().map(|(text, outcome)| {
+                format!("Not made, because the conversation does not take it as it stands ({outcome}): {text}. Look at its rules and change them yourself.")
+            }));
             return Ok(said);
         };
         client.flush();
@@ -1817,7 +1820,7 @@ async fn succession(
             format!(
                 "{} Voters check message and notice positions in pages of up to {}.",
                 p.rule(),
-                rtk_broker::succession::PAGE
+                rtk_broker::succession::LARGEST_PAGE
             )
         })
         .unwrap_or_default();
@@ -1842,9 +1845,10 @@ async fn succession(
             "Only the published voters can approve this move. Ask them for their votes, then use rtk space successors --follow.",
         ));
     }
-    let ids = policy
-        .succession
-        .map(|plan| plan.brokers)
+    let plan = policy.succession;
+    let ids = plan
+        .as_ref()
+        .map(|plan| plan.brokers.clone())
         .unwrap_or_default();
     let mut offers = std::collections::BTreeMap::new();
     for raw in input.offers {
@@ -1852,11 +1856,12 @@ async fn succession(
             &raw,
             "Ask the replacement operator for a complete signed offer.",
         )?;
-        let id = BrokerId::from_key(&offer.statement.proposal.successor);
-        if offer.statement.proposal.space != space
-            || !ids.contains(&id)
-            || offers.insert(id, offer).is_some()
-        {
+        let proposal = &offer.statement.proposal;
+        // The list can have the server by a key that it replaced since.
+        let named = plan
+            .as_ref()
+            .and_then(|plan| plan.name_of(&proposal.changes, proposal.successor).ok()?);
+        if proposal.space != space || named.is_none_or(|id| offers.insert(id, offer).is_some()) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "The offer must name this space and one of its prearranged servers. Ask the creator for the list.",
@@ -1958,6 +1963,7 @@ async fn succession(
         }
         successors.push(view);
     }
+    let installed = endpoint.installation(space).await.ok();
     let guidance = if input.follow {
         "The votes are verified. This daemon will check the installation when it connects."
     } else if let Some(reason) = withheld.as_deref() {
@@ -1966,7 +1972,8 @@ async fn succession(
         "The creator or a group administrator must name replacements before the original server is lost."
     } else if own
         .as_ref()
-        .is_some_and(|vote| vote.statement.decision.new_broker == current)
+        .zip(installed.as_ref())
+        .is_some_and(|(vote, proof)| vote.statement.decision == proof.statement.0)
     {
         "This device has verified the installation. The former server can never take this conversation back."
     } else if own.is_some() {

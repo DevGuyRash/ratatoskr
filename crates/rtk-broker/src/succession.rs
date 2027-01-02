@@ -480,7 +480,17 @@ impl Plan {
 
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
+/// Pages are this long near the end, where somebody may have missed something.
 pub const PAGE: usize = 128;
+/// Older ones are longer, so that the inspection of an old conversation stays small. Somebody whose
+/// copy ends in the middle of a page lowers the agreed position to its beginning.
+pub const LARGEST_PAGE: usize = 512;
+
+/// How long a page may get that ends `after` positions before the end: at most a part in 64 of what
+/// somebody who stopped there has missed anyway.
+fn page_limit(after: u64) -> usize {
+    usize::try_from(after / 64).map_or(LARGEST_PAGE, |part| part.clamp(PAGE, LARGEST_PAGE))
+}
 
 /// Bound whole indexes independently of the size of one transport page.
 /// Stop before certifying a partial inspection, even on a retry.
@@ -515,7 +525,36 @@ struct Named<'a> {
 impl Plan {
     /// Whether the plan names the server that has `key` now, under any key of its signed `line`.
     pub fn allows(&self, line: &KeyLine, key: VerifyingKey) -> BrokerResult<bool> {
-        Ok(Named::of(std::slice::from_ref(line), key)?.is_one_of(&self.brokers))
+        Ok(self.name_of(std::slice::from_ref(line), key)?.is_some())
+    }
+
+    /// The name that the plan has for the server that `key` is the present key of.
+    pub fn name_of(&self, lines: &[KeyLine], key: VerifyingKey) -> BrokerResult<Option<BrokerId>> {
+        let named = Named::of(lines, key)?;
+        Ok(self.brokers.iter().find(|id| named.is(id)).copied())
+    }
+
+    /// Let `rule` count the receipts by which servers of this plan released one of `votes` from an
+    /// earlier decision. Each can have changed its key since the plan or since that decision.
+    pub fn count_releases(
+        &self,
+        votes: &[SuccessionVote],
+        rule: &mut SuccessionPolicy,
+    ) -> BrokerResult<()> {
+        for receipt in votes
+            .iter()
+            .filter_map(|vote| vote.statement.retirement.as_ref())
+        {
+            let released = &receipt.statement;
+            let name = released.decision.new_broker;
+            let line = KeyLine::decode(&released.changes)?;
+            let named = Named::of(std::slice::from_ref(&line), released.server)?;
+            if named.is(&name) && named.is_one_of(&self.brokers) {
+                rule.released_by
+                    .insert((name, BrokerId::from_key(&released.server)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -614,22 +653,71 @@ pub struct Appointment {
     pub votes: Vec<SuccessionVote>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuity: Option<Signed<Continuity>>,
+    /// The changes of the successor's key between the vote and the installation. The voters named it
+    /// by the key it had then, and the stores name it by the one it installed with.
+    #[serde(default, skip_serializing_if = "KeyLine::is_empty")]
+    pub changes: KeyLine,
 }
 
-/// The successor acknowledges the exact statement only after applying it.
+/// The successor acknowledges the exact statement only after applying it. The last part has the
+/// changes that lead from the key that the voters named to the one that signs here. It is empty
+/// where both are the same.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Installed(pub SuccessionStatement, pub Timestamp, pub VerifyingKey);
+pub struct Installed(
+    pub SuccessionStatement,
+    pub Timestamp,
+    pub VerifyingKey,
+    pub KeyLine,
+);
 
 impl Installed {
+    pub(crate) fn by(
+        statement: SuccessionStatement,
+        at: Timestamp,
+        keys: &crate::BrokerKeys,
+    ) -> BrokerResult<Self> {
+        let changes = keys.as_named(&statement.new_broker)?.since;
+        Ok(Self(statement, at, keys.verifying_key(), changes))
+    }
+
     /// The other endpoint may have appointed a different eligible broker.
     /// Authenticate the signed key against the broker ID before comparison.
+    /// Whoever followed a change of these keys itself holds `proof`'s line against that.
     pub fn verify(proof: &Signed<Self>) -> BrokerResult<&SuccessionStatement> {
         let installed = proof.verify(&proof.statement.2)?;
-        if BrokerId::from_key(&installed.2) != installed.0.new_broker {
-            return Err(denied());
-        }
+        signs_for(&installed.0.new_broker, &installed.3, installed.2)?;
         Ok(&installed.0)
     }
+
+    /// The changes since the vote, where there were any.
+    pub fn changes(&self) -> Option<&KeyLine> {
+        Some(&self.3).filter(|line| !line.is_empty())
+    }
+
+    /// The key that the voters named the server by.
+    pub fn voted_key(&self) -> VerifyingKey {
+        self.3
+            .first()
+            .filter(|key| BrokerId::from_key(key) == self.0.new_broker)
+            .unwrap_or(self.2)
+    }
+}
+
+/// Whether the server that `receipt`'s decision names signed it, under that key or a later one.
+pub fn check_release(receipt: &Signed<rtk_delivery::Retirement>) -> BrokerResult<()> {
+    let released = receipt.verify(&receipt.statement.server)?;
+    let line = KeyLine::decode(&released.changes)?;
+    signs_for(&released.decision.new_broker, &line, released.server)
+}
+
+/// Whether `key` answers for the server that a decision names as `id`: it is the key of that name,
+/// or `line` shows by signed changes that it came after it.
+fn signs_for(id: &BrokerId, line: &KeyLine, key: VerifyingKey) -> BrokerResult<()> {
+    let named = Named::of(std::slice::from_ref(line), key)?;
+    if !named.is(id) || (named.line.is_none() && !line.is_empty()) {
+        return Err(denied());
+    }
+    Ok(())
 }
 impl Statement for Installed {
     fn statement_class(&self) -> StatementClass {
@@ -721,7 +809,7 @@ impl PageCheck {
             return Ok(Some((seq, proposal.history.get(index) == Some(&hash))));
         }
         self.items.push(hash);
-        if self.items.len() > PAGE {
+        if self.items.len() > LARGEST_PAGE {
             return Err(fenced());
         }
         let Some(digest) = proposal.pages.get(&seq) else {
@@ -754,7 +842,7 @@ impl Proposal {
         let mut pages = BTreeMap::new();
         let mut at = 0;
         while at < unseen.0 {
-            at = unseen.0.min(at.saturating_add(PAGE as u64));
+            at = unseen.0.min(at.saturating_add(LARGEST_PAGE as u64));
             pages.insert(Seq(at), [0; 32]);
             check_capacity("checkpoint pages", pages.len(), 12_288)?;
         }
@@ -766,7 +854,7 @@ impl Proposal {
             history.push(item);
             let next = items.peek().is_some_and(|(_, changed)| *changed);
             if at <= last.saturating_sub(RECENT as u64)
-                && (history.len() == PAGE || changed || next)
+                && (history.len() >= page_limit(last - at) || changed || next)
             {
                 check_capacity("checkpoint pages", pages.len() + 1, 12_288)?;
                 pages.insert(Seq(at), page_digest(&history)?);
@@ -844,7 +932,7 @@ impl Proposal {
         check_capacity("checkpoint pages", self.pages.len(), 12_288)?;
         let mut last = 0;
         for end in self.pages.keys() {
-            if end.0 == 0 || end.0 - last > PAGE as u64 {
+            if end.0 == 0 || end.0 - last > LARGEST_PAGE as u64 {
                 return Err(denied());
             }
             last = end.0;
@@ -950,31 +1038,30 @@ impl Proposal {
         // read the space. The pair rule explicitly names its outside leaf.
         let mut seen = BTreeSet::new();
         voters.retain(|_, (principal, _)| seen.insert(*principal));
-        verify_succession(
-            &statement,
-            &decision.votes,
-            &SuccessionPolicy {
-                space: self.space,
-                generation: self.authority.generation,
-                // The statement built above has already matched the plan, under the
-                // name that the successor has now.
-                eligible_brokers: BTreeSet::from([statement.new_broker]),
-                quorum,
-                devices: voters
-                    .iter()
-                    .map(|(&device, &(principal, key))| {
-                        (
-                            device,
-                            SuccessionSigner {
-                                principal,
-                                key,
-                                verified_anchor: statement.anchor,
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-        )?;
+        let mut rule = SuccessionPolicy {
+            space: self.space,
+            generation: self.authority.generation,
+            // The statement built above has already matched the plan, under the
+            // name that the successor has now.
+            eligible_brokers: BTreeSet::from([statement.new_broker]),
+            released_by: BTreeSet::new(),
+            quorum,
+            devices: voters
+                .iter()
+                .map(|(&device, &(principal, key))| {
+                    (
+                        device,
+                        SuccessionSigner {
+                            principal,
+                            key,
+                            verified_anchor: statement.anchor,
+                        },
+                    )
+                })
+                .collect(),
+        };
+        plan.count_releases(&decision.votes, &mut rule)?;
+        verify_succession(&statement, &decision.votes, &rule)?;
         Ok(())
     }
 }
@@ -992,8 +1079,20 @@ impl Appointment {
         })
     }
 
+    /// The successor as the stores name it: by the key it installed the decision with.
+    pub(crate) fn holder(&self) -> BrokerId {
+        self.changes
+            .last()
+            .map_or(self.statement.new_broker, |key| BrokerId::from_key(&key))
+    }
+
     fn lease(&self) -> SequencerLease {
-        SequencerLease::new(self.statement.generation, self.statement.new_broker)
+        SequencerLease::new(self.statement.generation, self.holder())
+    }
+
+    /// The lease, where it has another holder than the decision names.
+    fn own_lease(&self) -> Option<SequencerLease> {
+        (!self.changes.is_empty()).then(|| self.lease())
     }
 }
 
@@ -1299,7 +1398,9 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         // Leave a tail of individual hashes for the most recent checkpoint.
         // An admission is always a page of its own, even after a burn.
         if n <= count.saturating_sub(RECENT as u64)
-            && (history.len() == PAGE || joins.contains(&n) || joins.contains(&(n + 1)))
+            && (history.len() >= page_limit(count - n)
+                || joins.contains(&n)
+                || joins.contains(&(n + 1)))
         {
             check_capacity("checkpoint pages", pages.len() + 1, 12_288)?;
             pages.insert(Seq(n), page_digest(&history)?);
@@ -1523,17 +1624,21 @@ pub(crate) async fn inspect<
     check_companions(journals, space, None).await?;
     check_projection(&journals.primary, space, keys).await?;
     let former_keys = &journals.former;
-    let key = keys.verifying_key();
+    // Votes stay with the key they name, also after this server replaced it.
+    let named = keys.as_named(&match certificate {
+        Some(held) => BrokerId::from_key(&held.offer.statement.proposal.successor),
+        None => keys.broker_id(),
+    })?;
     let (proposal, source) = checkpoint(
         &journals.primary,
         &journals.authority,
         &journals.evidence,
         journals.compute(),
         space,
-        key,
+        named.key,
         Phase::Inspect,
         Some(checked_at),
-        (former_keys, keys.line()),
+        (former_keys, named.before),
     )
     .await?;
     let mut proposal = proposal;
@@ -1567,7 +1672,7 @@ pub(crate) async fn inspect<
             checked_at.max(source.state.last_at.unwrap_or(checked_at)),
         )?;
     let past = tenures(journals, space).await?;
-    check_audit(journals, space, &source, &past, key, audit).await?;
+    check_audit(journals, space, &source, &past, keys.verifying_key(), audit).await?;
     let origin = source.policy.succession.as_ref().ok_or_else(denied)?.origin;
     let current = former_keys.newest(past.current.unwrap_or(origin));
     let signers = fresh::Signers {
@@ -1614,7 +1719,7 @@ pub(crate) async fn inspect<
             journals.primary.sequenced(space, former).await?,
             crate::blob::succession::Appointment {
                 former,
-                successor: SequencerLease::new(decision.generation, decision.new_broker),
+                successor: SequencerLease::new(decision.generation, keys.broker_id()),
                 space,
                 through: decision.anchor.seq,
                 anchor: decision.anchor.hash,
@@ -1738,6 +1843,13 @@ where
     }
     let key = keys.verifying_key();
     let broker = BrokerId::from_key(&key);
+    let requested = match requested {
+        Some(request) => Some(Appointment {
+            changes: keys.as_named(&request.statement.new_broker)?.since,
+            ..request
+        }),
+        None => None,
+    };
     let scopes = journals.authority.scopes().await?;
     // Each conversation moves by its own appointment. Several can name the
     // same replacement, which then serves exactly those (§18.4).
@@ -1954,9 +2066,11 @@ pub(crate) async fn was_retired<P: JournalApplier>(
 
 /// A partial vote suffices. There may be no offer on this machine, and
 /// the voter may have discovered a different history after signing it.
+/// Where the stores are lost, `kept` has the electorate that the vote was cast in.
 pub(crate) async fn retire_vote<P, J>(
     journals: &Journals<P, J>,
     keys: &crate::BrokerKeys,
+    kept: Option<&lost::Kept>,
     request: Signed<RetireVote>,
 ) -> BrokerResult<Signed<rtk_delivery::Retirement>>
 where
@@ -1971,7 +2085,23 @@ where
     // Restarting the same writer advances the lease even if no appointment
     // began. Lock its current generation, but never certify a decision from
     // before or at the last installed appointment, or one from the future.
-    let generation = journals.authority.head(scope).await?.generation;
+    let head = journals.authority.head(scope).await?;
+    if let Some(kept) = kept
+        && head.position == 0
+        && switch::held(primary, space).await?.is_none()
+    {
+        let offer = &kept.offer.statement;
+        let (policy, devices, _) = offer.rebuilt()?.ok_or_else(denied)?;
+        let next = offer.proposal.authority.generation.next();
+        if decision.generation.0 == 0 || decision.generation > next.ok_or_else(fenced)? {
+            return Err(fenced());
+        }
+        let key = voter_key(&policy, &devices, ballot, keys)?;
+        let decision = decided(journals, request, key).await?;
+        lost::retire(journals, &decision).await?;
+        return released(journals, keys, decision).await;
+    }
+    let generation = head.generation;
     let mut read = primary
         .begin_apply(JournalKind::Authority, scope, None)
         .await?;
@@ -1988,40 +2118,9 @@ where
     }
     let source = source(&mut read, None, &journals.former).await?;
     drop(read);
-    let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
-    let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
-    let (person, key) = source
-        .devices
-        .get(&ballot.statement.device)
-        .copied()
-        .or_else(|| {
-            plan.pair
-                .as_ref()?
-                .represented
-                .filter(|(_, d, _)| *d == ballot.statement.device)
-                .map(|(p, _, k)| (p, k))
-        })
-        .ok_or_else(denied)?;
-    let named = &decision.selection.as_ref().ok_or_else(denied)?.voters;
-    if decision.new_broker != keys.broker_id()
-        || !plan
-            .brokers
-            .iter()
-            .any(|id| *id == decision.new_broker || keys.is_own_id(id))
-        || named.len() != required
-        || !named.is_subset(&eligible)
-        || !named.contains(&person)
-    {
-        return Err(denied());
-    }
+    let key = voter_key(&source.policy, &source.devices, ballot, keys)?;
     let marker = retirement_key(decision)?;
-    let decision = journals
-        .compute()
-        .submit(move || -> BrokerResult<_> {
-            let signed = request.verify(&key)?;
-            Ok(signed.0.verify(&key)?.decision.clone())
-        })?
-        .await??;
+    let decision = decided(journals, request, key).await?;
     // The same predecessor lease and row lock guard transfer_space. A
     // transfer changes that lease in its commit, excluding a late receipt.
     let names = journals.former.names(source.previous);
@@ -2042,10 +2141,68 @@ where
     tx.put(StateTable::Registers, marker, encode(&decision)?)
         .await?;
     tx.commit().await?;
+    released(journals, keys, decision).await
+}
+
+/// The key that `ballot` has to be signed with, if its decision names this server and its signer
+/// can vote under `policy`.
+fn voter_key(
+    policy: &SpacePolicy,
+    devices: &Devices,
+    ballot: &SuccessionVote,
+    keys: &crate::BrokerKeys,
+) -> BrokerResult<VerifyingKey> {
+    let decision = &ballot.statement.decision;
+    let plan = policy.succession.as_ref().ok_or_else(denied)?;
+    let (eligible, required) = plan.quorum(&policy.lock)?.required()?;
+    let (person, key) = devices
+        .get(&ballot.statement.device)
+        .copied()
+        .or_else(|| {
+            plan.pair
+                .as_ref()?
+                .represented
+                .filter(|(_, d, _)| *d == ballot.statement.device)
+                .map(|(p, _, k)| (p, k))
+        })
+        .ok_or_else(denied)?;
+    let named = &decision.selection.as_ref().ok_or_else(denied)?.voters;
+    if !keys.is_own_id(&decision.new_broker)
+        || !plan.brokers.iter().any(|id| keys.is_own_id(id))
+        || named.len() != required
+        || !named.is_subset(&eligible)
+        || !named.contains(&person)
+    {
+        return Err(denied());
+    }
+    Ok(key)
+}
+
+async fn decided<P: JournalApplier, J: JournalStore>(
+    journals: &Journals<P, J>,
+    request: Signed<RetireVote>,
+    key: VerifyingKey,
+) -> BrokerResult<SuccessionStatement> {
+    journals
+        .compute()
+        .submit(move || -> BrokerResult<_> {
+            let signed = request.verify(&key)?;
+            Ok(signed.0.verify(&key)?.decision.clone())
+        })?
+        .await?
+}
+
+/// The receipt that lets the voter of `decision` vote again. The mark against it is in the stores.
+async fn released<P: JournalApplier, J: JournalStore>(
+    journals: &Journals<P, J>,
+    keys: &crate::BrokerKeys,
+    decision: SuccessionStatement,
+) -> BrokerResult<Signed<rtk_delivery::Retirement>> {
     let signing = keys.signing().clone();
     let receipt = rtk_delivery::Retirement {
         decision,
         server: keys.verifying_key(),
+        changes: encode(&keys.line())?,
     };
     Ok(journals
         .compute()
@@ -2071,9 +2228,11 @@ where
 {
     let key = keys.verifying_key();
     let lease = decision.lease();
+    let named = keys.as_named(&decision.statement.new_broker)?;
     if leases.renew_interval().is_some()
         || leases.holder() != lease.holder
-        || BrokerId::from_key(&key) != lease.holder
+        || keys.broker_id() != lease.holder
+        || named.since != decision.changes
     {
         return Err(fenced());
     }
@@ -2085,7 +2244,7 @@ where
         &journals.evidence,
         journals.compute(),
         space,
-        key,
+        named.key,
         match (resuming, cut.is_some()) {
             (true, true) => Phase::Reopen(decision),
             (false, true) => Phase::Inspect,
@@ -2093,7 +2252,7 @@ where
             (false, false) => Phase::Install(decision),
         },
         Some(clock.now()),
-        (&journals.former, keys.line()),
+        (&journals.former, named.before),
     )
     .await?;
     let mut proposal = proposal;
@@ -2565,20 +2724,15 @@ pub(crate) async fn proof<
         return Ok((appointment, signed));
     }
     let keys = shared.keys.clone();
-    let statement = appointment.statement.clone();
     let at = tenures(&shared.journals, space)
         .await?
         .decided_at
         .ok_or_else(fenced)?;
+    let installed = Installed::by(appointment.statement.clone(), at, &keys)?;
     let signed = shared
         .journals
         .compute()
-        .submit(move || {
-            Signed::sign(
-                Installed(statement, at, keys.verifying_key()),
-                keys.signing(),
-            )
-        })?
+        .submit(move || Signed::sign(installed, keys.signing()))?
         .await??;
     Ok((appointment, signed))
 }
