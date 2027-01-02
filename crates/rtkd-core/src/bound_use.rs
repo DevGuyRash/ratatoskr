@@ -10,6 +10,7 @@ use rtk_custodian::{
     CellKind,
     protocol::{GateAnswer, GateCall, UseCall},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{UseEffect, UseRequest};
 use rtk_secrets::policy::UseClause;
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
@@ -255,7 +256,11 @@ impl BoundUses {
                 gate.ask(GateCall::DestroyCell { cell: cell.id }).await,
                 Ok(GateAnswer::Done)
             ) {
-                tracing::warn!("secret execution cell cleanup was not confirmed");
+                note!(
+                    Warn,
+                    Step::CellPrepare,
+                    "cleanup of a secret's execution cell was not confirmed; the cell ends by its time"
+                );
             }
         }
     }
@@ -314,7 +319,14 @@ impl BoundUses {
                 .record_denial(context, gate, &record, name, request, behalf)
                 .await
             {
-                tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "a refused secret use is not on record",
+                    handle = record.policy.handle,
+                    request,
+                    outcome = failure.outcome()
+                );
             }
             return Err(Error::denied("credential has no such use"));
         };

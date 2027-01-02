@@ -15,6 +15,7 @@ use crate::{
     ops::{DispatchContext, domain, secret},
 };
 use rtk_custodian::protocol::AttemptReport;
+use rtk_env::log::{Step, note};
 use rtk_proto::Resolution;
 use rtk_sdk::{EffectPermit, EffectRunner, Shown};
 use rtk_types::{EffectClass, HasOutcome, RequestId};
@@ -133,7 +134,12 @@ pub(crate) async fn run(context: Arc<DispatchContext>) {
             extension_results(&endpoint).await,
         ] {
             if let Err(error) = pass {
-                tracing::debug!(outcome = %error.outcome(), "reconciler deferred");
+                note!(
+                    Debug,
+                    Step::Attempt,
+                    "a pass over unknown outcomes deferred",
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -409,7 +415,14 @@ async fn extension_results(endpoint: &EndpointRuntime) -> Result<()> {
         let client = match endpoint.sequencer_for(space).await {
             Ok(client) => client,
             Err(error) => {
-                tracing::debug!(%request, outcome = %error.outcome(), "extension result awaits its sequencer");
+                note!(
+                    Debug,
+                    Step::Extension,
+                    "extension result awaits its sequencer",
+                    space,
+                    request,
+                    outcome = error.outcome()
+                );
                 continue;
             }
         };
@@ -417,7 +430,14 @@ async fn extension_results(endpoint: &EndpointRuntime) -> Result<()> {
             .finish_extension_result(&client, space, request)
             .await
         {
-            tracing::debug!(%request, outcome = %error.outcome(), "extension result deferred");
+            note!(
+                Debug,
+                Step::Extension,
+                "extension result deferred",
+                space,
+                request,
+                outcome = error.outcome()
+            );
         }
     }
     Ok(())
@@ -455,12 +475,23 @@ fn note(
             context
                 .changes
                 .send_modify(|value| *value = value.wrapping_add(1));
-            tracing::info!(%request, "an unknown outcome was settled");
+            note!(
+                Info,
+                Step::Attempt,
+                "an unknown outcome was settled",
+                request
+            );
         }
         Ok(Pass::Unanswered) => waits.again(waiting, true),
         Ok(Pass::Open) => waits.again(waiting, false),
         Err(error) => {
-            tracing::debug!(%request, outcome = %error.outcome(), "an unknown outcome stays open");
+            note!(
+                Debug,
+                Step::Attempt,
+                "an unknown outcome stays open; asked again later",
+                request,
+                outcome = error.outcome()
+            );
             waits.again(waiting, false);
         }
     }

@@ -27,6 +27,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// A step of a round whose failure holds up nothing else: the next round takes it again.
+macro_rules! later {
+    ($step:expr, $what:literal) => {
+        if let Err(error) = $step {
+            note!(
+                Warn,
+                Step::Maintenance,
+                $what,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
+        }
+    };
+}
+
 /// Choose the public home number once, before approving the ID or issuing its first ticket.
 pub(crate) fn new_principal(org: rtk_types::OrgId) -> Result<(rtk_types::PrincipalId, [u8; 16])> {
     let mut nonce = [0; 16];
@@ -112,7 +126,12 @@ async fn maintain_endpoint(
     let before = runtime.endpoint().device_state().await.map_err(domain)?;
     // First, because everything below is checked under the org's root as it is now.
     if let Err(error) = runtime.sync_roots(&client).await {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the org's root was not read");
+        note!(
+            Warn,
+            Step::Admission,
+            "the org's root was not read; this round goes on with the one held",
+            outcome = error.outcome()
+        );
     }
     let authority = authority_key(runtime)?;
     // A custodian that cannot be described now keeps what KT says of it.
@@ -128,28 +147,48 @@ async fn maintain_endpoint(
             .certify(runtime.endpoint())
             .await
             .inspect_err(
-                |error| tracing::warn!(target: "rtk_service", %error, "this device's custodian"),
+                |error| note!(Warn, Step::Custodian, "this device's custodian could not be described; what the key log says of it stays", outcome = error.outcome()),
             )
             .ok()
             .map(|()| custodian),
         None => None,
     };
     if let Err(error) = state_custody(runtime, &client).await {
-        tracing::warn!(target: "rtk_service", %error, "where this device stands was not journaled");
+        note!(
+            Warn,
+            Step::Journal,
+            "where this device stands was not journaled",
+            outcome = error.outcome()
+        );
     }
     // Before the round, which journals what this signs and removes the device from the spaces.
     if let Err(error) = crate::identity_authority::resume_removals(runtime).await {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off removals were not looked for");
+        note!(
+            Warn,
+            Step::Admission,
+            "cut-off removals were not looked for",
+            outcome = error.outcome()
+        );
     }
     if let Err(error) = resume_expulsions(runtime).await {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "cut-off expulsions were not finished");
+        note!(
+            Warn,
+            Step::Admission,
+            "cut-off expulsions were not finished",
+            outcome = error.outcome()
+        );
     }
     // Before the authority goes through those it certified: whom it enrolled and forgot, because it
     // was put back from a copy (§19), is one of them again.
     if authority.is_some()
         && let Err(error) = meet_logged(runtime, &client).await
     {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "members enrolled after the copy was made were not looked for");
+        note!(
+            Warn,
+            Step::Admission,
+            "members enrolled after the copy was made were not looked for",
+            outcome = error.outcome()
+        );
     }
     let published =
         maintain_session(runtime.endpoint(), &client, authority.as_ref(), members).await;
@@ -167,10 +206,13 @@ async fn maintain_endpoint(
     if let Ok(spaces) = runtime.endpoint().spaces().await
         && let Ok(source) = runtime.kt_reader().await
     {
-        let _ = runtime
-            .endpoint()
-            .keep_member_lookups_with(&source, &spaces, Some(runtime.state_directory()))
-            .await;
+        later!(
+            runtime
+                .endpoint()
+                .keep_member_lookups_with(&source, &spaces, Some(runtime.state_directory()))
+                .await,
+            "what the log shows of members was not kept"
+        );
     }
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
@@ -178,7 +220,12 @@ async fn maintain_endpoint(
         && crate::appeal::may_be_removed(&error.outcome())
         && let Err(error) = crate::appeal::read(runtime).await
     {
-        tracing::debug!(outcome = %error.outcome(), "the broker knows of no recovery to object to");
+        note!(
+            Debug,
+            Step::Admission,
+            "the broker knows of no recovery to object to",
+            outcome = error.outcome()
+        );
     }
     // What was learned moves this device's rollback counter (§4.6), which the broker keeps.
     let after = runtime.endpoint().device_state().await.map_err(domain)?;
@@ -217,7 +264,12 @@ async fn maintain_endpoint(
         && let Err(error) =
             crate::roles::enrollment::declaration(runtime, &client, custodian_published).await
     {
-        tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
+        note!(
+            Warn,
+            Step::Enrollment,
+            "the organization did not declare this device",
+            outcome = error.outcome()
+        );
     }
     #[cfg(any(
         target_os = "linux",
@@ -232,7 +284,12 @@ async fn maintain_endpoint(
             .provision(runtime)
             .await
     {
-        tracing::debug!(%error, "custodian rotation awaits the certifying device's declaration");
+        note!(
+            Debug,
+            Step::Custodian,
+            "custodian rotation awaits the certifying device's declaration",
+            outcome = error.outcome()
+        );
     }
     if !own_authority {
         register_recovery(runtime).await;
@@ -247,7 +304,12 @@ async fn meet_logged(runtime: &EndpointRuntime, client: &BrokerClient) -> Result
         .await
         .map_err(domain)?;
     if missing > 0 {
-        tracing::info!(target: "rtk_service", missing, "members enrolled after the copy was made did not show themselves yet");
+        note!(
+            Info,
+            Step::Admission,
+            "members enrolled after the copy was made did not show themselves yet",
+            missing
+        );
     }
     Ok(())
 }
@@ -277,7 +339,12 @@ pub(crate) async fn register_recovery(runtime: &EndpointRuntime) {
         && let Err(error) = crate::roles::enrollment::register_recovery(runtime).await
         && error.outcome() != Outcome::NotFound
     {
-        tracing::warn!(target: "rtk_service", %error, "the organization does not know this principal's recovery signer yet");
+        note!(
+            Warn,
+            Step::Enrollment,
+            "the organization does not know this principal's recovery signer yet",
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -343,10 +410,20 @@ async fn declare(
 /// client covers only its installed spaces, independently of home (§18.4).
 pub(crate) async fn maintain_memberships(endpoint: &Endpoint, client: &BrokerClient) {
     if let Err(error) = endpoint.finish_native_changes(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "unanswered changes of spaces were not looked for");
+        note!(
+            Warn,
+            Step::Admission,
+            "unanswered changes of spaces were not looked for",
+            outcome = error.outcome()
+        );
     }
     if let Err(error) = endpoint.remove_departed(client).await {
-        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "revoked members were not looked for");
+        note!(
+            Warn,
+            Step::Admission,
+            "revoked members were not looked for",
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -369,12 +446,21 @@ async fn maintain_session(
     members: bool,
 ) -> Result<Option<KtPublished>> {
     let published = publish_with(endpoint, client, authority, members).await;
-    let _ = endpoint.finish_device_rotation(client).await;
+    later!(
+        endpoint.finish_device_rotation(client).await,
+        "a rotation of this device's key is not finished"
+    );
     // A space whose state only one member has vouched for to this device is asked for a second
     // (PRD §7.7), so a holder that was away or is silent does not leave it unconfirmed.
-    let _ = endpoint.request_state_confirmations().await;
+    later!(
+        endpoint.request_state_confirmations().await,
+        "a second confirmation of a space's state was not asked for"
+    );
     // And every space is compared with its other members on the space's schedule (§7.7).
-    let _ = endpoint.exchange_comparisons().await;
+    later!(
+        endpoint.exchange_comparisons().await,
+        "spaces were not compared with their other members"
+    );
     // What burned leaves less once every member has signed for it, where a space chose that (§8.6).
     if let Err(error) = endpoint.compact_tombstones().await {
         note!(
@@ -385,13 +471,25 @@ async fn maintain_session(
         );
     }
     // The sequencer keeps the proofs until every device said that it needs them no more (§8.6).
-    let _ = client.agree_to_compact().await;
+    later!(
+        client.agree_to_compact().await,
+        "the sequencer was not told that proofs of burned messages can go"
+    );
     // Quiet hours chosen while the broker was away (§11.2).
-    let _ = endpoint.publish_quiet_hours(client).await;
+    later!(
+        endpoint.publish_quiet_hours(client).await,
+        "quiet hours are not at the broker yet"
+    );
     // And what members were shown of them, where that could not change yet (§13.1).
-    let _ = endpoint.refresh_availability().await;
+    later!(
+        endpoint.refresh_availability().await,
+        "what members are shown of this principal's availability was not renewed"
+    );
     // A policy that the broker took late, or whose publication was cut off (§12.2).
-    let _ = endpoint.publish_finished_changes(client).await;
+    later!(
+        endpoint.publish_finished_changes(client).await,
+        "a finished change of a space's policy is not published yet"
+    );
     // Rights that a role, a grant or its expiry changed since the sequencer was last told (§11.3).
     client.align_rights().await;
     published
@@ -413,7 +511,13 @@ async fn publish_with(
         for principal in endpoint.unread_without_cards().await.map_err(domain)? {
             let access = authority_access(endpoint, authority, principal).await?;
             if let Err(error) = endpoint.authority_sync(client, access).await {
-                tracing::warn!(target: "rtk_service", %principal, outcome = %error.outcome(), "removed member journal not read");
+                note!(
+                    Warn,
+                    Step::Journal,
+                    "removed member journal not read",
+                    principal,
+                    outcome = error.outcome()
+                );
             }
         }
         for other in endpoint
@@ -422,7 +526,13 @@ async fn publish_with(
             .map_err(domain)?
         {
             if let Err(error) = publish_principal(endpoint, client, authority, other, None).await {
-                tracing::warn!(target: "rtk_service", %other, outcome = %error.outcome(), "principal not published");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "principal not published",
+                    principal = other,
+                    outcome = error.outcome()
+                );
             }
         }
         Result::Ok(())
@@ -437,7 +547,12 @@ async fn publish_with(
     if members && certified {
         // The authority can have advanced a cursor after the member read.
         if let Err(error) = endpoint.remove_departed(client).await {
-            tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "departures after publication");
+            note!(
+                Warn,
+                Step::Admission,
+                "revoked members were not looked for after publication",
+                outcome = error.outcome()
+            );
         }
     }
     let published = published?;
@@ -454,11 +569,19 @@ async fn publish_local(
     // A recovered identity opens its objection window as soon as it reaches the sequencer. Until
     // it does, its high-risk rights stay withheld, so a refusal here only delays them; the next
     // round tries again.
-    let _ = endpoint.announce_recovery(client).await;
+    later!(
+        endpoint.announce_recovery(client).await,
+        "a recovery is not announced; its high-risk rights stay withheld"
+    );
     // Its own renewed credential goes there as well (§4.1). One that is refused now, because the
     // principal was revoked, stays unjournaled and changes nothing else.
     if let Err(error) = endpoint.journal_renewal(client).await {
-        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "a renewed credential was not journaled");
+        note!(
+            Warn,
+            Step::Journal,
+            "a renewed credential was not journaled",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     // The device-set changes this device made go to the principal's journal, where every other
     // device of the principal and the org's identity authority read them. The log follows the
@@ -509,7 +632,13 @@ async fn publish_own(
         .map_err(domain);
     let declared = declare(endpoint, client, authority, principal, true).await;
     if let Err(error) = &declared {
-        tracing::warn!(target: "rtk_service", %error, "this principal's devices have no current declaration");
+        note!(
+            Warn,
+            Step::Admission,
+            "this principal's devices have no current declaration",
+            principal,
+            outcome = error.outcome()
+        );
     }
     // The log takes only an entry that reflects the whole journal, and what these wrote there is
     // read back by nobody before the next round.
@@ -899,7 +1028,14 @@ fn unfinished(runtime: &EndpointRuntime, round: Result<()>) {
     if runtime.is_installed()
         && let Err(error) = round
     {
-        tracing::warn!(target: "rtk_service", %error, "identity maintenance; trying again next round");
+        note!(
+            Warn,
+            Step::Maintenance,
+            "identity maintenance stopped; trying again next round",
+            principal = runtime.principal(),
+            retry = MAINTENANCE_INTERVAL,
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -921,16 +1057,33 @@ async fn round(
     members: bool,
 ) -> Result<()> {
     if let Err(error) = crate::renewal::renew_own(runtime).await {
-        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "this installation's own credential was not renewed");
+        note!(
+            Warn,
+            Step::Admission,
+            "this installation's own credential was not renewed",
+            principal = runtime.principal(),
+            outcome = error.outcome()
+        );
     }
     if let Err(error) = crate::renewal::ask(runtime).await {
-        tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization's authority gave no renewed credential");
+        note!(
+            Warn,
+            Step::Enrollment,
+            "the organization's authority gave no renewed credential",
+            principal = runtime.principal(),
+            outcome = error.outcome()
+        );
     }
     let maintained = maintain_endpoint(runtime, members).await.map(drop);
     let erased = runtime.endpoint().erase_ended_key_packages().await;
     let consented = crate::consent::apply(runtime, founder, consent).await;
     if let Err(error) = crate::contradictions::tell(runtime, founder).await {
-        tracing::debug!(outcome = %rtk_types::HasOutcome::outcome(&error), "somebody was not told of a stopped space");
+        note!(
+            Debug,
+            Step::Message,
+            "somebody was not told of a stopped space",
+            outcome = error.outcome()
+        );
     }
     maintained
         .and(consented)
@@ -1091,10 +1244,21 @@ async fn resume_expulsions(runtime: &EndpointRuntime) -> Result<()> {
         };
         match resumed.await {
             Ok(()) => {
-                tracing::info!(target: "rtk_service", %principal, "finished the expulsion of a member");
+                note!(
+                    Info,
+                    Step::Admission,
+                    "finished the expulsion of a member",
+                    principal
+                );
             }
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %principal, outcome = %error.outcome(), "the expulsion of a member is not finished");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "the expulsion of a member is not finished; tried again next round",
+                    principal,
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -1210,7 +1374,13 @@ async fn shut_out(
         )
         .await
     {
-        tracing::warn!(%principal, outcome = %error.outcome(), "the operator will read the committed expulsion later");
+        note!(
+            Warn,
+            Step::Journal,
+            "the operator will read the committed expulsion later",
+            principal,
+            outcome = error.outcome()
+        );
     }
     Ok(())
 }
@@ -1745,7 +1915,13 @@ async fn publish_principal(
             Ok(true) => journal = read().await?,
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %principal, %error, "a credential was not renewed");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "a credential was not renewed",
+                    principal,
+                    outcome = error.outcome()
+                );
             }
         }
         match declare(endpoint, client, authority, principal, false).await {
@@ -1753,7 +1929,13 @@ async fn publish_principal(
             Ok(true) => journal = read().await?,
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %principal, %error, "a member's devices have no current declaration");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "a member's devices have no current declaration",
+                    principal,
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -1941,7 +2123,16 @@ pub async fn serve_enrollment(
         // Answers that do not reach the broker are given again when the device asks again.
         let requests = match exchange_enrollment(&runtime, std::mem::take(&mut answers)).await {
             Ok(requests) => requests,
-            Err(_) => continue,
+            Err(error) => {
+                note!(
+                    Debug,
+                    Step::Enrollment,
+                    "enrollment requests were not read from the broker; asked again",
+                    retry = ENROLLMENT_POLL,
+                    outcome = error.outcome()
+                );
+                continue;
+            }
         };
         for request in requests {
             let answer = match serde_json::from_slice::<crate::oidc::Request>(&request.body) {
@@ -2526,7 +2717,13 @@ pub(crate) async fn enroll_link(
                             "Carry approval to the new computer for the install step. Keep this daemon running while it joins your note-to-self."
                         }
                         Err(error) => {
-                            tracing::warn!(outcome = %error.outcome(), "could not invite the linked computer to the note-to-self");
+                            note!(
+                                Warn,
+                                Step::Enrollment,
+                                "could not invite the linked computer to the note-to-self",
+                                device = approval.certificate.statement.device,
+                                outcome = error.outcome()
+                            );
                             "Carry approval to the new computer. The note-to-self invitation could not be sent. Invite your own ID with rtk invite SPACE PRINCIPAL."
                         }
                     };

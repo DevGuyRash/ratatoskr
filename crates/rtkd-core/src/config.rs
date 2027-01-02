@@ -572,7 +572,12 @@ impl TryFrom<RawConfig> for DaemonConfig {
             parameter
                 .check(value)
                 .map_err(|outcome| Error::refused(outcome, "configured operational setting"))?;
-            tracing::warn!(parameter = %parameter, "legacy operational setting in [bounds]; prefer [operational] where supported");
+            note!(
+                Warn,
+                Step::Process,
+                "operational setting written in the table of bounds; prefer the operational table where supported",
+                parameter = *parameter
+            );
             // Backup retention is an operator-declared duration (§3.9), kept in the
             // original table until its owner consumes a typed operational field.
             if *parameter == Param::BackupRetention {
@@ -710,19 +715,25 @@ impl DaemonConfig {
     /// custodian it uses, whose releases it trusts, where it listens and what it attaches to. Its
     /// own configuration is written through its local API, which the operator's agents can call.
     pub fn require_installed(&self) -> Result<()> {
-        for (named, setting) in [
-            (self.0.custodian.is_some(), "custodian"),
-            (!self.0.trust.release_signers.is_empty(), "trust"),
-            (self.0.socket_directory.is_some(), "socket_directory"),
-            (self.0.broker_endpoint.is_some(), "broker_endpoint"),
-            (self.0.loopback.enabled, "loopback"),
-        ] {
-            if named {
-                tracing::warn!(target: "rtk_service", setting, "refused a setting that is the administrator's");
-                return Err(Error::denied(
-                    "on a system install the custodian, trust, socket, broker and loopback settings are the administrator's, through the installer",
-                ));
-            }
+        let custodian = self.0.custodian.is_some();
+        let trust = !self.0.trust.release_signers.is_empty();
+        let socket_directory = self.0.socket_directory.is_some();
+        let broker_endpoint = self.0.broker_endpoint.is_some();
+        let loopback = self.0.loopback.enabled;
+        if custodian || trust || socket_directory || broker_endpoint || loopback {
+            note!(
+                Refused,
+                Step::Policy,
+                "a setting that is the administrator's on an installed service",
+                custodian,
+                trust,
+                socket_directory,
+                broker_endpoint,
+                loopback
+            );
+            return Err(Error::denied(
+                "on a system install the custodian, trust, socket, broker and loopback settings are the administrator's, through the installer",
+            ));
         }
         Ok(())
     }

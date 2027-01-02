@@ -20,6 +20,7 @@ use crate::{
     service::{Installation, Service, credential, notify_ready},
     supervisor::token_from_entropy,
 };
+use rtk_env::log::{Step, note};
 use rtk_ipc::{AuthenticatedStream, ClientToken, IpcListener, PeerAuthorization};
 use rtk_types::Outcome;
 #[cfg(unix)]
@@ -153,7 +154,12 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         Ok(None) => {}
         // It serves on, and lets nothing out to a key somebody names.
         Err(error) => {
-            tracing::warn!(target: "rtk_service", %error, "this custodian cannot check named keys");
+            note!(
+                Warn,
+                Step::Custodian,
+                "this custodian cannot check named keys and lets nothing out to them",
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
     }
     custodian.establish_conformance(false);
@@ -198,18 +204,30 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             () = cancellation.cancelled() => break,
             () = &mut monitor => break,
             accepted = administrators.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok(connection) = accepted else { continue };
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        note!(Warn, Step::Ipc, "an administrator's connection was not accepted", outcome = rtk_types::HasOutcome::outcome(&error));
+                        continue;
+                    }
+                };
                 let (calls, installation) = (calls.clone(), installation.clone());
                 connections.spawn(async move {
                     let Ok(stream) = connection.authenticate().await else { return };
                     if whole(&installation, service).is_ok()
                         && let Err(error) = super::administration::serve(stream, &calls).await {
-                        tracing::debug!(%error, "custody administration");
+                        note!(Warn, Step::Ipc, "a custody administration connection ended early", outcome = rtk_types::HasOutcome::outcome(&error));
                     }
                 });
             }
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
-                let Ok(connection) = accepted else { continue };
+                let connection = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        note!(Warn, Step::Ipc, "a connection to the custodian was not accepted", outcome = rtk_types::HasOutcome::outcome(&error));
+                        continue;
+                    }
+                };
                 let (calls, installation) = (calls.clone(), installation.clone());
                 connections.spawn(async move {
                     // Another user, or one without the seed, ends here.
@@ -217,7 +235,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
                         return;
                     };
                     if let Err(error) = serve_call(stream, &calls, &installation, service).await {
-                        tracing::debug!(%error, "custodian call");
+                        note!(Warn, Step::Custodian, "a call to the custodian was not answered", outcome = rtk_types::HasOutcome::outcome(&error));
                     }
                 });
             }
@@ -273,7 +291,12 @@ async fn serve_call(
         established = tokio::task::spawn_blocking(move || match whole(&installation, service) {
             Ok(()) => true,
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %error, "this custodian reports SC-3");
+                note!(
+                    Warn,
+                    Step::Custodian,
+                    "this custodian reports SC-3: its installation is not whole",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 false
             }
         })

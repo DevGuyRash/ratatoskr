@@ -1,4 +1,5 @@
 use super::*;
+use rtk_env::log::{Step, note};
 
 pub(super) async fn dispatch(
     operation: OperationId,
@@ -258,7 +259,12 @@ fn creation_error(operation: OperationId, error: Error) -> Error {
         }
         Outcome::DurablyQueued => domain(Outcome::TimedOut),
         outcome if !operation.spec().allows(&outcome) => {
-            tracing::warn!(%outcome, "link creation did not settle");
+            note!(
+                Warn,
+                Step::Message,
+                "link creation did not settle; its outcome is reported as unknown",
+                outcome
+            );
             domain(Outcome::OutcomeUnknown { reason: None })
         }
         _ => error,
@@ -595,7 +601,12 @@ async fn refresh_card(endpoint: &EndpointRuntime) {
         endpoint.refresh_own_lookup(&kt).await.map_err(domain)
     };
     if let Err(error) = refreshed.await {
-        tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+        note!(
+            Debug,
+            Step::Discovery,
+            "what the log shows of this device was not read again",
+            outcome = error.outcome()
+        );
     }
 }
 

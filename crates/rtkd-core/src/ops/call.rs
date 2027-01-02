@@ -43,7 +43,12 @@ impl DispatchContext {
         if let Some(endpoint) = &self.endpoint
             && let Err(error) = async { endpoint.calls(self.config.active_calls()?).await }.await
         {
-            tracing::warn!(outcome = %error.outcome(), "call driver not started");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Media,
+                "call driver not started",
+                outcome = error.outcome()
+            );
         }
     }
 }

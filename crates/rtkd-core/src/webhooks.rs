@@ -19,6 +19,7 @@ use crate::{
 };
 use rtk_delivery::{AuthorizationDecision, EgressAuthorization, RetryDecision, authorize_egress};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_proto::{DisclosedObject, DisclosurePath, LedgerId, RecipientClass};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner,
@@ -702,7 +703,12 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
     let compute = match compute() {
         Ok(compute) => compute,
         Err(error) => {
-            tracing::error!(outcome = %error.outcome(), "webhook signing pool");
+            note!(
+                Error,
+                Step::Worker,
+                "webhooks do not start: no signing pool",
+                outcome = error.outcome()
+            );
             return;
         }
     };
@@ -711,7 +717,12 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         gate.clone(),
     ));
     if let Err(error) = sweep(&context.state_dir) {
-        tracing::warn!(outcome = %error.outcome(), "unfinished webhook files not deleted");
+        note!(
+            Warn,
+            Step::Storage,
+            "unfinished webhook files not deleted",
+            outcome = error.outcome()
+        );
     }
     let mut listener = ingest::Listener::default();
     let mut ticker = tokio::time::interval(TICK);
@@ -726,12 +737,23 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             listener.keep(&context, &gate, &custody).await;
         }
         if let Err(error) = custody.tell_rejections(false).await {
-            tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+            note!(
+                Debug,
+                Step::Custodian,
+                "rejected signatures not yet on record",
+                outcome = error.outcome()
+            );
         }
         let ids = match registrations(&context.state_dir) {
             Ok(ids) => ids,
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "webhook registrations unreadable");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "webhook registrations unreadable; tried again next tick",
+                    retry = TICK,
+                    outcome = error.outcome()
+                );
                 continue;
             }
         };
@@ -745,10 +767,15 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
                     if stop.is_cancelled() {
                         return;
                     }
-                    if let Err(error) = Box::pin(round(context, custody, compute, id, stop)).await
-                    {
+                    if let Err(error) = Box::pin(round(context, custody, compute, id, stop)).await {
                         // No endpoint or broker yet is the normal state of a starting daemon.
-                        tracing::debug!(registration = %id, outcome = %error.outcome(), "webhook round deferred");
+                        note!(
+                            Debug,
+                            Step::Delivery,
+                            "webhook round deferred",
+                            registration = id,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             })
@@ -756,7 +783,12 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
     }
     listener.shutdown().await;
     if let Err(error) = custody.tell_rejections(true).await {
-        tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
+        note!(
+            Warn,
+            Step::Custodian,
+            "rejected signatures stay on the custodian's record alone",
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -961,7 +993,14 @@ async fn redeclare(
         Ok::<_, Error>(Some(members))
     };
     said.await.unwrap_or_else(|error| {
-        tracing::debug!(outcome = %error.outcome(), "webhook declaration not repeated");
+        note!(
+            Debug,
+            Step::Delivery,
+            "webhook declaration not repeated",
+            space = declared.registration.space,
+            registration = declared.registration.id,
+            outcome = error.outcome()
+        );
         None
     })
 }
@@ -1610,7 +1649,14 @@ impl Round<'_> {
                 _,
             )
             | (_, EffectStanding::Done) => {
-                tracing::debug!(registration = %id, "webhook-delivered");
+                note!(
+                    Debug,
+                    Step::Delivery,
+                    "webhook delivered",
+                    registration = id,
+                    seq = job.message.seq,
+                    failures = job.failures
+                );
                 forget(self.context, &self.runtime, carrier, hook, &job).await?;
                 hook.delivered(self.endpoint(), carrier, &job).await?;
                 hook.jobs.remove(index);
@@ -1689,7 +1735,7 @@ impl Round<'_> {
         reason: Outcome,
     ) -> Result<()> {
         let now = self.endpoint().now();
-        tracing::debug!(registration = %hook.id(), seq = job.message.seq.0, outcome = %reason, "webhook delivery to be repeated");
+
         job.failures = job.failures.saturating_add(1);
         match rtk_delivery::retry_after(
             hook.registration.retry_policy(),
@@ -1701,12 +1747,31 @@ impl Round<'_> {
         .map_err(domain)?
         {
             RetryDecision::RetryAt(at) => {
+                note!(
+                    Info,
+                    Step::Delivery,
+                    "webhook delivery failed and is repeated",
+                    registration = hook.id(),
+                    seq = job.message.seq,
+                    failures = job.failures,
+                    retry_at = at,
+                    outcome = reason
+                );
                 job.reason = Some(reason);
                 job.at = at;
                 hook.jobs[index] = job;
                 store(&self.context.state_dir, hook)
             }
             _ => {
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "webhook delivery given up",
+                    registration = hook.id(),
+                    seq = job.message.seq,
+                    failures = job.failures,
+                    outcome = reason
+                );
                 self.finish(hook, index, job, JobState::Dead, Some(reason))
                     .await
             }

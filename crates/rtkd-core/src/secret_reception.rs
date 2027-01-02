@@ -19,6 +19,7 @@ use crate::secret_state::{self, Received};
 use crate::{Error, Result};
 use futures::StreamExt;
 use rtk_custodian::protocol::{GateAnswer, GateCall};
+use rtk_env::log::{Step, note};
 use rtk_sdk::SecretGift;
 use rtk_types::{CustodianClass, HasOutcome, MessageRef, Outcome, PrincipalId, SecretHandleId};
 use std::sync::Arc;
@@ -64,7 +65,12 @@ impl DispatchContext {
         }
         while let Some(ended) = agents.join_next().await {
             if let Err(error) = ended {
-                tracing::warn!(target: "rtk_service", %error, "an agent's secrets were not kept to the end");
+                note!(
+                    Error,
+                    Step::Reception,
+                    "an agent's secrets were not kept to the end",
+                    panicked = error.is_panic()
+                );
             }
         }
     }
@@ -82,7 +88,13 @@ impl DispatchContext {
         let feeds = async {
             loop {
                 if let Err(error) = refresh(&self, &endpoint).await {
-                    tracing::info!(target: "rtk_service", %error, "the revocation feed waits");
+                    note!(
+                        Debug,
+                        Step::Reception,
+                        "the revocation feed waits",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 refresh_held(&self, &endpoint, &custodian).await;
                 tokio::time::sleep(ROUND).await;
@@ -109,10 +121,22 @@ impl DispatchContext {
                     receive(&self, &endpoint, &custodian, &mut tried)
                 );
                 if let Err(error) = repair {
-                    tracing::warn!(target:"rtk_service",%error,"delivery repair waits");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "delivery repair waits",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 if let Err(error) = receipt {
-                    tracing::warn!(target: "rtk_service", %error, "received secrets wait");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "received secrets wait",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 tokio::select! {
                     () = stop.cancelled() => break,
@@ -147,14 +171,32 @@ impl DispatchContext {
                 if let Err(error) =
                     crate::secret_ends::settle(&self, &endpoint, &custodian, &mut told).await
                 {
-                    tracing::warn!(target: "rtk_service", %error, "ended secrets wait");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "ended secrets wait",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 if let Err(error) = drain_uses(&endpoint, &custodian).await {
-                    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "use ledger publication waits");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "use ledger publication waits",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 // After that, so that it vouches for nothing this daemon knows to be over.
                 if let Err(error) = endpoint.endpoint().vouch_for_secrets().await {
-                    tracing::warn!(target: "rtk_service", %error, "the word on given secrets waits");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "the word on given secrets waits",
+                        retry = ROUND,
+                        outcome = error.outcome()
+                    );
                 }
                 tokio::select! {
                     () = stop.cancelled() => break,
@@ -258,7 +300,12 @@ async fn state_custodian(
         Ok(()) => true,
         Err(error) => {
             let error: Error = error;
-            tracing::warn!(target: "rtk_service", %error, "this device's custodian is not certified");
+            note!(
+                Warn,
+                Step::Custodian,
+                "this device's custodian is not certified",
+                outcome = error.outcome()
+            );
             false
         }
     }
@@ -304,7 +351,13 @@ where
             async move {
                 for item in items {
                     if let Err(error) = work(item).await {
-                        tracing::warn!(target:"rtk_service", %space, %error, "secret upkeep waits");
+                        note!(
+                            Warn,
+                            Step::Reception,
+                            "secret upkeep waits",
+                            space,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             }
@@ -327,8 +380,19 @@ async fn repair_deliveries(
         && requests.iter().any(|r| r.next.is_some())
         && let Ok(client) = endpoint.sequencer().await
     {
-        let _ = client.refresh_authority().await;
-        let _ = sdk.sync_member_identities(&client).await;
+        for read in [
+            client.refresh_authority().await.map(drop),
+            sdk.sync_member_identities(&client).await.map(drop),
+        ] {
+            if let Err(error) = read {
+                note!(
+                    Debug,
+                    Step::Reception,
+                    "what a repair of deliveries rests on was not read again",
+                    outcome = error.outcome()
+                );
+            }
+        }
     }
     by_space(requests.into_iter().map(|r| (r.gift.space, r)), |request| {
         repair_one(endpoint, peer, request)
@@ -350,23 +414,38 @@ async fn repair_one(
             return Ok(());
         };
         let proof = if peer.stands_apart() {
-            let Ok(proof) = crate::ops::secret::recipients::evidence(
+            let proof = crate::ops::secret::recipients::evidence(
                 endpoint,
                 request.recipient,
                 request.device,
             )
-            .await
-            else {
-                return Ok(());
-            };
-            Some(Box::new(proof))
+            .await;
+            match proof {
+                Ok(proof) => Some(Box::new(proof)),
+                Err(error) => {
+                    note!(
+                        Debug,
+                        Step::Reception,
+                        "a receipt waits: the log shows no evidence for its device yet",
+                        device = request.device,
+                        outcome = error.outcome()
+                    );
+                    return Ok(());
+                }
+            }
         } else {
             None
         };
-        if crate::secret_ends::tell(peer, GateCall::Delivered { receipt, proof })
-            .await
-            .is_err()
+        if let Err(error) =
+            crate::secret_ends::tell(peer, GateCall::Delivered { receipt, proof }).await
         {
+            note!(
+                Debug,
+                Step::Custodian,
+                "the custodian did not take a receipt yet",
+                device = request.device,
+                outcome = error.outcome()
+            );
             return Ok(());
         }
         sdk.forget_secret_delivery(id).await.map_err(domain)?;
@@ -435,12 +514,24 @@ async fn repair_one(
         // Even NotFound during identity or evidence lookup says nothing
         // about the saved copy. A negative reply is irreversible.
         Err(error) => {
-            tracing::warn!(target:"rtk_service", handle=%request.gift.handle, device=%request.device, outcome=%error.outcome(), %error, "sealing a gift again waits");
+            note!(
+                Warn,
+                Step::Reception,
+                "sealing a gift again waits",
+                handle = request.gift.handle,
+                device = request.device,
+                outcome = error.outcome()
+            );
             return Ok(());
         }
     };
     if let Err(error) = sdk.answer_secret_delivery(request, envelope).await {
-        tracing::warn!(target:"rtk_service",%error,"answer to a late delivery waits");
+        note!(
+            Warn,
+            Step::Reception,
+            "answer to a late delivery waits",
+            outcome = error.outcome()
+        );
     }
     Ok(())
 }
@@ -509,16 +600,30 @@ async fn receive_one(
         return Ok(());
     }
     match accept(context, endpoint, custodian, given.gift, message).await {
-        Ok(held) => {
+        Ok(_) => {
             if unused()? {
                 return Ok(());
             }
+            let handle = given.gift.handle;
             sdk.secret_accepted(given).await.map_err(domain)?;
-            tracing::info!(target: "rtk_service", handle = %held, "a received secret is in custody");
+            note!(
+                Info,
+                Step::Reception,
+                "a received secret is in custody",
+                space = message.space,
+                handle
+            );
         }
         // Evidence or a peer that is not there now may be there at the next round.
         Err(error) if waits(&error.outcome()) => {
-            tracing::info!(target: "rtk_service", %error, "a received secret waits");
+            note!(
+                Info,
+                Step::Reception,
+                "a received secret waits for evidence or a peer",
+                space = message.space,
+                handle = given.gift.handle,
+                outcome = error.outcome()
+            );
             return Ok(());
         }
         Err(error) => {
@@ -527,10 +632,24 @@ async fn receive_one(
             if error.outcome() == Outcome::UnsupportedForRecipient
                 && withheld(context, custodian).await
             {
-                tracing::info!(target: "rtk_service", %error, "a received secret waits for its custodian");
+                note!(
+                    Info,
+                    Step::Reception,
+                    "a received secret waits for its custodian",
+                    space = message.space,
+                    handle = given.gift.handle,
+                    outcome = error.outcome()
+                );
                 return Ok(());
             }
-            tracing::warn!(target: "rtk_service", %error, "a received secret was refused");
+            note!(
+                Refused,
+                Step::Reception,
+                "a received secret was not taken",
+                space = message.space,
+                handle = given.gift.handle,
+                outcome = error.outcome()
+            );
             sdk.record_secret_refusal(message, error.outcome())
                 .await
                 .map_err(domain)?;
@@ -546,7 +665,13 @@ async fn receive_one(
             if let Err(error) =
                 crate::secret_ends::tell(custodian, GateCall::Retire { handle, generation }).await
             {
-                tracing::info!(target: "rtk_service", %error, "a refused secret waits");
+                note!(
+                    Info,
+                    Step::Custodian,
+                    "a refused secret waits for the custodian to retire it",
+                    handle,
+                    outcome = error.outcome()
+                );
                 return Ok(());
             }
             sdk.secret_handed_over(message).await.map_err(domain)?;
@@ -637,7 +762,13 @@ async fn accept(
         sdk.request_secret_delivery(message, identity.custodian_key)
             .await
             .map_err(domain)?;
-        tracing::warn!(target:"rtk_service",%handle,"this gift reached a retired key. Its sender was asked to seal it again");
+        note!(
+            Warn,
+            Step::Reception,
+            "this gift reached a retired key. Its sender was asked to seal it again",
+            space = message.space,
+            handle
+        );
         return Err(Error::refused(
             Outcome::PolicyInputStale,
             "waiting for the same gift at the new key",
@@ -737,7 +868,12 @@ pub(crate) async fn take_in(
         .await?;
     let taken = custodian.accept_in_cell(payload, facts, cell).await;
     if let Err(error) = custodian.gate(GateCall::DestroyCell { cell }).await {
-        tracing::debug!(target: "rtk_service", %error, "the cell of a delivery ends by its time");
+        note!(
+            Debug,
+            Step::CellPrepare,
+            "the cell of a delivery ends by its time",
+            outcome = error.outcome()
+        );
     }
     match taken {
         Ok(handle) => Ok(GateAnswer::Accepted(handle)),
@@ -793,7 +929,12 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
         match item {
             Ok(Some(pair)) => held.push(pair),
             Ok(None) => {}
-            Err(error) => tracing::warn!(%error,"cannot read a secret awaiting a feed"),
+            Err(error) => note!(
+                Warn,
+                Step::Storage,
+                "cannot read a secret awaiting a feed",
+                outcome = error.outcome()
+            ),
         }
     }
     held.sort_unstable_by_key(|(space, (handle, _))| (*space, *handle));
@@ -805,10 +946,18 @@ async fn refresh_held(context: &DispatchContext, endpoint: &EndpointRuntime, pee
         if let Err(error) = carry_feed(endpoint, &Scheduled(peer), space, handle, gift).await
             && error.outcome() != Outcome::NotFound
         {
-            tracing::info!(target:"rtk_service",outcome=%error.outcome(),"a custodian journal page waits");
+            note!(
+                Info,
+                Step::Reception,
+                "a custodian journal page waits",
+                space,
+                handle,
+                outcome = error.outcome()
+            );
         }
         Ok(())
-    }).await;
+    })
+    .await;
 }
 
 /// Neither an endpoint's own cursors nor its observation of an empty feed

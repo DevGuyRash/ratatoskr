@@ -12,6 +12,7 @@ use rtk_custodian::{
     protocol::{UseAnswer, UseCall},
     sidecar::{EgressProxy, ProxyInfo, ProxyPermit, ToolConnections, authorization_channel},
 };
+use rtk_env::log::{Step, note};
 use rtk_ipc::{ClientToken, LocalStream, PeerListener, TokenRegistry};
 use rtk_proto::Signed;
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
@@ -408,7 +409,7 @@ impl ProxyServer {
         tokio::select! {
             () = &mut shutdown => {},
             ended = work => if let Err(error) = ended {
-                tracing::warn!(target: "rtk_service", %error, "a tool's session ended early");
+                note!(Warn, Step::Tool, "a tool's session ended early", outcome = rtk_types::HasOutcome::outcome(&error));
             },
         }
         Ok(())

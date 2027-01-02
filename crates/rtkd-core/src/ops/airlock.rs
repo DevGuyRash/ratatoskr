@@ -2,6 +2,7 @@
 //! fill it. A held invitation is accepted through `confirm` with a ceremony over its proposal.
 use super::*;
 use rtk_api::dto::{AirlockItemView, AirlockView, Empty, SentIntroductionView};
+use rtk_env::log::{Step, note};
 use rtk_sdk::{IntroductionStatus, SentIntroduction};
 use std::time::Duration;
 
@@ -229,7 +230,13 @@ impl DispatchContext {
             let pass = endpoint.drive_introductions(&client, Some(&kt)).await;
             let error = pass.err()?;
             let outcome = error.outcome();
-            tracing::debug!(%outcome, "an introduction waits for the next pass");
+            note!(
+                Debug,
+                Step::Introductions,
+                "an introduction waits for the next pass",
+                principal = runtime.principal(),
+                outcome
+            );
             Some((outcome, error.explanation()))
         };
         // The broker is asked at every beat only while this endpoint's own state moves, as it
@@ -270,7 +277,15 @@ impl DispatchContext {
                     .or_insert_with(|| Some(std::time::Instant::now()));
                 if since.is_some_and(|since| since.elapsed() > Duration::from_secs(60)) {
                     *since = None;
-                    tracing::warn!(target: "rtk_service", principal = %runtime.principal(), %outcome, reason, "an invitation or introduction makes no progress");
+                    note!(
+                        Warn,
+                        Step::Introductions,
+                        "an invitation or introduction makes no progress",
+                        principal = runtime.principal(),
+                        since = Duration::from_secs(60),
+                        outcome,
+                        development_detail = reason.unwrap_or_default()
+                    );
                 }
             }
         }

@@ -9,6 +9,7 @@ use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
 use crate::{Error, Result};
 use rtk_api::dto::Rce;
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 use rtk_sdk::ContradictionNotice;
 use rtk_types::{DurationMs, HasOutcome, Outcome};
@@ -85,7 +86,12 @@ pub(crate) async fn take(runtime: &EndpointRuntime, body: &[u8]) -> Option<Value
             .map_err(domain)
     };
     let taken = taken.await.inspect_err(|error| {
-        tracing::debug!(outcome = %error.outcome(), "a notice of a stopped space was not taken");
+        note!(
+            Warn,
+            Step::Message,
+            "a notice of a stopped space was not taken",
+            outcome = error.outcome()
+        );
     });
     Some(Value::Bool(taken.is_ok()))
 }

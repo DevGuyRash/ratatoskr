@@ -2,6 +2,7 @@
 //! §7.6, §12.9, §25 F2): each recipient's custodian as KT proves it and its device signed it, whether its class and
 //! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
 use super::*;
+use rtk_env::log::{Step, note};
 use rtk_sdk::SecretRecipient;
 use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
 use rtk_types::{PrincipalId, SpaceId};
@@ -388,7 +389,14 @@ pub(super) async fn activation_evidence(
                 match evidence(endpoint, policy.creator, device).await {
                     Ok(proof) => delivery.named.push(proof),
                     Err(error) => {
-                        tracing::info!(target: "rtk_service", %error, "no log evidence for the confirming device");
+                        note!(
+                            Warn,
+                            Step::Custodian,
+                            "no log evidence for the confirming device; the custodian decides without it",
+                            creator = policy.creator,
+                            device,
+                            outcome = error.outcome()
+                        );
                     }
                 }
             }

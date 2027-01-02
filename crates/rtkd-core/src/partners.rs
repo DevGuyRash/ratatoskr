@@ -8,6 +8,7 @@
 //! list replaces the whole earlier one, so an empty one removes every partner.
 use crate::{Error, Result, org_root, secret_confirmation::DeviceInput};
 use rtk_crypto::SigningKey;
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 pub use rtk_sdk::PARTNER_EXPOSURE;
 use rtk_sdk::{Endpoint, PartnerList, provision::Connection};
@@ -217,9 +218,9 @@ pub fn publish(layout: &crate::server::Layout) -> Result<()> {
         read(&broker.join(public))?.as_deref(),
     )?;
     crate::connection::replace(&broker, public, &bytes)?;
-    rtk_env::log::note!(
+    note!(
         Info,
-        rtk_env::log::Step::Operator,
+        Step::Operator,
         "published the signed list of partner connections for public download"
     );
     Ok(())
@@ -296,7 +297,7 @@ pub(crate) fn installed(state: &Path) -> Result<Option<Signed<PartnerList>>> {
 
 pub(crate) fn readable(list: Result<Option<Signed<PartnerList>>>) -> Option<Signed<PartnerList>> {
     list.unwrap_or_else(|error| {
-        tracing::warn!(target: "rtk_service", %error, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again with `rtk install --partner-orgs`");
+        note!(Error, Step::Policy, "the installed list of partner organizations cannot be read, so nobody of another organization is trusted: install it again", outcome = error.outcome());
         None
     })
 }
@@ -371,7 +372,12 @@ pub(crate) async fn trust(endpoint: &Endpoint, list: Option<Signed<PartnerList>>
         // The list was not judged at all, so an earlier one could still count.
         return Err(domain(error));
     }
-    tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the installed list of partner organizations does not count: nobody of another organization is trusted");
+    note!(
+        Error,
+        Step::Policy,
+        "the installed list of partner organizations does not count: nobody of another organization is trusted",
+        outcome = error.outcome()
+    );
     Ok(())
 }
 
@@ -447,7 +453,6 @@ pub async fn pin_at_start(
         .map_err(domain)?;
     let (custodian, home) = (custodian.clone(), home.clone());
     let check = async move |entry: Result<Option<Signed<PartnerList>>>| {
-        use rtk_env::log::{Step, note};
         let mut ahead = false;
         let result: Result<()> = async {
             if let Some(list) = entry? {

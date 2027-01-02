@@ -36,6 +36,7 @@ use crate::{
     secret_confirmation::{DeviceInput, decision_deadline},
 };
 use rtk_crypto::{KeyClass, KeyStore, SigningKey, StatementClass};
+use rtk_env::log::{Step, note};
 use rtk_identity::{DeviceStanding, HostMark, LinkApproval, LinkInvitation, LinkOffer};
 use rtk_proto::{
     CeremonyChannel, CeremonyConfirmation, CeremonyDecision, ControllerKeyId, ControllerSet,
@@ -892,7 +893,13 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     if crate::identity::maintain(runtime).await.is_err()
         && let Err(error) = crate::identity::maintain(runtime).await
     {
-        tracing::warn!(target: "rtk_service", %error, "the controllers' new class waits for the next maintenance round");
+        note!(
+            Warn,
+            Step::Admission,
+            "the controllers' new class waits for the next maintenance round",
+            principal = runtime.principal(),
+            outcome = error.outcome()
+        );
     }
     let mut backs_up = false;
     if pending.is_none() {

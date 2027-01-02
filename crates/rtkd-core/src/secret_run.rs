@@ -2,6 +2,7 @@
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, delegates::Live, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
+use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
@@ -1067,7 +1068,12 @@ pub(crate) mod implementation {
     /// Close a run's request. Its lease and its deadline end it otherwise.
     async fn close(steps: &rtk_sdk::Steps) {
         if let Err(error) = steps.finish().await {
-            tracing::debug!(outcome = %error.outcome(), "run request not closed");
+            note!(
+                Debug,
+                Step::Tool,
+                "run request not closed; its lease ends it",
+                outcome = error.outcome()
+            );
         }
     }
 
@@ -1589,7 +1595,7 @@ pub(crate) mod implementation {
                     ),
                 };
             }
-            tracing::warn!(target: "rtk_service", %error, "a run failed after a use of its secret began");
+            note!(Warn, Step::Tool, "a run failed after a use of its secret began; its outcome is unknown", outcome = error.outcome());
             Error::refused(
                 Outcome::OutcomeUnknown { reason: None },
                 "a use of the secret began, and the run failed afterwards",

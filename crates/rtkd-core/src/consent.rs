@@ -12,6 +12,7 @@
 use crate::endpoint::EndpointRuntime;
 use crate::ops::domain;
 use crate::{Error, Result, config::ConsentConfig};
+use rtk_env::log::{self, note};
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentManifest, ConsentScope, ConsentSubject,
     ControllerStatement, ControllerStatementBody, PrincipalKind, SignedControllerStatement,
@@ -69,7 +70,13 @@ pub async fn apply(
         if runtime.enrollment().is_ok()
             && let Err(error) = crate::roles::enrollment::renew_consent(runtime).await
         {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
+            note!(
+                Warn,
+                log::Step::Consent,
+                "the organization did not renew this agent's consent",
+                principal = runtime.principal(),
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         return Ok(());
     }

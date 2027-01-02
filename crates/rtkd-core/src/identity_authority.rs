@@ -6,6 +6,7 @@ use rtk_authority::{
     PrincipalRecord,
 };
 use rtk_crypto::{ComputePool, FileKeyStore, KeyStore, SigningKey};
+use rtk_env::log::{Step, note};
 use rtk_proto::{Signed, Statement};
 use rtk_store::{JournalStore, SqliteJournalStore, SqlitePrimaryStore};
 use rtk_types::{DurationMs, Generation, Outcome, PrincipalId};
@@ -45,7 +46,12 @@ pub(crate) async fn open(
     let opened = Arc::new(open_local(runtime, state_dir).await?);
     // A space that is unable to send must never prevent revocation or recovery.
     if let Err(error) = share_renames(runtime, &opened).await {
-        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
+        note!(
+            Warn,
+            Step::Admission,
+            "notices of a new local name wait for the next upkeep",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     *open = Some(opened.clone());
     Ok(opened)
@@ -325,7 +331,12 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
                 };
                 // What it holds otherwise stays usable without the later credential.
                 if let Err(error) = authority.record_renewal(renewal).await {
-                    tracing::warn!(target: "rtk_service", %error, "this org's authority did not take its principal's renewed credential");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "this org's authority did not take its principal's renewed credential",
+                        outcome = rtk_types::HasOutcome::outcome(&error)
+                    );
                 }
             }
             false
@@ -509,7 +520,12 @@ pub(crate) async fn handle(
     if event.old.is_some()
         && let Err(error) = share_renames(runtime, &authority).await
     {
-        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
+        note!(
+            Warn,
+            Step::Admission,
+            "notices of a new local name wait for the next upkeep",
+            outcome = rtk_types::HasOutcome::outcome(&error)
+        );
     }
     event
         .new
@@ -533,10 +549,21 @@ pub(crate) async fn resume_removals(runtime: &EndpointRuntime) -> Result<()> {
         };
         match resumed.await {
             Ok(_) => {
-                tracing::info!(target: "rtk_service", %device, "finished the removal of a device")
+                note!(
+                    Info,
+                    Step::Admission,
+                    "finished the removal of a device",
+                    device
+                )
             }
             Err(error) => {
-                tracing::warn!(target: "rtk_service", %device, outcome = %rtk_types::HasOutcome::outcome(&error), "the removal of a device is not finished");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "the removal of a device is not finished; tried again next round",
+                    device,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
     }
