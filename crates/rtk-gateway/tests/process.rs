@@ -937,53 +937,13 @@ async fn scenario(mut env: Env) {
     // gateway signed, including the independently provisioned OAuth connector.
     stop(child).await;
     let connector = issuer.config.clients[0].principal;
-    rtk_testkit::logged();
     for (author, connection) in [
         (&sender, &sender_client),
         (&second, &second_client),
         (&third, &third_client),
     ] {
-        let read = connection.read_through(space, WAIT).await;
-        let seen = author.endpoint.gateway_inventories(space).await.unwrap();
-        if read.is_err()
-            || !seen.iter().any(|inventory| {
-                inventory
-                    .declaration
-                    .statement
-                    .destinations
-                    .iter()
-                    .any(|d| d.name == "scripted connector")
-            })
-        {
-            for row in rtk_testkit::logged()
-                .iter()
-                .rev()
-                .filter(|row| row["level"] == "warn" || row["level"] == "error")
-                .take(20)
-            {
-                eprintln!("{} {} {}", row["step"], row["sentence"], row["outcome"]);
-            }
-            panic!(
-                "connector absent for {} after {read:?}, client {:?}, counts {:?}",
-                author.principal,
-                connection.status().borrow(),
-                seen.iter()
-                    .map(|i| i.declaration.statement.destinations.len())
-                    .collect::<Vec<_>>()
-            );
-        }
-        let proposal = author
-            .endpoint
-            .propose_egress_acknowledgment(space)
-            .await
-            .unwrap();
-        let decision = sdk::confirmed(author, proposal).await;
-        let ack = author
-            .endpoint
-            .approve_with_ceremony(proposal, decision)
-            .await
-            .unwrap();
-        connection.wait_accepted(ack, WAIT).await.unwrap();
+        connection.read_through(space, WAIT).await.unwrap();
+        gateway_use::review((author, connection), space, "scripted connector").await;
     }
     let inventory_reader = state.path().join("inventory-reader");
     broker_directory(&inventory_reader);
