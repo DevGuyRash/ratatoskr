@@ -333,6 +333,16 @@ impl TemplatePolicy {
         )))
     }
 
+    /// Nobody but its members can read a sealed space, so none has a feed (PC-71, §17.5).
+    pub fn check_feed(&self) -> Result<(), PolicyError> {
+        if self.confidentiality == Confidentiality::Sealed && self.forum_feeds {
+            return Err(PolicyError::ProhibitedCombination(
+                "PC-71".parse().map_err(|_| PolicyError::InvalidTemplate)?,
+            ));
+        }
+        Ok(())
+    }
+
     /// Set where the space stands on the two axes of §6.2, with everything that follows from it, so
     /// that a policy shown before creation says what the space will do: the broker searches and
     /// moderates what it can read, and it feeds and ranks a transparent space that is Listed

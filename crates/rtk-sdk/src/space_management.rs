@@ -166,6 +166,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
             .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     }
     crate::transparent::check_agreement(policy, group)?;
+    policy.policy.check_feed()?;
     // The policy says what newcomers and later members see, and the group does it (§7.3).
     if policy.kind == SpaceKind::Group
         && policy.policy.history_none != matches!(group.history, rtk_mls::HistoryPolicy::None)
@@ -356,6 +357,10 @@ fn plan_named(
     options: CreationOptions,
 ) -> Result<space::ProposedSpace> {
     let explicit = options.policy.is_some();
+    if let Some(asked) = &options.policy {
+        // The axes would quietly take the feed out again.
+        asked.check_feed()?;
+    }
     let mut policy = options.policy.unwrap_or_else(|| template.policy.clone());
     policy.set_axes(options.confidentiality, options.discoverability);
     if !explicit && options.discoverability == rtk_types::Discoverability::Listed {
@@ -728,6 +733,7 @@ impl Endpoint {
                 next.labels = labels;
             }
             if let Some(policy) = options.policy {
+                policy.check_feed()?;
                 next.policy = policy;
             }
             next.policy.set_axes(
