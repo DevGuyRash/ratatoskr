@@ -577,6 +577,8 @@ pub struct Start {
     /// Who moderates transparent spaces for the operator.
     pub moderators: Vec<PrincipalId>,
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
+    /// Peers that took over a space from another one, each with that one's key.
+    pub stand_ins: Vec<(rtk_crypto::VerifyingKey, rtk_crypto::VerifyingKey)>,
 }
 
 impl Default for Start {
@@ -607,6 +609,7 @@ impl Default for Start {
             inclusion: None,
             moderators: Vec::new(),
             suppressed_cards: Vec::new(),
+            stand_ins: Vec::new(),
         }
     }
 }
@@ -1029,6 +1032,7 @@ impl Env {
         .limits(options.limits)
         .rates(options.rates)
         .suppressed_cards(options.suppressed_cards)
+        .stand_ins(options.stand_ins)
         .moderators(options.moderators)
         .trust(
             options

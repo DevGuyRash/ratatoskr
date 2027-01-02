@@ -11,6 +11,8 @@ mod common;
 mod gifts;
 #[path = "../../rtk-sdk/tests/common/join_runtime.rs"]
 mod join_runtime;
+#[path = "federated_space/moved.rs"]
+mod moved;
 #[path = "federated_space/removals.rs"]
 mod removals;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
