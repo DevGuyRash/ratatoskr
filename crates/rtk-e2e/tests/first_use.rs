@@ -55,6 +55,7 @@ impl Installation {
             .env_clear()
             .envs(rtkd_core::process::child_environment())
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
+            .env("RTK_LOG_DIRECTORY", self.work.path().join("diagnostics"))
             // The workspace check looks upwards from here: no identity of the checkout applies.
             .current_dir(work)
             .args(["--json", "--timeout-seconds", &seconds, "--state-dir"])
@@ -297,6 +298,27 @@ impl Drop for Installation {
     fn drop(&mut self) {
         // Asked to stop, `rtk daemon run` also ends the daemon it started.
         self.stop_daemon();
+        if std::thread::panicking() {
+            use rtk_crypto::log;
+            let filter = log::Filter {
+                level: Some("warn"),
+                ..Default::default()
+            };
+            if let Ok(rows) = log::read(log::PRIVATE, &self.work.path().join("diagnostics"), filter)
+            {
+                let mut seen = std::collections::BTreeSet::new();
+                for row in rows.iter().rev() {
+                    let key = (
+                        row["file"].as_str(),
+                        row["line"].as_u64(),
+                        row["outcome"].as_str(),
+                    );
+                    if seen.insert(key) {
+                        eprintln!("{}", log::human(row));
+                    }
+                }
+            }
+        }
     }
 }
 
