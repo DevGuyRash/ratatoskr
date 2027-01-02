@@ -111,7 +111,7 @@ impl Api {
         let mut client = LocalClient::new(&socket, nix::unistd::geteuid().as_raw());
         client.set_token(token.authorization_header());
         Self {
-            owner,
+            owner: owner.authorization_header(),
             client,
             context,
             tokens,
