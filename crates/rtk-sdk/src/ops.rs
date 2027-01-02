@@ -1214,6 +1214,20 @@ pub(crate) fn apply_sequenced(
             crate::reporting::OFFER_CONTROL if !history_only => {
                 crate::reporting::receive_offer(ctx, record.space, sender, bytes)?;
             }
+            crate::succession::late::CONTROL if !history_only => {
+                let by = (sender, header.statement.sender_device);
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
+                if let Err(error) =
+                    crate::succession::late::receive(ctx, record, message, by, at, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::space_archive::REQUEST_CONTROL if !own && !history_only => {
                 crate::space_archive::receive_request(
                     ctx,

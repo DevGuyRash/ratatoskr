@@ -352,6 +352,7 @@ pub(crate) fn apply(
         crate::join_link::close_fallen(ctx, space, annotation.statement.delivered_at)?;
         crate::permission::follow(ctx, space)?;
     }
+    crate::succession::proof::keep(ctx, name, annotation, header, body)?;
     let before = crate::newcomer::state_size(ctx, space)?;
     let place = (seq, author.device);
     let gave = match says(&body.payload) {

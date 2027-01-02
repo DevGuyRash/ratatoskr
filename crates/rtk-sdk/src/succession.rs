@@ -3,10 +3,11 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
-mod late;
+pub(crate) mod late;
 mod lost;
 pub(crate) mod past;
-pub use late::{LateList, LateStep};
+pub(crate) mod proof;
+pub use late::{LateChange, LateList, LateStep, WaitingChanges};
 pub use lost::Losses;
 pub(crate) use lost::{changes, unheard};
 pub(crate) mod retirement;

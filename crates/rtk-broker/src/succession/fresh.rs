@@ -92,6 +92,10 @@ pub struct LaterChanges {
     pub inspection: [u8; 32],
     #[serde(with = "serde_bytes")]
     pub changes: Vec<u8>,
+    /// The sequenced messages that made some of them, opened, as in a report to a moderator. Only
+    /// somebody who comes after the agreement brings them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<serde_bytes::ByteBuf>,
 }
 
 impl Statement for LaterChanges {

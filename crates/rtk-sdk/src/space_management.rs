@@ -1579,6 +1579,12 @@ fn floor_compared(tx: &crate::store::Tx<'_>, space: SpaceId, claim: Option<Seq>)
     Ok(())
 }
 
+/// The rules that the body of a change names, for somebody who reads it outside the space.
+pub(crate) fn named_rules(body: &[u8]) -> Result<(SpacePolicy, GroupPolicy)> {
+    let change: Change = rtk_codec::from_slice(body)?;
+    Ok((change.policy, change.group))
+}
+
 pub(crate) fn apply(
     ctx: &mut Ctx<'_>,
     space: SpaceId,

@@ -991,7 +991,7 @@ pub(crate) fn held_capability(
 
 impl RoleMutation {
     /// The right a role write needs: `role:create` to create a role, `role:edit` otherwise.
-    fn right(self) -> &'static str {
+    pub(crate) fn right(self) -> &'static str {
         match self {
             RoleMutation::Create => "role:create",
             RoleMutation::Edit | RoleMutation::ReplaceAuthority => "role:edit",

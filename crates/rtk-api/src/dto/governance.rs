@@ -1089,6 +1089,10 @@ pub struct ApprovalAskView {
     /// A local controller question. Resolve by directed reply, never by signing an approval.
     #[serde(default)]
     pub reply_review: bool,
+    /// Restrictions from before a move that somebody brought late. Decide with the `take-missed`
+    /// step of `space.recover`, never by signing an approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later_changes: bool,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]

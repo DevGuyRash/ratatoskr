@@ -227,7 +227,8 @@ async fn take_report(
 }
 
 /// Two of three administrators don't wait for the third, who is away and alone knows of a stop.
-/// It counts in the new conversation once somebody there has read and accepted it (PRD §18.4).
+/// The stop proves itself and counts in the new conversation at once. A removal proves nothing to
+/// somebody outside its epoch: it waits where an administrator sees it (PRD §18.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_that_only_an_absent_member_knew_still_counts_afterwards() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
@@ -297,6 +298,18 @@ async fn a_stop_that_only_an_absent_member_knew_still_counts_afterwards() {
     };
     done(&c, &["andon", "--args", &stop.to_string()]).await;
     until("the stop is in force", async || stopped(&c, &listed).await).await;
+    let removed = bob.principal.to_string();
+    done(&c, &["space", "remove", name, &removed]).await;
+    let belongs = async |person: &Daemon, space: &str| {
+        let query = json!({"space": space, "principal": bob.principal}).to_string();
+        person
+            .cli(&["authority", "get", "--args", &query], None)
+            .await
+            .1["reply"]["result"]["rights"]
+            .as_array()
+            .is_some_and(|rights| !rights.is_empty())
+    };
+    until("the removal is in force", async || !belongs(&c, name).await).await;
     drop(c.process.take());
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
@@ -323,34 +336,73 @@ async fn a_stop_that_only_an_absent_member_knew_still_counts_afterwards() {
 
     c.restart().await;
     let missed = recovery_step(&c, json!({"step": "missed", "offer": offer["offer"]})).await;
-    let mut take = json!({"step": "take-missed", "space": next, "changes": handed(&missed)});
-    // Only one signature stands behind it, so reading it changes nothing.
+    let take = json!({"step": "take-missed", "space": next, "changes": handed(&missed)});
+    let claim = format!("a stop of {}'s work", bob.principal);
+    // The stop's own signed message is enough, without anybody's decision.
     let shown = recovery_step(&a, take.clone()).await;
     let text = shown["result"]["changes"].to_string();
-    let claim = format!("a stop of {}'s work", bob.principal);
     assert!(
-        text.contains(&claim) && text.contains(&absent.to_string()),
+        text.contains("Its own signed message proves it") && text.contains(&absent.to_string()),
         "{shown}"
     );
-    assert!(text.contains("once you accept it"), "{shown}");
-    assert!(!stopped(&a, &there).await, "{shown}");
-    take["accept"] = json!(true);
-    let made = recovery_step(&a, take.clone()).await;
-    let text = made["result"]["changes"].to_string();
-    assert!(text.contains(&format!("Made here: {claim}")), "{made}");
+    assert!(text.contains(&format!("Made here: {claim}")), "{shown}");
     for person in [&a, &b] {
         until("the stop counts for everybody", async || {
             stopped(person, &there).await
         })
         .await;
     }
-    // A second time there is nothing left to do.
+    // The removal is only the absent person's word. Everybody sees that it waits, and nothing
+    // happens until somebody decides.
+    for person in [&a, &b] {
+        until("the removal waits for a decision", async || {
+            let view = done(person, &["space", "recovery", &next]).await;
+            let waits = view["later_changes"].to_string();
+            let listed = person.cli(&["approval", "list"], None).await.1;
+            let listed = listed["reply"]["result"]["items"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["later_changes"] == true));
+            waits.contains(&removed) && waits.contains(&absent.to_string()) && listed
+        })
+        .await;
+    }
+    assert!(belongs(&a, &next).await, "{shown}");
+    // Somebody who takes the stop back is not overruled by the same list.
+    let mut lift = stop.clone();
+    lift["space"] = json!(next);
+    lift["raised"] = json!(false);
+    done(&a, &["andon", "--args", &lift.to_string()]).await;
+    until("the stop has ended", async || !stopped(&a, &there).await).await;
     let again = recovery_step(&a, take).await;
-    assert_eq!(again["status"], "completed", "{again}");
     assert!(
         !again["result"]["changes"].to_string().contains("Made here"),
         "{again}"
     );
+    assert!(!stopped(&a, &there).await, "{again}");
+
+    let list = done(&a, &["approval", "list"]).await;
+    let position = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["later_changes"] == true)
+        .unwrap()["message"]["seq"]
+        .clone();
+    let decide =
+        json!({"step": "take-missed", "space": next, "position": position, "accept": true});
+    let made = recovery_step(&a, decide.clone()).await;
+    let text = made["result"]["changes"].to_string();
+    assert!(
+        text.contains("Accepted") && text.contains("Made here"),
+        "{made}"
+    );
+    until("the removal counts", async || !belongs(&a, &next).await).await;
+    let view = done(&a, &["space", "recovery", &next]).await;
+    assert!(view["later_changes"].is_null(), "{view}");
+    let (_, twice) = a
+        .cli(&["space", "recover", "--args", &decide.to_string()], None)
+        .await;
+    assert_ne!(twice["reply"]["status"], "completed", "{twice}");
 }
 
 async fn goes_on(journal: bool) {

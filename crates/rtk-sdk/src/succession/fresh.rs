@@ -475,6 +475,34 @@ fn checked(
     Ok(plan)
 }
 
+/// Also long after the offer, and for somebody whom nobody waited for.
+fn account(
+    ctx: &mut Ctx<'_>,
+    offer: &Signed<Offer>,
+    proven: bool,
+) -> Result<Option<Signed<LaterChanges>>> {
+    let source = offer.statement.proposal.space;
+    let Some(lost) = &offer.statement.lost else {
+        return Ok(None);
+    };
+    let here = local(ctx, offer, None)?;
+    let record = space::load(ctx.tx, source)?;
+    let described = lost.rules_at.min(record.cursor);
+    let changes = past::later(ctx, source, record.joined_at, described)?;
+    let proofs = if proven {
+        super::proof::of(ctx.tx, source, &changes)?
+    } else {
+        Vec::new()
+    };
+    let account = LaterChanges {
+        device: here.history.device,
+        inspection: here.history.inspection,
+        changes: rtk_codec::to_vec(&changes)?,
+        proofs,
+    };
+    Ok(Some(Signed::sign(account, ctx.inner.keys().signing())?))
+}
+
 impl Endpoint {
     /// What this device knows of rule changes, for the comparison after a loss. Every member can
     /// give one, also somebody who has no vote. `None` where the stores survived.
@@ -482,28 +510,15 @@ impl Endpoint {
         &self,
         offer: Signed<Offer>,
     ) -> Result<Option<Signed<LaterChanges>>> {
-        self.run(move |ctx| {
-            let source = offer.statement.proposal.space;
-            let Some(lost) = &offer.statement.lost else {
-                return Ok(None);
-            };
-            // Also long after the offer, and for somebody whom nobody waited for.
-            let here = local(ctx, &offer, None)?;
-            let record = space::load(ctx.tx, source)?;
-            let changes = past::later(
-                ctx,
-                source,
-                record.joined_at,
-                lost.rules_at.min(record.cursor),
-            )?;
-            let account = LaterChanges {
-                device: here.history.device,
-                inspection: here.history.inspection,
-                changes: rtk_codec::to_vec(&changes)?,
-            };
-            Ok(Some(Signed::sign(account, ctx.inner.keys().signing())?))
-        })
-        .await
+        self.run(move |ctx| account(ctx, &offer, false)).await
+    }
+
+    /// The same for somebody whom nobody waited for, with the messages that prove a change.
+    pub async fn missed_changes(
+        &self,
+        offer: Signed<Offer>,
+    ) -> Result<Option<Signed<LaterChanges>>> {
+        self.run(move |ctx| account(ctx, &offer, true)).await
     }
 
     pub async fn succession_history(&self, offer: Signed<Offer>) -> Result<Signed<History>> {

@@ -26,6 +26,9 @@ pub struct SpaceRecoveryView {
     /// Files of earlier messages that the new server of the space could not take over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_files: Option<LostFilesView>,
+    /// Restrictions that somebody brought after the move and that wait for an administrator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later_changes: Vec<String>,
 }
 
 /// Counts only. The server does not know which messages these files belong to.
@@ -189,14 +192,22 @@ pub enum SpaceRecoverRequest {
     /// Say which later rule changes this device knows of. It also works after the others went on
     /// without their old server's stores, for somebody they did not wait for.
     Missed { offer: String },
-    /// Read such a list for the new space. Only its sender vouches for it. With `accept`, what
-    /// takes something away counts there too.
+    /// Hand such a list to the members of the new space, or decide on one that waits there. What its
+    /// own signed message proves counts at once. The rest is its sender's word and changes nothing
+    /// until an administrator accepts it.
     TakeMissed {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
-        changes: String,
+        /// The text from `missed`.
         #[serde(default)]
-        accept: bool,
+        changes: Option<String>,
+        /// Instead of the text, where the list stands in the new space.
+        #[serde(default)]
+        #[schemars(with = "Option<Via<Seq>>")]
+        position: Option<Seq>,
+        /// True to accept what waits, false to decline it. Without it nothing is decided.
+        #[serde(default)]
+        accept: Option<bool>,
     },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },

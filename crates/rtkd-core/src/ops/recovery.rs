@@ -148,6 +148,7 @@ async fn status(
         space,
         prepared,
         lost_files,
+        later_changes: waiting_changes(endpoint, space).await?,
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
             let behind = fork.kind == "missing-control";
             let details = match &fork.response {
@@ -403,7 +404,7 @@ async fn recover(
             )?;
             let space = offer.statement.proposal.space;
             let account = endpoint
-                .later_changes(offer)
+                .missed_changes(offer)
                 .await
                 .map_err(fresh_error)?
                 .ok_or_else(|| {
@@ -426,10 +427,21 @@ async fn recover(
         SpaceRecoverRequest::TakeMissed {
             space,
             changes,
+            position,
             accept,
         } => {
-            let account = parse(&changes, "Give the text from the missed step.")?;
-            let changes = take_missed(runtime, space, account, accept).await?;
+            let list = match (changes, position) {
+                (Some(text), None) => {
+                    Missed::Brought(parse(&text, "Give the text from the missed step.")?)
+                }
+                (None, Some(position)) => Missed::Waiting(position),
+                _ => {
+                    return Err(Error::malformed(
+                        "Give either the text from the missed step or the position of a list that waits.",
+                    ));
+                }
+            };
+            let changes = take_missed(runtime, space, list, accept).await?;
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
@@ -1304,71 +1316,191 @@ fn voters(statement: &rtk_delivery::SuccessionStatement) -> Vec<rtk_types::Princ
         .collect()
 }
 
-/// Put into `space` what a late list takes away, one ordinary change after another, and say what
-/// became of each.
+/// A list of late changes: one that somebody hands over now, or one that the members have already.
+enum Missed {
+    Brought(rtk_proto::Signed<rtk_broker::succession::fresh::LaterChanges>),
+    Waiting(rtk_types::Seq),
+}
+
+/// How a person decides on a list that waits at `position`.
+fn decide_with(space: rtk_types::SpaceId, position: rtk_types::Seq) -> String {
+    format!(
+        "An administrator accepts it with `rtk space recover --args '{{\"step\":\"take-missed\",\"space\":\"{space}\",\"position\":{},\"accept\":true}}'`, or declines it with \"accept\":false.",
+        position.0
+    )
+}
+
+fn waiting_text(list: &rtk_sdk::WaitingChanges) -> String {
+    format!(
+        "After the move {} brought restrictions that nobody here had seen: {}. Nothing but that person's device says so.",
+        list.by,
+        list.changes.join("; ")
+    )
+}
+
+/// What waits in `space`, as `rtk space recovery` shows it to every member.
+async fn waiting_changes(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<Vec<String>> {
+    let lists = endpoint.waiting_changes(space).await.map_err(domain)?;
+    Ok(lists
+        .iter()
+        .map(|list| {
+            let how = decide_with(space, list.message.seq);
+            format!("{} {how}", waiting_text(list))
+        })
+        .collect())
+}
+
+/// The same among the decisions that wait for this person.
+pub(super) async fn waiting(
+    endpoint: &rtk_sdk::Endpoint,
+    space: rtk_types::SpaceId,
+) -> Result<Vec<rtk_api::dto::ApprovalAskView>> {
+    let lists = endpoint.waiting_changes(space).await.map_err(domain)?;
+    Ok(lists
+        .iter()
+        .filter(|list| list.may_decide)
+        .map(|list| rtk_api::dto::ApprovalAskView {
+            reply_review: false,
+            later_changes: true,
+            message: list.message,
+            requester: list.by,
+            operation: "space:late-changes".into(),
+            rendered: format!(
+                "{} {}",
+                waiting_text(list),
+                decide_with(space, list.message.seq)
+            ),
+        })
+        .collect())
+}
+
+/// Hand a list to the members of `space` or take the one that waits there, decide if this person
+/// does, and make what counts.
 async fn take_missed(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
-    account: rtk_proto::Signed<rtk_broker::succession::fresh::LaterChanges>,
-    accept: bool,
+    list: Missed,
+    accept: Option<bool>,
 ) -> Result<Vec<String>> {
     let endpoint = runtime.endpoint();
-    let known = endpoint
-        .learn_late(space, account, accept)
-        .await
-        .map_err(fresh_error)?;
-    let mut said: Vec<_> = known
-        .iter()
-        .map(|change| {
-            let fate = if change.applied && accept {
-                "takes something away and counts here"
-            } else if change.applied {
-                "takes something away. It counts here once you accept it"
-            } else {
-                "does not come along. An administrator can make it again"
-            };
-            let from: Vec<_> = change.known_to.iter().map(ToString::to_string).collect();
-            format!(
-                "Position {}, {}, says {}: {fate}.",
-                change.position.0,
-                change.text,
-                from.join(", ")
-            )
-        })
-        .collect();
-    if !accept {
-        return Ok(said);
-    }
     let client = runtime.sequencer_for(space).await?;
+    let mut said = Vec::new();
+    let position = match list {
+        Missed::Waiting(position) => Some(position),
+        Missed::Brought(account) => {
+            let (known, queued) = endpoint
+                .bring_late(space, account)
+                .await
+                .map_err(fresh_error)?;
+            for late in known {
+                let change = late.change;
+                let fate = if late.proven.is_some() {
+                    "takes something away. Its own signed message proves it, so it counts here"
+                } else if change.applied {
+                    "takes something away. It counts here once an administrator accepts it"
+                } else {
+                    "does not come along. An administrator can make it again"
+                };
+                let from: Vec<_> = change.known_to.iter().map(ToString::to_string).collect();
+                said.push(format!(
+                    "Position {}, {}, says {}: {fate}.",
+                    change.position.0,
+                    change.text,
+                    from.join(", ")
+                ));
+            }
+            match queued {
+                Some(id) => Some(accepted(runtime, &client, space, id).await?),
+                None => None,
+            }
+        }
+    };
+    let waits = endpoint.waiting_changes(space).await.map_err(domain)?;
+    if let (Some(accept), Some(list)) = (
+        accept,
+        waits.iter().find(|list| Some(list.message.seq) == position),
+    ) {
+        let id = endpoint
+            .decide_late(space, list.message.seq, accept)
+            .await
+            .map_err(domain)?;
+        accepted(runtime, &client, space, id).await?;
+        let word = if accept { "Accepted" } else { "Declined" };
+        said.push(format!("{word}: {}.", list.changes.join("; ")));
+    } else if accept.is_some() && said.is_empty() {
+        return Err(Error::refused(
+            Outcome::NotFound,
+            "No list waits at this position. `rtk space recovery` shows what waits.",
+        ));
+    } else {
+        said.extend(waiting_changes(endpoint, space).await?);
+    }
+    said.extend(make_late(runtime, space).await?);
+    Ok(said)
+}
+
+/// Wait until the queued message `id` is accepted and applied here.
+async fn accepted(
+    runtime: &EndpointRuntime,
+    client: &rtk_sdk::BrokerClient,
+    space: rtk_types::SpaceId,
+    id: rtk_sdk::OutboxId,
+) -> Result<rtk_types::Seq> {
+    client.flush();
+    let seq = client.wait_accepted(id, LATE_WAIT).await.map_err(domain)?;
+    applied(runtime, space, seq).await?;
+    Ok(seq)
+}
+
+const LATE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn applied(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    seq: rtk_types::Seq,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let reached = async {
+        while endpoint.space_info(space).await.map_err(domain)?.cursor < seq {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(LATE_WAIT, reached).await.map_err(|_| {
+        Error::refused(
+            Outcome::OutcomeUnknown { reason: None },
+            "The change was accepted, but this device has not received it yet. Repeat this step once it is connected.",
+        )
+    })?
+}
+
+/// Make what counts in `space` and this device may make, one ordinary change after another.
+async fn make_late(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result<Vec<String>> {
+    let endpoint = runtime.endpoint();
+    let client = runtime.sequencer_for(space).await?;
+    let mut said = Vec::new();
     let mut before = Vec::new();
     loop {
         let list = endpoint.take_late(space).await.map_err(domain)?;
         let Some((text, step)) = list.queued else {
-            said.extend(list.refused.into_iter().map(|text| {
-                format!("Not made yet: {text}. Somebody with the right to do it has to run this step too.")
-            }));
+            said.extend(
+                list.refused
+                    .into_iter()
+                    .map(|text| format!("Left to somebody with the right to do it: {text}.")),
+            );
             return Ok(said);
         };
         client.flush();
-        let wait = std::time::Duration::from_secs(30);
         let seq = match step {
             rtk_sdk::LateStep::Commit(id) => endpoint.commit_native_change(&client, id).await,
-            rtk_sdk::LateStep::Message(id) => client.wait_accepted(id, wait).await,
+            rtk_sdk::LateStep::Message(id) => client.wait_accepted(id, LATE_WAIT).await,
         }
         .map_err(domain)?;
         // The next comparison needs this change in the rules held here.
-        let applied = async {
-            while endpoint.space_info(space).await.map_err(domain)?.cursor < seq {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            Ok::<_, Error>(())
-        };
-        tokio::time::timeout(wait, applied).await.map_err(|_| {
-            Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "The change was accepted, but this device has not received it yet. Repeat this step once it is connected.",
-            )
-        })??;
+        applied(runtime, space, seq).await?;
         // An accepted change that left everything as it was would be asked for without end.
         if before.iter().filter(|made| **made == text).count() >= 16 {
             return Err(Error::refused(
@@ -1378,6 +1510,23 @@ async fn take_missed(
         }
         said.push(format!("Made here: {text}."));
         before.push(text);
+    }
+}
+
+/// Make in the background what counts and nobody made yet, as long as the daemon runs.
+pub(super) async fn late_duties(context: std::sync::Arc<super::DispatchContext>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let Ok(runtime) = context.endpoint() else {
+            continue;
+        };
+        for space in runtime.endpoint().late_due().await.unwrap_or_default() {
+            if let Err(error) = make_late(&runtime, space).await {
+                tracing::debug!(outcome = %error.outcome(), "late restrictions deferred");
+            }
+        }
     }
 }
 

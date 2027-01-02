@@ -392,9 +392,15 @@ impl DispatchContext {
                 Some((client, Some(kt)))
             }
         });
-        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-            crate::link_duties::run(duties.clone()),
-        ));
+        let links = tokio_util::task::AbortOnDropHandle::new(tokio::spawn({
+            let duties = duties.clone();
+            async move {
+                tokio::join!(
+                    crate::link_duties::run(duties.clone()),
+                    recovery::late_duties(duties)
+                );
+            }
+        }));
         let reconciler =
             tokio_util::task::AbortOnDropHandle::new(tokio::spawn(crate::reconciler::run(duties)));
         drivers.insert(

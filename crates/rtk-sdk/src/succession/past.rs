@@ -33,7 +33,7 @@ const PUBLISHING: &str = "server-rules-publishing";
 /// The positions whose rules were discarded to make room.
 const FORGOTTEN: &str = "space-rules-forgotten";
 /// Changes kept for one space. Without the earlier ones an agreement on so old a position fails.
-const KEPT: usize = 256;
+pub(super) const KEPT: usize = 256;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Rules {

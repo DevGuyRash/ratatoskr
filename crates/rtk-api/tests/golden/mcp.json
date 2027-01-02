@@ -37078,14 +37078,35 @@
             },
             {
               "additionalProperties": false,
-              "description": "Read such a list for the new space. Only its sender vouches for it. With `accept`, what\ntakes something away counts there too.",
+              "description": "Hand such a list to the members of the new space, or decide on one that waits there. What its\nown signed message proves counts at once. The rest is its sender's word and changes nothing\nuntil an administrator accepts it.",
               "properties": {
                 "accept": {
-                  "default": false,
-                  "type": "boolean"
+                  "default": null,
+                  "description": "True to accept what waits, false to decline it. Without it nothing is decided.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
                 },
                 "changes": {
-                  "type": "string"
+                  "default": null,
+                  "description": "The text from `missed`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "position": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Seq"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Instead of the text, where the list stands in the new space."
                 },
                 "space": {
                   "$ref": "#/$defs/SpaceId"
@@ -37097,8 +37118,7 @@
               },
               "required": [
                 "step",
-                "space",
-                "changes"
+                "space"
               ],
               "type": "object"
             },
@@ -37747,14 +37767,35 @@
         },
         {
           "additionalProperties": false,
-          "description": "Read such a list for the new space. Only its sender vouches for it. With `accept`, what\ntakes something away counts there too.",
+          "description": "Hand such a list to the members of the new space, or decide on one that waits there. What its\nown signed message proves counts at once. The rest is its sender's word and changes nothing\nuntil an administrator accepts it.",
           "properties": {
             "accept": {
-              "default": false,
-              "type": "boolean"
+              "default": null,
+              "description": "True to accept what waits, false to decline it. Without it nothing is decided.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "changes": {
-              "type": "string"
+              "default": null,
+              "description": "The text from `missed`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "position": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Instead of the text, where the list stands in the new space."
             },
             "space": {
               "$ref": "#/$defs/SpaceId"
@@ -37766,8 +37807,7 @@
           },
           "required": [
             "step",
-            "space",
-            "changes"
+            "space"
           ],
           "type": "object"
         },

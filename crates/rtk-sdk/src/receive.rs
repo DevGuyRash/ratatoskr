@@ -2178,6 +2178,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
     dated(ctx.tx, &sequenced)?;
     crate::label_state::advance(ctx, statement.space)?;
     crate::newcomer::after_item(ctx, statement.space)?;
+    crate::succession::late::settle(ctx, statement.space)?;
     crate::acknowledgment::settle(ctx, statement.space)?;
     crate::request_close::settle(ctx, statement.space)?;
     crate::derivation::finish_item(ctx, message)?;
