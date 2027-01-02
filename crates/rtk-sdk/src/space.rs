@@ -3486,6 +3486,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     store(ctx.tx, &record)?;
     // The first position at issue may precede the first membership
     // change. Keep epoch zero by the same rule as every later epoch.
+    crate::chain::remember(ctx.tx, space, std::slice::from_ref(&cert), Seq(0))?;
     crate::verification::epoch_started(ctx, space, 0, std::slice::from_ref(&cert))?;
     crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;

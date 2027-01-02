@@ -3337,6 +3337,7 @@ async fn handle_frame(
             endpoint
                 .run(move |ctx| crate::rejoin::published(ctx.tx, space, epoch))
                 .await?;
+            inflight.rejoin_tried.remove(&(space, epoch));
         } else {
             rtk_env::log::note!(
                 Warn,

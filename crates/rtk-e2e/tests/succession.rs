@@ -116,7 +116,7 @@ impl Seat {
         member
             .endpoint
             .verify_client_release(
-                sdk::release::trust(),
+                sdk::release::reviewed(3),
                 sdk::release::update(3, pki.now(), &[1, 2]),
                 0,
             )
@@ -2190,7 +2190,7 @@ async fn linked_members(
         member
             .endpoint
             .verify_client_release(
-                sdk::release::trust(),
+                sdk::release::reviewed(3),
                 sdk::release::update(3, pki.now(), &[1, 2]),
                 0,
             )
@@ -3624,19 +3624,18 @@ fn a_vote_without_the_old_stores_is_withdrawn_and_outlives_a_new_key() {
 }
 
 /// The candidate's operator replaces its key. Returns the former one and every signed change.
-async fn rekeyed(
+fn rekeyed(
+    world: &World<SqlitePrimaryStore, SqliteJournalStore>,
     config: &rtk_broker::BrokerConfig,
 ) -> (rtk_crypto::VerifyingKey, rtk_broker::KeyLine) {
-    let dir = &config.state.dir;
-    std::fs::create_dir_all(dir).unwrap();
-    let place = dir.canonicalize().unwrap();
-    rtk_broker::place::claim(dir, &place).unwrap();
-    let held = rtk_broker::place::hold(dir).unwrap().unwrap();
-    let change = rtk_broker::change_keys(config, None, &held, |_| Ok(()))
-        .await
+    let dir = config.signing_directory();
+    let keys = || BrokerKeys::load_or_create(&dir, "rtk.broker.kt").unwrap();
+    let old = keys().verifying_key();
+    let cut = rtk_broker::cut::Cut::new(old, Vec::new());
+    keys()
+        .rotate(&dir, None, None, &cut, world.pki.clock.now())
         .unwrap();
-    let keys = BrokerKeys::load_or_create(&config.signing_directory(), "rtk.broker.kt").unwrap();
-    (change.verify().unwrap().previous, keys.line())
+    (old, keys().line())
 }
 
 async fn lost_vote_and_new_keys() {
@@ -3681,7 +3680,7 @@ async fn lost_vote_and_new_keys() {
     appoints(&a, &draft, &agreements).await;
 
     // The server has another key by the time the vote is withdrawn.
-    let (old, line) = rekeyed(&config).await;
+    let (old, line) = rekeyed(&world, &config);
     let current = line.last().unwrap();
     assert_ne!(current, old);
     let request = owner.retire_vote(space).await.unwrap();
@@ -3711,7 +3710,7 @@ async fn lost_vote_and_new_keys() {
         .assemble_fresh(certificate.clone(), agreements.clone())
         .await
         .unwrap();
-    let (_, line) = rekeyed(&config).await;
+    let (_, line) = rekeyed(&world, &config);
     let shown = Assembly {
         certificate,
         agreements,
@@ -3782,7 +3781,7 @@ async fn late_entry(removed: bool) {
         reason: "answer for the group too".into(),
         stop: Default::default(),
     };
-    let role = deputies(0, &["space:admin", "invite"]);
+    let role = deputies(0, &["space:admin", "invite", "andon"]);
     let id = owner
         .write_role(space, role, rtk_sdk::RoleMutation::Create)
         .await
@@ -3810,7 +3809,7 @@ async fn late_entry(removed: bool) {
         .await
         .unwrap();
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    c.sees(space, seq, &[]).await;
+    c.sees(space, seq, &["what all have"]).await;
     let before = third.space_info(space).await.unwrap();
     let short = rtk_types::RetentionClass::new(
         rtk_types::DurationMs::from_millis(0),
@@ -3828,14 +3827,14 @@ async fn late_entry(removed: bool) {
         .await
         .unwrap();
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    c.sees(space, seq, &[]).await;
+    c.sees(space, seq, &["what all have"]).await;
     if removed {
         let id = third
             .remove_member_device(space, b.member.principal, b.member.device)
             .await
             .unwrap();
         let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-        c.sees(space, seq, &[]).await;
+        c.sees(space, seq, &["what all have"]).await;
     }
     c.client.stop().await.unwrap();
     broker.shutdown().await;
@@ -3856,7 +3855,8 @@ async fn late_entry(removed: bool) {
         reports: Vec::new(),
         later: Vec::new(),
         offer: offer.clone(),
-        members: None,
+        // Nobody waits for the third person.
+        members: Some([a.member.principal, b.member.principal].into()),
     };
     for seat in [&a, &b] {
         let endpoint = &seat.member.endpoint;

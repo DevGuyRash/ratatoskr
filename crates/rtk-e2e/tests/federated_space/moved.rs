@@ -213,7 +213,7 @@ async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
         .member
         .endpoint
         .verify_client_release(
-            sdk::release::trust(),
+            sdk::release::reviewed(3),
             sdk::release::update(3, world.a_pki.now(), &[1, 2]),
             0,
         )

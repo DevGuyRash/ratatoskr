@@ -682,6 +682,12 @@ async fn a_recovery_role_of_changed_controllers_counts_by_the_authoritys_word() 
     let native = [&one, &two];
     let enrolled = set(&native, &[]);
     let root = OrgRoot::new(pki.org, pki.root.verifying_key());
+    let mut credential = member.facts.credential.statement.clone();
+    credential.controller_set = Some(enrolled.clone());
+    let devices = devices
+        .with_enrolled_controllers(&credential)
+        .unwrap()
+        .with_history_root(&root);
     let change = |base_version, added: &SigningKey, at: Timestamp, signers: &[&SigningKey]| {
         SignedControllerStatement::sign_ed25519(
             ControllerStatement {
