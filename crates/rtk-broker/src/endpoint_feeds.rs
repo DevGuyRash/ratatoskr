@@ -344,6 +344,7 @@ where
                 device: caller.device,
                 at,
                 key_changes: crate::KeyNews::of(shared)?,
+                probationary: Some(shared.probationary(caller.org, caller.principal).await?),
             },
             shared.keys.signing(),
         )?)

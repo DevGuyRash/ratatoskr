@@ -541,6 +541,18 @@ impl Sessions {
                 retry_after: DurationMs::from_millis(shared.rates.sessions.per_ms),
             });
         }
+        if !shared.appointed.is_empty()
+            && let Some(home) = &prove.home
+            && let Ok(home) = decode(home)
+        {
+            crate::succession::switch::hear_probation(
+                shared,
+                &home,
+                &certificate,
+                credential.org,
+                now,
+            );
+        }
         let probationary = shared
             .probationary(credential.org, credential.principal_id)
             .await?;

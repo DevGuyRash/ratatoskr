@@ -86,6 +86,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
                     certificate: identity.certificate,
                     credential: identity.credential,
                     authority: None,
+                    home: None,
                 },
             )
             .unwrap(),

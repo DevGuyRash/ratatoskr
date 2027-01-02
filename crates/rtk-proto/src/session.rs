@@ -159,6 +159,10 @@ pub struct SessionProve {
     /// there is none, as by clients from before it existed.
     #[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")]
     pub authority: Option<Vec<u8>>,
+    /// For a server appointed to a conversation (§18.4): the last [`crate::endpoint_feeds::HomeCheck`]
+    /// that the device's home signed for it, in its canonical encoding.
+    #[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")]
+    pub home: Option<Vec<u8>>,
 }
 
 impl<'de> Deserialize<'de> for SessionProve {
@@ -171,6 +175,8 @@ impl<'de> Deserialize<'de> for SessionProve {
             credential: Signed<PrincipalCredential>,
             #[serde(default)]
             authority: crate::compat::Newer<Option<serde_bytes::ByteBuf>>,
+            #[serde(default)]
+            home: crate::compat::Newer<Option<serde_bytes::ByteBuf>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
         Ok(Self {
@@ -178,6 +184,7 @@ impl<'de> Deserialize<'de> for SessionProve {
             certificate: fields.certificate,
             credential: fields.credential,
             authority: fields.authority.0.map(serde_bytes::ByteBuf::into_vec),
+            home: fields.home.0.map(serde_bytes::ByteBuf::into_vec),
         })
     }
 }
