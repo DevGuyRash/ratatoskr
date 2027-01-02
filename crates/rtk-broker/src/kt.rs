@@ -556,6 +556,8 @@ where
             Ok(missing)
         })
     };
+    // Another node may have entered them.
+    refresh(shared).await?;
     if missing(shared)?.is_empty() {
         return Ok(());
     }

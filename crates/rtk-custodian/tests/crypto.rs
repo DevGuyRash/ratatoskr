@@ -2199,23 +2199,7 @@ async fn a_spend_register_goes_on_after_its_server_changed_its_key() {
     };
     let dir = tempfile::tempdir().unwrap();
     let keys = rtk_broker::BrokerKeys::load_or_create(dir.path(), rtk_broker::KT_KEY_NAME).unwrap();
-    // The server's own signing key, derived from its seed as the server does.
-    let signer = || {
-        let file = std::fs::read(dir.path().join("broker.seed")).unwrap();
-        let seed = file.strip_prefix(b"RTK-BROKER-2").unwrap_or(&file);
-        let mut derived = [0u8; 32];
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &seed[..32],
-            b"ratatoskr.broker.signing",
-            &mut derived,
-        )
-        .unwrap();
-        rtk_crypto::SigningKey::generate(
-            &mut rtk_crypto::SeededRng::from_seed(derived),
-            rtk_crypto::KeyClass::Broker,
-        )
-    };
+    let signer = || rtk_testkit::server_keys::signer(dir.path());
     let sequencer = signer();
     assert_eq!(sequencer.verifying_key(), keys.verifying_key());
     let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());

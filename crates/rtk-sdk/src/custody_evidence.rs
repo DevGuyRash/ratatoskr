@@ -683,12 +683,12 @@ impl crate::BrokerClient {
     /// from one that whoever holds the replaced key makes today (§7.6). The journal knows the
     /// attempt and enters nothing twice.
     pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {
-        let Some(mut proof) = self.endpoint().attempt_proof(request).await? else {
+        let Some(mut proof) = self.endpoint.attempt_proof(request).await? else {
             return Ok(None);
         };
         let (space, committed) = (proof.space, proof.committed()?);
         let replaced = self
-            .endpoint()
+            .endpoint
             .run(move |ctx| {
                 let signer = crate::sequencer::kept_key(ctx, space, &committed)?;
                 Ok(crate::server_keys::newest(ctx.tx, signer)? != signer)

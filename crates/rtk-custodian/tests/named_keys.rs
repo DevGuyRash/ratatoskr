@@ -2436,19 +2436,9 @@ async fn a_partner_server_is_followed_only_through_the_log_its_witnesses_saw() {
 
     let env = Env::new();
     let keys = |dir: &std::path::Path| BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
-    // The log key in a private file, which the library hands to nobody.
     let log_key = |dir: &std::path::Path| {
-        let file = std::fs::read(dir.join("broker.seed")).unwrap();
-        let seed = file.strip_prefix(b"RTK-BROKER-2").unwrap_or(&file);
-        let mut derived = [0; 32];
-        rtk_crypto::hkdf_sha256(
-            b"ratatoskr.broker.keys/1",
-            &seed[..32],
-            b"ratatoskr.broker.kt-log",
-            &mut derived,
-        )
-        .unwrap();
-        TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &derived).unwrap()
+        let seed = rtk_testkit::server_keys::log_seed(dir);
+        TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &seed).unwrap()
     };
     let rotate = |dir: &std::path::Path| {
         let old = keys(dir);

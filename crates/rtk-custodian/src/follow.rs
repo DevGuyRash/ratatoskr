@@ -202,20 +202,32 @@ impl Custodian {
     }
 
     /// The server that `space` had before any move: the one that its secrets were given under, which
-    /// can be a partner's, and this organization's own otherwise.
+    /// can be a partner's, and this organization's own otherwise. The device that handed a secret
+    /// over names that server, and nobody signed the name. So secrets that disagree move nowhere:
+    /// one of them would let another server take the rest along.
     async fn first_server(&self, space: SpaceId) -> Result<VerifyingKey> {
+        let home = self.feed_key()?;
         let named = self
             .read(|state, _| {
-                let mut records = state.handles.values();
-                Ok(records.find_map(|record| record.sequencer.filter(|_| record.space == space)))
+                let records = state.handles.values();
+                let given = records.filter(|record| record.space == space);
+                Ok(given
+                    .filter_map(|record| record.sequencer.or(home))
+                    .collect::<Vec<_>>())
             })
             .await?;
-        match named {
-            Some(key) => Ok(self.newest_key(key)),
-            None => self
-                .feed_key()?
-                .ok_or_else(|| Outcome::PolicyInputStale.into()),
+        let mut named = named.into_iter().map(|key| self.newest_key(key));
+        let first = named.next().or(home).ok_or(Outcome::PolicyInputStale)?;
+        if named.any(|key| key != first) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Custodian,
+                "the secrets of a space name different servers, so none of them follows a move",
+                space
+            );
+            return Err(Outcome::PolicyInputStale.into());
         }
+        Ok(first)
     }
 
     /// Follow `space` through `moves`, the first of them away from the server it began at.

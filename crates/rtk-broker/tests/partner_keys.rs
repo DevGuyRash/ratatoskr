@@ -6,50 +6,17 @@ use common::peers::{FakePeer, PeerCa, Site, wait_peered};
 use common::*;
 use rtk_broker::cut::{Cut, CutItem, Vouched};
 use rtk_broker::{BrokerKeys, KT_KEY_NAME, KeyNews};
-use rtk_crypto::{KeyClass, SeededRng, SigningKey};
 use rtk_kt::{CheckpointNote, NoteRole, TransparencyLog, TransparencySigningKey};
 use rtk_proto::BrokerId;
-
-/// A seed that a server derives from the private `file`, which the library hands to nobody.
-fn derived(file: &std::path::Path, label: &str) -> [u8; 32] {
-    let file = std::fs::read(file).unwrap();
-    // A changed file starts with its mark. The seed follows.
-    let seed: [u8; 32] = match file.strip_prefix(b"RTK-BROKER-2") {
-        Some(rest) => rest[..32].try_into().unwrap(),
-        None => file.try_into().unwrap(),
-    };
-    let mut derived = [0; 32];
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        &seed,
-        format!("ratatoskr.broker.{label}").as_bytes(),
-        &mut derived,
-    )
-    .unwrap();
-    derived
-}
+use rtk_testkit::server_keys::signer;
 
 fn keys(dir: &std::path::Path) -> BrokerKeys {
     BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap()
 }
 
-/// The signing key that the private file in `dir` holds.
-fn signer(dir: &std::path::Path) -> SigningKey {
-    let seed = derived(&dir.join("broker.seed"), "signing");
-    let key = SigningKey::generate(&mut SeededRng::from_seed(seed), KeyClass::Broker);
-    assert_eq!(key.verifying_key(), keys(dir).verifying_key());
-    key
-}
-
 /// The key of the log that the private files in `dir` hold.
 fn log_signer(dir: &std::path::Path) -> TransparencySigningKey {
-    let shared = dir.join("cluster.seed");
-    let file = if shared.exists() {
-        shared
-    } else {
-        dir.join("broker.seed")
-    };
-    let seed = derived(&file, "kt-log");
+    let seed = rtk_testkit::server_keys::log_seed(dir);
     let key = TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &seed).unwrap();
     assert_eq!(key.public_key(), keys(dir).transparency_key());
     key
@@ -315,4 +282,52 @@ async fn a_parent_ordered_under_a_replaced_key_needs_the_proof_that_it_is_older(
     }
     client.close().await;
     broker.stop().await;
+}
+
+/// Witnesses sign the log as a whole, so a server enters each of its changes there when it starts
+/// again (§7.6), once, and shows everybody where it stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_enters_its_own_changes_into_its_log_once() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    Process::spawn(&config, None, false).await.stop().await;
+    let first = keys(&state).verifying_key();
+    let parsed = rtk_broker::BrokerConfig::load(&config).unwrap();
+    for changes in 1..=2 {
+        let held = rtk_broker::place::hold(&state).unwrap().unwrap();
+        rtk_broker::change_keys(&parsed, None, &held, |_| Ok(()))
+            .await
+            .unwrap();
+        drop(held);
+        for _start in 0..2 {
+            let process = Process::spawn(&config, None, false).await;
+            let (addr, ca) = (process.addr, &env.ca);
+            let entered = async {
+                loop {
+                    let path = "/v1/kt/key-changes";
+                    let answer = Https::new(addr, ca)
+                        .request("GET", path, Vec::new(), &[])
+                        .await;
+                    let news = KeyNews::decode(&answer.body).unwrap();
+                    if !news.logged.is_empty() {
+                        return news;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            };
+            let wait = std::time::Duration::from_secs(30);
+            let news = tokio::time::timeout(wait, entered).await.unwrap();
+            let steps = news.line.since(&first).unwrap();
+            assert_eq!((steps.len(), news.logged.len()), (changes, changes));
+            assert_eq!(news.head.head().size, changes as u64, "each is there once");
+            for (step, place) in steps.iter().zip(&news.logged) {
+                let change = step.verify().unwrap().digest().unwrap();
+                place.verify(news.head.head(), &change).unwrap();
+            }
+            process.stop().await;
+        }
+    }
 }
