@@ -1222,10 +1222,16 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 .and_then(|v| v.as_str())
                 .map(|name| Operation {
                     name: name.into(),
-                    args: json
-                        .pointer("/data/options")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null),
+                    args: if crate::start::asks_the_bridge(name) {
+                        let text = json.pointer("/data/options").and_then(|options| options.as_array())
+                            .and_then(|options| match options.as_slice() {
+                                [option] => option.get("value")?.as_str(),
+                                _ => None,
+                            }).unwrap_or("");
+                        serde_json::json!({"text": text})
+                    } else {
+                        json.pointer("/data/options").cloned().unwrap_or_default()
+                    },
                 });
             (
                 id_at(json, "/guild_id")?,

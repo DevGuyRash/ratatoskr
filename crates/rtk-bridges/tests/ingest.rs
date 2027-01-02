@@ -247,7 +247,7 @@ async fn discord_interactions_require_the_pinned_ed25519_key_and_fresh_timestamp
     let verifier = Verifier::Discord {
         key: key.verifying_key().to_bytes(),
     };
-    let body=br#"{"id":"interaction","guild_id":"guild","channel_id":"channel","member":{"user":{"id":"user"}},"data":{"name":"burn","options":[]}}"#;
+    let body=br#"{"id":"interaction","guild_id":"guild","channel_id":"channel","member":{"user":{"id":"user"}},"data":{"name":"updates","options":[{"name":"frequency","type":3,"value":"daily"}]}}"#;
     let mut headers = http::HeaderMap::new();
     headers.insert("x-signature-timestamp", "1000".parse().unwrap());
     let signed = [b"1000".as_slice(), body].concat();
@@ -259,8 +259,7 @@ async fn discord_interactions_require_the_pinned_ed25519_key_and_fresh_timestamp
             .unwrap(),
     );
     let pool = pool();
-    assert!(
-        verifier
+    let event = verifier
             .verify(
                 "discord",
                 &headers,
@@ -269,9 +268,8 @@ async fn discord_interactions_require_the_pinned_ed25519_key_and_fresh_timestamp
                 &Mac,
                 &pool
             )
-            .await
-            .is_ok()
-    );
+            .await.unwrap();
+    assert_eq!(event.message().unwrap().operation.unwrap().args["text"], "daily");
     assert!(
         verifier
             .verify(
