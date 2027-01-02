@@ -20,6 +20,7 @@ use crate::space::{self, SpaceRecord};
 use crate::store::{Tx, kind};
 use crate::{BrokerClient, Endpoint, OutboxId, OutboxStatus, Result};
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_identity::{Expulsion, IdentityAuthorityKeyCertificate, IdentityEvent, IdentityRecord};
 use rtk_proto::{DeviceCertificate, Signed};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, PrincipalId, SpaceId, Timestamp};
@@ -733,7 +734,6 @@ impl Endpoint {
 
     /// After a maintenance pass, recheck each removal due before the next pass (§4.7).
     pub async fn take_departure_turns(&self, client: &BrokerClient, interval: Duration) {
-        use rtk_env::log::{Step, note};
         let until = tokio::time::Instant::now() + interval;
         loop {
             let left = match self.next_departure_turn().await {
@@ -850,7 +850,14 @@ impl Endpoint {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "could not queue a departure")
+                        note!(
+                            Warn,
+                            Step::Policy,
+                            "could not queue a departure; tried again when the space changes or the next sweep comes",
+                            space,
+                            sweep = turn_wait,
+                            outcome = error.outcome()
+                        )
                     }
                 }
             }
@@ -883,8 +890,8 @@ impl Endpoint {
                         match self.outbox_status(id).await {
                             Ok(OutboxStatus::Accepted { .. }) => check.push(space),
                             Ok(OutboxStatus::Queued | OutboxStatus::Held(_)) => { waiting.insert(space, id); }
-                            Ok(OutboxStatus::Failed(outcome)) => tracing::debug!(target: "rtk_sdk", %space, %outcome, "departure refused"),
-                            Err(error) => tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "departure status unavailable"),
+                            Ok(OutboxStatus::Failed(outcome)) => note!(Refused, Step::Policy, "departure refused; the next sweep looks again", space, outcome),
+                            Err(error) => note!(Warn, Step::Policy, "departure status unavailable; the next sweep looks again", space, outcome = error.outcome()),
                         }
                     }
                     active = waiting;

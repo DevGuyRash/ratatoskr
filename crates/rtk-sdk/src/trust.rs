@@ -19,6 +19,7 @@
 
 use rtk_broker::wire::{AuthorityAck, OrgRootRead, OrgRootSubmit, OrgRoots};
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 pub use rtk_identity::OrgRootStatement;
 use rtk_identity::{IdentityAuthorityKeyCertificate, OrgRoot};
 use rtk_proto::Signed;
@@ -259,7 +260,14 @@ pub(crate) fn follow(
     for statement in statements {
         let bytes = rtk_codec::to_vec(statement)?;
         if let Err(outcome) = crate::receive::verdict(receive(ctx, space, &bytes))? {
-            tracing::debug!(target: "rtk_sdk", %outcome, "a handed org root was not followed");
+            note!(
+                Refused,
+                Step::Admission,
+                "a handed org root was not followed",
+                space,
+                org = statement.org(),
+                outcome
+            );
         }
     }
     for org in concerned(ctx, space)? {
@@ -403,7 +411,14 @@ fn apply(ctx: &Ctx<'_>, statement: &OrgRootStatement) -> Result<bool> {
         ctx.tx.delete(COVERED, org.as_bytes())?;
         rotations.push(statement.clone());
     }
-    tracing::warn!(target: "rtk_sdk", %org, compromised = live.is_compromised(), "org root changed");
+    note!(
+        Warn,
+        Step::Admission,
+        "org root changed",
+        org,
+        generation = live.generation(),
+        compromised = live.is_compromised()
+    );
     ctx.tx.put(
         kind::ORG_ROOT,
         org.as_bytes(),
@@ -581,7 +596,13 @@ impl Endpoint {
                 if !earlier.is_empty() || !later.is_empty() {
                     for step in earlier.into_iter().rev() {
                         if let Err(error) = self.publish_org_root(client, step.clone()).await {
-                            tracing::warn!(target:"rtk_sdk",%org,outcome=%error.outcome(),"the broker did not keep an earlier root rotation. Members still on that root may need to repin");
+                            note!(
+                                Warn,
+                                Step::Admission,
+                                "the broker did not keep an earlier root rotation; members still on that root may need to repin",
+                                org,
+                                outcome = error.outcome()
+                            );
                         }
                     }
                     for step in later {
@@ -597,7 +618,13 @@ impl Endpoint {
                     continue;
                 }
                 if let Err(error) = self.relay_org_root(statement).await {
-                    tracing::debug!(target: "rtk_sdk", outcome = %error.outcome(), %org, "passed over an org-root statement");
+                    note!(
+                        Refused,
+                        Step::Admission,
+                        "passed over an org-root statement of the broker",
+                        org,
+                        outcome = error.outcome()
+                    );
                 }
             }
             let said: AtBroker = (held.root, held.generation, held.compromised);
@@ -606,7 +633,14 @@ impl Endpoint {
                     return Ok(());
                 }
                 if let Some(other) = difference(&root(ctx, org)?, &said) {
-                    tracing::warn!(target: "rtk_sdk", %org, generation = other.generation, broker_behind = other.broker_behind, "the broker stands on another root of the org");
+                    note!(
+                        Warn,
+                        Step::Admission,
+                        "the broker stands on another root of the org",
+                        org,
+                        generation = other.generation,
+                        broker_behind = other.broker_behind
+                    );
                 }
                 ctx.tx.put(AT_BROKER, org.as_bytes(), &said)
             })

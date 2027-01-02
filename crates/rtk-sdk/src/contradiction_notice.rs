@@ -8,6 +8,7 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::store::{Tx, kind};
 use crate::{Compose, DirectSpace, IntroductionStatus, Result, SdkError, SpaceState, space};
+use rtk_env::log::{Step, note};
 use rtk_mls::MembershipLock;
 use rtk_proto::{Payload, Signed, Statement, TextPayload};
 use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, PrincipalId, SpaceId, Timestamp};
@@ -168,7 +169,14 @@ impl Endpoint {
         for (of, owner) in owed {
             // What keeps one from hearing, such as a block, keeps no other.
             if let Err(error) = self.tell_owner(&of, owner, direct.clone()).await {
-                tracing::debug!(outcome = %error.outcome(), "an owner was not told of a stopped space");
+                note!(
+                    Warn,
+                    Step::Message,
+                    "an owner was not told of a stopped space; tried again next pass",
+                    space = of.space,
+                    owner,
+                    outcome = error.outcome()
+                );
                 last = Err(error);
             }
         }

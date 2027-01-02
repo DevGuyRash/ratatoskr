@@ -2,6 +2,7 @@
 //! mints the short-lived capability every operation runs under, and hands out only plaintext of
 //! the named threads. The process that serves the delegate decides its class from the isolation
 //! it built, authenticates it, and ends it.
+use rtk_env::log::{Step, note};
 use std::collections::BTreeSet;
 
 use rtk_crypto::VerifyingKey;
@@ -381,7 +382,14 @@ impl Endpoint {
             })
             .await
         {
-            tracing::warn!(%principal, %error, "could not withdraw delegate declaration");
+            note!(
+                Warn,
+                Step::Operator,
+                "the delegate ended here, but its declaration could not be withdrawn",
+                principal,
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error)
+            );
         }
         Ok(ended)
     }

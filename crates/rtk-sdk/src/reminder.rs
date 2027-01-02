@@ -3,6 +3,7 @@ use crate::{
     Endpoint, Result,
     store::{self, Tx, kind::REMINDER},
 };
+use rtk_env::log::{Step, note};
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +62,12 @@ fn records(tx: &Tx<'_>) -> Result<Vec<Reminder>> {
         })();
         match decoded {
             Ok(record) => records.push(record),
-            Err(error) => tracing::error!(outcome = %error.outcome(), "unreadable local reminder"),
+            Err(error) => note!(
+                Error,
+                Step::Reminders,
+                "unreadable local reminder passed over",
+                outcome = error.outcome()
+            ),
         }
     }
     Ok(records)
@@ -127,7 +133,12 @@ impl Endpoint {
                             if ctx.tx.raw().is_autocommit() {
                                 return Err(error);
                             }
-                            tracing::error!(outcome = %error.outcome(), "reminder cleanup deferred");
+                            note!(
+                                Error,
+                                Step::Reminders,
+                                "reminder cleanup deferred",
+                                outcome = error.outcome()
+                            );
                         }
                         continue;
                     }
@@ -146,7 +157,14 @@ impl Endpoint {
                     match ctx.tx.put(REMINDER, key, &(fired, reminder.late)) {
                         Ok(()) => due.push(reminder),
                         Err(error) if !ctx.tx.raw().is_autocommit() => {
-                            tracing::error!(outcome = %error.outcome(), "local reminder deferred");
+                            note!(
+                                Error,
+                                Step::Reminders,
+                                "a due reminder could not be recorded as fired; tried again",
+                                due = reminder.at,
+                                retry = DurationMs::from_secs(5),
+                                outcome = error.outcome()
+                            );
                             let retry = ctx.now.saturating_add(DurationMs::from_secs(5));
                             next = Some(next.map_or(retry, |t| t.min(retry)));
                         }

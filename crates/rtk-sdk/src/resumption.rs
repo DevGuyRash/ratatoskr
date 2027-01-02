@@ -5,6 +5,7 @@
 //! invitations were used or cancelled: every one that is still open here ends. And whom it enrolled:
 //! the transparency log names them, and each one's own card brings the signed credential and
 //! certificates that the authority needs to renew, publish or expel it.
+use rtk_env::log::{Step, note};
 use std::collections::BTreeMap;
 
 use rtk_types::PrincipalId;
@@ -104,7 +105,13 @@ impl Endpoint {
             };
             if let Err(error) = met.await {
                 missing += 1;
-                tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "a member enrolled after the copy was made is not known yet");
+                note!(
+                    Warn,
+                    Step::Admission,
+                    "a member enrolled after the copy was made is not known yet",
+                    principal,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
             }
         }
         Ok(missing)

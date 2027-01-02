@@ -11,6 +11,7 @@
 //! A device that reads a statement in the journal and has no opening for it asks the others for it.
 //! Until it gets one, nothing that was decided after that statement takes effect there: the device
 //! stays at what it knew, and refuses what it refused.
+use rtk_env::log::{Step, note};
 use rtk_identity::{IdentityState, StatementState};
 use rtk_proto::{
     ConsentOpening, ControlPayload, ControllerStatementBody, Payload, SignedControllerStatement,
@@ -118,7 +119,13 @@ fn say(ctx: &mut Ctx<'_>, record: &SpaceRecord, word: &Word) -> Result<()> {
         ),
     );
     if let Err(outcome) = crate::receive::verdict(said)? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "this principal's other devices were not told of a consent statement");
+        note!(
+            Warn,
+            Step::Consent,
+            "this principal's other devices were not told of a consent statement",
+            space = record.space,
+            outcome
+        );
     }
     Ok(())
 }
@@ -192,10 +199,20 @@ pub(crate) fn receive(
 /// Put in force what can be read now.
 fn settle(ctx: &mut Ctx<'_>) -> Result<()> {
     if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "what a consent statement says takes effect later");
+        note!(
+            Warn,
+            Step::Consent,
+            "what a consent statement says takes effect later",
+            outcome
+        );
     }
     if let Err(outcome) = crate::receive::verdict(crate::space::reconsider_airlock(ctx))? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "what waits in the airlock could not be decided again");
+        note!(
+            Warn,
+            Step::Consent,
+            "what waits in the airlock could not be decided again",
+            outcome
+        );
     }
     Ok(())
 }

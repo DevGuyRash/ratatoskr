@@ -18,6 +18,7 @@ use super::{
 use crate::endpoint::Ctx;
 use crate::keys::{SealedLocal, open_local, seal_local};
 use crate::{BrokerClient, Compose, Endpoint, IdentityCard, Result, SdkError};
+use rtk_env::log::{Step, note};
 use rtk_links::{
     LinkVerb,
     deposits::{
@@ -672,8 +673,15 @@ impl BrokerClient {
     /// either kind that it is taking. A fault in one deposit never stops the pass.
     pub async fn drive_deposits(&self) -> Result<()> {
         for (d, head) in self.waiting(false).await? {
+            let space = d.space;
             if let Err(error) = self.screen(d, head).await {
-                tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+                note!(
+                    Warn,
+                    Step::Message,
+                    "drop box deposit not screened; tried again next pass",
+                    space,
+                    outcome = error.outcome()
+                );
             }
         }
         self.advance_deposits().await
@@ -724,7 +732,13 @@ impl BrokerClient {
                         .filter_map(|head| Some((boxes.get(&head.link)?.clone(), head))),
                 ),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "drop box poll deferred");
+                    note!(
+                        Warn,
+                        Step::Message,
+                        "drop boxes of a space not asked after; tried again next pass",
+                        space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -866,7 +880,13 @@ impl BrokerClient {
             match result {
                 Ok(outbox) => sent.extend(outbox.map(|outbox| (id, taking, outbox))),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "drop box deposit deferred");
+                    note!(
+                        Warn,
+                        Step::Message,
+                        "drop box deposit not brought further; tried again next pass",
+                        space = taking.space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }
@@ -877,9 +897,28 @@ impl BrokerClient {
         let deadline = tokio::time::Instant::now() + LANDING_WAIT;
         for (id, taking, outbox) in sent {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let _ = self.wait_accepted(outbox, left).await;
+            if let Err(error) = self.wait_accepted(outbox, left).await {
+                note!(
+                    Wait,
+                    Step::Message,
+                    "waited for the broker to take a deposit's message",
+                    limit = LANDING_WAIT,
+                    elapsed = LANDING_WAIT.saturating_sub(
+                        deadline.saturating_duration_since(tokio::time::Instant::now())
+                    ),
+                    space = taking.space,
+                    outcome = error.outcome()
+                );
+            }
             if let Err(error) = self.report_landing(id, &taking, outbox).await {
-                tracing::debug!(outcome = %error.outcome(), "deposit landing deferred");
+                note!(
+                    Warn,
+                    Step::Message,
+                    "where a deposit was sequenced is not reported yet; tried again next pass",
+                    space = taking.space,
+                    limit = LANDING_WAIT,
+                    outcome = error.outcome()
+                );
             }
         }
         Ok(())
@@ -1131,7 +1170,13 @@ impl BrokerClient {
                 None => match self.uses_left(&d).await {
                     Ok(room) => room,
                     Err(error) => {
-                        tracing::debug!(outcome = %error.outcome(), "drop box deferred");
+                        note!(
+                            Warn,
+                            Step::Reception,
+                            "secret drop box passed over: its uses are not known",
+                            space = d.space,
+                            outcome = error.outcome()
+                        );
                         continue;
                     }
                 },
@@ -1145,7 +1190,13 @@ impl BrokerClient {
             match self.check_secret(&d, head.id).await {
                 Ok(deposit) => found.extend(deposit),
                 Err(error) => {
-                    tracing::debug!(outcome = %error.outcome(), "secret deposit deferred");
+                    note!(
+                        Warn,
+                        Step::Reception,
+                        "secret deposit not checked; tried again next pass",
+                        space = d.space,
+                        outcome = error.outcome()
+                    );
                 }
             }
         }

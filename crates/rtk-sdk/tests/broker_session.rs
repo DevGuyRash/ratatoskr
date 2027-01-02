@@ -729,30 +729,10 @@ async fn a_client_started_for_an_app_catches_up_and_sends() {
 }
 
 /// Counts how often a session reads the records of its spaces.
-struct Reads;
 static READS: AtomicUsize = AtomicUsize::new(0);
-impl tracing::Subscriber for Reads {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "rtk_sdk::decode"
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Space;
-        impl tracing::field::Visit for Space {
-            fn record_str(&mut self, _: &tracing::field::Field, value: &str) {
-                if value.ends_with("::SpaceRecord") {
-                    READS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
-        }
-        event.record(&mut Space);
+fn read(record: &'static str) {
+    if record.ends_with("::SpaceRecord") {
+        READS.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -773,7 +753,7 @@ async fn a_session_works_on_changes_and_once_a_second_and_not_on_every_answer() 
         assert!(output.status.success(), "{said}");
         return;
     }
-    tracing::subscriber::set_global_default(Reads).unwrap();
+    rtk_sdk::watch_decodes(read);
     let world = Deployment::start().await;
     let alice = member(&world, 7341).await;
     let a = world.client(&alice).await;

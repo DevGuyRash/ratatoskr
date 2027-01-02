@@ -595,7 +595,14 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             ),
         );
         if let Err(outcome) = crate::receive::verdict(said)? {
-            tracing::warn!(target: "rtk_sdk", %outcome, "this principal's other devices were not told of its blocks");
+            note!(
+                Warn,
+                Step::Consent,
+                "this principal's other devices were not told of its blocks",
+                space,
+                blocks = blocks.len(),
+                outcome
+            );
         }
     }
     Ok(())
@@ -662,11 +669,23 @@ pub(crate) fn receive(
     // What stands holds at once, whether or not the journal can be read now.
     settle(ctx, None)?;
     if let Err(outcome) = crate::receive::verdict(crate::identity_journal::settle(ctx))? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "whether a block was lifted is decided later");
+        note!(
+            Warn,
+            Step::Consent,
+            "whether a block was lifted is decided later",
+            space = record.space,
+            outcome
+        );
     }
     // What waits here from somebody who is blocked now is declined, as on the device that blocked.
     if let Err(outcome) = crate::receive::verdict(crate::space::reconsider_airlock(ctx))? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "what waits in the airlock could not be decided again");
+        note!(
+            Warn,
+            Step::Consent,
+            "what waits in the airlock could not be decided again",
+            space = record.space,
+            outcome
+        );
     }
     tell(ctx, Some(record.space))
 }
