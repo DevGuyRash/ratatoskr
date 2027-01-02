@@ -190,7 +190,10 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     )
     .await
     .unwrap();
-    assert_eq!(auth.registrations().await.unwrap(), [registration.clone()]);
+    assert_eq!(
+        auth.registrations().await.unwrap(),
+        std::slice::from_ref(&registration)
+    );
     let passed = clock.now();
     clock.set(passed.saturating_add(DurationMs::from_secs(5)));
     // A lapsed listing cannot advertise a still-live credential.

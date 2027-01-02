@@ -534,7 +534,7 @@ impl<T: PlatformTransport> Bridge<T> {
         // is never posted, and its earlier post is withdrawn.
         let session = self.client_for(registration.config().space).await?;
         if let Err(error) = session.synchronize_burns().await {
-            report.deferred = Some(rtk_types::HasOutcome::outcome(&error));
+            report.deferred = Some(error.outcome());
             return Ok(report);
         }
         if let Err(error) = self.delete_burned(registration, &mut report, false).await {
