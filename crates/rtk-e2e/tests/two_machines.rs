@@ -544,8 +544,19 @@ fn a_key_bound_at_enrollment_ends_with_the_deployments_bound() {
     client.confirm();
     drop(page);
 
-    let (_, shown) = client.line_with(r#"{"code":"#);
-    let shown: Value = serde_json::from_str(&format!(r#"{{"code":{shown}"#)).unwrap();
+    // The enrollment client waits for a response here. Match the JSON
+    // object independently of the order in which its fields were written.
+    let shown = client
+        .said
+        .by_ref()
+        .find_map(|line| {
+            let line = line.unwrap();
+            assert!(!line.contains("Recovery code"), "attestation was skipped");
+            serde_json::from_str::<Value>(&line)
+                .ok()
+                .filter(|value| value["rendered"].is_string() && value["code"].is_string())
+        })
+        .expect("external key binding decision");
     let rendered = shown["rendered"].as_str().unwrap();
     let (_, dates) = rendered.split_once(", from ").unwrap();
     let (_, rest) = dates.split_once(" until ").unwrap();

@@ -41,6 +41,7 @@ pub(super) async fn draft(
         quote: excerpt,
         mentions: direct,
         role_mentions,
+        audience,
         refs,
         attachments,
         wake,
@@ -75,6 +76,9 @@ pub(super) async fn draft(
         return Err(Error::malformed("multicast names one role"));
     }
     compose.mentions = mentions(direct, role_mentions);
+    if !audience.is_empty() {
+        compose.audience = rtk_proto::Audience::Principals(audience.into_iter().collect());
+    }
     compose.refs = refs
         .into_iter()
         .map(|reference| reference.decode().map_err(|_| Error::malformed("locator")))

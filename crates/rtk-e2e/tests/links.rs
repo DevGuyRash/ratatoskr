@@ -839,6 +839,7 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     let sent = MessageSendRequest {
         automatic: None,
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         space,
         thread: None,
         text: "ordinarymessage".into(),

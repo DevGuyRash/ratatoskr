@@ -523,6 +523,7 @@ impl Gateway {
                     || !args.refs.is_empty()
                     || !args.mentions.is_empty()
                     || !args.role_mentions.is_empty()
+                    || !args.audience.is_empty()
                     || (args.automatic.is_some() && args.reply_to.is_none())
                     || args.burn.is_some()
                     || args.retention.is_some()
