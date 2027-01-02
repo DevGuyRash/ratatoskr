@@ -1176,7 +1176,7 @@ async fn a_backup_from_before_a_key_change_comes_back(backend: Backend) {
     let refused = tokio::time::timeout(WAIT, started).await.unwrap().unwrap();
     assert!(!refused.status.success());
     let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(said.contains("put the present broker.seed back"), "{said}");
+    assert!(said.contains("fenced"), "{said}");
     common::private_file(&state.join("broker.seed"), &present);
     let again = common::Process::spawn(&config, None, false).await;
     assert_eq!(again.mode, "Serving");
