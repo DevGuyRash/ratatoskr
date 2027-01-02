@@ -3806,12 +3806,7 @@ async fn late_entry(removed: bool) {
     let third = &c.member.endpoint;
     let stop = rtk_sdk::AndonScope::Principal(b.member.principal);
     let id = third
-        .andon(
-            space,
-            stop.clone(),
-            rtk_proto::AndonControl::PauseDispatch,
-            true,
-        )
+        .andon(space, stop, rtk_proto::AndonControl::PauseDispatch, true)
         .await
         .unwrap();
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
@@ -3837,16 +3832,27 @@ async fn late_entry(removed: bool) {
     c.sees(space, seq, &["what all have", "what two have"])
         .await;
     if removed {
-        // The server answers the change of rules with its own new ones.
-        sdk::eventually(third, || async {
-            third.space_info(space).await.unwrap().cursor > seq
-        })
-        .await;
-        let id = third
-            .remove_member_device(space, b.member.principal, b.member.device)
-            .await
-            .unwrap();
-        let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        // The server answers the change of rules with its own new ones. A removal that they overtake
+        // is refused, and whoever wants it asks again.
+        let removal = async {
+            loop {
+                let id = third
+                    .remove_member_device(space, b.member.principal, b.member.device)
+                    .await
+                    .unwrap();
+                match c.client.wait_accepted(id, sdk::WAIT).await {
+                    Ok(seq) => break seq,
+                    Err(error) => assert!(
+                        matches!(
+                            error.outcome(),
+                            Outcome::EpochStale | Outcome::PolicyInputStale
+                        ),
+                        "{error}"
+                    ),
+                }
+            }
+        };
+        let seq = tokio::time::timeout(sdk::WAIT, removal).await.unwrap();
         c.sees(space, seq, &["what all have", "what two have"])
             .await;
     }
