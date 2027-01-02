@@ -627,6 +627,7 @@ impl Fixture {
         if witnesses.is_some() {
             broker.checkpoint_journals().await.unwrap();
         }
+        rtk_testkit::logged();
         let address = format!("wss://127.0.0.1:{}/v1/ws", broker.local_addr().port());
         for (index, (dir, member)) in dirs.iter().zip(&members).enumerate() {
             let mut provision = provision.clone();
@@ -670,7 +671,29 @@ impl Fixture {
         else {
             panic!("test manifest allows admission")
         };
-        let pending = members[0].endpoint().admit(*offer).await.unwrap();
+        let owner = members[0].endpoint();
+        let pending = match owner.admit(*offer).await {
+            Ok(pending) => pending,
+            Err(error) => {
+                for row in rtk_testkit::logged()
+                    .iter()
+                    .rev()
+                    .filter(|row| {
+                        row["step"] == "admission"
+                            || row["level"] == "warn"
+                            || row["level"] == "error"
+                    })
+                    .take(24)
+                {
+                    eprintln!("{row}");
+                }
+                panic!(
+                    "first admission failed {error:?}, startup {:?}, authority {:?}",
+                    owner.startup_state(),
+                    owner.require_fresh_authority().await
+                );
+            }
+        };
         members[0]
             .sequencer()
             .await
@@ -831,7 +854,9 @@ async fn attach(runtime: &EndpointRuntime, address: &str) -> Option<rtk_sdk::KtS
     }
     let source = runtime.kt_source().await;
     runtime.stop_monitoring().await;
-    let _ = runtime.sequencer().await.unwrap().refresh_authority().await;
+    if let Err(error) = runtime.sequencer().await.unwrap().refresh_authority().await {
+        eprintln!("authority refresh after connecting failed {error:?}");
+    }
     source
 }
 
