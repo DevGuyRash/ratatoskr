@@ -784,6 +784,11 @@ fn a_security_key_answers_on_a_computer_that_agents_share() {
     let refused = machine.with_key(&key, Some("bob"), &["enroll", "--security-key"]);
     assert_ne!(refused["status"], "completed", "{refused}");
     assert_eq!(key.touches(), 0);
+    key.leave_alone(true);
+    let untouched = machine.with_key(&key, None, &["enroll", "--security-key"]);
+    assert_eq!(untouched["outcome"], "failed", "{untouched}");
+    assert!(text(&untouched, "reason").contains("did not answer"));
+    key.leave_alone(false);
     let enrolled = machine.with_key(&key, None, &["enroll", "--security-key"]);
     assert_eq!(enrolled["status"], "completed", "{enrolled}");
     let note = text(&enrolled["result"], "note");
@@ -832,6 +837,13 @@ fn a_security_key_answers_on_a_computer_that_agents_share() {
     machine.run_daemon();
     assert_eq!(controllers(&machine), set);
     let before = key.touches();
+    // Without the touch it still waits for one, and says so.
+    key.leave_alone(true);
+    let untouched = machine.with_key(&key, None, &answer);
+    assert_eq!(untouched["outcome"], "ceremony-required", "{untouched}");
+    assert_eq!(untouched["proposal_id"], proposal.as_str(), "{untouched}");
+    assert!(text(&untouched, "reason").contains("did not answer"));
+    key.leave_alone(false);
     let answered = machine.with_key(&key, None, &answer);
     assert_eq!(answered["outcome"], "durably-queued", "{answered}");
     let said = text(&answered, "reason");

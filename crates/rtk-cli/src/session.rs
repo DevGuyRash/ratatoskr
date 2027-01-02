@@ -262,7 +262,7 @@ pub(crate) async fn decide(
                 rtkd_core::api::decide_locally(socket, uid, &token, proposal, &answer).await
             };
             let said = ask(ceremony::KeyAnswer::Show).await;
-            by_key(rtk_api::OperationId::Confirm, async {
+            by_key(rtk_api::OperationId::Confirm, Some(proposal), async {
                 let said = said?;
                 let Ok(shown) = serde_json::from_value(said.clone()) else {
                     // It says itself why there is nothing to decide.
@@ -286,6 +286,7 @@ pub(crate) async fn decide(
         } => {
             by_key(
                 rtk_api::OperationId::Enroll,
+                None,
                 rtkd_core::api::approve_by_key(socket, uid, &token, &devices, &ticket, selection),
             )
             .await
@@ -293,6 +294,7 @@ pub(crate) async fn decide(
         Decision::Keys { devices, lost } => {
             by_key(
                 rtk_api::OperationId::Enroll,
+                None,
                 rtkd_core::api::enroll_security_keys(socket, uid, &token, &devices, lost),
             )
             .await
@@ -305,13 +307,20 @@ pub(crate) async fn decide(
     })
 }
 
-/// What a security key refused, or the person, is an answer with its reason, like the daemon's.
+/// What a security key refused, or the person, is an answer with its reason, like the daemon's. A key
+/// that nobody touched leaves `proposal` waiting, and says so where there is one.
 async fn by_key(
     operation: rtk_api::OperationId,
+    proposal: Option<rtk_types::ProposalId>,
     step: impl Future<Output = rtkd_core::Result<serde_json::Value>>,
 ) -> rtkd_core::Result<serde_json::Value> {
-    step.await
-        .or_else(|error| rtkd_core::api::reported(operation, error.outcome(), None, error.reason()))
+    step.await.or_else(|error| {
+        let outcome = match error.outcome() {
+            Outcome::CeremonyRequired if proposal.is_none() => Outcome::Failed,
+            outcome => outcome,
+        };
+        rtkd_core::api::reported(operation, outcome, proposal, error.reason())
+    })
 }
 
 async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient, SurfaceError> {

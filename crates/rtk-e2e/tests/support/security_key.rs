@@ -84,7 +84,22 @@ impl SigningKey {
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // Linux lets an account append to another's file in such a folder only where the folder's
+        // own account made it.
+        let touches = programs.join("touches");
+        std::fs::write(&touches, "").unwrap();
+        std::fs::set_permissions(&touches, std::fs::Permissions::from_mode(0o666)).unwrap();
         Self { programs }
+    }
+
+    /// Whether nobody touches it when it blinks.
+    pub fn leave_alone(&self, alone: bool) {
+        let path = self.programs.join("alone");
+        if alone {
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     /// Where its programs are.
@@ -120,6 +135,9 @@ pub fn answers() {
     let hash = base64.decode(input[0].as_bytes()).unwrap();
     let party = rtk_crypto::sha256(input[1].as_bytes());
     let touched = || {
+        if key.join("alone").exists() {
+            std::process::exit(1);
+        }
         std::fs::OpenOptions::new()
             .create(true)
             .append(true)
