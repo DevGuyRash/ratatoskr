@@ -3147,8 +3147,12 @@ fn readme_person_and_helper_share_one_folder() {
             .map(str::to_owned)
     });
     let hook = home.command(None, &["inbox", "hook"]).output().unwrap();
+    // Development binaries announce logging on stderr before dispatching any command.
+    let notice = format!("{}\n", rtk_env::log::DEVELOPMENT_NOTICE);
     assert!(
-        hook.status.success() && hook.stdout.is_empty() && hook.stderr.is_empty(),
+        hook.status.success()
+            && hook.stdout.is_empty()
+            && (hook.stderr.is_empty() || hook.stderr == notice.as_bytes()),
         "{hook:?}"
     );
 }
