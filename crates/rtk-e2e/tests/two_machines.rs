@@ -685,6 +685,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     // Ada's machine can't certify a further agent. It asks the organization as the agent's parent
     // (§4.2), and what it got for that doesn't stay on the disk. Bob's agent wasn't allowed to.
     let refused = bob.rtk(&["--agent", "erin", "up"]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     assert!(
         refused.to_string().contains("--may-add-agents"),
         "{refused}"

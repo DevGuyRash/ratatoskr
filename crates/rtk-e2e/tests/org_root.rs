@@ -65,8 +65,14 @@ impl Member {
     }
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        // Each successful named up binds its working directory to that device (§4.4).
+        let workspace = match args {
+            ["--agent", name, ..] => self.workspace.path().join(name),
+            _ => self.workspace.path().to_owned(),
+        };
+        std::fs::create_dir_all(&workspace).unwrap();
         command
-            .current_dir(self.workspace.path())
+            .current_dir(workspace)
             .env_clear()
             .env("RTKD_BIN", support::binary())
             .args(["--json", "--start-daemon", "--state-dir"])
@@ -1780,8 +1786,12 @@ async fn an_invited_parent_adds_an_agent_under_the_separate_authoritys_live_limi
     assert_eq!(parent.up(&provision)["result"]["principal"], id);
     let agent = parent.done(&["--agent", "first", "up"]);
     let refused = parent.run(&["--agent", "second", "up"]);
-    assert_ne!(refused["status"], "completed", "{refused}");
-    assert!(refused.to_string().contains("live"), "{refused}");
+    assert_eq!(refused["outcome"], "overloaded", "{refused}");
+    assert!(refused["retry_after"].is_number(), "{refused}");
+    assert!(
+        refused["reason"].as_str().unwrap().contains("`live`"),
+        "{refused}"
+    );
     let roster = org_commands::operator(&org, &offline.path("operator"), "members", &[]);
     let members = roster["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);

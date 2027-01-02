@@ -311,9 +311,12 @@ async fn act_as(owner: &SurfaceClient, agent: Agent<'_>) -> Result<SurfaceClient
         agent.ticket,
     )
     .await
-    .map_err(|error| match (error.agents(), error.outcome()) {
-        (Some(reason), _) => SurfaceError::AgentsOff(reason.to_owned()),
-        (None, outcome) => match outcome {
+    .map_err(|error| match error {
+        rtkd_core::Error::Agents(reason) => SurfaceError::AgentsOff(reason),
+        rtkd_core::Error::Explained { outcome, reason } => {
+            SurfaceError::AgentRefused(outcome, reason)
+        }
+        error => match error.outcome() {
             Outcome::NotFound => SurfaceError::NoAgent,
             Outcome::NotAdmitted if agent.ticket.is_some() => SurfaceError::Invitation,
             Outcome::NotAdmitted => SurfaceError::NotFounder,

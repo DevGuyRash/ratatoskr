@@ -1169,10 +1169,17 @@ pub async fn named_local_agent(
             #[derive(serde::Deserialize)]
             struct Off {
                 reason: String,
+                outcome: Option<Outcome>,
             }
-            let Off { reason } = serde_json::from_slice(&body)
+            let Off { reason, outcome } = serde_json::from_slice(&body)
                 .map_err(|_| Error::malformed("agent token response"))?;
-            Err(Error::Agents(reason))
+            Err(match outcome {
+                Some(outcome @ (Outcome::PolicyDenied | Outcome::Overloaded)) => {
+                    Error::Explained { outcome, reason }
+                }
+                None => Error::Agents(reason),
+                _ => Error::malformed("agent ticket refusal"),
+            })
         }
         StatusCode::FORBIDDEN => Err(Error::denied("agent token administration")),
         _ => Err(Error::refused(Outcome::Failed, "agent enrollment")),
@@ -1329,8 +1336,7 @@ async fn local_post_within(
                 Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
             })?;
             let status = response.status();
-            // A refusal by the transport carries nothing worth reading, except which directory
-            // keeps an agent off.
+            // LOCKED carries the reason a local agent cannot start or be added.
             if !status.is_success() && status != StatusCode::LOCKED {
                 return Ok((status, false, zeroize::Zeroizing::new(Vec::new())));
             }
@@ -2512,6 +2518,16 @@ fn credential_response(issued: Result<AgentCredential>) -> Response {
         }
         Err(Error::Agents(reason)) => {
             let mut response = json_response(serde_json::json!({ "reason": reason }));
+            *response.status_mut() = StatusCode::LOCKED;
+            response
+        }
+        Err(Error::Explained {
+            outcome: outcome @ (Outcome::PolicyDenied | Outcome::Overloaded),
+            reason,
+        }) => {
+            // A family limit or the parent's standing is not a local authentication failure.
+            let mut response =
+                json_response(serde_json::json!({ "outcome": outcome, "reason": reason }));
             *response.status_mut() = StatusCode::LOCKED;
             response
         }
