@@ -133,7 +133,10 @@ pub struct Identities {
 }
 impl Identities {
     pub fn new(store: BridgeStore) -> Self {
-        Self { store, endpoint: None }
+        Self {
+            store,
+            endpoint: None,
+        }
     }
     pub(crate) fn at(mut self, endpoint: &rtk_sdk::Endpoint) -> Self {
         self.endpoint = Some(endpoint.clone());
@@ -187,12 +190,18 @@ impl Identities {
         device: &EnrolledDevice,
         now: Timestamp,
     ) -> Result<LinkedAccount> {
-        self.confirm_in(id, code, confirmation, device, now, None).await
+        self.confirm_in(id, code, confirmation, device, now, None)
+            .await
     }
 
     pub(crate) async fn confirm_in(
-        &self, id: ProposalId, code: &str, confirmation: Option<&Signed<CeremonyConfirmation>>,
-        device: &EnrolledDevice, now: Timestamp, space: Option<rtk_types::SpaceId>,
+        &self,
+        id: ProposalId,
+        code: &str,
+        confirmation: Option<&Signed<CeremonyConfirmation>>,
+        device: &EnrolledDevice,
+        now: Timestamp,
+        space: Option<rtk_types::SpaceId>,
     ) -> Result<LinkedAccount> {
         let mut challenge: Challenge = self
             .store
@@ -287,8 +296,13 @@ impl Identities {
         // Organization departures are permanent in the SDK. Check on every use,
         // including mention expansion, so a restart needs no new notification.
         if let (Some(endpoint), Some(held)) = (&self.endpoint, &link)
-            && endpoint.identity_ended(held.principal).await.map_err(crate::bridge::read_error)? {
-            self.end_link(account.clone(), held.principal, None, None).await?;
+            && endpoint
+                .identity_ended(held.principal)
+                .await
+                .map_err(crate::bridge::read_error)?
+        {
+            self.end_link(account.clone(), held.principal, None, None)
+                .await?;
             return Ok(None);
         }
         Ok(link)
@@ -296,31 +310,52 @@ impl Identities {
 
     /// Only remove the current mapping and its proof. Historical proposals and
     /// signed messages retain the attribution under which they were made.
-    pub(crate) async fn end_link(&self, account: Account, principal: PrincipalId,
-        admin_in: Option<rtk_types::SpaceId>, request: Option<rtk_types::MessageRef>) -> Result<()> {
+    pub(crate) async fn end_link(
+        &self,
+        account: Account,
+        principal: PrincipalId,
+        admin_in: Option<rtk_types::SpaceId>,
+        request: Option<rtk_types::MessageRef>,
+    ) -> Result<()> {
         use crate::store::delete;
         use rtk_env::log::{Step, note};
         account.validate()?;
-        self.store.transaction(move |tx| {
-            let done = request.map(|id| key("unlink-done", &id)).transpose()?;
-            if let Some(slot) = &done && get::<bool>(tx, slot)?.unwrap_or(false) {
-                return Ok(());
-            }
-            let current = key("account", &account)?;
-            let origin = key("link-space", &account)?;
-            if let Some(link) = get::<LinkedAccount>(tx, &current)? {
-                if link.principal != principal || (admin_in.is_some()
-                    && get::<Option<rtk_types::SpaceId>>(tx, &origin)?.flatten() != admin_in) {
-                    return Err(Outcome::PolicyDenied.into());
+        self.store
+            .transaction(move |tx| {
+                let done = request.map(|id| key("unlink-done", &id)).transpose()?;
+                if let Some(slot) = &done
+                    && get::<bool>(tx, slot)?.unwrap_or(false)
+                {
+                    return Ok(());
                 }
-                delete(tx, &current)?;
-                delete(tx, &key("account-proof", &account)?)?;
-                delete(tx, &origin)?;
-                note!(Change, Step::Bridge, "platform account link ended", principal);
-            }
-            if let Some(slot) = done { put(tx, &slot, &true)?; }
-            Ok(())
-        }).await
+                let current = key("account", &account)?;
+                let origin = key("link-space", &account)?;
+                if let Some(link) = get::<LinkedAccount>(tx, &current)? {
+                    if link.principal != principal
+                        || (admin_in.is_some()
+                            && get::<Option<rtk_types::SpaceId>>(tx, &origin)?.flatten()
+                                != admin_in)
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    delete(tx, &current)?;
+                    delete(tx, &key("account-proof", &account)?)?;
+                    delete(tx, &origin)?;
+                    note!(
+                        Change,
+                        Step::Bridge,
+                        "platform account link ended",
+                        from = true,
+                        to = false,
+                        principal
+                    );
+                }
+                if let Some(slot) = done {
+                    put(tx, &slot, &true)?;
+                }
+                Ok(())
+            })
+            .await
     }
 }
 /// `json` with every character that a terminal would obey instead of show, such as a change of the

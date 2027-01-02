@@ -1067,14 +1067,32 @@ pub(crate) mod enabled {
             }
         }
         for item in &mut items {
-            if item.platform == Platform::Matrix && item.mode == rtk_proto::BridgeMode::RelaySealed
-                && item.state == BridgeState::Joined {
-                let records = rtk_bridges::dialogue::read_all(runtime.endpoint(), item.space, rtk_types::Seq(0)).await.map_err(domain)?;
-                let held = records.into_iter().rev().find_map(|(record, dialogue)| match dialogue {
-                    Some(rtk_bridges::dialogue::Dialogue::MatrixHold { registration, held })
-                        if registration == item.registration && record.sender == item.principal => Some(held),
-                    _ => None,
-                });
+            if item.platform == Platform::Matrix
+                && item.mode == rtk_proto::BridgeMode::RelaySealed
+                && item.state == BridgeState::Joined
+            {
+                let records = rtk_bridges::dialogue::read_all(
+                    runtime.endpoint(),
+                    item.space,
+                    rtk_types::Seq(0),
+                )
+                .await
+                .map_err(domain)?;
+                let held =
+                    records
+                        .into_iter()
+                        .rev()
+                        .find_map(|(record, dialogue)| match dialogue {
+                            Some(rtk_bridges::dialogue::Dialogue::MatrixHold {
+                                registration,
+                                held,
+                            }) if registration == item.registration
+                                && record.sender == item.principal =>
+                            {
+                                Some(held)
+                            }
+                            _ => None,
+                        });
                 if held == Some(true) {
                     item.held = Some("Posts are waiting because a Matrix room member or device is missing a verified key or its key changed. Ask the bridge operator to verify device fingerprints independently and update the pins, or remove the unverified device or member. The bridge retries automatically.".into());
                 }
@@ -1117,14 +1135,36 @@ pub(crate) mod enabled {
         let account = account(&attachment, &input.platform_account)?;
         let endpoint = runtime.endpoint();
         let client = runtime.sequencer().await?;
-        let sent = principal::unlink(endpoint, &client, attachment.space, input.registration, account, input.principal).await.map_err(domain)?;
+        let sent = principal::unlink(
+            endpoint,
+            &client,
+            attachment.space,
+            input.registration,
+            account,
+            input.principal,
+        )
+        .await
+        .map_err(domain)?;
         let answer = wait(|| async {
-            principal::link_result(endpoint, attachment.space, attachment.principal, sent).await.map_err(domain)
-        }).await?;
+            principal::link_result(endpoint, attachment.space, attachment.principal, sent)
+                .await
+                .map_err(domain)
+        })
+        .await?;
         match answer {
             Some(None) => crate::api::completed(operation, rtk_api::dto::Empty {}),
-            Some(Some(outcome)) => crate::api::reported(operation, outcome, None, Some("the bridge refused to end that account link")),
-            None => crate::api::reported(operation, Outcome::TargetUnavailable, None, Some("the bridge has not answered the unlink request yet")),
+            Some(Some(outcome)) => crate::api::reported(
+                operation,
+                outcome,
+                None,
+                Some("the bridge refused to end that account link"),
+            ),
+            None => crate::api::reported(
+                operation,
+                Outcome::TargetUnavailable,
+                None,
+                Some("the bridge has not answered the unlink request yet"),
+            ),
         }
     }
 

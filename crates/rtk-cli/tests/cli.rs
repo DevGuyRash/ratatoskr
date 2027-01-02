@@ -315,10 +315,14 @@ fn bridge_unlink_passes_the_same_account_to_the_api() {
         "principal":rtk_types::PrincipalId::from_bytes([2;16]),
         "platform_account":"team/user"
     });
-    let cli = Cli::try_parse_from(["rtk", "bridge", "unlink", "--args", &input.to_string()]).unwrap();
+    let cli =
+        Cli::try_parse_from(["rtk", "bridge", "unlink", "--args", &input.to_string()]).unwrap();
     let request = invocation(cli.command).unwrap().unwrap();
     assert_eq!(request.operation, rtk_api::OperationId::BridgeUnlink);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&request.arguments).unwrap(), input);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&request.arguments).unwrap(),
+        input
+    );
 }
 
 #[test]

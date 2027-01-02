@@ -587,7 +587,8 @@ impl Verifier {
                     }
                     _ => {}
                 }
-                if redundant_mention(&json) || json.pointer("/event/bot_id").is_some()
+                if redundant_mention(&json)
+                    || json.pointer("/event/bot_id").is_some()
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
                 {
@@ -783,8 +784,13 @@ impl Ingest {
         Ok(message)
     }
 
-    async fn attribute(&self, endpoint: &rtk_sdk::Endpoint, registration: &crate::registration::Registration,
-        event: &VerifiedEvent, message: &mut InboundMessage) -> Result<()> {
+    async fn attribute(
+        &self,
+        endpoint: &rtk_sdk::Endpoint,
+        registration: &crate::registration::Registration,
+        event: &VerifiedEvent,
+        message: &mut InboundMessage,
+    ) -> Result<()> {
         let identities = self.identities.clone().at(endpoint);
         if message.account.platform == Platform::Slack {
             message.mentions = identities
@@ -838,7 +844,8 @@ impl Ingest {
         {
             return Ok(receipt);
         }
-        self.attribute(endpoint, &registration, &event, &mut message).await?;
+        self.attribute(endpoint, &registration, &event, &mut message)
+            .await?;
         let mut prepared = Vec::new();
         let mut total = 0usize;
         for (index, file) in event.files()?.into_iter().enumerate() {
@@ -948,7 +955,8 @@ impl Ingest {
         let mut message = self
             .addressed_message(&registration, &event, namespace, now)
             .await?;
-        self.attribute(endpoint, &registration, &event, &mut message).await?;
+        self.attribute(endpoint, &registration, &event, &mut message)
+            .await?;
         let at = self
             .store
             .receive_time(
@@ -1221,11 +1229,14 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
                 .map(|name| Operation {
                     name: name.into(),
                     args: if crate::start::asks_the_bridge(name) {
-                        let text = json.pointer("/data/options").and_then(|options| options.as_array())
+                        let text = json
+                            .pointer("/data/options")
+                            .and_then(|options| options.as_array())
                             .and_then(|options| match options.as_slice() {
                                 [option] => option.get("value")?.as_str(),
                                 _ => None,
-                            }).unwrap_or("");
+                            })
+                            .unwrap_or("");
                         serde_json::json!({"text": text})
                     } else {
                         json.pointer("/data/options").cloned().unwrap_or_default()
@@ -1409,7 +1420,8 @@ pub(crate) fn connection_event(
             {
                 return Err(Outcome::SignatureInvalid.into());
             }
-            if redundant_mention(&json) || json.pointer("/event/bot_id").is_some()
+            if redundant_mention(&json)
+                || json.pointer("/event/bot_id").is_some()
                 || json.pointer("/event/subtype").and_then(|v| v.as_str()) == Some("bot_message")
             {
                 return Err(Outcome::PolicyDenied.into());

@@ -122,8 +122,7 @@ impl BridgeStore {
         self.transaction(move |tx| put(tx, &key, &value)).await
     }
     pub(crate) async fn delete(&self, key: Vec<u8>) -> Result<()> {
-        self.transaction(move |tx| delete(tx, &key))
-        .await
+        self.transaction(move |tx| delete(tx, &key)).await
     }
     /// All attachments sharing a platform workspace use the same origin namespace.
     #[allow(

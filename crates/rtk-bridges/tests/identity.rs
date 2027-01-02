@@ -65,13 +65,43 @@ async fn an_unlinked_user_is_bridge_asserted_and_a_linked_one_speaks_via_the_bri
     assert_eq!(linked["principal"], s.bob.principal.to_string());
     assert_eq!(linked["via"], "bridge");
     assert_eq!(linked["on_behalf_of"], s.bob.principal.to_string());
-    let refused = principal::unlink(&s.carol.endpoint, &s.c, s.space, s.id, account(), s.bob.principal).await.unwrap();
+    let refused = principal::unlink(
+        &s.carol.endpoint,
+        &s.c,
+        s.space,
+        s.id,
+        account(),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
     assert_eq!(verdict(&s, refused).await, Some(Outcome::PolicyDenied));
-    assert!(s.bridge.identities().linked(&account()).await.unwrap().is_some());
-    let ended = principal::unlink(&s.alice.endpoint, &s.a, s.space, s.id, account(), s.bob.principal).await.unwrap();
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let ended = principal::unlink(
+        &s.alice.endpoint,
+        &s.a,
+        s.space,
+        s.id,
+        account(),
+        s.bob.principal,
+    )
+    .await
+    .unwrap();
     assert_eq!(verdict(&s, ended).await, None);
-    let next = s.slack_event("ev-3", "U-bob", "channel", "ts-3", "after unlink").await;
-    s.bridge.ingest_event(&registration, Inbound::Event(next), &NoFiles, &*s.m).await.unwrap();
+    let next = s
+        .slack_event("ev-3", "U-bob", "channel", "ts-3", "after unlink")
+        .await;
+    s.bridge
+        .ingest_event(&registration, Inbound::Event(next), &NoFiles, &*s.m)
+        .await
+        .unwrap();
     let later = s.bridged_messages_count(3).await;
     assert_eq!(later[1], messages[1]);
     assert_eq!(later[2]["trust"], "BridgeAsserted");
@@ -89,23 +119,66 @@ async fn expelled_account() {
     let pki = &s.world.pki;
     let principal = s.bob.principal;
     let endpoint = &s.member.endpoint;
-    let position = endpoint.identity_notices_of(principal).await.unwrap().iter()
-        .map(|notice| notice.receipt.statement.position).max().unwrap_or(0) + 1;
-    let notice = sdk::recovery::journaled(pki, position, pki.now(),
+    let position = endpoint
+        .identity_notices_of(principal)
+        .await
+        .unwrap()
+        .iter()
+        .map(|notice| notice.receipt.statement.position)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let notice = sdk::recovery::journaled(
+        pki,
+        position,
+        pki.now(),
         rtk_identity::IdentityRecord::Expulsion {
-            expulsion: rtk_proto::Signed::sign(rtk_identity::Expulsion {
-                device: None, principal, org: pki.org, at: pki.now()
-            }, &pki.authority).unwrap(),
+            expulsion: rtk_proto::Signed::sign(
+                rtk_identity::Expulsion {
+                    device: None,
+                    principal,
+                    org: pki.org,
+                    at: pki.now(),
+                },
+                &pki.authority,
+            )
+            .unwrap(),
             authority: pki.authority_cert.clone(),
-        });
-    let thread = s.bob.endpoint.space_info(s.space).await.unwrap().main_thread;
-    let sent = s.bob.endpoint.send(rtk_sdk::Compose::new(s.space, thread,
-        rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-            name: "rtk-sdk.identity".into(), body: rtk_codec::to_vec(&notice).unwrap(),
-        }))).await.unwrap();
+        },
+    );
+    let thread = s
+        .bob
+        .endpoint
+        .space_info(s.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let sent = s
+        .bob
+        .endpoint
+        .send(rtk_sdk::Compose::new(
+            s.space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.identity".into(),
+                body: rtk_codec::to_vec(&notice).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
     s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
-    sdk::eventually(endpoint, || async { endpoint.identity_ended(principal).await.unwrap() }).await;
-    assert!(s.bridge.identities().linked(&account()).await.unwrap().is_none());
+    sdk::eventually(endpoint, || async {
+        endpoint.identity_ended(principal).await.unwrap()
+    })
+    .await;
+    assert!(
+        s.bridge
+            .identities()
+            .linked(&account())
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -120,12 +193,28 @@ async fn a_wrong_code_a_lapsed_code_and_a_shared_shell_do_not_link_journey() {
     let code = code_sent_to_bob(&s);
     let before = s.fake.count();
     let registration = s.bridge.registration(s.id).await.unwrap();
-    for (who, client, target) in [(&s.alice, &s.a, account()), (&s.bob, &s.b, rtk_bridges::identity::Account { user: "other".into(), ..account() })] {
-        principal::request_link(&who.endpoint, client, s.space, s.id, target).await.unwrap();
+    for (who, client, target) in [
+        (&s.alice, &s.a, account()),
+        (
+            &s.bob,
+            &s.b,
+            rtk_bridges::identity::Account {
+                user: "other".into(),
+                ..account()
+            },
+        ),
+    ] {
+        principal::request_link(&who.endpoint, client, s.space, s.id, target)
+            .await
+            .unwrap();
         until(&s.member.endpoint, || async {
             let report = s.bridge.serve_dialogue(&registration).await.unwrap();
-            report.refused.contains(&rtk_types::Outcome::PolicyDenied).then_some(())
-        }).await;
+            report
+                .refused
+                .contains(&rtk_types::Outcome::PolicyDenied)
+                .then_some(())
+        })
+        .await;
         assert_eq!(s.fake.count(), before);
     }
     let attempt = |code: String, channel: CeremonyChannel| {

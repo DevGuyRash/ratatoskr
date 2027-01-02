@@ -359,19 +359,22 @@ impl Client<'_> {
         let keys = self.query(&users).await?;
         let mut recipients = std::collections::BTreeSet::new();
         for user in &users {
-            let pins = self
-                .route
-                .pins
-                .get(user.as_str())
-                .ok_or_else(|| Error::new(Outcome::VerificationStale, "Unverified Matrix member"))?;
-            let devices = keys[user.as_str()].as_object().ok_or_else(fixed_error)?;
+            let pins = self.route.pins.get(user.as_str()).ok_or_else(|| {
+                Error::new(Outcome::VerificationStale, "Unverified Matrix member")
+            })?;
+            let devices = keys[user.as_str()].as_object().ok_or_else(|| {
+                Error::new(Outcome::VerificationStale, "Missing Matrix device listing")
+            })?;
             if devices.is_empty() {
-                return Err(Error::new(Outcome::VerificationStale, "No verified Matrix device"));
+                return Err(Error::new(
+                    Outcome::VerificationStale,
+                    "No verified Matrix device",
+                ));
             }
             for (id, device) in devices {
-                let pin = pins
-                    .get(id)
-                    .ok_or_else(|| Error::new(Outcome::VerificationStale, "Unverified Matrix device"))?;
+                let pin = pins.get(id).ok_or_else(|| {
+                    Error::new(Outcome::VerificationStale, "Unverified Matrix device")
+                })?;
                 let key = device["keys"][format!("ed25519:{id}")]
                     .as_str()
                     .ok_or_else(fixed_error)?;
@@ -387,7 +390,10 @@ impl Client<'_> {
                         .curve25519_key()
                         .is_none_or(|k| device["keys"][format!("curve25519:{id}")] != k.to_base64())
                 {
-                    return Err(Error::new(Outcome::VerificationStale, "Matrix device key changed"));
+                    return Err(Error::new(
+                        Outcome::VerificationStale,
+                        "Matrix device key changed",
+                    ));
                 }
                 recipients.insert((user.clone(), id.clone()));
                 verified
@@ -469,11 +475,7 @@ impl Client<'_> {
         }
         Ok(())
     }
-    async fn post(
-        &self,
-        text: &str,
-        files: &[File],
-    ) -> Result<Zeroizing<Vec<u8>>> {
+    async fn post(&self, text: &str, files: &[File]) -> Result<Zeroizing<Vec<u8>>> {
         let mut events = Vec::new();
         if !text.is_empty() || files.is_empty() {
             events.push(json!({"msgtype":"m.text","body":text}));
@@ -720,6 +722,7 @@ impl Client<'_> {
         let users: Vec<_> = events
             .iter()
             .filter_map(|v| UserId::parse(v["sender"].as_str()?).ok())
+            .filter(|user| self.route.pins.contains_key(user.as_str()))
             .collect();
         // Only a successful query can say a pinned device is absent. A failed
         // one leaves the page at the old cursor, including any late retries.
@@ -757,7 +760,8 @@ impl Client<'_> {
                     Err(error) => {
                         if error.outcome == Outcome::DecryptFailed
                             && !waiting.iter().any(|held| held == id)
-                            && let Some(sender) = event["sender"].as_str().filter(|s| s.len() <= 256)
+                            && let Some(sender) =
+                                event["sender"].as_str().filter(|s| s.len() <= 256)
                             && !id.is_empty()
                             && id.len() <= 256
                             && !id.chars().any(char::is_control)
@@ -774,9 +778,15 @@ impl Client<'_> {
                 let encrypted = &event["content"];
                 let session = encrypted["session_id"].as_str().ok_or_else(fixed_error)?;
                 let ciphertext = encrypted["ciphertext"].as_str().ok_or_else(fixed_error)?;
-                let message = matrix_sdk_crypto::vodozemac::megolm::MegolmMessage::from_base64(ciphertext).map_err(failed)?;
-                let position = rtk_codec::to_vec(&(self.room.as_str(), session, message.message_index()))?;
-                receipt = Some(format!("megolm-{}", data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&position))));
+                let message =
+                    matrix_sdk_crypto::vodozemac::megolm::MegolmMessage::from_base64(ciphertext)
+                        .map_err(failed)?;
+                let position =
+                    rtk_codec::to_vec(&(self.room.as_str(), session, message.message_index()))?;
+                receipt = Some(format!(
+                    "megolm-{}",
+                    data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&position))
+                ));
                 pinned = key;
                 let msg = &clear["content"];
                 let edit = msg.pointer("/m.relates_to/rel_type") == Some(&json!("m.replace"));

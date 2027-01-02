@@ -100,8 +100,31 @@ async fn slack_request_signatures_replay_window_and_bot_origin_are_enforced() {
     );
     let mention = br#"{"event_id":"event-2","team_id":"team","event":{"type":"app_mention","user":"human","channel":"channel","ts":"1.5","text":"hello"}}"#;
     let bytes = [b"v0:1000:".as_slice(), mention].concat();
-    headers.insert("x-slack-signature", format!("v0={}", data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &bytes))).parse().unwrap());
-    assert_eq!(verifier.verify("slack/team", &headers, Zeroizing::new(mention.to_vec()), now, &Mac, &pool).await.err().unwrap().outcome(), Outcome::PolicyDenied);
+    headers.insert(
+        "x-slack-signature",
+        format!(
+            "v0={}",
+            data_encoding::HEXLOWER.encode(&rtk_crypto::hmac_sha256(&[9; 32], &bytes))
+        )
+        .parse()
+        .unwrap(),
+    );
+    assert_eq!(
+        verifier
+            .verify(
+                "slack/team",
+                &headers,
+                Zeroizing::new(mention.to_vec()),
+                now,
+                &Mac,
+                &pool
+            )
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let bot = br#"{"event_id":"event-2","event":{"bot_id":"bridge","ts":"1.6"}}"#;
     let bytes = [b"v0:1000:".as_slice(), bot].concat();
     headers.insert(
@@ -264,16 +287,20 @@ async fn discord_interactions_require_the_pinned_ed25519_key_and_fresh_timestamp
     );
     let pool = pool();
     let event = verifier
-            .verify(
-                "discord",
-                &headers,
-                Zeroizing::new(body.to_vec()),
-                Timestamp::from_millis(1_000_000),
-                &Mac,
-                &pool
-            )
-            .await.unwrap();
-    assert_eq!(event.message().unwrap().operation.unwrap().args["text"], "daily");
+        .verify(
+            "discord",
+            &headers,
+            Zeroizing::new(body.to_vec()),
+            Timestamp::from_millis(1_000_000),
+            &Mac,
+            &pool,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        event.message().unwrap().operation.unwrap().args["text"],
+        "daily"
+    );
     assert!(
         verifier
             .verify(

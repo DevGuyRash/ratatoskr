@@ -11,16 +11,17 @@ pub(super) type Row = (&'static str, String, Option<Vec<u8>>);
 
 /// Keep the same head locked through every device mutation.
 async fn guard(session: &Session, fencing: i64) -> Result<()> {
-        let held = session.client()?
-            .query_opt(
-                "SELECT fencing FROM custodian_head WHERE id = 1 FOR SHARE",
-                &[],
-            )
-            .await
-            .map_err(pg("read custodian head"))?;
-        if held.is_none_or(|row| row.get::<_, i64>(0) != fencing) {
-            return Err(Error::new(Outcome::Fenced, "anchored head superseded"));
-        }
+    let held = session
+        .client()?
+        .query_opt(
+            "SELECT fencing FROM custodian_head WHERE id = 1 FOR SHARE",
+            &[],
+        )
+        .await
+        .map_err(pg("read custodian head"))?;
+    if held.is_none_or(|row| row.get::<_, i64>(0) != fencing) {
+        return Err(Error::new(Outcome::Fenced, "anchored head superseded"));
+    }
     Ok(())
 }
 

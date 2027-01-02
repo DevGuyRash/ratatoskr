@@ -1561,7 +1561,17 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
         .unwrap();
     let until = bob.now().saturating_add(DurationMs::from_mins(2));
     compose.attachments.push(file.expire_at(until).unwrap());
-    let permanent = bob.prepare_attachment(s.space, std::io::Cursor::new(b"keep".to_vec()), "keep.txt".into(), "text/plain".into(), 1024, s.b.as_ref()).await.unwrap();
+    let permanent = bob
+        .prepare_attachment(
+            s.space,
+            std::io::Cursor::new(b"keep".to_vec()),
+            "keep.txt".into(),
+            "text/plain".into(),
+            1024,
+            s.b.as_ref(),
+        )
+        .await
+        .unwrap();
     compose.attachments.push(permanent);
     let sent = bob.send(compose).await.unwrap();
     s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();

@@ -398,8 +398,10 @@ impl<T> Bridge<T> {
         // One conversation is mirrored into one space at a time.
         for existing in self.attachments().await? {
             let registration = retry(self.registration(existing).await)?;
-            if registration.config().space == space || retry(registration.is_pair().await)?
-                || retry(registration.ended(now).await)? {
+            if registration.config().space == space
+                || retry(registration.is_pair().await)?
+                || retry(registration.ended(now).await)?
+            {
                 continue;
             }
             retry(self.sync(&registration).await)?;
@@ -1001,6 +1003,17 @@ fn declaration_mode_relay(declaration: &Declaration) -> bool {
     )
 }
 
+/// Only a closed pair or a removal frees the conversation for replacement.
+/// A publication interrupted before the initial offer can still be completed.
+pub(crate) async fn pair_stands(endpoint: &Endpoint, space: SpaceId) -> Result<bool> {
+    use rtk_sdk::SpaceState;
+    match endpoint.space_info(space).await.map_err(read_error)?.state {
+        SpaceState::Active | SpaceState::PendingPublication => Ok(true),
+        SpaceState::Removed | SpaceState::Closed => Ok(false),
+        _ => Err(Outcome::PolicyInputStale.into()),
+    }
+}
+
 /// Whether `registration` may still carry anything, asked on every pass and again right before each
 /// post. An attachment stands while the space's state says so, the device that made it is its
 /// attacher's, and neither the authority journal nor a revocation has ended it (PRD §4.7, §17.6,
@@ -1014,12 +1027,7 @@ pub(crate) async fn stands(
     if registration.is_pair().await? {
         // A bridged pair has no administrator to detach it: it ends when the bridge is no longer a
         // live party of the locked space.
-        use rtk_sdk::SpaceState;
-        return match endpoint.space_info(config.space).await.map_err(read_error)?.state {
-            SpaceState::Active => Ok(true),
-            SpaceState::Removed | SpaceState::Closed => Ok(false),
-            _ => Err(Outcome::PolicyInputStale.into()),
-        };
+        return pair_stands(endpoint, config.space).await;
     }
     if !endpoint
         .attachment_stands(config.space, config.id)

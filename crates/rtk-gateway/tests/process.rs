@@ -2288,17 +2288,20 @@ async fn scenario(mut env: Env) {
         serde_json::from_slice::<serde_json::Value>(&replay.body).unwrap()["outcome"],
         "signature-invalid"
     );
-    // The operator reaches a standalone gateway on its private socket, too.
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
-        .arg("call")
-        .arg(path("config.json"))
-        .arg("delegate.revoke")
-        .arg(serde_json::json!({"principal":delegate}).to_string())
-        .output()
-        .await
-        .unwrap();
-    let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    // Revoke both the configured capability and the client renewed by OAuth.
+    let connector = issuer.config.clients[0].principal;
+    for ended in [delegate, connector] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
+            .arg("call")
+            .arg(path("config.json"))
+            .arg("delegate.revoke")
+            .arg(serde_json::json!({"principal":ended}).to_string())
+            .output()
+            .await
+            .unwrap();
+        let revoked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(revoked["reply"]["result"]["state"], "revoked", "{revoked}");
+    }
     let denied = http(
         &network,
         signed_inbox,
@@ -2338,7 +2341,10 @@ async fn scenario(mut env: Env) {
                     .statement
                     .destinations
                     .iter()
-                    .any(|d| d.name.contains(&delegate.to_string()))
+                    .any(|d| {
+                        d.name.contains(&delegate.to_string())
+                            || d.name.contains(&connector.to_string())
+                    })
             })
     })
     .await;

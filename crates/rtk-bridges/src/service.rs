@@ -79,7 +79,9 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                     continue;
                 }
             };
-            if !registration.is_live(self.bridge.clock.now()).await || !self.bridge.ready(*id).await.unwrap_or(false) {
+            if !registration.is_live(self.bridge.clock.now()).await
+                || !self.bridge.ready(*id).await.unwrap_or(false)
+            {
                 continue;
             }
             match registration.is_pair().await {
@@ -148,6 +150,15 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
             };
             // A burn still withdraws an old post after detachment or expiry.
             if !registration.is_live(self.bridge.clock.now()).await {
+                if !matches!(registration.ended(self.bridge.clock.now()).await, Ok(true)) {
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "registration liveness uncertain, preserving pending deliveries",
+                        registration = id
+                    );
+                    continue;
+                }
                 let mirror = self.bridge.withdraw_ended(&registration).await;
                 if !matches!(&mirror, Ok(report) if report.deletions.is_empty() && report.deferred.is_none())
                 {
@@ -160,7 +171,6 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                     });
                 }
                 if registration.config().matrix_relay()
-                    && matches!(registration.ended(self.bridge.clock.now()).await, Ok(true))
                     && !registration
                         .get::<bool>("matrix-ended")
                         .await

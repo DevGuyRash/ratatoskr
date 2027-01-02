@@ -42,10 +42,26 @@ pub async fn request_link(
 
 /// Ask to end a link. The bridge checks the sender against its current
 /// mapping and the space's administrator rights. Read its reply with [`link_result`].
-pub async fn unlink(endpoint: &Endpoint, client: &BrokerClient, space: SpaceId, registration: RegistrationId,
-    account: Account, principal: PrincipalId) -> Result<MessageRef> {
+pub async fn unlink(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    space: SpaceId,
+    registration: RegistrationId,
+    account: Account,
+    principal: PrincipalId,
+) -> Result<MessageRef> {
     account.validate()?;
-    send(endpoint, client, space, &Dialogue::Unlink {registration, account, principal}).await
+    send(
+        endpoint,
+        client,
+        space,
+        &Dialogue::Unlink {
+            registration,
+            account,
+            principal,
+        },
+    )
+    .await
 }
 
 /// The bridge's challenge to a link request of this endpoint: the proposal to render and have
@@ -167,9 +183,13 @@ pub async fn operation_proposals_for(
             .filter(|_| only_bridge(record.sender, bridge).is_ok())
             .filter(|dialogue| {
                 let id = dialogue.registration();
-                registration.is_none_or(|wanted| wanted == id) && (pair || attached.iter().any(|held| {
-                    held.attachment.registration == id && held.attachment.bridge == bridge && record.message.seq > held.begun
-                }))
+                registration.is_none_or(|wanted| wanted == id)
+                    && (pair
+                        || attached.iter().any(|held| {
+                            held.attachment.registration == id
+                                && held.attachment.bridge == bridge
+                                && record.message.seq > held.begun
+                        }))
             })
             .and_then(|dialogue| dialogue.operation_for(me))
         else {
@@ -349,7 +369,10 @@ pub async fn confirm_operation(
     if taken(&records, bridge, proposal).map(|(by, _)| by)
         != Some((found.principal, endpoint.device()))
         || in_doubt(&records, &unread, bridge, proposal)
-        || !operation_proposals(endpoint, store, space, bridge).await?.iter().any(|(p, _)| *p == found)
+        || !operation_proposals(endpoint, store, space, bridge)
+            .await?
+            .iter()
+            .any(|(p, _)| *p == found)
     {
         return Err(Outcome::PolicyDenied.into());
     }

@@ -4373,12 +4373,20 @@ async fn host_ingest() {
     awaited("the event", || async { !external().await.is_empty() }).await;
     // A repeat after the event was sealed is handed over again, and is still one message.
     assert_eq!(alarm.deliver(ca, &url).await, 200);
-    rtk_env::failpoints::set("webhook.host_unsealable", rtk_env::failpoints::Action::Error);
+    rtk_env::failpoints::set(
+        "webhook.host_unsealable",
+        rtk_env::failpoints::Action::Error,
+    );
     let refused = standard_event(&first, "evt-unsealable", now(), "cannot be sealed");
     assert_eq!(refused.deliver(ca, &url).await, 200);
     awaited("host event refusal reported", || async {
-        r.view(view.registration).await.undelivered.iter().any(|row| row.reason == Some(Outcome::Malformed))
-    }).await;
+        r.view(view.registration)
+            .await
+            .undelivered
+            .iter()
+            .any(|row| row.reason == Some(Outcome::Malformed))
+    })
+    .await;
     rtk_env::failpoints::remove("webhook.host_unsealable");
     let second_event = standard_event(&first, "evt-4", now(), "running again");
     assert_eq!(second_event.deliver(ca, &url).await, 200);

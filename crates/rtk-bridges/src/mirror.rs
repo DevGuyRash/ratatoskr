@@ -144,7 +144,10 @@ impl BoundaryChecks for MirrorBoundary {
             return Ok(());
         }
         // A burned message is never posted, not even as a placeholder.
-        self.endpoint.message_facts(message).await.map_err(read_error)?;
+        self.endpoint
+            .message_facts(message)
+            .await
+            .map_err(read_error)?;
         if !self.content {
             return Ok(());
         }
@@ -157,12 +160,12 @@ impl BoundaryChecks for MirrorBoundary {
             .endpoint
             .consent_projections(config.space, [message_view.facts.author].into())
             .await
-            .map_err(mapped)?;
+            .map_err(read_error)?;
         let freshness = self
             .endpoint
             .security_bounds()
             .await
-            .map_err(mapped)?
+            .map_err(read_error)?
             .consent_freshness();
         Gate::Consent(BridgeConsent::read(
             &projections,
@@ -202,33 +205,41 @@ impl<T> Bridge<T> {
         use crate::store::get;
         let (id, space) = (registration.config().id, registration.config().space);
         let pair = registration.is_pair().await?;
-        self.store.transaction(move |tx| {
-            let ready = key("bridge-ready", &id)?;
-            if get::<bool>(tx, &ready)?.unwrap_or(false) { return Ok(()); }
-            if !pair {
-                let begun: Seq = get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
-                let current = key("mirror-current", &space)?;
-                let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
-                let mut after = begun;
-                if let Some((start, old)) = previous {
-                    if start >= begun {
-                        // A later adoption finished first.
-                        put(tx, &key("mirror-cursor", &id)?, &begun)?;
-                        put(tx, &key("mirror-until", &id)?, &begun)?;
-                        return put(tx, &ready, &true);
-                    }
-                    let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
-                    after = after.max(cursor.unwrap_or(start));
-                    if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?.flatten().filter(|f| !f.deletion) {
-                        after = after.max(post.message.seq);
-                    }
-                    put(tx, &key("mirror-until", &old)?, &begun)?;
+        self.store
+            .transaction(move |tx| {
+                let ready = key("bridge-ready", &id)?;
+                if get::<bool>(tx, &ready)?.unwrap_or(false) {
+                    return Ok(());
                 }
-                put(tx, &current, &(begun, id))?;
-                put(tx, &key("mirror-cursor", &id)?, &after)?;
-            }
-            put(tx, &ready, &true)
-        }).await
+                if !pair {
+                    let begun: Seq =
+                        get(tx, &key("mirror-begun", &id)?)?.ok_or(Error(Outcome::NotFound))?;
+                    let current = key("mirror-current", &space)?;
+                    let previous: Option<(Seq, RegistrationId)> = get(tx, &current)?;
+                    let mut after = begun;
+                    if let Some((start, old)) = previous {
+                        if start >= begun {
+                            // A later adoption finished first.
+                            put(tx, &key("mirror-cursor", &id)?, &begun)?;
+                            put(tx, &key("mirror-until", &id)?, &begun)?;
+                            return put(tx, &ready, &true);
+                        }
+                        let cursor: Option<Seq> = get(tx, &key("mirror-cursor", &old)?)?;
+                        after = after.max(cursor.unwrap_or(start));
+                        if let Some(post) = get::<Option<Flight>>(tx, &key("mirror-flight", &old)?)?
+                            .flatten()
+                            .filter(|f| !f.deletion)
+                        {
+                            after = after.max(post.message.seq);
+                        }
+                        put(tx, &key("mirror-until", &old)?, &begun)?;
+                    }
+                    put(tx, &current, &(begun, id))?;
+                    put(tx, &key("mirror-cursor", &id)?, &after)?;
+                }
+                put(tx, &ready, &true)
+            })
+            .await
     }
 }
 
@@ -405,13 +416,35 @@ impl<T: PlatformTransport> Bridge<T> {
             Err(error) => Some(&error.0),
         };
         let config = registration.config();
-        if config.matrix_relay() && (stopped.is_none() || stopped == Some(&Outcome::VerificationStale)) {
+        if config.matrix_relay()
+            && (stopped.is_none() || stopped == Some(&Outcome::VerificationStale))
+        {
             let held = stopped.is_some();
-            if registration.get::<bool>("matrix-hold").await?.unwrap_or(false) != held {
-                crate::dialogue::send(&self.endpoint, &self.client, config.space,
-                    &crate::dialogue::Dialogue::MatrixHold { registration: config.id, held }).await?;
+            if registration
+                .get::<bool>("matrix-hold")
+                .await?
+                .unwrap_or(false)
+                != held
+            {
+                crate::dialogue::send(
+                    &self.endpoint,
+                    &self.client,
+                    config.space,
+                    &crate::dialogue::Dialogue::MatrixHold {
+                        registration: config.id,
+                        held,
+                    },
+                )
+                .await?;
                 registration.put("matrix-hold", held).await?;
-                note!(Change, Step::Bridge, "Matrix room verification hold changed", registration = config.id, held);
+                note!(
+                    Change,
+                    Step::Bridge,
+                    "Matrix room verification hold changed",
+                    from = !held,
+                    to = held,
+                    registration = config.id
+                );
             }
         }
         let key = key("mirror-deferred", &registration.config().id)?;
@@ -560,7 +593,13 @@ impl<T: PlatformTransport> Bridge<T> {
                 // order is kept; a definite refusal of this message alone moves past it.
                 report.deferred = Some(error.0.clone());
                 if transient(&error.0) || self.flight(id).await?.is_some() {
-                    note!(Warn, Step::Bridge, "mirror scan waits at this message", registration = id, outcome = error.0);
+                    note!(
+                        Warn,
+                        Step::Bridge,
+                        "mirror scan waits at this message",
+                        registration = id,
+                        outcome = error.0
+                    );
                     break;
                 }
                 self.set_cursor(id, row.message.seq).await?;
@@ -680,7 +719,12 @@ impl<T: PlatformTransport> Bridge<T> {
     ) -> Result<Option<Delivery>> {
         let config = registration.config();
         let secret = row.kind == Kind::Secret;
-        let locator = match self.endpoint.create_locator(row.message).await.map_err(read_error) {
+        let locator = match self
+            .endpoint
+            .create_locator(row.message)
+            .await
+            .map_err(read_error)
+        {
             Ok(text) => Locator::parse(text).map_err(crate::error::mapped)?,
             // Burned or hidden before it could be reported: nothing crosses.
             Err(error) if transient(&error.0) => return Err(error),
@@ -690,7 +734,12 @@ impl<T: PlatformTransport> Bridge<T> {
             // No envelope, handle, kind, name or policy is read; only the fact of a message.
             (Content::LocatorOnly, rtk_proto::DerivativePolicy::default())
         } else {
-            match self.endpoint.bridge_message(row.message).await.map_err(read_error) {
+            match self
+                .endpoint
+                .bridge_message(row.message)
+                .await
+                .map_err(read_error)
+            {
                 Ok(view) => {
                     let mut content = Content::from_payload(&view.payload);
                     if let Content::Text { files, .. } = &mut content {
@@ -701,7 +750,7 @@ impl<T: PlatformTransport> Bridge<T> {
                     (content, view.derivative_policy)
                 }
                 Err(error) if transient(&error.0) => return Err(error),
-            Err(_) => return Ok(None),
+                Err(_) => return Ok(None),
             }
         };
         let info = self
@@ -722,7 +771,9 @@ impl<T: PlatformTransport> Bridge<T> {
             attachment: Ok(()),
             // The space's standing-scope approval: held, in force, with reach left (PRD §6.9).
             approval: match registration.standing(row.message).await {
-                Err(outcome) if transient(&outcome) || outcome == Outcome::Failed => return Err(Outcome::TargetUnavailable.into()),
+                Err(outcome) if transient(&outcome) || outcome == Outcome::Failed => {
+                    return Err(Outcome::TargetUnavailable.into());
+                }
                 decision => decision,
             },
             // The bridge's own plaintext-inventory declaration names who operates it; an
@@ -739,8 +790,19 @@ impl<T: PlatformTransport> Bridge<T> {
             secret,
             per_principal_burn: row.view_limited,
             consent: Ok(()),
-            burn: self.endpoint.message_facts(row.message).await.map(|_| ()).map_err(read_error).map_err(|e| e.0),
-            authority: self.endpoint.require_fresh_authority_in(config.space).await.map_err(read_error).map_err(|e| e.0),
+            burn: self
+                .endpoint
+                .message_facts(row.message)
+                .await
+                .map(|_| ())
+                .map_err(read_error)
+                .map_err(|e| e.0),
+            authority: self
+                .endpoint
+                .require_fresh_authority_in(config.space)
+                .await
+                .map_err(read_error)
+                .map_err(|e| e.0),
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
                 && crate::registration::relay_sealed_built(config.platform),
@@ -767,7 +829,9 @@ impl<T: PlatformTransport> Bridge<T> {
             return Err(Outcome::PolicyInputStale.into());
         }
         for result in [&authorization.burn, &authorization.authority] {
-            if let Err(outcome) = result && transient(outcome) {
+            if let Err(outcome) = result
+                && transient(outcome)
+            {
                 return Err(Error(outcome.clone()));
             }
         }
@@ -798,14 +862,20 @@ impl<T: PlatformTransport> Bridge<T> {
     }
 
     /// One attachment's bytes, or the unnamed marker file when it cannot be carried.
-    async fn carry(&self, message: MessageRef, index: u32, info: &rtk_sdk::AttachmentInfo) -> Result<File> {
+    async fn carry(
+        &self,
+        message: MessageRef,
+        index: u32,
+        info: &rtk_sdk::AttachmentInfo,
+    ) -> Result<File> {
         // Neither the carrier request nor a hosted copy can enforce an independent
         // file deadline (§7.9, §8.2). Leave the bytes and name at the endpoint.
         if info.expires_at.is_some() || info.erased || info.size > MAX_FILE {
             return Ok(uncarried());
         }
         let session = self.client_for(message.space).await?;
-        crate::bridge::boundary("bridge.mirror.file").map_err(|_| Error(Outcome::TargetUnavailable))?;
+        crate::bridge::boundary("bridge.mirror.file")
+            .map_err(|_| Error(Outcome::TargetUnavailable))?;
         match self
             .endpoint
             .read_attachment(message, index as usize, MAX_FILE, &*session)

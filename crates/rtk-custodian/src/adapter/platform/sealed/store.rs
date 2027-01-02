@@ -282,7 +282,9 @@ impl DeviceStore {
             Db::Sqlite(db) => db,
             #[cfg(feature = "postgres")]
             Db::Postgres(pool, fencing) => {
-                return super::pg::erase(&pool, &name, fencing).await.map_err(failure);
+                return super::pg::erase(&pool, &name, fencing)
+                    .await
+                    .map_err(failure);
             }
         };
         tokio::task::spawn_blocking(move || {
@@ -985,7 +987,11 @@ mod tests {
         held_under(2).await;
         assert!(before.set_custom_value("word", vec![2]).await.is_err());
         let stale = Db::Postgres(pool.clone(), 1);
-        assert!(DeviceStore::bind(stale.clone(), "stale".into(), "taken".into(), 2, true).await.is_err());
+        assert!(
+            DeviceStore::bind(stale.clone(), "stale".into(), "taken".into(), 2, true)
+                .await
+                .is_err()
+        );
         assert!(DeviceStore::erase(stale, "taken".into()).await.is_err());
         let after = open(2).await;
         assert_eq!(after.get_custom_value("word").await.unwrap(), Some(vec![1]));

@@ -504,7 +504,10 @@ async fn serve(
     });
     if gateway.oauth.is_some() {
         use rtk_sdk::services::env::log::{self, Step};
-        tasks.spawn(log::task(Step::Gateway, oauth_upkeep(gateway.clone(), shutdown.clone())));
+        tasks.spawn(log::task(
+            Step::Gateway,
+            oauth_upkeep(gateway.clone(), shutdown.clone()),
+        ));
     }
     tasks.spawn(identity_upkeep(gateway.clone(), shutdown.clone()));
     tasks.spawn(upkeep(
@@ -621,7 +624,9 @@ async fn identity_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Resu
 /// wait off the feed clock. A stopped renewal has granted nothing without a declaration.
 async fn oauth_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Result<()> {
     use rtk_sdk::services::env::log::{Step, note};
-    let Some(oauth) = &gateway.oauth else { return Ok(()) };
+    let Some(oauth) = &gateway.oauth else {
+        return Ok(());
+    };
     let mut failing = false;
     loop {
         let renewed = tokio::select! {
@@ -629,7 +634,12 @@ async fn oauth_upkeep(gateway: Arc<Gateway>, stop: CancellationToken) -> Result<
             result = oauth.renew(&gateway) => result,
         };
         if !failing && let Err(error) = &renewed {
-            note!(Warn, Step::Gateway, "OAuth delegate renewal deferred", outcome = error.outcome);
+            note!(
+                Warn,
+                Step::Gateway,
+                "OAuth delegate renewal deferred",
+                outcome = error.outcome
+            );
         }
         failing = renewed.is_err();
         tokio::select! {

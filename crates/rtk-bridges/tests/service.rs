@@ -758,6 +758,19 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     let _serial = SERIAL.lock().await;
     let s = Scenario::new().await;
     let original = s.adopted().await;
+    let pair = s
+        .bridge
+        .start_talking(
+            &original,
+            world::account_of("U-dan"),
+            s.bob.principal,
+            s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+            false,
+        )
+        .await
+        .unwrap()
+        .registration
+        .unwrap();
     s.bob_opts_in().await;
     s.says(&s.bob, &s.b, "before renewal").await;
     assert_eq!(s.bridge.mirror_pass(&original).await.unwrap().posted, 1);
@@ -771,18 +784,49 @@ async fn a_bridge_that_is_in_already_is_attached_as_it_is() {
     attach::publish(alice, &s.a, &second).await.unwrap();
     let next = second.config().id;
     until(&s.member.endpoint, || async {
-        s.bridge.adopt().await.unwrap().contains(&Adoption::Adopted(next)).then_some(())
-    }).await;
+        s.bridge
+            .adopt()
+            .await
+            .unwrap()
+            .contains(&Adoption::Adopted(next))
+            .then_some(())
+    })
+    .await;
     let replacement = s.bridge.registration(next).await.unwrap();
     assert!(s.bridge.serving(&replacement).await);
-    let event = s.slack_event("renewed", "U-human", "channel", "ts-2", "new attachment").await;
-    assert!(s.bridge.ingest_event(&replacement, Inbound::Event(event), &NoFiles, &*s.m).await.unwrap());
-    assert!(s.member.endpoint.ingest_receipt(next, "renewed".into()).await.unwrap().is_some());
+    assert!(
+        s.bridge
+            .registration(pair)
+            .await
+            .unwrap()
+            .is_live(s.world.pki.now())
+            .await
+    );
+    let event = s
+        .slack_event("renewed", "U-human", "channel", "ts-2", "new attachment")
+        .await;
+    assert!(
+        s.bridge
+            .ingest_event(&replacement, Inbound::Event(event), &NoFiles, &*s.m)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.member
+            .endpoint
+            .ingest_receipt(next, "renewed".into())
+            .await
+            .unwrap()
+            .is_some()
+    );
     s.bridge.mirror_pass(&replacement).await.unwrap();
     assert_eq!(s.texts(), ["before renewal"]);
     s.says(&s.carol, &s.c, "new message without opt-in").await;
     s.bridge.mirror_pass(&original).await.unwrap();
-    assert_eq!(s.bridge.mirror_pass(&replacement).await.unwrap().withheld, 1);
+    assert_eq!(
+        s.bridge.mirror_pass(&replacement).await.unwrap().withheld,
+        1
+    );
     assert_eq!(s.texts().len(), 2);
     for (attachment, leaves) in [(&s.attacher, false), (&second, true)] {
         let id = attachment.config().id;
@@ -845,10 +889,17 @@ async fn a_proposal_ends_with_the_attachment_it_was_made_for() {
     assert_eq!(stand().await.len(), 1);
     assert_eq!(waiting().await, 0);
     attach::detach(alice, &s.a, &second).await.unwrap();
-    let ended = alice.announce_detached(s.space, second.config().id).await.unwrap();
+    let ended = alice
+        .announce_detached(s.space, second.config().id)
+        .await
+        .unwrap();
     s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
     until(bob, || async { stand().await.is_empty().then_some(()) }).await;
-    assert_eq!(waiting().await, 0, "the last removal cannot revive a proposal");
+    assert_eq!(
+        waiting().await,
+        0,
+        "the last removal cannot revive a proposal"
+    );
 }
 
 /// A bridge whose service stays away for a day finds no Welcome any more. Whoever attached it is told,

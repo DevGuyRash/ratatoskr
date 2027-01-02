@@ -692,36 +692,41 @@ pub(super) async fn seal(
 /// Both placements must report a permanent rejection before releasing the
 /// event. The caller holds the registration lock. A lost acknowledgment can
 /// repeat a report for the same event, so retain just one.
-fn finish_event(context: &DispatchContext, ingest: &Ingest, event_id: String, now: Timestamp, result: std::result::Result<(), Outcome>) -> Result<()> {
-        match result {
-            Ok(()) => {}
-            // Its registrant may no longer bring it in, or it can never be sealed, and then it
-            // holds up nothing behind it. The provider was told that it was taken in, so its
-            // registrant is told that it was not.
-            Err(
-                outcome @ (Outcome::PolicyDenied
-                | Outcome::NotFound
-                | Outcome::Malformed
-                | Outcome::TargetMismatch),
-            ) => {
-                note!(
-                    Warn,
-                    Step::Delivery,
-                    "webhook ingest event dropped",
-                    registration = ingest.id,
-                    outcome
-                );
-                if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
-                    held.dropped.retain(|(id, _, _)| id != &event_id);
-                    held.dropped
-                        .push((event_id, outcome, now));
-                    let excess = held.dropped.len().saturating_sub(REPORTED);
-                    held.dropped.drain(..excess);
-                    save(&context.state_dir, ingest.id, &Hook::Ingest(held))?;
-                }
+fn finish_event(
+    context: &DispatchContext,
+    ingest: &Ingest,
+    event_id: String,
+    now: Timestamp,
+    result: std::result::Result<(), Outcome>,
+) -> Result<()> {
+    match result {
+        Ok(()) => {}
+        // Its registrant may no longer bring it in, or it can never be sealed, and then it
+        // holds up nothing behind it. The provider was told that it was taken in, so its
+        // registrant is told that it was not.
+        Err(
+            outcome @ (Outcome::PolicyDenied
+            | Outcome::NotFound
+            | Outcome::Malformed
+            | Outcome::TargetMismatch),
+        ) => {
+            note!(
+                Warn,
+                Step::Delivery,
+                "webhook ingest event dropped",
+                registration = ingest.id,
+                outcome
+            );
+            if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
+                held.dropped.retain(|(id, _, _)| id != &event_id);
+                held.dropped.push((event_id, outcome, now));
+                let excess = held.dropped.len().saturating_sub(REPORTED);
+                held.dropped.drain(..excess);
+                save(&context.state_dir, ingest.id, &Hook::Ingest(held))?;
             }
-            Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
         }
+        Err(outcome) => return Err(Error::refused(outcome, "ingest event")),
+    }
     Ok(())
 }
 
@@ -850,22 +855,29 @@ pub(super) async fn collect(
                 event.event_id,
                 zeroize::Zeroizing::new(event.body),
                 event.received_at.min(now),
-            )
-            ;
+            );
         let result = match asserted {
             Err(error) => Err(error.outcome()),
             Ok(asserted) => Sealing {
-            context,
-            runtime: &runtime,
-            client: &client,
-            ingest,
-        }
-        .accept(asserted)
-        .await.map(|_| ()).map_err(|error| error.outcome()),
+                context,
+                runtime: &runtime,
+                client: &client,
+                ingest,
+            }
+            .accept(asserted)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.outcome()),
         };
         if result.is_err() {
             let _guard = exclusive(&context.state_dir, ingest.id).await;
-            finish_event(context, ingest, data_encoding::HEXLOWER.encode(&key.0), now, result)?;
+            finish_event(
+                context,
+                ingest,
+                data_encoding::HEXLOWER.encode(&key.0),
+                now,
+                result,
+            )?;
         }
         ask(IngestHookAction::Sealed {
             registration: ingest.id,

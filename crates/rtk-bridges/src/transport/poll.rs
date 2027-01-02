@@ -52,15 +52,21 @@ impl Known {
     /// Rotate retries, keeping the original age of each event. When full,
     /// make room by evicting the oldest event of the most represented sender.
     fn missing_keys(&mut self, reply: &Value, now: Timestamp) -> Result<()> {
-        let ids: Vec<String> = serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
+        let ids: Vec<String> =
+            serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
         let mut waiting = BTreeMap::new();
         self.late.clear();
         for id in ids {
-            if waiting.contains_key(&id) { continue; }
-            let entry = self.waiting_since.remove(&id).unwrap_or_else(|| {
-                (now, reply["senders"][&id].as_str().unwrap_or("").to_owned())
-            });
-            if now >= entry.0.saturating_add(rtk_types::defaults::DEDUP_RETENTION) { continue; }
+            if waiting.contains_key(&id) {
+                continue;
+            }
+            let entry = self
+                .waiting_since
+                .remove(&id)
+                .unwrap_or_else(|| (now, reply["senders"][&id].as_str().unwrap_or("").to_owned()));
+            if now >= entry.0.saturating_add(rtk_types::defaults::DEDUP_RETENTION) {
+                continue;
+            }
             waiting.insert(id.clone(), entry);
             self.late.push(id);
         }
@@ -69,13 +75,26 @@ impl Known {
             for (_, sender) in waiting.values() {
                 *counts.entry(sender).or_insert(0usize) += 1;
             }
-            let Some(oldest) = self.late.iter().filter_map(|id| {
-                let (at, sender) = waiting.get(id)?;
-                Some((std::cmp::Reverse(*counts.get(sender)?), *at, id))
-            }).min_by_key(|(count, at, _)| (*count, *at)).map(|(_,_,id)| id.clone()) else { break };
+            let Some(oldest) = self
+                .late
+                .iter()
+                .filter_map(|id| {
+                    let (at, sender) = waiting.get(id)?;
+                    Some((std::cmp::Reverse(*counts.get(sender)?), *at, id))
+                })
+                .min_by_key(|(count, at, _)| (*count, *at))
+                .map(|(_, _, id)| id.clone())
+            else {
+                break;
+            };
             waiting.remove(&oldest);
             self.late.retain(|id| id != &oldest);
-            note!(Warn, Step::Bridge, "Matrix retry queue full, oldest event of busiest sender dropped", limit = 128usize);
+            note!(
+                Warn,
+                Step::Bridge,
+                "Matrix retry queue full, oldest event of busiest sender dropped",
+                limit = 128usize
+            );
         }
         self.waiting_since = waiting;
         Ok(())
@@ -195,7 +214,13 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
                 }
                 // The homeserver ID still locates files and replies. Only the
                 // custodian can supply an authenticated receipt position.
-                connection_event(Platform::Matrix, source, value, event["receipt"].as_str(), now)
+                connection_event(
+                    Platform::Matrix,
+                    source,
+                    value,
+                    event["receipt"].as_str(),
+                    now,
+                )
             })();
             match result {
                 Ok(event) => batch.events.push(event),
@@ -636,7 +661,12 @@ mod tests {
         assert_eq!(known.late.len(), 128);
         assert!(known.late.iter().any(|id| id == "new"));
         let held = json!({"late":known.late});
-        known.missing_keys(&held, now.saturating_add(rtk_types::defaults::DEDUP_RETENTION)).unwrap();
+        known
+            .missing_keys(
+                &held,
+                now.saturating_add(rtk_types::defaults::DEDUP_RETENTION),
+            )
+            .unwrap();
         assert!(known.late.is_empty());
     }
 

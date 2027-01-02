@@ -5204,7 +5204,10 @@ async fn remote_use_checks_both_tls_peers_and_the_custodian_identity() {
     rtk_env::failpoints::set("remote.before_greeting", rtk_env::failpoints::Action::Error);
     let interrupted = client.call(GateCall::Conformance, None).await;
     rtk_env::failpoints::remove("remote.before_greeting");
-    assert_eq!(interrupted.err().unwrap().outcome, rtk_types::Outcome::TargetUnavailable);
+    assert_eq!(
+        interrupted.err().unwrap().outcome,
+        rtk_types::Outcome::TargetUnavailable
+    );
     let (_, unsigned) = client.call(GateCall::Conformance, None).await.unwrap();
     assert!(unsigned.accepted_digest().is_err());
     pin_fixture(&mut client, &client_cert, &custodian, b"the custodian's");

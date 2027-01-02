@@ -150,7 +150,9 @@ impl Gateway {
     pub(crate) async fn publish_inventory(&self) -> Result<()> {
         // A delegate is announcing a change. Reconcile on the next feed turn
         // instead of waiting behind its broker acknowledgment.
-        let Ok(mut queued) = self.declarations.try_lock() else { return Ok(()) };
+        let Ok(mut queued) = self.declarations.try_lock() else {
+            return Ok(());
+        };
         let registrations = self.auth.registrations().await?;
         let host = self.endpoint.broker_operating_parties().await?;
         let mut failure = None;

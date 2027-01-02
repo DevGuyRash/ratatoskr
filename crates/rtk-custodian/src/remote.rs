@@ -199,8 +199,12 @@ impl RemoteClient {
                 })?;
             // The greeting precedes the call. A lost connection here cannot be a
             // decision on it, even for a non-idempotent use.
-            rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await.map_err(|_| Outcome::TargetUnavailable)?;
-            let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await.map_err(|_| Outcome::TargetUnavailable)?;
+            rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES)
+                .await
+                .map_err(|_| Outcome::TargetUnavailable)?;
+            let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
+                .await
+                .map_err(|_| Outcome::TargetUnavailable)?;
             let Greeting {
                 identity,
                 placement,
@@ -240,7 +244,9 @@ impl RemoteClient {
                 return Ok((GateAnswer::Refused(Outcome::UnsupportedForRecipient), seen));
             }
             sending = true;
-            rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await.map_err(|_| Error::unknown("remote custodian call interrupted"))?;
+            rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES)
+                .await
+                .map_err(|_| Error::unknown("remote custodian call interrupted"))?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
                 .await
                 .map_err(|_| Error::unknown("remote custodian answer missing"))?;
@@ -249,7 +255,13 @@ impl RemoteClient {
             Ok((answer, seen))
         })
         .await
-        .map_err(|_| if sending { Error::unknown("remote custodian deadline") } else { Outcome::TargetUnavailable.into() })?
+        .map_err(|_| {
+            if sending {
+                Error::unknown("remote custodian deadline")
+            } else {
+                Outcome::TargetUnavailable.into()
+            }
+        })?
     }
 }
 
