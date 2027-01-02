@@ -1327,10 +1327,8 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
         };
         (
             inquiry.answer(proposal.id, answer),
-            Some(format!(
-                "Decision {answer:?}. {}",
-                rtk_sdk::render_proposal(&proposal).map_err(domain)?.text
-            )),
+            // The signed proposal ID binds the inquiry but not its delivery deadline.
+            Some(format!("Decision {answer:?}. {}", inquiry.render())),
             Some(decision_deadline(&runtime, &proposal)),
         )
     } else if let Ok(encoded) =
@@ -1338,11 +1336,13 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
     {
         let proposal = encoded.decode().map_err(domain)?;
         let deadline = Some(decision_deadline(&runtime, &proposal));
-        match rtk_sdk::proposal_decision(&proposal).map_err(domain)? {
+        match own_decision(&runtime, &proposal)? {
             rtk_sdk::TypedDecision::HumanApproval(decision) => {
+                // The approval preview ends with the proposal ID and expiry. Both
+                // must follow from what the controller's commitment covers.
                 if decision.approval.approver_principal != runtime.principal()
                     || decision.approval.decision != rtk_proto::ApprovalDecision::Approve
-                    || decision.approval.expiry <= runtime.endpoint().now()
+                    || decision.approval.expiry != proposal.expiry
                 {
                     return Err(Error::refused(
                         Outcome::PolicyDenied,
@@ -1359,10 +1359,7 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
                 )
             }
             // Shown below as the statement it becomes, which is what gets signed.
-            rtk_sdk::TypedDecision::ControllerStatement(body) => {
-                own_decision(&runtime, &proposal)?;
-                (*body, None, deadline)
-            }
+            rtk_sdk::TypedDecision::ControllerStatement(body) => (*body, None, deadline),
             _ => return Err(Error::malformed("decision of a controller")),
         }
     } else {
@@ -1392,10 +1389,16 @@ pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path
         &rtk_proto::tagged_digest("ratatoskr.daemon.controller-statement", &statement)
             .map_err(domain)?,
     );
+    rtk_env::log::note!(
+        Debug,
+        rtk_env::log::Step::Admission,
+        "showing the controller decision from the statement or its checked opening before signing"
+    );
     input
         .confirmed_by_human(deadline, |code| {
             print(&serde_json::json!({
                 "rendered": shown,
+                "local_context": "The digest is this device's local fingerprint of the typed statement, including any private opening. The controller signs the statement, using a commitment for private consent. The fingerprint, device ID and confirmation code are local information.",
                 "digest": digest,
                 "code": code,
                 "device": runtime.device(),

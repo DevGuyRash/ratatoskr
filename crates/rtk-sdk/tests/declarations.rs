@@ -90,6 +90,21 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
         .await
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    let mut service = Destination {
+        id: DestinationId([0; 16]),
+        name: "example service".into(),
+        kind: DestinationKind::SecretUseDestination,
+        placement: Placement::Service {
+            operator: Some("operator".parse().unwrap()),
+            infrastructure: Some("provider".parse().unwrap()),
+        },
+    };
+    service.id = service.expected_id().unwrap();
+    let refused = sdk
+        .update_egress_destinations(space, vec![], vec![service.clone()])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
     sdk.maintain_declarations().await.unwrap();
     assert!(sdk.undeclared_egress(space).await.unwrap().unwrap().never);
 
@@ -99,6 +114,11 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
     ];
     let sent = sdk
         .declare_egress(space, Some(stated), Vec::new())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, WAIT).await.unwrap();
+    let sent = sdk
+        .update_egress_destinations(space, vec![], vec![service.clone()])
         .await
         .unwrap();
     client.wait_accepted(sent, WAIT).await.unwrap();
@@ -162,6 +182,7 @@ async fn a_declaration_is_renewed_from_what_still_runs_and_keeps_what_was_stated
     let (_, renewed) = held(sdk, space, alice.device).await.unwrap();
     assert_eq!(models(&renewed), models(&first));
     assert_eq!(models(&renewed).len(), 2);
+    assert!(renewed.destinations.contains(&service));
     assert!(!renewed.destinations.contains(&chat()));
 
     // Somebody's new word replaces the old one. No model at all is a statement too.

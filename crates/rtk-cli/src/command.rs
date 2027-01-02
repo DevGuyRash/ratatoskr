@@ -1801,7 +1801,7 @@ simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => Reput
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });
 simple_group!(AdmissionCommand { Reattest => AdmissionReattest });
-simple_group!(EgressOperation { PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
+simple_group!(EgressOperation { Status => SpaceGet, PrepareJoin => EgressPrepareJoin, Publish => EgressPublish, Refresh => EgressRefresh, Acknowledge => EgressAcknowledge });
 #[derive(Subcommand, Debug)]
 pub enum EgressCommand {
     /// Tell the members of a space where what this device reads goes. The device adds what it runs
@@ -1844,6 +1844,7 @@ impl EgressCommand {
         plain::<ops::EgressRefresh>(&EgressRefreshRequest {
             space,
             models: (!models.is_empty()).then(|| if none { Vec::new() } else { models.clone() }),
+            secret_destination: None,
             org_attestations: match signed {
                 Some(path) => serde_json::from_slice(
                     &std::fs::read(path).map_err(|_| SurfaceError::Malformed)?,
@@ -5142,6 +5143,23 @@ async fn warn_expiring(client: &SurfaceClient) {
             stopped.principal, stopped.evidence, stopped.remedy
         );
     }
+    if let Some(restricted) = result.server_restricted {
+        eprintln!("{restricted}");
+    }
+    if result
+        .device_checkpoint
+        .is_some_and(|checkpoint| checkpoint.regressed)
+    {
+        eprintln!(
+            "The server's record of this device is older than what this device or another member saw. No work with outside effects starts until you decide: read `rtk space recovery` for your spaces, and ask whoever runs the server whether it was restored."
+        );
+    }
+    for warning in result.identity_alerts {
+        eprintln!(
+            "The key log says of {} what no device here did: {}. {} Its name is {}.",
+            warning.principal, warning.description, warning.remedy, warning.alert
+        );
+    }
     if let Some(refused) = result.custodian_partners_refused {
         eprintln!(
             "The custodian did not confirm the partner list ({}). {}",
@@ -5184,6 +5202,9 @@ async fn warn_expiring(client: &SurfaceClient) {
             rtk_api::dto::ExpiringThing::Credential => "credential",
             rtk_api::dto::ExpiringThing::ConsentReview => "reviewed consent",
             rtk_api::dto::ExpiringThing::RecoveryObjection => "time to object to a recovery",
+            rtk_api::dto::ExpiringThing::StatementObjection => {
+                "time to object to a decision in the name"
+            }
         };
         eprintln!("The {what} of {} {when}: {}.", item.principal, item.remedy);
     }

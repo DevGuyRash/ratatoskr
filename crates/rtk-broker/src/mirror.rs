@@ -166,7 +166,7 @@ fn database(file: &Path) -> BrokerResult<Connection> {
     let db = Connection::open(file.with_extension("db")).map_err(storage)?;
     db.execute_batch(
         "PRAGMA page_size=4096; PRAGMA max_page_count=262144;
-        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;
+        PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA secure_delete=ON;
         CREATE TABLE IF NOT EXISTS entries(stream BLOB NOT NULL, pos INTEGER NOT NULL,
         sealed BLOB NOT NULL, PRIMARY KEY(stream,pos)) WITHOUT ROWID;",
     )

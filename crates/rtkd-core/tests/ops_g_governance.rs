@@ -2312,7 +2312,21 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
     let TypedAnswer::Guarantee(answer) = guarantee.answer() else {
         panic!("UX-18")
     };
-    assert_eq!(answer.guarantees.len(), 28);
+    let ids: std::collections::BTreeSet<_> = answer
+        .guarantees
+        .iter()
+        .map(|line| line.id.as_str())
+        .collect();
+    assert_eq!(ids.len(), answer.guarantees.len());
+    assert_eq!(
+        ids,
+        rtk_labels::guarantees::catalog()
+            .map(|entry| entry.id)
+            .collect()
+    );
+    for id in ["burn-and-expiry", "burn-receipts", "burn-key-erasure"] {
+        assert!(ids.contains(id), "{id}");
+    }
     let effects = answer
         .guarantees
         .iter()

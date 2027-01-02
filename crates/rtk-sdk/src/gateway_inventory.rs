@@ -175,6 +175,16 @@ pub(crate) fn pending_inventory(
 }
 
 impl Draft {
+    /// A refresh without a model statement can only amend a previous declaration.
+    fn for_refresh(ctx: &Ctx<'_>, space: SpaceId, stating_models: bool) -> Result<Self> {
+        if !stating_models && draft(ctx, space)?.is_none() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        let mut draft = Self::for_edit(ctx, space)?;
+        recompute(ctx, &mut draft)?;
+        Ok(draft)
+    }
+
     fn for_edit(ctx: &Ctx<'_>, space: SpaceId) -> Result<Self> {
         let generation = crate::space::load(ctx.tx, space)?.policy.generation;
         let mut draft = match draft(ctx, space)? {
@@ -711,11 +721,7 @@ impl Endpoint {
             .transpose()?;
         self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
-            if models.is_none() && draft(ctx, space)?.is_none() {
-                return Err(Outcome::PolicyInputStale.into());
-            }
-            let mut draft = Draft::for_edit(ctx, space)?;
-            recompute(ctx, &mut draft)?;
+            let mut draft = Draft::for_refresh(ctx, space, models.is_some())?;
             if let Some(models) = models {
                 let before: Vec<_> = draft
                     .declaration
@@ -839,7 +845,14 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
-            let mut draft = Draft::for_edit(ctx, space)?;
+            let mut draft = if added
+                .iter()
+                .any(|d| d.kind == rtk_labels::inventory::DestinationKind::SecretUseDestination)
+            {
+                Draft::for_refresh(ctx, space, false)?
+            } else {
+                Draft::for_edit(ctx, space)?
+            };
             draft.replace(&removed, added);
             draft.queue(ctx)
         })

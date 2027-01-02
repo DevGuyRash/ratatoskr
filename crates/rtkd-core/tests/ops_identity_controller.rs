@@ -218,6 +218,20 @@ async fn a_linked_device_vetoes_a_broadcast_controller_change() {
             .await,
     );
     assert_eq!(seen.pending, vec![pending]);
+    // Its person need not ask about controllers to hear of it.
+    let status = api::completed(d.call::<ops::DaemonStatus>(&Empty {}).await);
+    let told: Vec<_> = (status.expiring.iter())
+        .filter(|item| item.what == rtk_api::dto::ExpiringThing::StatementObjection)
+        .collect();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].principal, principal);
+    assert!(!told[0].lapsed);
+    assert!(told[0].remedy.contains("controller object"));
+    assert!(
+        told[0].remedy.contains(&pending.to_string()),
+        "{}",
+        told[0].remedy
+    );
     reported(
         b.call::<ops::IdentityVeto>(&IdentityVetoRequest {
             proposal: pending,
@@ -817,6 +831,15 @@ async fn an_unvetoed_change_matures_after_its_window_and_is_published_through_kt
     // The default 72-hour window passes with no veto, measured from the sequencer's time.
     daemon.clock.advance(DurationMs::from_hours(72));
     daemon.clock.advance(DurationMs::from_mins(1));
+    // The clock alone cannot tell us whether another device objected.
+    let waiting = rtkd_core::renewal::overdue(&daemon.runtime).await;
+    let notice = waiting
+        .iter()
+        .find(|item| item.what == rtk_api::dto::ExpiringThing::StatementObjection)
+        .unwrap();
+    assert!(notice.lapsed);
+    assert!(notice.remedy.contains("unknown"));
+    assert!(!notice.remedy.contains("controller object"));
     let published = tokio::time::timeout(WAIT, async {
         loop {
             match rtkd_core::identity::maintain_with(
@@ -7571,6 +7594,13 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
     assert_eq!(raised.state, SelfMonitorState::Alert);
     assert_eq!(raised.alerts.len(), 1);
     assert!(raised.alerts[0].description.contains("controller set"));
+    // §20. Nobody asks for alerts they don't know of: the status names it with the way out.
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert_eq!(status.identity_alerts.len(), 1);
+    let told = &status.identity_alerts[0];
+    assert_eq!(told.principal, f.members[0].principal());
+    assert_eq!(told.alert, raised.alerts[0].id);
+    assert!(told.remedy.contains("rtk device revoke"), "{}", told.remedy);
 
     reported(
         a.call::<ops::DeviceAcceptAlerts>(&IdentityAlertsAcceptRequest {
@@ -7600,6 +7630,8 @@ async fn an_owner_accepts_a_key_transparency_alert_about_its_own_addition() {
     let after = api::completed(a.call::<ops::DeviceAlerts>(&Empty {}).await);
     assert_eq!(after.state, SelfMonitorState::Fresh);
     assert!(after.alerts.is_empty());
+    let status = api::completed(a.call::<ops::DaemonStatus>(&Empty {}).await);
+    assert!(status.identity_alerts.is_empty());
     // What was accepted is expected from now on.
     assert_eq!(observe().await.state, rtk_sdk::MonitorState::Fresh);
     a.close().await;

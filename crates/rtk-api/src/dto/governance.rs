@@ -126,6 +126,10 @@ pub struct DaemonStatus {
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
+    /// What this device's server refuses since it was restored or lost part of its journals, and
+    /// who ends that (PRD §19). Absent while it serves everything, as far as it was last heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_restricted: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.
@@ -192,6 +196,24 @@ pub struct DaemonStatus {
     /// own and accepted one there (PRD §20.1). Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_codes: Vec<AcceptedRecoveryCode>,
+    /// What the key log says of an identity of this installation and no device here did, or two
+    /// versions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the
+    /// same. Absent while there is nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_alerts: Vec<IdentityWarning>,
+}
+
+/// A sign that somebody else acts for the identity `principal`, or that the key log lies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct IdentityWarning {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The name `device.accept-alerts` approves it by.
+    pub alert: String,
+    /// What was found.
+    pub description: String,
+    /// Who can do what, in words for a person.
+    pub remedy: String,
 }
 
 /// A first recovery code that this installation did not make for its identity `principal`, and that
@@ -335,6 +357,9 @@ pub enum ExpiringThing {
     /// The time in which a device that was there before can object to a recovery of the principal
     /// with its recovery code (PRD §4.6).
     RecoveryObjection,
+    /// The time in which a device can object to a signed decision that waits: a change of who
+    /// decides for the principal, another key's role, or a secret to be shown (PRD §12.9).
+    StatementObjection,
 }
 
 /// What the endpoint's broker client stopped at. Handling it failed in the endpoint's own

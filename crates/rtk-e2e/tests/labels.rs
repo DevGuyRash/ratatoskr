@@ -638,6 +638,7 @@ async fn a_member_renews_and_vouches_through_the_daemon() {
                 space,
                 models: None,
                 org_attestations: Vec::new(),
+                secret_destination: None,
             })
             .await,
     );

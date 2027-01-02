@@ -4534,6 +4534,9 @@
           "exported_objects": {
             "type": "string"
           },
+          "file_visibility": {
+            "type": "string"
+          },
           "history": {
             "type": "string"
           },
@@ -4578,6 +4581,7 @@
           "roster",
           "declared_destinations",
           "exported_objects",
+          "file_visibility",
           "operator_statement"
         ],
         "type": "object"
@@ -6385,6 +6389,13 @@
             ],
             "description": "What the endpoint's broker client stopped at because it could not handle it. Absent while\nnothing is held."
           },
+          "identity_alerts": {
+            "description": "What the key log says of an identity of this installation and no device here did, or two\nversions of that log which cannot both be true (PRD §7.6, §20). `device.alerts` lists the\nsame. Absent while there is nothing.",
+            "items": {
+              "$ref": "#/components/schemas/IdentityWarning"
+            },
+            "type": "array"
+          },
           "mirror_waits": {
             "items": {
               "$ref": "#/components/schemas/MirrorWait"
@@ -6464,6 +6475,13 @@
           },
           "secrets_unavailable": {
             "description": "Why the custodian cannot serve secrets while messaging continues.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "server_restricted": {
+            "description": "What this device's server refuses since it was restored or lost part of its journals, and\nwho ends that (PRD §19). Absent while it serves everything, as far as it was last heard.",
             "type": [
               "string",
               "null"
@@ -7595,6 +7613,17 @@
             },
             "maxItems": 256,
             "type": "array"
+          },
+          "secret_destination": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretDestinationDeclaration"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit."
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -9102,6 +9131,11 @@
           {
             "const": "recovery-objection",
             "description": "The time in which a device that was there before can object to a recovery of the principal\nwith its recovery code (PRD §4.6).",
+            "type": "string"
+          },
+          {
+            "const": "statement-objection",
+            "description": "The time in which a device can object to a signed decision that waits: a change of who\ndecides for the principal, another key's role, or a secret to be shown (PRD §12.9).",
             "type": "string"
           }
         ]
@@ -10887,6 +10921,9 @@
           "evidence": {
             "type": "string"
           },
+          "failure_mode": {
+            "type": "string"
+          },
           "id": {
             "type": "string"
           },
@@ -10896,6 +10933,12 @@
               "boolean",
               "null"
             ]
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
           },
           "statement": {
             "type": "string"
@@ -10918,6 +10961,9 @@
         "required": [
           "id",
           "statement",
+          "scope",
+          "issuer",
+          "failure_mode",
           "unchecked",
           "evidence"
         ],
@@ -11384,6 +11430,33 @@
         },
         "required": [
           "proposal"
+        ],
+        "type": "object"
+      },
+      "IdentityWarning": {
+        "description": "A sign that somebody else acts for the identity `principal`, or that the key log lies.",
+        "properties": {
+          "alert": {
+            "description": "The name `device.accept-alerts` approves it by.",
+            "type": "string"
+          },
+          "description": {
+            "description": "What was found.",
+            "type": "string"
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId"
+          },
+          "remedy": {
+            "description": "Who can do what, in words for a person.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "principal",
+          "alert",
+          "description",
+          "remedy"
         ],
         "type": "object"
       },
@@ -12498,7 +12571,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "host_proof_paths": {
             "description": "The opening paths on which the host cannot read it; empty when there is none.",
@@ -12514,8 +12590,11 @@
             "type": "string"
           },
           "live": {
-            "description": "Whether it serves anything now: neither revoked nor expired.",
-            "type": "boolean"
+            "description": "Whether the link is served now. If unknown, someone may still be able to open it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "readers": {
             "description": "Who can read what it opens.",
@@ -12525,7 +12604,10 @@
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "retrieval_mode": {
             "type": "string"
@@ -12555,9 +12637,6 @@
           "verb",
           "retrieval_mode",
           "expiry",
-          "live",
-          "redemptions",
-          "fetches",
           "readers",
           "host_proof_paths"
         ],
@@ -34510,6 +34589,10 @@
           "custodian_class": {
             "type": "string"
           },
+          "echoed": {
+            "description": "Whether this custodian recorded an echo on any page.",
+            "type": "boolean"
+          },
           "evidence": {
             "type": "string"
           },
@@ -34519,6 +34602,16 @@
           "leak_ledger": {
             "description": "The custodian's signed statement of that ledger, base64 of its canonical encoding. A later\none of the same lineage never shows less spent.",
             "type": "string"
+          },
+          "ledger_next": {
+            "description": "First sequence on the next page of this custodian's ledger, if any.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "lifetime_cap": {
             "format": "uint32",
@@ -34564,6 +34657,7 @@
           "leak_ledger",
           "statements",
           "use_ledger",
+          "echoed",
           "revoked",
           "evidence"
         ],
@@ -34831,6 +34925,26 @@
             "type": "object"
           }
         ]
+      },
+      "SecretDestinationDeclaration": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "infrastructure": {
+            "$ref": "#/components/schemas/OperatingParty"
+          },
+          "operator": {
+            "$ref": "#/components/schemas/OperatingParty"
+          }
+        },
+        "required": [
+          "id",
+          "operator",
+          "infrastructure"
+        ],
+        "type": "object"
       },
       "SecretEchoTrace": {
         "description": "The value or an encoding of it came back from a use and was withheld; never its bytes.",
@@ -37872,6 +37986,24 @@
             },
             "type": "array"
           },
+          "secret_destination_check": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the local comparison could not be completed."
+          },
+          "secret_destination_gaps": {
+            "description": "Local owner only. Secret-use destinations missing from this device's declaration.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "size_buckets": {
             "description": "What everything sealed for the space is padded to, in bytes (PRD §5).",
             "items": {
@@ -39055,6 +39187,37 @@
             },
             "required": [
               "secret"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "carried-secret": {
+                "properties": {
+                  "expiry": {
+                    "format": "uint64",
+                    "maximum": 18446744073709551615,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "handle": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "handle",
+                  "mode",
+                  "expiry"
+                ],
+                "type": "object"
+              }
+            },
+            "required": [
+              "carried-secret"
             ],
             "type": "object"
           },

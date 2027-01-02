@@ -417,6 +417,25 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     // signature. A different principal cannot discharge this obligation.
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     use rtk_custodian::serve::answer_gate;
+    let destinations = async |principal, space| {
+        answer_gate(
+            &world.custodian,
+            GateCall::UsedDestinations { principal, space },
+        )
+        .await
+    };
+    assert_eq!(
+        destinations(principal(AGENT), space()).await,
+        GateAnswer::UsedDestinations(vec![world.fake.origin.clone()])
+    );
+    assert_eq!(
+        destinations(principal(7), space()).await,
+        GateAnswer::UsedDestinations(vec![])
+    );
+    assert_eq!(
+        destinations(principal(AGENT), rtk_types::SpaceId::from_bytes([8; 16])).await,
+        GateAnswer::UsedDestinations(vec![])
+    );
     let pending = GateCall::Unposted {
         principal: principal(AGENT),
         after: 0,

@@ -38,6 +38,18 @@ pub struct EgressRefreshRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(length(max = 256))]
     pub org_attestations: Vec<Rce<rtk_proto::Signed<rtk_labels::inventory::OrgEgressAttestation>>>,
+    /// The local owner can add one destination from the use ledger to an existing declaration. Omit models and org_attestations for this edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_destination: Option<SecretDestinationDeclaration>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SecretDestinationDeclaration {
+    pub id: String,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub operator: OperatingParty,
+    #[schemars(with = "Via<OperatingParty>")]
+    pub infrastructure: OperatingParty,
 }
 /// The declaration is out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

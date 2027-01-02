@@ -93,7 +93,7 @@ impl fmt::Display for Skip {
 /// ports and directories.
 ///
 /// Servers listen on `127.0.0.1` only (no Unix sockets), trust local connections as user
-/// `postgres`, and run with data checksums on. These disposable clusters disable `fsync` and
+/// `postgres`, and run with data checksums on. These disposable clusters enable `fsync` and
 /// `full_page_writes`: they test process crashes, not OS crashes or power loss. Standalone
 /// clusters also default to `synchronous_commit = off`; a session testing acknowledged writes
 /// across a server crash must set it to `on` (as rtk-store-pg does). Replicated clusters keep
@@ -547,8 +547,8 @@ impl PgNode {
             "\n# rtk-testkit\n\
              listen_addresses = '127.0.0.1'\n\
              unix_socket_directories = ''\n\
-             fsync = off\n\
-             full_page_writes = off\n\
+             fsync = on\n\
+             full_page_writes = on\n\
              synchronous_commit = off\n\
              wal_keep_size = '256MB'\n",
         );

@@ -173,6 +173,13 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
                 )
             }),
     );
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "file metadata follows the submission and transfer paths independently of any operator statement",
+        space,
+        statements = inventory.operator_statements.len()
+    );
     Ok(SecurityAnswer::confidentiality(
         space,
         &inventory.current,
@@ -361,7 +368,51 @@ pub(super) fn kebab(value: &impl serde::Serialize) -> Result<String> {
 }
 
 async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Result<SecurityAnswer> {
-    let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
+    let current = async {
+        let (observed, declaration) = diagnostics::observed_link(runtime, link).await?;
+        let live = runtime
+            .sequencer_for(declaration.space)
+            .await?
+            .link_inventory(declaration.space)
+            .await
+            .map_err(domain)?
+            .contains_key(&link);
+        Ok::<_, Error>((declaration, live, observed.redemptions, observed.fetches))
+    }
+    .await;
+    let mut unknown = vec!["who holds the link: whoever was given it can pass it on".to_owned()];
+    let (declaration, live, redemptions, fetches) = match current {
+        Ok((declaration, live, uses, fetches)) => {
+            (declaration, Some(live), Some(uses), Some(fetches))
+        }
+        Err(error)
+            if matches!(
+                error.outcome(),
+                Outcome::TargetUnavailable | Outcome::TimedOut
+            ) =>
+        {
+            let Some(declaration) = runtime
+                .endpoint()
+                .committed_link_declaration(link)
+                .await
+                .map_err(domain)?
+            else {
+                return Err(error);
+            };
+            rtk_env::note!(
+                Warn,
+                rtk_env::log::Step::Disclosure,
+                "the sequencer did not answer, showing only the creator's committed link declaration",
+                outcome = error.outcome()
+            );
+            unknown.push(format!(
+                "whether the link still works and how often it was used or fetched. The sequencer did not answer ({}). Somebody may still be able to open it.",
+                error.outcome()
+            ));
+            (declaration, None, None, None)
+        }
+        Err(error) => return Err(error),
+    };
     // §13.5: a fragment is safe only where no page or redirect of an operator can read it.
     let native = match declaration.level {
         rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => vec![
@@ -376,28 +427,58 @@ async fn link_panel(runtime: &EndpointRuntime, link: rtk_types::LinkId) -> Resul
         verb: kebab(&declaration.verb)?,
         retrieval_mode: kebab(&declaration.mode)?,
         expiry: declaration.expiry,
-        live: runtime
-            .sequencer()
-            .await?
-            .link_inventory(declaration.space)
-            .await
-            .map_err(|_| Error::refused(Outcome::PolicyInputStale, "current link status unknown"))?
-            .contains_key(&link),
+        live,
         uses_allowed: declaration.uses,
-        redemptions: observed.redemptions,
-        fetches: observed.fetches,
+        redemptions,
+        fetches,
         shortener_sees_clicks: declaration.shortener_disclosure(),
         readers: declaration.audience().into(),
         host_proof_paths: native,
     })
-    .without(["who holds the link: whoever was given it can pass it on".to_owned()]))
+    .without(unknown))
 }
 
 async fn secret(
     context: &DispatchContext,
     handle: rtk_types::SecretHandleId,
 ) -> Result<SecurityAnswer> {
-    let panel = diagnostics::secret_panel(context, handle).await?;
+    let panel = match diagnostics::secret_panel(context, handle).await {
+        Ok(panel) => panel,
+        Err(error) if error.outcome() == Outcome::NotFound => {
+            let runtime = context.endpoint()?;
+            let endpoint = runtime.endpoint();
+            let Some(given) = endpoint.secret_given(handle).await.map_err(domain)? else {
+                return Err(error);
+            };
+            if !given.onward
+                || given.gift.creator == runtime.principal()
+                || given.recipients.contains(&runtime.device())
+            {
+                return Err(error);
+            }
+            // Reuse the source-side gates of secret.forward. A declaration alone
+            // cannot establish that this device holds a forwardable envelope.
+            let policy = endpoint
+                .forward_policy(given.message)
+                .await
+                .map_err(domain)?;
+            if policy.handle != handle
+                || policy
+                    .recipients
+                    .iter()
+                    .any(|r| r.principal == runtime.principal())
+            {
+                return Err(error);
+            }
+            rtk_env::note!(
+                Debug,
+                rtk_env::log::Step::Disclosure,
+                "the source permits carrying a sealed envelope for another recipient, with no local use ledger"
+            );
+            return Ok(SecurityAnswer::carried_secret(handle, given.gift.expires));
+        }
+        Err(error) => return Err(error),
+    };
     let statements = panel
         .handle
         .labels()
@@ -407,6 +488,11 @@ async fn secret(
         .cloned()
         .collect();
     let echoed = panel.echoed;
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "using the authorized custodian's adapter and enforcement facts for each use, whole history for echoes and one page for use details"
+    );
     let answer = SecurityAnswer::secret(ux::SecretAnswer {
         handle,
         mode: kebab(&panel.mode)?,
@@ -430,6 +516,8 @@ async fn secret(
                 .map_err(|_| Error::malformed("leak ledger statement"))?,
         ),
         statements,
+        echoed,
+        ledger_next: panel.ledger_next,
         use_ledger: panel
             .ledger
             .iter()
@@ -1085,6 +1173,13 @@ async fn guarantees(
         }
         views.push(view);
     }
+    rtk_env::note!(
+        Debug,
+        rtk_env::log::Step::Disclosure,
+        "reporting the scope and limits of each guarantee separately from its current status after evidence and withdrawal checks",
+        space,
+        guarantees = views.len()
+    );
     Ok(SecurityAnswer::guarantee(
         &views,
         &views

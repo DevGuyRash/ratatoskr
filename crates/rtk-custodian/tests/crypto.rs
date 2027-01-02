@@ -247,6 +247,9 @@ async fn a_jwt_use_returns_only_a_token_built_from_typed_claims() {
     let creator = Creator::new(1);
     let (policy, public) =
         generated_key(&env, &custodian, &creator, vec![jwt_clause()], None).await;
+    let panel = custodian.explain(policy.handle).await.unwrap();
+    assert!(panel.handle.labels().iter().any(|line| line
+        == "your agent can cause the gate to sign JWTs with typed claims as https://issuer.test within budget"));
     let cell = Cell::register(&custodian, env.now()).await;
     let answer = custodian
         .use_secret(jwt_call(&cell, &creator, &policy, 600, &env))
@@ -634,6 +637,15 @@ async fn webhook_deliveries_are_signed_for_the_pinned_sink_and_verify_mac_return
         env.now(),
     );
     import(&custodian, &creator, &policy, &value, env.now()).await;
+    let panel = custodian.explain(policy.handle).await.unwrap();
+    let labels = panel.handle.labels();
+    assert!(labels.iter().any(|line| line.contains("only the verdict")));
+    assert!(
+        labels
+            .iter()
+            .any(|line| line.contains("sign webhook payloads"))
+    );
+    assert!(!labels.iter().any(|line| line.contains("sign verdicts")));
     let cell = Cell::each_use(&custodian, env.now()).await;
     let payload = br#"{"subject":"order-1","type":"order.created"}"#;
     let mut call = cell.call(
@@ -1213,6 +1225,17 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     // The handle says what a decryption key's use is: a read right over everything to it.
     let explanation = custodian.explain(pgp_policy.handle).await.unwrap();
     assert_eq!(explanation.custody, CustodianClass::Sc1);
+    let labels = explanation.handle.labels();
+    assert!(
+        labels
+            .iter()
+            .any(|line| line == "read right over everything encrypted to that key")
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|line| line.contains("cause the gate to sign"))
+    );
 }
 
 /// SEC-7.11-ADAPTER-DECRYPT: refuse any secret key block containing a non-Curve25519 key.

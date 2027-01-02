@@ -42,6 +42,7 @@ pub(super) async fn dispatch(
             if view.closed.is_none() && !view.removed {
                 let missing = sdk.undeclared_egress(input.space).await.map_err(domain)?;
                 view.undeclared = missing.map(|missing| undeclared(input.space, &missing));
+                super::labels::check_secret_destinations(&context, &mut view).await;
             }
             crate::api::completed(operation, view)
         }

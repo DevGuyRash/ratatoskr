@@ -143,6 +143,7 @@ pub struct ConfidentialityAnswer {
     pub roster: Vec<RosterEntry>,
     pub declared_destinations: String,
     pub exported_objects: String,
+    pub file_visibility: String,
     pub operator_statement: Vec<String>,
 }
 
@@ -461,11 +462,11 @@ pub struct LinkAnswer {
     pub retrieval_mode: String,
     #[schemars(with = "u64")]
     pub expiry: Timestamp,
-    /// Whether it serves anything now: neither revoked nor expired.
-    pub live: bool,
+    /// Whether the link is served now. If unknown, someone may still be able to open it.
+    pub live: Option<bool>,
     pub uses_allowed: Option<u32>,
-    pub redemptions: u64,
-    pub fetches: u64,
+    pub redemptions: Option<u64>,
+    pub fetches: Option<u64>,
     pub shortener_sees_clicks: Option<String>,
     /// Who can read what it opens.
     pub readers: String,
@@ -521,6 +522,10 @@ pub struct SecretAnswer {
     /// The handle's own normative statements, one for every class of use it allows.
     pub statements: Vec<String>,
     pub use_ledger: Vec<SecretUseEntry>,
+    /// First sequence on the next page of this custodian's ledger, if any.
+    pub ledger_next: Option<u64>,
+    /// Whether this custodian recorded an echo on any page.
+    pub echoed: bool,
     pub revoked: bool,
     #[schemars(with = "String")]
     pub evidence: EvidenceStatus,
@@ -818,6 +823,9 @@ pub struct GuaranteeLine {
     pub bases: BTreeMap<String, crate::basis::Basis>,
     pub id: String,
     pub statement: String,
+    pub scope: String,
+    pub issuer: String,
+    pub failure_mode: String,
     /// `false` when a bound or condition fails; `null` when some condition was not checked or
     /// this build carries no evidence for the claim.
     pub in_force: Option<bool>,
@@ -852,6 +860,9 @@ impl GuaranteeLine {
                 .collect(),
             id: view.record.id.clone(),
             statement: view.record.statement.clone(),
+            scope: view.record.scope.clone(),
+            issuer: view.record.issuer.clone(),
+            failure_mode: view.record.failure_mode.clone(),
             in_force: if view.is_unavailable() && view.evidence_label != "unproven in this build" {
                 Some(false)
             } else if unchecked.is_empty() && view.assurance.is_some() {
@@ -887,6 +898,13 @@ pub enum TypedAnswer {
     Disclosure(DisclosureAnswer),
     Link(LinkAnswer),
     Secret(SecretAnswer),
+    CarriedSecret {
+        #[schemars(with = "String")]
+        handle: SecretHandleId,
+        mode: String,
+        #[schemars(with = "u64")]
+        expiry: Timestamp,
+    },
     Consent(ConsentAnswer),
     ConsentSelfLoosening {
         #[schemars(with = "Option<String>")]
@@ -997,6 +1015,7 @@ impl SecurityAnswer {
                 .collect(),
             declared_destinations: plaintext.render(),
             exported_objects: objects.render(),
+            file_visibility: crate::catalog::FILE_VISIBILITY.join("\n"),
             operator_statement,
         };
         let mut text = [
@@ -1004,6 +1023,7 @@ impl SecurityAnswer {
             answer.history.as_str(),
             answer.declared_destinations.as_str(),
             answer.exported_objects.as_str(),
+            answer.file_visibility.as_str(),
         ]
         .join("\n");
         text.push('\n');
@@ -1069,17 +1089,20 @@ impl SecurityAnswer {
             answer.level,
             answer.verb,
             answer.retrieval_mode,
-            if answer.live {
-                "live"
-            } else {
-                "no longer served"
+            match answer.live {
+                Some(true) => "live",
+                Some(false) => "no longer served",
+                None => "current status unknown. Someone may still be able to open this link",
             },
             when(answer.expiry),
-            answer.redemptions,
-            answer
-                .uses_allowed
-                .map(|allowed| format!(" of {allowed} times"))
-                .unwrap_or_else(|| " times, without a limit".into()),
+            answer.redemptions.map_or_else(
+                || "an unknown number of times".to_owned(),
+                |n| format!("{n} times")
+            ),
+            answer.uses_allowed.map_or_else(
+                || ", without a limit".to_owned(),
+                |limit| format!(", limit {limit}")
+            ),
             answer.readers,
             if answer.host_proof_paths.is_empty() {
                 "no opening path".into()
@@ -1094,12 +1117,41 @@ impl SecurityAnswer {
         );
         Self::new(QuestionId::Ux7, TypedAnswer::Link(answer), text)
     }
+    /// S1 (§7.11). This carrier has no local use path or ledger for the envelope.
+    pub fn carried_secret(handle: SecretHandleId, expiry: Timestamp) -> Self {
+        Self::new(
+            QuestionId::Ux8,
+            TypedAnswer::CarriedSecret { handle, mode: "S1".into(), expiry },
+            format!("S1 carry. This agent can carry the sealed envelope until {}. It cannot open it or use the secret through this envelope.", when(expiry)),
+        ).without(["the recipient's custody, uses, leakage budget and recorded echoes".to_owned()])
+    }
+
     pub fn secret(answer: SecretAnswer) -> Self {
         let mut text = if answer.revoked {
             "Revoked: no new use of it is allowed.\n".to_owned()
         } else {
             String::new()
         };
+        text.push_str(&format!(
+            "{}. Custodian {} ({}). Charged channels here have spent {} bits, with {} remaining and a lifetime cap of {}.\n",
+            answer.mode,
+            answer.custodian_class,
+            if answer.attested { "attested" } else { "declared" },
+            answer.bits_spent,
+            answer.bits_remaining,
+            answer.lifetime_cap
+        ));
+        if answer.echoed {
+            text.push_str(
+                "This custodian recorded an echo of the value. Rotate it at its source.\n",
+            );
+        }
+        if let Some(next) = answer.ledger_next {
+            text.push_str(&format!(
+                "Only the first ledger page is included. Continue with `rtk explain secret {}@{next}`.\n",
+                answer.handle
+            ));
+        }
         text.push_str(&answer.statements.join("\n"));
         Self::new(QuestionId::Ux8, TypedAnswer::Secret(answer), text)
     }
@@ -1239,13 +1291,13 @@ impl SecurityAnswer {
                 "Verified: your view matched another member's, and it is still current."
             }
             VerificationState::Missing => {
-                "Missing: no member's view was ever compared with yours here."
+                r#"Missing: no member's view was ever compared with yours here. Another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Stale => {
-                "Stale: a comparison matched once, and it no longer covers the present."
+                r#"Stale: a comparison matched once, and it no longer covers the present. Repeat it: another member and you each run `rtk checkpoint --args '{"space":"SPACE"}'` and read the digits to each other on a call you trust."#
             }
             VerificationState::Contradicted => {
-                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused."
+                "Contradicted: two signed views of this space cannot both be true. Sending is stopped and automation is paused. `rtk space recovery SPACE` says whose evidence conflicts and how to go on. Tell the other members outside this space."
             }
         };
         Self::new(
@@ -1383,7 +1435,9 @@ impl SecurityAnswer {
             .collect();
         let mut text = guarantees
             .iter()
-            .map(|line| {
+            .zip(views)
+            .map(|(line, view)| {
+                use crate::guarantees::AssuranceLevel;
                 let mut text = match &line.unavailable {
                     Some(reason) => format!("{}: unavailable ({reason})", line.id),
                     None => format!(
@@ -1392,11 +1446,23 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
-                if line.id == "effects"
-                    || crate::guarantees::BURN_GUARANTEES.contains(&line.id.as_str())
-                {
-                    text.push_str(". ");
-                    text.push_str(&line.statement);
+                text.push_str(&format!(
+                    "\n  Build evidence: {}\n  Design: {}\n  Scope: {}\n  Issuer: {}\n  Failure mode: {}",
+                    line.evidence, line.statement, line.scope, line.issuer, line.failure_mode
+                ));
+                let record = &view.record;
+                match record.assurance {
+                    AssuranceLevel::Enforced | AssuranceLevel::EnforcedConditional => {
+                        text.push_str(&format!("\n  Component: {}", record.component));
+                    }
+                    AssuranceLevel::Verified => text.push_str(&format!(
+                        "\n  Detection by {}: {}.\n  When: {}.\n  Outside detection: {}.",
+                        record.detector, record.procedure, record.detection_latency, record.detection_does_not_cover
+                    )),
+                    AssuranceLevel::Advisory => text.push_str(&format!(
+                        "\n  Maximum overshoot: {}", record.maximum_overshoot
+                    )),
+                    AssuranceLevel::NotProvided | AssuranceLevel::Unavailable => {}
                 }
                 for (name, holds) in &line.conditions {
                     let state = match (holds, line.bases.get(name)) {

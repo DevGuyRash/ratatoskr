@@ -662,6 +662,103 @@ async fn one_use_per_minute(backend: common::Backend) {
     );
     assert!(scanner.scan(run.output.as_bytes()).is_empty());
     assert_eq!(fixture.api.authorized(), 1);
+    // §2 P2. The ledger survives a restart. Merely inspecting it must never
+    // publish a service to the group or repeat the use.
+    fixture.restart(None).await;
+    let space = fixture.up.solo.space;
+    let args = serde_json::json!({"space":space}).to_string();
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "status", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let view: SpaceView = serde_json::from_value(answer["reply"]["result"].clone()).unwrap();
+    assert_eq!(view.secret_destination_check, None);
+    let [gap] = view.secret_destination_gaps.as_slice() else {
+        panic!("expected one private destination warning")
+    };
+    let origin = fixture.api.origin();
+    assert!(gap.contains(&origin) && !gap.contains(&handle.to_string()));
+    assert!(!view.label_text.contains(&origin));
+    let before = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(!before.declared_destinations.contains(&origin));
+    let (_, command) = gap.split_once("rtk egress refresh --args '").unwrap();
+    let (request, _) = command.split_once('\'').unwrap();
+    assert!(!request.contains(&origin));
+    assert!(serde_json::from_str::<EgressRefreshRequest>(request).is_err());
+    let mut input: serde_json::Value = serde_json::from_str(request).unwrap();
+    input["secret_destination"]["operator"] = "example-service".into();
+    input["secret_destination"]["infrastructure"] = "example-infrastructure".into();
+    let mut mixed = input.clone();
+    mixed["models"] = serde_json::json!([]);
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &mixed.to_string()], None)
+        .await;
+    assert!(!status.success(), "{answer}");
+    assert_eq!(answer["reply"]["outcome"], "malformed");
+
+    // State the models separately. Neither this nor a renewal may publish a private hint.
+    let (status, answer) = fixture
+        .daemon
+        .cli(
+            &[
+                "egress",
+                "declare",
+                "--space",
+                &space.to_string(),
+                "--model",
+                "local",
+            ],
+            None,
+        )
+        .await;
+    assert!(status.success(), "{answer}");
+    let stated = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(stated.declared_destinations.contains("local model"));
+    assert!(!stated.declared_destinations.contains(&origin));
+    let request = input.to_string();
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &request], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["egress", "refresh", "--args", &args], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let after = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceInventory>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(after.declared_destinations.contains("local model"));
+    assert!(
+        after
+            .declared_destinations
+            .contains(&format!("secret-use destination \"{origin}\""))
+    );
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SpaceGet>(&SpaceRequest { space })
+            .await,
+    );
+    assert!(view.secret_destination_gaps.is_empty());
+    assert_eq!(view.secret_destination_check, None);
+    assert_eq!(fixture.api.authorized(), 1);
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]
