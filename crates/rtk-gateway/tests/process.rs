@@ -2384,9 +2384,20 @@ async fn scenario(mut env: Env) {
     tls_renewal::exercise(&config, &path("config.json")).await;
     // The organization's root changes hands while the gateway is stopped (§18.6). It follows at its
     // next start, with the connection file it has: the old root and the signers vouch for the new.
+    let (rotation, root) = rotated_root(&pki);
     sender
         .endpoint
-        .publish_org_root(&sender_client, rotated_root(&pki))
+        .publish_org_root(&sender_client, rotation)
+        .await
+        .unwrap();
+    // The old root's assurance about the sender's deciding device no
+    // longer counts. Renew the same posture before the next review (§20.1).
+    let posture = pki
+        .posture(&sender.endpoint, 2, rtk_types::EnforcementClass::X0)
+        .await;
+    sender
+        .endpoint
+        .record_posture(rtk_proto::Signed::sign(posture.statement, &root).unwrap())
         .await
         .unwrap();
     let followed = || {
@@ -2541,7 +2552,7 @@ fn transparency_warnings(log: &Path) -> Vec<serde_json::Value> {
 }
 
 /// The statement by which the organization of `pki` gives itself another root.
-fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
+fn rotated_root(pki: &sdk::Pki) -> (rtk_sdk::OrgRootStatement, SigningKey) {
     let now = pki.now();
     let root = SigningKey::generate(&mut SeededRng::from_u64(77), KeyClass::OrgRoot);
     let authority = rtk_identity::IdentityAuthorityKeyCertificate::sign(
@@ -2568,7 +2579,7 @@ fn rotated_root(pki: &sdk::Pki) -> rtk_sdk::OrgRootStatement {
     )
     .unwrap();
     rotation.add_signer(&pki.authority).unwrap();
-    rtk_sdk::OrgRootStatement::Rotation { rotation }
+    (rtk_sdk::OrgRootStatement::Rotation { rotation }, root)
 }
 
 // The remote custodian runs on a worker, while the scenario runs on the
