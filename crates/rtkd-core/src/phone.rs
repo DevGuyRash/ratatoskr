@@ -1276,7 +1276,7 @@ impl<G: Gate + 'static> Telephone<G> {
         let labelled = async {
             loop {
                 let session = endpoint.call_session(announcement).await.map_err(refused)?;
-                if session.phones.contains_key(&self.runtime.device()) {
+                if session.has_own_phone() {
                     return Ok(());
                 }
                 if changes.changed().await.is_err() {
@@ -1475,16 +1475,11 @@ impl<G: Gate + 'static> View<G> {
             return Err(End::Over(Outcome::PolicyDenied));
         }
         let session = endpoint.call_session(announcement).await.map_err(refused)?;
-        if !session.call.is_active()
-            || !session
-                .call
-                .participants()
-                .contains_key(&self.runtime.device())
-        {
+        if !session.call.is_active() || session.own_stream().is_none() {
             return Err(End::Over(Outcome::TargetUnavailable));
         }
         // Left and joined again by somebody else at this daemon: the voice has no label any more.
-        if !session.phones.contains_key(&self.runtime.device()) {
+        if !session.has_own_phone() {
             return Err(End::Over(Outcome::PolicyDenied));
         }
         let blocked = match endpoint
@@ -1505,7 +1500,7 @@ impl<G: Gate + 'static> View<G> {
             .call_speakers(announcement)
             .await
             .map_err(refused)?;
-        speakers.remove(&self.runtime.device());
+        speakers.retain(|place, _| !session.is_own(*place));
         let allowed = self
             .bridge
             .heard_by_phone(&self.registration, speakers.values().copied().collect())

@@ -515,7 +515,7 @@ impl Endpoint {
                 if space.is_operational()
                     && crate::space::roster(ctx, space.space)?
                         .iter()
-                        .any(|member| member.device == device)
+                        .any(|member| (member.principal, member.device) == (principal, device))
                 {
                     spaces.push(space.space);
                 }

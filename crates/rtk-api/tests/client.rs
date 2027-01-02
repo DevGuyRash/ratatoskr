@@ -697,6 +697,7 @@ async fn call_success_comes_from_the_executor_and_pair_refusal_names_the_record(
             forwarded_by: None,
             forwarder_logging: None,
             participants: vec![rtk_types::DeviceId::from_bytes([3; 16])],
+            own: None,
             muted: vec![],
             recorders: vec![],
             active: true,

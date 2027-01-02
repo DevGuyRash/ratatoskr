@@ -3810,6 +3810,17 @@
             },
             "type": "array"
           },
+          "own": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DeviceId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "This device's own entry among `participants`, while it takes part. It is not the device's number\nwhere somebody else in the space had that number first."
+          },
           "participants": {
             "items": {
               "$ref": "#/components/schemas/DeviceId"

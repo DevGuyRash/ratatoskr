@@ -304,9 +304,10 @@ pub(crate) fn check_floor(
             return Err(Outcome::SeparationRequired.into());
         }
         for member in devices {
-            let presented = postures
-                .iter()
-                .find(|posture| posture.statement.device == member.device);
+            let presented = postures.iter().find(|posture| {
+                let of = &posture.statement;
+                (of.principal, of.device) == (member.principal, member.device)
+            });
             let device = (*principal, member.device);
             check_device_floor(ctx, record, device, rights, presented, ctx.now)?;
         }

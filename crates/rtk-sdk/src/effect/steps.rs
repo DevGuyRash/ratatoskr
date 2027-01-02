@@ -206,8 +206,10 @@ impl EffectRunner {
                 else {
                     return Ok(None);
                 };
+                let own =
+                    crate::device_rotation::signed_here(ctx, record.statement.executor, &record)?;
                 let step = record.statement;
-                if step.executor != ctx.inner.device
+                if !own
                     || under_way(ctx, attempt)
                     || !holds_reconcile(ctx, space)?
                     || !unresolved_attempts(ctx, space, request)?.contains(&attempt)

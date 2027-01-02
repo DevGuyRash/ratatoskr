@@ -1777,7 +1777,11 @@ fn judge_in_space(
     let mut asked = None;
     for carried in &standing.approvals {
         // An approver that is not in the group any more does not count, nor one that is no human.
-        let Ok(signer) = Author::of(roster, carried.device) else {
+        let Ok(signer) = Author::of(
+            roster,
+            carried.approval.statement.approver_principal,
+            carried.device,
+        ) else {
             continue;
         };
         let Some(devices) =

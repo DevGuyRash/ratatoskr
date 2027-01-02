@@ -1141,7 +1141,9 @@ pub(crate) fn left_before_return(
 ) -> Result<()> {
     if let Some(sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, person))?
         && let Some(device) = sent.admitting_device()
-        && !roster.iter().any(|member| member.device == device)
+        && !roster
+            .iter()
+            .any(|member| (member.principal, member.device) == (person, device))
         && permission::is_open(ctx, space, person, &sent.invitation)?
     {
         put_sent(ctx, &sent.at(Phase::Close(Next::Again)))?;

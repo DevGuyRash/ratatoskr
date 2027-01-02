@@ -945,7 +945,7 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     {
         crate::label_state::record_event(ctx, log.space, &EvidenceEvent::Outcome(outcome.clone()))?;
         let observed = &outcome.statement;
-        if observed.executor == ctx.inner.device
+        if crate::device_rotation::signed_here(ctx, observed.executor, outcome)?
             && observed.status == OutcomeStatus::Done
             && let Some(intent) = &log.disclosure
             && intent.statement.attempt_id == observed.attempt_id
@@ -3371,7 +3371,6 @@ fn inherit_attempt_history(
     let own = log.record.as_ref();
     let newest = latest_of(ctx, log.space, log.request, records.iter().chain(own))?;
     let own_is_newest = own.is_some() && newest == own;
-    let me = ctx.inner.device;
     let mut sends = 0_u64;
     let mut others = 0_u64;
     let mut first = None;
@@ -3386,7 +3385,8 @@ fn inherit_attempt_history(
             let start = (seq, attempt.time);
             first = Some(first.map_or(start, |old| start.min(old)));
             sends += 1;
-            others += u64::from(attempt.executor != me);
+            let own = crate::device_rotation::signed_here(ctx, attempt.executor, record)?;
+            others += u64::from(!own);
         }
     }
     if class == EffectClass::E2
@@ -3765,6 +3765,16 @@ impl<S: ExternalSystem> Run<'_, S> {
             &checks,
             now,
         )?;
+        let previous = log.record.clone();
+        let own = self
+            .endpoint()
+            .run(move |ctx| {
+                previous.map_or(Ok(false), |previous| {
+                    let executor = previous.statement.executor;
+                    crate::device_rotation::signed_here(ctx, executor, &previous)
+                })
+            })
+            .await?;
         if log.record_acked
             && log.record.as_ref().is_some_and(|previous| {
                 let previous = &previous.statement;
@@ -3772,10 +3782,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     && match machine.classification().class() {
                         // Another holder cannot exclude a POST, even on a miss.
                         // Only our own durable PB2 state proves we never started.
-                        EffectClass::E2 => {
-                            previous.executor != self.endpoint().device()
-                                || log.call_started == Some(previous.attempt_id)
-                        }
+                        EffectClass::E2 => !own || log.call_started == Some(previous.attempt_id),
                         EffectClass::E3 => {
                             machine.classification().stance() == E3Stance::AtLeastOnce
                         }
@@ -4682,6 +4689,7 @@ fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux:
 }
 
 /// Where the message with what `sender` says `attempt` was answered is held.
+/// By the sender's place in the space of the attempt.
 pub(crate) fn details_key(attempt: AttemptId, sender: DeviceId) -> Vec<u8> {
     [&attempt.as_bytes()[..], &sender.as_bytes()[..]].concat()
 }
@@ -4694,11 +4702,14 @@ const LATE_ANSWER: usize = 4096;
 fn late_answer(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    attempt: Option<&AttemptRecord>,
+    attempt: Option<&Signed<AttemptRecord>>,
 ) -> Result<Option<rtk_labels::ux::LateAnswer>> {
-    let Some(attempt) = attempt.filter(|attempt| attempt.executor != ctx.inner.device) else {
+    let Some(attempt) = attempt else {
         return Ok(None);
     };
+    if crate::device_rotation::signed_here(ctx, attempt.statement.executor, attempt)? {
+        return Ok(None);
+    }
     let Some((told_at, response)) = settlement::sent_answer(ctx, space, attempt)? else {
         return Ok(None);
     };
@@ -4712,7 +4723,7 @@ fn late_answer(
         Err(_) => None,
     };
     Ok(Some(rtk_labels::ux::LateAnswer {
-        device: attempt.executor,
+        device: attempt.statement.executor,
         told_at,
         status: response.status,
         text: text.filter(|text| !text.is_empty()).map(str::to_owned),
@@ -4908,6 +4919,7 @@ impl Endpoint {
                     Some(log) if latest.is_some() && latest == own => held_answer(ctx, log)?,
                     _ => None,
                 };
+                let late_answer = late_answer(ctx, id, latest)?;
                 let attempt = latest.map(|r| &r.statement);
                 inbox.effects.push(rtk_labels::ux::UnknownEffect {
                     space: id,
@@ -4920,7 +4932,7 @@ impl Endpoint {
                     evidence_gap: true,
                     call_started: None,
                     held_answer,
-                    late_answer: late_answer(ctx, id, attempt)?,
+                    late_answer,
                     may_reconcile,
                 });
             }
@@ -4965,7 +4977,11 @@ impl Endpoint {
                     Standing::Answered if include_missing_results => continue,
                     Standing::Answered => false,
                 };
-                let attempt = log.record.as_ref().map(|record| &record.statement);
+                let signed = log.record.as_ref();
+                let own_attempt = signed.map_or(Ok(false), |signed| {
+                    crate::device_rotation::signed_here(ctx, signed.statement.executor, signed)
+                })?;
+                let attempt = signed.map(|record| &record.statement);
                 inbox.effects.push(rtk_labels::ux::UnknownEffect {
                     space: id,
                     request: log.request,
@@ -4982,10 +4998,10 @@ impl Endpoint {
                             None => false,
                         },
                     call_started: attempt
-                        .filter(|attempt| attempt.executor == ctx.inner.device)
+                        .filter(|_| own_attempt)
                         .map(|attempt| log.call_started == Some(attempt.attempt_id)),
                     held_answer: held_answer(ctx, &log)?,
-                    late_answer: late_answer(ctx, id, attempt)?,
+                    late_answer: late_answer(ctx, id, signed)?,
                     may_reconcile,
                 });
             }
@@ -5063,7 +5079,9 @@ impl Endpoint {
                     if !gap
                         && outcome.is_none()
                         // Of its own steps this device knows whether they still go on.
-                        && if attempt.effect_id != effect && attempt.executor == ctx.inner.device {
+                        && if attempt.effect_id != effect
+                            && crate::device_rotation::signed_here(ctx, attempt.executor, candidate)?
+                        {
                             steps::under_way(ctx, attempt.attempt_id)
                         } else {
                             held.claim.as_ref().is_some_and(|claim| {
@@ -5086,7 +5104,7 @@ impl Endpoint {
                         evidence_gap: gap,
                         call_started: None,
                         held_answer: None,
-                        late_answer: late_answer(ctx, id, Some(attempt))?,
+                        late_answer: late_answer(ctx, id, Some(candidate))?,
                         may_reconcile,
                     });
                 }

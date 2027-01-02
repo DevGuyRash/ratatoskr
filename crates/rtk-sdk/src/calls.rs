@@ -230,7 +230,8 @@ pub struct CallPhone {
 /// The longest account name a bridge may give a telephone.
 const MAX_CALLER: usize = 128;
 
-/// The current call of a space, as every member derives it.
+/// The current call of a space, as every member derives it. Its devices go by their places in the
+/// space: two people can have one device number, and each has its own voice and keys.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CallSession {
     pub announcement: MessageRef,
@@ -254,8 +255,31 @@ pub struct CallSession {
     pub phones: BTreeMap<DeviceId, CallPhone>,
     /// When a member asked the starter whether it still serves the call, until it answers.
     pub checked: Option<Timestamp>,
+    /// This device's own place, which each reading fills in and nothing stores.
+    #[serde(skip)]
+    own: Option<DeviceId>,
 }
 impl CallSession {
+    /// Whether `place` is this device's own in the space of the call.
+    pub fn is_own(&self, place: DeviceId) -> bool {
+        self.own == Some(place)
+    }
+    /// The stream this device takes part with.
+    pub fn own_stream(&self) -> Option<StreamInstance> {
+        self.call.participants().get(&self.own?).copied()
+    }
+    /// Whether this device carries a telephone in the call.
+    pub fn has_own_phone(&self) -> bool {
+        self.own.is_some_and(|own| self.phones.contains_key(&own))
+    }
+    /// Whether this device runs the call.
+    pub fn is_owner(&self) -> bool {
+        self.is_own(self.call.owner())
+    }
+    /// This device's own place in the space of the call.
+    pub fn own_place(&self) -> Option<DeviceId> {
+        self.own
+    }
     /// What this build can claim about the call's media (PRD §6.14, §22.3): its transport has
     /// no §22.4 review record, so every call is `unreviewed`, which surfaces label "unproven in
     /// this build". Nothing a call does upgrades it.
@@ -350,7 +374,7 @@ fn authority(
     }
     let may = |right: &str| crate::authority::may(ctx, &record, principal, &Right::new(right)?);
     Ok(Authority {
-        device,
+        device: crate::chain::slot(ctx.tx, space, principal, device)?,
         start: may("call:start")?,
         join: may("call:join")?,
         administer: may("space:admin")?,
@@ -362,7 +386,7 @@ fn authority(
 /// Departed devices lose their participation here and their media keys at this epoch, as does a
 /// device readmitted with a fresh leaf, which may join again. A call whose starter departed or was
 /// readmitted ends, and so does the participation of whoever's right to it has lapsed by the
-/// commit's sequenced time `at`.
+/// commit's sequenced time `at`. `adds` and `removes` are places.
 pub(crate) fn commit_applied(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -428,7 +452,8 @@ fn lapsed(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<Vec<DeviceId>> {
     let record = space::load(ctx.tx, space)?;
     let join = Right::new("call:join")?;
     let mut lapsed = Vec::new();
-    for member in space::roster(ctx, space)? {
+    let roster = space::roster(ctx, space)?;
+    for member in crate::chain::placed(ctx.tx, space, &roster)? {
         if state.call.participants().contains_key(&member.device)
             && !crate::authority::may(ctx, &record, member.principal, &join)?
         {
@@ -443,7 +468,8 @@ fn lapsed(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<Vec<DeviceId>> {
 fn forfeited(ctx: &mut Ctx<'_>, state: &CallSession) -> Result<bool> {
     let owner = state.call.owner();
     let space = state.call.space();
-    let Some(starter) = space::roster(ctx, space)?
+    let roster = space::roster(ctx, space)?;
+    let Some(starter) = crate::chain::placed(ctx.tx, space, &roster)?
         .into_iter()
         .find(|member| member.device == owner)
     else {
@@ -545,7 +571,7 @@ fn apply(
     message: MessageRef,
     thread: ThreadId,
     sender: PrincipalId,
-    device: DeviceId,
+    number: DeviceId,
     command: CallCommand,
     at: Timestamp,
 ) -> Result<()> {
@@ -558,7 +584,8 @@ fn apply(
     // The call ended with its starter's right to it, right here.
     let forfeited = running && !active(ctx.tx)?;
     // This guard runs on raw sequenced input as well as the sending path, before writes.
-    let actor = authority(ctx, message.space, sender, device)?;
+    let actor = authority(ctx, message.space, sender, number)?;
+    let device = actor.device;
     let space = message.space;
     match command {
         CallCommand::Start {
@@ -599,12 +626,13 @@ fn apply(
             let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(id, message))?);
             let mut unique = [0; 16];
             unique.copy_from_slice(&digest[..16]);
+            let roster = crate::chain::placed(ctx.tx, space, &snapshot.members)?;
             let call = Call::start(
                 actor,
                 StartCall {
                     id: CallId(unique),
                     space,
-                    roster: snapshot.members.iter().map(|m| m.device).collect(),
+                    roster: roster.iter().map(|m| m.device).collect(),
                     epoch: snapshot.epoch,
                     bandwidth,
                     mode,
@@ -626,6 +654,7 @@ fn apply(
                     recordings: BTreeMap::new(),
                     phones: BTreeMap::new(),
                     checked: None,
+                    own: None,
                 },
             )?;
             ctx.tx.delete(RESERVED, space.as_bytes())?;
@@ -672,7 +701,7 @@ fn apply(
                         return Err(Outcome::PolicyDenied.into());
                     }
                     let at = (message.seq, at);
-                    record(ctx, &mut state, (sender, device), &proof, at)?;
+                    record(ctx, &mut state, (sender, number), &proof, at)?;
                 }
                 CallCommand::Join {
                     announcement,
@@ -772,7 +801,7 @@ fn apply(
                     let heard_by = format!(
                         "{} for this call. {}",
                         provider,
-                        carrier(ctx, space, device)?
+                        carrier(ctx, space, (sender, number))?
                     );
                     state.phones.insert(device, CallPhone { caller, heard_by });
                 }
@@ -787,7 +816,8 @@ fn apply(
                     {
                         return Err(Outcome::PolicyDenied.into());
                     }
-                    let whose = space::roster(ctx, space)?
+                    let roster = space::roster(ctx, space)?;
+                    let whose = crate::chain::placed(ctx.tx, space, &roster)?
                         .into_iter()
                         .find(|member| member.device == target)
                         .ok_or(Outcome::NotAdmitted)?
@@ -819,11 +849,11 @@ fn apply(
 
 /// Who hears what `device` puts on a telephone: the voice bridge its plaintext declaration names to
 /// the space (§7.5, §17.6). A device that declared none carries no telephone.
-fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
+fn carrier(ctx: &Ctx<'_>, space: SpaceId, of: (PrincipalId, DeviceId)) -> Result<String> {
     crate::gateway_inventory::records(ctx, space)?
         .into_iter()
         .map(|inventory| inventory.statement.declaration.statement)
-        .find(|declaration| declaration.device == device)
+        .find(|declaration| (declaration.member, declaration.device) == of)
         .into_iter()
         .flat_map(|declaration| declaration.destinations)
         .find_map(|destination| match destination.kind {
@@ -852,12 +882,14 @@ fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
         .ok_or(Outcome::PolicyDenied.into())
 }
 
-/// Local explanation only. Never persist this member-specific text in shared state.
-fn explain_phones(ctx: &mut Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
+/// `state` as this device is shown it. Never persist what is member-specific here in shared state.
+fn shown(ctx: &mut Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
+    state.own = Some(crate::chain::own_slot(ctx, state.call.space())?);
     if !state.phones.is_empty() {
         let space = state.call.space();
         let me = ctx.principal()?;
         let roster = space::shown_roster(ctx, space)?;
+        let roster = crate::chain::placed(ctx.tx, space, &roster)?;
         let attachments = crate::bridge_approval::standing(ctx, space)?;
         for (device, phone) in &mut state.phones {
             let registration = roster
@@ -941,6 +973,7 @@ fn record(
     (seq, at): (rtk_types::Seq, Timestamp),
 ) -> Result<()> {
     let space = state.call.space();
+    let place = crate::chain::slot(ctx.tx, space, sender, device)?;
     let crate::TypedDecision::CallRecording(decision) = crate::ceremony::decision(&proof.proposal)?
     else {
         return Err(Outcome::PolicyDenied.into());
@@ -949,7 +982,7 @@ fn record(
         || decision.recorder != sender
         || decision.announcement != state.announcement
         || decision.destination != recording_destination(sender)?
-        || state.recordings.contains_key(&device)
+        || state.recordings.contains_key(&place)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -959,15 +992,15 @@ fn record(
         crate::ceremony::Separation::Required,
         at,
     )?;
-    let author = crate::state_control::Author::of(&space::roster(ctx, space)?, device)?;
+    let author = crate::state_control::Author::of(&space::roster(ctx, space)?, sender, device)?;
     let attempt = proof.event.record();
     author.made(attempt, sender, attempt.statement.executor)?;
     let intent = proof.event.disclosure().ok_or(Outcome::PolicyDenied)?;
     author.made(intent, sender, intent.statement.actor)?;
-    let expected = state
+    let mut expected = state
         .call
         .record_start(
-            device,
+            place,
             rtk_calls::machine::PlaintextDestination {
                 name: decision.destination.name.clone(),
                 host_operated: false,
@@ -977,6 +1010,8 @@ fn record(
             attempt.statement.time,
         )
         .map_err(error)?;
+    // What a device signs names its number.
+    expected.disclosure.actor = device;
     if intent.statement != expected.disclosure
         || intent.statement.time > at.saturating_add(crate::governance::CLOCK_SKEW)
         || attempt.statement.effect_class != rtk_types::EffectClass::E1
@@ -994,7 +1029,7 @@ fn record(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    state.recordings.insert(device, intent.statement.ledger_id);
+    state.recordings.insert(place, intent.statement.ledger_id);
     // The declaration, the label's history and the ledger as this member keeps them.
     ctx.tx.raw().execute_batch("SAVEPOINT call_recording")?;
     let booked = book(ctx, space, sender, seq, proof);
@@ -1065,10 +1100,10 @@ pub(crate) fn confirm_recording(
     )?;
     let ledger = LedgerId::from_bytes(ctx.random());
     let attempt = rtk_types::AttemptId::from_bytes(ctx.random());
-    let started = state
+    let mut started = state
         .call
         .record_start(
-            ctx.inner.device,
+            crate::chain::own_slot(ctx, state.call.space())?,
             rtk_calls::machine::PlaintextDestination {
                 name: decision.destination.name,
                 host_operated: false,
@@ -1078,6 +1113,7 @@ pub(crate) fn confirm_recording(
             ctx.now,
         )
         .map_err(error)?;
+    started.disclosure.actor = ctx.inner.device;
     let record = Signed::sign(
         AttemptRecord {
             attempt_id: attempt,
@@ -1378,14 +1414,17 @@ impl Endpoint {
             ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            if recorder != ctx.principal()?
-                || !state.call.participants().contains_key(&ctx.inner.device)
-            {
+            let me = ctx.principal()?;
+            let place = crate::chain::own_slot(ctx, announcement.space)?;
+            if recorder != me || !state.call.participants().contains_key(&place) {
                 return Err(Outcome::PolicyDenied.into());
             }
             if !crate::gateway_inventory::records(ctx, announcement.space)?
                 .iter()
-                .any(|d| d.statement.declaration.statement.device == ctx.inner.device)
+                .any(|d| {
+                    let of = &d.statement.declaration.statement;
+                    (of.member, of.device) == (me, ctx.inner.device)
+                })
             {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -1419,10 +1458,11 @@ impl Endpoint {
             reference(&load(ctx.tx, space)?, announcement)?;
             require_released(ctx, space)?;
             let declarations = crate::egress::declarations(ctx, space)?;
+            let own = (ctx.principal()?, ctx.inner.device);
             let mut matches = declarations
                 .iter()
                 .map(|d| d.declaration())
-                .filter(|d| d.device == ctx.inner.device)
+                .filter(|d| (d.member, d.device) == own)
                 .flat_map(|d| &d.destinations)
                 .filter(|d| {
                     d.name == provider
@@ -1455,7 +1495,7 @@ impl Endpoint {
             ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            explain_phones(ctx, state)
+            shown(ctx, state)
         })
         .await
     }
@@ -1474,7 +1514,8 @@ impl Endpoint {
             {
                 return Ok(CallStanding::Stopped(error.outcome()));
             }
-            if !state.call.participants().contains_key(&ctx.inner.device) {
+            let place = crate::chain::own_slot(ctx, space)?;
+            if !state.call.participants().contains_key(&place) {
                 return Ok(CallStanding::Out(Outcome::TargetUnavailable));
             }
             if !crate::authority::may(ctx, &record, ctx.principal()?, &Right::new("call:join")?)? {
@@ -1482,7 +1523,7 @@ impl Endpoint {
             }
             Ok(match content_hold(ctx, space)? {
                 Some((outcome, proposal)) => CallStanding::Listening { outcome, proposal },
-                None if state.muted.contains(&ctx.inner.device) => CallStanding::Muted,
+                None if state.muted.contains(&place) => CallStanding::Muted,
                 None => CallStanding::Speaking,
             })
         })
@@ -1508,7 +1549,7 @@ impl Endpoint {
         .await
     }
 
-    /// Whose device each participant of the call is.
+    /// Whose device each participant of the call is, by its place.
     pub async fn call_speakers(
         &self,
         announcement: MessageRef,
@@ -1516,7 +1557,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            Ok(space::roster(ctx, announcement.space)?
+            let roster = space::roster(ctx, announcement.space)?;
+            Ok(crate::chain::placed(ctx.tx, announcement.space, &roster)?
                 .iter()
                 .filter(|member| state.call.participants().contains_key(&member.device))
                 .map(|member| (member.device, member.principal))
@@ -1553,7 +1595,7 @@ impl Endpoint {
                     let space = SpaceId::from_bytes(key.as_slice().try_into().ok()?);
                     let state = readable(ctx, space)
                         .and_then(|()| load(ctx.tx, space))
-                        .and_then(|s| explain_phones(ctx, s));
+                        .and_then(|s| shown(ctx, s));
                     Some((space, state))
                 })
                 .collect())
@@ -1579,7 +1621,7 @@ impl Endpoint {
             // What the call shows counts too: a device restored from before the call has lost its
             // own reservations, and its next range still follows the last one it joined with.
             let previous = if id == state.call.id() { previous } else { 0 }
-                .max(state.call.generation(ctx.inner.device));
+                .max(state.call.generation(actor.device));
             let stream = StreamInstance::next(previous).map_err(error)?;
             // Admission is checked on a copy; the sequenced Join is the real admission.
             state
@@ -1610,7 +1652,7 @@ impl Endpoint {
 }
 
 fn derive(ctx: &mut Ctx<'_>, call: &Call, space: SpaceId) -> Result<EpochKeys> {
-    let device = ctx.inner.device;
+    let device = crate::chain::own_slot(ctx, space)?;
     with_mls(ctx, |p, v| {
         EpochKeys::derive(call, &rtk_mls::Group::from_space(space), p, v, device).map_err(error)
     })

@@ -1498,7 +1498,8 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Control(ControlPayload::OutcomeDetails { attempt_id, .. }) => {
             // By sender, so that nobody else's message takes the place of the executor's.
-            let sender = header.statement.sender_device;
+            let device = header.statement.sender_device;
+            let sender = crate::chain::slot(ctx.tx, record.space, sender, device)?;
             ctx.tx.put(
                 kind::OUTCOME_DETAILS,
                 &crate::effect::details_key(*attempt_id, sender),

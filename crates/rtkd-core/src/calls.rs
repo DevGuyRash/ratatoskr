@@ -255,10 +255,9 @@ impl CallDriver {
                 workers.retain(|_, worker| Arc::strong_count(worker) > 1 ||
                     worker.try_lock().map_or(true, |w| !w.starting.is_empty() || !w.calls.is_empty()));
                 if let Ok(sessions) = endpoint.endpoint().call_sessions().await {
-                    let own = endpoint.device();
                     for (space, state) in sessions {
                         if state.is_ok_and(|s| s.call.is_active() &&
-                            (s.call.owner() == own || s.call.participants().contains_key(&own))) {
+                            (s.is_owner() || s.own_stream().is_some())) {
                             workers.entry(Some(space)).or_insert_with(|| make_worker(Some(space)));
                         }
                     }
@@ -539,9 +538,6 @@ struct Worker {
     calls: BTreeMap<SpaceId, LiveCall>,
 }
 impl Worker {
-    fn device(&self) -> DeviceId {
-        self.runtime.device()
-    }
     fn endpoint(&self) -> &rtk_sdk::Endpoint {
         self.runtime.endpoint()
     }
@@ -955,7 +951,7 @@ impl Worker {
             Then::Joined(announcement) => {
                 result?;
                 let state = self.session(announcement).await?;
-                if !state.call.participants().contains_key(&self.device()) {
+                if state.own_stream().is_none() {
                     return Err(Error::refused(
                         Outcome::TargetUnavailable,
                         "the call moved on while this device joined",
@@ -1155,7 +1151,7 @@ impl Worker {
     /// Refuse a start while another call runs. One whose starter may be gone is asked about, and
     /// ends by itself when nobody answers, so that a later start finds the space free.
     async fn occupied(&mut self, state: &CallSession) -> Error {
-        if state.call.owner() != self.device() && self.give_up(state).await.is_ok() {
+        if !state.is_owner() && self.give_up(state).await.is_ok() {
             return Error::refused(
                 Outcome::CasConflict,
                 "a call is running here (call.list): join it, or start again in half a minute if its starter does not answer",
@@ -1220,7 +1216,7 @@ impl Worker {
                 "calls.bind_ip cannot reach the call's forwarder: one of them is loopback, or their address families differ",
             ));
         }
-        let mine = state.call.participants().get(&self.device()).copied();
+        let mine = state.own_stream();
         let mut live = self.take(&state).await;
         // Media that is up, or still coming up, serves this participation; media that has lost
         // the forwarder is negotiated afresh.
@@ -1334,7 +1330,7 @@ impl Worker {
         live.stop_media().await;
         live.quiet = false;
         live.ending = false;
-        let participant = state.call.participants().contains_key(&self.device());
+        let participant = state.own_stream().is_some();
         if participant {
             let leave = CallCommand::Leave { announcement };
             // Told now or later: this device has left either way.
@@ -1358,7 +1354,7 @@ impl Worker {
             return Err(Error::refused(Outcome::TargetUnavailable, "call has ended"));
         }
         let end = CallCommand::End { announcement };
-        if state.call.owner() == self.device() {
+        if state.is_owner() {
             // Without its forwarder the call is over, whenever the others hear of it.
             let mut live = self.take(&state).await;
             live.stop().await;
@@ -1403,7 +1399,7 @@ impl Worker {
             device: input.device,
             muted: input.muted,
         };
-        if input.device != self.device() {
+        if !state.is_own(input.device) {
             let id = self.queue(&state, command).await?;
             return Ok(Turn::Wait {
                 id,
@@ -1477,6 +1473,7 @@ impl Worker {
                 .map(|log| log.operator().to_string()),
             forwarder_logging: state.forwarded_by.as_ref().map(|log| log.description()),
             participants: state.call.participants().keys().copied().collect(),
+            own: state.own_stream().and(state.own_place()),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
             phones: state
@@ -1669,11 +1666,7 @@ impl Worker {
                 live.stop().await;
                 continue;
             }
-            let own = self.device();
-            if !live.concerns()
-                && state.call.owner() != own
-                && !state.call.participants().contains_key(&own)
-            {
+            if !live.concerns() && !state.is_owner() && state.own_stream().is_none() {
                 continue;
             }
             let result = self.reconcile(&state, &mut live).await;
@@ -1755,8 +1748,7 @@ impl Worker {
     /// device's media from the current epoch.
     async fn reconcile(&self, state: &CallSession, live: &mut LiveCall) -> Result<()> {
         tracing::debug!(space = %state.call.space(), "call pass");
-        let own = self.device();
-        let mine = state.call.participants().get(&own).copied();
+        let mine = state.own_stream();
         let mut held = None;
         // A media process outlives neither its participation nor its mode, nor itself. One whose
         // Join the sequencer has not answered yet is no participant and does not send.
@@ -1825,7 +1817,11 @@ impl Worker {
         } else {
             live.leave = None;
         }
-        if live.quiet && live.media.is_some() && mine.is_some() && !state.muted.contains(&own) {
+        if live.quiet
+            && live.media.is_some()
+            && mine.is_some()
+            && let Some(own) = state.own_place().filter(|own| !state.muted.contains(own))
+        {
             let mute = CallCommand::Mute {
                 announcement: state.announcement,
                 device: own,
@@ -1837,7 +1833,7 @@ impl Worker {
         }
         // A start accepted since this pass asked for it gets its waiting forwarder in the next one.
         let handed_next = self.starting.contains_key(&state.call.space());
-        if state.call.owner() == own && live.forwarder.is_none() && !handed_next {
+        if state.is_owner() && live.forwarder.is_none() && !handed_next {
             let end = CallCommand::End {
                 announcement: state.announcement,
             };
@@ -1850,7 +1846,7 @@ impl Worker {
         if let Some(media) = joined_media(live) {
             keep(&mut held, self.reconcile_media(state, media).await);
         }
-        if state.call.owner() != own {
+        if !state.is_owner() {
             keep(&mut held, self.reconcile_starter(state, live).await);
         } else if joined_media(live).is_some_and(|media| self.is_lost(media)) {
             hold(&mut held, unreachable());
@@ -1985,7 +1981,9 @@ impl Worker {
     }
 
     async fn reconcile_media(&self, state: &CallSession, media: &mut Media) -> Result<()> {
-        let own = self.device();
+        let Some(own) = state.own_place() else {
+            return Ok(());
+        };
         if !media.answered
             && let Some(sdp) = state.answers.get(&own)
         {
@@ -2044,7 +2042,6 @@ impl Worker {
             let _ = self.endpoint().abandon_call_start(starting.id).await;
             let _ = starting.forwarder.stop().await;
         }
-        let own = self.device();
         let mut told = Vec::new();
         for (space, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
             if Some(space) != self.space {
@@ -2055,9 +2052,9 @@ impl Worker {
                 continue;
             }
             let announcement = state.announcement;
-            let command = if state.call.owner() == own {
+            let command = if state.is_owner() {
                 CallCommand::End { announcement }
-            } else if state.call.participants().contains_key(&own) {
+            } else if state.own_stream().is_some() {
                 CallCommand::Leave { announcement }
             } else {
                 continue;

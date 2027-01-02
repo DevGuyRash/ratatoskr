@@ -1685,6 +1685,13 @@ pub(crate) fn verify_pending(
     space::verify_policy(ctx, space, &change.policy, &change.statement)
 }
 
+/// Whether `of` is a member of `space`. Somebody else there can have the same device number.
+fn holds(ctx: &mut Ctx<'_>, space: SpaceId, of: (PrincipalId, DeviceId)) -> Result<bool> {
+    Ok(space::roster(ctx, space)?
+        .iter()
+        .any(|member| (member.principal, member.device) == of))
+}
+
 /// Drop the changes in `space` whose commit can no longer follow: their device left, or another
 /// revision took the generation they continue.
 pub(crate) fn drop_abandoned(
@@ -2180,7 +2187,15 @@ impl Endpoint {
             let mut taken = TakenOut::default();
             for device in devices {
                 let removal = async {
-                    let commit = self.queue_native_removal(space, device).await?;
+                    let commit = self
+                        .run_changed(move |ctx| {
+                            let owner = ctx.principal()?;
+                            if !holds(ctx, space, (owner, device))? {
+                                return Err(Outcome::NotFound.into());
+                            }
+                            queue_removal(ctx, space, owner, device)
+                        })
+                        .await?;
                     self.commit_native_change(client, commit).await
                 };
                 let outcome = match tokio::time::timeout_at(limit, removal).await {
@@ -2193,8 +2208,8 @@ impl Endpoint {
                 };
                 // Another member knows of the revocation by now, and may have been first.
                 let inside = self.run(move |ctx| {
-                    let members = space::roster(ctx, space)?;
-                    Ok(members.iter().any(|member| member.device == device))
+                    let of = (ctx.principal()?, device);
+                    holds(ctx, space, of)
                 });
                 if inside.await.unwrap_or(true) {
                     rtk_env::log::note!(

@@ -187,16 +187,36 @@ pub(crate) struct Author {
     key: VerifyingKey,
 }
 impl Author {
-    pub(crate) fn of(roster: &[DeviceCertificate], device: DeviceId) -> Result<Self> {
+    /// The member `principal` with its `device`.
+    pub(crate) fn of(
+        roster: &[DeviceCertificate],
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Result<Self> {
         let member = roster
             .iter()
-            .find(|member| member.device == device)
+            .find(|member| (member.principal, member.device) == (principal, device))
             .ok_or(Outcome::NotAdmitted)?;
         Ok(Self {
-            principal: member.principal,
+            principal,
             device,
             key: member.device_key,
         })
+    }
+    /// The member that signed `header`. Two people can have the device number it names: then the key
+    /// says whose it is.
+    fn signed(roster: &[DeviceCertificate], header: &SignedHeader) -> Result<Self> {
+        let device = header.statement.sender_device;
+        let mut holders = roster.iter().filter(|member| member.device == device);
+        let only = holders.next().filter(|_| holders.next().is_none());
+        let member = only
+            .or_else(|| {
+                roster.iter().find(|member| {
+                    member.device == device && header.verify(&member.device_key).is_ok()
+                })
+            })
+            .ok_or(Outcome::NotAdmitted)?;
+        Self::of(roster, member.principal, device)
     }
 
     /// The key the device's leaf holds at that position.
@@ -307,7 +327,7 @@ pub(crate) fn apply(
     let (name, bytes) = of(&body.payload).ok_or(Outcome::Malformed)?;
     let roster = space::roster(ctx, space)?;
     check_form(header, body, &roster)?;
-    let author = Author::of(&roster, header.statement.sender_device)?;
+    let author = Author::signed(&roster, header)?;
     // Of the space's own state a guest changes nothing but its own stay (§13.5). An anchor is
     // among what it does not send: whoever found a link's URL would otherwise settle what a
     // newcomer holds, or halt the space, with a digest nobody can check.

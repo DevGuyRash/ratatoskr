@@ -254,9 +254,10 @@ fn elsewhere(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option
 /// Tell the other devices that may decide requests into `space` what this one decided.
 fn announce(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId, approved: bool) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
+    let own = (ctx.principal()?, ctx.inner.device);
     let others: BTreeSet<_> = space::roster(ctx, space)?
         .into_iter()
-        .filter(|member| member.device != ctx.inner.device)
+        .filter(|member| (member.principal, member.device) != own)
         .map(|member| member.principal)
         .filter(|principal| may_decide(ctx, &record, *principal))
         .collect();

@@ -1629,7 +1629,7 @@ pub(crate) fn apply_grant_issuance(
         Ok(issuer) => match issuer.member {
             None => (true, None),
             Some(member) if member == (issuance.issuer, issuance.device) => {
-                let at = crate::capability::certified_at(ctx.tx, space, issuance.device)?;
+                let at = crate::capability::certified_at(ctx.tx, space, &record.policy, member)?;
                 (false, at)
             }
             Some(_) => (false, None),
@@ -1709,7 +1709,8 @@ pub(crate) fn verify_held(ctx: &Ctx<'_>, space: SpaceId, policy: &SpacePolicy) -
     }
     for (device, signed) in &policy.issuers {
         let key = &signed.statement;
-        if key.device != *device
+        let place = rtk_proto::qualified_device(key.principal, key.device);
+        if (key.device != *device && place != *device)
             || !signed_by(ctx, key.principal, |signer| {
                 Ok(signed.verify(signer).map(|_| ())?)
             })?
@@ -2302,9 +2303,10 @@ pub(crate) fn follow_roster(
     removes: &[DeviceCertificate],
     at: Timestamp,
 ) {
-    policy.issuers.retain(|device, _| {
-        roster.iter().any(|member| member.device == *device)
-            && removes.iter().all(|removed| removed.device != *device)
+    policy.issuers.retain(|_, issuer| {
+        let of = (issuer.statement.principal, issuer.statement.device);
+        let is_its = |member: &DeviceCertificate| (member.principal, member.device) == of;
+        roster.iter().any(is_its) && !removes.iter().any(is_its)
     });
     crate::reporting::follow_roster(policy, roster);
     let left: BTreeSet<PrincipalId> = removes
@@ -2323,7 +2325,7 @@ pub(crate) fn follow_roster(
             .into_iter()
             .partition(|grant| {
                 let grant = &grant.statement;
-                (policy.issuers.contains_key(&grant.device)
+                (policy.issuer(grant.issuer, grant.device).is_some()
                     || crate::capability::under_space(policy, grant))
                     && grant
                         .grantee()

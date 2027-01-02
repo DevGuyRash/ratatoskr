@@ -371,9 +371,10 @@ pub(crate) fn verify_held(
 pub(crate) fn follow_roster(policy: &mut crate::SpacePolicy, roster: &[DeviceCertificate]) {
     if let Some(declared) = &mut policy.reporting
         && let Some(recipient) = &declared.recipient
-        && roster
-            .iter()
-            .all(|member| member.device != recipient.statement.device)
+        && roster.iter().all(|member| {
+            let named = &recipient.statement;
+            (member.principal, member.device) != (named.principal, named.device)
+        })
     {
         declared.recipient = None;
     }
@@ -391,10 +392,15 @@ pub(crate) fn receive_offer(
     }
     check_recipient(ctx, &offer)?;
     ctx.tx
-        .put(OFFER, &offer_key(space, offer.statement.device), &offer)
+        .put(OFFER, &offer_key(space, &offer.statement), &offer)
 }
-fn offer_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+fn offer_key(space: SpaceId, of: &ReportRecipient) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        of.device.as_bytes(),
+        of.principal.as_bytes(),
+    ]
+    .concat()
 }
 fn offers(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Signed<ReportRecipient>>> {
     Ok(ctx
@@ -709,7 +715,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let offer = recipient(ctx, host_operated, retention, expires, onward_policy)?;
             ctx.tx
-                .put(OFFER, &offer_key(space, ctx.inner.device), &offer)?;
+                .put(OFFER, &offer_key(space, &offer.statement), &offer)?;
             queue(ctx, space, OFFER_CONTROL, rtk_codec::to_vec(&offer)?)
         })
         .await

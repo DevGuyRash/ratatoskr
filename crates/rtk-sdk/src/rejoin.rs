@@ -953,15 +953,18 @@ fn readmitter(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))
 }
 
-/// Whether `device` is still a member of `space` in this endpoint's view, and one that may stay: whoever
+/// Whether `of` is still a member of `space` in this endpoint's view, and one that may stay: whoever
 /// has to leave gets no fresh leaf.
 fn may_return(
     ctx: &mut crate::endpoint::Ctx<'_>,
     space: SpaceId,
-    device: rtk_types::DeviceId,
+    of: (PrincipalId, rtk_types::DeviceId),
 ) -> Result<bool> {
     let roster = space::roster(ctx, space)?;
-    let Some(member) = roster.iter().find(|member| member.device == device) else {
+    let Some(member) = roster
+        .iter()
+        .find(|member| (member.principal, member.device) == of)
+    else {
         return Ok(false);
     };
     let leaves = crate::receive::verdict(crate::departure::reason(ctx, space, member))?;
@@ -1009,7 +1012,7 @@ pub(crate) fn receive_rejoin_notice(
         return Err(Outcome::PolicyDenied.into());
     }
     rejoin.consent.verify(&key)?;
-    if !may_return(ctx, space, certificate.device)? {
+    if !may_return(ctx, space, (requester, certificate.device))? {
         return Err(Outcome::NotAdmitted.into());
     }
     let at = readmit_key(space, request);
@@ -1420,6 +1423,7 @@ impl Endpoint {
     ) -> Result<()> {
         let space = readmission.rejoin.space;
         let device = readmission.rejoin.certificate.statement.device;
+        let returning = (readmission.rejoin.certificate.statement.principal, device);
         let expiry = readmission.rejoin.consent.statement.expiry;
         // A commit the sequencer refused is retried from the step it belongs to, at a later
         // pass; one that is only slow to arrive is awaited again at the next pass.
@@ -1440,7 +1444,9 @@ impl Endpoint {
                 // has to leave, and is no member to readmit.
                 ReadmitPhase::Commit
                     if self.now() >= expiry
-                        || !self.run(move |ctx| may_return(ctx, space, device)).await? =>
+                        || !self
+                            .run(move |ctx| may_return(ctx, space, returning))
+                            .await? =>
                 {
                     return self
                         .run_changed(move |ctx| ctx.tx.delete(READMIT, &key))

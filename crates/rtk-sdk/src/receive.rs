@@ -2452,10 +2452,9 @@ fn header_only(
         },
     )?;
     if header.statement.kind == rtk_types::Kind::Request {
-        if !space::roster(ctx, record.space)?
-            .iter()
-            .any(|certificate| certificate.device == header.statement.sender_device)
-        {
+        if !space::roster(ctx, record.space)?.iter().any(|member| {
+            (member.principal, member.device) == (sender, header.statement.sender_device)
+        }) {
             return Err(Outcome::NotAdmitted.into());
         }
         crate::safety::record_header(ctx, header, annotation, sender, None)?;
@@ -2990,6 +2989,7 @@ fn foreign_delivery(
     let mut is_commit = None;
     let tx = ctx.tx;
     let inner = ctx.inner;
+    let me = (ctx.principal()?, inner.device);
     // MLS judges the item, and the devices in it, by the time the broker sequenced it (§4.3).
     let at = annotation.statement.delivered_at;
     let now = std::mem::replace(&mut ctx.now, at);
@@ -3072,8 +3072,7 @@ fn foreign_delivery(
                         &before,
                         &summary,
                     )?;
-                    if record.state == SpaceState::Active && space::readmits(&summary, inner.device)
-                    {
+                    if record.state == SpaceState::Active && space::readmits(&summary, me) {
                         return Ok(Decrypted::Readmitted);
                     }
                     group.merge(p, *staged, &consents, v, |_| Ok(()))?;

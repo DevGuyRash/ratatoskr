@@ -72,9 +72,10 @@ pub(crate) fn authorize(ctx: &Ctx<'_>, space: SpaceId, destination: DestinationI
     let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
     crate::facts::require_fresh_in(ctx, space)?;
+    let own = (ctx.principal()?, ctx.inner.device);
     let declaration = declarations(ctx, space)?
         .into_iter()
-        .find(|d| d.declaration().device == ctx.inner.device)
+        .find(|d| (d.declaration().member, d.declaration().device) == own)
         .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
     declaration
         .authorize_destination(
@@ -617,7 +618,8 @@ impl Endpoint {
             let host_parties = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .find(|inventory| {
-                    inventory.statement.declaration.statement.device == ctx.inner.device
+                    let of = &inventory.statement.declaration.statement;
+                    (of.member, of.device) == (declaration.member, declaration.device)
                 })
                 .map(|inventory| inventory.statement.host_parties)
                 .unwrap_or_default();
@@ -816,11 +818,11 @@ impl Endpoint {
             {
                 return Ok(false);
             }
-            let device = ctx.inner.device;
+            let own = (ctx.principal()?, ctx.inner.device);
             let published = crate::gateway_inventory::records(ctx, space)?
                 .into_iter()
                 .map(|inventory| inventory.statement.declaration.statement)
-                .find(|declaration| declaration.device == device);
+                .find(|declaration| (declaration.member, declaration.device) == own);
             let told = match published {
                 Some(declaration) => runs_at(&declaration, &placement),
                 None => prepared_at(ctx, space, &placement)?,

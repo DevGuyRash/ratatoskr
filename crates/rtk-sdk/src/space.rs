@@ -467,6 +467,21 @@ impl<'de> Deserialize<'de> for SpacePolicy {
 }
 
 impl SpacePolicy {
+    /// The issuer key that `principal` certified with `device`, and what it is filed under: the device
+    /// number, or the qualified one where somebody else had filed a key under that number.
+    pub(crate) fn issuer(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+    ) -> Option<(DeviceId, &Signed<crate::capability::IssuerKey>)> {
+        [device, rtk_proto::qualified_device(principal, device)]
+            .into_iter()
+            .find_map(|place| {
+                let signed = self.issuers.get(&place)?;
+                let of = (signed.statement.principal, signed.statement.device);
+                (of == (principal, device)).then_some((place, signed))
+            })
+    }
     /// Drop everything that changes only by its own sequenced controls and commits: who is a
     /// member, authority, roles, grants, revocations, issuer keys, the moderator and where it last
     /// changed.
@@ -3679,10 +3694,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     if !record.policy.linked_ceiling.is_empty() {
         label_text.push_str("\nWhoever writes from a linked platform account may wake the members they mention, if they may do so here themselves. Anyone who controls that platform account can do the same. Commands from a platform still need a confirmation.");
     }
-    if roster
-        .iter()
-        .any(|member| member.device != ctx.inner.device)
-    {
+    if roster.len() > 1 {
         label_text.push_str("\nEach device signs its own claim of capability support. The running builds of other devices are unverified.");
     }
     let verified_within = crate::verification::required(ctx.tx, &record)?;
@@ -3749,9 +3761,11 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
 fn only_inviter(ctx: &Ctx<'_>, policy: &SpacePolicy, roster: &[DeviceCertificate]) -> bool {
     let mut inviters = roster
         .iter()
-        .filter(|member| policy.holds_at(member.principal, "invite", ctx.now))
-        .map(|member| member.device);
-    inviters.next() == Some(ctx.inner.device) && inviters.next().is_none()
+        .filter(|member| policy.holds_at(member.principal, "invite", ctx.now));
+    let first = inviters.next().filter(|_| inviters.next().is_none());
+    first.is_some_and(|only| {
+        only.device == ctx.inner.device && ctx.principal().is_ok_and(|own| only.principal == own)
+    })
 }
 
 /// The label a space earns at this endpoint now (§3.4–§3.5), from `rtk-labels`'s evaluator
@@ -6767,10 +6781,9 @@ pub(crate) fn commit_accepted(
         };
         let mut adds = Vec::new();
         for &(principal, device) in &current {
-            if replaced == Some((principal, device))
-                || !before.contains(&crate::chain::slot(ctx.tx, space, principal, device)?)
-            {
-                adds.push(device);
+            let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
+            if replaced == Some((principal, device)) || !before.contains(&slot) {
+                adds.push(slot);
             }
         }
         let removes: Vec<_> = roster_before
@@ -6791,14 +6804,12 @@ pub(crate) fn commit_accepted(
         let at = annotation.statement.delivered_at;
         #[cfg(feature = "calls")]
         {
+            let removes = crate::chain::placed(ctx.tx, space, &removes)?;
             let removes: Vec<DeviceId> = removes.iter().map(|m| m.device).collect();
             crate::calls::commit_applied(ctx, space, snapshot.epoch, at, &adds, &removes)?;
         }
         let slots = match &**purpose {
-            CommitPurpose::Add { candidate, .. } => adds
-                .iter()
-                .map(|device| crate::chain::slot(ctx.tx, space, *candidate, *device))
-                .collect::<Result<Vec<_>>>()?,
+            CommitPurpose::Add { .. } => adds,
             _ => Vec::new(),
         };
         crate::acknowledgment::members_changed(ctx.tx, space, seq, &slots, &removes)?;
@@ -6954,7 +6965,7 @@ fn removes_unasked(tx: &Tx<'_>, record: &SpaceRecord, summary: &CommitSummary) -
     for removed in &summary.removes {
         // The Add that replaces a readmitted device's leaf is judged on that device's consent, and
         // MLS holds one leaf for each device.
-        if !readmitted.contains(&removed.device)
+        if !readmitted.contains(&(removed.principal, removed.device))
             && removed.principal != summary.committer.principal
             && !crate::space_management::self_remove_requested(
                 tx,
@@ -6985,12 +6996,12 @@ pub(crate) fn admission_path(requested: bool) -> &'static str {
     }
 }
 
-/// Whether a commit replaces the leaf of `device` with a fresh one of its own.
-pub(crate) fn readmits(summary: &CommitSummary, device: DeviceId) -> bool {
-    readmitted(summary).contains(&device)
+/// Whether a commit replaces the leaf of `member` with a fresh one of its own.
+pub(crate) fn readmits(summary: &CommitSummary, member: (PrincipalId, DeviceId)) -> bool {
+    readmitted(summary).contains(&member)
 }
 /// The member devices whose leaf a commit replaces with a fresh one of theirs (§4.6 step 4).
-fn readmitted(summary: &CommitSummary) -> BTreeSet<DeviceId> {
+fn readmitted(summary: &CommitSummary) -> BTreeSet<(PrincipalId, DeviceId)> {
     let removed = summary.removes.iter();
     removed
         .filter(|removed| {
@@ -6999,7 +7010,7 @@ fn readmitted(summary: &CommitSummary) -> BTreeSet<DeviceId> {
                     && added.certificate.principal == removed.principal
             })
         })
-        .map(|removed| removed.device)
+        .map(|removed| (removed.principal, removed.device))
         .collect()
 }
 
@@ -7016,8 +7027,11 @@ pub(crate) fn record_commit(
     if !summary.adds.is_empty() {
         // A member device's fresh leaf is no growth (§4.3): nobody new receives anything.
         let readmitted = readmitted(summary);
-        let mut added = summary.adds.iter().map(|added| added.certificate.device);
-        if added.any(|device| !readmitted.contains(&device)) {
+        let mut added = summary
+            .adds
+            .iter()
+            .map(|added| (added.certificate.principal, added.certificate.device));
+        if added.any(|member| !readmitted.contains(&member)) {
             record.membership_generation = record.membership_generation.saturating_add(1);
             record.grown_at = Some(ctx.now);
         }
@@ -7029,7 +7043,7 @@ pub(crate) fn record_commit(
                 summary.committer.device,
             )?;
             let device = crate::chain::slot_of(ctx.tx, space, &added.certificate)?;
-            if !readmitted.contains(&added.certificate.device)
+            if !readmitted.contains(&(added.certificate.principal, added.certificate.device))
                 && let Some(binding) =
                     crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
@@ -7114,11 +7128,16 @@ pub(crate) fn record_commit(
             && summary.policy == summary.previous_policy
             && summary.updates.as_slice() == std::slice::from_ref(&summary.committer),
     )?;
-    let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
+    let adds: Vec<DeviceId> = summary
+        .adds
+        .iter()
+        .map(|added| crate::chain::slot_of(ctx.tx, space, &added.certificate))
+        .collect::<Result<_>>()?;
     store(ctx.tx, &record)?;
     #[cfg(feature = "calls")]
     {
-        let removes: Vec<DeviceId> = summary.removes.iter().map(|r| r.device).collect();
+        let removes = crate::chain::placed(ctx.tx, space, &summary.removes)?;
+        let removes: Vec<DeviceId> = removes.iter().map(|r| r.device).collect();
         crate::calls::commit_applied(ctx, space, summary.to_epoch, admitted_at, &adds, &removes)?;
     }
     if record.state == SpaceState::Removed {
@@ -7126,15 +7145,8 @@ pub(crate) fn record_commit(
     } else {
         let at = (seq, admitted_at);
         let removes = &summary.removes;
-        let slots = summary
-            .adds
-            .iter()
-            .map(|a| {
-                crate::chain::slot(ctx.tx, space, a.certificate.principal, a.certificate.device)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        crate::acknowledgment::members_changed(ctx.tx, space, seq, &slots, removes)?;
-        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &slots, removes)?;
+        crate::acknowledgment::members_changed(ctx.tx, space, seq, &adds, removes)?;
+        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
         if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
             crate::reputation::pass_on(ctx, space)?;
         }
