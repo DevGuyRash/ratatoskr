@@ -12,6 +12,11 @@
 //! judge no list. A member who can tells it what still waits ([`Told`]), after every admission and
 //! every list. That is one member's word, so for the newcomer even a proven change waits until
 //! somebody with the right accepts it. Any member, a newcomer included, passes on what it knows.
+//!
+//! Somebody who agreed to the move and comes in later gets all of it with the admission itself
+//! ([`Handed`]), before reading or sending anything, and with it the deletion times that the others
+//! applied to their old copies. An agreed removal keeps such a person out, and an agreed limit is
+//! made before the admission.
 use super::{
     fresh, lost,
     past::{self, Change, Later, Settings, Taking},
@@ -61,13 +66,21 @@ enum Said {
 }
 
 /// A change as somebody who cannot judge it is told of it.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Told {
     later: Later,
     /// Whose device [`Taking::Device`] means: a newcomer does not know the old space's places.
     device: Option<(PrincipalId, DeviceId)>,
     by: PrincipalId,
     proof: Option<Seq>,
+}
+
+/// A change as an agreed member gets it with the admission: as it stands for the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Handed {
+    told: Told,
+    message: MessageRef,
+    state: State,
 }
 
 /// Which waiting changes nobody has told the newest members of yet.
@@ -137,6 +150,33 @@ impl Entry {
         matches!(self.state, State::Open | State::Agreed)
     }
 
+    fn told(&self) -> Told {
+        Told {
+            later: self.later.clone(),
+            device: self.device,
+            by: self.by,
+            proof: self.proof,
+        }
+    }
+
+    fn deadline(&self) -> bool {
+        matches!(&self.later.change, Change::Taken(taking)
+            if matches!(**taking, Taking::Deadline(_)))
+    }
+
+    /// Whom this takes out of the space: a person, or only one device of theirs.
+    fn removes(&self) -> Option<(PrincipalId, Option<DeviceId>)> {
+        let Change::Taken(taking) = &self.later.change else {
+            return None;
+        };
+        match &**taking {
+            Taking::Person(person) => Some((*person, None)),
+            Taking::Limits(person, rules) if rules.revoked => Some((*person, None)),
+            Taking::Device(_) => self.device.map(|(person, device)| (person, Some(device))),
+            _ => None,
+        }
+    }
+
     /// The same for everybody who means the same change, whichever message told of it.
     fn digest(&self) -> Result<[u8; 32]> {
         digest(&self.later, self.device)
@@ -175,8 +215,26 @@ pub enum LateStep {
 pub struct LateList {
     /// What this call queued. Nothing is left for this device to do where it is `None`.
     pub queued: Option<(String, LateStep)>,
-    /// What takes something away and needs somebody with other rights.
+    /// What takes something away and needs somebody else: with other rights, or because this device
+    /// cannot remove itself.
     pub refused: Vec<String>,
+    /// What this person may change and the space does not take as it stands, with the reason.
+    pub failed: Vec<(String, Outcome)>,
+}
+
+/// The outcome if the space or its rules turned a change down. `None` where this device itself
+/// failed, and says nothing about the change.
+fn turned_down(error: &SdkError) -> Option<Outcome> {
+    match error {
+        SdkError::Store(_)
+        | SdkError::Codec(_)
+        | SdkError::Transport(_)
+        | SdkError::Net(_)
+        | SdkError::Pool(_)
+        | SdkError::KeyStore(_)
+        | SdkError::Failpoint(_) => None,
+        decision => Some(rtk_types::HasOutcome::outcome(decision)),
+    }
 }
 
 enum Act {
@@ -317,13 +375,7 @@ pub(crate) fn receive(
                 }
             }
             let roster = space::roster(ctx, space)?;
-            let came_since = |member: &rtk_proto::DeviceCertificate| {
-                !saved.agreements.iter().any(|agreement| {
-                    let of = &agreement.statement;
-                    (of.principal, of.device) == (member.principal, member.device)
-                })
-            };
-            if roster.iter().any(came_since) {
+            if roster.iter().any(|member| !agreed_with(saved, member)) {
                 owe(ctx, space, from)?;
             }
         }
@@ -354,14 +406,15 @@ pub(crate) fn receive(
             }
         }
     }
-    // A deletion time reaches every device's own copy of the old messages at once.
+    apply_agreed_deadlines(ctx, space, &mut held)?;
+    ctx.tx.put(LATE, space.as_bytes(), &held)
+}
+
+/// A deletion time reaches every device's own copy of the old messages at once.
+fn apply_agreed_deadlines(ctx: &mut Ctx<'_>, space: SpaceId, held: &mut [Entry]) -> Result<()> {
     let due: Vec<_> = held
         .iter_mut()
-        .filter(|entry| {
-            entry.state == State::Agreed
-                && matches!(&entry.later.change, Change::Taken(taking)
-                    if matches!(**taking, Taking::Deadline(_)))
-        })
+        .filter(|entry| entry.state == State::Agreed && entry.deadline())
         .map(|entry| {
             entry.state = State::Closed;
             entry.later.clone()
@@ -374,7 +427,161 @@ pub(crate) fn receive(
             lost::apply_deadlines(ctx, source, &past::deadlines(&due))?;
         }
     }
+    Ok(())
+}
+
+/// What `member` gets with the admission, if that person's agreement named this device. What
+/// nobody decided yet is left to [`tell`] where there is too much of it.
+pub(crate) fn handed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<Vec<Handed>> {
+    if !archive(ctx, space)?.is_some_and(|saved| agreed_with(&saved, member)) {
+        return Ok(Vec::new());
+    }
+    let mut list = Vec::new();
+    let mut size = 0;
+    for entry in entries(ctx, space)? {
+        let open = entry.state == State::Open;
+        if !entry.waits() && !(entry.deadline() && entry.state == State::Closed) {
+            continue;
+        }
+        let handed = Handed {
+            told: entry.told(),
+            message: entry.message,
+            state: entry.state,
+        };
+        if open {
+            size += rtk_codec::to_vec(&handed)?.len();
+            if size > PAGE {
+                continue;
+            }
+        }
+        list.push(handed);
+    }
+    Ok(list)
+}
+
+/// This device agreed to the move and came in now, let in by `from`.
+pub(crate) fn take_handed(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    from: (PrincipalId, DeviceId),
+    list: Vec<Handed>,
+) -> Result<()> {
+    if list.is_empty() || archive(ctx, space)?.is_none() {
+        return Ok(());
+    }
+    if list.len() > MOST_TOLD {
+        return Err(Outcome::Overloaded.into());
+    }
+    let mut held = entries(ctx, space)?;
+    for Handed {
+        told,
+        message,
+        state,
+    } in list
+    {
+        if !matches!(told.later.change, Change::Taken(_)) {
+            continue;
+        }
+        let mut entry = Entry {
+            later: told.later,
+            device: told.device,
+            by: told.by,
+            message,
+            turn: from,
+            since: ctx.now,
+            state,
+            proof: told.proof,
+            told: Some(from.0),
+        };
+        if entry.deadline() && entry.state == State::Closed {
+            // The others applied it to their copies. It is still due here.
+            entry.state = State::Agreed;
+        }
+        match held
+            .iter_mut()
+            .find(|known| known.is(&entry.later, entry.proof) && known.device == entry.device)
+        {
+            Some(known) if known.undecided() && entry.state == State::Agreed => *known = entry,
+            Some(_) => {}
+            None => held.push(entry),
+        }
+    }
+    apply_agreed_deadlines(ctx, space, &mut held)?;
     ctx.tx.put(LATE, space.as_bytes(), &held)
+}
+
+fn agreed_with(saved: &Archive, member: &rtk_proto::DeviceCertificate) -> bool {
+    saved.agreements.iter().any(|agreement| {
+        let of = &agreement.statement;
+        (of.principal, of.device) == (member.principal, member.device)
+    })
+}
+
+/// Whether a change that counts takes this person or device out. Nobody lets either in by the
+/// agreement from before it.
+pub(super) fn barred(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    device: DeviceId,
+) -> Result<bool> {
+    Ok(entries(ctx, space)?
+        .iter()
+        .filter(|entry| entry.state == State::Agreed)
+        .filter_map(Entry::removes)
+        .any(|(out, only)| out == person && only.is_none_or(|only| only == device)))
+}
+
+pub(super) fn refuse_barred(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+    device: DeviceId,
+) -> Result<()> {
+    if barred(ctx, space, person, device)? {
+        return Err(SdkError::RecoveryStep {
+            outcome: Outcome::NotAdmitted,
+            reason: "This person or device was removed before the old server was lost. That became known after the agreement, so the agreement no longer lets them in. An administrator can invite them anew.",
+        });
+    }
+    Ok(())
+}
+
+/// Before an agreed member comes in: nothing that counts takes the person out, and a limit on
+/// them that counts is part of the rules.
+pub(crate) fn require_admissible(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    refuse_barred(ctx, space, member.principal, member.device)?;
+    for entry in entries(ctx, space)? {
+        let limits = matches!(&entry.later.change, Change::Taken(taking)
+            if matches!(&**taking, Taking::Limits(person, _) if *person == member.principal));
+        if limits && entry.state == State::Agreed && !missing(ctx, space, &entry)?.is_empty() {
+            return Err(SdkError::RecoveryStep {
+                outcome: Outcome::PolicyInputStale,
+                reason: "A limit on this person from before the old server was lost is not part of the new rules yet. Take the missed changes first and repeat admit.",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Whether the agreement can still let in whom `entry` takes out.
+fn awaits_removed(ctx: &Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<bool> {
+    let Some((person, device)) = entry.removes() else {
+        return Ok(false);
+    };
+    Ok(fresh::awaits(ctx.tx, space, person)?
+        && match device {
+            Some(device) => fresh::agreed_device(ctx, space, person)? == device,
+            None => true,
+        })
 }
 
 /// Take over what `from` says is still waiting and this device has never heard of.
@@ -482,12 +689,7 @@ fn tell(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
         if untold.told.contains(&entry.digest()?) {
             continue;
         }
-        let told = Told {
-            later: entry.later,
-            device: entry.device,
-            by: entry.by,
-            proof: entry.proof,
-        };
+        let told = entry.told();
         size += rtk_codec::to_vec(&told)?.len();
         if size > PAGE && !list.is_empty() {
             break;
@@ -522,9 +724,11 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     }
     let mut changed = false;
     for entry in &mut held {
-        let deadline = matches!(&entry.later.change, Change::Taken(taking)
-            if matches!(**taking, Taking::Deadline(_)));
-        if entry.waits() && !deadline && missing(ctx, space, entry)?.is_empty() {
+        if entry.waits()
+            && !entry.deadline()
+            && missing(ctx, space, entry)?.is_empty()
+            && !awaits_removed(ctx, space, entry)?
+        {
             entry.state = State::Closed;
             changed = true;
         }
@@ -566,7 +770,7 @@ fn missing(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Vec<Act>>
             Some((person, device)) => gone(person, Some(device)),
             None => Vec::new(),
         },
-        Taking::Limits(person, rules) if policy.rights.contains_key(person) => {
+        Taking::Limits(person, rules) if policy.concerns(*person) => {
             let held = policy
                 .rules(*person)
                 .map(std::borrow::Cow::into_owned)
@@ -600,8 +804,7 @@ fn missing(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry) -> Result<Vec<Act>>
         },
         Taking::Settings(after) => {
             let held = Settings::of(policy, &record.group);
-            let mut both = held.stricter(after);
-            both.keep_witnesses(policy.witness_k, &record.group);
+            let both = held.with_late(after, policy, &record.group);
             if both == held {
                 Vec::new()
             } else {
@@ -773,14 +976,19 @@ impl Endpoint {
     pub async fn late_due(&self) -> Result<Vec<SpaceId>> {
         self.run(|ctx| {
             let me = (ctx.principal()?, ctx.inner.device);
+            // Nobody can remove the device that they commit with.
+            let own = |act: &Act| matches!(act, Act::Remove(p, d) if (*p, *d) == me);
             let mut due = Vec::new();
             for (key, held) in ctx.tx.scan::<Vec<Entry>>(LATE, &[])? {
-                if held.iter().any(|entry| {
-                    entry.state == State::Agreed
+                let space = SpaceId::from_bytes(crate::store::exact(&key, "late changes")?);
+                for entry in &held {
+                    if entry.state == State::Agreed
                         && (entry.turn == me || entry.since.saturating_add(TURN) <= ctx.now)
-                }) {
-                    let space = crate::store::exact(&key, "late changes")?;
-                    due.push(SpaceId::from_bytes(space));
+                        && !missing(ctx, space, entry)?.iter().all(own)
+                    {
+                        due.push(space);
+                        break;
+                    }
                 }
             }
             Ok(due)
@@ -792,21 +1000,51 @@ impl Endpoint {
     /// device may make. Ask again once it is applied here.
     pub async fn take_late(&self, space: SpaceId) -> Result<LateList> {
         let mut list = LateList::default();
-        let acts = self
+        let (me, may_decide, acts) = self
             .run(move |ctx| {
+                let me = (ctx.principal()?, ctx.inner.device);
+                let may_decide = decides(&space::load(ctx.tx, space)?, me.0, ctx.now);
                 let mut acts = Vec::new();
                 for entry in entries(ctx, space)? {
                     if entry.state == State::Agreed {
                         let text = text(&entry);
                         let found = missing(ctx, space, &entry)?;
-                        acts.extend(found.into_iter().map(|act| (text.clone(), act)));
+                        for act in found {
+                            // If the rest cannot be made, how long messages stay still can.
+                            let retention = match &act {
+                                Act::Rules(base, change)
+                                    if change.policy.is_some()
+                                        || change.group.is_some()
+                                        || change.witness_k.is_some()
+                                        || change.kt_max_staleness.is_some()
+                                        || change.approval_threshold.is_some()
+                                        || change.linked_ceiling.is_some() =>
+                                {
+                                    change.retention.map(|retention| (*base, retention))
+                                }
+                                _ => None,
+                            };
+                            acts.push((text.clone(), act));
+                            if let Some((base, retention)) = retention {
+                                let change = PolicyChange {
+                                    retention: Some(retention),
+                                    ..Default::default()
+                                };
+                                let text = "a shorter time that messages stay".into();
+                                acts.push((text, Act::Rules(base, Box::new(change))));
+                            }
+                        }
                     }
                 }
-                Ok(acts)
+                Ok((me, may_decide, acts))
             })
             .await?;
         for (text, act) in acts {
             let done: Result<LateStep> = match act {
+                Act::Remove(person, device) if (person, device) == me => {
+                    list.refused.push(text);
+                    continue;
+                }
                 Act::Remove(person, device) => self
                     .run_changed(move |ctx| {
                         crate::space_management::queue_removal(ctx, space, person, device)
@@ -844,10 +1082,13 @@ impl Endpoint {
                     list.queued = Some((text, step));
                     return Ok(list);
                 }
-                Err(SdkError::Outcome(Outcome::PolicyDenied | Outcome::NotAdmitted)) => {
-                    list.refused.push(text);
-                }
-                Err(e) => return Err(e),
+                Err(error) => match turned_down(&error) {
+                    Some(Outcome::PolicyDenied | Outcome::NotAdmitted) if !may_decide => {
+                        list.refused.push(text);
+                    }
+                    Some(outcome) => list.failed.push((text, outcome)),
+                    None => return Err(error),
+                },
             }
         }
         Ok(list)

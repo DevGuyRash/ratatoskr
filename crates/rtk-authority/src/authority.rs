@@ -2730,6 +2730,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 &rtk_identity::RecoveryAction::Admit(Box::new(c.clone())),
                 now,
                 set,
+                Some(&self.root),
             )?;
             if !self.kt_entry(&record).await?.holds_role(&grant) {
                 return Err(denied());

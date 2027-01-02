@@ -33,6 +33,7 @@ pub(super) fn run(
         anchor,
     };
     let policy = rtk_delivery::SuccessionPolicy {
+        released_by: Default::default(),
         space: space(),
         generation: Generation(1),
         eligible_brokers: BTreeSet::from([statement.new_broker]),

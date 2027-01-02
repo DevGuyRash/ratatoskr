@@ -97,7 +97,7 @@ impl Vouched {
             .into_iter()
             .filter(|(org, _, permission)| {
                 federation.home_of(*org).is_some()
-                    && permission.statement.sequencer == shared.broker_id()
+                    && shared.keys.is_own_id(&permission.statement.sequencer)
             })
             .map(|(org, certificate, permission)| async move {
                 let _place = session.questions.acquire().await;
@@ -164,10 +164,11 @@ where
     let kt = shared.kt.clone();
     let signing = shared.keys.signing().clone();
     // The device may know the asking server by a key it replaced since.
-    let asking = shared
-        .federation
-        .as_ref()
-        .map_or_else(Vec::new, |federation| federation.peer_line(peer));
+    let asking = match &shared.federation {
+        _ if peer == shared.broker_id() => shared.keys.own_line(),
+        Some(federation) => federation.peer_line(peer),
+        None => Vec::new(),
+    };
     let names =
         move |id: &BrokerId| *id == peer || asking.iter().any(|key| BrokerId::from_key(key) == *id);
     crate::space::run_compute(shared, move || {

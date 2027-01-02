@@ -329,6 +329,14 @@ fn replay_grants(
             }) = &entry.event
                 && *principal == context.owner
                 && *statement == grant.digest
+                && rtk_identity::RecoveryRoleUse::require_usable(
+                    &grant.statement,
+                    evidence,
+                    &set.set,
+                    context.initial_set,
+                    context.root,
+                )
+                .is_ok()
                 && let Ok(binding) = rtk_identity::RecoveryRoleUse::verified_grant(
                     &grant.statement,
                     evidence,

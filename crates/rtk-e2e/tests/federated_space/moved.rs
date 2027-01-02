@@ -212,7 +212,7 @@ async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
         .member
         .endpoint
         .verify_client_release(
-            sdk::release::trust(),
+            sdk::release::reviewed(3),
             sdk::release::update(3, world.a_pki.now(), &[1, 2]),
             0,
         )
@@ -239,6 +239,7 @@ async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote.clone()],
+        changes: Default::default(),
     };
     let second = moving.start(&world, Some(decision.clone())).await;
     let installed = second.installed(space).await.unwrap();

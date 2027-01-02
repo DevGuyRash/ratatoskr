@@ -2258,6 +2258,8 @@ struct Inflight {
     file_keys: Window<SpaceId>,
     merged: Window<u64>,
     rejoin_points: Window<(SpaceId, u64)>,
+    /// The points already tried. Each waiting space has its turn before one is repeated.
+    rejoin_tried: BTreeSet<(SpaceId, u64)>,
     sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
@@ -3303,6 +3305,7 @@ async fn flush_reports<T: FrameTransport>(
     let route = inflight.route.clone();
     inflight.rejoin_points.expired(endpoint.now());
     let publish = register && inflight.rejoin_points.values().next().is_none();
+    let tried = inflight.rejoin_tried.clone();
     inflight.merged.expired(endpoint.now());
     let register = register && inflight.merged.values().next().is_none();
     let ((receipts, denials), pending, point) = endpoint
@@ -3319,7 +3322,7 @@ async fn flush_reports<T: FrameTransport>(
                 pending = Some((state.generation, domain_frame(ctx, cap, op.into(), state)?));
             }
             let point = if publish {
-                crate::rejoin::publication(ctx, &route)?
+                crate::rejoin::publication(ctx, &route, &tried)?
             } else {
                 None
             };
@@ -3340,6 +3343,10 @@ async fn flush_reports<T: FrameTransport>(
     let mut frames = Vec::new();
     if let Some((space, epoch, mut frame)) = point {
         frame.corr = session.corr();
+        if !inflight.rejoin_tried.insert((space, epoch)) {
+            // Each had its turn.
+            inflight.rejoin_tried = [(space, epoch)].into();
+        }
         inflight
             .rejoin_points
             .insert(frame.corr, (space, epoch), endpoint.now());
@@ -3420,6 +3427,7 @@ async fn handle_frame(
             endpoint
                 .run(move |ctx| crate::rejoin::published(ctx.tx, space, epoch))
                 .await?;
+            inflight.rejoin_tried.remove(&(space, epoch));
         } else {
             rtk_env::log::note!(
                 Warn,

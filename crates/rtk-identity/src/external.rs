@@ -163,6 +163,11 @@ pub struct BindingEvidence {
     pub openpgp_certificate: Option<String>,
     /// The external key's own expiry, when it declares one.
     pub external_key_expiry: Option<Timestamp>,
+    /// For a recovery role that controllers granted who came after the enrollment: the authority's
+    /// word on the set that was in force. Whoever checks a use of the role may know only the
+    /// enrolled set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Box<rtk_proto::Signed<crate::ControllerStatus>>>,
 }
 
 /// How a binding revocation is authorized (§4.11).

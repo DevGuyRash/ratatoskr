@@ -497,7 +497,12 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
         },
     };
     let installed = rtk_proto::Signed::sign(
-        rtk_broker::succession::Installed(statement, member.endpoint.now(), successor),
+        rtk_broker::succession::Installed(
+            statement,
+            member.endpoint.now(),
+            successor,
+            Default::default(),
+        ),
         &new.broker,
     )
     .unwrap();

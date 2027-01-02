@@ -810,7 +810,7 @@ impl DeviceSet {
             .enrolled_controllers
             .as_ref()
             .ok_or(IdentityError::NotAdmitted)?;
-        role.verify(self.principal, action, at, set)?;
+        role.verify(self.principal, action, at, set, self.history_root())?;
         Ok(role.mandate.delegate)
     }
 
@@ -1108,6 +1108,11 @@ impl DeviceSet {
         self.enrolled_controllers
             .clone_from(&credential.controller_set);
         Ok(self)
+    }
+
+    /// The pinned org root with which this chain checks what the identity authority signed.
+    pub fn history_root(&self) -> Option<&crate::OrgRoot> {
+        self.history_root.as_ref()
     }
 
     /// A standalone chain uses the same pinned org root as a journal reader

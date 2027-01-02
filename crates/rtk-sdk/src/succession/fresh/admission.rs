@@ -1,7 +1,7 @@
 //! Ordinary join consent for an agreed successor (PRD §§4.3, 7.7, 18.4).
 //! Policy issuance, invitation and KeyPackage creation are separate durable
 //! transactions. Only the appointed server’s receipt enables activation.
-use super::super::past;
+use super::super::{late, past};
 use super::{ARCHIVE, Archive, Plan, prepared, rules};
 use crate::{
     AuthoritySnapshot, Endpoint, Invitation, JoinDecision, JoinOffer, PolicyStatement,
@@ -204,7 +204,8 @@ pub(crate) fn invited(ctx: &Ctx<'_>, invitation: &Invitation) -> Result<bool> {
     if !ctx.tx.exists(ARCHIVE, invitation.space.as_bytes())? {
         return Ok(false);
     }
-    if ctx.inner.device == invitation.inviter_device {
+    // Two people can share a device number.
+    if (ctx.principal()?, ctx.inner.device) == (invitation.inviter, invitation.inviter_device) {
         return handover(ctx, invitation);
     }
     if ctx
@@ -234,6 +235,12 @@ pub(crate) fn opened_with(
     };
     let key = crate::server_keys::newest(ctx.tx, proposal.successor)?;
     Ok(Some(crate::sequencer::Partner { key, ..partner }))
+}
+
+/// Whether the group `dest` was opened by a server that had none of the old one's stores.
+pub(crate) fn began_anew(ctx: &Ctx<'_>, dest: SpaceId) -> Result<bool> {
+    let saved = ctx.tx.get::<Archive>(ARCHIVE, dest.as_bytes())?;
+    Ok(saved.is_some_and(|saved| saved.certificate.offer.statement.lost.is_some()))
 }
 
 /// The key of the server that vouches for the people of `person`'s org: the own home, or the one the
@@ -339,7 +346,10 @@ impl Endpoint {
             };
             let active = live(ctx.tx, destination)?.is_some();
             for &p in &plan.members {
-                if active && !agreed_add(ctx.tx, destination, ctx.inner.device, p, None)? {
+                if active
+                    && (!agreed_add(ctx.tx, destination, ctx.inner.device, p, None)?
+                        || late::barred(ctx, destination, p, agreed_device(ctx, destination, p)?)?)
+                {
                     saved.letters.remove(&p);
                     continue;
                 }
@@ -486,16 +496,18 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
         .tx
         .get(ARCHIVE, dest.as_bytes())?
         .ok_or(Outcome::NotAdmitted)?;
-    let key = saved.certificate.offer.statement.proposal.successor;
-    let ready = receipt.verify(&key)?;
+    let named = saved.certificate.offer.statement.proposal.successor;
+    let installed = &receipt.statement.installed;
+    rtk_broker::succession::Installed::verify(installed).map_err(super::refused)?;
+    let installed = &installed.statement;
+    let ready = receipt.verify(&installed.2)?;
     // The transfer already happened. Only quorum eligibility is historical.
     // Today's membership, consent and effective rights still apply.
     let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
-    if ready.installed.verify(&key)?
-        != &rtk_broker::succession::Installed(plan.statement.clone(), ready.at, key)
-    {
+    if (&installed.0, installed.1, installed.voted_key()) != (&plan.statement, ready.at, named) {
         return Err(Outcome::Fenced.into());
     }
+    crate::server_keys::take_appointed(ctx.tx, installed.changes())?;
     let source = plan.statement.space;
     let device = agreed_device(ctx, dest, plan.organizer)?;
     let issuer =
@@ -561,6 +573,7 @@ fn activate(
     let ready = &receipt.statement;
     let opening = &ready.opening.statement;
     let device = opening.device;
+    let opened = welcome.as_ref().map(|w| w.invitation.statement.clone());
     let group = if let Some(w) = &welcome {
         let letter = &w.invitation.statement;
         if letter.space != dest
@@ -588,7 +601,6 @@ fn activate(
         Some(group)
     };
     authorize_start(ctx, dest, &saved)?;
-    let expected = opening.binding;
     let mut pending = rtk_broker::succession::Devices::new();
     let previous = space::shown_roster(ctx, source)?;
     for cert in &previous {
@@ -672,30 +684,37 @@ fn activate(
             // Neither can substitute a different policy or an unagreed device.
             let group = space::load(ctx.tx, dest)?;
             let members = space::shown_roster(ctx, dest)?;
-            if binding(&group.policy, &group.group, group.main_thread)? != expected
-                || !members
-                    .iter()
-                    .any(|c| c.device_key == ctx.inner.keys().verifying_key())
-                || members.iter().any(|cert| {
-                    !previous.contains(cert)
-                        || !saved.agreements.iter().any(|a| {
-                            a.statement.device == cert.device
-                                && a.statement.principal == cert.principal
-                        })
-                })
+            // The members there can have changed their rules, renewed a key or let somebody in
+            // since the opening, by the ordinary signed changes that were checked just now. What
+            // no change of theirs can reach is as everybody agreed to it.
+            let opened = opened.ok_or(Outcome::Malformed)?;
+            if (
+                group.main_thread,
+                group.policy.creator,
+                &group.policy.capability_root,
+                &group.policy.recovery,
+            ) != (
+                opened.main_thread,
+                opened.policy.creator,
+                &opened.policy.capability_root,
+                &opened.policy.recovery,
+            ) || !members
+                .iter()
+                .any(|c| c.device_key == ctx.inner.keys().verifying_key())
             {
                 return Err(Outcome::NotAdmitted.into());
             }
             consume(ctx.tx, dest, &members)?;
-            // A Welcome cannot drop a stop that was agreed at the cut.
+            // Nobody signs that a stop was lifted. This device goes on keeping to one that was
+            // agreed at the cut until another member confirms the state without it.
             let now = crate::andon::held(ctx.tx, dest)?;
-            if held.iter().any(|(scope, stop)| {
+            let mut stops = held;
+            stops.retain(|scope, stop| {
                 let current = now.get(scope).copied().unwrap_or_default();
                 (stop.pause_dispatch && !current.pause_dispatch)
                     || (stop.stop_execution && !current.stop_execution)
-            }) {
-                return Err(Outcome::PolicyDenied.into());
-            }
+            });
+            crate::andon::keep(ctx.tx, dest, &stops)?;
         }
         _ => return Err(Outcome::Malformed.into()),
     }
@@ -773,6 +792,17 @@ pub(crate) fn agreed_add(
             }
             None => list.pending.values().any(|(p, _)| *p == person),
         })
+}
+
+/// Whether an agreed device of `person` has yet to come in.
+pub(crate) fn awaits(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    person: PrincipalId,
+) -> Result<bool> {
+    Ok(tx
+        .get::<Admissions>(PENDING, space.as_bytes())?
+        .is_some_and(|list| list.pending.values().any(|(p, _)| *p == person)))
 }
 
 /// Never recreate a consumed permission on removal.
@@ -866,7 +896,9 @@ impl Endpoint {
                 return Err(Outcome::NotAdmitted.into());
             }
             check.invitation.verify(&ctx.inner.keys().verifying_key())?;
-            Ok(())
+            // Also where the Welcome is ready already: the removal can have come after it.
+            let to = &check.certificate.statement;
+            late::refuse_barred(ctx, dest, to.principal, to.device)
         })
         .await?;
         let mut pending = self.native_admission(&offer.invitation).await?;

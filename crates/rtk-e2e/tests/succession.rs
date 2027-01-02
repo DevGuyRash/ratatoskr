@@ -116,7 +116,7 @@ impl Seat {
         member
             .endpoint
             .verify_client_release(
-                sdk::release::trust(),
+                sdk::release::reviewed(3),
                 sdk::release::update(3, pki.now(), &[1, 2]),
                 0,
             )
@@ -697,6 +697,7 @@ fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
         let proposal = world.propose(space, SECOND).await.unwrap();
         let vote = a.vote(&proposal).await;
         let decision = Appointment {
+            changes: Default::default(),
             continuity: None,
             statement: vote.statement.decision.clone(),
             votes: vec![vote],
@@ -1582,6 +1583,7 @@ async fn receipts_reduced(restored: bool) {
     let proposal = world.propose(space, SECOND).await.unwrap();
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: votes[0].statement.decision.clone(),
         votes,
@@ -1616,6 +1618,7 @@ async fn moves<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 's
     let proposal = world.propose(space, seed).await.unwrap();
     let vote = owner.vote(&proposal).await;
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote],
@@ -1912,6 +1915,7 @@ async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + 
     let proposal = world.propose(space, SECOND).await.unwrap();
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote],
@@ -2048,6 +2052,7 @@ fn no_intact_offer_or_installation_after_a_restore_closed_the_space() {
         let proposal = world.propose(space, SECOND).await.unwrap();
         let vote = a.vote(&proposal).await;
         let decision = Appointment {
+            changes: Default::default(),
             continuity: None,
             statement: vote.statement.decision.clone(),
             votes: vec![vote],
@@ -2185,7 +2190,7 @@ async fn linked_members(
         member
             .endpoint
             .verify_client_release(
-                sdk::release::trust(),
+                sdk::release::reviewed(3),
                 sdk::release::update(3, pki.now(), &[1, 2]),
                 0,
             )
@@ -2315,6 +2320,7 @@ fn an_administrators_replacement_leaf_can_vote_once() {
         let proposal = world.propose(space, SECOND).await.unwrap();
         let votes = vec![a.vote(&proposal).await, new.vote(&proposal).await];
         let decision = Appointment {
+            changes: Default::default(),
             continuity: None,
             statement: votes[0].statement.decision.clone(),
             votes,
@@ -2391,6 +2397,7 @@ async fn interrupted_removal(before_loss: bool) {
     };
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote],
@@ -2605,6 +2612,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
                 rtk_delivery::Retirement {
                     decision: request.statement.0.statement.decision,
                     server: key.verifying_key(),
+                    changes: rtk_codec::to_vec(&rtk_broker::KeyLine::default()).unwrap(),
                 },
                 &key,
             )
@@ -2796,6 +2804,7 @@ async fn interrupted_posts() {
     let proposal = world.propose(space, SECOND).await.unwrap();
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote],
@@ -3414,6 +3423,38 @@ async fn confirms(seat: &Seat, asked: rtk_types::ProposalId) -> SignedConfirmati
 }
 type SignedConfirmation = rtk_proto::Signed<rtk_proto::CeremonyConfirmation>;
 
+/// The replacement, on a machine of its own with empty stores.
+async fn elsewhere<P, J>(world: &World<P, J>) -> rtk_broker::BrokerConfig {
+    let dir = world.env.path("elsewhere");
+    let stores = Stores::named(&world.env, "elsewhere").await;
+    let anchor = trusting(&world.pki).trust.unwrap().remove(0);
+    let path = common::write_config_for(&world.env, &dir, &stores, &[&anchor], "");
+    let text = std::fs::read_to_string(&path).unwrap().replacen(
+        "[state]\n",
+        "[state]\nsuccessor = 2\n",
+        1,
+    );
+    std::fs::write(&path, text).unwrap();
+    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
+    std::fs::create_dir_all(config.signing_directory()).unwrap();
+    common::private_file(&config.signing_directory().join("broker.seed"), &SECOND);
+    config
+}
+
+/// `seat`'s ballot for the plan that `draft` leads to.
+async fn appoints(
+    seat: &Seat,
+    draft: &rtk_sdk::FreshDraft,
+    agreements: &[rtk_proto::Signed<rtk_sdk::RecoveryAgreement>],
+) -> rtk_broker::succession::fresh::Ballot {
+    let endpoint = &seat.member.endpoint;
+    let vote = || endpoint.appoint_fresh(draft.clone(), agreements.to_vec());
+    let asked = vote().await.unwrap().1.unwrap_err();
+    let yes = confirms(seat, asked).await;
+    endpoint.confirm_fresh(asked, yes).await.unwrap();
+    vote().await.unwrap().1.unwrap()
+}
+
 async fn shared_number_opening() {
     use rtk_broker::succession::fresh::{Assembly, Certificate};
     let mut world = World::new().await;
@@ -3461,20 +3502,7 @@ async fn shared_number_opening() {
     let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     a.sees(space, seq, &[]).await;
 
-    // The replacement, on a machine of its own with empty stores.
-    let dir = world.env.path("elsewhere");
-    let stores = Stores::named(&world.env, "elsewhere").await;
-    let anchor = trusting(&world.pki).trust.unwrap().remove(0);
-    let path = common::write_config_for(&world.env, &dir, &stores, &[&anchor], "");
-    let text = std::fs::read_to_string(&path).unwrap().replacen(
-        "[state]\n",
-        "[state]\nsuccessor = 2\n",
-        1,
-    );
-    std::fs::write(&path, text).unwrap();
-    let config = rtk_broker::BrokerConfig::load(&path).unwrap();
-    std::fs::create_dir_all(config.signing_directory()).unwrap();
-    common::private_file(&config.signing_directory().join("broker.seed"), &SECOND);
+    let config = elsewhere(&world).await;
     let successor = signer(&SECOND).verifying_key();
     name_successor(&a, space).await;
     let tip = a.say(space, "before the loss").await;
@@ -3528,12 +3556,7 @@ async fn shared_number_opening() {
     agreements.sort_by_key(|agreement| agreement.statement.principal);
     let mut ballots = Vec::new();
     for seat in [&a, &b] {
-        let endpoint = &seat.member.endpoint;
-        let vote = || endpoint.appoint_fresh(draft.clone(), agreements.clone());
-        let asked = vote().await.unwrap().1.unwrap_err();
-        let yes = confirms(seat, asked).await;
-        endpoint.confirm_fresh(asked, yes).await.unwrap();
-        ballots.push(vote().await.unwrap().1.unwrap());
+        ballots.push(appoints(seat, &draft, &agreements).await);
     }
     let certificate = Certificate { offer, ballots };
     let (plan, certificate) = a.member.endpoint.certify_fresh(certificate).await.unwrap();
@@ -3589,6 +3612,391 @@ async fn shared_number_opening() {
     assert_eq!(info.members, plan.members);
     organizer.client.stop().await.unwrap();
     other.client.stop().await.unwrap();
+    server.shutdown().await;
+}
+
+/// The stores are gone and somebody voted for a server that replaces its key afterwards. The vote can
+/// be withdrawn there, and the next one still opens the conversation after one more new key (PRD
+/// §§18.4, 19).
+#[test]
+fn a_vote_without_the_old_stores_is_withdrawn_and_outlives_a_new_key() {
+    run_journey(lost_vote_and_new_keys);
+}
+
+/// The candidate's operator replaces its key. Returns the former one and every signed change.
+fn rekeyed(
+    world: &World<SqlitePrimaryStore, SqliteJournalStore>,
+    config: &rtk_broker::BrokerConfig,
+) -> (rtk_crypto::VerifyingKey, rtk_broker::KeyLine) {
+    let dir = config.signing_directory();
+    let keys = || BrokerKeys::load_or_create(&dir, "rtk.broker.kt").unwrap();
+    let old = keys().verifying_key();
+    let cut = rtk_broker::cut::Cut::new(old, Vec::new());
+    keys()
+        .rotate(&dir, None, None, &cut, world.pki.clock.now())
+        .unwrap();
+    (old, keys().line())
+}
+
+async fn lost_vote_and_new_keys() {
+    use rtk_broker::succession::fresh::{Assembly, Certificate};
+    let world = World::new().await;
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &broker, 9248).await;
+    let owner = a.member.endpoint.clone();
+    let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = owner
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    name_successor(&a, space).await;
+    let tip = a.say(space, "before the loss").await;
+    a.sees(space, tip, &["before the loss"]).await;
+    a.client.stop().await.unwrap();
+    broker.shutdown().await;
+
+    let config = elsewhere(&world).await;
+    let drafted = async |successor| {
+        let report = owner.rebuild_lost(space, successor, None).await.unwrap();
+        let rebuild = rtk_broker::Rebuild {
+            report,
+            former: None,
+            home: None,
+        };
+        let offer = Box::pin(rtk_broker::rebuild_succession(&config, rebuild))
+            .await
+            .unwrap();
+        let draft = rtk_sdk::FreshDraft {
+            reports: vec![owner.succession_history(offer.clone()).await.unwrap()],
+            later: Vec::from_iter(owner.later_changes(offer.clone()).await.unwrap()),
+            offer,
+            members: None,
+        };
+        let agreements = vec![agree_to_roster(&owner, draft.clone()).await];
+        (draft, agreements)
+    };
+    let (draft, agreements) = drafted(signer(&SECOND).verifying_key()).await;
+    appoints(&a, &draft, &agreements).await;
+
+    // The server has another key by the time the vote is withdrawn.
+    let (old, line) = rekeyed(&world, &config);
+    let current = line.last().unwrap();
+    assert_ne!(current, old);
+    let request = owner.retire_vote(space).await.unwrap();
+    let receipt = Box::pin(rtk_broker::retire_vote(&config, request.clone()))
+        .await
+        .unwrap();
+    assert_eq!(receipt.statement.server, current);
+    // Repeating the request after a lost answer changes nothing.
+    Box::pin(rtk_broker::retire_vote(&config, request))
+        .await
+        .unwrap();
+    let withdrawn = receipt.statement.decision.clone();
+    assert_eq!(owner.record_retirement(receipt).await.unwrap(), space);
+
+    // The next vote names the present key, and the key changes once more before anything opens.
+    owner.take_server_changes(old, line).await.unwrap();
+    let (draft, agreements) = drafted(current).await;
+    let ballot = appoints(&a, &draft, &agreements).await;
+    assert_ne!(ballot.vote.statement.decision, withdrawn);
+    let certificate = Certificate {
+        offer: draft.offer,
+        ballots: vec![ballot],
+    };
+    let (plan, certificate) = owner.certify_fresh(certificate).await.unwrap();
+    let next = plan.destination;
+    owner
+        .assemble_fresh(certificate.clone(), agreements.clone())
+        .await
+        .unwrap();
+    let (_, line) = rekeyed(&world, &config);
+    let shown = Assembly {
+        certificate,
+        agreements,
+    };
+    let (_, work) = Box::pin(rtk_broker::accept_fresh_agreements(&config, shown))
+        .await
+        .unwrap();
+    assert!(owner.fresh_invitations(next).await.unwrap().is_empty());
+    let work = work.into_iter().next().unwrap();
+    owner.take_lost_home(next, work).await.unwrap();
+    let opening = owner.fresh_opening(next).await.unwrap();
+    let receipt = Box::pin(rtk_broker::open_successor(&config, opening))
+        .await
+        .unwrap();
+    owner.activate_fresh(receipt).await.unwrap();
+    let server = Box::pin(rtk_broker::launch(&config, false)).await.unwrap();
+    assert_eq!(server.broker_id, BrokerId::from_key(&line.last().unwrap()));
+    a.connect(&world, next, server.local_addr).await;
+    let seq = a.say(next, "on the new server").await;
+    a.sees(next, seq, &["on the new server"]).await;
+    a.client.stop().await.unwrap();
+    server.shutdown().await;
+}
+
+/// Somebody who agreed enters after the others learned of a restriction on them and changed a rule.
+/// Everything is there with the admission, before they connect (PRD §18.4).
+#[test]
+fn a_late_entry_brings_every_restriction_before_anything_is_read() {
+    run_journey(|| late_entry(false));
+}
+
+/// A removal that the others agreed to after the vote keeps the person out.
+#[test]
+fn somebody_removed_before_entering_does_not_come_in() {
+    run_journey(|| late_entry(true));
+}
+
+async fn late_entry(removed: bool) {
+    use rtk_broker::succession::fresh::{Assembly, Certificate};
+    let world = World::new().await;
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let mut a = Seat::new(&world.env, &world.pki, &broker, 9249).await;
+    let mut b = Seat::new(&world.env, &world.pki, &broker, 9250).await;
+    let c = Seat::new(&world.env, &world.pki, &broker, 9251).await;
+    sdk::introduce(&a.member, &b.member).await;
+    sdk::introduce(&a.member, &c.member).await;
+    sdk::introduce(&b.member, &c.member).await;
+    let owner = a.member.endpoint.clone();
+    let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let space = owner
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    joins(&a, &c, space).await;
+    let deputies = |generation, rights: &[&str]| rtk_sdk::RoleWrite {
+        role: "deputy".into(),
+        expected: Generation(generation),
+        rights: rights
+            .iter()
+            .map(|name| rtk_policy::Right::new(*name).unwrap())
+            .collect(),
+        constraints: Default::default(),
+        holders: [b.member.principal, c.member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "answer for the group too".into(),
+        stop: Default::default(),
+    };
+    let role = deputies(0, &["space:admin", "invite", "andon"]);
+    let id = owner
+        .write_role(space, role, rtk_sdk::RoleMutation::Create)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    name_successor(&a, space).await;
+    let agreed = a.say(space, "what all have").await;
+    for seat in [&a, &b, &c] {
+        seat.sees(space, agreed, &["what all have"]).await;
+    }
+    b.client.stop().await.unwrap();
+    // The organizer read further than the position that those who go on agree to.
+    let seq = a.say(space, "what two have").await;
+    for seat in [&a, &c] {
+        seat.sees(space, seq, &["what all have", "what two have"])
+            .await;
+    }
+    a.client.stop().await.unwrap();
+
+    // Only the third person gets what they changed before the server and its stores are gone.
+    let third = &c.member.endpoint;
+    let stop = rtk_sdk::AndonScope::Principal(b.member.principal);
+    let id = third
+        .andon(space, stop, rtk_proto::AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    c.sees(space, seq, &["what all have", "what two have"])
+        .await;
+    let before = third.space_info(space).await.unwrap();
+    let short = rtk_types::RetentionClass::new(
+        rtk_types::DurationMs::from_millis(0),
+        Some(rtk_types::DurationMs::from_days(3)),
+    )
+    .unwrap();
+    assert!(before.retention != short);
+    let shorter = rtk_sdk::space_management::PolicyChange {
+        retention: Some(short),
+        approval_threshold: Some(3),
+        ..Default::default()
+    };
+    let (id, _) = third
+        .change_space_policy(space, before.policy_generation, shorter)
+        .await
+        .unwrap();
+    let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    c.sees(space, seq, &["what all have", "what two have"])
+        .await;
+    if removed {
+        // The server answers the change of rules with its own new ones. A removal that they overtake
+        // is refused, and whoever wants it asks again.
+        let removal = async {
+            loop {
+                let id = third
+                    .remove_member_device(space, b.member.principal, b.member.device)
+                    .await
+                    .unwrap();
+                match c.client.wait_accepted(id, sdk::WAIT).await {
+                    Ok(seq) => break seq,
+                    Err(error) => assert!(
+                        matches!(
+                            error.outcome(),
+                            Outcome::EpochStale | Outcome::PolicyInputStale
+                        ),
+                        "{error}"
+                    ),
+                }
+            }
+        };
+        let seq = tokio::time::timeout(sdk::WAIT, removal).await.unwrap();
+        c.sees(space, seq, &["what all have", "what two have"])
+            .await;
+    }
+    c.client.stop().await.unwrap();
+    broker.shutdown().await;
+
+    let config = elsewhere(&world).await;
+    let rebuild = rtk_broker::Rebuild {
+        report: owner
+            .rebuild_lost(space, signer(&SECOND).verifying_key(), None)
+            .await
+            .unwrap(),
+        former: None,
+        home: None,
+    };
+    let offer = Box::pin(rtk_broker::rebuild_succession(&config, rebuild))
+        .await
+        .unwrap();
+    let mut draft = rtk_sdk::FreshDraft {
+        reports: Vec::new(),
+        later: Vec::new(),
+        offer: offer.clone(),
+        // Nobody waits for the third person.
+        members: Some([a.member.principal, b.member.principal].into()),
+    };
+    for seat in [&a, &b] {
+        let endpoint = &seat.member.endpoint;
+        let history = endpoint.succession_history(offer.clone()).await.unwrap();
+        draft.reports.push(history);
+        let later = endpoint.later_changes(offer.clone()).await.unwrap();
+        draft.later.extend(later);
+    }
+    let mut agreements = vec![
+        agree_to_roster(&owner, draft.clone()).await,
+        agree_to_roster(&b.member.endpoint, draft.clone()).await,
+    ];
+    agreements.sort_by_key(|agreement| agreement.statement.principal);
+    let ballots = vec![
+        appoints(&a, &draft, &agreements).await,
+        appoints(&b, &draft, &agreements).await,
+    ];
+    let (plan, certificate) = owner
+        .certify_fresh(Certificate {
+            offer: offer.clone(),
+            ballots,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plan.organizer, a.member.principal);
+    assert_eq!(plan.unheard, [c.member.principal].into());
+    let next = plan.destination;
+    let second = b.member.endpoint.clone();
+    for endpoint in [&owner, &second] {
+        endpoint
+            .assemble_fresh(certificate.clone(), agreements.clone())
+            .await
+            .unwrap();
+    }
+    let shown = Assembly {
+        certificate,
+        agreements,
+    };
+    let (_, work) = Box::pin(rtk_broker::accept_fresh_agreements(&config, shown))
+        .await
+        .unwrap();
+    let letters = owner.fresh_invitations(next).await.unwrap();
+    let [(_, letter)] = letters.try_into().unwrap();
+    let answer = second.consent_fresh(letter).await.unwrap();
+    let work = work.into_iter().next().unwrap();
+    owner.take_lost_home(next, work).await.unwrap();
+    let opening = owner.fresh_opening(next).await.unwrap();
+    let receipt = Box::pin(rtk_broker::open_successor(&config, opening))
+        .await
+        .unwrap();
+    owner.activate_fresh(receipt.clone()).await.unwrap();
+    let server = Box::pin(rtk_broker::launch(&config, false)).await.unwrap();
+    a.connect(&world, next, server.local_addr).await;
+    a.say(next, "one is here already").await;
+
+    // The third person comes with what they know while the second has not entered yet.
+    let missed = third.missed_changes(offer).await.unwrap().unwrap();
+    let (_, queued) = owner.bring_late(next, missed).await.unwrap();
+    let seq = a
+        .client
+        .wait_accepted(queued.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    a.sees(next, seq, &["one is here already"]).await;
+    for list in owner.waiting_changes(next).await.unwrap() {
+        let yes = owner
+            .decide_late(next, list.message.seq, true)
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(yes, sdk::WAIT).await.unwrap();
+        a.sees(next, seq, &["one is here already"]).await;
+    }
+    loop {
+        let made = owner.take_late(next).await.unwrap();
+        assert!(made.refused.is_empty(), "{:?}", made.refused);
+        assert!(made.failed.is_empty(), "{:?}", made.failed);
+        let Some((_, rtk_sdk::LateStep::Commit(id) | rtk_sdk::LateStep::Message(id))) = made.queued
+        else {
+            break;
+        };
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        a.sees(next, seq, &["one is here already"]).await;
+    }
+    // Two people can't give three approvals, and messages still go earlier.
+    assert_eq!(owner.space_info(next).await.unwrap().retention, short);
+    let stopped = async |endpoint: &rtk_sdk::Endpoint| {
+        let held = endpoint.andons(next).await.unwrap();
+        held.iter()
+            .any(|(scope, held)| *scope == stop && held.pause_dispatch)
+    };
+    assert!(stopped(&owner).await);
+    if removed {
+        let refused = owner.admit_fresh(&a.client, answer).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::NotAdmitted, "{refused}");
+        assert!(owner.fresh_invitations(next).await.unwrap().is_empty());
+        let members = owner.space_info(next).await.unwrap().members;
+        assert_eq!(members, [a.member.principal].into());
+    } else {
+        // An ordinary change of rules doesn't shut out whoever agreed under the earlier ones.
+        let mut role = deputies(1, &["space:admin", "invite"]);
+        role.holders = [b.member.principal].into();
+        let id = owner
+            .write_role(next, role, rtk_sdk::RoleMutation::Edit)
+            .await
+            .unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        a.sees(next, seq, &["one is here already"]).await;
+        let welcome = owner.admit_fresh(&a.client, answer).await.unwrap();
+        second.enter_fresh(receipt, welcome).await.unwrap();
+        assert!(stopped(&second).await, "the stop comes with the admission");
+        let info = second.space_info(next).await.unwrap();
+        assert_eq!(info.retention, short);
+        assert!(second.waiting_changes(next).await.unwrap().is_empty());
+        b.connect(&world, next, server.local_addr).await;
+        let seq = b.say(next, "now both are").await;
+        a.sees(next, seq, &["one is here already", "now both are"])
+            .await;
+        b.client.stop().await.unwrap();
+    }
+    a.client.stop().await.unwrap();
     server.shutdown().await;
 }
 
@@ -3687,6 +4095,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     }
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let decision = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: votes[0].statement.decision.clone(),
         votes,
@@ -4161,6 +4570,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .start(
             SECOND,
             Some(Appointment {
+                changes: Default::default(),
                 continuity: None,
                 statement: obsolete,
                 votes: vec![old_vote],
@@ -4341,6 +4751,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     );
     let new = SequencerLease::new(vote.statement.decision.generation, successors[0]);
     let mut appointment = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: vote.statement.decision.clone(),
         votes: vec![vote.clone()],
@@ -4883,6 +5294,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(proposal.previous, second.broker_id());
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let later = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: votes[0].statement.decision.clone(),
         votes,
@@ -5004,6 +5416,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(after.authority, committed);
     let votes = vec![a.vote(&after).await, b.vote(&after).await];
     let next = Appointment {
+        changes: Default::default(),
         continuity: None,
         statement: votes[0].statement.decision.clone(),
         votes,

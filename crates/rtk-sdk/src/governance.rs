@@ -1194,8 +1194,8 @@ fn newly(
 
 /// Every check a role version must pass, at its editor before it is queued and at every member
 /// when it is sequenced: its fields, its version and authority generation against the current
-/// role, holders who are members, the template floor for every right a holder newly receives,
-/// and the audited diff with its mandatory reason. Returns that diff.
+/// role, holders who are members or agreed to be, the template floor for every right a holder
+/// newly receives, and the audited diff with its mandatory reason. Returns that diff.
 fn check_role_edit(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
@@ -1205,6 +1205,11 @@ fn check_role_edit(
     postures: &[Signed<crate::MemberPosture>],
 ) -> Result<rtk_policy::RoleEditRecord> {
     validate_role_fields(record, edit, ctx.now)?;
+    // Somebody who agreed and is still to enter keeps the role that the group began with while the
+    // role is only narrowed. The checks below of what a holder newly receives need a member.
+    let keeps = |holder: &PrincipalId| {
+        record.policy.concerns(*holder) && prior.is_some_and(|prior| prior.holders.contains(holder))
+    };
     if edit.space != record.space
         || edit.rights.len() > MAX_RIGHTS
         || edit.holders.len() > MAX_HOLDERS
@@ -1213,7 +1218,7 @@ fn check_role_edit(
         || edit
             .holders
             .iter()
-            .any(|holder| !record.policy.rights.contains_key(holder))
+            .any(|holder| !record.policy.rights.contains_key(holder) && !keeps(holder))
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1269,6 +1274,13 @@ fn check_role_edit(
         audit.kind(),
         rtk_policy::RoleEditKind::Tightening | rtk_policy::RoleEditKind::Noop
     ) {
+        if edit
+            .holders
+            .iter()
+            .any(|holder| !record.policy.rights.contains_key(holder))
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
         require_released(ctx, record.space, edit.editor)?;
     }
     let conferred = conferred_by_role(ctx, record, edit);

@@ -165,6 +165,16 @@ impl KeyLine {
             .any(|key| BrokerId::from_key(&key) == *id)
     }
 
+    /// The changes up to `key` and the ones after it.
+    pub(crate) fn parted(&self, key: &VerifyingKey) -> BrokerResult<(Self, Self)> {
+        if self.0.is_empty() {
+            return Ok(Default::default());
+        }
+        let since = self.since(key)?;
+        let before = self.0[..self.0.len() - since.len()].to_vec();
+        Ok((Self(before), Self(since.to_vec())))
+    }
+
     /// How many changes led to `log`, a key of this server's log. None for another log's key.
     fn led_to_log(&self, log: &TransparencyPublicKey) -> Option<usize> {
         self.0

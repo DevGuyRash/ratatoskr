@@ -46,8 +46,9 @@ impl crate::Endpoint {
         self.run(move |ctx| {
             let plan = prepared(ctx, destination)?.ok_or(Outcome::NotAdmitted)?;
             let offer = offer(ctx, destination)?;
+            super::check_work(ctx, offer.statement.proposal.successor, &work)?;
             let home = work
-                .verify(&offer.statement.proposal.successor)?
+                .statement
                 .home
                 .clone()
                 .ok_or(Outcome::PolicyInputStale)?;

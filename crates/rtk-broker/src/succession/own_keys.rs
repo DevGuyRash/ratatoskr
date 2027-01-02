@@ -1,9 +1,40 @@
 //! An appointed server that replaces its own keys (PRD §7.6, §18.4). Its members appointed it
 //! under the key it had then. What it signed for them under that key stays as it was, and what the
 //! stores keep under its name moves to the present one before it serves again.
+//!
+//! A vote can also be older than the change that it meets. It goes on under the key it names
+//! ([`BrokerKeys::as_named`]), and what this server signs about it shows how the present one followed.
 
 use super::*;
+use crate::BrokerKeys;
 use rtk_proto::endpoint_feeds::FeedSnapshot;
+
+/// This server as a decision names it.
+pub(crate) struct AsNamed {
+    pub key: VerifyingKey,
+    /// The changes that led up to `key`.
+    pub before: KeyLine,
+    /// The changes from `key` to the present one.
+    pub since: KeyLine,
+}
+
+impl BrokerKeys {
+    /// Whether `id` names this server, by its present key or by one that it replaced.
+    pub fn answers_to(&self, id: &BrokerId) -> bool {
+        self.is_own_id(id)
+    }
+
+    pub(crate) fn as_named(&self, id: &BrokerId) -> BrokerResult<AsNamed> {
+        let key = self
+            .own_line()
+            .into_iter()
+            .find(|key| BrokerId::from_key(key) == *id)
+            .ok_or_else(denied)?;
+        let line = self.line();
+        let (before, since) = line.parted(&key)?;
+        Ok(AsNamed { key, before, since })
+    }
+}
 
 /// The acknowledgment of an appointment, signed with the key that the members appointed.
 fn installed_key() -> DedupKey {
@@ -101,13 +132,14 @@ where
             .decided_at
             .ok_or_else(fenced)?;
         let signing = keys.signing().clone();
-        let statement = current.statement;
+        let installed = Installed::by(current.statement, at, keys)?;
         let (acknowledged, opened) = journals
             .compute()
             .submit(move || -> BrokerResult<_> {
-                let acknowledged =
-                    Signed::sign(Installed(statement, at, signing.verifying_key()), &signing)?;
-                let opened = cut.map(|cut| cut.receipt(at, &signing)).transpose()?;
+                let acknowledged = Signed::sign(installed.clone(), &signing)?;
+                let opened = cut
+                    .map(|cut| cut.receipt(installed, &signing))
+                    .transpose()?;
                 Ok((acknowledged, opened))
             })?
             .await??;

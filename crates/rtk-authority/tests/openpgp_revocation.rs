@@ -977,6 +977,7 @@ async fn detached_recovery(journal: bool) {
         },
         openpgp_certificate: Some(key.certificate),
         external_key_expiry: None,
+        status: None,
     };
     if journal {
         use rtk_identity::{IdentityEvent, IdentityRecord, JournaledIdentity};
@@ -1051,7 +1052,7 @@ async fn detached_recovery(journal: bool) {
     )
     .unwrap();
     assert!(
-        role.verify(principal, &role.mandate.action, expiry, &set)
+        role.verify(principal, &role.mandate.action, expiry, &set, None)
             .is_err()
     );
     assert!(
@@ -1059,7 +1060,8 @@ async fn detached_recovery(journal: bool) {
             principal,
             &RecoveryAction::Remove(certificate.device),
             now,
-            &set
+            &set,
+            None
         )
         .is_err()
     );

@@ -1346,7 +1346,7 @@ impl EffectRunner {
     ) -> Result<rtk_types::ProposalId> {
         let (plan, certificate) = self.endpoint.appointed_space(space).await?;
         let proposal = &certificate.offer.statement.proposal;
-        let proof = work.verify(&proposal.successor)?;
+        let proof = self.endpoint.read_work(proposal.successor, work).await?;
         let destination = self
             .endpoint
             .archive_holder(space)
@@ -1610,7 +1610,10 @@ impl EffectRunner {
         let _guard = self.lock(space, request).await;
         let (plan, certificate) = self.endpoint.appointed_space(space).await?;
         let proposal = &certificate.offer.statement.proposal;
-        let proof = work.verify(&proposal.successor)?;
+        let proof = self
+            .endpoint
+            .read_work(proposal.successor, work.clone())
+            .await?;
         if proof.appointment != plan.statement.anchor.hash || proof.head != proposal.evidence {
             return Err(Outcome::Fenced.into());
         }

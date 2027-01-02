@@ -3,7 +3,7 @@
 //! must come from the original stores or the member's own MLS state.
 
 use super::{Appointment, Devices, PageCheck, Proposal, denied, fenced};
-use crate::{BrokerResult, SpacePolicy};
+use crate::{BrokerResult, SpacePolicy, keys::KeyLine};
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
 use rtk_proto::{BrokerId, Signed, SignedAnnotation, Statement, tagged_digest};
@@ -439,6 +439,7 @@ impl Proposal {
             (first.rules, first.organizer),
         )?;
         let decision = Appointment {
+            changes: KeyLine::default(),
             continuity: None,
             statement: plan.statement.clone(),
             votes: ballots.iter().map(|b| b.vote.clone()).collect(),
@@ -565,9 +566,21 @@ pub struct Work {
     pub appointment: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub attempts: Vec<OriginalAttempt>,
+    /// The changes from the key that the appointment names to the one that signs this.
+    #[serde(default, skip_serializing_if = "KeyLine::is_empty")]
+    pub changes: KeyLine,
 }
 
 impl Work {
+    /// The key that `signed` counts under, for members who appointed `successor`.
+    pub fn signer(signed: &Signed<Self>, successor: VerifyingKey) -> BrokerResult<VerifyingKey> {
+        let line = &signed.statement.changes;
+        let key = line.last().unwrap_or(successor);
+        super::signs_for(&BrokerId::from_key(&successor), line, key)?;
+        signed.verify(&key)?;
+        Ok(key)
+    }
+
     /// Keep all attempts of a normal request together. Bound each signed
     /// handover even when there are more attempts than fit in a frame.
     pub fn pages(self) -> Vec<Work> {
@@ -613,6 +626,7 @@ impl Work {
                 head: self.head,
                 appointment: self.appointment,
                 attempts,
+                changes: self.changes.clone(),
             })
             .collect()
     }
@@ -795,6 +809,7 @@ pub(crate) async fn original_work(
         appointment: plan.statement.anchor.hash,
         head,
         attempts,
+        changes: KeyLine::default(),
     })
 }
 
@@ -912,7 +927,7 @@ impl Statement for Accepted {
 
 pub(crate) fn accepted(
     path: &std::path::Path,
-    key: &VerifyingKey,
+    keys: &crate::BrokerKeys,
     space: SpaceId,
 ) -> BrokerResult<Option<Accepted>> {
     let bytes = match std::fs::read(path) {
@@ -921,10 +936,9 @@ pub(crate) fn accepted(
         Err(e) => return Err(crate::BrokerError::Config(e.to_string())),
     };
     let signed: Signed<Accepted> = crate::wire::decode(&bytes)?;
-    let record = signed.verify(key)?;
-    if record.plan.statement.space != space
-        || record.plan.statement.new_broker != BrokerId::from_key(key)
-    {
+    keys.own_signer(&signed)?;
+    let record = &signed.statement;
+    if record.plan.statement.space != space || !keys.is_own_id(&record.plan.statement.new_broker) {
         return Err(fenced());
     }
     Ok(Some(signed.statement))

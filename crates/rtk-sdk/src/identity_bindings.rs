@@ -1185,6 +1185,16 @@ fn binding_record(
         .kt_at
         .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
     let (records, histories) = stored(ctx, principal)?;
+    if recovers(statement) {
+        let (enrolled, root) = enrolled(ctx, principal)?;
+        rtk_identity::RecoveryRoleUse::require_usable(
+            statement,
+            &evidence,
+            &set,
+            &enrolled,
+            Some(&root),
+        )?;
+    }
     checked_record(
         Owner {
             id: principal,
@@ -1201,6 +1211,29 @@ fn binding_record(
         &histories,
         Some(ctx.inner.webauthn()),
     )
+}
+
+fn recovers(statement: &SignedControllerStatement) -> bool {
+    matches!(&statement.statement.body, ControllerStatementBody::RoleBinding(role)
+        if role.role == rtk_proto::BindingRole::RecoverySigner)
+}
+
+/// The controllers that `principal` enrolled with, and the root of their org.
+fn enrolled(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+) -> Result<(ControllerSet, rtk_identity::OrgRoot)> {
+    let credential = if principal == ctx.principal()? {
+        ctx.identity()?.credential.statement
+    } else {
+        crate::facts::load(ctx.tx, principal)?
+            .ok_or(Outcome::NotAdmitted)?
+            .credential
+            .statement
+    };
+    let root = crate::trust::root(ctx, credential.org)?;
+    let set = credential.controller_set.ok_or(Outcome::NotAdmitted)?;
+    Ok((set, root))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1404,6 +1437,22 @@ pub fn replay_authority(
             });
             let Some(evidence) = evidence else { continue };
             let (set, _, authorized, decided) = binding_decision(&state, grant.digest)?;
+            if let Err(error) = rtk_identity::RecoveryRoleUse::require_usable(
+                &grant.statement,
+                &evidence,
+                &set,
+                context.initial_set,
+                context.root,
+            ) {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Admission,
+                    "recovery role without the authority's word on the controllers that granted it",
+                    principal = context.owner,
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
+                continue;
+            }
             let Ok((id, record)) = checked_record(
                 owner,
                 &grant.statement,
@@ -1592,6 +1641,55 @@ fn find(
 }
 
 impl Endpoint {
+    /// Add the authority's word on the controllers in force to the evidence of a recovery role that
+    /// later controllers than the enrolled ones granted. Nobody can use the role without it.
+    pub async fn with_controller_status(
+        &self,
+        statement: SignedControllerStatement,
+        mut evidence: BindingEvidence,
+    ) -> Result<BindingEvidence> {
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            if !recovers(&statement) || evidence.status.is_some() {
+                return Ok(evidence);
+            }
+            let state = crate::identity_journal::state_of(ctx, principal)?;
+            let set = state.controller_set.ok_or(Outcome::NotAdmitted)?;
+            if set != enrolled(ctx, principal)?.0 {
+                evidence.status = Some(state.controller_status.ok_or(SdkError::RecoveryStep {
+                    outcome: Outcome::PolicyInputStale,
+                    reason: "Your controllers changed, and the identity authority has not confirmed the present ones yet. A recovery role that they grant could not be used. Connect this device, wait a few minutes and repeat this step.",
+                })?);
+            }
+            Ok(evidence)
+        })
+        .await
+    }
+
+    /// The live recovery roles of this principal, each with what `--signer` needs of it: the grant
+    /// and its evidence.
+    pub async fn recovery_grants(
+        &self,
+    ) -> Result<Vec<(ControllerKeyId, SignedControllerStatement, BindingEvidence)>> {
+        self.run(|ctx| {
+            let mut grants = Vec::new();
+            for (_, mut record, binding) in verified(ctx, ctx.principal()?)? {
+                if binding.revoked_at().is_some() || ctx.now >= binding.expiry() {
+                    continue;
+                }
+                let (grant, evidence) = match record.renewals.pop() {
+                    Some(latest) => (latest.authorization, latest.evidence),
+                    None => (record.authorization, record.evidence),
+                };
+                if recovers(&grant) {
+                    grants.push((binding.key().id()?, grant, evidence));
+                }
+            }
+            Ok(grants)
+        })
+        .await
+    }
+
     /// Bind an external key to a controller or recovery role (§4.11): the controller set signs
     /// the `RoleBinding` statement and both directions of the identity attestation are supplied.
     /// The statement is an authority event of the principal's journal; the binding is installed
