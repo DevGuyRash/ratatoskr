@@ -594,10 +594,65 @@ impl BrokerKeys {
         cut: &Cut,
         now: rtk_types::Timestamp,
     ) -> BrokerResult<ServerKeyRotation> {
-        let mut audit =
-            crate::audit::AuditStore::open(crate::witnessing::audit_database(witnessing, dir)?)?;
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+            witnessing, dir, None,
+        )?)?;
         self.audit_history(&mut audit);
         self.rotate_beside(dir, cluster, witnessing, audit, cut, Words::default(), now)
+    }
+
+    /// Take the change over that the first node of an appointed cluster made (§18.4). `given` is its
+    /// new `broker.seed`. What this node signed itself, its audit log, ends here with its own heads.
+    pub(crate) fn adopt(
+        &self,
+        dir: &Path,
+        given: &Path,
+        witnessing: Option<&crate::witnessing::JournalWitnessing>,
+        audit: &crate::audit::AuditStore,
+        now: rtk_types::Timestamp,
+    ) -> BrokerResult<ServerKeyRotation> {
+        let own = Material::read(&dir.join(SEED_FILE))?;
+        let mut next = Material::read(given)?;
+        next.keys(None, self.kt_log.name())?;
+        let rotation = next
+            .history
+            .last()
+            .filter(|step| {
+                step.rotation.change.previous == self.verifying_key()
+                    && next.history.len() == own.history.len() + 1
+            })
+            .map(|step| step.rotation.clone())
+            .ok_or_else(|| {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Broker,
+                    "the given broker.seed is not the next one after this node's, give each change of the first node in turn",
+                    changes = next.history.len(),
+                    known_here = own.history.len()
+                );
+                BrokerError::refused(Outcome::PolicyDenied)
+            })?;
+        crate::witnessing::verify_audit(audit, witnessing, self, now)?;
+        let (retained, audit_file) = match witnessing {
+            Some(config) => (
+                digest(&config.retained_heads)?,
+                digest(&config.retained_heads.with_extension("audit.rce"))?,
+            ),
+            None => (None, None),
+        };
+        // What the old key vouched for, and its words for the new one, lie beside the new key.
+        let first = given.parent().ok_or_else(invalid)?;
+        crate::cluster_node::share(first, dir, Some(LINE_FILE))?;
+        next.history = own.history;
+        next.history.push(Retirement {
+            rotation: rotation.clone(),
+            audit: audit.heads()?,
+            retained,
+            audit_file,
+        });
+        next.persist(dir, SEED_FILE)?;
+        publish_line(dir, &next.history)?;
+        Ok(rotation)
     }
 
     /// [`Self::rotate`], where the audit log is another directory's, as for an appointed server.
@@ -615,6 +670,7 @@ impl BrokerKeys {
     ) -> BrokerResult<ServerKeyRotation> {
         let mut material = Material::read(&dir.join(SEED_FILE))?;
         let held = shared(&dir.join(CLUSTER_FILE))?;
+        // The nodes of an appointed cluster share no second seed ([`Self::adopt`]).
         if held.is_some() != self.cluster
             || (cluster.is_some() && !self.cluster)
             || self.history.len() >= STEPS
@@ -796,6 +852,27 @@ impl Former {
     pub(crate) fn line_of(&self, id: BrokerId) -> KeyLine {
         let steps = self.of(&id);
         KeyLine(steps.iter().map(|step| step.rotation.clone()).collect())
+    }
+
+    /// Every key of the log that `log` belongs to.
+    pub(crate) fn logs_of(
+        &self,
+        log: &TransparencyPublicKey,
+    ) -> impl Iterator<Item = TransparencyPublicKey> + '_ {
+        let log = log.clone();
+        self.lines
+            .iter()
+            .filter(move |line| {
+                line.iter().any(|step| {
+                    let change = &step.rotation.change;
+                    change.previous_log == log || change.log == log
+                })
+            })
+            .flatten()
+            .flat_map(|step| {
+                let change = &step.rotation.change;
+                [change.previous_log.clone(), change.log.clone()]
+            })
     }
 
     /// The page that the server `id` signed about `space` with its present key when it took it.

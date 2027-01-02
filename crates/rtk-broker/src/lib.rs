@@ -56,6 +56,7 @@ pub mod blob;
 mod broker;
 pub mod budget;
 mod closure;
+mod cluster_node;
 pub mod compact;
 pub mod config;
 mod context;
@@ -131,6 +132,7 @@ mod unproven;
 pub mod wire;
 
 pub use broker::{Broker, BrokerBuilder, OperatorEntry, OperatorInclusion};
+pub use cluster_node::add_node;
 pub use config::BrokerConfig;
 pub use context::Caller;
 /// Device identifiers are local to the enrolling principal (§4.4).

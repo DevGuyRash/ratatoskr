@@ -8,10 +8,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use rtk_crypto::{ComputePool, VerifyingKey};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
 use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
-use rtk_types::{CapabilityId, DurationMs, Timestamp};
+use rtk_types::{CapabilityId, DurationMs, Outcome, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -35,6 +36,7 @@ pub struct BrokerBuilder<P, J> {
     appointment: Option<crate::succession::Appointment>,
     storage: Option<PathBuf>,
     former_seed: Option<PathBuf>,
+    former_heads: Option<PathBuf>,
     replacements: Vec<crate::LogSource>,
     primary: P,
     authority: J,
@@ -138,6 +140,7 @@ where
             appointment: None,
             storage: None,
             former_seed: None,
+            former_heads: None,
             replacements: Vec::new(),
             primary,
             authority,
@@ -424,6 +427,12 @@ where
         self
     }
 
+    /// The witnessed heads that a former server retained, with its audit log beside them.
+    pub(crate) fn former_heads(mut self, file: Option<PathBuf>) -> Self {
+        self.former_heads = file;
+        self
+    }
+
     /// Where the former server's `broker.seed` is, if not with its other files.
     pub fn former_seed(mut self, directory: Option<PathBuf>) -> Self {
         self.former_seed = directory;
@@ -461,6 +470,16 @@ where
                         || retained.origin != configuration.origin
                         || retained.log_key != self.keys.retained_log(&bytes, false)
                     {
+                        if self.storage.is_some() {
+                            return Err(BrokerError::Config(
+                                "the retained heads of journal.witnessing are another server's. \
+                                 Witnesses know a log by its origin and one key, so a server that \
+                                 takes conversations over needs a witnessing file of its own, with \
+                                 a new origin and another retained_heads. Name the former server's \
+                                 heads in journal.witnessed_heads"
+                                    .into(),
+                            ));
+                        }
                         return Err(BrokerError::Config(
                             "retained journal witness trust changed".into(),
                         ));
@@ -660,11 +679,18 @@ where
         let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
             storage,
+            self.former_heads.as_deref(),
         )?)?;
         self.keys.audit_history(&mut audit);
+        // The votes fix the generation that an interrupted move finishes at. Every node finishes it
+        // the same way, and whichever leads goes on above it.
+        let fixed = self
+            .leases
+            .needs_lead()
+            .then(|| Leases::single(self.keys.broker_id()));
         let (appointed, archive) = crate::succession::start(
             &journals,
-            &self.leases,
+            fixed.as_ref().unwrap_or(&self.leases),
             &self.keys,
             self.appointment,
             self.clock.as_ref(),
@@ -752,6 +778,7 @@ where
                 let sessions = sessions.clone();
                 let router = router.clone();
                 let followed = partner_keys.clone();
+                let node = keys.node_id();
                 let prepared = journals.compute().submit(move || {
                     crate::federation::Federation::new(
                         settings,
@@ -760,6 +787,7 @@ where
                         sessions,
                         router,
                         own_statement,
+                        node,
                         followed,
                         &self.stand_ins,
                     )
@@ -770,7 +798,7 @@ where
         };
         // Bind both listeners before launching tasks, so a bind failure leaves nothing
         // running. Failures after task startup cancel and await the tracked tasks.
-        let listener = TcpListener::bind(self.listen)
+        let mut listener = TcpListener::bind(self.listen)
             .await
             .map_err(|e| BrokerError::Config(format!("cannot listen on {}: {e}", self.listen)))?;
         let local_addr = listener
@@ -869,6 +897,74 @@ where
         }
         // Whoever gives this start up while it waits for a majority ends its links too.
         let given_up = shared.cancel.clone().drop_guard();
+        if shared.leases.needs_lead() {
+            // Only the node that leads has a listener, so whatever stands in front of the nodes
+            // finds the one that serves. The links between them carry their agreement meanwhile.
+            drop(listener);
+            let peers = peer_listener.take();
+            if shared.leases.is_cluster()
+                && let Some(peers) = peers
+            {
+                crate::federation::link_members(&shared, peers);
+            }
+            let led = async {
+                shared.leases.take_lead().await?;
+                let listener = TcpListener::bind(local_addr).await.map_err(|e| {
+                    BrokerError::Config(format!("cannot listen on {local_addr}: {e}"))
+                })?;
+                let peers = match &shared.federation {
+                    Some(federation) if !shared.leases.is_cluster() => {
+                        Some(crate::federation::bind(federation).await?.0)
+                    }
+                    _ => None,
+                };
+                BrokerResult::Ok((listener, peers))
+            };
+            match led.await {
+                Ok(bound) => (listener, peer_listener) = bound,
+                Err(error) => {
+                    shared.cancel.cancel();
+                    shared.tracker.close();
+                    shared.tracker.wait().await;
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(interval) = shared.leases.renew_interval() {
+            let (renewer, ends) = (shared.clone(), sessions.clone());
+            shared.tracker.spawn(async move {
+                let period = std::time::Duration::from_millis(interval.as_millis());
+                loop {
+                    tokio::select! {
+                        () = tokio::time::sleep(period) => {}
+                        () = renewer.cancel.cancelled() => return,
+                    }
+                    for scope in renewer.leases.renew().await {
+                        if let Scope::Space(space) = scope {
+                            let active = renewer
+                                .spaces
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&space)
+                                .cloned();
+                            if let Some(handle) = active {
+                                handle.signal_lease_loss();
+                            }
+                        }
+                    }
+                    if !renewer.leases.leads() {
+                        note!(
+                            Warn,
+                            Step::Broker,
+                            "this node no longer leads its cluster and accepts nothing more, start it again and it stands by"
+                        );
+                        renewer.journals.close(Outcome::Fenced);
+                        ends.end_all(&renewer);
+                        return;
+                    }
+                }
+            });
+        }
         let begin = async {
             let marks = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
             let (begun, fenced_head) = crate::partner_return::finish(
@@ -932,31 +1028,6 @@ where
             shared
                 .tracker
                 .spawn(push_worker(shared.clone(), push_rx.clone()));
-        }
-        if let Some(interval) = shared.leases.renew_interval() {
-            let renewer = shared.clone();
-            shared.tracker.spawn(async move {
-                let period = std::time::Duration::from_millis(interval.as_millis());
-                loop {
-                    tokio::select! {
-                        () = tokio::time::sleep(period) => {}
-                        () = renewer.cancel.cancelled() => return,
-                    }
-                    for scope in renewer.leases.renew().await {
-                        if let Scope::Space(space) = scope {
-                            let active = renewer
-                                .spaces
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&space)
-                                .cloned();
-                            if let Some(handle) = active {
-                                handle.signal_lease_loss();
-                            }
-                        }
-                    }
-                }
-            });
         }
         #[cfg(feature = "acme")]
         if let Some(renewal) = self.renewal {
@@ -1290,6 +1361,10 @@ where
         space: rtk_types::SpaceId,
     ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
         Ok(crate::succession::proof(&self.shared, space).await?.1)
+    }
+
+    pub(crate) fn lead_lost(&self) -> Option<CancellationToken> {
+        self.shared.leases.lead_lost().cloned()
     }
 
     /// Its broker ID.

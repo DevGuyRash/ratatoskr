@@ -50,6 +50,7 @@ pub struct Launched {
     /// What shows that its state was a copy when it started, if anything did (§19).
     pub copied: Option<place::Copied>,
     stop: Stop,
+    stood_down: Option<tokio_util::sync::CancellationToken>,
     /// Released once everything stopped.
     held: Option<place::Held>,
     personal: Option<place::Personal>,
@@ -59,6 +60,15 @@ impl Launched {
     /// The serving mode it started in.
     pub fn mode(&self) -> ServingMode {
         self.report.mode
+    }
+
+    /// Ends once another node of the same appointed cluster may serve instead of this one (§18.4).
+    /// It accepts nothing more then. Started again, it stands by. Never ends for any other broker.
+    pub async fn stood_down(&self) {
+        match &self.stood_down {
+            Some(lost) => lost.cancelled().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Stop it and wait for every task to end.
@@ -365,7 +375,9 @@ async fn launch_with(
     })?;
     let held = hold(directory).await?;
     config.check_primary_layout().await?;
-    let personal = if config.state.embedded {
+    let personal = if config.state.successor.is_some() {
+        succession_progress(config)?
+    } else if config.state.embedded {
         place::embedded_machine(directory, true)?;
         if !crate::keys::has_seed(directory)
             && (restored
@@ -384,8 +396,6 @@ async fn launch_with(
             restored,
             config.state.progress_dir.as_deref(),
         )?)
-    } else if config.state.successor.is_some() {
-        succession_progress(config)?
     } else {
         None
     };
@@ -620,7 +630,7 @@ fn warn_dependent<J: rtk_store::JournalStore>(journals: &[BrokerResult<J>; 2]) {
 
 /// Any database shows that a broker ran here. The log's alone would not do: it is rebuilt from the
 /// authority journal when it is missing.
-fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
+pub(crate) fn holds_database(directory: &std::path::Path) -> BrokerResult<bool> {
     for entry in std::fs::read_dir(directory).map_err(unusable)? {
         if entry
             .map_err(unusable)?
@@ -678,14 +688,21 @@ enum Opened {
 // discard observations made when the original server was personal.
 fn succession_progress(config: &BrokerConfig) -> BrokerResult<Option<place::Personal>> {
     let dir = &config.state.dir;
-    if config.state.progress_dir.is_some()
+    if config.state.embedded
+        || config.state.progress_dir.is_some()
         || dir.join("progress-owner").try_exists().map_err(unusable)?
     {
-        place::check_embedded_machine(dir)?;
-        if !crate::keys::has_seed(dir) {
+        // A personal server that takes conversations over without stores begins its own counters.
+        let fresh = config.state.embedded && !holds_database(dir)?;
+        if !fresh && !crate::keys::has_seed(dir) {
             return Err(BrokerError::Config("Restore the original personal broker.seed to check its progress before succession.".into()));
         }
-        return place::personal(dir, false, config.state.progress_dir.as_deref()).map(Some);
+        place::embedded_machine(dir, fresh)?;
+        let personal = place::personal(dir, false, config.state.progress_dir.as_deref())?;
+        if fresh {
+            personal.remember(dir)?;
+        }
+        return Ok(Some(personal));
     }
     Ok(None)
 }
@@ -716,17 +733,15 @@ async fn offline(config: &BrokerConfig, job: Job) -> BrokerResult<Opened> {
 
 /// Replace the signing and log keys of a stopped server, or of one node of a stopped cluster
 /// (§7.6). The change says what the old key had vouched for, so the stores have to be whole.
-/// `cluster` is the new `cluster.seed` that the first node's change made; that node gives none.
+/// `cluster` is the new `cluster.seed` that the first node's change made; that node gives none. The
+/// nodes of a cluster that took conversations over share no such file, so it is the first node's new
+/// `broker.seed` there.
 /// The caller holds the broker's directory, so that nothing serves from it meanwhile.
 pub async fn change_keys(
     config: &BrokerConfig,
     cluster: Option<&std::path::Path>,
     _held: &place::Held,
 ) -> BrokerResult<crate::ServerKeyRotation> {
-    if config.state.successor.is_some() && cluster.is_some() {
-        // An appointed server runs alone.
-        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
-    }
     config.check_primary_layout().await?;
     let mut copied = standing(config, false)?;
     if copied.is_some() {
@@ -787,7 +802,7 @@ async fn lost_journal(
     match config.journal.targets()? {
         JournalTargets::ObjectStore(store) => {
             let [authority, _] =
-                crate::object_store::journals(config, store, false, Arc::new(SystemClock)).await?;
+                crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
             read_journal(&authority?, report).await
         }
         JournalTargets::Separate {
@@ -924,18 +939,8 @@ async fn launch_stores(
     records: Option<&std::path::Path>,
     job: Job,
 ) -> BrokerResult<Opened> {
-    // Fail before any transfer, including settings that would otherwise
-    // prevent the configured successor from starting after installation.
-    if config.state.successor.is_some()
-        && (!config.state.bootstrap_kt.is_empty()
-            || config.lease != LeaseConfig::Single
-            || config.state.embedded
-            || config.journal.witnessing.is_some()
-            || config.journal.witnessed_heads.is_some()
-            || config.operator.inclusion.is_some()
-            || matches!(config.journal.targets()?, JournalTargets::ObjectStore(_)))
-    {
-        return Err(BrokerError::refused(rtk_types::Outcome::CapabilityAbsent));
+    if config.state.successor.is_some() {
+        successor_settings(config, &job)?;
     }
     if matches!(
         &job,
@@ -1044,6 +1049,57 @@ async fn launch_stores(
             "PostgreSQL needs the `postgres` feature".into(),
         )),
     }
+}
+
+/// Fail before any transfer over settings that would otherwise prevent the configured successor
+/// from starting after installation.
+fn successor_settings(config: &BrokerConfig, job: &Job) -> BrokerResult<()> {
+    let dir = &config.state.dir;
+    if let Some(witnessing) = own_witnessing(config)?
+        && dir
+            .canonicalize()
+            .is_ok_and(|state| witnessing.retained_heads.starts_with(state))
+    {
+        return Err(BrokerError::Config(
+            "witnessed heads must be retained outside primary state and backups".into(),
+        ));
+    }
+    if let JournalTargets::ObjectStore(store) = config.journal.targets()?
+        && store.key.is_none()
+        && crate::object_store::seed_directory(config).is_none()
+    {
+        // Objects carry keys that come from the first server's seed (§19). Only journals that
+        // begin here may begin with a new one.
+        if !matches!(job, Job::Rebuild(_)) || dir.join("audit.db").exists() {
+            return Err(BrokerError::Config(format!(
+                "the objects of these journals are authenticated with a key from the broker.seed \
+                 of the server that first wrote them, and {} holds none. Name its directory in \
+                 state.former_seed, or name the key itself in journal.object_store.key, as \
+                 `rtk-broker --export-journal-key` writes it",
+                dir.display()
+            )));
+        }
+        BrokerKeys::load_or_create(dir, KT_KEY_NAME)?;
+    }
+    Ok(())
+}
+
+fn own_witnessing(
+    config: &BrokerConfig,
+) -> BrokerResult<Option<crate::witnessing::JournalWitnessing>> {
+    config
+        .journal
+        .witnessing
+        .as_ref()
+        .map(|path| witnessing(&config.state_path(path)))
+        .transpose()
+}
+
+/// The file with the heads that the former server's witnesses signed.
+fn former_heads(config: &BrokerConfig) -> Option<std::path::PathBuf> {
+    config.state.successor?;
+    let path = config.journal.witnessed_heads.as_ref()?;
+    Some(config.state_path(path))
 }
 
 /// Persist the same declaration as `--restored` before the first broker write. A second
@@ -1283,20 +1339,21 @@ where
         if report.mode != ServingMode::Serving || pending.is_some() {
             return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
         }
-        let witnessing = config
-            .journal
-            .witnessing
-            .as_ref()
-            .map(|path| self::witnessing(&config.state_path(path)))
-            .transpose()?;
+        let witnessing = own_witnessing(config)?;
         let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             witnessing.as_ref(),
             &config.state.dir,
+            former_heads(config).as_deref(),
         )?)?;
         keys.audit_history(&mut audit);
         let mut appointed = Vec::new();
         if config.state.successor.is_some() {
             crate::succession::audit_terms(&journals, &keys, &mut audit).await?;
+            if let Some(given) = &cluster {
+                // The first node asked the stores already. They hold nothing that is this node's.
+                let change = keys.adopt(&directory, given, witnessing.as_ref(), &audit, now)?;
+                return Ok(Opened::Changed(Box::new(change)));
+            }
             appointed = crate::succession::own_keys::before_change(&journals, &keys).await?;
             if appointed.is_empty() {
                 return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
@@ -1323,7 +1380,12 @@ where
         crate::keys::load_or_create_seed(&config.state.dir.join("member-feed.key"))?;
     }
     keys.recover_member_projection(&config.state.dir)?;
-    let file = config.state.dir.join("audit.db");
+    let heads = former_heads(config);
+    let file = crate::witnessing::audit_database(
+        own_witnessing(config)?.as_ref(),
+        &config.state.dir,
+        heads.as_deref(),
+    )?;
     if !first && !file.is_file() {
         return Err(BrokerError::Failed("missing original signed audit log"));
     }
@@ -1345,9 +1407,38 @@ where
         tokio_util::task::TaskTracker::new(),
     )
     .with_former(files.former_keys()?);
+    let witnessed = match &heads {
+        Some(path) => {
+            let witnessed: crate::WitnessedHeads = decode(&read(path)?)?;
+            crate::witnessing::verify_former_audit(
+                &audit,
+                path,
+                &witnessed,
+                &journals.former,
+                SystemClock.now(),
+            )?;
+            Some(witnessed)
+        }
+        None => None,
+    };
     let (report, pending) = journals
-        .restore(false, false, None, &recovery, None, SystemClock.now())
+        .restore(
+            false,
+            false,
+            None,
+            &recovery,
+            witnessed.as_ref(),
+            SystemClock.now(),
+        )
         .await?;
+    if first && witnessed.is_some() && report.mode != ServingMode::Serving {
+        return Err(BrokerError::Config(
+            "journal.witnessed_heads names what the lost server's journals held, and the journals \
+             here began without it. Remove it. What can still be read of a lost journal goes in \
+             with the former server's configuration"
+                .into(),
+        ));
+    }
     if report.mode != ServingMode::Serving || pending.is_some() {
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
     }
@@ -1650,8 +1741,12 @@ where
     let (authority, evidence) = (authority?, evidence?);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let signing = config.signing_directory();
-    let keys = BrokerKeys::load_or_create(&signing, KT_KEY_NAME)?;
-    let holder = keys.broker_id();
+    let mut keys = BrokerKeys::load_or_create(&signing, KT_KEY_NAME)?;
+    if config.state.successor.is_some() && config.lease != LeaseConfig::Single {
+        keys.join_cluster(&signing)?;
+        crate::cluster_node::require_files(&config.state.dir)?;
+    }
+    let (appointed, holder) = (keys.broker_id(), keys.node_id());
     let leases = match &config.lease {
         LeaseConfig::Single => Leases::single(holder),
         #[cfg(feature = "raft")]
@@ -1682,7 +1777,7 @@ where
                     "`members` of [lease] does not name this broker. Its member ID is {}, and its \
                      key for `[[federation.peers]]` of the others is {}",
                     data_encoding::HEXLOWER.encode(holder.as_bytes()),
-                    data_encoding::HEXLOWER.encode(&keys.verifying_key().to_bytes())
+                    data_encoding::HEXLOWER.encode(&keys.node_signing().verifying_key().to_bytes())
                 )));
             }
             if !members.is_disjoint(&former) {
@@ -1728,6 +1823,7 @@ where
             ));
         }
     };
+    let leases = leases.led(&keys)?;
     let fcm = match &config.push.fcm_credentials {
         Some(path) => {
             use std::io::Read;
@@ -1848,6 +1944,7 @@ where
         broker
             .surviving_files(config.state.dir.clone())
             .former_seed(config.state.former_seed.clone())
+            .former_heads(former_heads(config))
     } else {
         broker
     };
@@ -1891,7 +1988,7 @@ where
                     .gateway_configs
                     .iter()
                     .filter(|c| {
-                        c.utc_day == day.utc_day && c.broker == *holder.as_bytes() && !c.revoked
+                        c.utc_day == day.utc_day && c.broker == *appointed.as_bytes() && !c.revoked
                     })
                     .collect::<Vec<_>>();
                 if current.len() != 1
@@ -2007,6 +2104,7 @@ where
     let broker_id = broker.broker_id();
     let report = broker.restore_report().clone();
     Ok(Launched {
+        stood_down: broker.lead_lost(),
         local_addr,
         broker_id,
         report,

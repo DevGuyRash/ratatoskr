@@ -743,6 +743,9 @@ pub(crate) struct Federation {
     // Retain one statement per forwarder, shared across the spaces it serves.
     observed: Mutex<Observed>,
     id: BrokerId,
+    /// This server's name towards the other nodes of its cluster. It differs from `id` where they
+    /// share the key their members appointed (§18.4).
+    node: BrokerId,
     clock: Arc<dyn rtk_env::Clock>,
     peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
     /// Where the log of each peer's org is read while this broker runs.
@@ -837,6 +840,21 @@ impl Federation {
         self.members_only.load(Ordering::Acquire)
     }
 
+    /// Whether the links to `peer` carry the cluster's agreement and nothing else. Of the nodes that
+    /// share a key only one serves, and the others know nothing that it does not.
+    fn only_agrees(&self, peer: BrokerId) -> bool {
+        self.node != self.id && self.is_member(peer)
+    }
+
+    /// The name this server has towards `peer`.
+    fn own_id(&self, peer: BrokerId) -> BrokerId {
+        if self.only_agrees(peer) {
+            self.node
+        } else {
+            self.id
+        }
+    }
+
     /// Whether this broker peers with any other than the members of its own cluster.
     pub(crate) fn has_partners(&self) -> bool {
         let cluster = self.cluster.get();
@@ -878,6 +896,7 @@ impl Federation {
         sessions: Arc<Sessions>,
         router: Arc<Router>,
         own_statement: crate::wire::Forwarder,
+        node: BrokerId,
         followed: Arc<PartnerKeys>,
         replaces: &[(VerifyingKey, VerifyingKey)],
     ) -> BrokerResult<Self> {
@@ -889,7 +908,7 @@ impl Federation {
         let mut peer_heads = BTreeMap::new();
         let mut logs = Vec::new();
         for peer in settings.peers {
-            if peer.id() == id {
+            if [id, node].contains(&peer.id()) {
                 return Err(config("a broker cannot peer with itself"));
             }
             let name = followed.with(|known| known.name(&peer.key));
@@ -971,6 +990,7 @@ impl Federation {
         let rooms = peers.keys().map(|peer| (*peer, Room::new())).collect();
         Ok(Self {
             id,
+            node,
             clock,
             own_statement,
             observed: Mutex::default(),
@@ -1378,6 +1398,7 @@ impl Federation {
             .peers
             .keys()
             .copied()
+            .filter(|peer| !self.only_agrees(*peer))
             .filter(|peer| !path.iter().any(|id| self.stands_for(id, *peer)))
             .map(|peer| {
                 let shares = self.cluster.get().is_some_and(|all| all.contains(&peer));
@@ -1948,7 +1969,7 @@ impl Federation {
     ) -> BrokerResult<Vec<crate::wire::EnrollmentRequest>> {
         use crate::enrollment_relay::{MAX_BODY, PAGE};
         let org = exchange.access.authority.org;
-        let Some(cluster) = self.cluster.get() else {
+        let Some(cluster) = self.cluster.get().filter(|_| self.node == self.id) else {
             return relay.exchange(self.id, org, exchange.answers, PAGE);
         };
         if exchange.answers.len() > PAGE
@@ -2268,7 +2289,8 @@ fn dial_higher<P, J>(
     // that its partner may not know yet, so it dials whoever has not dialed it ([`dial`]).
     let changed = !shared.keys.line().is_empty();
     for (peer, pinned) in &federation.peers {
-        if (changed || federation.id < pinned.id()) && chosen(*peer) {
+        let changed = changed && !federation.only_agrees(*peer);
+        if (changed || federation.own_id(*peer) < pinned.id()) && chosen(*peer) {
             shared.tracker.spawn(dial(shared.clone(), *peer));
         }
     }
@@ -2292,7 +2314,7 @@ where
         for (_, room) in federation
             .rooms
             .iter()
-            .filter(|(peer, _)| federation.is_member(**peer))
+            .filter(|(peer, _)| federation.is_member(**peer) && !federation.only_agrees(**peer))
         {
             room.latest
                 .lock()
@@ -2467,7 +2489,10 @@ where
     if federation.members_only() && (fetch || !federation.is_member(peer)) {
         return Err(BrokerError::refused(Outcome::TargetUnavailable));
     }
-    let reply = PeerMessage::Hello(sign_hello(&shared, federation.present_id(peer), exporter)?);
+    if fetch && federation.only_agrees(peer) {
+        return Err(BrokerError::refused(Outcome::TargetUnavailable));
+    }
+    let reply = PeerMessage::Hello(sign_hello(&shared, &federation, peer, exporter)?);
     if fetch {
         let room = federation
             .rooms
@@ -2510,22 +2535,28 @@ async fn within<T>(
 
 fn sign_hello<P, J>(
     shared: &Shared<P, J>,
-    to: BrokerId,
+    federation: &Federation,
+    peer: BrokerId,
     exporter: [u8; 32],
 ) -> BrokerResult<Signed<PeerHello>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let (key, key_changes) = if federation.only_agrees(peer) {
+        (shared.keys.node_signing(), Vec::new())
+    } else {
+        (shared.keys.signing(), crate::KeyNews::of(shared)?)
+    };
     Ok(Signed::sign(
         PeerHello {
-            from: shared.broker_id(),
-            to,
+            from: federation.own_id(peer),
+            to: federation.present_id(peer),
             exporter,
             at: shared.now(),
-            key_changes: crate::KeyNews::of(shared)?,
+            key_changes,
         },
-        shared.keys.signing(),
+        key,
     )?)
 }
 
@@ -2608,9 +2639,12 @@ fn verify_hello(
     } else {
         now.saturating_since(statement.at)
     };
-    // The sender may know this broker by a key it replaced.
-    if !own.is_own_id(&statement.to) || statement.exporter != exporter || skew.as_millis() > window
-    {
+    let addressed = match federation.named(from) {
+        Some(peer) if federation.only_agrees(peer) => statement.to == federation.node,
+        // The sender may know this broker by a key it replaced.
+        _ => own.is_own_id(&statement.to),
+    };
+    if !addressed || statement.exporter != exporter || skew.as_millis() > window {
         return Err(refused());
     }
     Ok(news)
@@ -2634,7 +2668,8 @@ where
         return;
     };
     let mut backoff = Duration::from_millis(200);
-    let late = (!shared.keys.line().is_empty()).then(|| {
+    let changed = !shared.keys.line().is_empty() && !federation.only_agrees(peer);
+    let late = changed.then(|| {
         LATE_DIAL
             * if federation.id < federation.present_id(peer) {
                 1
@@ -2665,7 +2700,7 @@ where
                 .ok()?;
             let mut wire = Wire::Out(Box::new(ws));
             wire.send(&PeerMessage::Hello(
-                sign_hello(&shared, federation.present_id(peer), exporter).ok()?,
+                sign_hello(&shared, &federation, peer, exporter).ok()?,
             ))
             .await
             .ok()?;
@@ -3227,8 +3262,8 @@ where
         }
         return true;
     }
-    if federation.members_only() && !for_agreement(&message) {
-        // Unanswered. The link begins anew once this broker serves.
+    if (federation.members_only() || federation.only_agrees(peer)) && !for_agreement(&message) {
+        // Unanswered. The link begins anew once this broker serves, unless only one node does.
         return true;
     }
     match message {
@@ -4810,6 +4845,7 @@ impl Fetch {
                     keys.signing(),
                 )?,
             },
+            keys.node_id(),
             Arc::new(PartnerKeys::open(
                 &config.state.dir.join(crate::mirror::DIRECTORY),
             )?),
