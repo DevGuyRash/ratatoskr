@@ -480,12 +480,17 @@ pub(crate) fn external_pending(record: &space::SpaceRecord) -> bool {
         && record.pending_commit.is_some()
 }
 
+/// The next point to publish. One that is not in `tried` goes first, so that a point which the
+/// server keeps refusing holds up no other space.
 pub(crate) fn publication(
     ctx: &mut crate::endpoint::Ctx<'_>,
     route: &crate::succession::Route,
+    tried: &std::collections::BTreeSet<(SpaceId, u64)>,
 ) -> Result<Option<(SpaceId, u64, rtk_proto::Frame)>> {
     use rtk_broker::endpoint_state::{REJOIN_POINT, RejoinQuery};
-    for (_, (space, epoch)) in ctx.tx.scan::<(SpaceId, u64)>(PUBLISH_GROUP, &[])? {
+    let mut waiting = ctx.tx.scan::<(SpaceId, u64)>(PUBLISH_GROUP, &[])?;
+    waiting.sort_by_key(|(_, point)| tried.contains(point));
+    for (_, (space, epoch)) in waiting {
         if !route.serves(space) || space::load(ctx.tx, space)?.state != SpaceState::Active {
             continue;
         }
