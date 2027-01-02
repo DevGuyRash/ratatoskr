@@ -162,7 +162,12 @@ pub(crate) fn given(
                 .is_some_and(|ids| ids.contains(&ctx.inner.device));
         if foreign
             || root.is_some_and(|root| gift.expires <= root.gift.expires)
-                && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
+                && stayed(
+                    ctx,
+                    gift.space,
+                    (ctx.principal()?, ctx.inner.device),
+                    gift.after,
+                )?
         {
             if foreign {
                 crate::secret_proof::arrived(ctx, gift, message, device, payload)?;
@@ -205,7 +210,7 @@ pub(crate) fn given(
 }
 
 /// Follow a change of the roster at `seq` that left `members`. A device in `adds` came in there,
-/// also where the same commit took its earlier leaf out (§4.6).
+/// also where the same commit took its earlier leaf out (§4.6). Both go by place.
 pub(crate) fn roster_changed(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -239,7 +244,8 @@ pub(crate) fn joined(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
     ctx.tx.delete_prefix(SINCE, space.as_bytes())?;
     ctx.tx.delete(READ, space.as_bytes())?;
     crate::secret_word::joined(ctx.tx, space)?;
-    roster_changed(ctx, space, seq, &members, &[])
+    let here = crate::chain::placed(ctx.tx, space, &members)?;
+    roster_changed(ctx, space, seq, &here, &[])
 }
 
 /// Record that the authority feed of `space` was applied as it stood at `at`, when the space's log
@@ -418,16 +424,29 @@ pub(crate) fn end(
     }
     // What this device made itself is its own through a restore; only its copies elsewhere end
     // with its stay.
-    if gift.device != ctx.inner.device && !stayed(ctx, gift.space, gift.device, gift.after)? {
+    if !made_here(ctx, gift)? && !stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?
+    {
         return Ok(Some(SecretEnd::CreatorAway));
     }
     Ok(None)
 }
 
-/// Whether `device` has been in `space` without a break since it had read the log up to `after`.
-pub(crate) fn stayed(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, after: Seq) -> Result<bool> {
-    let since: Option<Seq> = ctx.tx.get(SINCE, &device_key(space, device))?;
+/// Whether the `device` of `principal` has been in `space` without a break since it had read the log
+/// up to `after`.
+pub(crate) fn stayed(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    (principal, device): (PrincipalId, DeviceId),
+    after: Seq,
+) -> Result<bool> {
+    let slot = crate::chain::slot(ctx.tx, space, principal, device)?;
+    let since: Option<Seq> = ctx.tx.get(SINCE, &device_key(space, slot))?;
     Ok(since.is_some_and(|since| since <= after))
+}
+
+/// Whether this device made the secret, and not another person's with the same number.
+pub(crate) fn made_here(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<bool> {
+    Ok(gift.device == ctx.inner.device && gift.creator == ctx.principal()?)
 }
 
 pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStanding> {
@@ -445,7 +464,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
         return Ok(SecretStanding::Unknown);
     }
     let read: ReadThrough = ctx.tx.get(READ, gift.space.as_bytes())?.unwrap_or_default();
-    let read_at = if gift.device == ctx.inner.device {
+    let read_at = if made_here(ctx, gift)? {
         // Whatever ends this device's own secret is in the feed.
         read.pending.map(|(at, _)| at)
     } else {
@@ -454,7 +473,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     Ok(match read_at {
         Some(as_of)
             if recent(ctx, as_of)?
-                && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
+                && (made_here(ctx, gift)? || crate::secret_word::vouched(ctx, gift)?) =>
         {
             SecretStanding::Stands { as_of }
         }
@@ -473,7 +492,7 @@ pub(crate) fn over_unsent(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool
     let elsewhere = payload.envelopes.iter().any(|to| to.device != gift.device);
     Ok(
         end(ctx, &gift, &gifts(ctx, gift.space, gift.handle)?)?.is_some()
-            || elsewhere && !stayed(ctx, gift.space, gift.device, gift.after)?,
+            || elsewhere && !stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?,
     )
 }
 
@@ -577,16 +596,18 @@ impl Endpoint {
     pub async fn secret_relayer_stayed(
         &self,
         space: SpaceId,
+        principal: PrincipalId,
         device: DeviceId,
         after: Seq,
     ) -> Result<bool> {
-        self.run(move |ctx| stayed(ctx, space, device, after)).await
+        self.run(move |ctx| stayed(ctx, space, (principal, device), after))
+            .await
     }
 
     /// Whether this device has been in `space` without a break since it had read the log up to
     /// `after`. A handle lives for one such stay: holders end what was given before a return.
     pub async fn secret_maker_stayed(&self, space: SpaceId, after: Seq) -> Result<bool> {
-        self.run(move |ctx| stayed(ctx, space, ctx.inner.device, after))
+        self.run(move |ctx| stayed(ctx, space, (ctx.principal()?, ctx.inner.device), after))
             .await
     }
 

@@ -77,6 +77,38 @@ pub(crate) fn slot(
     )
 }
 
+/// The place of `member` in the space.
+pub(crate) fn slot_of(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<DeviceId> {
+    slot(tx, space, member.principal, member.device)
+}
+
+/// `roster` with each member's place where the device number was, for a comparison with what is filed
+/// by place. These certificates verify nothing.
+pub(crate) fn placed(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<Vec<rtk_proto::DeviceCertificate>> {
+    roster
+        .iter()
+        .map(|member| {
+            Ok(rtk_proto::DeviceCertificate {
+                device: slot_of(tx, space, member)?,
+                ..member.clone()
+            })
+        })
+        .collect()
+}
+
+/// This device's own place in the space.
+pub(crate) fn own_slot(ctx: &Ctx<'_>, space: SpaceId) -> Result<DeviceId> {
+    slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)
+}
+
 /// The chains that are not filed under the sender's device number, for whoever joins.
 fn later_holders(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<DeviceId>> {
     let mut slots = Vec::new();

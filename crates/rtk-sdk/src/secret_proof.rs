@@ -173,7 +173,7 @@ pub(crate) fn root(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     ctx.tx
         .put(SOURCE, &rtk_codec::to_vec(&gift.for_delivery()?)?, &gift)?;
     let key = crate::store::seq_key(message.space, message.seq);
-    if gift.device == ctx.inner.device && !ctx.tx.exists(FINAL, &key)? {
+    if secret_standing::made_here(ctx, &gift)? && !ctx.tx.exists(FINAL, &key)? {
         let devices = signed.statement.onward.iter().flatten().copied().collect();
         let to = Final {
             gift,
@@ -247,7 +247,7 @@ fn outward(ctx: &Ctx<'_>, space: SpaceId) -> Result<Outward> {
 /// What proves `row`, where it is a gift of this device's that can still be used outside its space.
 fn leaves(ctx: &Ctx<'_>, row: &GivenSecret) -> Result<Option<(Subject, [u8; 32])>> {
     let gift = row.gift;
-    if !row.onward || gift.device != ctx.inner.device || gift.expires <= ctx.now {
+    if !row.onward || !secret_standing::made_here(ctx, &gift)? || gift.expires <= ctx.now {
         return Ok(None);
     }
     subject(ctx, row.message)
@@ -263,7 +263,9 @@ fn outward_proof(
     let gift = row.gift;
     // Derive the end from precisely the records that govern the maker's own copy.
     let mut end = secret_standing::end(ctx, &gift, generations)?;
-    if end.is_none() && !secret_standing::stayed(ctx, gift.space, gift.device, gift.after)? {
+    if end.is_none()
+        && !secret_standing::stayed(ctx, gift.space, (gift.creator, gift.device), gift.after)?
+    {
         end = Some(SecretEnd::CreatorAway);
     }
     Ok(Some(Proof {
@@ -489,7 +491,12 @@ fn renew_for(
     for (subject, proof) in outward(ctx, space)?.gifts {
         if proof.end.is_some()
             || !carrier.subjects.contains(&subject)
-            || !secret_standing::stayed(ctx, space, via, source(ctx, proof.gift)?.after)?
+            || !secret_standing::stayed(
+                ctx,
+                space,
+                (carrier.principal, via),
+                source(ctx, proof.gift)?.after,
+            )?
         {
             continue;
         }
@@ -1116,7 +1123,12 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<Option<Secret
     if ctx.now >= gift.expires {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Expired)));
     }
-    if !secret_standing::stayed(ctx, space, ctx.inner.device, local.message.seq)? {
+    if !secret_standing::stayed(
+        ctx,
+        space,
+        (ctx.principal()?, ctx.inner.device),
+        local.message.seq,
+    )? {
         return Ok(Some(SecretStanding::Ended(SecretEnd::Outside)));
     }
     if let Some(given) = secret_standing::delivery_in(ctx, local.message)?

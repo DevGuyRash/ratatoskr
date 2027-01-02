@@ -1616,7 +1616,7 @@ pub(crate) fn apply(
     } else {
         ctx.tx.put(
             PENDING,
-            &pending_key(space, change.statement.statement.creator_device),
+            &pending_key(space, crate::chain::slot(ctx.tx, space, sender, device)?),
             &change,
         )
     }
@@ -1663,10 +1663,22 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
 pub(crate) fn verify_pending(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    (slot, roster): (DeviceId, &[rtk_proto::DeviceCertificate]),
     change: &Change,
 ) -> Result<()> {
-    if change.statement.statement.creator_device != device {
+    // The statement names the device number alone. Where two people share it, the key says whose
+    // it is.
+    let mut by = None;
+    for member in roster {
+        if crate::chain::slot_of(ctx.tx, space, member)? == slot {
+            by = Some(member);
+        }
+    }
+    if !by.is_some_and(|member| {
+        member.device == change.statement.statement.creator_device
+            && (roster.iter().filter(|m| m.device == member.device).count() == 1
+                || change.statement.verify(&member.device_key).is_ok())
+    }) {
         return Err(Outcome::HeaderMismatch.into());
     }
     check_change(ctx, space, change)?;
@@ -1681,6 +1693,7 @@ pub(crate) fn drop_abandoned(
     roster: &[rtk_proto::DeviceCertificate],
 ) -> Result<()> {
     let generation = space::load(ctx.tx, space)?.policy.generation;
+    let roster = crate::chain::placed(ctx.tx, space, roster)?;
     for (device, change) in pending_changes(ctx.tx, space)? {
         if change.base != generation || roster.iter().all(|member| member.device != device) {
             ctx.tx.delete(PENDING, &pending_key(space, device))?;
@@ -1689,8 +1702,8 @@ pub(crate) fn drop_abandoned(
     Ok(())
 }
 
-/// The policy changes sequenced in `space` whose group commit has not followed yet, by the device
-/// that makes them.
+/// The policy changes sequenced in `space` whose group commit has not followed yet, by the place
+/// of the device that makes them.
 pub(crate) fn pending_changes(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
@@ -1760,7 +1773,10 @@ pub(crate) fn check_commit(
         let change: Change = tx
             .get(
                 PENDING,
-                &pending_key(record.space, summary.committer.device),
+                &pending_key(
+                    record.space,
+                    crate::chain::slot_of(tx, record.space, &summary.committer)?,
+                ),
             )?
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
         // Whatever makes the change count was sequenced before its commit, so nothing is worth
@@ -1777,12 +1793,16 @@ pub(crate) const RENEWAL: &str = "space-key-renewal";
 pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
-    device: DeviceId,
+    committer: &rtk_proto::DeviceCertificate,
     seq: rtk_types::Seq,
     group: &GroupPolicy,
     renewal: bool,
 ) -> Result<()> {
-    let key = pending_key(record.space, device);
+    let device = committer.device;
+    let key = pending_key(
+        record.space,
+        crate::chain::slot_of(ctx.tx, record.space, committer)?,
+    );
     if let Some(change) = ctx.tx.get::<Change>(PENDING, &key)?
         && change.group == *group
     {

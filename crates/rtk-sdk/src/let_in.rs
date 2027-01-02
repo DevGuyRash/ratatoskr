@@ -115,7 +115,7 @@ pub(crate) fn bind(tx: &Tx<'_>, space: SpaceId, device: DeviceId, binding: Bindi
     tx.put(BOUND, &key(space, device), &binding)
 }
 
-/// How a member device came in, by `space ‖ device`. It lasts as long as the device is a member, also
+/// How a member device came in, by the space and its place there ([`crate::chain::slot`]). It lasts as long as the device is a member, also
 /// across a readmission (§4.6).
 const LET_IN: &str = "member-device-let-in";
 /// How long after the admission an attachment can still be announced. The approvals it rests on
@@ -215,7 +215,7 @@ pub(crate) fn members_changed(
 /// This device joined `space`, or came back to it: who came and went before, it did not see. How it
 /// came in itself it still knows if it was `readmitted`.
 pub(crate) fn joined(ctx: &Ctx<'_>, space: SpaceId, readmitted: bool) -> Result<()> {
-    let (tx, me) = (ctx.tx, ctx.inner.device);
+    let (tx, me) = (ctx.tx, crate::chain::own_slot(ctx, space)?);
     let own = if readmitted {
         tx.get::<LetIn>(LET_IN, &key(space, me))?
     } else {
@@ -250,7 +250,10 @@ pub(crate) fn announced(
     registration: RegistrationId,
     bridge: PrincipalId,
 ) -> Result<()> {
-    for member in roster.iter().filter(|m| m.principal == bridge) {
+    for member in crate::chain::placed(tx, space, roster)?
+        .iter()
+        .filter(|m| m.principal == bridge)
+    {
         if let Some(mut binding) = tx.get::<Binding>(BOUND, &key(space, member.device))?
             && binding.registration == Some(registration)
         {
@@ -280,7 +283,8 @@ impl Endpoint {
         bridge: PrincipalId,
     ) -> Result<bool> {
         self.run(move |ctx| {
-            for member in crate::space::shown_roster(ctx, space)? {
+            let roster = crate::space::shown_roster(ctx, space)?;
+            for member in crate::chain::placed(ctx.tx, space, &roster)? {
                 if member.principal == bridge && speaker(ctx.tx, space, member.device)?.is_some() {
                     return Ok(true);
                 }
@@ -300,7 +304,9 @@ impl Endpoint {
         bridge: PrincipalId,
     ) -> Result<()> {
         self.run(move |ctx| {
-            for member in crate::space::roster(ctx, space)? {
+            let me = crate::chain::own_slot(ctx, space)?;
+            let roster = crate::space::roster(ctx, space)?;
+            for member in crate::chain::placed(ctx.tx, space, &roster)? {
                 if member.principal != bridge {
                     continue;
                 }
@@ -311,9 +317,7 @@ impl Endpoint {
                 if let Some(known) = of(ctx.tx, space, member.device, ctx.now)? {
                     let_in.attachment = known.attachment;
                 }
-                let by_another = let_in
-                    .committed
-                    .is_some_and(|(by, _)| by != ctx.inner.device);
+                let by_another = let_in.committed.is_some_and(|(by, _)| by != me);
                 if !by_another && let_in.attachment.is_none_or(|id| id == registration) {
                     let_in.attachment = Some(registration);
                     ctx.tx.put(LET_IN, &key(space, member.device), &let_in)?;
@@ -326,8 +330,8 @@ impl Endpoint {
 
     /// The attachment that let this device into `space`, where it is known.
     pub async fn let_in_by(&self, space: SpaceId) -> Result<Option<RegistrationId>> {
-        let device = self.device();
         self.run(move |ctx| {
+            let device = crate::chain::own_slot(ctx, space)?;
             Ok(of(ctx.tx, space, device, ctx.now)?.and_then(|let_in| let_in.attachment))
         })
         .await

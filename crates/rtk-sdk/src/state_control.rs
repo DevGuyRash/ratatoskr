@@ -322,7 +322,8 @@ pub(crate) fn apply(
             return crate::newcomer::receive_anchor(ctx, space, &author, bytes);
         }
         crate::newcomer::REQUEST_CONTROL => {
-            return crate::newcomer::receive_request(ctx, space, author.device);
+            let slot = crate::chain::slot(ctx.tx, space, author.principal, author.device)?;
+            return crate::newcomer::receive_request(ctx, space, slot);
         }
         crate::permission::ENDED_CONTROL => {
             return crate::permission::apply_ended(ctx, space, &author, bytes);

@@ -349,15 +349,19 @@ pub(crate) fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     let flow = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
     Ok(flow.is_some_and(|flow| flow.progress.status == JoinStatus::Pending))
 }
-/// `device` came into `space`, by whatever way and whoever let it in: what it still asks for
+/// `member` came into `space`, by whatever way and whoever let it in: what it still asks for
 /// there needs no decision any more.
-pub(crate) fn came_in(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
+pub(crate) fn came_in(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
     let asked = ctx.tx.scan::<crate::join::PendingJoinRequest>(
         crate::store::kind::JOIN_REQUEST,
         space.as_bytes(),
     )?;
     for (_, asked) in asked {
-        if asked.device == device
+        if (asked.requester, asked.device) == (member.principal, member.device)
             && matches!(
                 decision(ctx, space, asked.request)?,
                 Decision::None | Decision::Elsewhere(..)

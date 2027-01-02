@@ -1859,6 +1859,40 @@ async fn a_newcomer_follows_the_chain_of_a_numbers_second_holder() {
     world::shutdown(world).await;
 }
 
+/// §4.1, §7.7. Whoever shares a device number with a member is a newcomer like any other: the earlier
+/// holder isn't taken for it, so it confirms the state that the newcomer was handed. When the earlier
+/// holder leaves, the newcomer stays what it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_holder_of_a_number_confirms_the_second_ones_state() {
+    let mut world = world::world().await;
+    let space = world::bare_space(&world).await;
+    world.pki.same_number = Some([62; 16]);
+    let (first, first_client) = world::second_member(&world, space, 15_490).await;
+    let (second, second_client) = world::second_member(&world, space, 15_491).await;
+    assert_eq!(first.device, second.device);
+    let confirmed = async || {
+        let info = second.endpoint.space_info(space).await.unwrap();
+        info.confirmation == rtk_sdk::StateConfirmation::Confirmed
+    };
+    common::eventually(&second.endpoint, confirmed).await;
+
+    let alice = &world.alice.endpoint;
+    let removal = alice.remove_member_device(space, first.principal, first.device);
+    let removal = removal.await.unwrap();
+    let removed = world.client.wait_accepted(removal, WAIT).await.unwrap();
+    common::eventually(&second.endpoint, || async {
+        second.endpoint.space_info(space).await.unwrap().cursor >= removed
+    })
+    .await;
+    assert!(confirmed().await);
+    let stayed = second.endpoint.secret_maker_stayed(space, removed);
+    assert!(stayed.await.unwrap(), "its own stay did not end");
+    for client in [second_client, first_client] {
+        client.stop().await.unwrap();
+    }
+    world::shutdown(world).await;
+}
+
 /// §8.6, §19. The server keeps the proof of a deletion until the last device of the space signed that
 /// it needs it no more. Then its log, its journal and what lies beside that hold only the number and
 /// the link. A newcomer, a person's further device with an old backup, and a server restored from

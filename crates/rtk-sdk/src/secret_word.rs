@@ -244,7 +244,7 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         let Some(newest) = given.last().map(|newest| newest.gift) else {
             continue;
         };
-        let made_here = newest.device == ctx.inner.device;
+        let made_here = secret_standing::made_here(ctx, &newest)?;
         let held_elsewhere = given.iter().any(|given| {
             ctx.now < given.gift.expires
                 && (given.onward || given.recipients.iter().any(|to| *to != given.gift.device))
@@ -271,7 +271,12 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
             // What this device gave before it came back into the space is over for its holders
             // already, by the roster they read.
             None if made_here
-                && secret_standing::stayed(ctx, space, newest.device, newest.after)? =>
+                && secret_standing::stayed(
+                    ctx,
+                    space,
+                    (newest.creator, newest.device),
+                    newest.after,
+                )? =>
             {
                 state.stands.insert(handle, newest.generation);
             }

@@ -6636,7 +6636,7 @@ pub(crate) fn commit_accepted(
                 Ok(Group::from_space(space).info(p, v)?)
             })?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
-            let device = data.certificate.statement.device;
+            let device = crate::chain::slot_of(ctx.tx, space, &data.certificate.statement)?;
             if replaces.is_none()
                 && let Some(binding) =
                     crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
@@ -6717,7 +6717,7 @@ pub(crate) fn commit_accepted(
     crate::space_management::commit_applied(
         ctx,
         &mut record,
-        me.device,
+        &me,
         seq,
         &actual_group,
         matches!(&**purpose, CommitPurpose::Update),
@@ -6784,10 +6784,10 @@ pub(crate) fn commit_accepted(
             (seq, at),
             &me,
             Some(entry.id),
-            &adds,
+            &slots,
             &removes,
         )?;
-        if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
+        if let (Some(mut welcome), [newcomer]) = (release, slots.as_slice()) {
             let room = crate::identity_card::MAX_WELCOME
                 .saturating_sub(rtk_codec::to_vec(&welcome)?.len());
             welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, room)?;
@@ -7004,7 +7004,7 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
-            let device = added.certificate.device;
+            let device = crate::chain::slot_of(ctx.tx, space, &added.certificate)?;
             if !readmitted.contains(&added.certificate.device)
                 && let Some(binding) =
                     crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
@@ -7081,7 +7081,7 @@ pub(crate) fn record_commit(
     crate::space_management::commit_applied(
         ctx,
         &mut record,
-        summary.committer.device,
+        &summary.committer,
         seq,
         &summary.policy,
         summary.adds.is_empty()
@@ -7110,7 +7110,7 @@ pub(crate) fn record_commit(
             })
             .collect::<Result<Vec<_>>>()?;
         crate::acknowledgment::members_changed(ctx.tx, space, seq, &slots, removes)?;
-        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
+        crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &slots, removes)?;
         if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
             crate::reputation::pass_on(ctx, space)?;
         }

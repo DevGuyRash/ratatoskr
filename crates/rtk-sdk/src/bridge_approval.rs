@@ -1589,7 +1589,12 @@ pub(crate) fn ended_for(
     space: SpaceId,
     member: &DeviceCertificate,
 ) -> Result<bool> {
-    let let_in = crate::let_in::of(ctx.tx, space, member.device, ctx.now)?;
+    let let_in = crate::let_in::of(
+        ctx.tx,
+        space,
+        crate::chain::slot_of(ctx.tx, space, member)?,
+        ctx.now,
+    )?;
     let Some((registration, mut over)) =
         let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
     else {
