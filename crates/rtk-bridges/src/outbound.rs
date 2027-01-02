@@ -1438,6 +1438,9 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
     }
     async fn call(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> CallResult {
         let failed = |o: Outcome| {
+            if crate::bridge::transient(&o) || o == Outcome::Failed {
+                return CallResult::NotSent;
+            }
             CallResult::Refused(ExternalResponse {
                 status: Some(403),
                 body: o.to_string().into_bytes(),
@@ -1476,15 +1479,18 @@ impl<T: PlatformTransport, G: BoundaryChecks> ExternalSystem for System<'_, T, G
                     .store
                     .post_for(self.registration.config.id, self.delivery.message)
                     .await;
+                if stored.is_err() {
+                    return CallResult::NotSent;
+                }
                 if !matches!(stored, Ok(Some((ref id, _))) if id == post) {
                     return failed(Outcome::PolicyDenied);
                 }
                 None
             } else {
-                let Ok(admitted) = self.registration.admit(self.clock.now()).await else {
-                    return failed(Outcome::PolicyDenied);
-                };
-                Some(admitted)
+                match self.registration.admit(self.clock.now()).await {
+                    Ok(admitted) => Some(admitted),
+                    Err(error) => return failed(error.0),
+                }
             };
             if let Err(e) = self
                 .checks
