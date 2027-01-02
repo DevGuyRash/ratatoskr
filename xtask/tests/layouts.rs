@@ -306,3 +306,77 @@ fn optional_bytes_need_the_right_default_and_omission_even_with_a_codec() {
         );
     }
 }
+
+#[test]
+fn compat_readers_may_project_new_fields_but_cannot_reinterpret_old_ones() {
+    let source = |written: &str, read: &str, result: &str| {
+        format!(
+            "#[derive(Serialize)] struct Record {{ id: u64, {written} }}
+             impl<'de> Deserialize<'de> for Record {{
+                 fn deserialize<D>(deserializer: D) -> Result<Self, D::Error> {{
+                     #[derive(Deserialize)] #[serde(deny_unknown_fields)]
+                     struct Fields {{ id: u64, {read} }}
+                     let fields: Fields = crate::compat::fields(deserializer)?;
+                     {result}
+                 }}
+             }}"
+        )
+    };
+    let released = source("", "", "Ok(Self { id: fields.id })");
+    for (written, read, value) in [
+        (
+            r#"#[serde(default, skip_serializing_if = "BTreeMap::is_empty")] extra: BTreeMap<u64, u64>"#,
+            "#[serde(default)] extra: BTreeMap<u64, u64>",
+            "fields.extra",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Option::is_none")] extra: Option<u64>"#,
+            "#[serde(default)] extra: compat::Newer<Option<u64>>",
+            "fields.extra.0",
+        ),
+        (
+            r#"#[serde(skip_serializing_if = "Option::is_none", with = "serde_bytes")] extra: Option<Vec<u8>>"#,
+            "#[serde(default)] extra: compat::Newer<Option<serde_bytes::ByteBuf>>",
+            "fields.extra.0.map(serde_bytes::ByteBuf::into_vec)",
+        ),
+    ] {
+        let now = source(
+            written,
+            read,
+            &format!("Ok(Self {{ id: fields.id, extra: {value}, }})"),
+        );
+        assert_eq!(changes(&released, &now), [], "{now}");
+        for bad in [
+            now.replace("id: fields.id", "id: fields.id + 1"),
+            now.replace(value, "Default::default()"),
+            now.replace("#[serde(default)]", ""),
+            now.replace("deny_unknown_fields", "default"),
+            now.replace("compat::fields", "loose::fields"),
+        ] {
+            assert!(!changes(&released, &bad).is_empty(), "{bad}");
+        }
+    }
+
+    let released = source(
+        "",
+        "",
+        "Record::new(fields.id).map_err(serde::de::Error::custom)",
+    );
+    let now = source(
+        r#"#[serde(skip_serializing_if = "Option::is_none")] until: Option<u64>"#,
+        "#[serde(default)] until: compat::Newer<Option<u64>>",
+        "Record::new(fields.id).and_then(|record| match fields.until.0 {
+            Some(time) => record.with_until(time),
+            None => Ok(record),
+        }).map_err(serde::de::Error::custom)",
+    );
+    assert_eq!(changes(&released, &now), []);
+    for bad in [
+        now.replace("Ok(record)", "Err(invalid())"),
+        now.replace("fields.id", "0"),
+        now.replace("with_until", "with_id"),
+    ] {
+        assert!(!changes(&released, &bad).is_empty(), "{bad}");
+        assert!(!changes(&now, &bad).is_empty(), "{bad}");
+    }
+}
