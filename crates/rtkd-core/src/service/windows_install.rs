@@ -164,7 +164,8 @@ fn tool(name: &str, arguments: &[&OsStr], succeeded: impl Fn(i32) -> bool) -> Re
         .env("SystemRoot", windows())
         .current_dir(&system)
         .stdin(Stdio::null())
-        .output()?;
+        .output()
+        .map_err(during("starting", &system.join(name)))?;
     if !output.status.code().is_some_and(succeeded) {
         // The administrator sees why a system tool refused.
         let _ = std::io::stderr().write_all(&output.stdout);
@@ -390,6 +391,9 @@ fn saved_state(name: &str) -> PathBuf {
 /// Everybody may make directories where Windows keeps programs' data, so one that another account
 /// made before is never taken over.
 fn directory(path: &Path, others: &[(&str, Right)]) -> Result<()> {
+    directory_of(path, others).map_err(during("making the directory", path))
+}
+fn directory_of(path: &Path, others: &[(&str, Right)]) -> Result<()> {
     match fs::create_dir(path) {
         Ok(()) => {
             acl::administer(path, others)?;
@@ -438,30 +442,81 @@ fn lock() -> Result<fs::File> {
         .map_err(|_| Error::refused(Outcome::Overloaded, "another installer is running"))
 }
 
+/// How long something may keep a file from being replaced or deleted that lets go of it by itself:
+/// the program of a service that just stopped, or a scanner.
+const RELEASE: Duration = Duration::from_secs(15);
+
+/// Try `change` until nothing holds its file any more, for as long as [`RELEASE`].
+fn patiently(mut change: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    /// Another program opened the file without sharing it.
+    const SHARING_VIOLATION: i32 = 32;
+    let since = Instant::now();
+    loop {
+        match change() {
+            Err(error)
+                if since.elapsed() < RELEASE
+                    && (error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(SHARING_VIOLATION)) =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// An error of the system says neither what was being done nor to what, so this does.
+fn during<E: Into<Error>>(step: &str, path: &Path) -> impl FnOnce(E) -> Error {
+    move |error| match error.into() {
+        Error::Io(error) => {
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Process,
+                "a step of the installation failed on a file",
+                os_error = error.raw_os_error(),
+                development_detail = format!("{step} {}", path.display())
+            );
+            Error::Explained {
+                outcome: Outcome::Failed,
+                reason: format!("{step} {}: {error}", path.display()),
+            }
+        }
+        other => other,
+    }
+}
+
 /// Put `bytes` at `path` whole, for the administrators and `readers`: a crash leaves the old file
 /// or the new one.
 pub(super) fn replace(path: &Path, bytes: &[u8], readers: &[&str]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| Error::malformed("install file parent"))?;
-    let mut file = tempfile::Builder::new()
-        .prefix(".rtkd-install-")
-        .tempfile_in(parent)?;
     let readers: Vec<_> = readers.iter().map(|sid| (*sid, Right::Read)).collect();
-    acl::administer(file.path(), &readers)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    // Rollback can replace the stopped candidate directly. The retired image may
-    // still be running this installer, so leave it alone unless a move is necessary.
-    if let Err(error) = file.persist(path) {
-        if path != executable() || !path.try_exists()? {
-            return Err(error.error.into());
-        }
-        remove(&retired())?;
-        fs::rename(path, retired())?;
-        error.file.persist(path).map_err(|error| error.error)?;
+    let written = || -> Result<PathBuf> {
+        let mut file = tempfile::Builder::new()
+            .prefix(".rtkd-install-")
+            .tempfile_in(parent)?;
+        acl::administer(file.path(), &readers)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        Ok(file.keep().map_err(|error| error.error)?.1)
+    };
+    let new = written().map_err(during("writing what becomes", path))?;
+    // `tempfile` would replace no file that somebody reads at that moment. This does.
+    let moved = match fs::rename(&new, path) {
+        // The retired image may still be running this installer, so leave it alone unless a move is
+        // necessary: Windows replaces no program that runs, and lets it be moved.
+        Err(_) if path == executable() && path.exists() => remove(&retired()).and_then(|()| {
+            fs::rename(path, retired()).map_err(during("moving aside", path))?;
+            fs::rename(&new, path).map_err(during("replacing", path))
+        }),
+        Err(_) => patiently(|| fs::rename(&new, path)).map_err(during("replacing", path)),
+        Ok(()) => Ok(()),
+    };
+    if moved.is_err() {
+        let _ = fs::remove_file(&new);
     }
-    Ok(())
+    moved
 }
 /// For everyone to read, as every file of the installation without a secret is.
 pub(super) const PUBLIC: &[&str] = &[acl::EVERYONE];
@@ -472,8 +527,10 @@ fn retired() -> PathBuf {
 }
 
 pub(super) fn remove(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+    match patiently(|| fs::remove_file(path)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(during("deleting", path)(error))
+        }
         _ => Ok(()),
     }
 }
@@ -513,12 +570,12 @@ fn remove_tree(path: &Path) -> Result<()> {
         .prefix("empty-")
         .tempdir_in(installer())?;
     mirror(empty.path(), path)?;
-    Ok(fs::remove_dir_all(path)?)
+    patiently(|| fs::remove_dir_all(path)).map_err(during("deleting", path))
 }
 
 /// Bytes the administrator named, from a source only read, never trusted for its location.
 fn source(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = fs::File::open(path).map_err(during("opening", path))?;
     if !file.metadata()?.is_file() {
         return Err(Error::malformed("installer input is not a file"));
     }
@@ -646,7 +703,7 @@ fn give_up_undo() -> Result<()> {
     }
     // While one is the program that runs now it cannot be deleted; the next run does.
     for path in [retired(), installer_program()] {
-        let _ = remove(&path);
+        let _ = fs::remove_file(path);
     }
     Ok(())
 }
@@ -657,7 +714,9 @@ fn prepare(manager: &ServiceManager, old: &Receipt) -> Result<()> {
     give_up_undo()?;
     for path in old.files.keys() {
         // One that is missing has nothing to keep; this run puts it back.
-        if let Some(bytes) = optional(acl::read_administered(path, MAX_EXECUTABLE))? {
+        let bytes = optional(acl::read_administered(path, MAX_EXECUTABLE))
+            .map_err(during("reading", path))?;
+        if let Some(bytes) = bytes {
             replace(&saved_file(path), &bytes, &[])?;
         }
     }
@@ -1423,7 +1482,8 @@ fn put_in_place(
         .chain(programs.iter().map(|path| (path, program)));
     for (path, bytes) in plan_and_programs {
         // What stays the same is left alone: it may be the program that runs now.
-        let present = optional(acl::read_administered(path, MAX_EXECUTABLE))?;
+        let present = optional(acl::read_administered(path, MAX_EXECUTABLE))
+            .map_err(during("reading", path))?;
         if present.as_ref() == Some(bytes) {
             continue;
         }
@@ -1585,13 +1645,13 @@ pub fn uninstall(root: &Path) -> Result<()> {
     }
     // This may be the program that runs now, whose file can be moved and not deleted.
     for path in [retired(), installer_program()] {
-        let _ = remove(&path);
+        let _ = fs::remove_file(path);
     }
-    if remove(&executable()).is_err() {
+    if fs::remove_file(executable()).is_err() {
         let aside = windows()
             .join("Temp")
             .join(format!("rtkd-removed-{}.exe", removing.attempt));
-        fs::rename(executable(), &aside)?;
+        fs::rename(executable(), &aside).map_err(during("moving aside", &executable()))?;
         eprintln!("rtkd: delete {} yourself", aside.display());
     }
     // Only what this installation put there was removed.
@@ -1602,10 +1662,11 @@ pub fn uninstall(root: &Path) -> Result<()> {
         remove_tree(&installer().join(name))?;
     }
     for name in ["credentials", "operator", "services"] {
-        fs::remove_dir_all(data().join(name))?;
+        let path = data().join(name);
+        patiently(|| fs::remove_dir_all(&path)).map_err(during("deleting", &path))?;
     }
     drop(lock);
-    fs::remove_dir_all(installer())?;
+    patiently(|| fs::remove_dir_all(installer())).map_err(during("deleting", &installer()))?;
     remove(&receipt())?;
     // Anything an administrator added beside it stays.
     let _ = fs::remove_dir(data());

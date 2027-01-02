@@ -1065,7 +1065,10 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
         assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
         assert_eq!(proof.up(), principal);
         proof.earns_sc2();
+        // A scanner or a backup may have a program open at that moment.
+        let reader = fs::File::open(&endpoint_runs).unwrap();
         result(proof.install(&options));
+        drop(reader);
         assert_eq!(fs::read(&endpoint_runs).unwrap(), new);
         assert_eq!(
             rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
