@@ -160,7 +160,7 @@ pub(crate) fn record_home(
     ctx.tx.put(HOME, dest.as_bytes(), &(home, kt))
 }
 
-pub(crate) fn require_home(ctx: &Ctx<'_>, plan: &Plan) -> Result<Signed<HomeCheck>> {
+pub(crate) fn require_home(ctx: &mut Ctx<'_>, plan: &Plan) -> Result<Signed<HomeCheck>> {
     if ctx
         .tx
         .exists(crate::store::kind::SINGLETON, crate::partner::CONFLICT)?
@@ -171,8 +171,17 @@ pub(crate) fn require_home(ctx: &Ctx<'_>, plan: &Plan) -> Result<Signed<HomeChec
         .tx
         .get::<Signed<HomeCheck>>(LOST_HOME, plan.destination.as_bytes())?
     {
-        let offer = offer(ctx, plan.destination)?;
-        let key = super::super::lost::home_key(ctx, &offer, &home, ctx.inner.trust.broker)?;
+        let saved: super::Archive = ctx
+            .tx
+            .get(super::ARCHIVE, plan.destination.as_bytes())?
+            .ok_or(Outcome::NotAdmitted)?;
+        let key = super::super::lost::home_key(
+            ctx,
+            plan,
+            &saved.certificate,
+            &home,
+            ctx.inner.trust.broker,
+        )?;
         if !home
             .verify(&key)?
             .current(agreement_id(plan)?, ctx.inner.device, ctx.now)

@@ -37027,7 +37027,7 @@
             },
             {
               "additionalProperties": false,
-              "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key.",
+              "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key. Give\n`through` if a member's device answered that the rules changed after a position.",
               "properties": {
                 "server": {
                   "type": "string"
@@ -37038,6 +37038,17 @@
                 "step": {
                   "const": "rebuild",
                   "type": "string"
+                },
+                "through": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Seq"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
                 }
               },
               "required": [
@@ -37641,7 +37652,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key.",
+          "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key. Give\n`through` if a member's device answered that the rules changed after a position.",
           "properties": {
             "server": {
               "type": "string"
@@ -37652,6 +37663,17 @@
             "step": {
               "const": "rebuild",
               "type": "string"
+            },
+            "through": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             }
           },
           "required": [

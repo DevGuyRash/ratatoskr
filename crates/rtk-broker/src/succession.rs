@@ -123,6 +123,26 @@ pub enum HistoryGap {
     )]
     Governance { position: u64 },
     #[error(
+        "The rules of this conversation changed after position {position}, and not every device has that change. Repeat the rebuild step with \"through\" set to {position}. Have the operator sign the new description, and compare again."
+    )]
+    Rules { position: u64 },
+    #[error(
+        "This device knows of a change at position {position} that takes something away, and the comparison leaves it out. Run the history step on this device too, and give its text to whoever compares, together with the voters' texts."
+    )]
+    Later { position: u64 },
+    #[error(
+        "Device {device} came into this conversation, got its present key or was removed after the agreed point. Without the old server nobody can answer for it. Agree from a device that all of you already knew then."
+    )]
+    NewDevice { device: DeviceId },
+    #[error(
+        "A later change took this server off the list of replacements. Choose another server that is still on the list."
+    )]
+    Withdrawn,
+    #[error(
+        "This conversation is joined to another service by a bridge, and it cannot go on without the old server's stores. Start a new conversation on a working server and attach the bridge again there. The old conversation stays readable on the devices."
+    )]
+    Bridge,
+    #[error(
         "The members cannot verify the signed admission checkpoint at position {position}. Ask the voting devices for their original checked Welcome records. A later join cannot establish missing earlier history."
     )]
     Admission { position: u64 },
@@ -139,6 +159,10 @@ impl rtk_types::HasOutcome for HistoryGap {
             Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
             Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
+            Self::Withdrawn | Self::NewDevice { .. } => Outcome::PolicyDenied,
+            Self::Bridge => Outcome::CapabilityAbsent,
+            Self::Rules { .. } => Outcome::PolicyInputStale,
+            Self::Later { .. } => Outcome::DependencyMissing,
             Self::Different { .. } => Outcome::HeaderMismatch,
             Self::Unverified { .. } | Self::Admission { .. } => Outcome::DependencyMissing,
             Self::Behind { .. }
@@ -481,6 +505,13 @@ pub const MAX_VOTES: usize = 128;
 struct Named<'a> {
     present: BrokerId,
     line: Option<&'a KeyLine>,
+}
+
+impl Plan {
+    /// Whether the plan names the server that has `key` now, under any key of its signed `line`.
+    pub fn allows(&self, line: &KeyLine, key: VerifyingKey) -> BrokerResult<bool> {
+        Ok(Named::of(std::slice::from_ref(line), key)?.is_one_of(&self.brokers))
+    }
 }
 
 impl<'a> Named<'a> {

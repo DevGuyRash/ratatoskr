@@ -1,6 +1,7 @@
 //! Ordinary join consent for an agreed successor (PRD §§4.3, 7.7, 18.4).
 //! Policy issuance, invitation and KeyPackage creation are separate durable
 //! transactions. Only the appointed server’s receipt enables activation.
+use super::super::past;
 use super::{ARCHIVE, Archive, Plan, prepared, rules};
 use crate::{
     AuthoritySnapshot, Endpoint, Invitation, JoinDecision, JoinOffer, PolicyStatement,
@@ -26,7 +27,7 @@ struct Opening {
 
 /// The archive binds the principal and the device that actually agreed.
 /// Other devices of that person need their own ordinary admission later.
-pub(super) fn agreed_device(
+pub(in crate::succession) fn agreed_device(
     ctx: &Ctx<'_>,
     id: SpaceId,
     principal: PrincipalId,
@@ -57,6 +58,20 @@ fn authorize_start(ctx: &mut Ctx<'_>, dest: SpaceId, saved: &Archive) -> Result<
     Ok(())
 }
 
+/// The agreed changes from after the common history, where the old server left no stores.
+fn later(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<Vec<past::Later>>> {
+    let saved: Archive = ctx
+        .tx
+        .get(ARCHIVE, plan.destination.as_bytes())?
+        .ok_or(Outcome::NotAdmitted)?;
+    let certificate = &saved.certificate;
+    super::agreed_later(
+        &certificate.offer.statement,
+        &certificate.ballots,
+        plan.statement.anchor.seq,
+    )
+}
+
 struct Initial {
     policy: SpacePolicy,
     group: rtk_mls::GroupPolicy,
@@ -74,7 +89,9 @@ fn starting(
     at: Timestamp,
 ) -> Result<Initial> {
     let source = plan.statement.space;
-    let mut rules = rules::derive(ctx, source, plan.statement.anchor.seq, &plan.members)?;
+    let at_agreed = plan.statement.anchor.seq;
+    let later = later(ctx, plan)?;
+    let mut rules = rules::derive(ctx, source, at_agreed, &plan.members, later.as_deref())?;
     if rules.digest()? != plan.rules || root == space::load(ctx.tx, source)?.policy.capability_root
     {
         return Err(Outcome::HeaderMismatch.into());
@@ -488,7 +505,8 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
         .check_home(
             &super::super::lost::home_key(
                 ctx,
-                &saved.certificate.offer,
+                &plan,
+                &saved.certificate,
                 &opening.home,
                 home_of(ctx, plan.organizer)?,
             )?,
@@ -593,10 +611,15 @@ fn activate(
             pending,
         },
     )?;
-    let policy = ctx
-        .tx
-        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
-        .ok_or(Outcome::PolicyInputStale)?;
+    let later = later(ctx, &plan)?;
+    let policy = match &saved.certificate.offer.statement.lost {
+        // The operator opened it from these rules. Everybody checked them against the own copy.
+        Some(lost) => lost.policy.clone(),
+        None => ctx
+            .tx
+            .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, source.as_bytes())?
+            .ok_or(Outcome::PolicyInputStale)?,
+    };
     let header = plan
         .initial_header(&policy, &ready.remaining)
         .map_err(super::refused)?;
@@ -605,8 +628,14 @@ fn activate(
     ctx.recovery_start = Some(source);
     crate::outbox::retire_sends(ctx, source)?;
     ctx.recovery_start = Some(dest);
-    let held = crate::andon::held(ctx.tx, source)?;
-
+    let held = match &later {
+        Some(later) => {
+            super::super::lost::apply_deadlines(ctx, source, &past::deadlines(later))?;
+            let at = plan.statement.anchor.seq;
+            rules::derive(ctx, source, at, &plan.members, Some(later))?.andons
+        }
+        None => crate::andon::held(ctx.tx, source)?,
+    };
     ctx.tx.put(
         ACTIVE,
         dest.as_bytes(),

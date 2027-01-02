@@ -1041,8 +1041,12 @@ fn retention_notice(
 }
 
 pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
+    let held = find(tx, record.space)?;
+    if let Some(old) = &held {
+        crate::succession::past::changed(tx, old, record)?;
+    }
     // Preserve authenticated policy generations for offline burn verification (PRD §8.5).
-    match find(tx, record.space)? {
+    match held {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
             // A linked device can restore history before its very first Welcome (§7.9).
@@ -6370,7 +6374,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     // What was sequenced of this device's own chain, as far as it knows.
     let members = shown_roster(ctx, space)?;
     crate::chain::learn_later(ctx.tx, space, &welcome.checkpoint.statement)?;
-    crate::chain::remember(ctx.tx, space, &members)?;
+    crate::chain::remember(ctx.tx, space, &members, Seq(0))?;
     let own_slot = crate::chain::slot(ctx.tx, space, ctx.principal()?, ctx.inner.device)?;
     let own_sequenced = crate::chain::load(ctx.tx, space, own_slot)?;
     crate::chain::accept_checkpoint(
@@ -6566,7 +6570,7 @@ pub(crate) fn commit_accepted(
     let signer = keys.mls();
     let space = entry.space;
     let roster_before = roster(ctx, space)?;
-    crate::chain::remember(ctx.tx, space, &roster_before)?;
+    crate::chain::remember(ctx.tx, space, &roster_before, Seq(0))?;
     let before: BTreeSet<DeviceId> = roster_before
         .iter()
         .map(|m| crate::chain::slot(ctx.tx, space, m.principal, m.device))
@@ -6603,7 +6607,7 @@ pub(crate) fn commit_accepted(
     let own_slot = crate::chain::slot(ctx.tx, space, me.principal, me.device)?;
     if !matches!(&**purpose, CommitPurpose::Remove { device } if *device == own_slot) {
         let members = roster(ctx, space)?;
-        crate::chain::remember(ctx.tx, space, &members)?;
+        crate::chain::remember(ctx.tx, space, &members, seq)?;
         let current = roster_devices(ctx, space)?;
         record
             .acknowledged_devices
@@ -7020,7 +7024,8 @@ pub(crate) fn record_commit(
                 admission_path(data.join_intent.is_some()),
             )?;
             // Its chain starts here (a re-added device continues its own).
-            crate::chain::remember(ctx.tx, space, std::slice::from_ref(&added.certificate))?;
+            let new = std::slice::from_ref(&added.certificate);
+            crate::chain::remember(ctx.tx, space, new, seq)?;
             let slot = crate::chain::slot(
                 ctx.tx,
                 space,
@@ -7030,6 +7035,7 @@ pub(crate) fn record_commit(
             crate::chain::start(ctx.tx, space, slot)?;
         }
     }
+    crate::chain::remember(ctx.tx, space, &summary.updates, seq)?;
     for removed in &summary.removes {
         crate::removal::departed(
             ctx.tx,

@@ -96,16 +96,41 @@ pub(crate) fn learn_later(tx: &Tx<'_>, space: SpaceId, checkpoint: &Checkpoint) 
     Ok(())
 }
 
+/// Since when a member device has its present key, as far as this device saw.
+const KEY_SINCE: &str = "member-key-since";
+
+/// Since when the device at `slot` is here with `key`. `None` if it has another one, or none.
+pub(crate) fn key_since(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    slot: DeviceId,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Option<Seq>> {
+    Ok(tx
+        .get::<(rtk_crypto::VerifyingKey, Seq)>(KEY_SINCE, &chain_key(space, slot))?
+        .filter(|(held, _)| held == key)
+        .map(|(_, since)| since))
+}
+
+/// `at` is the position that showed them like this, or the beginning for whoever was there before.
 /// The first holder retains the pre-existing chain through departures,
 /// readmissions and rotations. A Welcome supplies the same ordered leaves.
 pub(crate) fn remember(
     tx: &Tx<'_>,
     space: SpaceId,
     members: &[rtk_proto::DeviceCertificate],
+    at: Seq,
 ) -> Result<()> {
     for member in members {
         let key = chain_key(space, member.device);
         let slot = slot(tx, space, member.principal, member.device)?;
+        let place = chain_key(space, slot);
+        if tx
+            .get::<(rtk_crypto::VerifyingKey, Seq)>(KEY_SINCE, &place)?
+            .is_none_or(|(held, _)| held != member.device_key)
+        {
+            tx.put(KEY_SINCE, &place, &(member.device_key, at))?;
+        }
         if slot != member.device {
             tx.put(LATER, &chain_key(space, slot), &())?;
         } else if !tx.exists(FIRST, &key)? {

@@ -2159,6 +2159,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         let history = e.succession_history(inspected.clone()).await.unwrap();
         assert!(history.statement.conflict.is_some());
         let draft = rtk_sdk::FreshDraft {
+            later: Vec::new(),
             offer: inspected.clone(),
             reports: vec![history],
             members: None,
@@ -2575,6 +2576,7 @@ async fn long_tail(controls: bool) {
                     && report.statement.records.len() < 512)
         );
         let draft = rtk_sdk::FreshDraft {
+            later: Vec::new(),
             offer,
             reports,
             members: None,
@@ -2621,6 +2623,7 @@ async fn long_tail(controls: bool) {
                 .unwrap(),
         ];
         let draft = rtk_sdk::FreshDraft {
+            later: Vec::new(),
             offer: offer.clone(),
             reports: reports.clone(),
             members: None,
@@ -2802,6 +2805,162 @@ async fn long_tail(controls: bool) {
 
 /// §18.4 counts administrators at the fenced decision. Expiry on
 /// opposite sides of that lock must give opposite answers on restart.
+#[test]
+fn changes_that_only_one_member_got_count_if_they_take_away() {
+    run_journey(one_sided_changes);
+}
+
+/// The server and its stores are gone. One administrator never got the other's last changes, which
+/// a hostile server can arrange. What they take away counts, what they give doesn't, and both are
+/// listed for everybody who agrees (PRD §18.4).
+async fn one_sided_changes() {
+    let world = World::new().await;
+    let broker = world.start(world.env.seed, None).await.unwrap();
+    let a = Seat::new(&world.env, &world.pki, &broker, 9243).await;
+    let b = Seat::new(&world.env, &world.pki, &broker, 9244).await;
+    let c = Seat::new(&world.env, &world.pki, &broker, 9245).await;
+    sdk::introduce(&a.member, &b.member).await;
+    sdk::introduce(&a.member, &c.member).await;
+    let (owner, other) = (&a.member.endpoint, &b.member.endpoint);
+    let space = owner
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    owner.publish_space(&a.client, space).await.unwrap();
+    joins(&a, &b, space).await;
+    let role = |expected, rights: &[&str]| rtk_sdk::RoleWrite {
+        role: "helper".into(),
+        expected: Generation(expected),
+        rights: rights
+            .iter()
+            .map(|name| rtk_policy::Right::new(*name).unwrap())
+            .collect(),
+        constraints: Default::default(),
+        holders: [b.member.principal].into(),
+        parents: Vec::new(),
+        expires: None,
+        reason: "help with the group".into(),
+        stop: Default::default(),
+    };
+    let id = owner
+        .write_role(
+            space,
+            role(0, &["space:admin", "invite"]),
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    name_successor(&a, space).await;
+    let tip = a.say(space, "what both have").await;
+    b.sees(space, tip, &["what both have"]).await;
+    b.client.stop().await.unwrap();
+    let agreed = other.space_info(space).await.unwrap().cursor;
+
+    // Nothing of this reaches the other administrator.
+    let id = owner
+        .write_role(
+            space,
+            role(1, &["space:admin", "role:edit"]),
+            rtk_sdk::RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    let stop = rtk_sdk::AndonScope::Principal(b.member.principal);
+    let id = owner
+        .andon(space, stop, rtk_proto::AndonControl::PauseDispatch, true)
+        .await
+        .unwrap();
+    let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+    a.sees(space, seq, &[]).await;
+    joins(&a, &c, space).await;
+    a.client.stop().await.unwrap();
+    c.client.stop().await.unwrap();
+    broker.shutdown().await;
+
+    let successor = signer(&SECOND).verifying_key();
+    let offered = async |through| {
+        let report = owner.rebuild_lost(space, successor, through).await.unwrap();
+        let report = report.statement;
+        rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                files: None,
+                vouched: Vec::new(),
+                lost: Some(Box::new(report.space)),
+                checked_at: world.pki.now(),
+                epoch: report.epoch,
+                generations: Default::default(),
+                proposal: report.proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap()
+    };
+    // The rules of the end that only one of them has are not the other's.
+    let refused = other
+        .succession_history(offered(None).await)
+        .await
+        .unwrap_err();
+    assert!(
+        refused
+            .explanation()
+            .is_some_and(|text| text.contains(&format!("set to {}", agreed.0))),
+        "{refused}"
+    );
+    let offer = offered(Some(agreed)).await;
+    let mut draft = rtk_sdk::FreshDraft {
+        reports: vec![
+            owner.succession_history(offer.clone()).await.unwrap(),
+            other.succession_history(offer.clone()).await.unwrap(),
+        ],
+        later: vec![other.later_changes(offer.clone()).await.unwrap().unwrap()],
+        offer: offer.clone(),
+        members: None,
+    };
+    // Whoever knows of a restriction agrees to nothing that leaves it out.
+    let silent = owner.draft_fresh(draft.clone()).await.unwrap_err();
+    assert!(
+        silent
+            .explanation()
+            .is_some_and(|text| text.contains("takes something away")),
+        "{silent}"
+    );
+    draft
+        .later
+        .push(owner.later_changes(offer).await.unwrap().unwrap());
+    let plan = owner.draft_fresh(draft.clone()).await.unwrap();
+    assert_eq!(plan, other.draft_fresh(draft).await.unwrap());
+    assert_eq!(plan.statement.anchor.seq, agreed);
+    // Somebody who came after the common point is not taken along.
+    assert_eq!(
+        plan.members,
+        [a.member.principal, b.member.principal].into()
+    );
+    let told = |applied: bool, text: &str| {
+        plan.later.iter().any(|change| {
+            change.applied == applied
+                && change.text.contains(text)
+                && change.known_to == [a.member.principal].into()
+        })
+    };
+    assert!(told(true, "the role helper was limited"), "{plan:?}");
+    assert!(told(false, "the role helper gained"), "{plan:?}");
+    assert!(
+        told(true, &format!("a stop of {}'s work", b.member.principal)),
+        "{plan:?}"
+    );
+    assert!(
+        told(false, &format!("{} joined", c.member.principal)),
+        "{plan:?}"
+    );
+    assert!(plan.later.iter().all(|change| change.position > agreed));
+}
+
 async fn temporary_administrator(expire_before_transfer: bool) {
     let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
@@ -2885,6 +3044,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
             .unwrap()
             .unwrap();
         let draft = rtk_sdk::FreshDraft {
+            later: Vec::new(),
             offer,
             reports: vec![full, rtk_proto::Signed::sign(shorter, &key).unwrap()],
             members: None,
@@ -4065,6 +4225,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     for e in [&a.member.endpoint, &b.member.endpoint] {
         let plan = e
             .draft_fresh(rtk_sdk::FreshDraft {
+                later: Vec::new(),
                 offer: inspection.clone(),
                 reports: reports.clone(),
                 members: None,

@@ -1,11 +1,11 @@
 //! A space whose server is gone with its stores (PRD §§7.7, 18.4). One member's device rebuilds the
 //! inspection from what it holds. Every other device checks that against its own copy, and nobody
 //! goes on whom any of them knows to be removed.
-use super::{Devices, fresh, refused};
-use crate::{Endpoint, Result, endpoint::Ctx, receive, sequencer, space, store::kind};
+use super::{Devices, fresh, past, refused};
+use crate::{Endpoint, Result, endpoint::Ctx, receive, sequencer, space};
 use rtk_broker::succession::{
     HistoryGap, Offer, Proposal, commitment,
-    fresh::{HomeCheck, Plan},
+    fresh::{Certificate, HomeCheck, LaterChange, Plan},
     lost::{LostKeys, LostReport, LostSpace, Rebuilt},
 };
 use rtk_crypto::VerifyingKey;
@@ -23,7 +23,7 @@ pub struct Losses {
 }
 
 impl Losses {
-    pub(crate) fn of(plan: &Plan) -> Option<Self> {
+    pub fn of(plan: &Plan) -> Option<Self> {
         Some(Self {
             messages: plan.end.0.saturating_sub(plan.statement.anchor.seq.0),
             journal: plan.lost?,
@@ -48,12 +48,12 @@ impl std::fmt::Display for Losses {
     }
 }
 
-/// The offer's rules and devices, if they are this device's own. Only who belongs may differ:
-/// somebody can have left in a stretch that not everybody got.
+/// The offer's rules and devices, if they are this device's own at the position they describe. Only
+/// who belongs may differ: somebody can have left in a stretch that not everybody got.
 pub(super) fn membership(
     ctx: &Ctx<'_>,
     offer: &Offer,
-    own: &rtk_broker::SpacePolicy,
+    record: &space::SpaceRecord,
     here: &Devices,
     (policy, devices, _): Rebuilt,
 ) -> Result<(
@@ -61,7 +61,12 @@ pub(super) fn membership(
     Devices,
     rtk_delivery::SuccessionStatement,
 )> {
-    let offered = &offer.lost.as_ref().ok_or(Outcome::Fenced)?.policy;
+    let space = record.space;
+    let lost = offer.lost.as_ref().ok_or(Outcome::Fenced)?;
+    let here_at = lost.rules_at.min(record.cursor);
+    let sealed = past::sealed_at(ctx.tx, record, here_at)?;
+    let own = past::server_at(ctx.tx, space, here_at)?.ok_or(Outcome::PolicyInputStale)?;
+    still_named(ctx, record, offer.proposal.successor)?;
     let common = |policy: &rtk_broker::SpacePolicy| {
         let mut policy = policy.clone();
         let both = |person: &PrincipalId| {
@@ -73,9 +78,22 @@ pub(super) fn membership(
         policy.wake_limits.retain(|person, _| both(person));
         policy
     };
-    let slot = super::own_slot(ctx, offer.proposal.space)?;
-    if common(own) != common(offered)
-        || devices.get(&slot) != here.get(&slot)
+    if past::digest(&sealed)? != lost.rules
+        || common(&own) != common(&lost.policy)
+        || own.succession != sealed.policy.succession
+        || own.lock != space::admission_lock(&sealed.group)
+    {
+        // A device that is behind the description can only speak for where it stands.
+        return Err(if record.cursor < lost.rules_at {
+            let position = record.cursor.0;
+            HistoryGap::Rules { position }
+        } else {
+            past::earlier(ctx.tx, space, lost.rules_at)?
+        }
+        .into());
+    }
+    let slot = super::own_slot(ctx, space)?;
+    if devices.get(&slot) != here.get(&slot)
         || here
             .iter()
             .any(|(slot, held)| devices.get(slot).is_some_and(|other| other != held))
@@ -86,6 +104,15 @@ pub(super) fn membership(
     Ok((policy, devices, statement))
 }
 
+/// The newest rules known here still name the server that is to take over.
+fn still_named(ctx: &Ctx<'_>, record: &space::SpaceRecord, successor: VerifyingKey) -> Result<()> {
+    let line = crate::server_keys::line_to(ctx.tx, successor)?;
+    match &record.policy.succession {
+        Some(plan) if plan.allows(&line, successor).map_err(refused)? => Ok(()),
+        _ => Err(HistoryGap::Withdrawn.into()),
+    }
+}
+
 /// Who goes on after a loss: nobody whom this device or the lost server's journal knows to be
 /// removed or revoked. Without a choice, everybody else. `None` where the stores survived.
 pub(super) fn going_on(
@@ -93,6 +120,7 @@ pub(super) fn going_on(
     offer: &Offer,
     all: &BTreeSet<PrincipalId>,
     chosen: Option<&BTreeSet<PrincipalId>>,
+    (agreed, later): (Seq, &[past::Later]),
 ) -> Result<Option<BTreeSet<PrincipalId>>> {
     let Some((_, _, revoked)) = offer.rebuilt().map_err(refused)? else {
         return Ok(chosen.cloned());
@@ -101,7 +129,15 @@ pub(super) fn going_on(
         .values()
         .map(|(person, _)| *person)
         .collect();
-    let stays = |person: &PrincipalId| here.contains(person) && !revoked.contains(person);
+    let record = space::load(ctx.tx, offer.proposal.space)?;
+    let then = past::sealed_at(ctx.tx, &record, agreed)?.policy;
+    let (gone, _) = past::gone(later);
+    let stays = |person: &PrincipalId| {
+        here.contains(person)
+            && then.rights.contains_key(person)
+            && !revoked.contains(person)
+            && !gone.contains(person)
+    };
     match chosen {
         Some(chosen) if !chosen.iter().all(stays) => Err(HistoryGap::RevokedMember.into()),
         Some(chosen) => Ok(Some(chosen.clone())),
@@ -110,24 +146,153 @@ pub(super) fn going_on(
 }
 
 /// The key that vouches for the organizer's device. Where the organizer's home was the lost server
-/// itself, no home answers, and the operator who took over looked at the device.
+/// itself, no home answers, and the operator who took over looked at the device. That word counts
+/// only for the device that everybody agreed to, which all of them already knew in the old space.
 pub(crate) fn home_key(
-    ctx: &Ctx<'_>,
-    offer: &Signed<Offer>,
+    ctx: &mut Ctx<'_>,
+    plan: &Plan,
+    certificate: &Certificate,
     check: &Signed<HomeCheck>,
     home: VerifyingKey,
 ) -> Result<VerifyingKey> {
     let Some(lost) = check.statement.lost else {
         return Ok(home);
     };
-    let proposal = &offer.statement.proposal;
-    if offer.statement.lost.is_none()
+    let offer = &certificate.offer.statement;
+    let proposal = &offer.proposal;
+    if offer.lost.is_none()
         || *proposal.previous.as_bytes() != lost
         || BrokerId::from_key(&crate::server_keys::newest(ctx.tx, home)?) != proposal.previous
     {
         return Err(Outcome::PolicyInputStale.into());
     }
+    let device = fresh::agreed_device(ctx, plan.destination, plan.organizer)?;
+    if check.statement.device != device {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    // Entering the new space checked the device already, and closed the old one.
+    if fresh::live(ctx.tx, plan.destination)?.is_some() {
+        return Ok(proposal.successor);
+    }
+    let at = plan.statement.anchor.seq;
+    let later = fresh::agreed_later(offer, &certificate.ballots, at)?.unwrap_or_default();
+    let (_, gone) = past::gone(&later);
+    was_here(ctx, offer, (plan.organizer, device), at, &gone)?;
     Ok(proposal.successor)
+}
+
+/// Whether `device` was in the old space at the agreed position with the key it has now, here and in
+/// the description that the operator signed, and nobody showed its removal since. Without the old
+/// server nobody can answer for a newer device.
+pub(super) fn was_here(
+    ctx: &mut Ctx<'_>,
+    offer: &Offer,
+    (person, device): (PrincipalId, DeviceId),
+    agreed: Seq,
+    gone: &BTreeSet<DeviceId>,
+) -> Result<()> {
+    let space = offer.proposal.space;
+    let slot = crate::chain::slot(ctx.tx, space, person, device)?;
+    let described = offer.lost.as_ref().ok_or(Outcome::Fenced)?.devices();
+    let here = super::own_devices(ctx, space)?;
+    let held = here.get(&slot).filter(|(owner, _)| *owner == person);
+    let Some((_, key)) = held.filter(|held| described.get(&slot) == Some(held)) else {
+        return Err(HistoryGap::NewDevice { device }.into());
+    };
+    let joined = crate::acknowledgment::member_since(ctx.tx, space, slot)?;
+    let keyed = crate::chain::key_since(ctx.tx, space, slot, key)?;
+    if gone.contains(&slot)
+        || joined.is_some_and(|since| since > agreed)
+        || keyed.is_none_or(|since| since > agreed)
+    {
+        return Err(HistoryGap::NewDevice { device }.into());
+    }
+    Ok(())
+}
+
+/// Deletion times from after the agreed position count for what the old space keeps here.
+pub(super) fn apply_deadlines(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    rules: &[rtk_retention::policy::Tightening],
+) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    let new: Vec<_> = rules
+        .iter()
+        .filter(|rule| !record.policy.tightenings.contains(rule))
+        .copied()
+        .collect();
+    if new.is_empty() {
+        return Ok(());
+    }
+    crate::backup::tighten(ctx.tx, space, &new)?;
+    crate::archive::tighten(ctx.tx, space, &new)?;
+    record.policy.tightenings.extend(new.iter().copied());
+    space::store(ctx.tx, &record)?;
+    for rule in new {
+        crate::dispatch::schedule_tightening(ctx.tx, space, rule)?;
+    }
+    Ok(())
+}
+
+/// What was lost and what became of later changes, for whoever looks it up in the new space.
+pub(super) fn told(ctx: &Ctx<'_>, plan: &Plan) -> Result<Option<String>> {
+    let Some(losses) = Losses::of(plan) else {
+        return Ok(None);
+    };
+    let mut text = losses.to_string();
+    text.push_str(&changes(&plan.later));
+    if let Some(active) = fresh::live(ctx.tx, plan.destination)?
+        && active
+            .receipt
+            .statement
+            .opening
+            .statement
+            .home
+            .statement
+            .lost
+            .is_some()
+    {
+        text.push_str(&format!(
+            " The old server was also the home of {}. In its place the operator of server {} vouched for the device that all of you already knew.",
+            plan.organizer,
+            crate::ceremony::hex(plan.statement.new_broker.as_bytes()),
+        ));
+    }
+    Ok(Some(text))
+}
+
+/// The changes after the agreed point, in the order in which they count.
+pub(crate) fn changes(later: &[LaterChange]) -> String {
+    let mut text = String::new();
+    for (applied, intro) in [
+        (
+            true,
+            " Changes after the agreed point that take something away stay in force:",
+        ),
+        (
+            false,
+            " Other changes after the agreed point do not come along. An administrator can make them again in the new conversation:",
+        ),
+    ] {
+        let list: Vec<_> = later
+            .iter()
+            .filter(|change| change.applied == applied)
+            .map(|change| {
+                let people: Vec<_> = change.known_to.iter().map(ToString::to_string).collect();
+                format!(
+                    "position {}, {} (known to {})",
+                    change.position.0,
+                    change.text,
+                    people.join(", ")
+                )
+            })
+            .collect();
+        if !list.is_empty() {
+            text.push_str(&format!("{intro} {}.", list.join("; ")));
+        }
+    }
+    text
 }
 
 /// The deletions of `space` that this device can prove, for members whom the lost server had not
@@ -196,21 +361,30 @@ fn certificates(
 impl Endpoint {
     /// Rebuild what the stores of a lost server would have shown of `space`, for the operator of
     /// `successor`, one of the servers named before the loss. Whoever was there from the beginning
-    /// gives the others the most to check.
+    /// gives the others the most to check. The rules are the ones at `through`, which is the end of
+    /// this device's copy unless the others know of different ones there.
     pub async fn rebuild_lost(
         &self,
         space: SpaceId,
         successor: VerifyingKey,
+        through: Option<Seq>,
     ) -> Result<Signed<LostReport>> {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             if ctx.delegate.is_some() || crate::contradiction::device_lost(ctx.tx)? {
                 return Err(Outcome::Fenced.into());
             }
-            let policy: rtk_broker::SpacePolicy = ctx
-                .tx
-                .get(crate::join::BROKER_POLICY, space.as_bytes())?
-                .ok_or(Outcome::PolicyInputStale)?;
+            still_named(ctx, &record, successor)?;
+            let rules_at = through.unwrap_or(record.cursor).min(record.cursor);
+            if rules_at < record.joined_at {
+                return Err(HistoryGap::Governance {
+                    position: rules_at.0,
+                }
+                .into());
+            }
+            let rules = past::digest(&past::sealed_at(ctx.tx, &record, rules_at)?)?;
+            let policy =
+                past::server_at(ctx.tx, space, rules_at)?.ok_or(Outcome::PolicyInputStale)?;
             let signers = fresh::signers(ctx, &record)?;
             let first = record.joined_at.max(Seq(1));
             let mut items = Vec::new();
@@ -234,6 +408,8 @@ impl Endpoint {
             };
             let roster = certificates(ctx, space)?;
             let mut lost = LostSpace {
+                rules_at,
+                rules,
                 policy,
                 roster,
                 keys: LostKeys::from(&signers),
@@ -280,20 +456,5 @@ impl Endpoint {
             Ok(Signed::sign(report, ctx.inner.keys().signing())?)
         })
         .await
-    }
-
-    /// What was lost with the server that `space` went on from, for a conversation opened without
-    /// its stores.
-    pub async fn lost_with_server(&self, space: SpaceId) -> Result<Option<Losses>> {
-        self.run(move |ctx| {
-            Ok(fresh::live(ctx.tx, space)?.and_then(|active| Losses::of(&active.plan)))
-        })
-        .await
-    }
-
-    /// Whether later messages wait behind a gap that a lost server can't close.
-    pub async fn waits_behind_gap(&self, space: SpaceId) -> Result<bool> {
-        self.run(move |ctx| ctx.tx.any_with_prefix(kind::AHEAD, space.as_bytes()))
-            .await
     }
 }

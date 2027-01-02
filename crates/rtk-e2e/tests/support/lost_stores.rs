@@ -305,7 +305,8 @@ async fn goes_on(journal: bool) {
             .cli(&["send", "--space", name, "--text", "to the old one"], None)
             .await;
         assert_eq!(blocked["reply"]["status"], "reported", "{blocked}");
-        let view = done(person, &["space", "get", next]).await;
-        assert_eq!(view["space"], next);
+        let view = done(person, &["space", "recovery", next]).await;
+        let lost = view["recovered_from"]["lost"].as_str().unwrap();
+        assert!(lost.contains("gone with everything it stored"), "{view}");
     }
 }

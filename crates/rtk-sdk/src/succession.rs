@@ -4,7 +4,9 @@
 
 mod fresh;
 mod lost;
+pub(crate) mod past;
 pub use lost::Losses;
+pub(crate) use lost::changes;
 pub(crate) mod retirement;
 pub(crate) use fresh::{
     ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, opened_with, read_prefix,
@@ -333,6 +335,12 @@ fn membership(
     if rtk_proto::BrokerId::from_key(&present) != proposal.previous {
         return Err(Outcome::Fenced.into());
     }
+    if let Some(offer) = inspection
+        && let Some(known) = offer.rebuilt().map_err(refused)?
+    {
+        let devices = own_devices(ctx, space)?;
+        return lost::membership(ctx, offer, record, &devices, known);
+    }
     let mut policy: rtk_broker::SpacePolicy = ctx
         .tx
         .get(crate::join::BROKER_POLICY, space.as_bytes())?
@@ -343,11 +351,6 @@ fn membership(
         return Err(Outcome::PolicyInputStale.into());
     }
     let devices = own_devices(ctx, space)?;
-    if let Some(offer) = inspection
-        && let Some(known) = offer.rebuilt().map_err(refused)?
-    {
-        return lost::membership(ctx, offer, &policy, &devices, known);
-    }
     if let Some(plan) = policy.succession.as_mut()
         && plan.group.is_some()
     {
@@ -1264,7 +1267,7 @@ pub(crate) fn require_naming(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+pub(crate) fn require_agreed_add(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let active = fresh::live(ctx.tx, space)?.ok_or(Outcome::Fenced)?;
     let key = crate::server_keys::newest(ctx.tx, active.key)?;
     if !compared(ctx, space, key) || current(ctx.tx, space)? != Some(key) {

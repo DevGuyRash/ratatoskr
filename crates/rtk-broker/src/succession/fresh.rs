@@ -83,6 +83,34 @@ impl Statement for History {
     }
 }
 
+/// What one member's device knows of rule changes, after a loss. Only members read `changes`. The
+/// operator gets none of it, because the names of roles and the rules stay sealed (§11.3). The
+/// agreed rules commit to all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaterChanges {
+    pub device: DeviceId,
+    pub inspection: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub changes: Vec<u8>,
+}
+
+impl Statement for LaterChanges {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.later/1", KeyClass::Device)
+    }
+}
+
+/// One change after the agreed position, as the members are shown it before they agree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaterChange {
+    pub position: Seq,
+    /// It takes something away, so it stays in force. Any other one has to be made again.
+    pub applied: bool,
+    pub text: String,
+    /// Whose devices know of it.
+    pub known_to: BTreeSet<PrincipalId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comparison {
     pub reports: BTreeMap<DeviceId, Signed<History>>,
@@ -118,10 +146,17 @@ pub struct Plan {
     /// that everybody agrees to what is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost: Option<bool>,
+    /// What changed after the agreed position, for a space that goes on without its stores. Only
+    /// members know it, and [`Plan::rules`] commits to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<LaterChange>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ballot {
+    /// What the members' devices know of later changes. Never handed to the operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Signed<LaterChanges>>,
     pub organizer: PrincipalId,
     pub members: BTreeSet<PrincipalId>,
     pub report: Signed<History>,
@@ -456,6 +491,7 @@ impl Comparison {
             end: self.end,
             fork: self.fork,
             lost: None,
+            later: Vec::new(),
         })
     }
 }
@@ -782,7 +818,10 @@ pub struct Assembly {
 
 impl Plan {
     pub fn agreement_id(&self) -> BrokerResult<[u8; 32]> {
-        Ok(tagged_digest("ratatoskr.succession.participants/1", self)?)
+        // The operator checks agreements without ever seeing the changes, to which `rules` commits.
+        let mut plan = self.clone();
+        plan.later.clear();
+        Ok(tagged_digest("ratatoskr.succession.participants/1", &plan)?)
     }
 
     pub fn verify_agreements(

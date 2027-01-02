@@ -10,6 +10,10 @@ use rtk_proto::{BurnNotice, DeviceCertificate, RevocationTarget};
 /// What the members' rules and devices were, as one of them holds them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LostSpace {
+    /// The last position at which `policy` and the sealed rules were the ones described here.
+    pub rules_at: Seq,
+    /// The sealed rules, which the operator does not see.
+    pub rules: [u8; 32],
     pub policy: SpacePolicy,
     pub roster: BTreeMap<DeviceId, Signed<DeviceCertificate>>,
     pub keys: LostKeys,
@@ -115,7 +119,7 @@ impl LostSpace {
         let plan = policy.succession.as_mut().ok_or_else(denied)?;
         if plan.pair.is_some() {
             // The bridge's own records are what its members would have to trust.
-            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            return Err(HistoryGap::Bridge.into());
         }
         if plan.group.is_some() {
             plan.electorate(administrators)?;

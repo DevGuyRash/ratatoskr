@@ -369,7 +369,7 @@ pub enum Separation {
     Labeled,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -705,7 +705,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 plan.organizer
             ));
             match crate::succession::Losses::of(plan) {
-                Some(losses) => text.push_str(&format!("{losses}\n")),
+                Some(losses) => {
+                    text.push_str(&format!(
+                        "{losses}{}\nIf the old server was also {}'s home server, the operator of broker {} vouches for that person's device in its place, and only for a device that was already in this conversation at the agreed point.\n",
+                        crate::succession::changes(&plan.later),
+                        plan.organizer,
+                        hex(plan.statement.new_broker.as_bytes()),
+                    ));
+                }
                 None => text.push_str("Existing budget balances remain with the original journal. No money is reissued.\n"),
             }
             text.push_str("Only the agreed devices can join. You cannot add a new device or replace a lost one in this group. To include anyone else or use another device, start another group on a working home service and invite people there.\n");

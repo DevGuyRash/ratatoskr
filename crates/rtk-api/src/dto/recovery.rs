@@ -133,6 +133,9 @@ pub struct EvidenceGapView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecoveredFromView {
+    /// What was lost with the former server, where the group goes on without its stores.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
     /// The principals whose verified votes appointed this fresh group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(with = "Vec<Via<PrincipalId>>")]
@@ -173,11 +176,15 @@ pub enum SpaceRecoverRequest {
     /// Verify the appointed broker's receipt before voting again.
     RecordRetirement { receipt: String },
     /// The server is lost with its stores: describe the space from this device's copy for the
-    /// operator of one of the servers named before. `server` is that server's public key.
+    /// operator of one of the servers named before. `server` is that server's public key. Give
+    /// `through` if a member's device answered that the rules changed after a position.
     Rebuild {
         #[schemars(with = "Via<SpaceId>")]
         space: SpaceId,
         server: String,
+        #[serde(default)]
+        #[schemars(with = "Option<Via<Seq>>")]
+        through: Option<Seq>,
     },
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },

@@ -103,6 +103,7 @@ async fn status(
     });
     let recovered_from = if let Some(a) = archive {
         Some(RecoveredFromView {
+            lost: a.lost,
             voters: voters(&a.plan.statement),
             source: original,
             excluded: Vec::new(),
@@ -117,6 +118,7 @@ async fn status(
             .recovery
         {
             Some(recovery) => Some(RecoveredFromView {
+                lost: None,
                 voters: vec![],
                 source: recovery.source,
                 excluded: recovery.excluded.into_iter().collect(),
@@ -353,7 +355,11 @@ async fn recover(
                 },
             )
         }
-        SpaceRecoverRequest::Rebuild { space, server } => {
+        SpaceRecoverRequest::Rebuild {
+            space,
+            server,
+            through,
+        } => {
             runtime.require_succession_route()?;
             let server = data_encoding::HEXLOWER
                 .decode(server.as_bytes())
@@ -366,7 +372,7 @@ async fn recover(
                     )
                 })?;
             let report = endpoint
-                .rebuild_lost(space, server)
+                .rebuild_lost(space, server, through)
                 .await
                 .map_err(fresh_error)?;
             crate::api::completed(
@@ -391,17 +397,28 @@ async fn recover(
             let offer: rtk_proto::Signed<rtk_broker::succession::Offer> =
                 parse(&offer, "Give the replacement operator's signed offer.")?;
             let space = offer.statement.proposal.space;
-            let report = endpoint
-                .succession_history(offer)
+            let later = endpoint
+                .later_changes(offer.clone())
                 .await
                 .map_err(fresh_error)?;
+            let history = match endpoint.succession_history(offer).await {
+                Ok(history) => Some(history),
+                // After a loss a member without a vote still says which changes it knows of.
+                Err(e) if later.is_some() && e.outcome() == Outcome::PolicyDenied => None,
+                Err(e) => return Err(fresh_error(e)),
+            };
+            let person = runtime.principal();
+            let text = match (history, later) {
+                (Some(history), None) => handovers(vec![(person, history)])?,
+                (history, later) => handovers(vec![(person, Known { history, later })])?,
+            };
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
                     voters: vec![],
                     space,
                     proposal: None,
-                    handovers: handovers(vec![(runtime.principal(), report)])?,
+                    handovers: text,
                 },
             )
         }
@@ -423,13 +440,28 @@ async fn recover(
                 .transpose()?;
             runtime.require_succession_route()?;
             let offer = parse(&offer, "Give the replacement operator's signed offer.")?;
-            let reports = reports
+            let known = reports
                 .iter()
-                .map(|s| parse(s, "Give each voter's history text once."))
-                .collect::<Result<_>>()?;
+                .map(|s| {
+                    let what = "Give each voter's history text once.";
+                    parse(s, what).or_else(|_| {
+                        let history = Some(parse(s, what)?);
+                        Ok(Known {
+                            history,
+                            later: None,
+                        })
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let (mut reports, mut later) = (Vec::new(), Vec::new());
+            for known in known {
+                reports.extend(known.history);
+                later.extend(known.later);
+            }
             let draft = rtk_sdk::FreshDraft {
                 offer,
                 reports,
+                later,
                 members,
             };
             let Some(agreements) = agreements else {
@@ -734,7 +766,12 @@ async fn recover(
                 agreements,
             };
             assembly.agreements.sort_by_key(|a| a.statement.principal);
-            let output = handovers(vec![(runtime.principal(), &assembly)])?;
+            // This text is for the operator, who learns nothing of the members' sealed rules.
+            let mut shown = assembly.clone();
+            for ballot in &mut shown.certificate.ballots {
+                ballot.later.clear();
+            }
+            let output = handovers(vec![(runtime.principal(), &shown)])?;
             let plan = endpoint.assemble_fresh(assembly.certificate,assembly.agreements).await.map_err(|e| {
                 if e.outcome() == Outcome::PolicyDenied {
                     Error::refused(Outcome::PolicyDenied,"Ask each named member, including yourself, for one current agreement with this certificate. A vote cannot enrol another person.")
@@ -1198,6 +1235,16 @@ fn voters(statement: &rtk_delivery::SuccessionStatement) -> Vec<rtk_types::Princ
         .collect()
 }
 
+/// What one member's device gives to a comparison: its history if it has a vote, and after a loss
+/// which changes it knows of.
+#[derive(Serialize, serde::Deserialize)]
+struct Known {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<rtk_proto::Signed<rtk_broker::succession::fresh::History>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    later: Option<rtk_proto::Signed<rtk_broker::succession::fresh::LaterChanges>>,
+}
+
 fn fresh_error(error: rtk_sdk::SdkError) -> Error {
     if error.explanation().is_some() {
         return succession_error(error);
@@ -1587,15 +1634,8 @@ async fn succession(
         }
         successors.push(view);
     }
-    let losses = endpoint
-        .lost_with_server(space)
-        .await
-        .map_err(domain)?
-        .map(|losses| losses.to_string());
     let guidance = if input.follow {
         "The votes are verified. This daemon will check the installation when it connects."
-    } else if let Some(losses) = losses.as_deref() {
-        losses
     } else if let Some(reason) = withheld.as_deref() {
         reason
     } else if successors.is_empty() {
