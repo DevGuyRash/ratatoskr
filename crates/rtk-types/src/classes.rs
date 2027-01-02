@@ -63,6 +63,86 @@ string_enum! {
 }
 
 string_enum! {
+    /// Why a device does not publish X2 for its agents (§12.6).
+    pub enum X2Withheld {
+        /// The daemon is not ready to judge its agents.
+        Starting => "starting",
+        /// The daemon runs in a container.
+        Container => "container",
+        /// The launcher's construction does not work on this host.
+        Construction => "construction",
+        /// An agent has no command that the daemon starts.
+        NoCommand => "no-command",
+        /// An agent is configured to run unconfined.
+        Unconfined => "unconfined",
+        /// An agent's workspace holds the state of the daemon or of a bridge beside it.
+        WorkspaceHoldsState => "workspace-holds-state",
+        /// The configuration of the agents is not readable.
+        Configuration => "configuration",
+        /// A bridge's configuration does not name the daemon that starts this account's agents.
+        DaemonNotNamed => "daemon-not-named",
+        /// The daemon beside this one left nothing readable about its agents.
+        DaemonSilent => "daemon-silent",
+        /// The daemon beside this one stopped renewing what it says of its agents.
+        DaemonStopped => "daemon-stopped",
+        /// The daemon beside this one withholds X2 itself. Its own log says why.
+        DaemonWithholds => "daemon-withholds",
+        /// The custodian has not answered.
+        CustodianSilent => "custodian-silent",
+        /// A program outside confinement acted as an agent since the custodian's key was made.
+        Exposed => "exposed",
+        /// This agent is unconfined, or also reaches its messages by a terminal or as files.
+        OtherAccess => "other-access",
+    }
+}
+
+string_enum! {
+    /// What a device found that stops its work in a space (§7.7), by the word it is stored under.
+    pub enum Contradiction {
+        BrokerSignedSequenceConflict => "broker-signed-sequence-conflict",
+        BrokerSignedTimeRegression => "broker-signed-time-regression",
+        MissingControl => "missing-control",
+        SenderChainGap => "sender-chain-gap",
+        InvalidCommit => "invalid-commit",
+        NewcomerState => "newcomer-state",
+        InvalidBurnAuthorization => "invalid-burn-authorization",
+        AuthorityFeedGapOrFork => "authority-feed-gap-or-fork",
+        BurnProofWithheld => "burn-proof-withheld",
+        ArgsCommitmentMismatch => "args-commitment-mismatch",
+        AcknowledgmentsIncomplete => "acknowledgments-incomplete",
+        AuthenticatedPeerComparison => "authenticated-peer-comparison",
+        AuthenticatedKtConflict => "authenticated-kt-conflict",
+        DuplicateUseOrdinal => "duplicate-use-ordinal",
+        OverlappingWinningReservations => "overlapping-winning-reservations",
+        EvidenceJournalConflict => "evidence-journal-conflict",
+        BurnNoticeAuthorizationConflict => "burn-notice-authorization-conflict",
+        BurnNoticeHeaderConflict => "burn-notice-header-conflict",
+        /// Another check of burns, receipts or the authority feed. The space keeps its words.
+        Other => "other",
+    }
+}
+
+string_enum! {
+    /// The part of an agent's sandbox that was being set up (§17.5), in the order of the setup.
+    pub enum SandboxLayer {
+        /// The plan and the cores the cell may run on.
+        Plan => "plan",
+        /// The user, mount, PID, network and IPC namespaces.
+        Namespaces => "namespaces",
+        /// The namespace's first process and its loopback device.
+        Init => "init",
+        /// The private root and what is bound into it.
+        Mounts => "mounts",
+        /// The mounts below what was bound.
+        Submounts => "submounts",
+        /// The Landlock rules.
+        Landlock => "landlock",
+        /// The system-call filter.
+        SystemCalls => "system-calls",
+    }
+}
+
+string_enum! {
     /// Wake tier (§17.1): how promptly a member can be reached.
     pub enum WakeTier {
         /// Native SDK in a runtime Ratatoskr controls.

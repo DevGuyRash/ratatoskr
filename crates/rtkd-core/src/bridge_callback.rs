@@ -22,6 +22,7 @@ use rtk_bridges::{
     transport::{CustodianPlatform, Gate},
 };
 use rtk_custodian::adapter::platform::PROPOSED;
+use rtk_env::log::{Step, note};
 use rtk_types::{HasOutcome, Outcome};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -125,7 +126,12 @@ async fn of_sender(
             .and_then(serde_json::Value::as_bool)
             .ok_or_else(|| failed(Outcome::Malformed)),
         Used::Refused(outcome) => {
-            tracing::warn!(%outcome, "custodian gave no signature verdict");
+            note!(
+                Warn,
+                Step::Bridge,
+                "custodian gave no signature verdict",
+                outcome
+            );
             Err(failed(Outcome::TargetUnavailable))
         }
         Used::Unknown => Err(failed(Outcome::TargetUnavailable)),
@@ -253,7 +259,12 @@ async fn media<G: Gate + 'static>(
         // It may have burned, and the bridge cannot learn that yet.
         Err(error) if error.0 == Outcome::PolicyInputStale => return again(),
         Err(error) => {
-            tracing::info!(outcome = %error.0, "file of a mirrored message not served");
+            note!(
+                Info,
+                Step::Bridge,
+                "file of a mirrored message not served",
+                outcome = error.0
+            );
             return StatusCode::NOT_FOUND.into_response();
         }
     };
@@ -345,7 +356,7 @@ async fn deliver<G: Gate + 'static>(
                 "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.",
         })),
         Answer::Refused(outcome) => {
-            tracing::info!(%outcome, "platform delivery refused");
+            note!(Refused, Step::Bridge, "platform delivery refused", outcome);
             match outcome {
                 Outcome::SignatureInvalid => StatusCode::UNAUTHORIZED,
                 Outcome::Malformed => StatusCode::BAD_REQUEST,
@@ -355,7 +366,12 @@ async fn deliver<G: Gate + 'static>(
             .into_response()
         }
         Answer::Retry(outcome) => {
-            tracing::warn!(%outcome, "platform delivery not stored; asked to be sent again");
+            note!(
+                Warn,
+                Step::Bridge,
+                "platform delivery not stored; asked to be sent again",
+                outcome
+            );
             again()
         }
     }

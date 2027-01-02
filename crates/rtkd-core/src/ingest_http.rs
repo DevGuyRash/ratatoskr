@@ -20,7 +20,7 @@ use rtk_custodian::{Custodian, protocol::CreatorContext};
 use rtk_ipc::{PeerListener, TokenRegistry};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, RequestId};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path as FsPath, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{sync::Mutex, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -63,8 +63,8 @@ pub(crate) struct HttpIngest {
 }
 impl HttpIngest {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn bind(
-        socket: &FsPath,
+    pub(crate) fn new(
+        listener: PeerListener,
         users: Users,
         tokens: TokenRegistry,
         principal: PrincipalId,
@@ -72,9 +72,9 @@ impl HttpIngest {
         codes: StagedCodes,
         restores: Restores,
         stop: CancellationToken,
-    ) -> Result<Self> {
-        Ok(Self {
-            listener: PeerListener::bind_for(socket, &[users.gate, users.creator]).await?,
+    ) -> Self {
+        Self {
+            listener,
             shared: Arc::new(Shared {
                 users,
                 custodian,
@@ -85,7 +85,7 @@ impl HttpIngest {
                 restores,
                 stop,
             }),
-        })
+        }
     }
     pub(crate) async fn run(self, lease: Duration) -> Result<()> {
         let mut tasks = JoinSet::new();

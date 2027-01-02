@@ -29,6 +29,9 @@ widestring.workspace = true
 windows-permissions.workspace = true
 windows-sys.workspace = true
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+capsicum.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile.workspace = true
 

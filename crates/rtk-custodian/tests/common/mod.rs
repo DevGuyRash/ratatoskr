@@ -1299,3 +1299,97 @@ pub fn decided_again(trace: &rtk_env::MemorySink) -> (usize, usize) {
 fn permits(decision: &[u8]) -> bool {
     decision.starts_with(&rtk_codec::to_vec(&"Ok").unwrap())
 }
+
+/// What the person `approver` says yes to, with what they sign, as `edit` changes it on the way.
+pub struct Yes {
+    pub ask: rtk_custodian::change::SecretChangeAsk,
+    pub approver: PrincipalId,
+    pub expiry: Timestamp,
+    pub decision: CeremonyDecision,
+    pub channel: CeremonyChannel,
+}
+impl Yes {
+    /// To `change`, as `call` makes it at `origin` under `policy`.
+    pub fn to(
+        change: &rtk_custodian::protocol::AuthorityChange,
+        call: &UseCall,
+        policy: &UsePolicy,
+        origin: &str,
+        now: Timestamp,
+    ) -> Self {
+        let expires = now.saturating_add(DurationMs::from_mins(15));
+        Self {
+            ask: rtk_custodian::change::SecretChangeAsk {
+                handle: policy.handle,
+                generation: policy.generation,
+                creator: policy.creator,
+                requester: principal(AGENT),
+                on_behalf_of: None,
+                origin: origin.into(),
+                change: change.clone(),
+                request: call.passport.statement.request_id,
+                expires,
+            },
+            approver: policy.creator,
+            expiry: expires,
+            decision: CeremonyDecision::Confirm,
+            channel: CeremonyChannel::SeparateDevice,
+        }
+    }
+    /// Signed by `device` over the proposal that an endpoint makes of it (§6.9, §20.1).
+    pub fn signed(
+        self,
+        device: &SigningKey,
+        now: Timestamp,
+    ) -> Box<rtk_custodian::change::ChangeApproval> {
+        #[derive(serde::Serialize)]
+        enum Decision {
+            HumanApproval(rtk_proto::HumanApprovalDecision),
+        }
+        let args = rtk_codec::to_vec(&self.ask).unwrap();
+        let scope = self.ask.scope();
+        let op = "secret:change-approval";
+        let approval = rtk_proto::Approval {
+            space_id: space(),
+            policy_generation: Generation(1),
+            op_id: op.into(),
+            op_digest: rtk_proto::operation_digest(op, &args).unwrap(),
+            args_digest: rtk_proto::args_digest(&args).unwrap(),
+            scope_digest: scope.digest().unwrap(),
+            request_id: self.ask.approved_as(),
+            request_generation: Generation(1),
+            approver_principal: self.approver,
+            decision: rtk_proto::ApprovalDecision::Approve,
+            not_before: now,
+            expiry: self.expiry,
+        };
+        let schema = "fixture.change";
+        let decision = Decision::HumanApproval(rtk_proto::HumanApprovalDecision {
+            approval: approval.clone(),
+            schema: schema.into(),
+            args,
+            scope,
+        });
+        let proposed = (
+            CeremonyClass::HumanApproval,
+            rtk_codec::to_vec(&decision).unwrap(),
+        );
+        let confirmation = CeremonyConfirmation {
+            proposal: rtk_policy::proposal_id(&rtk_codec::to_vec(&proposed).unwrap()),
+            class: CeremonyClass::HumanApproval,
+            decision: self.decision,
+            rendered: rtk_proto::RenderedDigest(random32()),
+            channel: self.channel,
+            device: DeviceId::from_bytes([3; 16]),
+            confirmed_at: now,
+        };
+        Box::new(rtk_custodian::change::ChangeApproval {
+            ask: self.ask,
+            approval,
+            schema: schema.into(),
+            confirmation: Signed::sign(confirmation, device).unwrap(),
+            device_key: device.verifying_key(),
+            evidence: vec![],
+        })
+    }
+}

@@ -725,10 +725,17 @@ impl Custodian {
                             let mut state = old.state.clone();
                             // One that skips a generation cannot be told from this side: its
                             // creator's endpoint had each addition signed.
-                            if old.bundle.policy.generation.next() == Some(policy.generation) {
-                                policy.budget.follows(&old.bundle.policy.budget)?;
-                            }
-                            if let Err(e) = state.rotate_policy(&policy, now) {
+                            let follows =
+                                if old.bundle.policy.generation.next() == Some(policy.generation) {
+                                    policy.budget.follows(&old.bundle.policy.budget)
+                                } else {
+                                    Ok(())
+                                };
+                            let rotated = match follows {
+                                Ok(()) => state.rotate_policy(&policy, now),
+                                Err(e) => Err(state.refuse_rotation(&policy, e)),
+                            };
+                            if let Err(e) = rotated {
                                 // A refused rotation still records the newer generation as held: the
                                 // older one is never admitted again (rtk-secrets N5).
                                 let mut held = old.clone();
@@ -874,6 +881,7 @@ impl Custodian {
                             echoes: 0,
                             relay_signers: facts.relay_signers.clone(),
                             revoked: false,
+                            refused_pin: None,
                             reads: Default::default(),
                             replaced: Default::default(),
                         },

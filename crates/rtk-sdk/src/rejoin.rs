@@ -6,6 +6,7 @@
 //! [`safe_rejoin_decision`](rtk_identity::safe_rejoin_decision).
 
 use rtk_crypto::KeyStore;
+use rtk_env::log::{Step, note};
 use rtk_identity::{KeyAdmissionStatus, SafeRejoinDecision, SafeRejoinInput};
 use rtk_mls::KeyPackage;
 use rtk_proto::{DeviceCertificate, JoinConsent, Signed};
@@ -328,7 +329,11 @@ pub(crate) fn startup(
             Ok(StartupState::Synchronizing)
         }
         SafeRejoinDecision::Restored | SafeRejoinDecision::ReadmissionRequired => {
-            tracing::warn!(target: "rtk_sdk", "restored endpoint detected; discarding MLS state");
+            note!(
+                Warn,
+                Step::Readmission,
+                "restored endpoint detected; discarding MLS state"
+            );
             discard_restored_state(tx)?;
             // Continue the generation above anything this device registered before.
             local.generation = local.generation.max(keystore.state_counter());
@@ -415,7 +420,13 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         {
             continue;
         }
-        tracing::warn!(target: "rtk_sdk", %space, org = %partner.org, "a partner's server saw a later state of this device; rejoining");
+        note!(
+            Warn,
+            Step::Readmission,
+            "a partner's server saw a later state of this device; rejoining",
+            space,
+            org = partner.org
+        );
         crate::endpoint::with_mls(ctx, |p, _| Ok(rtk_mls::Group::from_space(space).retire(p)?))?;
         crate::evidence::resume_in(ctx.tx, space)?;
         views_unknown(ctx.tx, Some(space))?;
@@ -981,6 +992,14 @@ pub(crate) fn receive_rejoin_notice(
     sealed: &[u8],
 ) -> Result<bool> {
     let Ok(submission) = rtk_codec::from_slice::<RejoinSubmission>(sealed) else {
+        note!(
+            Debug,
+            Step::Readmission,
+            "a notice is no request to be readmitted",
+            space,
+            principal = requester,
+            request
+        );
         return Ok(false);
     };
     let rejoin = submission.rejoin;
@@ -1460,7 +1479,13 @@ impl Endpoint {
                         .prepare_introductions(client, None, space, value.requester)
                         .await
                     {
-                        tracing::debug!(%space, outcome = %error.outcome(), "members not introduced to a returning device");
+                        note!(
+                            Debug,
+                            Step::Readmission,
+                            "members not introduced to a returning device",
+                            space,
+                            outcome = error.outcome()
+                        );
                     }
                     let step = self
                         .run_changed(move |ctx| {
@@ -1501,7 +1526,13 @@ impl Endpoint {
                     match handed {
                         // The broker keeps a request some time past its end, and refuses for good then.
                         Err(error) if self.now() >= expiry && settled(&error) => {
-                            tracing::warn!(target: "rtk_sdk", %space, outcome = %error.outcome(), "a readmitted device never took its Welcome");
+                            note!(
+                                Warn,
+                                Step::Readmission,
+                                "a readmitted device never took its Welcome",
+                                space,
+                                outcome = error.outcome()
+                            );
                         }
                         handed => drop(handed?),
                     }

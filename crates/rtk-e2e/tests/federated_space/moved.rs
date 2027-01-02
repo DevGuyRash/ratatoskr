@@ -204,7 +204,6 @@ fn a_partners_member_follows_a_lost_servers_space() {
 /// Alice's server is lost, and the space of Alice and Bob goes on at another one. Both have written
 /// there, each through the own server or its replacement.
 async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
-    logged();
     let mut world = World::peered().await;
     let alice = seat_in(&world, false, 9411).await;
     let bob = seat_in(&world, true, 9412).await;

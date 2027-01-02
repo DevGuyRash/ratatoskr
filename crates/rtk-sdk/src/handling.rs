@@ -262,7 +262,14 @@ pub(crate) fn dispatch_failed(
         Err(error) => {
             // The handling row may itself be the corrupt stored copy. Preserve it while
             // bounding dispatch failures, without making later messages wait for repair.
-            tracing::warn!(outcome = %error.outcome(), "failed dispatch has an unreadable handling row");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Agent,
+                "failed dispatch has an unreadable handling row",
+                space = message.space,
+                seq = message.seq,
+                outcome = error.outcome()
+            );
             None
         }
     };

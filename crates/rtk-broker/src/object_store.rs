@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use http::{Request, Response};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_net::sigv4;
 use rtk_store::{
     JournalKind, JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError,
@@ -152,7 +153,12 @@ impl Client {
             .send(signed, limits, rtk_net::SendProgress::default())
             .await
             .map_err(|error| {
-                tracing::warn!(%error, "object store request failed");
+                note!(
+                    Warn,
+                    Step::Storage,
+                    "object store request failed",
+                    outcome = rtk_types::HasOutcome::outcome(&error)
+                );
                 if error.is_pre_send() {
                     StoreError::Unavailable
                 } else {
@@ -165,7 +171,12 @@ impl Client {
                 http::StatusCode::NOT_FOUND | http::StatusCode::PRECONDITION_FAILED
             )
         {
-            tracing::warn!(status = %received.status, "object store refused a request");
+            note!(
+                Warn,
+                Step::Storage,
+                "object store refused a request",
+                status = received.status.as_u16()
+            );
         }
         let mut response = Response::new(received.body.to_vec());
         *response.status_mut() = received.status;
@@ -306,7 +317,12 @@ pub(crate) async fn journals(
                         BrokerError::Config(format!("object store: {reason}"))
                     }
                     error => {
-                        tracing::error!(%error, "the object store journal cannot be opened");
+                        note!(
+                            Error,
+                            Step::Storage,
+                            "the object store journal cannot be opened",
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
                         BrokerError::from_outcome(&error)
                     }
                 })

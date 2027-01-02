@@ -263,7 +263,12 @@ impl Presented {
             return Ok(());
         };
         if let Err(outcome) = &answer {
-            tracing::warn!(target: "rtk_sdk", %outcome, "the broker sends this device no push pings");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Delivery,
+                "the broker sends this device no push pings",
+                outcome
+            );
         }
         endpoint
             .run_changed(move |ctx| {

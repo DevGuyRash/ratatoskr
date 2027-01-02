@@ -539,7 +539,15 @@ pub(crate) fn clear_staging(state: &Path) {
     let _sweep = STAGING.write().unwrap_or_else(PoisonError::into_inner);
     for directory in [RECORDS, RECEIVED, ROTATIONS, ENDS] {
         if let Err(error) = sweep(&state.join(directory)) {
-            tracing::warn!(target: "rtk_service", %directory, %error, "temporary secret records could not all be removed");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Storage,
+                "temporary secret records could not all be removed",
+                received = directory == RECEIVED,
+                rotations = directory == ROTATIONS,
+                ends = directory == ENDS,
+                outcome = error.outcome()
+            );
         }
     }
 }

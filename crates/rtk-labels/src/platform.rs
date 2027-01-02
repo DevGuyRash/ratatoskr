@@ -200,7 +200,9 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         tier_one: false,
         custodian: CustodianConstruction::FreeBsdIdentity,
         sandbox: Some(FREEBSD_JAIL),
-        service_confinement: None,
+        service_confinement: Some(
+            "Capsicum capability mode (custodians), jail (endpoint, bridges, gateway)",
+        ),
         person_apart: true,
     },
     PlatformRow {

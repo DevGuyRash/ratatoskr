@@ -1039,7 +1039,15 @@ fn record(
     }
     ctx.tx.raw().execute_batch("RELEASE call_recording")?;
     if let Err(outcome) = crate::receive::verdict(booked)? {
-        tracing::warn!(target: "rtk_sdk", %outcome, "a call recording is not in this device's ledger");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Media,
+            "a call recording is not in this device's ledger",
+            space,
+            seq,
+            sender,
+            outcome
+        );
     }
     Ok(())
 }

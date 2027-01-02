@@ -97,7 +97,6 @@ rand_core.workspace = true
 ssh-key.workspace = true
 rand_chacha.workspace = true
 tokio-util.workspace = true
-tracing-subscriber.workspace = true
 nix = { workspace = true, features = ["inotify", "signal", "process", "ptrace", "term", "uio"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 bytes.workspace = true
@@ -123,6 +122,11 @@ russh.workspace = true
 [[test]]
 name = "late_approval"
 path = "tests/late_approval.rs"
+harness = false
+
+[[test]]
+name = "agents_confined"
+path = "tests/agents_confined.rs"
 harness = false
 
 [[test]]

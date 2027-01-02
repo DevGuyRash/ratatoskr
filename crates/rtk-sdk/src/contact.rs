@@ -357,7 +357,7 @@ struct Asked {
     device: DeviceId,
     key: X25519Public,
     /// Whose device it is. Records from before this field have none.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sender: Option<PrincipalId>,
 }
 /// Where an introduction this principal received stands here.
@@ -1926,7 +1926,13 @@ impl Endpoint {
         outcome: Outcome,
     ) -> Result<()> {
         let id = summary.id;
-        tracing::info!(introduction = %id, "introduction dropped");
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Introductions,
+            "introduction dropped",
+            sender = summary.sender,
+            outcome
+        );
         let hopeless = outcome == Outcome::Malformed;
         let (me, answered) = self
             .run(move |ctx| {
@@ -2069,7 +2075,13 @@ impl Endpoint {
                     // It was discarded unprocessed, and the inviter is asked to remove this device
                     // (§4.3).
                     false => {
-                        tracing::info!(introduction = %id, "Welcome refused");
+                        rtk_env::log::note!(
+                            Info,
+                            rtk_env::log::Step::Introductions,
+                            "Welcome refused",
+                            space = asked.space,
+                            sender
+                        );
                         let refusal = self
                             .run(move |ctx| {
                                 let to = [(asked.device, asked.key)].into();
@@ -2173,7 +2185,13 @@ impl Endpoint {
             if waits(&error) {
                 return error;
             }
-            tracing::debug!(introduction = %id, outcome = %error.outcome(), "a Welcome cannot be taken now");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Introductions,
+                "a Welcome cannot be taken now",
+                space = asked.space,
+                outcome = error.outcome()
+            );
             match clocks_apart {
                 true => SdkError::ClocksApart,
                 false => Outcome::PolicyInputStale.into(),
@@ -2674,7 +2692,14 @@ impl Endpoint {
                 // This device may invite but not remove. Whoever may has to do it, and the sender
                 // is told so until then.
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
-                    tracing::debug!(%space, device = %who.1, "a device that refused to join stays in the space until an administrator removes it");
+                    rtk_env::log::note!(
+                        Debug,
+                        rtk_env::log::Step::Admission,
+                        "a device that refused to join stays in the space until an administrator removes it",
+                        space,
+                        principal = who.0,
+                        device = who.1
+                    );
                 }
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -2852,7 +2877,14 @@ impl Endpoint {
                             keys.insert(device, key);
                         }
                         Err(Outcome::SignatureInvalid) => mismatch = true,
-                        _ => tracing::debug!(%device, "introduction card refused"),
+                        refused => rtk_env::log::note!(
+                            Refused,
+                            rtk_env::log::Step::Introductions,
+                            "introduction card not taken",
+                            device,
+                            other_device = refused.is_ok(),
+                            outcome = refused.err()
+                        ),
                     }
                 }
                 if mismatch && keys.is_empty() {

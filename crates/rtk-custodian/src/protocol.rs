@@ -383,9 +383,9 @@ pub struct GateFacts {
     pub revocation_as_of: Timestamp,
     /// A controller grant for pass-through or a high-value write, with its evidence.
     pub grant: Option<GrantFacts>,
-    /// The [`AuthorityChange::digest`] that a person confirmed for this one request.
+    /// A person's yes to the [`AuthorityChange`] this one request makes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub confirmed: Option<[u8; 32]>,
+    pub confirmed: Option<Box<crate::change::ChangeApproval>>,
 }
 
 /// A request that changes who may do what at its destination (§7.11 ORP b): everything in it that

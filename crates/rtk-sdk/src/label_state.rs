@@ -81,7 +81,7 @@ fn cached_inputs(
         crate::runtime_facts::refresh(ctx, record.space, &mut cached.facts)?;
         return Ok(cached);
     }
-    tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
+    crate::store::worked(crate::store::Work::Assessed);
     let Assessment {
         declarations,
         input,
@@ -972,7 +972,17 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             &history,
         )?;
     }
-    let _ = crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?;
+    if let Err(outcome) =
+        crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?
+    {
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Disclosure,
+            "the gateway does not follow the moderator of a space now",
+            space,
+            outcome
+        );
+    }
     // The per-item cursor is mutable; immutable storage grows only with actual transitions.
     ctx.tx
         .put("label-current-history", space.as_bytes(), &history)?;
@@ -1048,7 +1058,13 @@ pub(crate) fn ledger(
         if let Err(error) =
             ledger.revoke_exported_object(rtk_labels::ledger::ExportedObjectId::Link(link), at)
         {
-            tracing::debug!(%link, outcome = %error.outcome(), "link revocation not applied to the ledger");
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Disclosure,
+                "link revocation not applied to the ledger",
+                space,
+                outcome = error.outcome()
+            );
         }
     }
     Ok((ledger, history))

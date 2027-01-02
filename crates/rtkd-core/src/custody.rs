@@ -32,6 +32,9 @@ mod administration;
 mod confined;
 #[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
 pub(crate) mod control;
+#[cfg(all(test, target_os = "linux"))]
+mod nameless;
+mod room;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -61,6 +64,8 @@ pub use confined::ConfinedPeer;
     windows
 ))]
 pub use service::gateway_service;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use service::whole;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -251,7 +256,7 @@ const STORE_FILES: [&str; 3] = ["custodian.db", "custodian.db-wal", "custodian.d
 #[derive(Clone)]
 pub(crate) struct Restores {
     staged: Arc<tokio::sync::Mutex<Option<(rtk_types::RequestId, rtk_proto::CustodyBackup)>>>,
-    directory: PathBuf,
+    directory: Arc<room::Kept>,
     keys: Arc<FileKeyStore>,
     /// Only a user install accepts a restore through the operator’s ingest socket.
     replaceable: bool,
@@ -323,13 +328,7 @@ impl Restores {
         }
         let written = (|| -> Result<()> {
             let bytes = rtk_codec::to_vec(&restored).map_err(domain)?;
-            let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-            std::io::Write::write_all(&mut file, &bytes)?;
-            file.as_file().sync_all()?;
-            file.persist(self.directory.join(RESTORE_FILE))
-                .map_err(|error| Error::Io(error.error))?;
-            rtk_crypto::private_fs::sync_directory(&self.directory)?;
-            Ok(())
+            self.directory.replace(RESTORE_FILE, &bytes)
         })();
         if let Err(error) = written {
             custodian.resume_without_restore().await;
@@ -432,7 +431,12 @@ async fn open_custodian(config: CustodianConfig, directory: &Path) -> Result<Cus
             Ok(custodian)
         }
         Err(error) => {
-            tracing::warn!(outcome = %error.outcome, "custody backup not restored; the custodian keeps its store");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Custodian,
+                "custody backup not restored; the custodian keeps its store",
+                outcome = error.outcome
+            );
             // The original first, and only then the restore.
             replaced.put_back().await?;
             remove_if_present(&pending)?;
@@ -555,7 +559,7 @@ mod shared_database {
             .unwrap()
             .write_all(shown.key_pem().as_bytes())
             .unwrap();
-        let session = async |client| {
+        let session = async |client, beside: Option<&Path>| {
             let provision = NetworkProvision {
                 ca: servers.cert_der().to_vec(),
                 destinations: vec![],
@@ -570,7 +574,20 @@ mod shared_database {
                 ports: Vec::new(),
                 bounds: Default::default(),
             };
-            let Some(StoreConfig::Postgres(pool)) = provision.store().unwrap() else {
+            let store = match beside {
+                None => provision.store(),
+                // The process beside it reads the same file.
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                Some(state) => {
+                    let bytes = rtk_codec::to_vec(&provision).unwrap();
+                    std::fs::write(Path::new(state).join(NETWORK_FILE), bytes).unwrap();
+                    let (outside, _) = crate::outside::tests::both(state);
+                    provision.store_from(outside)
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                Some(_) => unreachable!("only a custodian on FreeBSD has one"),
+            };
+            let Some(StoreConfig::Postgres(pool)) = store.unwrap() else {
                 panic!("the custodian keeps its state in PostgreSQL");
             };
             let row = pool
@@ -585,8 +602,18 @@ mod shared_database {
                 .unwrap();
             row.get::<_, Option<String>>(0)
         };
-        assert_eq!(session(Some(client)).await.as_deref(), Some("TLSv1.3"));
-        assert_eq!(session(None).await, None);
+        let secured = Some("TLSv1.3");
+        assert_eq!(
+            session(Some(client.clone()), None).await.as_deref(),
+            secured
+        );
+        assert_eq!(session(None, None).await, None);
+        // A custodian that can name nothing reaches it through the process beside it.
+        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            let state = Some(dir.path());
+            assert_eq!(session(Some(client), state).await.as_deref(), secured);
+            assert_eq!(session(None, state).await, None);
+        }
     }
 }
 
@@ -816,31 +843,39 @@ impl NetworkProvision {
         Ok(policy)
     }
 
-    /// Its PostgreSQL store, when it names one.
-    pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
+    /// How its PostgreSQL store is reached, when it names one.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn database(&self) -> Result<Option<(tokio_postgres::Config, &CustodianDatabase)>> {
         let Some(database) = &self.postgres else {
             return Ok(None);
         };
+        let config: tokio_postgres::Config = database
+            .connection
+            .parse()
+            .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
+        if config.get_password().is_some() {
+            return Err(Error::denied(
+                "custodian configuration cannot hold a password",
+            ));
+        }
+        Ok(Some((config, database)))
+    }
+
+    /// Its PostgreSQL store, when it names one.
+    pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
+        #[cfg(all(feature = "postgres", any(target_os = "linux", target_os = "freebsd")))]
+        if let Some(outside) = crate::outside::held() {
+            return self.store_from(outside);
+        }
         #[cfg(feature = "postgres")]
         {
-            let config: tokio_postgres::Config = database
-                .connection
-                .parse()
-                .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
-            if config.get_password().is_some() {
-                return Err(Error::denied(
-                    "custodian configuration cannot hold a password",
-                ));
-            }
-            let local = |host: &tokio_postgres::config::Host| match host {
-                tokio_postgres::config::Host::Tcp(_) => false,
-                #[cfg(unix)]
-                tokio_postgres::config::Host::Unix(_) => true,
+            let Some((config, database)) = self.database()? else {
+                return Ok(None);
             };
-            if !config.get_hostaddrs().is_empty() || !config.get_hosts().iter().all(local) {
+            if elsewhere(&config) {
                 return rtk_broker::pg::pool_with_roots(
                     &database.connection,
-                    vec![database.ca.as_ref().unwrap_or(&self.ca).clone().into()],
+                    vec![self.database_root(database).into()],
                     database.client.as_ref(),
                     8,
                 )
@@ -848,19 +883,63 @@ impl NetworkProvision {
                 .map_err(domain);
             }
             // A socket on this machine carries no TLS.
-            let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
-            deadpool_postgres::Pool::builder(manager)
-                .max_size(8)
-                .build()
-                .map(|pool| Some(StoreConfig::Postgres(pool)))
-                .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
+            pooled(deadpool_postgres::Manager::new(
+                config,
+                tokio_postgres::NoTls,
+            ))
         }
         #[cfg(not(feature = "postgres"))]
-        {
-            let _ = database;
-            Err(Error::absent("PostgreSQL custodian store is not built"))
+        match &self.postgres {
+            Some(_) => Err(Error::absent("PostgreSQL custodian store is not built")),
+            None => Ok(None),
         }
     }
+    /// The same store, whose servers only the process beside this one can reach.
+    #[cfg(all(feature = "postgres", any(target_os = "linux", target_os = "freebsd")))]
+    fn store_from(&self, outside: &'static crate::outside::Outside) -> Result<Option<StoreConfig>> {
+        let Some((mut config, database)) = self.database()? else {
+            return Ok(None);
+        };
+        let tls = if elsewhere(&config) {
+            let roots = vec![self.database_root(database).into()];
+            Some(rtk_broker::pg::Handed::new(&mut config, roots).map_err(domain)?)
+        } else {
+            None
+        };
+        let servers = crate::outside::Servers {
+            outside,
+            tls,
+            certificate: database.client.is_some(),
+        };
+        pooled(deadpool_postgres::Manager::from_connect(
+            config,
+            servers,
+            deadpool_postgres::ManagerConfig::default(),
+        ))
+    }
+    #[cfg(feature = "postgres")]
+    fn database_root(&self, database: &CustodianDatabase) -> Vec<u8> {
+        database.ca.as_ref().unwrap_or(&self.ca).clone()
+    }
+}
+/// Whether a server of `config` is reached over a network, and so with TLS.
+#[cfg(feature = "postgres")]
+fn elsewhere(config: &tokio_postgres::Config) -> bool {
+    use tokio_postgres::config::Host;
+    !config.get_hostaddrs().is_empty()
+        || config.get_hosts().iter().any(|host| match host {
+            Host::Tcp(_) => true,
+            #[cfg(unix)]
+            Host::Unix(_) => false,
+        })
+}
+#[cfg(feature = "postgres")]
+fn pooled(manager: deadpool_postgres::Manager) -> Result<Option<StoreConfig>> {
+    deadpool_postgres::Pool::builder(manager)
+        .max_size(8)
+        .build()
+        .map(|pool| Some(StoreConfig::Postgres(pool)))
+        .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
 }
 
 /// Whether the network file in `state` is one a custodian starts with.
@@ -1155,7 +1234,12 @@ impl CustodianPeer {
     pub(crate) fn names_own_network(&self) -> bool {
         match self {
             Self::Local(_) => false,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Service(_) => false,
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => true,
@@ -1200,7 +1284,12 @@ impl CustodianPeer {
     pub(crate) fn needs_import_evidence(&self, principal: PrincipalId) -> Result<bool> {
         match self {
             Self::Local(_) => Ok(false),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Service(peer) => Ok(crate::service::import_device(peer.service)?
                 .is_none_or(|pin| pin.principal != principal)),
             #[cfg(feature = "remote-custodian")]
@@ -2035,7 +2124,12 @@ impl RemoteCustodian {
         let remote = Self::configured(config.clone());
         remote.client().await?;
         if let Err(error) = remote.describe().await {
-            tracing::warn!(target: "rtk_service", %error, "the remote custodian does not answer");
+            rtk_env::log::note!(
+                Warn,
+                rtk_env::log::Step::Custodian,
+                "the remote custodian does not answer",
+                outcome = error.outcome()
+            );
         }
         Ok(remote)
     }
@@ -2283,7 +2377,12 @@ fn cells(directory: &Path) -> CellBackend {
                 digest,
             ),
             Err(error) => {
-                tracing::warn!(outcome = %error.outcome(), "T-CELL unavailable: no released cell init is installed");
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Custodian,
+                    "T-CELL unavailable: no released cell init is installed",
+                    outcome = error.outcome()
+                );
                 CellBackend::Unconstructed(format!(
                     "no released cell init is installed ({})",
                     error.outcome()
@@ -2370,9 +2469,7 @@ async fn open_role(
             clock: clock.clone(),
             network: Some(rtk_custodian::NetworkConfig {
                 policy: network_policy,
-                dns: Arc::new(rtk_net::SystemDns::new().map_err(|error| {
-                    Error::refused(error.outcome(), "this host's name resolution settings")
-                })?),
+                dns: names()?,
                 roots,
                 clock,
             }),
@@ -2397,7 +2494,7 @@ async fn open_role(
         .map_err(domain)?;
     let restores = Restores {
         staged: Default::default(),
-        directory: directory.clone(),
+        directory: Arc::new(room::Kept::open(&directory)?),
         keys,
         replaceable,
         restart,
@@ -2408,6 +2505,32 @@ async fn open_role(
         custodian,
         restores,
     })
+}
+
+/// The next file of an installed custodian's log. The process beside it makes the file for one that
+/// opens none.
+pub fn next_segment(
+    directory: &Path,
+    files: &rtk_env::log::Files,
+) -> std::io::Result<(u64, std::fs::File)> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return outside
+            .segment()
+            .map_err(|error| std::io::Error::other(error.to_string()));
+    }
+    rtk_env::log::segment(directory, files)
+}
+
+/// Who resolves names and opens connections for a custodian: this process, or the one beside it.
+fn names() -> Result<Arc<dyn rtk_net::Dns>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return Ok(Arc::new(outside));
+    }
+    Ok(Arc::new(rtk_net::SystemDns::new().map_err(|error| {
+        Error::refused(error.outcome(), "this host's name resolution settings")
+    })?))
 }
 
 fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
@@ -2458,18 +2581,25 @@ impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
-        let context = rtk_env::log::Context::current().sealed();
-        self.restores.sessions.spawn(context.scope(async move {
-            if let Err(error) = session.await {
+        let context = rtk_env::log::Context::current();
+        self.restores.sessions.spawn(async move {
+            // What the session does with a secret stays out of the log. How it ended does not.
+            if let Err(error) = context.sealed().scope(session).await {
+                context.enter(|| {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Custodian,
+                        "a custodian session failed",
+                        outcome = error.outcome()
+                    )
+                });
+                // The personal role exits on the first failure. Never block its shutdown
+                // waiting for a second receive once it has begun joining these sessions.
                 if let Some(failed) = failed {
-                    // The personal role exits on the first failure. Never block its shutdown
-                    // waiting for a second receive once it has begun joining these sessions.
                     let _ = failed.try_send(error);
-                } else {
-                    tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
                 }
             }
-        }));
+        });
     }
     async fn stop(&self) {
         self.cancellation.cancel();
@@ -2487,7 +2617,12 @@ impl Calls {
     /// The device the administrator of an installed service admitted, for the person's decisions
     /// this custodian checks itself (§17.5).
     fn admitted(&self) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Some(installed) = &self.installed {
             return crate::service::import_device(installed.service);
         }
@@ -2576,14 +2711,20 @@ impl Calls {
                     Answer::Description(Box::new(info))
                 }
                 Err(error) => {
-                    tracing::warn!(target: "rtk_service", %error, "the custodian key was not rotated");
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Custodian,
+                        "the custodian key was not rotated",
+                        outcome = error.outcome
+                    );
                     Answer::Refused(error.outcome)
                 }
             },
             Ok(Command::Gate(call)) => {
-                #[cfg(feature = "adapter-cloud")]
+                #[cfg(any(feature = "adapter-cloud", feature = "adapter-aws"))]
                 if matches!(&*call, rtk_custodian::protocol::GateCall::Use(asked)
-                    if asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
+                    if asked.facts.confirmed.is_some()
+                        || asked.passport.statement.use_name == rtk_custodian::settle::ISSUE)
                 {
                     self.custodian.admit_import_device(self.admitted()?);
                 }
@@ -2793,11 +2934,9 @@ impl Calls {
                     return Ok(Answer::Refused(Outcome::Overloaded));
                 }
                 let (tokens, _) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("cell-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "cell-").await?;
                 let socket = directory.path().join("control.sock");
-                let listener = rtk_ipc::UnixPeerListener::bind(&socket, self.gate_uid).await?;
+                let listener = directory.listen("control.sock", &[self.gate_uid]).await?;
                 let custodian = self.custodian.clone();
                 let cancel = self.cancellation.child_token();
                 self.session(async move {
@@ -2815,9 +2954,8 @@ impl Calls {
                     // owns any admitted call until its scheduled release.
                     tokio::select! {
                         () = cancel.cancelled() => {},
-                        result = work => if let Err(error) = result {
-                            tracing::debug!(%error, "veiled session ended early");
-                        },
+                        // How a veiled use ended can depend on the sealed value: it is not logged.
+                        _ = work => {},
                     }
                     drop(directory);
                     Ok(())
@@ -2827,18 +2965,14 @@ impl Calls {
             #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
             Ok(Command::Proxy(request)) if room => {
                 let (tokens, _) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("proxy-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "proxy-").await?;
                 let socket = directory.path().join("control.sock");
-                let server = crate::secret_proxy::ProxyServer::bind(
-                    &socket,
-                    self.gate_uid,
+                let server = crate::secret_proxy::ProxyServer::new(
+                    directory.listen("control.sock", &[self.gate_uid]).await?,
                     tokens,
                     self.custodian.clone(),
                     request,
-                )
-                .await?;
+                );
                 let cancel = self.cancellation.child_token();
                 self.session(async move {
                     let result = server.run(cancel.cancelled()).await;
@@ -2849,25 +2983,25 @@ impl Calls {
             }
             Ok(Command::HttpCreator(principal)) if room => {
                 let (tokens, token) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("creator-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "creator-").await?;
                 let socket = directory.path().join("ingest.sock");
                 let cancel = self.cancellation.child_token();
-                let server = crate::ingest_http::HttpIngest::bind(
-                    &socket,
-                    crate::ingest_http::Users {
-                        gate: self.gate_uid,
-                        creator: self.creator_uid,
-                    },
+                let users = crate::ingest_http::Users {
+                    gate: self.gate_uid,
+                    creator: self.creator_uid,
+                };
+                let server = crate::ingest_http::HttpIngest::new(
+                    directory
+                        .listen("ingest.sock", &[users.gate, users.creator])
+                        .await?,
+                    users,
                     tokens,
                     principal,
                     self.custodian.clone(),
                     self.codes.clone(),
                     self.restores.clone(),
                     cancel.clone(),
-                )
-                .await?;
+                );
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "macos",
@@ -2875,7 +3009,7 @@ impl Calls {
                     windows
                 ))]
                 if self.installed.is_some() {
-                    service::hand_off(&socket, &token, self.creator_uid)?;
+                    service::hand_off(&mut directory, &socket, &token, self.creator_uid).await?;
                 }
                 self.session(async move {
                     let result = server.run(CREATOR_LEASE).await;
@@ -2888,9 +3022,7 @@ impl Calls {
             // This listener serves one user, so a system install's creator uses the HTTP one.
             Ok(Command::Creator(principal)) if room && self.gate_uid == self.creator_uid => {
                 let (tokens, token) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("creator-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let directory = room::Room::open(&self.runtime_directory, "creator-").await?;
                 let socket = directory.path().join("ingest.sock");
                 let internal_gate = directory.path().join("gate.sock");
                 let bindings = CreatorTokens::default();
@@ -2972,7 +3104,12 @@ fn recorded(
     build_digest: [u8; 32],
 ) -> ConformanceInput {
     if let Err(error) = &record {
-        tracing::warn!(target: "rtk_service", %error, "this custodian states SC-3");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Custodian,
+            "this custodian states SC-3",
+            outcome = error.outcome()
+        );
     }
     let proved = record.is_ok();
     ConformanceInput {
@@ -3013,7 +3150,12 @@ fn stated_at(state: &Path, build: [u8; 32]) -> Timestamp {
         .map_err(domain)
         .and_then(|bytes| Ok(std::fs::write(&path, bytes)?));
     if let Err(error) = kept {
-        tracing::warn!(%error, "this custodian's statement changes at its next start");
+        rtk_env::log::note!(
+            Warn,
+            rtk_env::log::Step::Custodian,
+            "this custodian's statement changes at its next start",
+            outcome = error.outcome()
+        );
     }
     now
 }
@@ -3063,7 +3205,12 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     );
                 }
                 Err(error) => {
-                    tracing::info!(target: "rtk_service", %error, "this custodian states SC-3");
+                    rtk_env::log::note!(
+                        Info,
+                        rtk_env::log::Step::Custodian,
+                        "this custodian states SC-3",
+                        outcome = error.outcome()
+                    );
                 }
             }
             user_install(stated_at(&state, build), build)

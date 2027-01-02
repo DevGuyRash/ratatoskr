@@ -502,6 +502,15 @@ impl Authority {
         Ok(())
     }
 
+    /// Whether `person` may decide about a request that changes who may do what with the secret of
+    /// `creator`: the creator, or whoever may share it, where the space takes their approval.
+    #[cfg(feature = "adapter-aws")]
+    fn decides(&self, person: PrincipalId, creator: PrincipalId, now: Timestamp) -> bool {
+        !self.lost.contains(&person)
+            && holds(&self.grants.approvers, person, now)
+            && (person == creator || holds(&self.grants.sharers, person, now))
+    }
+
     /// The principal whose signed request `proof` is for.
     fn requester(&self, proof: &AttemptProof) -> Result<PrincipalId> {
         let header = &proof.request.statement;
@@ -704,6 +713,23 @@ impl Custodian {
         match self.authority_of(record)? {
             Some(authority) => authority.admits(needed, caller, now),
             None => Ok(()),
+        }
+    }
+
+    /// Whether the proven authority lets `person` decide about a change made with the secret.
+    #[cfg(feature = "adapter-aws")]
+    pub(crate) fn admit_decider(
+        &self,
+        record: &HandleRecord,
+        person: PrincipalId,
+        now: Timestamp,
+    ) -> Result<()> {
+        let creator = record.bundle.policy.creator;
+        match self.authority_of(record)? {
+            Some(authority) if !authority.decides(person, creator, now) => Err(Error::policy(
+                "the space's grants do not let this person decide about the change",
+            )),
+            _ => Ok(()),
         }
     }
 

@@ -524,7 +524,7 @@ A system update that removes the running kernel’s image can leave veiled uses 
 
 On an ordinary Linux install Ratatoskr can receive secrets from others, answer webhooks with a shared secret and run a bridge while it keeps every agent of your account away from the custodian. `rtk daemon status` shows `SC-2` then. Otherwise it says what is missing:
 
-- Give every agent under `[agents]` a `command` and a `workspace` outside the state directory, and leave out `confined = false`.
+- Give every agent under `[agents]` a `command` and a `workspace` outside the state directory. Leave out `confined = false`, `terminal` and `file_drop`: a harness in a terminal is not confined, and neither is a program that uses a directory of files. An agent is started in a terminal or counts as confined, not both.
 - Run the daemon outside a container, on a kernel that allows unprivileged user namespaces.
 - Install a signed release whose signers confirmed this construction for it.
 
@@ -966,7 +966,7 @@ The broker compares the identities of the two clusters and reads whether commits
 - *Patroni 4 or newer* over three etcd members: `synchronous_mode: quorum`, `synchronous_mode_strict: true` and `synchronous_node_count: 1` in the dynamic configuration, `synchronous_commit: on` among its PostgreSQL parameters, and `mode: required` in the `watchdog` section of each node. Patroni then keeps `synchronous_standby_names` at `ANY 1 (…)`. In strict mode writes wait while no standby is there. Without it Patroni would let them through unreplicated.
 - *CloudNativePG* on Kubernetes: `instances: 3`, and under `postgresql.synchronous` the values `method: any`, `number: 1` and `dataDurability: required`. The value `preferred` lets commits through without a standby and does not qualify.
 - *A managed service* qualifies only if it acknowledges a commit after a second failure domain has it on disk and never falls back to asynchronous replication. The broker reads `synchronous_standby_names`, so a service that replicates in another way is treated as not independent.
-- Set `transaction_timeout` on the broker's role, above the longest replay you expect at a start. If unset, the broker sets a ten-minute timeout. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest. Declare how long it is kept as `backup_retention_days`.
+- Set `transaction_timeout` on the broker's role, above the longest replay or index build you expect at startup. Schema migrations use the database’s configured timeout. For ordinary transactions, including replay, the broker applies a ten-minute limit when the database sets none. Archive the WAL of each cluster to a repository of its own, for example with pgBackRest. Declare how long it is kept as `backup_retention_days`.
 
 This layout was put together from the documentation ([sources](notes/transparency-retention-operations.md#postgresql-clusters-for-the-primary-and-the-journals)). No failover of a real deployment has been tried with it. For the share of the writer that a busy space gets, see [hot spaces](../crates/rtk-broker/README.md#hot-spaces).
 

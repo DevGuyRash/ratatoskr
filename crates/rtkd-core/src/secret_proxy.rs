@@ -227,19 +227,18 @@ pub(crate) struct ProxyServer {
     request: Asked,
 }
 impl ProxyServer {
-    pub async fn bind(
-        socket: &Path,
-        uid: u32,
+    pub fn new(
+        listener: PeerListener,
         tokens: TokenRegistry,
         custodian: Custodian,
         request: Asked,
-    ) -> Result<Self> {
-        Ok(Self {
-            listener: PeerListener::bind(socket, uid).await?,
+    ) -> Self {
+        Self {
+            listener,
             tokens,
             custodian,
             request,
-        })
+        }
     }
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);

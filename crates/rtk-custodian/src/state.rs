@@ -164,6 +164,10 @@ pub(crate) struct HandleRecord {
     pub relay_signers: Vec<(X25519Public, VerifyingKey)>,
     /// Revoked here.
     pub revoked: bool,
+    /// The generation whose PIN its device refused. A device counts refusals and locks after a few,
+    /// so the PIN is not presented again, also after a restart. Nothing of the PIN is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_pin: Option<rtk_types::Generation>,
     /// The last ordinary read under each use of this generation.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reads: crate::probe::Reads,
@@ -248,6 +252,9 @@ pub(crate) struct AttemptBinding {
     pub settlement_client: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair: Option<PairSettlement>,
+    /// The request whose change of authority a person said yes to. No other call makes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<(SpaceId, rtk_types::RequestId)>,
     /// The sealed answer of a use that issued a new secret, until its endpoint has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<serde_bytes::ByteBuf>,

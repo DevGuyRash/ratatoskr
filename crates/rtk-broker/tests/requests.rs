@@ -3863,6 +3863,22 @@ async fn exports(env: Env) {
     restarted.stop().await;
 }
 
+/// Write an empty entry under `key` beside what the broker keeps of `space`.
+async fn keep_state(
+    primary: &impl rtk_store::JournalApplier,
+    space: SpaceId,
+    key: rtk_proto::DedupKey,
+) {
+    use rtk_store::{ApplyTxn, JournalKind};
+    let scope = rtk_proto::Scope::Space(space);
+    let mut tx = primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await
+        .unwrap();
+    tx.put(key, Vec::new()).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
 /// §10.2 and §20.1. The same authorized caller can resolve an ordinary unknown,
 /// but a missing attempt or an earlier decision changes what the journal requires.
 async fn reconcile_evidence(env: Env) {
@@ -4088,6 +4104,46 @@ async fn reconcile_evidence(env: Env) {
         Outcome::PolicyInputStale
     );
     submit(&mut owner, latest).await.unwrap();
+
+    // A broker before this one kept under the request that its effect needs no more decisions.
+    let earlier = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let append = attempt(&id, space, earlier, Generation(1), EffectClass::E3);
+    let EvidenceEvent::Attempt(a) = &append.event else {
+        unreachable!()
+    };
+    open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
+    let mut kept = Vec::new();
+    rtk_codec::write_bytes(&mut kept, b"reconciliation-ended");
+    rtk_codec::write_bytes(&mut kept, earlier.as_bytes());
+    let kept = rtk_proto::DedupKey(rtk_crypto::sha256(&kept));
+    let stores = Stores::main(&env);
+    match env.backend {
+        Backend::Sqlite => {
+            let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+            keep_state(&primary, space, kept).await;
+        }
+        Backend::Postgres => {
+            let pool = env.pg.as_ref().unwrap().pool(&stores.primary, 2);
+            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool)
+                .await
+                .unwrap();
+            keep_state(&primary, space, kept).await;
+        }
+    }
+    let record = ReconciliationRecord {
+        attempt_id: a.record().statement.attempt_id,
+        request_id: earlier,
+        effect_id: a.record().statement.effect_id,
+        resolution: Resolution::ConfirmedNotDone,
+        reconciler: id.device,
+        time: now(),
+        next_attempt_epoch: Some(1),
+        ceremony: None,
+    };
+    assert_eq!(
+        submit(&mut owner, record).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     member.close().await;
     owner.close().await;
     broker.stop().await;

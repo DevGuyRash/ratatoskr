@@ -19,7 +19,6 @@ use crate::usepath::{Check, Prepared, Received, Release};
 use crate::value::SecretValue;
 use rtk_proto::UseRequest;
 use rtk_secrets::ledger::Charge;
-use rtk_secrets::machine::AdmittedUse;
 use rtk_secrets::policy::Parameter;
 use rtk_secrets::twin::{
     CollisionBound, FieldRule, IdentifierScheme, ProjectionSchema, TwinCharge, TwinDecision,
@@ -226,7 +225,6 @@ impl Custodian {
         record: &HandleRecord,
         request: &UseRequest,
         prepared: &Prepared,
-        admitted: &AdmittedUse,
         value: SecretValue,
     ) -> Result<Release> {
         // Keep a recipient-key rotation out until both comparisons have settled.
@@ -244,7 +242,7 @@ impl Custodian {
             })
             .await?;
         let charge = TwinCharge {
-            release: admitted.release(),
+            release: crate::cells::release_id(&request.cell_key, &request.nonce)?,
             primary_slice: record.leak_slice,
             twin_slice: twin.leak_slice,
             custodian: self.inner.keys.ledger_owner(),
@@ -340,7 +338,7 @@ impl Custodian {
                 if let Some(error) = unanswered(&primary_received, &primary)
                     .or_else(|| unanswered(&twin_received, &twin_projection))
                 {
-                    return Err(error);
+                    return Err(prepared.failure(&primary_received, &request.effect, error));
                 }
                 let both = match (primary, twin_projection) {
                     (Ok(primary), Ok(twin)) => Some((primary, twin)),

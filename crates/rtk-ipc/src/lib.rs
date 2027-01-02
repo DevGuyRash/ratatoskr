@@ -85,9 +85,47 @@ pub fn observe_service_sandbox() -> bool {
     })
 }
 
+/// The file that root puts into the jail of one of our services (PRD §17.5), with its name.
+#[cfg(target_os = "freebsd")]
+pub const ENCLOSED: &str = "/.ratatoskr-service";
+
+/// Whether this process is in a jail (`jail(8)`). `None` is a kernel that did not say.
+#[cfg(target_os = "freebsd")]
+pub fn jailed() -> Option<bool> {
+    static JAILED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *JAILED.get_or_init(|| {
+        let output = std::process::Command::new("/sbin/sysctl")
+            .args(["-n", "security.jail.jailed"])
+            .env_clear()
+            .output()
+            .ok()?;
+        match output.stdout.trim_ascii() {
+            b"0" => Some(false),
+            b"1" => Some(true),
+            _ => None,
+        }
+    })
+}
+/// Whether that jail is the one root makes for an installed service.
+#[cfg(target_os = "freebsd")]
+pub fn enclosed() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    jailed() == Some(true)
+        && std::fs::symlink_metadata(ENCLOSED).is_ok_and(|file| file.is_file() && file.uid() == 0)
+}
+
 /// What this process can report about its own confinement (PRD §17.5).
 /// This never supplies agent execution evidence.
 pub fn service_confinement() -> Option<String> {
+    // First: a process in that mode can start nothing to ask with.
+    #[cfg(target_os = "freebsd")]
+    if capsicum::sandboxed() {
+        return Some("Capability mode (Capsicum), as the kernel says. It refuses this process every path, every address and every other process. A second process of the same account, outside that mode and without the keys, opens the connections and the few files it needs.".into());
+    }
+    #[cfg(target_os = "freebsd")]
+    if enclosed() {
+        return Some("A jail of its own, not capability mode. This process sees the system's programs and configuration read-only, can write only where its account may, in its own state and socket directories, and has neither raw sockets nor other processes' memory. It uses this computer's network.".into());
+    }
     #[cfg(target_os = "macos")]
     if let Some(sandboxed) = SANDBOXED.get() {
         return Some(if *sandboxed {
@@ -1013,6 +1051,26 @@ impl PeerListener {
             .unwrap_or(own);
         Ok(Self {
             listener: bind_transport(path, widest).await?,
+            expected_uids: expected_uids.to_vec(),
+        })
+    }
+
+    /// The listening socket, to hand to another process of this account.
+    #[cfg(unix)]
+    pub fn into_descriptor(self) -> Result<std::os::fd::OwnedFd, IpcError> {
+        Ok(self.listener.into_std()?.into())
+    }
+    /// A socket that another process of this account bound with [`Self::bind_for`]. That one made
+    /// the checks on its path; this listener makes those on who connects.
+    #[cfg(unix)]
+    pub fn from_descriptor(
+        socket: std::os::fd::OwnedFd,
+        expected_uids: &[u32],
+    ) -> Result<Self, IpcError> {
+        let listener = std::os::unix::net::UnixListener::from(socket);
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: Listener::from_std(listener)?,
             expected_uids: expected_uids.to_vec(),
         })
     }

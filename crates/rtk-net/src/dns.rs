@@ -1,13 +1,50 @@
 use crate::error::{Error, ErrorKind, Result};
-use std::{future::Future, net::IpAddr, pin::Pin};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+};
+use tokio::net::{TcpSocket, TcpStream};
 
-/// Resolver seam for system DNS and controllable DNS tests. Implementations must
+/// Seam for the system's names and connections, and for controllable DNS tests. Implementations must
 /// return every A and AAAA answer; callers validate the complete answer set.
 pub trait Dns: Send + Sync {
     fn resolve<'a>(
         &'a self,
         host: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<IpAddr>>> + Send + 'a>>;
+
+    /// Open a connection to an address of such an answer, once the caller has validated it. A
+    /// process that may open none itself has another one do both.
+    fn connect(
+        &self,
+        address: SocketAddr,
+        source: Option<IpAddr>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send + '_>> {
+        Box::pin(connect_directly(address, source))
+    }
+}
+
+/// Connect from this process, from the local address `source` if one is given. There is no
+/// fallback to another one.
+pub async fn connect_directly(
+    address: SocketAddr,
+    source: Option<IpAddr>,
+) -> io::Result<TcpStream> {
+    let Some(source) = source else {
+        return TcpStream::connect(address).await;
+    };
+    if source.is_ipv4() != address.is_ipv4() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let socket = if source.is_ipv4() {
+        TcpSocket::new_v4()
+    } else {
+        TcpSocket::new_v6()
+    }?;
+    socket.bind(SocketAddr::new(source, 0))?;
+    socket.connect(address).await
 }
 
 pub struct SystemDns(hickory_resolver::TokioResolver);

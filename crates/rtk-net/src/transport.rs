@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     time::{Instant, Sleep, timeout_at},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -293,29 +293,10 @@ impl Network {
                 ErrorKind::Connect
             });
         }
-        match self.source_address {
-            Some(source) => {
-                if source.is_ipv4() != address.is_ipv4() {
-                    return Err(ErrorKind::Connect);
-                }
-                let socket = if source.is_ipv4() {
-                    TcpSocket::new_v4()
-                } else {
-                    TcpSocket::new_v6()
-                }
-                .map_err(|_| ErrorKind::Connect)?;
-                socket
-                    .bind(SocketAddr::new(source, 0))
-                    .map_err(|_| ErrorKind::Connect)?;
-                socket
-                    .connect(address)
-                    .await
-                    .map_err(|_| ErrorKind::Connect)
-            }
-            None => TcpStream::connect(address)
-                .await
-                .map_err(|_| ErrorKind::Connect),
-        }
+        self.dns
+            .connect(address, self.source_address)
+            .await
+            .map_err(|_| ErrorKind::Connect)
     }
 
     /// Registration/preflight check. A later send re-resolves and revalidates.

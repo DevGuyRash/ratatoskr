@@ -9,7 +9,7 @@
 //! semantics or expand arbitrary procedural macros. See architecture §4.2.
 
 use crate::sans_io::test_only;
-use quote::ToTokens;
+use quote::{ToTokens, quote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use syn::punctuated::Punctuated;
@@ -53,6 +53,7 @@ struct Part {
 
 #[derive(Debug)]
 struct Field {
+    ty: String,
     form: String,
     /// It is read when it is absent.
     defaulted: bool,
@@ -158,7 +159,13 @@ impl Layouts {
             }
         }
         for ((file, at), old) in &released.frozen {
-            if self.frozen.get(&(file.clone(), at.clone())) != Some(old) {
+            if !self
+                .frozen
+                .get(&(file.clone(), at.clone()))
+                .is_some_and(|new| {
+                    new == old || self.extends_reader(released, file, at, old, new).is_some()
+                })
+            {
                 changes.push(Change {
                     at: at.clone(),
                     file: file.clone(),
@@ -183,6 +190,170 @@ impl Layouts {
         }
         changes
     }
+
+    /// Compare the reader on the released inputs. Only the final expression
+    /// may grow, and only by consuming the same new fields as the writer.
+    fn extends_reader(
+        &self,
+        released: &Self,
+        file: &str,
+        at: &str,
+        old: &[String],
+        new: &[String],
+    ) -> Option<()> {
+        let owner = at.strip_suffix("::Deserialize::deserialize")?;
+        let (before, prefix) = old.split_last()?;
+        let (after, now) = new.split_last()?;
+        let binding = prefix.last()?.split_whitespace().collect::<String>();
+        if prefix != now
+            || !binding.starts_with("letfields:Fields=")
+            || !binding.ends_with("compat::fields(deserializer)?;")
+        {
+            return None;
+        }
+        let helper = format!("{owner}::deserialize::Fields");
+        let written = self.named_fields(file, owner)?;
+        let previous = released.named_fields(file, owner)?;
+        let read = self.named_fields(file, &helper)?;
+        let original = released.named_fields(file, &helper)?;
+        let mut added = BTreeMap::new();
+        for (name, field) in written {
+            if previous.contains_key(name) {
+                continue;
+            }
+            let input = read.get(name)?;
+            if original.contains_key(name) || !field.omits_default || !input.defaulted {
+                return None;
+            }
+            let ty = input.form.strip_suffix(" default")?;
+            let projection = if field.form.contains("with=serde_bytes") {
+                match (field.ty.as_str(), ty) {
+                    ("Option<Vec<u8>>", "Newer<Option<ByteBuf>>") => Projection::Bytes,
+                    ("Vec<u8>", "Newer<ByteBuf>") => Projection::Buffer,
+                    _ => return None,
+                }
+            } else if ty == field.ty {
+                Projection::Plain
+            } else if ty == format!("Newer<{}>", field.ty) {
+                Projection::Newer
+            } else {
+                return None;
+            };
+            added.insert(name.as_str(), projection);
+        }
+        if added.is_empty() || read.len() != original.len() + added.len() {
+            return None;
+        }
+        let current = project(syn::parse_str(after).ok()?, &mut added);
+        let prior = project(syn::parse_str(before).ok()?, &mut BTreeMap::new());
+        (added.is_empty()
+            && current.to_token_stream().to_string() == prior.to_token_stream().to_string())
+        .then_some(())
+    }
+
+    fn named_fields(&self, file: &str, at: &str) -> Option<&BTreeMap<String, Field>> {
+        let (package, name) = at.split_once("::")?;
+        let mut found = self.types.iter().filter(|item| {
+            item.package == package && item.file.replace('\\', "/") == file && item.name == name
+        });
+        let layout = found.next()?;
+        if found.next().is_some() || layout.is_enum {
+            return None;
+        }
+        Some(&layout.parts.get("")?.fields)
+    }
+}
+
+#[derive(PartialEq)]
+enum Projection {
+    Plain,
+    Newer,
+    Bytes,
+    Buffer,
+}
+
+/// Strip only direct copies (including the byte-buffer conversion) or
+/// optional setters with an identity None arm. Keep the entire old chain.
+fn project(expr: Expr, added: &mut BTreeMap<&str, Projection>) -> Expr {
+    match expr {
+        Expr::Call(mut ok)
+            if ok.args.len() == 1 && ok.func.to_token_stream().to_string() == "Ok" =>
+        {
+            if let Some(Expr::Struct(record)) = ok.args.first_mut() {
+                record.fields = std::mem::take(&mut record.fields)
+                    .into_iter()
+                    .filter(|entry| {
+                        let syn::Member::Named(name) = &entry.member else {
+                            return true;
+                        };
+                        let key = name.to_string();
+                        let value = match added.get(key.as_str()) {
+                            Some(Projection::Plain) => quote!(fields.#name),
+                            Some(Projection::Newer) => quote!(fields.#name.0),
+                            Some(Projection::Bytes) => {
+                                quote!(fields.#name.0.map(serde_bytes::ByteBuf::into_vec))
+                            }
+                            Some(Projection::Buffer) => quote!(fields.#name.0.into_vec()),
+                            None => return true,
+                        };
+                        if entry.to_token_stream().to_string() != quote!(#name: #value).to_string()
+                        {
+                            return true;
+                        }
+                        added.remove(key.as_str());
+                        false
+                    })
+                    .collect();
+            }
+            Expr::Call(ok)
+        }
+        Expr::MethodCall(mut call) => {
+            let remove = call.method == "and_then"
+                && call.attrs.is_empty()
+                && call.turbofish.is_none()
+                && call.args.len() == 1
+                && optional_setter(&call.args[0], added);
+            let receiver = project(*call.receiver, added);
+            if remove {
+                return receiver;
+            }
+            call.receiver = Box::new(receiver);
+            Expr::MethodCall(call)
+        }
+        other => other,
+    }
+}
+
+fn optional_setter(expr: &Expr, added: &mut BTreeMap<&str, Projection>) -> bool {
+    let Expr::Closure(closure) = expr else {
+        return false;
+    };
+    let Expr::Match(branch) = closure.body.as_ref() else {
+        return false;
+    };
+    let Some(syn::Pat::Ident(binding)) = closure.inputs.first() else {
+        return false;
+    };
+    let Some(syn::Pat::TupleStruct(some)) = branch.arms.first().map(|arm| &arm.pat) else {
+        return false;
+    };
+    let Some(syn::Pat::Ident(value)) = some.elems.first() else {
+        return false;
+    };
+    let (object, value) = (&binding.ident, &value.ident);
+    let key = added.iter().find_map(|(&key, projection)| {
+        if *projection != Projection::Newer {
+            return None;
+        }
+        let name = syn::parse_str::<syn::Ident>(key).ok()?;
+        let setter = quote::format_ident!("with_{}", name);
+        let expected = quote!(|#object| match fields.#name.0 {
+            Some(#value) => #object.#setter(#value),
+            None => Ok(#object),
+        });
+        (expr.to_token_stream().to_string() == expected.to_string()).then_some(key)
+    });
+    key.is_some_and(|name| added.remove(name).is_some())
 }
 
 impl Layout {
@@ -539,6 +710,7 @@ impl Part {
                             omits_default: serde.omits_default(&form)
                                 && (!defaulted || serde.defaulted),
                             form: join(&form, &serde.form),
+                            ty: form,
                         },
                     );
                 }
@@ -568,11 +740,16 @@ struct Serde {
     custom_default: bool,
     skipped: bool,
     by_function: bool,
+    bytes: bool,
+    changes_mapping: bool,
 }
 
 impl Serde {
     fn omits_default(&self, ty: &str) -> bool {
-        if self.custom_default || self.by_function || self.form.contains("flatten") {
+        // serde_bytes changes only the payload. Serde still tests the
+        // original field before writing it, and needs an explicit read default.
+        let bytes = self.bytes && matches!(ty, "Vec<u8>" | "Option<Vec<u8>>");
+        if self.custom_default || (self.by_function && !bytes) || self.changes_mapping {
             return false;
         }
         match self.predicate.as_deref() {
@@ -620,6 +797,13 @@ impl Serde {
                     if let ("skip_serializing_if", Meta::NameValue(pair)) = (name.as_str(), &meta) {
                         serde.predicate = Some(constant(&pair.value));
                     }
+                    if let ("with", Meta::NameValue(pair)) = (name.as_str(), &meta) {
+                        serde.bytes = constant(&pair.value) == "serde_bytes";
+                    }
+                    serde.changes_mapping |= matches!(
+                        name.as_str(),
+                        "flatten" | "skip_deserializing" | "alias" | "rename"
+                    );
                     serde.by_function |= matches!(name.as_str(), "with" | "deserialize_with");
                     let value = match &meta {
                         Meta::Path(_) => String::new(),

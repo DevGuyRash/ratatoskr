@@ -6,6 +6,7 @@ use crate::endpoint::Ctx;
 use crate::permission;
 use crate::space::{self, PendingAdmission};
 use crate::{BrokerClient, Endpoint, JoinHandoff, Result};
+use rtk_env::log::{Step, note};
 use rtk_links::tickets::TicketAnswer;
 use rtk_types::{
     DeviceId, HasOutcome, LinkId, Outcome, PrincipalId, RequestId, SpaceId, Timestamp,
@@ -446,7 +447,18 @@ fn follow_ending(ctx: &mut Ctx<'_>, request: RequestId) -> Result<()> {
     }
     if !flow.told {
         // Best said, and nothing rests on it: this device may not be able to say anything there.
-        crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?.ok();
+        if let Err(outcome) =
+            crate::receive::verdict(announce(ctx, flow.progress.space, request, false))?
+        {
+            note!(
+                Debug,
+                Step::Admission,
+                "nobody is told that a request to join ended",
+                space = flow.progress.space,
+                request,
+                outcome
+            );
+        }
         flow.told = true;
         store(ctx, &flow)?;
     }
@@ -1001,10 +1013,20 @@ impl Endpoint {
         self.release_cancelled(client).await?;
         // A redemption of this device's own join links starts an exchange like any other.
         if let Err(error) = client.collect_redemptions().await {
-            tracing::debug!(outcome = %error.outcome(), "join link redemptions deferred");
+            note!(
+                Debug,
+                Step::Admission,
+                "join link redemptions deferred",
+                outcome = error.outcome()
+            );
         }
         if let Err(error) = self.remove_guests().await {
-            tracing::debug!(outcome = %error.outcome(), "guest removal deferred");
+            note!(
+                Debug,
+                Step::Admission,
+                "guest removal deferred",
+                outcome = error.outcome()
+            );
         }
         self.admit_by_rule().await?;
         let flows = self
@@ -1088,7 +1110,13 @@ impl Endpoint {
                 let outcome = error.outcome();
                 let over = sends && outcome == Outcome::CasConflict;
                 if matches!(began.phase, Phase::Refuse(_)) || waits_for_retry(&error) && !over {
-                    tracing::debug!(%request, %outcome, "join waits for retry");
+                    note!(
+                        Debug,
+                        Step::Admission,
+                        "join waits for retry",
+                        request,
+                        outcome
+                    );
                 } else {
                     let ended = self.run_changed(move |ctx| {
                         if untouched(ctx, &began)? {
@@ -1146,19 +1174,39 @@ impl Endpoint {
             }
         }
         if let Err(error) = self.publish_refusals(client).await {
-            tracing::debug!(outcome = %error.outcome(), "signed refusal deferred");
+            note!(
+                Debug,
+                Step::Admission,
+                "signed refusal deferred",
+                outcome = error.outcome()
+            );
         }
         if let Err(error) = self.remove_refused(client).await {
-            tracing::debug!(outcome = %error.outcome(), "removal after signed refusal deferred");
+            note!(
+                Debug,
+                Step::Admission,
+                "removal after signed refusal deferred",
+                outcome = error.outcome()
+            );
         }
         // Nothing above waits for these.
         if let Some(kt) = kt
             && let Err(error) = self.refresh_own_lookup(kt).await
         {
-            tracing::debug!(outcome = %error.outcome(), "own lookup not refreshed");
+            note!(
+                Debug,
+                Step::Admission,
+                "own lookup not refreshed",
+                outcome = error.outcome()
+            );
         }
         if let Err(error) = self.discard_introductions(client).await {
-            tracing::debug!(outcome = %error.outcome(), "stored introductions not discarded");
+            note!(
+                Debug,
+                Step::Admission,
+                "stored introductions not discarded",
+                outcome = error.outcome()
+            );
         }
         Ok(())
     }
@@ -1734,7 +1782,7 @@ impl JoinDriver {
                                     None => Ok(()),
                                 }
                             } => if let Err(error) = result {
-                                tracing::warn!(outcome = %error.outcome(), "join progress could not be stored");
+                                note!(Warn, Step::Admission, "join progress could not be stored", outcome = error.outcome());
                             }
                         }
                     }

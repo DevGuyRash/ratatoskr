@@ -3159,10 +3159,6 @@ async fn a_lost_device_that_cannot_be_revoked_keeps_no_other_in() {
 /// The other member of a shared space reads the change of the set and the declaration from the
 /// principal's identity journal, and grants a high-authority right to it on their strength.
 async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_journal() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_test_writer()
-        .try_init();
     let f = Fixture::new().await;
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let member = f.members[1].principal();

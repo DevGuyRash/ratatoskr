@@ -760,6 +760,30 @@ fn freshness_pins_the_log_enforces_bounds_and_expires_with_actual_signatures() {
         .unwrap(),
         KtFreshness::Contradicted { .. }
     ));
+    // A witness that shows a second history is heard, whatever line somebody spoiled beside it.
+    let mut spoiled = note
+        .signatures()
+        .iter()
+        .find(|line| line.name != log_key().public_key().name())
+        .unwrap()
+        .clone();
+    spoiled.payload[20] ^= 1;
+    let conflict = conflict.with_signature(spoiled).unwrap();
+    assert!(matches!(
+        rtk_kt::evaluate_observed_freshness(
+            &note,
+            None,
+            &[],
+            &witness_policy(),
+            Some(&[("first".into(), conflict, Vec::new())]),
+            now(),
+            DurationMs::from_hours(1),
+            "release.test/log",
+            &log_key().public_key()
+        )
+        .unwrap(),
+        KtFreshness::Contradicted { .. }
+    ));
 }
 
 #[test]

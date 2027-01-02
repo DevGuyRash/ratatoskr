@@ -1346,10 +1346,7 @@ async fn attach_mode(
             .reply
         {
             Reply::Completed { result } => Some(result),
-            reply => {
-                tracing::debug!(?reply, "not attached yet");
-                None
-            }
+            _ => None,
         }
     })
     .await

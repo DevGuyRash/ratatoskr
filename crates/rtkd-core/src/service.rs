@@ -34,6 +34,8 @@ mod elsewhere;
 pub use elsewhere::remote_custodian;
 #[cfg(target_os = "macos")]
 mod app_sandbox;
+#[cfg(any(target_os = "freebsd", all(test, unix)))]
+pub(crate) mod enclosure;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
 mod launchd;
@@ -44,6 +46,8 @@ mod plain;
 mod rcd;
 #[cfg(target_os = "freebsd")]
 use freebsd as manager;
+#[cfg(target_os = "freebsd")]
+pub use freebsd::require_enclosed;
 #[cfg(target_os = "macos")]
 use macos as manager;
 #[cfg(target_os = "linux")]
@@ -54,19 +58,54 @@ mod systemd;
 #[cfg(target_os = "linux")]
 pub mod container;
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 mod install;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 mod installation;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 pub use install::{SystemInstaller, remove_services, uninstall};
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-use installation::configuration;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
+pub(crate) use installation::configuration;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 pub(crate) use installation::credential_file;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 use installation::record_file;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
 mod windows;
@@ -174,7 +213,12 @@ pub struct GatewayRelease {
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
 pub const PREFIX: &str = "/opt/ratatoskr";
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 fn gateway_program() -> PathBuf {
     Path::new(PREFIX).join("rtk-gateway")
 }
@@ -216,7 +260,12 @@ pub fn launcher_socket() -> PathBuf {
         .join("launcher.sock")
 }
 /// The saved image of the machines it starts, with the agents' programs in it.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "freebsd"
+))]
 pub(crate) fn agent_image() -> PathBuf {
     Path::new(PREFIX).join("agent-image.tar")
 }
@@ -311,12 +360,22 @@ impl Service {
     pub fn program(self) -> PathBuf {
         self.directory().join("rtkd")
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "freebsd"
+    ))]
     fn conformance(self) -> PathBuf {
         self.directory().join("conformance.rce")
     }
     /// T-CELL's init, beside the program that starts it (§7.11).
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "freebsd"
+    ))]
     #[cfg_attr(not(feature = "cell-hypervisor"), allow(dead_code))]
     pub(crate) fn cell_init(self) -> PathBuf {
         self.directory().join(crate::ops::daemon::CELL_INIT)
@@ -361,7 +420,12 @@ impl Service {
             .chain(BridgePlatform::ALL.map(Self::Bridge))
     }
     /// The service whose private state `directory` is.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "freebsd"
+    ))]
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
         Self::all()
             .find(|service| directory == service.state() || directory == service.custodian_state())
@@ -397,6 +461,11 @@ impl Service {
     /// Only a dedicated workspace below directories the administrator controls.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(crate) fn check_agent_workspace(self, directory: &Path) -> Result<()> {
+        self.check_workspace_of(directory, rtk_ipc::current_user_id())
+    }
+    /// The same, asked by root about the service's `account`.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn check_workspace_of(self, directory: &Path, account: u32) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         crate::config::check_agent_directory(directory)?;
         installation::check_path(
@@ -406,7 +475,7 @@ impl Service {
         )?;
         let metadata = std::fs::symlink_metadata(directory)?;
         if !metadata.is_dir()
-            || metadata.uid() != rtk_ipc::current_user_id()
+            || metadata.uid() != account
             || metadata.mode() & 0o077 != 0
             || [
                 self.state(),
@@ -580,7 +649,12 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
 
 /// Where root keeps the admission of `service`'s confirming device. In containers `/etc` is the
 /// image's, so it is on the volume that every service's container has ([`container::ADMINISTERED`]).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn import_device_file(service: Service) -> PathBuf {
     let place = service.configured("import-device", "rce");
     #[cfg(target_os = "linux")]
@@ -594,18 +668,32 @@ fn import_device_file(service: Service) -> PathBuf {
 
 /// Public admission for this service alone. The device is ordinarily admitted
 /// after both processes start, so read the administrator's file on every decision.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn import_device(
     service: Service,
 ) -> Result<Option<rtk_custodian::ingest::ImportDevice>> {
-    record_file(&import_device_file(service))?
+    #[cfg(target_os = "freebsd")]
+    let admitted = configuration(service, "import-device")?;
+    #[cfg(not(target_os = "freebsd"))]
+    let admitted = record_file(&import_device_file(service))?;
+    admitted
         .map(|bytes| {
             rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("installed import device"))
         })
         .transpose()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn set_import_device(
     service: Service,
     device: Option<&rtk_custodian::ingest::ImportDevice>,

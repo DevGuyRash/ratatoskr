@@ -222,20 +222,34 @@ pub(crate) fn decode<T: Serialize + DeserializeOwned>(bytes: &[u8]) -> Result<T>
     Ok(from_store(bytes)?)
 }
 
-static DECODED: OnceLock<fn(&'static str)> = OnceLock::new();
+/// Work that a test bounds (§15.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Work {
+    /// A record of this type was read from a store.
+    Decoded(&'static str),
+    /// A member's egress declaration was verified.
+    Verified,
+    /// The inputs of a space's label were put together anew.
+    Assessed,
+}
 
-/// For a test that bounds work (§15.3): `decoded` hears the type of each record read from a store
-/// of this process. Nothing of it is logged.
-pub fn watch_decodes(decoded: fn(&'static str)) {
-    let _ = DECODED.set(decoded);
+static WATCH: OnceLock<fn(Work)> = OnceLock::new();
+
+/// For a test that bounds work: `watch` hears of all of it in this process. Nothing of it is logged.
+pub fn watch_work(watch: fn(Work)) {
+    let _ = WATCH.set(watch);
+}
+
+pub(crate) fn worked(work: Work) {
+    if let Some(watch) = WATCH.get() {
+        watch(work);
+    }
 }
 
 fn from_store<T: Serialize + DeserializeOwned>(
     bytes: &[u8],
 ) -> std::result::Result<T, rtk_codec::Error> {
-    if let Some(decoded) = DECODED.get() {
-        decoded(std::any::type_name::<T>());
-    }
+    worked(Work::Decoded(std::any::type_name::<T>()));
     rtk_codec::from_slice_with_limits(bytes, STORED)
 }
 

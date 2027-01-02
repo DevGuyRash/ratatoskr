@@ -28,6 +28,7 @@ use rtk_bridges::{
     transport::{CustodianPlatform, Gate},
 };
 use rtk_broker::wire::{IngestHook, IngestHookAction, IngestHookStatus};
+use rtk_env::log::{Step, note};
 use rtk_types::{
     DeviceId, HasOutcome, Outcome, PrincipalId, RegistrationId, SecretHandleId, SpaceId, Timestamp,
     defaults,
@@ -220,7 +221,11 @@ impl<G: Gate + 'static> Listener<G> {
             .as_ref()
             .is_some_and(|running| running.task.is_finished())
         {
-            tracing::warn!("webhook ingest listener stopped; starting it again");
+            note!(
+                Warn,
+                Step::Listener,
+                "webhook ingest listener stopped; starting it again"
+            );
             self.running = None;
         }
         let result = match &mut self.running {
@@ -240,7 +245,13 @@ impl<G: Gate + 'static> Listener<G> {
             },
         };
         if let Err(error) = result {
-            tracing::warn!(outcome = %error.outcome(), %error, "webhook ingest listener");
+            note!(
+                Warn,
+                Step::Listener,
+                "the webhook ingest listener cannot take deliveries",
+                outcome = error.outcome(),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
         self.tell_rejections(false).await;
     }
@@ -252,7 +263,12 @@ impl<G: Gate + 'static> Listener<G> {
         };
         for uses in agents {
             if let Err(error) = uses.tell_rejections(all).await {
-                tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+                note!(
+                    Debug,
+                    Step::Delivery,
+                    "rejected signatures not yet on record",
+                    outcome = error.outcome()
+                );
             }
         }
     }
@@ -372,7 +388,13 @@ async fn receive<G: Gate + 'static>(
             if outcome == Outcome::SignatureInvalid {
                 serving.callers.found(caller, false);
             }
-            tracing::info!(registration = %id, %outcome, "webhook ingest not accepted");
+            note!(
+                Refused,
+                Step::Delivery,
+                "webhook ingest not accepted",
+                registration = id,
+                outcome
+            );
             match outcome {
                 Outcome::NotFound => StatusCode::NOT_FOUND,
                 Outcome::SignatureInvalid => StatusCode::UNAUTHORIZED,
@@ -673,7 +695,13 @@ pub(super) async fn seal(
                 | Outcome::Malformed
                 | Outcome::TargetMismatch),
             ) => {
-                tracing::warn!(registration = %ingest.id, %outcome, "webhook ingest event dropped");
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "webhook ingest event dropped",
+                    registration = ingest.id,
+                    outcome
+                );
                 if let Some(Hook::Ingest(mut held)) = load(&context.state_dir, ingest.id)? {
                     held.dropped
                         .push((event_id, outcome, runtime.endpoint().now()));

@@ -244,7 +244,6 @@ async fn removed(
 }
 
 async fn journey(backend: Backend, partner_first: bool) {
-    logged();
     let mut gate = Gate::new();
     let world = World::peered_through(backend, Some(&mut gate)).await;
     let remote_reads = Reads::default();
