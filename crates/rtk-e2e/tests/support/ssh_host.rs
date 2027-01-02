@@ -20,11 +20,10 @@ impl SshHost {
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut host);
         let host = PrivateKey::from(Ed25519Keypair::from_seed(&host));
         let pin = rtk_crypto::sha256(&host.public_key().to_bytes().unwrap());
-        let config = Arc::new(Config {
-            keys: vec![host],
-            auth_rejection_time: std::time::Duration::ZERO,
-            ..Default::default()
-        });
+        let mut config = Config::default();
+        config.keys = vec![host];
+        config.auth_rejection_time = std::time::Duration::ZERO;
+        let config = Arc::new(config);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let ran = Arc::new(Mutex::new(Vec::new()));

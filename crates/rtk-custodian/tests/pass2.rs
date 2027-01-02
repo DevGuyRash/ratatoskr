@@ -6029,11 +6029,10 @@ async fn ssh_proxy_authenticates_to_a_pinned_host_without_an_agent_socket() {
     let client = key(value).public_key().clone();
     let host = key(random32());
     let pin = rtk_crypto::sha256(&host.public_key().to_bytes().unwrap());
-    let config = Arc::new(russh::server::Config {
-        keys: vec![host],
-        auth_rejection_time: std::time::Duration::ZERO,
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.keys = vec![host];
+    config.auth_rejection_time = std::time::Duration::ZERO;
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ssh://localhost:{}", listener.local_addr().unwrap().port());
     let commands = Arc::new(Mutex::new(Vec::new()));
@@ -6341,11 +6340,10 @@ async fn a_tier_l_ssh_use_checks_stderr_and_the_output_of_a_failed_command() {
     let clients = seeds.map(|seed| key(seed).public_key().clone());
     let host = key(random32());
     let pin = rtk_crypto::sha256(&host.public_key().to_bytes().unwrap());
-    let config = Arc::new(russh::server::Config {
-        keys: vec![host],
-        auth_rejection_time: std::time::Duration::ZERO,
-        ..Default::default()
-    });
+    let mut config = russh::server::Config::default();
+    config.keys = vec![host];
+    config.auth_rejection_time = std::time::Duration::ZERO;
+    let config = Arc::new(config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("ssh://localhost:{}", listener.local_addr().unwrap().port());
     let echo = Arc::new(AtomicBool::new(false));
