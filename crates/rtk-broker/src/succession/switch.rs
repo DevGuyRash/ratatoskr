@@ -653,7 +653,7 @@ fn from_home<'a, P, J>(
             .follow_home(
                 &news,
                 &origin,
-                &shared.log_pins,
+                &shared.home_log,
                 now,
                 shared.bounds.kt_max_staleness(),
             )

@@ -99,11 +99,20 @@ fn released_journal_retries_without_rewriting_entries() {
         CREATE TABLE journal_entries(scope BLOB,position INTEGER,generation INTEGER,prev_hash BLOB,dedup_key BLOB,body BLOB,hash BLOB,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));
         INSERT INTO journal_entries VALUES(x'01',1,1,zeroblob(32),zeroblob(32),x'0102',zeroblob(32));
         CREATE TRIGGER interrupt BEFORE UPDATE ON rtk_journal_layout BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    // A query sees what another connection changed. `table_exists` asks the schema this one kept.
+    let beside = || -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='journal_beside')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
     assert!(SqliteJournalStore::open(&path).is_err());
-    assert!(!db.table_exists(None, "journal_beside").unwrap());
+    assert!(!beside());
     db.execute_batch("DROP TRIGGER interrupt").unwrap();
     drop(SqliteJournalStore::open(&path).unwrap());
-    assert!(db.table_exists(None, "journal_beside").unwrap());
+    assert!(beside());
     assert_eq!(
         db.query_row("SELECT version FROM rtk_journal_layout", [], |r| r
             .get::<_, i32>(0))

@@ -543,6 +543,50 @@ fn parse_note_signatures(block: &str) -> Result<Vec<NoteSignature>, KtError> {
 struct MapCheckpoint {
     recorded_at: Timestamp,
     root: [u8; 32],
+    /// The digest of the change that gave the log's server new keys (§7.6). The index stays as it
+    /// was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_change: Option<[u8; 32]>,
+}
+
+/// Where a change of the server's keys stands in its own log. A witness signs a head without
+/// saying which log key it was shown under, so only this proves that the witnesses saw the change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoggedKeyChange {
+    pub index: u64,
+    #[serde(with = "serde_bytes")]
+    pub leaf: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub path: Vec<u8>,
+}
+
+impl LoggedKeyChange {
+    /// Check that the log with `head` holds the change with the digest `change` here.
+    pub fn verify(&self, head: &LogHead, change: &[u8; 32]) -> Result<(), KtError> {
+        verify_inclusion(head, self.index, &self.leaf, &self.path)?;
+        let leaf: MapCheckpoint = from_slice(&self.leaf)?;
+        if leaf.key_change.as_ref() != Some(change) {
+            return Err(KtError::SignatureInvalid);
+        }
+        Ok(())
+    }
+}
+
+/// What the log stores for each leaf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Stored {
+    Listing(Box<LogLeaf>),
+    KeyChange(MapCheckpoint),
+}
+
+impl Stored {
+    fn checkpoint(&self) -> &MapCheckpoint {
+        match self {
+            Self::Listing(record) => &record.checkpoint,
+            Self::KeyChange(checkpoint) => checkpoint,
+        }
+    }
 }
 
 /// Private persisted update, used to rebuild and validate the committed state at startup.
@@ -592,11 +636,18 @@ pub enum LookupResult {
 /// One update as it was made. The log is a function of its updates in order and its VRF key:
 /// appending the same ones again yields the same leaves and the same heads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LogUpdate {
-    pub identifier: LookupIdentifier,
-    pub entry: KtEntry,
-    pub recorded_at: Timestamp,
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum LogUpdate {
+    Listing {
+        identifier: LookupIdentifier,
+        entry: Box<KtEntry>,
+        recorded_at: Timestamp,
+    },
+    /// The log's server replaced its keys. `change` is the digest of the signed change.
+    KeyChange {
+        change: [u8; 32],
+        recorded_at: Timestamp,
+    },
 }
 
 /// A persisted append-only log of sparse-map state roots.
@@ -610,6 +661,8 @@ pub struct TransparencyLog<S: LogStore> {
     map_nodes: BTreeMap<(u16, [u8; 32]), [u8; 32]>,
     empty_hashes: [[u8; 32]; 257],
     checkpoint: Option<Vec<u8>>,
+    /// The index and the leaf of each change of the server's keys, by its digest.
+    key_changes: BTreeMap<[u8; 32], (u64, Vec<u8>)>,
 }
 
 /// One view per device and key, in first publication order (§4.5).
@@ -671,12 +724,30 @@ impl<S: LogStore> TransparencyLog<S> {
             map_nodes: BTreeMap::new(),
             empty_hashes,
             checkpoint: None,
+            key_changes: BTreeMap::new(),
         };
         log.storage.visit_leaves(&log.origin, &mut |bytes| {
             if bytes.len() > 1_048_576 {
                 return Err(KtError::Malformed("log leaf too large"));
             }
-            let record: LogLeaf = from_slice(bytes)?;
+            let record = match from_slice(bytes)? {
+                Stored::Listing(record) => *record,
+                Stored::KeyChange(checkpoint) => {
+                    let change = checkpoint
+                        .key_change
+                        .filter(|_| {
+                            checkpoint.root == Self::map_root(&log.map_nodes, &log.empty_hashes)
+                        })
+                        .ok_or(KtError::SignatureInvalid)?;
+                    let leaf = to_vec(&checkpoint)?;
+                    log.key_changes
+                        .entry(change)
+                        .or_insert((log.tree.len(), leaf.clone()));
+                    log.tree.push(leaf.clone());
+                    log.checkpoint = Some(leaf);
+                    return Ok(());
+                }
+            };
             check_identifier(&record.identifier, &record.entry)?;
             let output = log.vrf.prove(&record.identifier.alpha()?)?.output;
             if record.vrf_output != output {
@@ -689,7 +760,7 @@ impl<S: LogStore> TransparencyLog<S> {
                 value_hash(&record.entry, &record.salt)?,
                 &Self::map_path(&log.map_nodes, &log.empty_hashes, key),
             );
-            if path[256] != checkpoint.root {
+            if path[256] != checkpoint.root || checkpoint.key_change.is_some() {
                 return Err(KtError::SignatureInvalid);
             }
             Self::cache_map_path(&mut log.map_nodes, key, path);
@@ -746,6 +817,10 @@ impl<S: LogStore> TransparencyLog<S> {
         self.devices
             .get(&principal)
             .map_or(&[], |listed| &listed.devices)
+    }
+
+    fn map_root(nodes: &BTreeMap<(u16, [u8; 32]), [u8; 32]>, empty: &[[u8; 32]; 257]) -> [u8; 32] {
+        nodes.get(&(0, [0; 32])).copied().unwrap_or(empty[256])
     }
 
     // Present and absent queries read the same 256 sibling positions. Only non-empty nodes
@@ -823,24 +898,76 @@ impl<S: LogStore> TransparencyLog<S> {
         let mut position = 0u64;
         self.storage.visit_leaves(&self.origin, &mut |bytes| {
             position += 1;
-            let record: LogLeaf = from_slice(bytes)?;
-            let leaf = to_vec(&record.checkpoint)?;
+            let stored: Stored = from_slice(bytes)?;
+            let checkpoint = stored.checkpoint();
+            let (leaf, recorded_at) = (to_vec(checkpoint)?, checkpoint.recorded_at);
             if position >= from {
                 let mut root = [0; 32];
                 root.copy_from_slice(tree.root().as_bytes());
-                updates.push((
-                    root,
-                    LogUpdate {
+                let update = match stored {
+                    Stored::Listing(record) => LogUpdate::Listing {
                         identifier: record.identifier,
-                        entry: record.entry,
-                        recorded_at: record.checkpoint.recorded_at,
+                        entry: Box::new(record.entry),
+                        recorded_at,
                     },
-                ));
+                    Stored::KeyChange(checkpoint) => LogUpdate::KeyChange {
+                        change: checkpoint.key_change.ok_or(KtError::SignatureInvalid)?,
+                        recorded_at,
+                    },
+                };
+                updates.push((root, update));
             }
             tree.push(leaf);
             Ok(())
         })?;
         Ok(updates)
+    }
+
+    fn next_position(&self) -> Result<u64, KtError> {
+        self.tree
+            .len()
+            .checked_add(1)
+            .filter(|p| *p <= MAX_CHECKPOINT_SIZE)
+            .ok_or(KtError::Storage)
+    }
+
+    /// Commit that the log's server replaced its keys by the change with this digest (§7.6).
+    pub fn append_key_change(
+        &mut self,
+        change: [u8; 32],
+        recorded_at: Timestamp,
+    ) -> Result<LogHead, KtError> {
+        let position = self.next_position()?;
+        let checkpoint = MapCheckpoint {
+            recorded_at,
+            root: Self::map_root(&self.map_nodes, &self.empty_hashes),
+            key_change: Some(change),
+        };
+        let leaf = to_vec(&checkpoint)?;
+        self.storage.append_leaf(
+            &self.origin,
+            position,
+            &to_vec(&Stored::KeyChange(checkpoint))?,
+        )?;
+        self.key_changes
+            .entry(change)
+            .or_insert((position - 1, leaf.clone()));
+        self.tree.push(leaf.clone());
+        self.checkpoint = Some(leaf);
+        Ok(self.head())
+    }
+
+    /// Where the change with this digest stands under [`Self::head`], if the log holds it.
+    pub fn logged_key_change(&self, change: &[u8; 32]) -> Result<Option<LoggedKeyChange>, KtError> {
+        let Some((index, leaf)) = self.key_changes.get(change) else {
+            return Ok(None);
+        };
+        let at = usize::try_from(*index).map_err(|_| KtError::Storage)?;
+        Ok(Some(LoggedKeyChange {
+            index: *index,
+            leaf: leaf.clone(),
+            path: self.tree.prove_inclusion(at).as_bytes().to_vec(),
+        }))
     }
 
     /// Commit an update durably before returning its checkpoint proof.
@@ -852,12 +979,7 @@ impl<S: LogStore> TransparencyLog<S> {
     ) -> Result<LogAppend, KtError> {
         check_identifier(&identifier, &entry)?;
         let vrf_proof = self.vrf.prove(&identifier.alpha()?)?;
-        let position = self
-            .head()
-            .size
-            .checked_add(1)
-            .filter(|p| *p <= MAX_CHECKPOINT_SIZE)
-            .ok_or(KtError::Storage)?;
+        let position = self.next_position()?;
         // Separate secret PRF input supplies a per-update hiding commitment; lookup inputs begin
         // with 0x01 or 0x02, so cannot collide with this domain.
         let salt = sha256(
@@ -881,6 +1003,7 @@ impl<S: LogStore> TransparencyLog<S> {
             checkpoint: MapCheckpoint {
                 recorded_at,
                 root: [0; 32],
+                key_change: None,
             },
         };
         let path = Self::updated_map_path(
@@ -889,12 +1012,16 @@ impl<S: LogStore> TransparencyLog<S> {
             &Self::map_path(&self.map_nodes, &self.empty_hashes, key),
         );
         record.checkpoint.root = path[256];
-        let bytes = to_vec(&record)?;
         let leaf = to_vec(&record.checkpoint)?;
-        self.storage.append_leaf(&self.origin, position, &bytes)?;
+        let stored = Stored::Listing(Box::new(record));
+        self.storage
+            .append_leaf(&self.origin, position, &to_vec(&stored)?)?;
+        let Stored::Listing(record) = stored else {
+            return Err(KtError::Storage);
+        };
         Self::cache_map_path(&mut self.map_nodes, key, path);
         Self::remember(&mut self.devices, &record);
-        self.latest.insert(key, record);
+        self.latest.insert(key, *record);
         self.tree.push(leaf.clone());
         self.checkpoint = Some(leaf.clone());
         let index = position - 1;

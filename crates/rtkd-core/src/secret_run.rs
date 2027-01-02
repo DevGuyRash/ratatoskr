@@ -405,11 +405,8 @@ pub(crate) mod implementation {
                 &self.key,
             )
             .map_err(domain)?;
-            let attempt = self
-                .endpoint
-                .attempt_proof(&passport.statement)
-                .await
-                .map_err(domain)?;
+            let runtime = self.context.endpoint()?;
+            let attempt = crate::bound_use::attempt_proof(&runtime, &passport.statement).await?;
             let token = self.record.credential(
                 &self.policy_keys,
                 self.principal,

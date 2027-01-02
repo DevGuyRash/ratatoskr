@@ -1450,6 +1450,27 @@ pub struct CosignedLog {
     pub proofs: Vec<Vec<u8>>,
 }
 
+/// `head`, signed with `log_key` and by two of the three [`independent_witnesses`].
+pub fn cosigned(
+    head: rtk_kt::LogHead,
+    log_key: &rtk_kt::TransparencySigningKey,
+) -> rtk_kt::CheckpointNote {
+    let mut note = rtk_kt::CheckpointNote::sign(head, log_key).unwrap();
+    for n in 1..=2 {
+        let (key, _) = witness(n);
+        let cosignature = rtk_kt::Cosignature::sign(&key, &note, now())
+            .unwrap()
+            .to_note_signature(&key.public_key());
+        note = note.with_signature(cosignature).unwrap();
+    }
+    note
+}
+
+pub fn independent_witnesses() -> rtk_kt::WitnessPolicy {
+    let records = (1..=3).map(|n| witness(n).1).collect();
+    rtk_kt::WitnessPolicy::new(2, records, witness(90).1.independence).unwrap()
+}
+
 pub fn cosigned_log(
     origin: &str,
     leaves: &[Vec<u8>],
@@ -1461,32 +1482,14 @@ pub fn cosigned_log(
     }
     let mut root = [0u8; 32];
     root.copy_from_slice(tree.root().as_bytes());
-    let mut note = rtk_kt::CheckpointNote::sign(
-        rtk_kt::LogHead {
-            origin: origin.into(),
-            size: leaves.len() as u64,
-            root,
-        },
-        log_key,
-    )
-    .unwrap();
-    let witnesses: Vec<_> = (1..=3).map(witness).collect();
-    for (key, _) in &witnesses[..2] {
-        let cosignature = rtk_kt::Cosignature::sign(key, &note, now())
-            .unwrap()
-            .to_note_signature(&key.public_key());
-        note = note.with_signature(cosignature).unwrap();
-    }
-    let host = witness(90).1.independence;
-    let policy = rtk_kt::WitnessPolicy::new(
-        2,
-        witnesses.into_iter().map(|(_, record)| record).collect(),
-        host,
-    )
-    .unwrap();
+    let head = rtk_kt::LogHead {
+        origin: origin.into(),
+        size: leaves.len() as u64,
+        root,
+    };
     CosignedLog {
-        note,
-        policy,
+        note: cosigned(head, log_key),
+        policy: independent_witnesses(),
         proofs: (0..leaves.len())
             .map(|index| tree.prove_inclusion(index).as_bytes().to_vec())
             .collect(),

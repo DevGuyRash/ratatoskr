@@ -2,10 +2,13 @@
 //! once, and a thief of the old key moves nobody afterwards.
 mod common;
 
+use rtk_broker::KeyNews;
 use rtk_broker::cut::Cut;
 use rtk_broker::{BrokerKeys, KT_KEY_NAME, KeyLine, ServerKeyRotation};
 use rtk_crypto::MemoryKeyStore;
-use rtk_sdk::Endpoint;
+use rtk_kt::{CheckpointNote, NoteRole, TransparencyLog, TransparencySigningKey};
+use rtk_proto::{BrokerChallenge, ClientHello, Frame, FrameTransport, MemoryTransport, Signed};
+use rtk_sdk::{BrokerClient, ClientStatus, Connector, Endpoint};
 use rtk_store::EndpointStore;
 use rtk_types::{HasOutcome, Outcome, Timestamp};
 use std::path::Path;
@@ -128,4 +131,141 @@ async fn a_partner_changes_its_key_once() {
         .unwrap_err();
     assert_eq!(refused.outcome(), Outcome::Fenced);
     assert_eq!(endpoint.partners().await.unwrap(), Err(Outcome::Fenced));
+}
+
+/// A server that answers every hello with its challenge, and what it shows of its changes.
+struct Shows {
+    key: Arc<rtk_crypto::SigningKey>,
+    news: Vec<u8>,
+}
+
+impl Connector for Shows {
+    type Transport = MemoryTransport;
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(MemoryTransport, Option<[u8; 32]>)> {
+        let (near, mut far) = MemoryTransport::pair(4, rtk_proto::MAX_FRAME_LEN);
+        let (key, news) = (self.key.clone(), self.news.clone());
+        tokio::spawn(async move {
+            let hello: ClientHello = far.recv().await.unwrap().open().unwrap();
+            let challenge = BrokerChallenge {
+                broker: rtk_proto::BrokerId::from_key(&key.verifying_key()),
+                session: rtk_proto::SessionId::from_bytes([3; 16]),
+                hello: hello.digest().unwrap(),
+                nonce: [4; 32],
+                offer: hello.offer.clone(),
+                selection: rtk_proto::negotiate(&hello.offer, &hello.offer).unwrap(),
+                issued_at: Timestamp::from_millis(1000),
+                key_changes: news,
+            };
+            let challenge = Signed::sign(challenge, &key).unwrap();
+            let _ = far.send(Frame::wrap(1, &challenge).unwrap()).await;
+            // The endpoint made up its mind before it proves itself, or hangs up.
+            let _ = far.recv().await;
+        });
+        Ok((near, None))
+    }
+}
+
+/// §7.6. An endpoint was away while its server changed its keys twice. It follows when it connects,
+/// if the witnesses it pins signed a log that holds both changes. Whoever copied the old key and
+/// answers first shows it a change that no witness saw, and leads it nowhere.
+#[tokio::test]
+async fn an_endpoint_that_was_away_follows_only_what_the_witnesses_saw() {
+    let mut pki = common::system_pki();
+    let [own, thief] = std::array::from_fn(|_| tempfile::tempdir().unwrap());
+    let keys = |dir: &Path| BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
+    let first = keys(own.path());
+    std::fs::copy(
+        own.path().join("broker.seed"),
+        thief.path().join("broker.seed"),
+    )
+    .unwrap();
+    pki.broker = rtk_testkit::server_keys::signer(own.path());
+    pki.kt_trust.log_key = first.transparency_key();
+    pki.kt_trust.vrf = first.transparency_vrf();
+    assert!(!pki.kt_trust.witnesses.is_member_operated());
+    let origin = pki.kt_trust.origin.clone();
+    let kind = rtk_identity::PrincipalKind::Human;
+    let custody = rtk_types::KeyCustody::PrincipalHeld;
+    let member = common::Member::enroll_unpublished(&pki, 9903, kind, custody, false, None).await;
+    let endpoint = &member.endpoint;
+
+    let log_key = |dir: &Path| {
+        let seed = rtk_testkit::server_keys::log_seed(dir);
+        TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &seed).unwrap()
+    };
+    let cosigned = |head: rtk_kt::LogHead, key: &TransparencySigningKey| {
+        let mut note = CheckpointNote::sign(head, key).unwrap();
+        for witness in [1, 2].map(common::release::witness_key) {
+            let signed = rtk_kt::Cosignature::sign(&witness, &note, pki.now()).unwrap();
+            let signed = signed.to_note_signature(&witness.public_key());
+            note = note.with_signature(signed).unwrap();
+        }
+        note
+    };
+    let vrf = rtk_kt::VrfKey::from_secret(&[0x32; 32]);
+    let mut log = TransparencyLog::open(origin, vrf, rtk_kt::MemoryStore::new()).unwrap();
+    let before = cosigned(log.head(), &log_key(own.path()));
+    let steps = vec![change(own.path()), change(own.path())];
+    let mut digests = Vec::new();
+    for step in &steps {
+        let digest = step.verify().unwrap().digest().unwrap();
+        log.append_key_change(digest, pki.now()).unwrap();
+        digests.push(digest);
+    }
+    let genuine = KeyNews {
+        line: KeyLine::new(steps.clone()),
+        head: cosigned(log.head(), &log_key(own.path())),
+        logged: digests
+            .iter()
+            .map(|digest| log.logged_key_change(digest).unwrap().unwrap())
+            .collect(),
+    };
+
+    let stolen = change(thief.path());
+    let added = CheckpointNote::sign(before.head().clone(), &log_key(thief.path())).unwrap();
+    let borrowed = KeyNews {
+        line: KeyLine::new(vec![stolen]),
+        head: before
+            .with_signature(added.signatures()[0].clone())
+            .unwrap(),
+        logged: Vec::new(),
+    };
+    // The genuine changes too, while the log doesn't show both of them.
+    let early = KeyNews {
+        logged: genuine.logged[..1].to_vec(),
+        ..genuine.clone()
+    };
+    for (dir, news) in [(&thief, borrowed), (&own, early)] {
+        let client = BrokerClient::start(endpoint.clone(), shows(dir.path(), &news));
+        let mut status = client.status();
+        let ended = |status: &ClientStatus| {
+            matches!(
+                status,
+                ClientStatus::Disconnected(Some(Outcome::SignatureInvalid))
+            )
+        };
+        tokio::time::timeout(common::WAIT, status.wait_for(ended))
+            .await
+            .unwrap()
+            .unwrap();
+        client.stop().await.unwrap();
+        assert!(endpoint.server_key_line().await.unwrap().is_empty());
+    }
+
+    let client = BrokerClient::start(endpoint.clone(), shows(own.path(), &genuine));
+    let followed = async {
+        while endpoint.server_key_line().await.unwrap() != genuine.line {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(common::WAIT, followed).await.unwrap();
+    client.stop().await.unwrap();
+}
+
+fn shows(dir: &Path, news: &KeyNews) -> Shows {
+    Shows {
+        key: Arc::new(rtk_testkit::server_keys::signer(dir)),
+        news: rtk_codec::to_vec(news).unwrap(),
+    }
 }

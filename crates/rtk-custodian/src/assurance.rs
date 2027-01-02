@@ -122,10 +122,13 @@ impl Custodian {
                         }
                         UseClass::Mediated(MraClass::Mra2) => {
                             twins.push(clause.twin.is_some() && reviewed);
-                            // The gate compares every call; a quarantine ends the class.
-                            covered.push(state.twins.get(&policy.handle).is_some_and(|gate| {
-                                !gate.fallback() && gate.worst_bound().is_some()
-                            }));
+                            // The gate compares every call; a quarantine ends the class. It is the
+                            // first one's, and the second has no use of its own.
+                            if pair.is_none_or(|p| p.proof.statement.second != policy.handle) {
+                                covered.push(state.twins.get(&policy.handle).is_some_and(|gate| {
+                                    !gate.fallback() && gate.worst_bound().is_some()
+                                }));
+                            }
                         }
                         _ => {}
                     }

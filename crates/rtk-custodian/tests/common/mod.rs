@@ -585,11 +585,32 @@ impl Cell {
     /// A short-lived cell for each of up to eight calls. What an uncertified answer brings into
     /// one cell then prices nothing the next call supplies (CI-2).
     pub async fn each_use(custodian: &Custodian, now: Timestamp) -> Self {
+        Self::each_of(custodian, now, 8).await
+    }
+
+    /// The same for up to `calls` calls.
+    pub async fn each_of(custodian: &Custodian, now: Timestamp, calls: usize) -> Self {
         let mut first = Self::register(custodian, now).await;
-        for _ in 0..7 {
+        for _ in 1..calls {
             first.rest.push(Self::register(custodian, now).await);
         }
         first
+    }
+
+    /// The cell that the latest call was made from.
+    pub fn latest(&self) -> &Cell {
+        let calls = self.calls.load(std::sync::atomic::Ordering::SeqCst);
+        match calls.checked_sub(2) {
+            Some(later) if !self.rest.is_empty() => &self.rest[later],
+            _ => self,
+        }
+    }
+
+    /// The cell that `call` was made from.
+    pub fn of(&self, call: &UseCall) -> &Cell {
+        let key = call.passport.statement.cell_key;
+        let mut cells = std::iter::once(self).chain(&self.rest);
+        cells.find(|cell| cell.key.verifying_key() == key).unwrap()
     }
 
     pub async fn register(custodian: &Custodian, now: Timestamp) -> Self {
@@ -665,9 +686,24 @@ impl Cell {
             Some(later) if !self.rest.is_empty() => &self.rest[later],
             _ => self,
         };
+        cell.call_again(creator, policy, use_name, params, effect, content, now)
+    }
+
+    /// [`Self::call`] from this very cell, whatever it took in before.
+    #[allow(clippy::too_many_arguments)] // every field of the call the tests vary
+    pub fn call_again(
+        &self,
+        creator: &Creator,
+        policy: &UsePolicy,
+        use_name: &str,
+        params: &ParamMap,
+        effect: UseEffect,
+        content: Option<&[u8]>,
+        now: Timestamp,
+    ) -> UseCall {
         UseCall {
-            passport: cell.passport(policy.handle, use_name, params, effect),
-            token: creator.token(policy, &cell.key.verifying_key(), now),
+            passport: self.passport(policy.handle, use_name, params, effect),
+            token: creator.token(policy, &self.key.verifying_key(), now),
             facts: gate_facts(now),
             content: content.map(|c| serde_bytes::ByteBuf::from(c.to_vec())),
             register: None,
@@ -1224,6 +1260,7 @@ pub fn reserve_message(
             header: Box::new(header),
             opening: Some(plaintext.to_vec().into()),
         },
+        vouched: Vec::new(),
     }
 }
 

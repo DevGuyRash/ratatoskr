@@ -44,9 +44,9 @@ pub use handles::{
     verify_role_binding,
 };
 pub use log::{
-    CheckpointNote, KtAttribute, KtEntry, LogAppend, LogHead, LogUpdate, LookupIdentifier,
-    LookupResponse, LookupResult, NoteSignature, TransparencyLog, verify_consistency,
-    verify_inclusion, verify_lookup,
+    CheckpointNote, KtAttribute, KtEntry, LogAppend, LogHead, LogUpdate, LoggedKeyChange,
+    LookupIdentifier, LookupResponse, LookupResult, NoteSignature, TransparencyLog,
+    verify_consistency, verify_inclusion, verify_lookup,
 };
 pub use monitor::{
     JournalKind, MonitorAlert, WitnessedJournalHead, check_journal_mirror,

@@ -86,12 +86,13 @@ fn acme(state: Arc<Mutex<Acme>>) -> impl Fn(&Seen) -> Reply + Send + Sync + 'sta
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("code="))
                 .unwrap_or_default();
-            let index = match code {
-                "c1" => 0,
-                "c2" => 1,
-                _ => return Reply::Json(400, json!({"error": "invalid_grant"})),
+            let number = code.strip_prefix('c').and_then(|n| n.parse::<usize>().ok());
+            let index = number.and_then(|n| n.checked_sub(1));
+            let Some((index, token)) =
+                index.and_then(|index| Some((index, s.issued.get(index)?.clone())))
+            else {
+                return Reply::Json(400, json!({"error": "invalid_grant"}));
             };
-            let token = s.issued[index].clone();
             s.keys.push(token.clone());
             if index == 1 && s.lose_second {
                 return Reply::Hangup;
@@ -820,7 +821,7 @@ async fn an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call() {
         START,
     );
     import(&custodian, &creator, &policy, &value, START).await;
-    let cell = Cell::each_use(&custodian, START).await;
+    let cell = Cell::each_of(&custodian, START, 10).await;
     drop(custodian);
     let orders = || {
         fake.seen()
@@ -1579,7 +1580,7 @@ async fn uses_of_different_handles_run_in_parallel_and_one_slice_never_over_decr
     let (second, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(5))
         .await;
-    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_of(&world.custodian, world.env.now(), 14).await;
     let call = |policy: &UsePolicy| {
         cell.call(
             &world.creator,
@@ -1661,7 +1662,7 @@ async fn scrubbing_replaces_every_echoed_encoding_and_says_it_is_advisory() {
         world.env.now(),
     )
     .await;
-    let cell = Cell::register(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
     let url: String = value
         .iter()
         .map(|&b| match b {
@@ -1754,6 +1755,11 @@ async fn exchange_pair(
     rtk_custodian::Result<rtk_types::SecretHandle>,
 ) {
     let (primary, twin, request, spec) = pair_request(world);
+    let redeemed = || {
+        let seen = world.fake.seen();
+        seen.iter().filter(|s| s.path == "/token").count()
+    };
+    let before = redeemed();
     let answer = world
         .custodian
         .exchange(&world.creator.context(), request.clone(), spec.clone())
@@ -1780,13 +1786,7 @@ async fn exchange_pair(
             .await,
         answer
     );
-    let tokens = world
-        .fake
-        .seen()
-        .iter()
-        .filter(|s| s.path == "/token")
-        .count();
-    assert_eq!(tokens, 2);
+    assert_eq!(redeemed() - before, 2);
     // The companion has no independent use. The primary delivery carries both.
     assert!(
         world
@@ -1981,6 +1981,11 @@ async fn appendix_g_runs_from_the_exchanged_pair_to_its_replacement() {
             && labels.contains("2^−80 + 2^−128"),
         "{labels}"
     );
+    // The rate is the use's, and a replacement doesn't start its minute anew.
+    world
+        .env
+        .clock
+        .advance(rtk_types::DurationMs::from_secs(61));
     done(&ask(&primary, read_name, ("order", "o1")).await);
 }
 
@@ -2981,7 +2986,7 @@ async fn each_step_of_the_use_pipeline_refuses_with_its_own_outcome() {
     let (policy, _) = world
         .secret(vec![create_order(world.fake.destination())], Some(2))
         .await;
-    let cell = Cell::each_use(&world.custodian, world.env.now()).await;
+    let cell = Cell::each_of(&world.custodian, world.env.now(), 32).await;
     let now = world.env.now();
     let call = |effect| {
         cell.call(
@@ -5217,7 +5222,8 @@ async fn a_pre_send_twin_failure_resolves_the_reservation_in_process() {
     );
 }
 
-/// Observe Λ through the next charged use of a different credential in that cell.
+/// Observe Λ through the next charged use of a different credential in the cell that made the latest
+/// call.
 async fn assert_mediated_label(
     custodian: &Custodian,
     creator: &Creator,
@@ -5242,11 +5248,17 @@ async fn charged_by_a_probe(
     destination: Destination,
     now: rtk_types::Timestamp,
 ) -> f64 {
+    // A cell that holds a projection is charged for what it chooses too. Here it has no choice.
+    let mut probing = predicate(destination);
+    probing.parameters = BTreeMap::from([(
+        "prefix".to_owned(),
+        ParameterRule::Enumeration(["a".to_owned()].into()),
+    )]);
     let probe = policy(
         creator,
         custodian.identity().custodian_key,
         SecretKind::Token,
-        vec![predicate(destination)],
+        vec![probing],
         None,
         now,
     );
@@ -5261,7 +5273,7 @@ async fn charged_by_a_probe(
     let before = custodian.explain(primary.handle).await.unwrap().spent_bits;
     done(
         &custodian
-            .use_secret(cell.call(
+            .use_secret(cell.latest().call_again(
                 creator,
                 &probe,
                 "bound:acme-http:verify_key_prefix",
@@ -5903,7 +5915,8 @@ impl Judged {
             .await;
         world.custodian.stand_apart();
         world.custodian.pin_feed(broker.verifying_key()).unwrap();
-        let cell = Cell::register(&world.custodian, world.env.now()).await;
+        // Each order's answer is an uncertified one, so no other use follows in its cell (CI-2).
+        let cell = Cell::each_of(&world.custodian, world.env.now(), 32).await;
         Self {
             world,
             policy,
@@ -6017,7 +6030,8 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
             unreachable!()
         };
         *claim_generation = fence;
-        wrong.passport = Signed::sign(wrong.passport.statement, &judged.cell.key).unwrap();
+        let key = &judged.cell.of(&wrong).key;
+        wrong.passport = Signed::sign(wrong.passport.statement, key).unwrap();
         judged.refused(wrong, Outcome::PolicyDenied).await;
     }
     // Real receipts for something else: another member's, another order, another secret or class.
@@ -6025,7 +6039,6 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     let name = "bound:acme-http:create_order";
     for call in [
         judged.with(|a| a.executor = 3),
-        judged.with(|a| a.class = EffectClass::E2),
         judged.with(|a| a.request = RequestId::from_bytes(random16())),
         judged.with(|a| {
             a.args = rtk_codec::to_vec(&(judged.policy.handle, name, order(2))).unwrap();
@@ -6040,6 +6053,9 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     ] {
         judged.refused(call, Outcome::PolicyDenied).await;
     }
+    // An attempt of a weaker class is not the one that an E3 use has to have in the journal.
+    let weaker = judged.with(|a| a.class = EffectClass::E2);
+    judged.refused(weaker, Outcome::JournalUnavailable).await;
     // Another operation that uses a secret says in its arguments nothing of the use. Its attempt
     // commits to the use all the same, and holds for no other.
     let shorten = |attempt: &mut Attempt| {
@@ -6070,7 +6086,8 @@ async fn only_the_journals_receipt_for_this_very_use_proves_its_attempt() {
     late.attempt = old.attempt;
     late.passport.statement.request_id = old.passport.statement.request_id;
     late.passport.statement.effect = old.passport.statement.effect;
-    late.passport = Signed::sign(late.passport.statement, &judged.cell.key).unwrap();
+    let key = &judged.cell.of(&late).key;
+    late.passport = Signed::sign(late.passport.statement, key).unwrap();
     judged.refused(late, Outcome::PolicyInputStale).await;
 
     judged.done(judged.proven()).await;
@@ -6158,7 +6175,7 @@ async fn a_gate_that_hides_a_stop_or_swaps_the_grants_gets_no_use() {
             .await;
     }
     // Grants that a former member signed, and that nobody here read while they were one.
-    let mut former = SignedSpace::default();
+    let mut former = stopped.clone();
     former.grants.users.remove(&principal(9));
     former.members.remove(&device_of(OPERATOR));
     judged.read(&former).await;
@@ -7718,7 +7735,7 @@ async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsa
         let creator = Creator::new(1);
         let mut clause = clause.clone();
         clause.class = pass_through;
-        let policy = policy(
+        let mut policy = policy(
             &creator,
             custodian.identity().custodian_key,
             SecretKind::Token,
@@ -7726,6 +7743,8 @@ async fn a_component_review_counts_with_its_threshold_its_build_and_its_rehearsa
             Some(3),
             env.now(),
         );
+        // §7.11: a pass-through use by an agent needs its creator's word.
+        policy.acknowledgments.reveal_equivalent = true;
         let handle = import(&custodian, &creator, &policy, &bearer(), env.now()).await;
         let labels = handle.labels().join("\n");
         assert_eq!(

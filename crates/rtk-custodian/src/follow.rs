@@ -40,6 +40,11 @@ pub(crate) struct Followed {
 pub(crate) type Spaces = BTreeMap<SpaceId, Followed>;
 
 impl Followed {
+    /// The server the space began at, by the key it had when the space left it.
+    pub(crate) fn first(&self) -> VerifyingKey {
+        self.former.first().map_or(self.key, |(_, key)| *key)
+    }
+
     /// Where `step` leads from here. One that was already taken leads nowhere.
     fn step(self, space: SpaceId, step: &Moved, custodian: &Custodian) -> Result<Self> {
         let refused = |reason| Error::new(Outcome::SignatureInvalid, reason);
@@ -165,14 +170,17 @@ impl Custodian {
         else {
             return Ok(());
         };
-        let known = match self.followed(&space) {
-            Some(at) => at.key,
-            None => self.first_server(space).await?,
+        let (known, first) = match self.followed(&space) {
+            Some(at) => (at.key, self.newest_key(at.first())),
+            None => {
+                let first = self.first_server(space).await?;
+                (first, first)
+            }
         };
         let steps = line.since(&known).map_err(|_| Outcome::SignatureInvalid)?;
         if !steps.is_empty()
             && self
-                .pins()
+                .pins_of(&first)?
                 .is_some_and(|pins| !pins.witnesses.is_member_operated())
         {
             return Err(Error::new(
@@ -194,20 +202,32 @@ impl Custodian {
     }
 
     /// The server that `space` had before any move: the one that its secrets were given under, which
-    /// can be a partner's, and this organization's own otherwise.
+    /// can be a partner's, and this organization's own otherwise. The device that handed a secret
+    /// over names that server, and nobody signed the name. So secrets that disagree move nowhere:
+    /// one of them would let another server take the rest along.
     async fn first_server(&self, space: SpaceId) -> Result<VerifyingKey> {
+        let home = self.feed_key()?;
         let named = self
             .read(|state, _| {
-                let mut records = state.handles.values();
-                Ok(records.find_map(|record| record.sequencer.filter(|_| record.space == space)))
+                let records = state.handles.values();
+                let given = records.filter(|record| record.space == space);
+                Ok(given
+                    .filter_map(|record| record.sequencer.or(home))
+                    .collect::<Vec<_>>())
             })
             .await?;
-        match named {
-            Some(key) => Ok(self.newest_key(key)),
-            None => self
-                .feed_key()?
-                .ok_or_else(|| Outcome::PolicyInputStale.into()),
+        let mut named = named.into_iter().map(|key| self.newest_key(key));
+        let first = named.next().or(home).ok_or(Outcome::PolicyInputStale)?;
+        if named.any(|key| key != first) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Custodian,
+                "the secrets of a space name different servers, so none of them follows a move",
+                space
+            );
+            return Err(Outcome::PolicyInputStale.into());
         }
+        Ok(first)
     }
 
     /// Follow `space` through `moves`, the first of them away from the server it began at.
@@ -226,8 +246,7 @@ impl Custodian {
                 return Err(Outcome::SignatureInvalid.into());
             }
             if let Some(at) = self.followed(&opened) {
-                let first = at.former.first().map_or(at.key, |(_, key)| *key);
-                if self.newest_key(first) != self.newest_key(step.proposal.successor) {
+                if self.newest_key(at.first()) != self.newest_key(step.proposal.successor) {
                     return Err(Outcome::Fenced.into());
                 }
                 start = index + 1;

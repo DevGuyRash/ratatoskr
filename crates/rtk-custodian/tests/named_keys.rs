@@ -367,17 +367,20 @@ async fn refused(custodian: &Custodian, call: RevealCall) -> Outcome {
 #[tokio::test]
 async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let env = Env::new();
-    let mut config = env.config();
-    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
-    // Half of what `kt-max-staleness` allows where the deployment states nothing.
-    config
-        .bounds
-        .set(
-            rtk_types::Param::KtMaxStaleness,
-            rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
-        )
-        .unwrap();
-    let custodian = Custodian::open(config).await.unwrap();
+    let config = || {
+        let mut config = env.config();
+        config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+        // Half of what `kt-max-staleness` allows where the deployment states nothing.
+        config
+            .bounds
+            .set(
+                rtk_types::Param::KtMaxStaleness,
+                rtk_types::defaults::Value::Duration(DurationMs::from_mins(30)),
+            )
+            .unwrap();
+        config
+    };
+    let custodian = Custodian::open(config()).await.unwrap();
     let creator = Creator::new(1);
     let me = creator.principal;
     let now = env.now();
@@ -511,9 +514,7 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     );
     drop(custodian);
     env.closed().await;
-    let mut config = env.config();
-    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
-    let custodian = Custodian::open(config).await.unwrap();
+    let custodian = Custodian::open(config()).await.unwrap();
     custodian.pin_keys(org.pins());
     assert_eq!(
         refused(&custodian, on_phone(Some(good))).await,
@@ -2387,6 +2388,7 @@ async fn follow_keys_rejects_a_forgery_and_remembers_which_change_it_took() {
         rtk_codec::to_vec(&KeyNews {
             line: KeyLine::new(vec![change]),
             head: CheckpointNote::sign(org.log.head(), &org.log_key).unwrap(),
+            logged: Vec::new(),
         })
         .unwrap()
     };
@@ -2420,6 +2422,133 @@ async fn follow_keys_rejects_a_forgery_and_remembers_which_change_it_took() {
     ));
     reopened.pin_feed(target).unwrap();
     assert!(reopened.pin_feed(rival).is_err());
+}
+
+/// §7.6. What the witnesses of a partner's log signed counts for a custodian as it does for devices
+/// and servers: a change has to stand in the log itself. That the own organization has no
+/// independent witnesses changes nothing for the partner's server.
+#[tokio::test]
+async fn a_partner_server_is_followed_only_through_the_log_its_witnesses_saw() {
+    use rtk_broker::{BrokerKeys, KT_KEY_NAME, KT_ORIGIN, KeyNews};
+    use rtk_custodian::{
+        protocol::{GateAnswer, GateCall},
+        serve::answer_gate,
+    };
+
+    let env = Env::new();
+    let keys = |dir: &std::path::Path| BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
+    let log_key = |dir: &std::path::Path| {
+        let seed = rtk_testkit::server_keys::log_seed(dir);
+        TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &seed).unwrap()
+    };
+    let rotate = |dir: &std::path::Path| {
+        let old = keys(dir);
+        let cut = rtk_broker::cut::Cut::new(old.verifying_key(), Vec::new());
+        old.rotate(dir, None, None, &cut, env.now()).unwrap()
+    };
+    let (own, thief) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let first = keys(own.path());
+    let seed = "broker.seed";
+    std::fs::copy(own.path().join(seed), thief.path().join(seed)).unwrap();
+
+    let witnesses: Vec<_> = (1..=2)
+        .map(|n| {
+            let declares = key(KeyClass::Witness);
+            let name = format!("w{n}.test");
+            let signs =
+                TransparencySigningKey::generate(&name, NoteRole::Witness, &mut OsRng).unwrap();
+            let record = rtk_kt::WitnessRecord {
+                public_key: signs.public_key(),
+                declared_operator: format!("operator{n}"),
+                declared_infrastructure: format!("rack{n}"),
+                cosigning_endpoint: format!("https://{name}"),
+                independence: independence(&n.to_string()),
+                declaration_key: declares.verifying_key(),
+                declaration_signature: None,
+                name,
+            };
+            (signs, record.sign_declaration(&declares).unwrap())
+        })
+        .collect();
+    let records = witnesses.iter().map(|(_, record)| record.clone()).collect();
+    let mut log = TransparencyLog::open(
+        KT_ORIGIN,
+        VrfKey::from_secret(&[0x33; 32]),
+        MemoryStore::new(),
+    )
+    .unwrap();
+    let cosigned = |head: rtk_kt::LogHead, key: &TransparencySigningKey| {
+        let mut note = CheckpointNote::sign(head, key).unwrap();
+        for (signs, _) in &witnesses {
+            let signature = rtk_kt::Cosignature::sign(signs, &note, env.now()).unwrap();
+            let signature = signature.to_note_signature(&signs.public_key());
+            note = note.with_signature(signature).unwrap();
+        }
+        note
+    };
+    let pins = KeyPins {
+        origin: KT_ORIGIN.into(),
+        log_key: first.transparency_key(),
+        vrf: VrfKey::from_secret(&[0x33; 32]).public_key(),
+        witnesses: WitnessPolicy::new(2, records, independence("host")).unwrap(),
+        ..Org::new().pins()
+    };
+
+    let holder = env.open().await;
+    let home = OrgId::from_bytes([2; 16]);
+    holder.pin_keys(Org::new().pins());
+    holder
+        .pin_feed(key(KeyClass::Broker).verifying_key())
+        .unwrap();
+    holder
+        .pin_partners(home, vec![(first.verifying_key(), pins)])
+        .unwrap();
+
+    // The copied key signs another change, beside a head that the witnesses did sign.
+    let before = cosigned(log.head(), &log_key(own.path()));
+    rotate(thief.path());
+    let added = CheckpointNote::sign(log.head(), &log_key(thief.path())).unwrap();
+    let forged = KeyNews {
+        line: keys(thief.path()).line(),
+        head: before
+            .with_signature(added.signatures()[0].clone())
+            .unwrap(),
+        logged: Vec::new(),
+    };
+    let change = rotate(own.path());
+    let change = change.verify().unwrap().digest().unwrap();
+    log.append_key_change(change, env.now()).unwrap();
+    let genuine = KeyNews {
+        line: keys(own.path()).line(),
+        head: cosigned(log.head(), &log_key(own.path())),
+        logged: vec![log.logged_key_change(&change).unwrap().unwrap()],
+    };
+    let unlogged = KeyNews {
+        logged: Vec::new(),
+        ..genuine.clone()
+    };
+    for news in [forged, unlogged] {
+        let news = rtk_codec::to_vec(&news).unwrap();
+        assert!(matches!(
+            answer_gate(&holder, GateCall::FollowKeys(news)).await,
+            GateAnswer::Refused(Outcome::SignatureInvalid)
+        ));
+    }
+    let news = rtk_codec::to_vec(&genuine).unwrap();
+    assert!(matches!(
+        answer_gate(&holder, GateCall::FollowKeys(news)).await,
+        GateAnswer::Done
+    ));
+}
+
+fn independence(of: &str) -> rtk_kt::IndependenceStatement {
+    rtk_kt::IndependenceStatement {
+        controlling_entity: format!("entity{of}"),
+        administrators: vec![format!("admin{of}")],
+        hosting_account: format!("account{of}"),
+        state_backend: format!("disk{of}"),
+        infrastructure: vec![format!("rack{of}")],
+    }
 }
 
 /// With one computer and a security key, the person activates an import by touching the key on the

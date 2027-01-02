@@ -624,8 +624,13 @@ where
                 // and republishing the same roster add no device.
                 if scope == crate::kt::scope(&shared.keys)? {
                     let update = crate::kt::KtRecord::published(&shared.keys, &entry)?;
-                    if let rtk_kt::LookupIdentifier::Principal(principal) = update.identifier {
-                        for certificate in update.entry.devices {
+                    if let rtk_kt::LogUpdate::Listing {
+                        identifier: rtk_kt::LookupIdentifier::Principal(principal),
+                        entry: listed,
+                        recorded_at,
+                    } = update
+                    {
+                        for certificate in listed.devices {
                             let device = certificate.device;
                             events.push(SourceEvent {
                                 source: rtk_proto::tagged_digest(
@@ -636,7 +641,7 @@ where
                                     kind: K::DeviceAdded,
                                     subject: S::Device(device),
                                     actor: None,
-                                    at: update.recorded_at,
+                                    at: recorded_at,
                                 },
                                 generation: entry.generation(),
                             });

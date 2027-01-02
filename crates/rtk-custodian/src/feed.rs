@@ -319,7 +319,8 @@ impl Custodian {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 // Only a complete, verified pair of heads starts the clock.
-                // Foreground callers and partial pages never wait for a round.
+                // Foreground callers and partial pages never wait for a round. A new one is due at
+                // half the lifetime, not after it.
                 let now = self.now();
                 if scheduled
                     && progress.complete
@@ -328,7 +329,8 @@ impl Custodian {
                         now,
                         self.uptime(),
                         rtk_types::DurationMs::from_millis(
-                            record.bundle.policy.revocation_freshness.as_millis() / 2,
+                            (record.bundle.policy.revocation_freshness.as_millis() / 2)
+                                .saturating_sub(1),
                         ),
                     )
                 {

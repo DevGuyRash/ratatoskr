@@ -17,7 +17,7 @@
 pub mod cut;
 mod rotation;
 pub(crate) use rotation::{Former, Words};
-pub use rotation::{KeyChange, KeyLine, KeyNews, ServerKeyRotation};
+pub use rotation::{KeyChange, KeyLine, KeyNews, PinnedLog, ServerKeyRotation};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
