@@ -1287,80 +1287,81 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     proof.uses(&secret);
     proof.step("launchd starts a killed custodian again, and it still has the secret");
 
-    // ---- Upgrades ----
-    let next = proof.program("rtkd-next");
-    fs::copy(&rtkd, &next).unwrap();
-    // Another signature makes other bytes of the same program.
-    tool(
-        "/usr/bin/codesign",
-        &[
-            "--force",
-            "--sign",
-            "-",
-            "--identifier",
-            "next",
-            next.to_str().unwrap(),
-        ],
-    );
-    assert_ne!(fs::read(&next).unwrap(), fs::read(&rtkd).unwrap());
-    let options = release.options(3, &next, true);
-    // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
-    // served with the new version and stays with it.
-    let endpoint_runs = Service::Endpoint.program();
-    let was = fs::read(&endpoint_runs).unwrap();
-    let new = fs::read(&next).unwrap();
-    tool(
-        "/bin/launchctl",
-        &["setenv", "RTK_FAILPOINTS", "agents.open=error"],
-    );
-    let failed = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for expected in [&new, &was] {
-                eventually("the endpoint's program", || {
-                    let now = fs::read(&endpoint_runs).unwrap_or_default();
-                    (now == *expected)
-                        .then_some(())
-                        .ok_or_else(|| "another one".to_owned())
-                });
-            }
-            tool("/bin/launchctl", &["unsetenv", "RTK_FAILPOINTS"]);
+    // ---- Upgrades, while the gateway serves an organization ----
+    let upgrades = || {
+        let next = proof.program("rtkd-next");
+        fs::copy(&rtkd, &next).unwrap();
+        // Another signature makes other bytes of the same program.
+        tool(
+            "/usr/bin/codesign",
+            &[
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "next",
+                next.to_str().unwrap(),
+            ],
+        );
+        assert_ne!(fs::read(&next).unwrap(), fs::read(&rtkd).unwrap());
+        let options = release.options(3, &next, true);
+        // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
+        // served with the new version and stays with it.
+        let endpoint_runs = Service::Endpoint.program();
+        let was = fs::read(&endpoint_runs).unwrap();
+        let new = fs::read(&next).unwrap();
+        tool(
+            "/bin/launchctl",
+            &["setenv", "RTK_FAILPOINTS", "agents.open=error"],
+        );
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for expected in [&new, &was] {
+                    eventually("the endpoint's program", || {
+                        let now = fs::read(&endpoint_runs).unwrap_or_default();
+                        (now == *expected)
+                            .then_some(())
+                            .ok_or_else(|| "another one".to_owned())
+                    });
+                }
+                tool("/bin/launchctl", &["unsetenv", "RTK_FAILPOINTS"]);
+            });
+            proof.install(&options)
         });
-        proof.install(&options)
-    });
-    assert!(
-        failed["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("the new version is installed, but not for endpoint:"),
-        "{failed}"
-    );
-    assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
-    assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
-    for service in [Service::Endpoint, Service::Gateway] {
-        for name in [service.user(), service.custody_account()] {
-            assert_eq!(
-                service.directory().join(&name).exists(),
-                SANDBOXED,
-                "{name}"
-            );
+        assert!(
+            failed["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the new version is installed, but not for endpoint:"),
+            "{failed}"
+        );
+        assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
+        assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
+        for service in [Service::Endpoint, Service::Gateway] {
+            for name in [service.user(), service.custody_account()] {
+                assert_eq!(
+                    service.directory().join(&name).exists(),
+                    SANDBOXED,
+                    "{name}"
+                );
+            }
         }
-    }
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
-    let own = rtkd_core::service::own_installer().unwrap();
-    proof.cut_off(&own, "install.files_in_place", &options);
-    refused(&proof.endpoint(&["daemon", "status"]), "target-unavailable");
-    result(proof.install(&options));
-    assert_eq!(
-        fs::read("/opt/ratatoskr/rtkd").unwrap(),
-        fs::read(&next).unwrap()
-    );
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
-    proof.uses(&secret);
-    proof.step("an upgrade keeps the identity and the secret, a service that does not come up with it goes back by itself, and an upgrade that was cut off is settled by the next run");
-
-    large_runtime(crate::installed_gateway::journey(OPERATOR, OTHER));
+        assert_eq!(proof.up(), principal);
+        proof.earns_sc2();
+        let own = rtkd_core::service::own_installer().unwrap();
+        proof.cut_off(&own, "install.files_in_place", &options);
+        refused(&proof.endpoint(&["daemon", "status"]), "target-unavailable");
+        result(proof.install(&options));
+        assert_eq!(
+            fs::read("/opt/ratatoskr/rtkd").unwrap(),
+            fs::read(&next).unwrap()
+        );
+        assert_eq!(proof.up(), principal);
+        proof.earns_sc2();
+        proof.uses(&secret);
+        proof.step("an upgrade keeps the identity and the secret, a service that does not come up with it goes back by itself, and an upgrade that was cut off is settled by the next run");
+    };
+    large_runtime(crate::installed_gateway::journey(OPERATOR, OTHER, upgrades));
     proof.step(crate::installed_gateway::PROOF);
 
     // ---- One service goes ----

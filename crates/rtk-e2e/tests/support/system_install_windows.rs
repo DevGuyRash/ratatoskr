@@ -951,110 +951,6 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     proof.uses(&secret);
     proof.step("the service manager starts a killed custodian again, and it still has the secret");
 
-    // ---- Upgrades ----
-    let previous = rtk_crypto::sha256(&fs::read(installed()).unwrap());
-    let gateway_installed = installed().with_file_name("rtk-gateway.exe");
-    let old_gateway = rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap());
-    let candidate = proof.program("gateway-next.exe");
-    fs::write(
-        &candidate,
-        [fs::read(&gateway_installed).unwrap(), b"next".to_vec()].concat(),
-    )
-    .unwrap();
-    let upgrade = |mut daemon: Vec<String>, version| {
-        let signed = gateway.options(version, &candidate, false);
-        daemon.extend([
-            "--gateway-executable".into(),
-            signed[1].clone(),
-            "--gateway-release".into(),
-            signed[3].clone(),
-        ]);
-        proof.install(&daemon)
-    };
-    // A program that is no installer cannot install itself, and neither program changes.
-    let failed = upgrade(release.options(2, &system("whoami.exe"), true), 2);
-    assert_eq!(
-        rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
-        old_gateway
-    );
-    let restored = fs::read(installed()).map(|bytes| rtk_crypto::sha256(&bytes));
-    assert_eq!(
-        restored.as_ref().ok(),
-        Some(&previous),
-        "{failed}, file: {restored:?}"
-    );
-    assert!(
-        failed["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("ended before it was done"),
-        "{failed}"
-    );
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
-    let next = proof.program("rtkd-next.exe");
-    // Windows runs a program with something behind its end, which makes other bytes of it.
-    fs::write(&next, [fs::read(&rtkd).unwrap(), b"next".to_vec()].concat()).unwrap();
-    let options = release.options(3, &next, true);
-    // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
-    // served with the new version and stays with it.
-    let endpoint_runs = Service::Endpoint.program();
-    let was = fs::read(&endpoint_runs).unwrap();
-    let new = fs::read(&next).unwrap();
-    let key = format!(
-        r"HKLM:\SYSTEM\CurrentControlSet\Services\{}",
-        Service::Endpoint.user()
-    );
-    let environment = |action: &str| {
-        must(powershell().args([
-            "-Command",
-            &format!("$ErrorActionPreference = 'Stop'; {action}"),
-        ]));
-    };
-    environment(&format!(
-        "New-ItemProperty -Path '{key}' -Name Environment -PropertyType MultiString -Value 'RTK_FAILPOINTS=agents.open=error'"
-    ));
-    let failed = std::thread::scope(|scope| {
-        scope.spawn(|| {
-            for expected in [&new, &was] {
-                eventually("the endpoint's program", || {
-                    let now = fs::read(&endpoint_runs).unwrap_or_default();
-                    (now == *expected)
-                        .then_some(())
-                        .ok_or_else(|| "another one".to_owned())
-                });
-            }
-            environment(&format!(
-                "Remove-ItemProperty -Path '{key}' -Name Environment"
-            ));
-        });
-        upgrade(options.clone(), 3)
-    });
-    assert!(
-        failed["reply"]["reason"]
-            .as_str()
-            .unwrap()
-            .contains("the new version is installed, but not for endpoint:"),
-        "{failed}"
-    );
-    assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
-    assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
-    result(proof.install(&options));
-    assert_eq!(fs::read(&endpoint_runs).unwrap(), new);
-    assert_eq!(
-        rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
-        rtk_crypto::sha256(&fs::read(candidate).unwrap())
-    );
-    assert_eq!(fs::read(installed()).unwrap(), fs::read(&next).unwrap());
-    assert_eq!(proof.up(), principal);
-    proof.earns_sc2();
-    proof.uses(&secret);
-    proof.step(
-        "an upgrade keeps the identity and the secret, and a service that does not come up with it goes back by itself",
-    );
-
     // ---- An operator who administers the computer ----
     result(proof.install(&["--operator".into(), ADMINISTRATOR.into()]));
     proof.operator.set(ADMINISTRATOR);
@@ -1077,9 +973,114 @@ fn steps(proof: &mut Proof, created: &mut Vec<String>) {
     proof.earns_sc2();
     proof.step("for an operator who administers the computer, or who comes to later, the service says that the keys do not count as separated, and why");
 
+    // ---- Upgrades, while the gateway serves an organization ----
+    let gateway_installed = installed().with_file_name("rtk-gateway.exe");
     let fixture = proof.clone();
+    let upgrades = || {
+        let previous = rtk_crypto::sha256(&fs::read(installed()).unwrap());
+        let old_gateway = rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap());
+        let candidate = proof.program("gateway-next.exe");
+        fs::write(
+            &candidate,
+            [fs::read(&gateway_installed).unwrap(), b"next".to_vec()].concat(),
+        )
+        .unwrap();
+        let upgrade = |mut daemon: Vec<String>, version| {
+            let signed = gateway.options(version, &candidate, false);
+            daemon.extend([
+                "--gateway-executable".into(),
+                signed[1].clone(),
+                "--gateway-release".into(),
+                signed[3].clone(),
+            ]);
+            proof.install(&daemon)
+        };
+        // A program that is no installer cannot install itself, and neither program changes.
+        let failed = upgrade(release.options(2, &system("whoami.exe"), true), 2);
+        assert_eq!(
+            rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
+            old_gateway
+        );
+        let restored = fs::read(installed()).map(|bytes| rtk_crypto::sha256(&bytes));
+        assert_eq!(
+            restored.as_ref().ok(),
+            Some(&previous),
+            "{failed}, file: {restored:?}"
+        );
+        assert!(
+            failed["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("ended before it was done"),
+            "{failed}"
+        );
+        assert_eq!(proof.up(), principal);
+        proof.earns_sc2();
+        let next = proof.program("rtkd-next.exe");
+        // Windows runs a program with something behind its end, which makes other bytes of it.
+        fs::write(&next, [fs::read(&rtkd).unwrap(), b"next".to_vec()].concat()).unwrap();
+        let options = release.options(3, &next, true);
+        // The endpoint of the new version fails before it serves, and goes back by itself. The gateway
+        // served with the new version and stays with it.
+        let endpoint_runs = Service::Endpoint.program();
+        let was = fs::read(&endpoint_runs).unwrap();
+        let new = fs::read(&next).unwrap();
+        let key = format!(
+            r"HKLM:\SYSTEM\CurrentControlSet\Services\{}",
+            Service::Endpoint.user()
+        );
+        let environment = |action: &str| {
+            must(powershell().args([
+                "-Command",
+                &format!("$ErrorActionPreference = 'Stop'; {action}"),
+            ]));
+        };
+        environment(&format!(
+            "New-ItemProperty -Path '{key}' -Name Environment -PropertyType MultiString -Value 'RTK_FAILPOINTS=agents.open=error'"
+        ));
+        let failed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for expected in [&new, &was] {
+                    eventually("the endpoint's program", || {
+                        let now = fs::read(&endpoint_runs).unwrap_or_default();
+                        (now == *expected)
+                            .then_some(())
+                            .ok_or_else(|| "another one".to_owned())
+                    });
+                }
+                environment(&format!(
+                    "Remove-ItemProperty -Path '{key}' -Name Environment"
+                ));
+            });
+            upgrade(options.clone(), 3)
+        });
+        assert!(
+            failed["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("the new version is installed, but not for endpoint:"),
+            "{failed}"
+        );
+        assert_eq!(fs::read(&endpoint_runs).unwrap(), was);
+        assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
+        assert_eq!(proof.up(), principal);
+        proof.earns_sc2();
+        result(proof.install(&options));
+        assert_eq!(fs::read(&endpoint_runs).unwrap(), new);
+        assert_eq!(
+            rtk_crypto::sha256(&fs::read(&gateway_installed).unwrap()),
+            rtk_crypto::sha256(&fs::read(candidate).unwrap())
+        );
+        assert_eq!(fs::read(installed()).unwrap(), fs::read(&next).unwrap());
+        assert_eq!(proof.up(), principal);
+        proof.earns_sc2();
+        proof.uses(&secret);
+        proof.step(
+        "an upgrade keeps the identity and the secret, and a service that does not come up with it goes back by itself",
+    );
+    };
     crate::installed_service::large_runtime(async move {
-        crate::installed_gateway::journey(OPERATOR, OTHER, fixture).await;
+        crate::installed_gateway::journey(OPERATOR, OTHER, upgrades, fixture).await;
     });
     proof.step(crate::installed_gateway::PROOF);
 

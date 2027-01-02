@@ -1140,7 +1140,8 @@ async fn base(report: &mut Report, personal: bool) {
         };
         let by_operator = admit(OPERATOR);
         let said = String::from_utf8_lossy(&by_operator.stderr);
-        assert!(said.starts_with("policy-denied: "), "{said}");
+        let reason = said.lines().next_back().unwrap_or_default();
+        assert!(reason.starts_with("policy-denied: "), "{said}");
         let admitted = admit(0);
         assert!(
             admitted.status.success(),

@@ -378,7 +378,14 @@ fn private(agent: &Agent<'_>, other: &str) {
     }
 }
 
-pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
+/// `upgrades` runs while the gateway serves and its broker answers: only a service that serves with a
+/// new version stays with it when another one does not.
+pub async fn journey(
+    user: &str,
+    other: &str,
+    #[cfg(not(target_os = "linux"))] upgrades: impl FnOnce() + Send,
+    #[cfg(windows)] proof: Proof,
+) {
     let mut env = common::Env::new(common::Backend::Sqlite).await.unwrap();
     let group::Group {
         pki,
@@ -578,6 +585,7 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
             "unsupported-for-recipient"
         );
         agent.proof.weaken(false);
+        tokio::task::block_in_place(upgrades);
     }
     #[cfg(unix)]
     {
@@ -585,6 +593,8 @@ pub async fn journey(user: &str, other: &str, #[cfg(windows)] proof: Proof) {
         #[cfg(target_os = "linux")]
         interrupted(&agent, handles[1], &api).await;
         weakened(&agent, &key, &sender, &sender_client, &broker, entry).await;
+        #[cfg(not(target_os = "linux"))]
+        tokio::task::block_in_place(upgrades);
         fs::remove_file(Path::new(STATE).join("gateway.json")).unwrap();
     }
     sender_client.close().await;
