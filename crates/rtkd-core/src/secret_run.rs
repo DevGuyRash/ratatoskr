@@ -1174,24 +1174,17 @@ pub(crate) mod implementation {
                 None => tokio::time::sleep(Duration::from_secs(1)).await,
             }
         };
-        // The custodian checks the yes itself, and where it stands apart it takes nobody's word for
-        // whose device gave it.
-        let device = yes.confirmation.statement.device;
-        if binding.peer.stands_apart()
-            || yes.confirmation.statement.channel != rtk_proto::CeremonyChannel::SeparateDevice
+        // The custodian checks the yes itself. Where it has a log to ask, it asks whose device gave
+        // it; without the evidence the run ends here, and the yes stays for the next one.
+        let given = &yes.confirmation.statement;
+        if binding.peer.checks_named_keys().is_ok()
+            && (binding.peer.stands_apart()
+                || given.channel != rtk_proto::CeremonyChannel::SeparateDevice)
         {
             let runtime = binding.context.endpoint()?;
-            match crate::ops::secret::recipients::evidence(&runtime, person, device).await {
-                Ok(evidence) => yes.evidence.push(evidence),
-                // A custodian without a log may have the device admitted by its administrator.
-                Err(error) => note!(
-                    Warn,
-                    Step::Custodian,
-                    "no log evidence for the confirming device; the custodian decides without it",
-                    device,
-                    outcome = error.outcome()
-                ),
-            }
+            let evidence =
+                crate::ops::secret::recipients::evidence(&runtime, person, given.device).await?;
+            yes.evidence.push(evidence);
         }
         *system
             .confirmed

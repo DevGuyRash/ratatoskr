@@ -3208,6 +3208,51 @@ async fn a_rotation_keeps_the_lineage_and_retires_the_old_generation() {
     );
 }
 
+/// §7.11. A top-up that hides how much it adds is refused, and the generation it names is held from
+/// then on: the older one is not used beside it.
+#[tokio::test]
+async fn a_refused_top_up_ends_the_generation_before_it() {
+    let world = World::start(true).await;
+    let now = world.env.now();
+    let (first, value) = world
+        .secret(vec![create_order(world.fake.destination())], Some(5))
+        .await;
+    let cell = Cell::each_use(&world.custodian, now).await;
+    let order = || {
+        cell.call(
+            &world.creator,
+            &first,
+            "bound:acme-http:create_order",
+            &order(1),
+            journaled(),
+            None,
+            now,
+        )
+    };
+    done(&world.custodian.use_secret(order()).await);
+    let mut second = first.clone();
+    second.generation = Generation(2);
+    let slice = &mut second.budget.slices[0];
+    slice.size = 50;
+    second.budget.count = Some(50);
+    second.budget.carry = Some([(slice.id, 1)].into());
+    let payload = import_payload(&world.custodian, &world.creator, &second, &value, now).await;
+    assert_eq!(
+        world
+            .custodian
+            .accept(payload, world.creator.facts(IngestOrigin::Import))
+            .await
+            .unwrap_err()
+            .outcome,
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        refusal(&world.custodian.use_secret(order()).await),
+        Outcome::EpochStale
+    );
+    assert_eq!(world.orders_sent(), 1);
+}
+
 /// Whether the handle panel shows "authority possibly live".
 async fn possibly_live(custodian: &Custodian, handle: rtk_types::SecretHandleId) -> bool {
     custodian
