@@ -177,6 +177,7 @@ impl RemoteClient {
         if bytes.len() > MAX_CALL_BYTES {
             return Err(Outcome::Malformed.into());
         }
+        let mut sending = false;
         tokio::time::timeout(DEADLINE, async {
             let mut connection = self
                 .network
@@ -196,8 +197,10 @@ impl RemoteClient {
                     rtk_net::ErrorKind::Tls => Outcome::SignatureInvalid.into(),
                     _ => Error::from(error),
                 })?;
-            rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await?;
-            let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await?;
+            // The greeting precedes the call. A lost connection here cannot be a
+            // decision on it, even for a non-idempotent use.
+            rtk_ipc::write_frame(&mut connection, &hello, MAX_HELLO_BYTES).await.map_err(|_| Outcome::TargetUnavailable)?;
+            let greeting = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES).await.map_err(|_| Outcome::TargetUnavailable)?;
             let Greeting {
                 identity,
                 placement,
@@ -236,7 +239,8 @@ impl RemoteClient {
             {
                 return Ok((GateAnswer::Refused(Outcome::UnsupportedForRecipient), seen));
             }
-            rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await?;
+            sending = true;
+            rtk_ipc::write_frame(&mut connection, &bytes, MAX_CALL_BYTES).await.map_err(|_| Error::unknown("remote custodian call interrupted"))?;
             let answer = rtk_ipc::read_frame(&mut connection, MAX_CALL_BYTES)
                 .await
                 .map_err(|_| Error::unknown("remote custodian answer missing"))?;
@@ -245,7 +249,7 @@ impl RemoteClient {
             Ok((answer, seen))
         })
         .await
-        .map_err(|_| Error::unknown("remote custodian deadline"))?
+        .map_err(|_| if sending { Error::unknown("remote custodian deadline") } else { Outcome::TargetUnavailable.into() })?
     }
 }
 
@@ -313,6 +317,7 @@ pub async fn serve_managed(
                         let gate = SpkiPin::from_certificate(cert)?;
                         if !pins.contains(&gate) { return Err(Error::from(Outcome::PolicyDenied)); }
                         let frame = rtk_ipc::read_frame(&mut stream, MAX_HELLO_BYTES).await?;
+                        rtk_env::failpoint!("remote.before_greeting")?;
                         let hello: Hello = rtk_codec::from_slice_with_limits(&frame, FRAME_LIMITS)?;
                         let own = host(hello.name);
                         let placement = crate::Placement::at(gate.0, custodian.identity().statement_key, &host).ok();
