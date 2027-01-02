@@ -2212,15 +2212,11 @@ impl EndpointRuntime {
                 None => false,
             };
             if !(on_its_way && alive) || started.elapsed() >= crate::supervisor::START_PATIENCE {
+                let context = crate::renewal::unanswered(&session.client);
                 // Why it was refused is asked of the broker too, which takes this lock.
                 drop(session);
                 drop(slot);
-                return Err(crate::renewal::session_refusal(
-                    self,
-                    error,
-                    "embedded broker session",
-                )
-                .await);
+                return Err(crate::renewal::session_refusal(self, error, context).await);
             }
         }
         if session

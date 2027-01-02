@@ -172,6 +172,9 @@ async fn root_changed(runtime: &EndpointRuntime) -> bool {
 pub(crate) fn unanswered(client: &rtk_sdk::BrokerClient) -> &'static str {
     match &*client.status().borrow() {
         rtk_sdk::ClientStatus::Disconnected(Some(Outcome::NotAdmitted)) => NOT_KNOWN_YET,
+        rtk_sdk::ClientStatus::Disconnected(Some(Outcome::SignatureInvalid)) => {
+            "session signature verification failed. Check the server's identity against the provisioned connection and see `rtk logs` for the failed step."
+        }
         _ => NO_CONNECTION,
     }
 }

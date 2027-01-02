@@ -1945,8 +1945,31 @@ async fn handshake<T: FrameTransport>(
     let (statement, transcript) = endpoint
         .pool
         .submit(move || -> Result<_> {
-            let statement = challenge.verify(&broker_key)?;
-            statement.check(&hello)?;
+            let statement = challenge.verify(&broker_key).inspect_err(|error| {
+                let expected = rtk_proto::BrokerId::from_key(&broker_key);
+                let claimed = challenge.statement.broker;
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Challenge,
+                    "broker challenge signature verification failed",
+                    outcome = error.outcome(),
+                    same_broker = expected == claimed,
+                    development_detail = format!("expected {expected:?}, claimed {claimed:?}")
+                );
+            })?;
+            statement.check(&hello).inspect_err(|error| {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Challenge,
+                    "signed broker challenge does not match the hello or negotiated capabilities",
+                    outcome = error.outcome(),
+                    development_detail = format!(
+                        "verified {:?}, claimed {:?}",
+                        rtk_proto::BrokerId::from_key(&broker_key),
+                        statement.broker
+                    )
+                );
+            })?;
             Ok((
                 statement.clone(),
                 rtk_proto::transcript(&hello, &challenge)?,
@@ -2045,6 +2068,12 @@ async fn handshake<T: FrameTransport>(
         response => response?.open()?,
     };
     if ready.session != statement.session {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Proof,
+            "broker accepted a different session than the one challenged",
+            outcome = Outcome::SignatureInvalid
+        );
         return Err(SdkError::Outcome(Outcome::SignatureInvalid));
     }
     proof_at.finish(None);
