@@ -1734,6 +1734,39 @@ fn provision_runtime(
     budgets: Budgets,
     network: rtkd_core::extension::NetworkProvision,
 ) {
+    // On a new installation the operator approves the test packages' exact
+    // plaintext recipients as well as provisioning their operations (§25 F3).
+    // Staging a new catalog later must not change that policy.
+    let config = state.join("daemon.toml");
+    if !config.exists() {
+        let mut approved = BTreeSet::from([rtk_env::log::DEVELOPMENT_NOTICE.to_owned()]);
+        for package in &packages {
+            let hash = rtk_crypto::sha256(&package.wasm);
+            let declaration = rtk_wasm::Declaration::for_module(
+                rtk_types::RegistrationId::from_bytes([0; 16]),
+                Generation(1),
+                &package.manifest,
+                hash,
+            );
+            if declaration.plaintext_recipient {
+                approved.insert(format!(
+                    "{} {}",
+                    package.manifest.namespace,
+                    data_encoding::HEXLOWER.encode(&hash)
+                ));
+            }
+            approved.extend(declaration.destinations);
+        }
+        let policy = rtkd_core::config::ConsentConfig {
+            approved_destinations: approved,
+            ..Default::default()
+        };
+        std::fs::write(
+            config,
+            format!("[consent]\n{}", toml::to_string(&policy).unwrap()),
+        )
+        .unwrap();
+    }
     let provision = rtkd_core::extension::EndpointProvision {
         signer: signer().verifying_key(),
         runtime,

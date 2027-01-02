@@ -731,6 +731,8 @@ impl EnrollAs {
             Some(Self::Person) if kind != PrincipalKind::Human => Err(Error::denied(
                 "this installation already belongs to an agent: a person starts with a new state directory",
             )),
+            // A normal restart defaults to Agent for a new installation only.
+            _ if kind == PrincipalKind::Human => Ok(Self::Person),
             Some(asked) => match (asked, custody) {
                 // Everybody in its spaces is told the certified name (§17.6).
                 (Self::Bridge(named), KeyCustody::OperatedBy(certified)) if named != certified => {
@@ -1133,14 +1135,20 @@ impl EndpointRuntime {
     ) -> Result<Self> {
         // The provisional ID binds a headless request to this device across restarts.
         // It represents no admitted principal until the SDK installs the certificate.
-        let principal = match endpoint.identity().await {
-            Ok(identity) => identity.certificate.statement.principal,
-            Err(_) => PrincipalId::from_bytes(
-                rtk_crypto::sha256(
-                    &[b"rtkd.unenrolled".as_slice(), endpoint.device().as_bytes()].concat(),
-                )[..16]
-                    .try_into()
-                    .map_err(|_| Error::malformed("principal id"))?,
+        let (principal, enrolls_as) = match endpoint.identity().await {
+            Ok(identity) => (
+                identity.certificate.statement.principal,
+                EnrollAs::standing(None, &identity)?,
+            ),
+            Err(_) => (
+                PrincipalId::from_bytes(
+                    rtk_crypto::sha256(
+                        &[b"rtkd.unenrolled".as_slice(), endpoint.device().as_bytes()].concat(),
+                    )[..16]
+                        .try_into()
+                        .map_err(|_| Error::malformed("principal id"))?,
+                ),
+                EnrollAs::Agent,
             ),
         };
         // Separate provisioning is an operator action at both ends, never a
@@ -1171,7 +1179,7 @@ impl EndpointRuntime {
         Ok(Self {
             principal,
             enrollment: None,
-            enrolls_as: EnrollAs::Agent,
+            enrolls_as,
             adapters: Default::default(),
             #[cfg(any(
                 target_os = "linux",

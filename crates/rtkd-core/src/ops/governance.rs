@@ -428,12 +428,25 @@ pub(super) async fn dispatch(
             };
             // The decision is durable in the outbox; the answer is where the space stands once
             // the broker has sequenced it.
-            let seq = endpoint
+            let accepted = endpoint
                 .sequencer_for(space)
                 .await?
                 .wait_accepted(queued, std::time::Duration::from_secs(30))
-                .await
-                .map_err(domain)?;
+                .await;
+            // Releasing a bridge announcement can itself declare a new
+            // destination before the acknowledgment reaches the broker.
+            if let Err(rtk_sdk::SdkError::CeremonyRequired(next)) = &accepted {
+                return crate::api::reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(*next),
+                    Some(&format!(
+                        "Your decision was recorded. {}",
+                        super::audience_confirmation(*next)
+                    )),
+                );
+            }
+            let seq = accepted.map_err(domain)?;
             let info = endpoint
                 .endpoint()
                 .space_info(space)

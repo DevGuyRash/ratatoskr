@@ -58,7 +58,21 @@ fn at(port: u16) -> String {
 async fn serves(org: &Org, config: &Path) -> Process {
     let (broker, _, mode) =
         Process::broker(config, &org.env.path("two-histories"), None, false).await;
-    assert_eq!(mode, "Serving", "each copy serves like any server");
+    assert_eq!(
+        mode,
+        "Serving",
+        "journal checks on the {} server: {:?}",
+        if config == org.site.config {
+            "original"
+        } else {
+            "copied"
+        },
+        broker
+            .logged()
+            .into_iter()
+            .filter(|row| row["step"] == "journal")
+            .collect::<Vec<_>>()
+    );
     broker
 }
 

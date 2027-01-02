@@ -573,7 +573,8 @@ async fn declarations_wait_for_sequence_and_destination_growth_holds_content_unt
         .await
         .unwrap();
     assert!(matches!(
-        b.wait_accepted(queued, std::time::Duration::from_millis(300)).await,
+        tokio::time::timeout(std::time::Duration::from_secs(5),
+            b.wait_accepted(queued, std::time::Duration::from_secs(30))).await.expect("a local confirmation must not wait for the broker timeout"),
         Err(rtk_sdk::SdkError::CeremonyRequired(id)) if id == proposal
     ));
     let rendered = bob.endpoint.proposal(proposal).await.unwrap();

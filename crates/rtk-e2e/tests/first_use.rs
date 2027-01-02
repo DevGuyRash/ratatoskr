@@ -1935,7 +1935,7 @@ fn a_newcomer_is_told_to_declare_and_the_others_hear_where_content_goes() {
     let mut machine = Installation::new();
     // F3 pauses both agents on any unapproved destination, including the
     // diagnostic log declared even when the first agent names no model.
-    let logs = "RTK DEV-LOGS: this build writes private contents to local logs readable by every process of this account";
+    let logs = rtk_env::log::DEVELOPMENT_NOTICE;
     operator_edits(
         machine.state.path(),
         &format!(

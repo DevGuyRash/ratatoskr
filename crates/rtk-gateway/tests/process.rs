@@ -932,7 +932,58 @@ async fn scenario(mut env: Env) {
     })
     .await
     .unwrap();
+    // Stop publication before checking that the authors see exactly what the
+    // gateway signed, including the independently provisioned OAuth connector.
     stop(child).await;
+    let connector = issuer.config.clients[0].principal;
+    rtk_testkit::logged();
+    for (author, connection) in [
+        (&sender, &sender_client),
+        (&second, &second_client),
+        (&third, &third_client),
+    ] {
+        let read = connection.read_through(space, WAIT).await;
+        let seen = author.endpoint.gateway_inventories(space).await.unwrap();
+        if read.is_err()
+            || !seen.iter().any(|inventory| {
+                inventory
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .any(|d| d.name == "scripted connector")
+            })
+        {
+            for row in rtk_testkit::logged()
+                .iter()
+                .rev()
+                .filter(|row| row["level"] == "warn" || row["level"] == "error")
+                .take(20)
+            {
+                eprintln!("{} {} {}", row["step"], row["sentence"], row["outcome"]);
+            }
+            panic!(
+                "connector absent for {} after {read:?}, client {:?}, counts {:?}",
+                author.principal,
+                connection.status().borrow(),
+                seen.iter()
+                    .map(|i| i.declaration.statement.destinations.len())
+                    .collect::<Vec<_>>()
+            );
+        }
+        let proposal = author
+            .endpoint
+            .propose_egress_acknowledgment(space)
+            .await
+            .unwrap();
+        let decision = sdk::confirmed(author, proposal).await;
+        let ack = author
+            .endpoint
+            .approve_with_ceremony(proposal, decision)
+            .await
+            .unwrap();
+        connection.wait_accepted(ack, WAIT).await.unwrap();
+    }
     let inventory_reader = state.path().join("inventory-reader");
     broker_directory(&inventory_reader);
     std::fs::copy(
@@ -962,7 +1013,20 @@ async fn scenario(mut env: Env) {
         .verify(&member.endpoint.device_key())
         .unwrap();
     let destinations = &inventory.declaration.statement.destinations;
-    assert_eq!(destinations.len(), 8);
+    // Four gateway paths, three distinct delegates and their three fetch services.
+    assert_eq!(destinations.len(), 10);
+    for principal in [delegate, bearer_principal, connector] {
+        assert_eq!(
+            destinations
+                .iter()
+                .filter(|d| matches!(
+                    d.kind,
+                    rtk_labels::inventory::DestinationKind::Delegate { .. }
+                ) && d.name.contains(&principal.to_string()))
+                .count(),
+            1
+        );
+    }
     assert_eq!(
         destinations
             .iter()
@@ -1036,6 +1100,7 @@ async fn scenario(mut env: Env) {
         "custodian gateway test operator",
         "scripted fetch client",
         "scripted R1 fetch client",
+        "scripted connector",
     ] {
         assert!(
             destinations
@@ -1044,15 +1109,6 @@ async fn scenario(mut env: Env) {
             "missing {name}"
         );
     }
-    sdk::eventually(&sender.endpoint, || async {
-        !sender
-            .endpoint
-            .gateway_inventories(space)
-            .await
-            .unwrap()
-            .is_empty()
-    })
-    .await;
     let member_label = sender.endpoint.space_info(space).await.unwrap();
     assert_ne!(
         member_label.label,
@@ -1300,12 +1356,22 @@ async fn scenario(mut env: Env) {
                 )
                 .unwrap()
         };
-        assert_eq!(reopen().registrations().await.unwrap().len(), 3);
+        // A restart can renew the connector. Its credentials outlive the
+        // fifteen-minute registrations whose expiry we exercise here.
+        let separate = |items: Vec<DelegateRegistration>| {
+            items
+                .into_iter()
+                .partition::<Vec<_>, _>(|r| r.principal == connector)
+        };
+        let (oauth, configured) = separate(reopen().registrations().await.unwrap());
+        assert!(!oauth.is_empty());
+        assert_eq!(configured.len(), 3);
         assert!(retained(bearer_principal) > 0);
         let shared = retained(delegate);
         assert!(shared > 0);
         reader_clock.set(expires);
-        let remaining = reopen().registrations().await.unwrap();
+        let (still_live, remaining) = separate(reopen().registrations().await.unwrap());
+        assert_eq!(still_live, oauth);
         assert_eq!(remaining, [config.delegates[0].registration.clone()]);
         assert_eq!(retained(bearer_principal), 0);
         assert_eq!(retained(delegate), shared);
@@ -2289,7 +2355,6 @@ async fn scenario(mut env: Env) {
         "signature-invalid"
     );
     // Revoke both the configured capability and the client renewed by OAuth.
-    let connector = issuer.config.clients[0].principal;
     for ended in [delegate, connector] {
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk-gateway"))
             .arg("call")

@@ -186,7 +186,9 @@ impl Installed {
         // Every agent gets its own device at enrollment. Include every binding of
         // this device, even one made after the worker started.
         let mut agents = context.agents.endpoints().await;
-        if matches!(primary.enrolls_as(), crate::endpoint::EnrollAs::Agent) {
+        if matches!(primary.enrolls_as(), crate::endpoint::EnrollAs::Agent)
+            || active.agent().is_some()
+        {
             agents.push(primary);
         }
         let state = self

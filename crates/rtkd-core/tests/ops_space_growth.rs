@@ -53,6 +53,34 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
         b.call::<ops::MessageSend>(&hello).await,
         Outcome::CeremonyRequired,
     );
+    let refresh = EgressRefreshRequest {
+        space: f.space,
+        models: Some(vec!["local".into()]),
+        org_attestations: Vec::new(),
+        secret_destination: None,
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        b.call::<ops::EgressRefresh>(&refresh),
+    )
+    .await
+    .expect("the user needs the decision before the sequencing timeout");
+    let Reply::Reported {
+        outcome: Outcome::CeremonyRequired,
+        proposal_id: Some(id),
+        reason: Some(reason),
+        ..
+    } = response.reply
+    else {
+        panic!("expected the pending growth confirmation");
+    };
+    assert_eq!(id, first);
+    assert!(
+        reason.contains(&format!("rtk confirm {first}"))
+            && reason.contains("rtkd device confirm")
+            && reason.contains("rtk confirm --args @FILE"),
+        "{reason}"
+    );
     // An operation with no words of its own for it names what waits for the human, too.
     assert_eq!(
         proposed(

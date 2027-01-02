@@ -295,11 +295,15 @@ impl ConfinedPeer {
     /// Why the agents of this daemon may not all be confined, and their workspaces.
     async fn agents(&self, watched: &Watched) -> Result<(Option<Lack>, Vec<PathBuf>)> {
         let mut principals = Vec::new();
-        // A person or a service is no agent, whoever types their commands.
+        // A person needs no agent command. An explicit [agent] on that
+        // installation still runs under the primary identity (AgentWorker).
+        let (running, written) = (watched.config.active()?, watched.config.written()?);
         if matches!(
             watched.endpoint.enrolls_as(),
             crate::endpoint::EnrollAs::Agent
-        ) {
+        ) || running.agent().is_some()
+            || written.agent().is_some()
+        {
             principals.push((None, watched.endpoint.principal()));
         }
         for (runtime, directory) in watched.agents.bindings().await {
@@ -308,7 +312,6 @@ impl ConfinedPeer {
                 runtime.principal(),
             ));
         }
-        let (running, written) = (watched.config.active()?, watched.config.written()?);
         let mut lacks = None;
         let mut workspaces = Vec::new();
         for (name, principal) in principals {
