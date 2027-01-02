@@ -74,7 +74,7 @@ fn page() -> PageRequest {
 /// ceremonies by the bridge.
 fn render(base: &Base, proposal: &rtk_proto::Proposal) -> String {
     match proposal.class {
-        rtk_proto::CeremonyClass::HumanApproval => {
+        rtk_proto::CeremonyClass::HumanApproval | rtk_proto::CeremonyClass::DestinationGrowth => {
             base.alice.endpoint.render_proposal(proposal).unwrap().text
         }
         _ => rtk_bridges::identity::render(proposal).unwrap(),
@@ -364,6 +364,32 @@ async fn scenario() {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
+    let held = listed[0]
+        .held
+        .as_deref()
+        .expect("the attacher must review the new destination");
+    let id_to_review = base
+        .alice
+        .endpoint
+        .propose_egress_acknowledgment(space)
+        .await
+        .unwrap();
+    assert!(
+        held.contains(&format!("rtk confirm {id_to_review}")),
+        "{held}"
+    );
+    let pending = proposal_of(&daemon, id_to_review).await;
+    assert!(render(&base, &pending).contains("slack"));
+    let decision = signed(&base, &pending, CeremonyChannel::SeparateDevice);
+    let next = ceremony_id(
+        daemon
+            .call::<ops::Confirm>(&confirm(id_to_review, Some(decision)))
+            .await,
+    );
+    assert_ne!(next, id_to_review);
+    let attachment = proposal_of(&daemon, next).await;
+    assert!(render(&base, &attachment).contains(&id.to_string()));
     daemon.worker_pass().await;
     let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
     assert_ne!(listed[0].state, BridgeState::Waiting);
@@ -854,6 +880,7 @@ async fn attached(base: &Base, daemon: &Daemon) -> RegistrationId {
     for human in [&base.bob, &base.carol] {
         world::acknowledge_growth(human, space, bridge).await;
     }
+    world::review_destinations(&base.alice, space).await;
     daemon.worker_pass().await;
     held_by(&base.bob, space, &[view.registration]).await;
     view.registration

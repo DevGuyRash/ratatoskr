@@ -954,8 +954,13 @@ impl BrokerClient {
                 match self.endpoint.known_status(id).await? {
                     Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
                     Some(OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
+                    Some(OutboxStatus::Queued) => {
+                        if let Some(proposal) = self.endpoint.outbox_confirmation(id).await? {
+                            return Err(SdkError::CeremonyRequired(proposal));
+                        }
+                    }
                     // This session reads the log, which settles what is not known yet.
-                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
+                    Some(OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -974,18 +979,19 @@ impl BrokerClient {
             (Err(_), OutboxStatus::Failed(outcome)) => {
                 Err(self.endpoint.send_refusal(id, outcome).await)
             }
-            (Err(error), OutboxStatus::Queued) => {
+            (Err(error @ SdkError::Outcome(Outcome::DurablyQueued)), OutboxStatus::Queued) => {
                 // Report the state once per wait. An unavailable diagnostic must
                 // never change what the caller knows about a durable submission.
-                let proposal = self
+                let _ = self
                     .endpoint
                     .run(move |ctx| {
                         let Some(entry) = outbox::load(ctx.tx, id)? else {
-                            return Ok(None);
+                            return Ok(());
                         };
                         let space = entry.space;
                         let record = crate::space::load(ctx.tx, space)?;
-                        let first = outbox::first_open(ctx, space)?;
+                        let ahead =
+                            outbox::first_open(ctx, space)?.is_some_and(|first| first.id != id);
                         let waiting = receive::waiting_at_cursor(ctx.tx, space)?;
                         let regressed = crate::contradiction::lost(ctx.tx, space)?;
                         rtk_env::log::note!(
@@ -993,7 +999,7 @@ impl BrokerClient {
                             rtk_env::log::Step::Outbox,
                             "the wait for sequencing ended with the submission still queued",
                             space,
-                            earlier_submission = first.as_ref().is_some_and(|first| first.id != id),
+                            earlier_submission = ahead,
                             prepared = matches!(entry.state, outbox::EntryState::Prepared { .. }),
                             pending_commit = record.pending_commit.is_some(),
                             operational = record.is_operational(),
@@ -1004,29 +1010,9 @@ impl BrokerClient {
                             waiting_at_cursor = waiting,
                             regressed
                         );
-                        // A queued control can be behind another draft held by the same
-                        // ceremony. Report the head's proposal without consuming a notice.
-                        if record.is_operational()
-                            && !waiting
-                            && !regressed
-                            && let Some(first) = first
-                            && matches!(first.state, outbox::EntryState::Queued)
-                            && ctx.identity()?.credential.statement.kind
-                                == rtk_proto::PrincipalKind::Human
-                            && outbox::held_by_pre_send(ctx, &first)?
-                            && let outbox::SendGate::Paused(id) =
-                                outbox::send_gate(ctx, space, Some(first.meta.thread))?
-                        {
-                            return Ok(Some(id));
-                        }
-                        Ok(None)
+                        Ok(())
                     })
                     .await;
-                if let Ok(Some(proposal)) = proposal
-                    && matches!(error, SdkError::Outcome(Outcome::DurablyQueued))
-                {
-                    return Err(SdkError::CeremonyRequired(proposal));
-                }
                 Err(error)
             }
             (accepted, _) => accepted,

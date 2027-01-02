@@ -463,6 +463,12 @@ pub fn unavailable(operation: OperationId, reason: &'static str) -> Result<Value
     crate::api::reported(operation, Outcome::TargetUnavailable, None, Some(reason))
 }
 
+fn audience_confirmation(proposal: rtk_types::ProposalId) -> String {
+    format!(
+        "Sending is paused for a change in membership or plaintext destinations. The submission is saved. Review the change with `rtk confirm {proposal}` or `proposal.get`. If you accept, submit the signed confirmation from a separate deciding device with `confirm`. The queue resumes without resubmission. This does not opt you into a bridge."
+    )
+}
+
 pub fn domain(error: impl HasOutcome) -> Error {
     match (error.proposal(), error.explanation()) {
         (Some(proposal), _) => Error::Ceremony(proposal),
@@ -1080,6 +1086,19 @@ async fn dispatch_scoped(
         }
         error
     });
+    let result = match result {
+        Err(Error::Ceremony(id))
+            if matches!(operation, EgressPublish | EgressRefresh | AdmissionReattest) =>
+        {
+            crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(id),
+                Some(&audience_confirmation(id)),
+            )
+        }
+        other => other,
+    };
     let result = on_probation(result, joins.endpoint.as_ref()).await;
     if operation != Preflight {
         joins.resume_joins().await;
