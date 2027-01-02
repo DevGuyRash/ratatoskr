@@ -824,7 +824,7 @@ fn go_back(
         for unit in &had {
             register(manager, unit)?;
             let saved = saved_state(&unit.name);
-            if saved.exists() {
+            if saved.try_exists()? {
                 mirror(&saved, &service_directory(&unit.name))?;
             }
         }

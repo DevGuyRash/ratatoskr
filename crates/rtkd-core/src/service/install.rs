@@ -1462,7 +1462,7 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     remove_tree(&saved_state(root))?;
     mkdir(&saved_state(root), 0o700)?;
     for (state, copy) in stores(root, services) {
-        if state.exists() {
+        if state.try_exists()? {
             manager::copy_tree(&state, &copy)?;
         }
     }
@@ -1473,7 +1473,7 @@ fn save_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
 /// deleted, so that until it is in place it is still where the next run looks for it.
 fn restore_state(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     for (state, copy) in stores(root, services) {
-        if !copy.exists() {
+        if !copy.try_exists()? {
             continue;
         }
         remove_tree(&state)?;

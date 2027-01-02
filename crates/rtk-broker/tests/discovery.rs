@@ -1630,6 +1630,19 @@ async fn statement_inclusion(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let base = std::fs::read_to_string(&config).unwrap();
+    // The broker previously made the same declaration under an earlier
+    // key. Returning to it must refresh its signature for later readers.
+    let prior =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Broker);
+    let past = rtk_broker::BrokerConfig::parse(&base.replace("7 days", "9 days")).unwrap();
+    let past =
+        rtk_kt::sign_operator_statement(rtk_broker::operator_statement(&past.operator), &prior)
+            .unwrap();
+    std::fs::write(
+        state.join("operator-statements.rce"),
+        rtk_codec::to_vec(&vec![(past.statement.digest().unwrap(), past)]).unwrap(),
+    )
+    .unwrap();
     let mut previous: Option<rtk_kt::LogHead> = None;
     for (days, index) in [(7, 0), (7, 0), (9, 1), (7, 2)] {
         std::fs::write(&config, base.replace("7 days", &format!("{days} days"))).unwrap();
@@ -1680,6 +1693,9 @@ async fn statement_inclusion(env: Env) {
         assert_eq!(earlier.len() as u64, index.saturating_sub(1));
         for entry in earlier {
             let said = entry.statement.unwrap();
+            let keys =
+                rtk_broker::BrokerKeys::load_or_create(&state, rtk_broker::KT_KEY_NAME).unwrap();
+            said.verify(&keys.verifying_key()).unwrap();
             assert_eq!(said.statement.client_ip_retention, "9 days");
             rtk_kt::verify_inclusion(
                 head,
