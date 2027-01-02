@@ -113,12 +113,14 @@ pub async fn operator(
     }
     let dir = config.signing_directory();
     std::fs::create_dir_all(&dir)?;
-    let keys = BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME).map_err(refusal)?;
+    let keys = BrokerKeys::of(&config).map_err(refusal)?;
     let broker = HEXLOWER.encode(keys.broker_id().as_bytes());
     match (space, votes) {
         (None, []) => {
             let key = HEXLOWER.encode(&keys.verifying_key().to_bytes());
             let mut prepared = serde_json::json!({"broker":broker,"key":key,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."});
+            let log = keys.log();
+            prepared["log"] = serde_json::json!({"origin":log.origin,"key":log.key,"guidance":"If independent witnesses watch the former server, name them in this server's configuration too. They know this log by its own name. Members then follow later changes of this server's key by themselves. Otherwise they need the file that the change writes."});
             if config.federation.is_some() {
                 prepared["partners"] = "People of partner organizations come through their own servers. Give each of those operators this key and peering.toml from this server's directory, over two different channels. After the move they run rtkd server peer replace with both. If the replacement listens at another address, run rtkd server peer open with it first, which writes peering.toml anew.".into();
             }

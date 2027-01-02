@@ -238,12 +238,18 @@ pub struct KeyNews {
     pub logged: Vec<rtk_kt::LoggedKeyChange>,
 }
 
+/// The log in which a server enters the changes of its keys, by its name and the key that signs it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLog {
+    pub origin: String,
+    pub key: TransparencyPublicKey,
+}
+
 /// A server's log as somebody pins it who follows the server.
 #[derive(Clone, Copy, Debug)]
 pub struct PinnedLog<'a> {
     pub origin: &'a str,
-    /// The newest key of the log that the reader knows. None for a server that members appointed:
-    /// they know its key and not its log, and these witnesses don't watch it.
+    /// The newest key of the log that the reader knows. None where it knows no log of the server.
     pub key: Option<&'a TransparencyPublicKey>,
     pub witnesses: &'a rtk_kt::WitnessPolicy,
 }
@@ -267,12 +273,12 @@ impl KeyNews {
     /// The same from a stopped server that has lost its stores and asks a partner for its journals.
     /// It cannot show its log, only that it holds the log's key. That is enough for a partner that
     /// heard of the change before, or that pins no independent witnesses.
-    pub(crate) fn offline(keys: &BrokerKeys, origin: &str) -> BrokerResult<Vec<u8>> {
+    pub(crate) fn offline(keys: &BrokerKeys) -> BrokerResult<Vec<u8>> {
         let line = keys.line();
         if line.is_empty() {
             return Ok(Vec::new());
         }
-        let head = CheckpointNote::sign(rtk_kt::LogHead::empty(origin)?, keys.kt_log())?;
+        let head = CheckpointNote::sign(rtk_kt::LogHead::empty(&keys.log_origin)?, keys.kt_log())?;
         let logged = Vec::new();
         Ok(rtk_codec::to_vec(&Self { line, head, logged })?)
     }

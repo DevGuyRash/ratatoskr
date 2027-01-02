@@ -409,7 +409,7 @@ mod tests {
         let cut = crate::cut::Cut::new(old.verifying_key(), Vec::new());
         let now = rtk_env::SystemClock.now();
         old.rotate(directory, None, None, &cut, now).unwrap();
-        KeyNews::decode(&KeyNews::offline(&keys(directory), LOG).unwrap()).unwrap()
+        KeyNews::decode(&KeyNews::offline(&keys(directory)).unwrap()).unwrap()
     }
 
     /// §18.4. An appointed server follows the home of its people to a new key, and to one only.

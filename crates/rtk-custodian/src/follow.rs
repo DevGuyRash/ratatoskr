@@ -33,6 +33,8 @@ pub struct Moved {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Followed {
     pub key: VerifyingKey,
+    /// What the present one signed of its log when it took over. Its later key changes stand there.
+    pub log: Option<rtk_broker::ServerLog>,
     generation: Generation,
     /// Who signed the space's log up to and including which position.
     pub former: Vec<(Seq, VerifyingKey)>,
@@ -152,6 +154,7 @@ impl Followed {
         former.push((statement.anchor.seq, self.key));
         Ok(Self {
             key: signer,
+            log: Some(installed.4.clone()),
             generation: statement.generation,
             former,
         })
@@ -258,6 +261,7 @@ impl Custodian {
         let held = self.followed(&source);
         let from = held.clone().unwrap_or(Followed {
             key: first,
+            log: None,
             generation: Generation(0),
             former: Vec::new(),
         });
@@ -298,6 +302,7 @@ impl Custodian {
                         let left = at.step(current, step, &custodian)?;
                         at = Followed {
                             key: left.key,
+                            log: left.log.clone(),
                             generation: left.generation,
                             former: Vec::new(),
                         };

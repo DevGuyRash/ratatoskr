@@ -1368,7 +1368,7 @@ where
     recovery.require_finished(Some(&config.state.dir))?;
     if let Job::ChangeKeys(cluster, check) = job {
         let directory = config.signing_directory();
-        let keys = BrokerKeys::load_or_create(&directory, KT_KEY_NAME)?;
+        let keys = BrokerKeys::of(config)?;
         let former = crate::blob::succession::Files::new(
             &config.state.dir,
             config.state.former_seed.as_deref(),
@@ -1428,7 +1428,7 @@ where
         change.verify()?;
         return Ok(Opened::Changed(Box::new(change)));
     }
-    let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
+    let mut keys = BrokerKeys::of(config)?;
     // Taken over without stores, this server starts a record of its own, and continues no other.
     let first = matches!(job, Job::Rebuild(_)) || crate::succession::lost::any_kept(config);
     if first {
@@ -1806,7 +1806,7 @@ where
     let (authority, evidence) = (authority?, evidence?);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let signing = config.signing_directory();
-    let mut keys = BrokerKeys::load_or_create(&signing, KT_KEY_NAME)?;
+    let mut keys = BrokerKeys::of(config)?;
     if config.state.successor.is_some() && config.lease != LeaseConfig::Single {
         keys.join_cluster(&signing)?;
         crate::cluster_node::require_files(&config.state.dir)?;
@@ -1999,7 +1999,6 @@ where
     .trust(trust(config)?)
     .allowed_origins(config.server.allowed_origins.clone())
     .behind_proxy(config.server.proxy_ca.is_some())
-    .kt_origin(KT_ORIGIN)
     .member_operated_log(config.state.member_operated_log)
     .restored(restored)
     .acceptance(config.state.acceptance.clone())

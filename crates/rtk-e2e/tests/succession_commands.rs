@@ -1592,6 +1592,9 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
         rtk_env::Clock::now(&rtk_env::SystemClock),
         writer.verifying_key(),
         Default::default(),
+        rtk_broker::BrokerKeys::from_seed(&[9; 32], rtk_broker::KT_KEY_NAME)
+            .unwrap()
+            .log(),
     );
     check_installation_conflict(&mut a, space, proof, &writer).await;
 }

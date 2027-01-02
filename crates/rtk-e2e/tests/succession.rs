@@ -86,7 +86,21 @@ fn connector(env: &Env, pki: &sdk::Pki, addr: SocketAddr) -> rtk_sdk::WssConnect
     )
 }
 
+/// The program proves its own release each time it starts, or it may not take a decision (§20.1).
+async fn verifies_release(member: &sdk::Member, pki: &sdk::Pki) {
+    let update = sdk::release::update(3, pki.now(), &[1, 2]);
+    let verified = member
+        .endpoint
+        .verify_client_release(sdk::release::reviewed(3), update, 0);
+    verified.await.unwrap();
+}
+
 impl Seat {
+    async fn reopens(&mut self, pki: &sdk::Pki) {
+        self.member.reopen(pki).await;
+        verifies_release(&self.member, pki).await;
+    }
+
     async fn new<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
         env: &Env,
         pki: &sdk::Pki,
@@ -114,15 +128,7 @@ impl Seat {
             )
             .await
             .unwrap();
-        member
-            .endpoint
-            .verify_client_release(
-                sdk::release::reviewed(3),
-                sdk::release::update(3, pki.now(), &[1, 2]),
-                0,
-            )
-            .await
-            .unwrap();
+        verifies_release(&member, pki).await;
         let client =
             BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, pki, addr));
         client.connected(sdk::WAIT).await.unwrap();
@@ -667,6 +673,8 @@ async fn probation_after_move() {
         endpoint.wake_granted(id).await.unwrap()
     };
     assert_eq!(calls(&a, [&b, &c]).await, rtk_types::WakeLevel::Normal);
+    // Somebody came after them, which they confirm before they send (§4.3).
+    sdk::confirm_growth(&b.member, space).await;
     assert_eq!(calls(&b, [&a, &c]).await, rtk_types::WakeLevel::None);
     for seat in [a, b, c] {
         seat.client.stop().await.unwrap();
@@ -2308,15 +2316,7 @@ async fn linked_members(
     let mut other = Vec::new();
     for member in [desk, phone] {
         sdk::introduce(&a.member, &member).await;
-        member
-            .endpoint
-            .verify_client_release(
-                sdk::release::reviewed(3),
-                sdk::release::update(3, pki.now(), &[1, 2]),
-                0,
-            )
-            .await
-            .unwrap();
+        verifies_release(&member, pki).await;
         let client = BrokerClient::start_bootstrap(
             member.endpoint.clone(),
             connector(&world.env, pki, first.local_addr()),
@@ -2770,7 +2770,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         })
         .await
         .unwrap();
-        a.member.reopen(&world.pki).await;
+        a.reopens(&world.pki).await;
         let e = &a.member.endpoint;
         assert_eq!(e.appointed_space(space).await.unwrap().0, plan);
         assert!(matches!(
@@ -2783,7 +2783,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         e.succession_vote(space).await.unwrap_err().outcome(),
         Outcome::Fenced
     );
-    a.member.reopen(&world.pki).await;
+    a.reopens(&world.pki).await;
     let e = &a.member.endpoint;
     assert!(!e.succession_routes().await.unwrap().contains(&space));
     assert!(!e.has_successor(space).await.unwrap());
@@ -3264,7 +3264,7 @@ async fn long_tail(controls: bool) {
             let mut certificate = Certificate { offer, ballots };
             for late in [false, true] {
                 if late {
-                    b.member.reopen(&world.pki).await;
+                    b.reopens(&world.pki).await;
                     world.clock.set(61 * 60 * 1000);
                     let mut inspection = certificate.offer.statement.clone();
                     inspection.checked_at = world.pki.now();
@@ -3332,7 +3332,7 @@ async fn long_tail(controls: bool) {
                 .await
                 .unwrap();
             world.clock.set(3 * 24 * 60 * 60 * 1000);
-            b.member.reopen(&world.pki).await;
+            b.reopens(&world.pki).await;
             let returned = &b.member.endpoint;
             assert!(first.consent.statement.expiry < world.pki.now());
             assert_eq!(

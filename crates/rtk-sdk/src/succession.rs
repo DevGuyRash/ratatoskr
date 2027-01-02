@@ -231,7 +231,7 @@ pub(crate) fn join_installed(ctx: &Ctx<'_>, letter: &space::Invitation) -> Resul
     }
     crate::server_keys::take_appointed(ctx.tx, &letter.appointed_keys)?;
     for entry in &incoming {
-        crate::server_keys::take_appointed(ctx.tx, entry.installed.statement.changes())?;
+        crate::server_keys::take_installed(ctx.tx, &entry.installed.statement)?;
     }
     ctx.tx.put(MOVES, letter.space.as_bytes(), &incoming)?;
     ctx.inner.route_change.send_replace(());
@@ -915,7 +915,7 @@ impl Endpoint {
             if proof.0 != statement || proof.voted_key() != proposal.successor {
                 return Err(Outcome::Fenced.into());
             }
-            crate::server_keys::take_appointed(ctx.tx, proof.changes())?;
+            crate::server_keys::take_installed(ctx.tx, proof)?;
             retirement::remember(ctx.tx, decision.votes.iter())?;
             // The comparison was with the server as it is now, under a later key perhaps.
             let present = crate::server_keys::newest(ctx.tx, proposal.successor)?;

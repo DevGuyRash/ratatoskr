@@ -502,6 +502,9 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
             member.endpoint.now(),
             successor,
             Default::default(),
+            rtk_broker::BrokerKeys::from_seed(&[9; 32], rtk_broker::KT_KEY_NAME)
+                .unwrap()
+                .log(),
         ),
         &new.broker,
     )

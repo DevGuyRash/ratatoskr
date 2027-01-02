@@ -2844,6 +2844,9 @@ impl AppointmentFixture {
                         now,
                         to.verifying_key(),
                         Default::default(),
+                        rtk_broker::BrokerKeys::from_seed(&[9; 32], rtk_broker::KT_KEY_NAME)
+                            .unwrap()
+                            .log(),
                     ),
                     to,
                 )
@@ -3092,6 +3095,132 @@ async fn a_secret_follows_its_space_to_the_server_its_members_appointed() {
     custodian.pin_feed(former.verifying_key()).unwrap();
     assert_eq!(read(&custodian, &former).await.0, refused);
     assert_eq!(read(&custodian, &successor).await.0, GateAnswer::Done);
+}
+
+/// §7.6, §18.4. The server that members appointed changes its key later. The custodian follows it by
+/// the witnesses pinned for the home, in the log that the appointed server named when it took over.
+/// The home's log proves nothing for it, and neither does a change that no witness saw.
+#[cfg(feature = "remote-custodian")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_appointed_server_is_followed_through_the_log_it_named() {
+    use rtk_broker::{BrokerKeys, KT_KEY_NAME, KeyNews, succession::Installed};
+    use rtk_custodian::serve::answer_gate;
+    use rtk_kt::{CheckpointNote, NoteRole, TransparencySigningKey, WitnessRecord};
+    let env = Env::new();
+    let custodian = env.open().await;
+    let creator = Creator::new(1);
+    let to = rtk_secrets::policy::Destination::Origin {
+        origin: "https://api.example.test".into(),
+        identity_pin: [0; 32],
+    };
+    let (p, _) = pass_through_policy(&custodian, &creator, to, 5, env.now());
+    import(&custodian, &creator, &p, b"value", env.now()).await;
+
+    let independence = |of: &str| rtk_kt::IndependenceStatement {
+        controlling_entity: format!("entity{of}"),
+        administrators: vec![format!("admin{of}")],
+        hosting_account: format!("account{of}"),
+        state_backend: format!("disk{of}"),
+        infrastructure: vec![format!("rack{of}")],
+    };
+    let witnesses = ["w1.test", "w2.test"]
+        .map(|name| TransparencySigningKey::generate(name, NoteRole::Witness, &mut OsRng).unwrap());
+    let records = witnesses.iter().map(|witness| {
+        let declares = SigningKey::generate(&mut OsRng, KeyClass::Witness);
+        let name = witness.public_key().name().to_owned();
+        let record = WitnessRecord {
+            public_key: witness.public_key(),
+            declared_operator: format!("operator of {name}"),
+            declared_infrastructure: format!("rack of {name}"),
+            cosigning_endpoint: format!("https://{name}"),
+            independence: independence(&name),
+            declaration_key: declares.verifying_key(),
+            declaration_signature: None,
+            name,
+        };
+        record.sign_declaration(&declares).unwrap()
+    });
+    let witnessed = rtk_kt::WitnessPolicy::new(2, records.collect(), independence("host")).unwrap();
+    let home = BrokerKeys::from_seed(&random32(), KT_KEY_NAME).unwrap();
+    let vrf = || rtk_kt::VrfKey::from_secret(&[0x35; 32]);
+    custodian.pin_keys(rtk_custodian::KeyPins {
+        origin: home.log().origin,
+        log_key: home.transparency_key(),
+        vrf: vrf().public_key(),
+        witnesses: witnessed,
+        root: rtk_identity::OrgRoot::new(
+            rtk_types::OrgId::from_bytes([1; 16]),
+            SigningKey::generate(&mut OsRng, KeyClass::OrgRoot).verifying_key(),
+        ),
+    });
+
+    let former = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    custodian.pin_feed(former.verifying_key()).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let keys = || BrokerKeys::load_or_create(directory.path(), KT_KEY_NAME).unwrap();
+    let origin = "appointed.test/kt";
+    let named = keys().with_log_origin(origin).log();
+    let signer = || rtk_testkit::server_keys::signer(directory.path());
+    let successor = signer();
+    let appointment = AppointmentFixture::new(&former, &successor);
+    let handle = p.handle;
+    let read = async |server: &SigningKey| {
+        let GateAnswer::Feed(query) = answer_gate(&custodian, GateCall::Feed { handle }).await
+        else {
+            panic!("the custodian asks for a page")
+        };
+        let page = appointment
+            .signed
+            .page(handle, query.clone(), server, env.now());
+        (answer_gate(&custodian, page).await, query)
+    };
+    let (answer, query) = read(&former).await;
+    assert_eq!(answer, GateAnswer::Done);
+    let mut follow = appointment.follow(&query, env.now(), &former, &successor, &[1, 2], None);
+    let GateCall::Follow { moves, .. } = &mut follow else {
+        unreachable!()
+    };
+    let Installed(statement, at, key, changes, _) = moves[0].installed.statement.clone();
+    let installed = Installed(statement, at, key, changes, named);
+    moves[0].installed = Signed::sign(installed, &successor).unwrap();
+    assert_eq!(answer_gate(&custodian, follow).await, GateAnswer::Done);
+    assert_eq!(read(&successor).await.0, GateAnswer::Done);
+
+    let cut = rtk_broker::cut::Cut::new(successor.verifying_key(), Vec::new());
+    let change = keys().rotate(directory.path(), None, None, &cut, env.now());
+    let change = change.unwrap().verify().unwrap().digest().unwrap();
+    let seed = rtk_testkit::server_keys::log_seed(directory.path());
+    let log_key = TransparencySigningKey::from_seed(KT_KEY_NAME, NoteRole::Log, &seed).unwrap();
+    let news = |origin: &str, signing: &[TransparencySigningKey]| {
+        let store = rtk_kt::MemoryStore::new();
+        let mut log = rtk_kt::TransparencyLog::open(origin, vrf(), store).unwrap();
+        log.append_key_change(change, env.now()).unwrap();
+        let mut head = CheckpointNote::sign(log.head(), &log_key).unwrap();
+        for witness in signing {
+            let signed = rtk_kt::Cosignature::sign(witness, &head, env.now()).unwrap();
+            let signed = signed.to_note_signature(&witness.public_key());
+            head = head.with_signature(signed).unwrap();
+        }
+        let news = KeyNews {
+            line: keys().line(),
+            head,
+            logged: vec![log.logged_key_change(&change).unwrap().unwrap()],
+        };
+        GateCall::FollowKeys(rtk_codec::to_vec(&news).unwrap())
+    };
+    let refused = GateAnswer::Refused(Outcome::SignatureInvalid);
+    for (what, news) in [
+        ("no witness saw it", news(origin, &[])),
+        ("one witness of two", news(origin, &witnesses[..1])),
+        ("another log", news(&home.log().origin, &witnesses)),
+    ] {
+        assert_eq!(answer_gate(&custodian, news).await, refused, "{what}");
+    }
+    assert_eq!(read(&successor).await.0, GateAnswer::Done);
+    let news = news(origin, &witnesses);
+    assert_eq!(answer_gate(&custodian, news).await, GateAnswer::Done);
+    assert_eq!(read(&signer()).await.0, GateAnswer::Done);
+    assert_eq!(read(&successor).await.0, refused);
 }
 
 /// §18.4. The log of a space has no common end, and its members open it again as another one. The

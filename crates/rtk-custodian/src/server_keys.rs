@@ -70,37 +70,39 @@ impl Custodian {
     pub(crate) async fn follow_keys(&self, news: &[u8]) -> Result<GateAnswer> {
         let refused = |reason| Error::new(Outcome::SignatureInvalid, reason);
         let news = KeyNews::decode(news).map_err(|_| Outcome::Malformed)?;
-        // Each server with its organization's pins, and whether the log they name is its own.
+        // Each server with its organization's pins, and with its own log where members appointed it.
         let mut known = Vec::new();
         if let Some(home) = self.feed_key()? {
-            known.push((home, self.pins(), true));
+            known.push((home, self.pins(), None));
         }
         if let Some(partners) = self.inner.partners.get() {
             for (key, pins) in &partners.listed {
-                known.push((self.newest_key(*key), Some(pins.clone()), true));
+                known.push((self.newest_key(*key), Some(pins.clone()), None));
             }
         }
         let moved: Vec<_> = {
             let followed = self.inner.followed.read().unwrap_or_else(lock_failed);
-            let servers = followed.values().map(|at| (at.key, at.first()));
+            let servers = followed
+                .values()
+                .map(|at| (at.key, at.first(), at.log.clone()));
             servers.collect()
         };
-        for (key, first) in moved {
-            known.push((key, self.pins_of(&self.newest_key(first))?, false));
+        for (key, first, log) in moved {
+            known.push((key, self.pins_of(&self.newest_key(first))?, log));
         }
         let staleness = self.inner.bounds.kt_max_staleness();
         let now = self.now();
         let steps = self
             .compute(move || -> Result<Vec<ServerKeyRotation>> {
-                let (key, pins, own) = known
+                let (key, pins, appointed) = known
                     .iter()
                     .find(|(key, ..)| news.line.since(key).is_ok())
                     .ok_or_else(|| refused("the change leads away from no server known here"))?;
                 let steps = match pins {
                     Some(pins) => {
                         let log = PinnedLog {
-                            origin: &pins.origin,
-                            key: own.then_some(&pins.log_key),
+                            origin: appointed.as_ref().map_or(&pins.origin, |log| &log.origin),
+                            key: Some(appointed.as_ref().map_or(&pins.log_key, |log| &log.key)),
                             witnesses: &pins.witnesses,
                         };
                         news.follow(key, &log, now, staleness)

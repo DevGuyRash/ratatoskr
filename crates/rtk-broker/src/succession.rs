@@ -666,13 +666,15 @@ pub struct Appointment {
 
 /// The successor acknowledges the exact statement only after applying it. The last part has the
 /// changes that lead from the key that the voters named to the one that signs here. It is empty
-/// where both are the same.
+/// where both are the same. The log is where this server enters its later key changes, so that
+/// whoever accepts it here follows them like those of the home (§7.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Installed(
     pub SuccessionStatement,
     pub Timestamp,
     pub VerifyingKey,
     pub KeyLine,
+    pub crate::ServerLog,
 );
 
 impl Installed {
@@ -682,7 +684,13 @@ impl Installed {
         keys: &crate::BrokerKeys,
     ) -> BrokerResult<Self> {
         let changes = keys.as_named(&statement.new_broker)?.since;
-        Ok(Self(statement, at, keys.verifying_key(), changes))
+        Ok(Self(
+            statement,
+            at,
+            keys.verifying_key(),
+            changes,
+            keys.log(),
+        ))
     }
 
     /// The other endpoint may have appointed a different eligible broker.

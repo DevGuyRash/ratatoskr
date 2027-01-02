@@ -17,7 +17,7 @@
 pub mod cut;
 mod rotation;
 pub(crate) use rotation::{Former, Words};
-pub use rotation::{KeyChange, KeyLine, KeyNews, PinnedLog, ServerKeyRotation};
+pub use rotation::{KeyChange, KeyLine, KeyNews, PinnedLog, ServerKeyRotation, ServerLog};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +57,7 @@ pub struct BrokerKeys {
     #[cfg(feature = "postgres")]
     pub(crate) relay: rtk_crypto::AeadKey,
     pub(crate) mirror: rtk_crypto::AeadKey,
+    log_origin: String,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
     kt_host: TransparencySigningKey,
@@ -75,6 +76,33 @@ impl BrokerKeys {
             load_or_create_seed(&path)?;
         }
         rotation::open(dir, log_name)
+    }
+
+    /// The keys of the server that `config` describes. One that members appointed (§18.4) names its
+    /// log by the first key it had: a witness knows each log by its name alone, and keeps one key
+    /// for it, so the home's witnesses can sign for both.
+    pub fn of(config: &crate::BrokerConfig) -> BrokerResult<Self> {
+        let directory = config.signing_directory();
+        let mut keys = Self::load_or_create(&directory, crate::KT_KEY_NAME)?;
+        if config.state.successor.is_some() {
+            let first = data_encoding::HEXLOWER.encode(keys.original_id().as_bytes());
+            keys.log_origin = format!("{}/{first}", crate::KT_ORIGIN);
+        }
+        Ok(keys)
+    }
+
+    /// Name the log otherwise (in-process brokers and tests).
+    pub fn with_log_origin(mut self, origin: impl Into<String>) -> Self {
+        self.log_origin = origin.into();
+        self
+    }
+
+    /// The log that this server enters its key changes in.
+    pub fn log(&self) -> ServerLog {
+        ServerLog {
+            origin: self.log_origin.clone(),
+            key: self.transparency_key(),
+        }
     }
 
     /// Derive the keys from a seed (in-process brokers and tests).
@@ -138,6 +166,7 @@ impl BrokerKeys {
             #[cfg(feature = "postgres")]
             relay: rtk_crypto::AeadKey::from_bytes(kept(server, b"enrollment-relay/1")?),
             mirror: rtk_crypto::AeadKey::from_bytes(kept(own, b"sealed-journal-mirror/1")?),
+            log_origin: crate::KT_ORIGIN.to_owned(),
             kt_log,
             webhook: kept(own, b"webhook")?,
             kt_host,

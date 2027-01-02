@@ -507,7 +507,7 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
     if (&installed.0, installed.1, installed.voted_key()) != (&plan.statement, ready.at, named) {
         return Err(Outcome::Fenced.into());
     }
-    crate::server_keys::take_appointed(ctx.tx, installed.changes())?;
+    crate::server_keys::take_installed(ctx.tx, installed)?;
     let source = plan.statement.space;
     let device = agreed_device(ctx, dest, plan.organizer)?;
     let issuer =

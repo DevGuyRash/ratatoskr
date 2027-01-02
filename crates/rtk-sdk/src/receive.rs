@@ -3380,12 +3380,7 @@ pub(crate) fn judge_withheld(
     let clear = crate::transparent::travels(&record, &deliver.header.statement.kind)?;
     let mls = deliver.mls.clone();
     let opened = UnvalidatedMessage::from(deliver)
-        .open(
-            &sequencer,
-            &sender.device_key,
-            &aad,
-            plaintext,
-        )?
+        .open(&sequencer, &sender.device_key, &aad, plaintext)?
         .in_the_clear(clear);
     let Processed::Done(mut report) =
         take_opened(ctx, &record, opened, &sender, mls, plaintext, bundle)?

@@ -9,7 +9,9 @@
 //! ([`rtk_broker::cut`]). For everything else the server has to answer again under its present key.
 
 use rtk_broker::cut::{CutItem, CutProof, CutQuery, Vouched};
-use rtk_broker::{KeyChange, KeyNews, PinnedLog, ServerKeyRotation};
+use rtk_broker::{
+    KeyChange, KeyNews, PinnedLog, ServerKeyRotation, ServerLog, succession::Installed,
+};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{Signed, SignedAnnotation, Statement};
 use rtk_types::{HasOutcome, Outcome, Seq, SpaceId};
@@ -28,6 +30,8 @@ const VOUCHED: &str = "server-key-vouched";
 const PATHS: &str = "server-key-vouched-path";
 /// What the home server last showed of its key changes, for the custodians this endpoint feeds.
 const NEWS: &str = "server-key-news";
+/// The log of a server that members appointed, by the key it installed itself with (§18.4).
+const LOGS: &str = "appointed-server-log";
 /// A position to ask the server about, because a retired key signed what was shown for it.
 const ASKED: &str = "server-key-asked";
 
@@ -77,13 +81,34 @@ impl std::ops::Deref for Trust {
     }
 }
 
-/// What a server's changes are held against. A server that members appointed (§18.4) is not the one
-/// whose log is pinned, so where that has independent witnesses, they can't speak for it.
-fn pinned_log(kt: &crate::KtTrust, own: bool) -> PinnedLog<'_> {
+/// What a server's changes are held against: the home's log as it is pinned, and for a server that
+/// members appointed (§18.4) the one it signed when it took over. The same witnesses count for both.
+fn pinned_log<'a>(kt: &'a crate::KtTrust, appointed: Option<&'a Appointed>) -> PinnedLog<'a> {
+    let (origin, key) = match appointed {
+        None => (kt.origin.as_str(), Some(&kt.log_key)),
+        Some(Appointed(None)) => ("", None),
+        Some(Appointed(Some(log))) => (log.origin.as_str(), Some(&log.key)),
+    };
     PinnedLog {
-        origin: &kt.origin,
-        key: own.then_some(&kt.log_key),
+        origin,
+        key,
         witnesses: &kt.witnesses,
+    }
+}
+
+/// What an appointed server signed of its log, where this endpoint holds that.
+struct Appointed(Option<ServerLog>);
+
+impl Appointed {
+    /// The one that is known by `key` now.
+    fn known_by(tx: &Tx<'_>, key: VerifyingKey) -> Result<Self> {
+        let earlier = led_to(tx, key)?.into_iter().map(|change| change.previous);
+        for key in earlier.chain([key]) {
+            if let Some(log) = tx.get(LOGS, &key.to_bytes())? {
+                return Ok(Self(Some(log)));
+            }
+        }
+        Ok(Self(None))
     }
 }
 
@@ -236,6 +261,16 @@ pub(crate) fn take_appointed<'a>(
             tx,
             line.since(&first).map_err(|_| Outcome::SignatureInvalid)?,
         )?;
+    }
+    Ok(())
+}
+
+/// The appointed server took over: its changes until then count, and its log for those after it.
+pub(crate) fn take_installed(tx: &Tx<'_>, installed: &Installed) -> Result<()> {
+    take_appointed(tx, installed.changes())?;
+    // Whoever took one of its keys later cannot name another log.
+    if Appointed::known_by(tx, installed.2)?.0.is_none() {
+        tx.put(LOGS, &installed.2.to_bytes(), &installed.4)?;
     }
     Ok(())
 }
@@ -467,10 +502,14 @@ impl Endpoint {
         let steps = self
             .run_changed(move |ctx| {
                 let listed = crate::partner::find(ctx.tx, org)?.ok_or(Outcome::NotAdmitted)?;
+                let server = appointed.unwrap_or(listed.broker.broker);
+                let appointed = appointed
+                    .map(|key| Appointed::known_by(ctx.tx, key))
+                    .transpose()?;
                 let steps = news
                     .follow(
-                        &appointed.unwrap_or(listed.broker.broker),
-                        &pinned_log(&listed.kt, appointed.is_none()),
+                        &server,
+                        &pinned_log(&listed.kt, appointed.as_ref()),
                         ctx.now,
                         ctx.bounds()?.kt_max_staleness(),
                     )
@@ -504,10 +543,13 @@ impl Endpoint {
         let home = self.is_home_server(&pinned);
         let steps = self
             .run_changed(move |ctx| {
+                let appointed = (!home)
+                    .then(|| Appointed::known_by(ctx.tx, pinned))
+                    .transpose()?;
                 let steps = news
                     .follow(
                         &pinned,
-                        &pinned_log(&kt, home),
+                        &pinned_log(&kt, appointed.as_ref()),
                         ctx.now,
                         ctx.bounds()?.kt_max_staleness(),
                     )

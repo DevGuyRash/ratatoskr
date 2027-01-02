@@ -1658,7 +1658,10 @@ fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evi
             &device(10),
             b,
             &device(11),
-            (&signer(60, KeyClass::Broker).verifying_key(), &signer(60, KeyClass::Broker).verifying_key()),
+            (
+                &signer(60, KeyClass::Broker).verifying_key(),
+                &signer(60, KeyClass::Broker).verifying_key(),
+            ),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",
@@ -1967,7 +1970,10 @@ fn same_device_checkpoint_equivocation_identifies_the_member_and_requires_ceremo
             &member,
             right,
             right_device,
-            (&signer(60, KeyClass::Broker).verifying_key(), &signer(60, KeyClass::Broker).verifying_key()),
+            (
+                &signer(60, KeyClass::Broker).verifying_key(),
+                &signer(60, KeyClass::Broker).verifying_key(),
+            ),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",

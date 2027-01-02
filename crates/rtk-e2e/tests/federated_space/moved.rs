@@ -2,12 +2,16 @@
 //! (PRD §18.4). The partner's member stays at the home server, which passes the requests on.
 use super::*;
 use rtk_broker::succession::{Appointment, Offer, Proposal, propose};
+use rtk_broker::witnessing::{JournalWitnessing, WitnessNetwork};
 use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases, federation::FederationSettings, wire};
 use rtk_proto::{BrokerId, CeremonyChannel, CeremonyDecision, Signed};
 use rtk_store::{SqliteJournalStore, SqlitePrimaryStore};
 use std::collections::BTreeMap;
 
 const SECOND: [u8; 32] = [0x5c; 32];
+const JOURNALS: &str = "sdk.test/second-journals";
+/// The name of the replacement's own log, which its installation signs.
+const LOG: &str = "sdk.test/kt/second";
 type Server = Broker<SqlitePrimaryStore, SqliteJournalStore>;
 
 /// The stores that A's lost server left, and the peer entry of the one that takes over.
@@ -82,8 +86,19 @@ impl Move {
     }
 
     async fn start(&self, world: &World, decision: Option<Appointment>) -> Server {
+        self.start_watched(world, decision, None).await
+    }
+
+    async fn start_watched(
+        &self,
+        world: &World,
+        decision: Option<Appointment>,
+        witnessing: Option<JournalWitnessing>,
+    ) -> Server {
         let [_, (b, _)] = world.sites.as_ref().unwrap();
-        let keys = BrokerKeys::load_or_create(&self.signing, "rtk.broker.kt").unwrap();
+        let keys = BrokerKeys::load_or_create(&self.signing, "rtk.broker.kt")
+            .unwrap()
+            .with_log_origin(LOG);
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
             self.primary.clone(),
@@ -107,6 +122,9 @@ impl Move {
         });
         if let Some(decision) = decision {
             builder = builder.succeed(decision);
+        }
+        if let Some(witnessing) = witnessing {
+            builder = builder.journal_witnessing(witnessing);
         }
         builder.start().await.unwrap()
     }
@@ -137,6 +155,108 @@ impl Move {
         let again = site.start(&world.env, peers, options).await;
         wait_peered(&again, self.site.id()).await;
         world.b = Some(again);
+    }
+}
+
+/// The two witnesses that the lost server's people pinned, running. Each of them knows that server's
+/// log, keeps one key for each name, and takes on a log with a name that it doesn't know yet.
+async fn pinned_witnesses(world: &World) -> JournalWitnessing {
+    use rtk_kt::{AddCheckpointRequest, MemoryStore, Witness};
+    let pins = &world.a_pki.kt_trust;
+    let mut policy = pins.witnesses.clone();
+    policy.witnesses.truncate(2);
+    let mut internal = Vec::new();
+    for (seed, record) in (1..).zip(&mut policy.witnesses) {
+        let certificate = world.env.ca.issue_localhost();
+        let key = certificate.key_der().secret_der().to_vec();
+        let identity = rtk_net::tls::TlsIdentity::from_pkcs8(certificate.chain(), key.into());
+        let clock = std::sync::Arc::new(rtk_env::SystemClock);
+        let tls = rtk_net::tls::server_config(&identity.unwrap(), None, clock).unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(tls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        record.cosigning_endpoint = format!("https://{address}/witness");
+        *record = record
+            .clone()
+            .sign_declaration(&sdk::release::signer(seed, rtk_crypto::KeyClass::Witness))
+            .unwrap();
+        internal.push((format!("https://{address}"), vec![address.ip()]));
+        let witness = Witness::new(
+            record.clone(),
+            sdk::release::witness_key(seed),
+            pins.log_key.clone(),
+            pins.origin.clone(),
+            MemoryStore::new(),
+            Default::default(),
+        );
+        let witness = std::sync::Arc::new(std::sync::Mutex::new(witness.unwrap()));
+        let answer = move |path: &str, body: &[u8]| {
+            #[derive(serde::Deserialize)]
+            struct Registration {
+                origin: String,
+                key: rtk_kt::TransparencyPublicKey,
+            }
+            let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+            let mut witness = witness.lock().unwrap();
+            if path.ends_with("/register") {
+                let log: Registration = serde_json::from_slice(body).unwrap();
+                let known = witness.register_deployment(&log.origin, log.key, now);
+                return (if known.is_ok() { 200 } else { 503 }, Vec::new());
+            }
+            if path.ends_with("/add-checkpoint") {
+                let request = AddCheckpointRequest::parse(body).unwrap();
+                let answer = witness.add_checkpoint(&request, now);
+                return (answer.status as u16, answer.wire_body().unwrap().1);
+            }
+            let asked = path.rsplit('/').nth(1).unwrap();
+            let origins = [LOG, JOURNALS];
+            let origin = origins.into_iter().find(|origin| {
+                data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(origin.as_bytes())) == asked
+            });
+            match origin.and_then(|origin| witness.latest_cosigned(origin).unwrap()) {
+                Some(note) => (200, note.as_bytes().to_vec()),
+                None => (404, Vec::new()),
+            }
+        };
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (tls, answer) = (tls.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let Ok(stream) = tls.accept(stream).await else {
+                        return;
+                    };
+                    let service = hyper::service::service_fn(
+                        move |request: hyper::Request<hyper::body::Incoming>| {
+                            let answer = answer.clone();
+                            async move {
+                                use http_body_util::BodyExt;
+                                let path = request.uri().path().to_owned();
+                                let body = request.into_body().collect().await?.to_bytes();
+                                let (status, body) = answer(&path, &body);
+                                let body = http_body_util::Full::new(bytes::Bytes::from(body));
+                                let response = hyper::Response::builder().status(status);
+                                Ok::<_, hyper::Error>(response.body(body).unwrap())
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+    }
+    JournalWitnessing {
+        policy,
+        origin: JOURNALS.into(),
+        retained_heads: world.env.path("second-heads.rce"),
+        network: WitnessNetwork {
+            ca: vec![world.env.ca.cert_der().to_vec()],
+            internal_destinations: internal,
+        },
     }
 }
 
@@ -385,9 +505,11 @@ async fn journey() {
     world.b.take().unwrap().stop().await;
 }
 
-/// The replacement changes its key after the move. The partner's server and the partner's member
-/// follow it, each by the change that both keys signed, without anybody's help. Afterwards the
-/// partner's member adds somebody from the own organization (PRD §18.1, §18.4).
+/// The replacement changes its key after the move. Its own member, the partner's server and the
+/// partner's member follow it without anybody's help. The members pinned independent witnesses for
+/// the lost server's log: they follow once these signed the log that the replacement named when it
+/// took over, and not before. Afterwards the partner's member adds somebody from the own
+/// organization (PRD §7.6, §18.1, §18.4).
 #[test]
 fn the_partner_follows_a_replacement_to_its_new_key() {
     on_stack(changed_key);
@@ -396,12 +518,7 @@ fn the_partner_follows_a_replacement_to_its_new_key() {
 async fn changed_key() {
     let (mut world, mut alice, bob, space, moving, second) = goes_on().await;
     let (ours, theirs) = (&alice.member.endpoint, &bob.member.endpoint);
-    // Nobody independent watches this organization's log. Where somebody did, they would know the
-    // lost server's log only, and the partner's members would wait for the change in a file.
-    let pins = &mut world.a_pki.kt_trust;
-    let host = pins.witnesses.witnesses[0].clone();
-    pins.witnesses = rtk_kt::WitnessPolicy::member_operated(host).unwrap();
-    pins.origin = "rtk.broker/kt".into();
+    assert!(!world.a_pki.kt_trust.witnesses.is_member_operated());
     let [_, list] = lists(&world, &moving);
     theirs.trust_partners(Some(list)).await.unwrap();
     alice.client.stop().await.unwrap();
@@ -411,8 +528,27 @@ async fn changed_key() {
     let new = moving.changes_keys(&world);
     assert_ne!(new, old);
 
+    // Nobody but the server says so yet.
     let second = moving.start(&world, None).await;
     assert_eq!(second.verifying_key(), new);
+    let unseen = BrokerClient::start_successor(
+        ours.clone(),
+        connector(&world.env, &world.a_pki, second.local_addr()),
+        space,
+    );
+    let mut status = unseen.status();
+    let refused = status.wait_for(|status| {
+        let unproven = rtk_types::Outcome::SignatureInvalid;
+        matches!(status, rtk_sdk::ClientStatus::Disconnected(Some(why)) if *why == unproven)
+    });
+    tokio::time::timeout(WAIT, refused).await.unwrap().unwrap();
+    unseen.stop().await.unwrap();
+    assert_eq!(ours.sequencer_key(space).await.unwrap(), old);
+    assert_eq!(theirs.sequencer_key(space).await.unwrap(), old);
+    second.shutdown().await;
+
+    let witnesses = pinned_witnesses(&world).await;
+    let second = moving.start_watched(&world, None, Some(witnesses)).await;
     alice.client = BrokerClient::start_successor(
         ours.clone(),
         connector(&world.env, &world.a_pki, second.local_addr()),

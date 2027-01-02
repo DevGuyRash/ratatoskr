@@ -60,7 +60,6 @@ pub struct BrokerBuilder<P, J> {
     member_network: Option<rtk_net::Network>,
     router: Router,
     state_dir: PathBuf,
-    kt_origin: String,
     restored: bool,
     file_fence: Option<rtk_types::Timestamp>,
     acceptance: Option<crate::journal::Acceptance>,
@@ -168,7 +167,6 @@ where
             suppressed_cards: Vec::new(),
             moderators: Default::default(),
             state_dir,
-            kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
             file_fence: None,
             acceptance: None,
@@ -355,7 +353,7 @@ where
 
     /// The KT log's origin name.
     pub fn kt_origin(mut self, origin: impl Into<String>) -> Self {
-        self.kt_origin = origin.into();
+        self.keys = self.keys.with_log_origin(origin);
         self
     }
 
@@ -679,7 +677,7 @@ where
         })?;
         let kt = crate::kt::KtLog::open(
             &self.state_dir.join(crate::kt::DATABASE),
-            &self.kt_origin,
+            &self.keys.log().origin,
             self.keys.kt_vrf(),
             self.restored,
         )?;
@@ -745,7 +743,7 @@ where
             .transpose()?;
         let (log_key, seen_by) = former.map(|heads| (heads.log_key, heads.policy)).unzip();
         let home_log = crate::partner_keys::HomeLog {
-            origin: self.kt_origin.clone(),
+            origin: crate::KT_ORIGIN.to_owned(),
             key: log_key,
             witnesses: seen_by
                 .or_else(|| self.witnessing.as_ref().map(|config| config.policy.clone())),

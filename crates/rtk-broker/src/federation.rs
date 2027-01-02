@@ -5187,7 +5187,7 @@ impl Fetch {
             to: links.present_id(peer),
             exporter,
             at: clock.now(),
-            key_changes: crate::KeyNews::offline(keys, crate::launch::KT_ORIGIN)?,
+            key_changes: crate::KeyNews::offline(keys)?,
         };
         wire.send(&PeerMessage::FetchJournals(Signed::sign(
             hello,

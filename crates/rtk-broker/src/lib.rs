@@ -147,7 +147,8 @@ pub use journal::{Acceptance, RestoreReport, SPACE_CLOSED, ServingMode, Witnesse
 pub use journal_move::{move_journals, move_journals_held};
 pub use journal_report::{JournalReport, JournalSeen};
 pub use keys::{
-    BrokerKeys, KeyChange, KeyLine, KeyNews, PinnedLog, ServerKeyRotation, cut, export_journal_key,
+    BrokerKeys, KeyChange, KeyLine, KeyNews, PinnedLog, ServerKeyRotation, ServerLog, cut,
+    export_journal_key,
 };
 pub use kt::{KtLog, logged_principals};
 pub use launch::{
