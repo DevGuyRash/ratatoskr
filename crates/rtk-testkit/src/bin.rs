@@ -191,18 +191,20 @@ pub fn logged() -> Vec<serde_json::Value> {
     };
     static START: Once = Once::new();
     START.call_once(|| start(Program::Daemon, Some(test_logs()), PRIVATE));
-    // The writer keeps the order, so once this entry is there all before it are.
+    // The writer keeps the order, so once this entry is there all before it are. A full queue drops
+    // entries, this one as well, so it is written until it arrives.
     static MARK: AtomicU64 = AtomicU64::new(0);
     let mark = MARK.fetch_add(1, Ordering::Relaxed);
-    note!(Debug, Step::Process, "log read by a test", mark);
-    loop {
+    for _ in 0..1000 {
+        note!(Debug, Step::Process, "log read by a test", mark);
+        std::thread::sleep(std::time::Duration::from_millis(10));
         let mut rows = read(PRIVATE, &test_logs(), Default::default()).expect("test log");
         rows.retain(|row| row["pid"] == std::process::id());
         if rows.iter().any(|row| row["fields"]["mark"] == mark) {
             return rows;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    panic!("the diagnostic log of this test takes no entries");
 }
 
 fn print_tails(logs: &Path) {

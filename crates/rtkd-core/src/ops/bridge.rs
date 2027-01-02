@@ -7,7 +7,6 @@
 //! consent projection their own manifest opts into. The bridge is a separate member endpoint; it
 //! never acts under this principal's authority.
 use super::*;
-use rtk_env::log::{Step, note};
 
 /// What a build without bridges says (PRD §22.8: an optional capability is `capability-absent`).
 #[cfg(not(feature = "notify"))]
@@ -107,6 +106,7 @@ pub(crate) mod enabled {
         store::BridgeStore,
     };
     use rtk_env::Clock;
+    use rtk_env::log::{Step, note};
     use rtk_types::{PrincipalId, RegistrationId, SpaceId};
     use serde::{Deserialize, Serialize};
     use std::{collections::BTreeMap, sync::Mutex, time::Duration};

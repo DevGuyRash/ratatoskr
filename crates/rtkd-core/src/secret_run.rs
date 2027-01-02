@@ -2,7 +2,6 @@
 //! placement; the SDK owns authority and journal-before-call. This assembler sees no value.
 use crate::{Result, delegates::Live, ops::DispatchContext};
 use rtk_api::{OperationId, dto::RunRequest};
-use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use serde_json::Value;
 use std::sync::Arc;
@@ -55,6 +54,7 @@ pub(crate) mod implementation {
     use rtk_api::dto::{SecretMount, SecretPlacement};
     use rtk_crypto::{KeyClass, OsRng, SigningKey};
     use rtk_custodian::protocol::{GateAnswer, GateCall, GateFacts, UseAnswer, UseCall};
+    use rtk_env::log::{Step, note};
     use rtk_proto::{Signed, UseEffect, UseRequest, UseResult};
     use rtk_sdk::{
         CallResult, EffectPermit, EffectRunner, ExternalDeclaration, ExternalResponse,
@@ -243,15 +243,15 @@ pub(crate) mod implementation {
                     Ok(()) if accounted => {
                         open.fetch_sub(1, Ordering::SeqCst);
                     }
-                    Ok(()) => rtk_env::log::note!(
+                    Ok(()) => note!(
                         Warn,
-                        rtk_env::log::Step::Tool,
+                        Step::Tool,
                         "a use of a secret could not be entered in the ledger; it is recorded as unknown",
                         outcome = Outcome::OutcomeUnknown { reason: None }
                     ),
-                    Err(error) => rtk_env::log::note!(
+                    Err(error) => note!(
                         Warn,
-                        rtk_env::log::Step::Tool,
+                        Step::Tool,
                         "how a use of a secret ended could not be recorded; it stays unknown",
                         outcome = error.outcome()
                     ),
@@ -969,9 +969,9 @@ pub(crate) mod implementation {
         let steps = match run_steps(binding, system).await {
             Ok(steps) => steps?,
             Err(error) => {
-                rtk_env::log::note!(
+                note!(
                     Info,
-                    rtk_env::log::Step::Tool,
+                    Step::Tool,
                     "the run has no request for its uses; this one asks for itself",
                     outcome = error.outcome()
                 );
