@@ -46,6 +46,21 @@ pub(crate) async fn usable(
     .await
 }
 
+/// The journal's receipt for the attempt that `request` names, if it names one.
+pub(crate) async fn attempt_proof(
+    runtime: &crate::endpoint::EndpointRuntime,
+    request: &rtk_proto::UseRequest,
+) -> Result<Option<Box<rtk_proto::custody::AttemptProof>>> {
+    if !matches!(request.effect, UseEffect::Journaled { .. }) {
+        return Ok(None);
+    }
+    let client = runtime.sequencer().await?;
+    client
+        .attempt_proof(request)
+        .await
+        .map_err(crate::ops::domain)
+}
+
 /// Refuse a use of `clause` where the space asks for a higher enforcement class than this device
 /// declares, or than `path`, the class this one use really has: a tool that `rtk run` confined has
 /// X2, and a use this daemon makes for an unconfined caller or a worker X1 (§6.15, §12.6).
@@ -412,10 +427,7 @@ impl BoundUses {
                 .map_err(crate::ops::domain)?
                 .longest_token(true),
         )?;
-        let attempt = endpoint
-            .attempt_proof(&request)
-            .await
-            .map_err(crate::ops::domain)?;
+        let attempt = attempt_proof(&runtime, &request).await?;
         let call = rtk_sdk::secret_driver::bound::signed_call(
             &key,
             request,

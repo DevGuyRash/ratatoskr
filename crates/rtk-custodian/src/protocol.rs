@@ -605,6 +605,10 @@ pub struct RelayNarrowing {
 pub struct ReserveProofItem {
     pub annotation: rtk_proto::SignedAnnotation,
     pub body: ReserveProofBody,
+    /// Where the sequencer replaced the key that signed the annotation: what shows that this key
+    /// had vouched for the position before (§7.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vouched: Vec<rtk_broker::cut::CutProof>,
 }
 /// A member message, with the exact padded plaintext opening of a `state` message, or a broker
 /// notice's canonical encoding.

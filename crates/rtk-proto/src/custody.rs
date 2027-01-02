@@ -303,6 +303,21 @@ pub struct AttemptProof {
 }
 
 impl AttemptProof {
+    /// What the sequencer signed about this attempt.
+    pub fn committed(&self) -> Result<Signed<crate::AttemptCommit>, Outcome> {
+        let event = crate::EvidenceEvent::Attempt(Box::new(self.event.clone()))
+            .dedup_key()
+            .map_err(|_| Outcome::Malformed)?;
+        Ok(Signed {
+            statement: crate::AttemptCommit {
+                space: self.space,
+                position: self.position,
+                event,
+            },
+            signature: self.commit,
+        })
+    }
+
     /// Whether the sequencer whose key is `sequencer` holds this attempt durably, `executor` signed
     /// it, and it is for exactly the operation the opening names. Returns the external key the
     /// attempt goes out under.
@@ -311,19 +326,9 @@ impl AttemptProof {
         sequencer: &VerifyingKey,
         executor: &VerifyingKey,
     ) -> Result<[u8; 32], Outcome> {
-        let event = crate::EvidenceEvent::Attempt(Box::new(self.event.clone()))
-            .dedup_key()
-            .map_err(|_| Outcome::Malformed)?;
-        Signed {
-            statement: crate::AttemptCommit {
-                space: self.space,
-                position: self.position,
-                event,
-            },
-            signature: self.commit,
-        }
-        .verify(sequencer)
-        .map_err(|_| Outcome::JournalUnavailable)?;
+        self.committed()?
+            .verify(sequencer)
+            .map_err(|_| Outcome::JournalUnavailable)?;
         let record = self
             .event
             .record()

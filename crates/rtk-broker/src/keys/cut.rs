@@ -96,20 +96,22 @@ impl CutProof {
     }
 }
 
-/// Whether one of `proofs` shows that a key which `changes` finds retired signed `annotation` and
+/// The key that signed `annotation`, if `changes` finds it retired and one of `proofs` shows that it
 /// had vouched for exactly that before.
-pub(crate) fn vouches(
+pub fn voucher(
     proofs: &[CutProof],
     annotation: &SignedAnnotation,
     changes: impl Fn(&VerifyingKey) -> Option<KeyChange>,
-) -> bool {
-    proofs.iter().take(PATHS).any(|proof| {
+) -> Option<VerifyingKey> {
+    let mut proofs = proofs.iter().take(PATHS);
+    let found = proofs.find(|proof| {
         annotation.verify(&proof.retired).is_ok()
             && changes(&proof.retired).is_some_and(|change| {
                 matches!(proof.verify(&change), Ok(Vouched::Item(item))
                     if *item == CutItem::of(&annotation.statement))
             })
-    })
+    });
+    found.map(|proof| proof.retired)
 }
 
 /// Which positions of a space a member wants shown.

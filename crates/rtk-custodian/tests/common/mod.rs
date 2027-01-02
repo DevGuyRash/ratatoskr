@@ -1224,6 +1224,7 @@ pub fn reserve_message(
             header: Box::new(header),
             opening: Some(plaintext.to_vec().into()),
         },
+        vouched: Vec::new(),
     }
 }
 

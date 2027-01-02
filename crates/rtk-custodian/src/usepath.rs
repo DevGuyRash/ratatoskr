@@ -3189,14 +3189,13 @@ impl Custodian {
                 _ => rtk_secrets::sealed_register::SealedSpendLog::new(cut.source, policy)?,
             };
             if !items.is_empty() {
-                let sequencer = record.sequencer.ok_or(Outcome::SecretBudgetUnreachable)?;
-                let mut custodians = record.signers();
-                custodians.insert(
-                    self.inner.keys.named_in(policy),
-                    self.inner.keys.statement_key(),
-                );
-                let page: Vec<_> = items.iter().map(ReserveProofItem::borrowed).collect();
-                projection.replay_page(policy, &sequencer, &custodians, cut.anchor, &page)?;
+                let page: Vec<_> = items.iter().collect();
+                self.register_signers(&record)?.replay(
+                    &mut projection,
+                    policy,
+                    cut.anchor,
+                    &page,
+                )?;
             }
             let through = projection.through();
             let complete = through == cut.anchor;

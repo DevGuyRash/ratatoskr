@@ -40,6 +40,11 @@ pub(crate) struct Followed {
 pub(crate) type Spaces = BTreeMap<SpaceId, Followed>;
 
 impl Followed {
+    /// The server the space began at, by the key it had when the space left it.
+    pub(crate) fn first(&self) -> VerifyingKey {
+        self.former.first().map_or(self.key, |(_, key)| *key)
+    }
+
     /// Where `step` leads from here. One that was already taken leads nowhere.
     fn step(self, space: SpaceId, step: &Moved, custodian: &Custodian) -> Result<Self> {
         let refused = |reason| Error::new(Outcome::SignatureInvalid, reason);
@@ -165,14 +170,17 @@ impl Custodian {
         else {
             return Ok(());
         };
-        let known = match self.followed(&space) {
-            Some(at) => at.key,
-            None => self.first_server(space).await?,
+        let (known, first) = match self.followed(&space) {
+            Some(at) => (at.key, self.newest_key(at.first())),
+            None => {
+                let first = self.first_server(space).await?;
+                (first, first)
+            }
         };
         let steps = line.since(&known).map_err(|_| Outcome::SignatureInvalid)?;
         if !steps.is_empty()
             && self
-                .pins()
+                .pins_of(&first)?
                 .is_some_and(|pins| !pins.witnesses.is_member_operated())
         {
             return Err(Error::new(
@@ -226,8 +234,7 @@ impl Custodian {
                 return Err(Outcome::SignatureInvalid.into());
             }
             if let Some(at) = self.followed(&opened) {
-                let first = at.former.first().map_or(at.key, |(_, key)| *key);
-                if self.newest_key(first) != self.newest_key(step.proposal.successor) {
+                if self.newest_key(at.first()) != self.newest_key(step.proposal.successor) {
                     return Err(Outcome::Fenced.into());
                 }
                 start = index + 1;

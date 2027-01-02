@@ -678,6 +678,31 @@ fn page_due(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
 pub(crate) struct Unknown;
 
 impl crate::BrokerClient {
+    /// [`Endpoint::attempt_proof`] as a custodian takes it. A server that replaced its key since it
+    /// signed the receipt is asked for the same one again: a custodian can't tell an old signature
+    /// from one that whoever holds the replaced key makes today (§7.6). The journal knows the
+    /// attempt and enters nothing twice.
+    pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {
+        let Some(mut proof) = self.endpoint().attempt_proof(request).await? else {
+            return Ok(None);
+        };
+        let (space, committed) = (proof.space, proof.committed()?);
+        let replaced = self
+            .endpoint()
+            .run(move |ctx| {
+                let signer = crate::sequencer::kept_key(ctx, space, &committed)?;
+                Ok(crate::server_keys::newest(ctx.tx, signer)? != signer)
+            })
+            .await?;
+        if replaced {
+            let event = rtk_proto::EvidenceEvent::Attempt(Box::new(proof.event.clone()));
+            let ack = self.append_evidence(space, event).await?;
+            proof.position = ack.position;
+            proof.commit = ack.commit.ok_or(Outcome::JournalUnavailable)?;
+        }
+        Ok(Some(proof))
+    }
+
     /// Keep the signed grants of the spaces this device publishes the policy of in step with what
     /// it applied: a member's custodian admits no use after a change of rights until it has them.
     pub(crate) async fn keep_grants(&self) {
@@ -803,7 +828,8 @@ impl Endpoint {
     }
 
     /// The journal's receipt for the attempt `request` names, with what opens its commitments and
-    /// the approvals it consumed. `None` for a use that journals nothing.
+    /// the approvals it consumed. `None` for a use that journals nothing. The receipt is the one
+    /// kept here ([`crate::BrokerClient::attempt_proof`]).
     pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {
         let UseEffect::Journaled { attempt_id, .. } = request.effect else {
             return Ok(None);

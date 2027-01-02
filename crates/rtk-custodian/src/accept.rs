@@ -194,11 +194,13 @@ impl Custodian {
         bundle: PolicyBundle,
     ) -> Result<SecretHandle> {
         let now = self.now();
-        // It may have been given before its space moved.
+        // It may have been given before its space's server changed its key, or before the space moved.
+        facts.sequencer = facts.sequencer.map(|key| self.newest_key(key));
         if let Some(at) = self.followed(&facts.space)
-            && facts
-                .sequencer
-                .is_none_or(|key| at.former.iter().any(|(_, former)| *former == key))
+            && facts.sequencer.is_none_or(|key| {
+                let mut former = at.former.iter();
+                former.any(|(_, former)| self.newest_key(*former) == key)
+            })
         {
             facts.sequencer = Some(at.key);
         }

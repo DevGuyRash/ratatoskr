@@ -29,9 +29,14 @@ pub struct KeyChange {
 }
 
 impl KeyChange {
+    /// What the server's log holds of the change ([`rtk_kt::LogUpdate::KeyChange`]).
+    pub fn digest(&self) -> BrokerResult<[u8; 32]> {
+        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(self)?))
+    }
+
     fn record(&self) -> BrokerResult<RecordLog<MemoryStore>> {
         let leaf = rtk_codec::to_vec(self)?;
-        let id = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&leaf));
+        let id = data_encoding::HEXLOWER.encode(&self.digest()?);
         let mut record = RecordLog::open(format!("{ORIGIN}/{id}"), MemoryStore::default())?;
         record.append(leaf)?;
         Ok(record)
@@ -160,11 +165,18 @@ impl KeyLine {
             .any(|key| BrokerId::from_key(&key) == *id)
     }
 
-    /// Whether `log` is a key of this server's log, by the same condition.
-    pub(crate) fn names_log(&self, log: &TransparencyPublicKey) -> bool {
+    /// How many changes led to `log`, a key of this server's log. None for another log's key.
+    fn led_to_log(&self, log: &TransparencyPublicKey) -> Option<usize> {
         self.0
             .iter()
-            .any(|step| step.change.previous_log == *log || step.change.log == *log)
+            .map(|step| &step.change.previous_log)
+            .chain(self.0.last().map(|step| &step.change.log))
+            .position(|key| key == log)
+    }
+
+    /// Whether `log` is a key of this server's log, by the same condition.
+    pub(crate) fn names_log(&self, log: &TransparencyPublicKey) -> bool {
+        self.led_to_log(log).is_some()
     }
 
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
@@ -202,13 +214,28 @@ impl KeyLine {
     }
 }
 
-/// What a server tells whoever connects with an older key: its changes, and its log's present head
-/// with the witnesses' signatures. The witnesses follow one change of a log and no other, so they
-/// tell the server's own change from one that a thief of the old key signed.
+/// What a server tells whoever connects with an older key: its changes, its log's present head with
+/// the witnesses' signatures, and where each change stands in that log. A witness signs a log's
+/// origin, size and root, and not the key it was shown under. So whoever holds an old key could put
+/// a signature of their own beside a genuine head: only the change's place in the log shows that
+/// the witnesses saw it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeyNews {
     pub line: KeyLine,
     pub head: CheckpointNote,
+    /// One for each change of the line, in its order. Empty until the server entered them all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logged: Vec<rtk_kt::LoggedKeyChange>,
+}
+
+/// A server's log as somebody pins it who follows the server.
+#[derive(Clone, Copy, Debug)]
+pub struct PinnedLog<'a> {
+    pub origin: &'a str,
+    /// The newest key of the log that the reader knows. None for a server that members appointed:
+    /// they know its key and not its log, and these witnesses don't watch it.
+    pub key: Option<&'a TransparencyPublicKey>,
+    pub witnesses: &'a rtk_kt::WitnessPolicy,
 }
 
 impl KeyNews {
@@ -218,60 +245,49 @@ impl KeyNews {
         if line.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(rtk_codec::to_vec(&Self {
-            line,
-            head: shared.kt.checkpoint(shared.keys.kt_log())?,
-        })?)
+        let changes = line
+            .0
+            .iter()
+            .map(|step| step.change.digest())
+            .collect::<BrokerResult<Vec<_>>>()?;
+        let (head, logged) = shared.kt.key_changes(&changes, shared.keys.kt_log())?;
+        Ok(rtk_codec::to_vec(&Self { line, head, logged })?)
     }
 
     /// The same from a stopped server that has lost its stores and asks a partner for its journals.
-    /// It cannot show its log's head, only that it holds the log's key. That is enough for a
-    /// partner that heard of the change before, or that pins no independent witnesses.
+    /// It cannot show its log, only that it holds the log's key. That is enough for a partner that
+    /// heard of the change before, or that pins no independent witnesses.
     pub(crate) fn offline(keys: &BrokerKeys, origin: &str) -> BrokerResult<Vec<u8>> {
         let line = keys.line();
         if line.is_empty() {
             return Ok(Vec::new());
         }
         let head = CheckpointNote::sign(rtk_kt::LogHead::empty(origin)?, keys.kt_log())?;
-        Ok(rtk_codec::to_vec(&Self { line, head })?)
+        let logged = Vec::new();
+        Ok(rtk_codec::to_vec(&Self { line, head, logged })?)
     }
 
     pub fn decode(bytes: &[u8]) -> BrokerResult<Self> {
         Ok(rtk_codec::from_slice_with_limits(bytes, LIMITS)?)
     }
 
-    /// The steps from `pinned` to the key that is in use now. `witnesses` are those the reader
-    /// pins. Where they are independent of the server, enough of them have to have signed the
-    /// log's head under its new key: they are who can tell two competing changes apart.
+    /// The steps from `pinned` to the key that is in use now. This is the one rule by which
+    /// endpoints, partner servers and custodians follow a server (§7.6, §18.1).
+    ///
+    /// Each step is signed by the key before it and by its own, and the line goes on from the log
+    /// key that the reader knows. Where the pinned witnesses are independent of the server, enough
+    /// of them have to have signed the log's present head, and every step has to be in the log
+    /// under that head. Whoever else holds a replaced key can add nothing to that log.
     pub fn follow(
         &self,
         pinned: &VerifyingKey,
-        origin: &str,
-        witnesses: &rtk_kt::WitnessPolicy,
+        log: &PinnedLog<'_>,
         now: rtk_types::Timestamp,
         max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<&[ServerKeyRotation]> {
         let steps = self.line.since(pinned)?;
-        let Some(last) = steps.last() else {
-            return Ok(steps);
-        };
-        let log = &last.change.log;
-        self.head.verify_log_signature(log)?;
-        if self.head.head().origin != origin {
-            return Err(BrokerError::refused(Outcome::SignatureInvalid));
-        }
-        if !witnesses.is_member_operated() {
-            rtk_kt::evaluate_freshness(
-                &self.head,
-                None,
-                &[],
-                witnesses,
-                now,
-                max_staleness,
-                origin,
-                log,
-            )?
-            .require_fresh(now)?;
+        if !steps.is_empty() {
+            self.prove(self.line.0.len() - steps.len(), log, now, max_staleness)?;
         }
         Ok(steps)
     }
@@ -279,28 +295,67 @@ impl KeyNews {
     /// [`Self::follow`], for whoever pins the server's log and not the server itself.
     pub fn follow_log(
         &self,
-        pinned: &TransparencyPublicKey,
-        origin: &str,
-        witnesses: &rtk_kt::WitnessPolicy,
+        log: &PinnedLog<'_>,
         now: rtk_types::Timestamp,
         max_staleness: rtk_types::DurationMs,
     ) -> BrokerResult<&[ServerKeyRotation]> {
-        let from = self
-            .line
-            .0
-            .iter()
-            .find(|step| step.change.previous_log == *pinned)
-            .map(|step| step.change.previous)
-            .or_else(|| {
-                self.line
-                    .0
-                    .last()
-                    .filter(|step| step.change.log == *pinned)
-                    .map(|step| step.change.broker)
-            })
-            .ok_or_else(|| BrokerError::refused(Outcome::SignatureInvalid))?;
-        self.follow(&from, origin, witnesses, now, max_staleness)
+        let first = self.line.first().ok_or_else(unproven)?;
+        self.line.since(&first)?;
+        let from = log
+            .key
+            .and_then(|key| self.line.led_to_log(key))
+            .ok_or_else(unproven)?;
+        let steps = &self.line.0[from..];
+        if !steps.is_empty() {
+            self.prove(from, log, now, max_staleness)?;
+        }
+        Ok(steps)
     }
+
+    /// Check the steps after the first `from`, whose signatures the caller checked.
+    fn prove(
+        &self,
+        from: usize,
+        log: &PinnedLog<'_>,
+        now: rtk_types::Timestamp,
+        max_staleness: rtk_types::DurationMs,
+    ) -> BrokerResult<()> {
+        let signer = &self.line.0.last().ok_or_else(unproven)?.change.log;
+        self.head.verify_log_signature(signer)?;
+        let watched = !log.witnesses.is_member_operated();
+        let Some(key) = log.key else {
+            return if watched { Err(unproven()) } else { Ok(()) };
+        };
+        let known = self.line.led_to_log(key).ok_or_else(unproven)?;
+        if self.head.head().origin != log.origin {
+            return Err(unproven());
+        }
+        if !watched {
+            return Ok(());
+        }
+        rtk_kt::evaluate_freshness(
+            &self.head,
+            None,
+            &[],
+            log.witnesses,
+            now,
+            max_staleness,
+            log.origin,
+            signer,
+        )?
+        .require_fresh(now)?;
+        if self.logged.len() != self.line.0.len() {
+            return Err(unproven());
+        }
+        for (step, place) in self.line.0.iter().zip(&self.logged).skip(from.min(known)) {
+            place.verify(self.head.head(), &step.change.digest()?)?;
+        }
+        Ok(())
+    }
+}
+
+fn unproven() -> BrokerError {
+    BrokerError::refused(Outcome::SignatureInvalid)
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -3199,7 +3199,10 @@ async fn kt_record_forged(env: Env) {
         let mut record: Record = rtk_codec::from_slice(last).unwrap();
         record.kt_position += 1;
         record.before = head.root;
-        record.update.entry = kt_entry_of(
+        let rtk_kt::LogUpdate::Listing { entry, .. } = &mut record.update else {
+            panic!("a listing");
+        };
+        **entry = kt_entry_of(
             alice.principal,
             &alice.credential,
             &[&alice.certificate, &stranger.certificate],

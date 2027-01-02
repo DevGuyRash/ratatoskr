@@ -1156,6 +1156,17 @@ impl Federation {
                 .any(|key| BrokerId::from_key(key) == *id)
     }
 
+    /// The changes that the other nodes of the own cluster made, as their operator named them here.
+    pub(crate) fn member_changes(&self) -> Vec<crate::keys::KeyChange> {
+        let known = self.followed.known();
+        self.peers
+            .iter()
+            .filter(|(name, _)| self.is_member(**name))
+            .flat_map(|(_, peer)| known.line(peer.key))
+            .filter_map(|key| known.change_from(&key))
+            .collect()
+    }
+
     /// Follow what a partner showed of its key changes. The members of the own cluster are left
     /// out: their operator changes them together and names each step in `key_changes` of their entry
     /// (`rotate-node-keys`).
@@ -1171,15 +1182,30 @@ impl Federation {
         let federation = self.clone();
         let (now, staleness) = (shared.now(), shared.bounds.kt_max_staleness());
         crate::space::run_compute(shared, move || {
-            let partners: Vec<_> = federation
-                .peers
-                .iter()
-                .filter(|(name, _)| !federation.is_member(**name))
-                .map(|(_, peer)| peer)
-                .collect();
-            federation.followed.follow(&news, &partners, now, staleness)
+            federation
+                .followed
+                .follow(&news, &federation.entries(), now, staleness)
         })
         .await
+    }
+
+    /// What this server holds the partners' key changes against.
+    fn entries(&self) -> Vec<crate::partner_keys::Entry<'_>> {
+        let partners = self
+            .peers
+            .iter()
+            .filter(|(name, _)| !self.is_member(**name));
+        partners
+            .map(|(name, peer)| crate::partner_keys::Entry {
+                key: peer.key,
+                logs: peer.kt.values().collect(),
+                lost: self
+                    .stand_ins
+                    .get(name)
+                    .and_then(|lost| self.peers.get(lost))
+                    .map_or_else(Vec::new, |lost| lost.kt.values().collect()),
+            })
+            .collect()
     }
 
     fn link(&self, peer: BrokerId) -> Option<Link> {
@@ -4963,10 +4989,9 @@ impl Fetch {
             config.limits.replay_window_ms,
         )?;
         if let Some(news) = news {
-            let partners: Vec<_> = links.peers.values().collect();
             links
                 .followed
-                .follow(&news, &partners, clock.now(), max_staleness)?;
+                .follow(&news, &links.entries(), clock.now(), max_staleness)?;
         }
         named_and_trusted(&links, &reply)?;
         let mut reader = Self(wire);

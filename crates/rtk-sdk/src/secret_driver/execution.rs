@@ -388,7 +388,7 @@ impl<G: Gate + Send> Use<'_, G> {
             .iter()
             .find(|g| g.grant.statement.use_name == self.name)
             .cloned();
-        let attempt = self.endpoint.attempt_proof(&request).await?;
+        let attempt = self.broker.attempt_proof(&request).await?;
         let call = bound::signed_call(
             key,
             request,

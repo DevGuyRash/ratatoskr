@@ -1,14 +1,15 @@
 //! Servers that replaced their keys (§7.6, §7.7). One place decides, for every server this endpoint
 //! deals with, which key is in use now and what an older one's signature still counts for.
 //!
-//! A change is taken when the old and the new key both signed it, and it is taken once: a second
-//! one from the same key comes from whoever else holds that key and moves nobody. From then on a
+//! A change is taken by the one rule of [`KeyNews::follow`], which partner servers and custodians
+//! go by too, and it is taken once: a second one from the same key comes from whoever else holds
+//! that key and moves nobody. From then on a
 //! signature of the old key counts in two cases only. This endpoint had already taken the thing in
 //! before the change, or the change itself says that the key had vouched for it
 //! ([`rtk_broker::cut`]). For everything else the server has to answer again under its present key.
 
 use rtk_broker::cut::{CutItem, CutProof, CutQuery, Vouched};
-use rtk_broker::{KeyChange, KeyNews, ServerKeyRotation};
+use rtk_broker::{KeyChange, KeyNews, PinnedLog, ServerKeyRotation};
 use rtk_crypto::VerifyingKey;
 use rtk_proto::{Signed, SignedAnnotation, Statement};
 use rtk_types::{HasOutcome, Outcome, Seq, SpaceId};
@@ -73,6 +74,16 @@ impl std::ops::Deref for Trust {
             last = next;
         }
         &last.pinned
+    }
+}
+
+/// What a server's changes are held against. A server that members appointed (§18.4) is not the one
+/// whose log is pinned, so where that has independent witnesses, they can't speak for it.
+fn pinned_log(kt: &crate::KtTrust, own: bool) -> PinnedLog<'_> {
+    PinnedLog {
+        origin: &kt.origin,
+        key: own.then_some(&kt.log_key),
+        witnesses: &kt.witnesses,
     }
 }
 
@@ -169,8 +180,9 @@ pub(crate) fn follow_proposed(
         let steps = line.since(&known).map_err(|_| Outcome::Fenced)?.to_vec();
         if !steps.is_empty() {
             let witnesses = match crate::sequencer::partner(ctx.tx, space)? {
+                // Without the list nobody can say who watches that log.
                 Some(partner) => crate::partner::find(ctx.tx, partner.org)?
-                    .is_some_and(|listed| !listed.kt.witnesses.is_member_operated()),
+                    .is_none_or(|listed| !listed.kt.witnesses.is_member_operated()),
                 None => !ctx.inner.trust.kt.witnesses.is_member_operated(),
             };
             if witnesses {
@@ -334,33 +346,48 @@ pub(crate) fn of_kept<T: Statement>(
         .unwrap_or(present))
 }
 
-/// What proves to a server that holds no copy of `annotation`'s space that the annotation counts,
-/// if its sequencer replaced the key that signed it. `None` until the sequencer has been asked.
-pub(crate) fn shown_to_others(
-    ctx: &Ctx<'_>,
-    annotation: &SignedAnnotation,
-) -> Result<Option<Vec<u8>>> {
+/// What proves to somebody who holds no copy of `annotation`'s space that the annotation counts, if
+/// its sequencer replaced the key that signed it. `None` until the sequencer has been asked, which
+/// the next session does ([`tell_asked`]).
+pub(crate) fn paths(ctx: &Ctx<'_>, annotation: &SignedAnnotation) -> Result<Option<Vec<CutProof>>> {
     let signer = crate::sequencer::key_of(ctx, annotation)?;
     if newest(ctx.tx, signer)? == signer {
         return Ok(Some(Vec::new()));
     }
     let of = &annotation.statement;
-    if let Some(paths) = ctx
+    let paths = ctx
         .tx
-        .get::<Vec<CutProof>>(PATHS, &seq_key(of.space, of.seq))?
-    {
-        return Ok(Some(rtk_codec::to_vec(&paths)?));
+        .get::<Vec<CutProof>>(PATHS, &seq_key(of.space, of.seq))?;
+    if paths.is_none() {
+        ask(ctx, of.space, of.seq)?;
     }
-    ask(ctx, of.space, of.seq)?;
+    Ok(paths)
+}
+
+/// Wake the session for what [`paths`] did not know.
+pub(crate) fn tell_asked(ctx: &Ctx<'_>, space: SpaceId) {
     rtk_env::log::note!(
         Info,
         rtk_env::log::Step::Session,
-        "asking what a replaced key had vouched for, to show it to another server",
-        space = of.space,
-        seq = of.seq
+        "asking what a replaced key had vouched for, to show it to others",
+        space
     );
     ctx.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
-    Ok(None)
+}
+
+/// [`paths`], as a send carries them to another server.
+pub(crate) fn shown_to_others(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+) -> Result<Option<Vec<u8>>> {
+    let Some(paths) = paths(ctx, annotation)? else {
+        tell_asked(ctx, annotation.statement.space);
+        return Ok(None);
+    };
+    Ok(Some(match paths.as_slice() {
+        [] => Vec::new(),
+        paths => rtk_codec::to_vec(&paths)?,
+    }))
 }
 
 /// The next session asks about this position ([`crate::BrokerClient::confirm_asked`]).
@@ -438,8 +465,7 @@ impl Endpoint {
                 let steps = news
                     .follow(
                         &appointed.unwrap_or(listed.broker.broker),
-                        &listed.kt.origin,
-                        &listed.kt.witnesses,
+                        &pinned_log(&listed.kt, appointed.is_none()),
                         ctx.now,
                         ctx.bounds()?.kt_max_staleness(),
                     )
@@ -469,15 +495,14 @@ impl Endpoint {
         news: &[u8],
     ) -> Result<VerifyingKey> {
         let news = KeyNews::decode(news).map_err(|_| Outcome::SignatureInvalid)?;
-        let trust = &self.inner.trust;
-        let kt = trust.kt.clone();
+        let kt = self.inner.trust.kt.clone();
+        let home = self.is_home_server(&pinned);
         let steps = self
             .run_changed(move |ctx| {
                 let steps = news
                     .follow(
                         &pinned,
-                        &kt.origin,
-                        &kt.witnesses,
+                        &pinned_log(&kt, home),
                         ctx.now,
                         ctx.bounds()?.kt_max_staleness(),
                     )

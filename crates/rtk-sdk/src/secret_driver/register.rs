@@ -81,6 +81,7 @@ pub async fn page(
                 .into_iter()
                 .map(|item| ReserveProofItem {
                     annotation: item.annotation,
+                    vouched: item.vouched,
                     body: match item.body {
                         SpendPrefixBody::Message {
                             header,

@@ -2173,6 +2173,134 @@ async fn sequenced_uses_wait_for_a_winning_spend_register_slot() {
     );
 }
 
+/// SEC-7.11-BUDGET-SEQUENCED, §7.6: the server replaces its key before the custodian has read the
+/// spend register up to there. What the old key ordered before the change still counts, for a
+/// use and for a later review alike, and what somebody signs with that key afterwards does not.
+#[tokio::test]
+async fn a_spend_register_goes_on_after_its_server_changed_its_key() {
+    let env = Env::new();
+    let custodian = open(&env).await;
+    let creator = Creator::new(1);
+    let key = custodian.identity().custodian_key;
+    let mut policy = policy(
+        &creator,
+        key,
+        SecretKind::SigningKey,
+        vec![jwt_clause()],
+        None,
+        env.now(),
+    );
+    policy.budget = BudgetPolicy {
+        carry: None,
+        grown: None,
+        mode: BudgetMode::Sequenced,
+        count: Some(2),
+        slices: vec![],
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let keys = rtk_broker::BrokerKeys::load_or_create(dir.path(), rtk_broker::KT_KEY_NAME).unwrap();
+    // The server's own signing key, derived from its seed as the server does.
+    let signer = || {
+        let file = std::fs::read(dir.path().join("broker.seed")).unwrap();
+        let seed = file.strip_prefix(b"RTK-BROKER-2").unwrap_or(&file);
+        let mut derived = [0u8; 32];
+        rtk_crypto::hkdf_sha256(
+            b"ratatoskr.broker.keys/1",
+            &seed[..32],
+            b"ratatoskr.broker.signing",
+            &mut derived,
+        )
+        .unwrap();
+        rtk_crypto::SigningKey::generate(
+            &mut rtk_crypto::SeededRng::from_seed(derived),
+            rtk_crypto::KeyClass::Broker,
+        )
+    };
+    let sequencer = signer();
+    assert_eq!(sequencer.verifying_key(), keys.verifying_key());
+    let request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+    let IngestAnswer::Sealed { payload, .. } = custodian
+        .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+        .await
+    else {
+        panic!("generated");
+    };
+    let mut facts = creator.facts(IngestOrigin::Generate);
+    facts.sequencer = Some(sequencer.verifying_key());
+    custodian.accept(payload, facts).await.unwrap();
+    let cell = Cell::register(&custodian, env.now()).await;
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+    // Ordered under the old key, and not read here before the change.
+    let mut item = reserve_message(&proposal, &sequencer, 1, env.now());
+    let at = &item.annotation.statement;
+    let cut = rtk_broker::cut::Cut::new(
+        keys.verifying_key(),
+        vec![rtk_broker::cut::Vouched::Item(
+            rtk_broker::cut::CutItem::of(at),
+        )],
+    );
+    let change = keys
+        .rotate(dir.path(), None, None, &cut, env.now())
+        .unwrap();
+    let verified = change.verify().unwrap().clone();
+    let present = verified.broker;
+    let proofs = rtk_broker::cut::Cut::prove(
+        [(verified, cut)],
+        item.annotation.statement.space,
+        &[rtk_types::Seq(1)],
+    )
+    .unwrap();
+    custodian
+        .follow_history(present, std::slice::from_ref(&change))
+        .await
+        .unwrap();
+    // Without the proof nothing tells the order from one that is signed with the old key today.
+    let mut forged = reserve_message(&proposal, &sequencer, 1, env.now());
+    forged.vouched.clone_from(&proofs);
+    for refused in [item.clone(), forged] {
+        let refused = custodian
+            .replay_reserve(&call.passport, rtk_types::Seq(1), &[refused])
+            .await;
+        assert_eq!(refused.unwrap_err().outcome, Outcome::SignatureInvalid);
+    }
+    item.vouched = proofs;
+    let progress = custodian
+        .replay_reserve(&call.passport, rtk_types::Seq(1), &[item.clone()])
+        .await
+        .unwrap();
+    assert!(progress.winner.is_some());
+    done(&custodian.use_secret(call).await);
+
+    // The register goes on under the new key, and the old one can't order the next position.
+    let call = jwt_call(&cell, &creator, &policy, 60, &env);
+    assert!(custodian.use_secret(call.clone()).await.reserve.is_some());
+    let proposal = custodian.prepare_reserve(&call.passport).await.unwrap();
+    let late = reserve_message(&proposal, &sequencer, 2, env.now());
+    let next = reserve_message(&proposal, &signer(), 2, env.now());
+    let end = rtk_types::Seq(2);
+    let refused = custodian.replay_reserve(&call.passport, end, &[late]).await;
+    assert_eq!(refused.unwrap_err().outcome, Outcome::SignatureInvalid);
+    let progress = custodian
+        .replay_reserve(&call.passport, end, std::slice::from_ref(&next))
+        .await
+        .unwrap();
+    assert!(progress.winner.is_some());
+    done(&custodian.use_secret(call).await);
+
+    let cut = rtk_custodian::protocol::SpendCut {
+        principal: policy.recipients[0].principal,
+        handle: policy.handle,
+        source: item.annotation.statement.space,
+        destination: rtk_types::SpaceId::from_bytes([75; 16]),
+        anchor: end,
+        commitment: [63; 32],
+    };
+    let review = custodian.recover_spend(&cut, &[item, next]).await.unwrap();
+    assert_eq!(review.remaining, Some(0));
+}
+
 /// SEC-7.11-BUDGET-SEQUENCED: two uses race for the last slot; the space's order decides, the
 /// loser's custodian learns it only from its own replay, and it is refused, never re-spent.
 #[tokio::test]

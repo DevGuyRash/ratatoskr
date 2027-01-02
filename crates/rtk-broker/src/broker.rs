@@ -703,10 +703,19 @@ where
         }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
-        let log_pins = (
-            self.kt_origin.clone(),
-            self.witnessing.as_ref().map(|config| config.policy.clone()),
-        );
+        // The journals' heads and the directory are signed with one log key.
+        let former: Option<crate::WitnessedHeads> = self
+            .former_heads
+            .as_deref()
+            .map(|file| crate::wire::decode(&crate::launch::read(file)?))
+            .transpose()?;
+        let (log_key, seen_by) = former.map(|heads| (heads.log_key, heads.policy)).unzip();
+        let home_log = crate::partner_keys::HomeLog {
+            origin: self.kt_origin.clone(),
+            key: log_key,
+            witnesses: seen_by
+                .or_else(|| self.witnessing.as_ref().map(|config| config.policy.clone())),
+        };
         let keys = Arc::new(self.keys);
         let audit_keys = keys.clone();
         let audit_now = self.clock.now();
@@ -863,7 +872,7 @@ where
             retention_changed: Default::default(),
             kt: Arc::new(kt),
             partner_keys,
-            log_pins,
+            home_log,
             publisher,
             mirror_directory: self.state_dir.join(crate::mirror::DIRECTORY),
             state_directory: self.state_dir,
@@ -1017,6 +1026,7 @@ where
                 }
             });
         }
+        crate::kt::keep_key_changes(&shared);
         crate::witnessing::start(&shared);
         rebuild_directory(&shared).await;
         if shared.keys.cluster {
