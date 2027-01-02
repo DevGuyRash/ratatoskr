@@ -153,8 +153,8 @@ impl Installation {
         let mut child = self
             .command(agent, args)
             .stdin(slave.try_clone().unwrap())
-            .stdout(slave.try_clone().unwrap())
-            .stderr(slave)
+            .stdout(slave)
+            .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
         let mut master = std::fs::File::from(terminal.master);
