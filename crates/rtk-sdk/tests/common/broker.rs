@@ -2914,12 +2914,16 @@ where
         let epoch = if let Ok(clear) = rtk_proto::ClearMessage::decode(&send.mls) {
             clear.epoch()
         } else {
-            let Ok(envelope) =
-                rtk_mls::Envelope::decode(send.header.frame_content(&send.mls).unwrap_or_default())
-            else {
+            // The real broker's reader: an external commit is a public message, whose data MLS's own
+            // types don't show.
+            let Ok(envelope) = rtk_broker::mls::read_envelope(
+                send.header.frame_content(&send.mls).unwrap_or_default(),
+            ) else {
                 return refuse(Outcome::Malformed);
             };
-            if envelope.space != header.space || envelope.aad != send.header.aad().unwrap() {
+            if envelope.space != header.space
+                || envelope.authenticated_data != send.header.aad().unwrap()
+            {
                 return refuse(Outcome::HeaderMismatch);
             }
             envelope.epoch

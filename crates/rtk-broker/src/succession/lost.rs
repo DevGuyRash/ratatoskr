@@ -344,6 +344,7 @@ where
         proposal: read.proposal.clone(),
         files: None,
         vouched: Vec::new(),
+        unaudited: 0,
         lost: Some(Box::new(LostSpace {
             journal,
             ..read.space.clone()

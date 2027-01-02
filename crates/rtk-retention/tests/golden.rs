@@ -28,6 +28,7 @@ fn signed_retention_wire_records_have_stable_rce_encodings() {
                 subject: AuditSubject::Message(reference(1)),
                 actor: Some(device(1)),
                 at: time(3),
+                recorded_after_move: false,
             },
             Generation(1),
             &f.broker,

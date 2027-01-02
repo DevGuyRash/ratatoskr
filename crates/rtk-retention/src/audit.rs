@@ -83,6 +83,10 @@ pub struct AuditEvent {
     pub subject: AuditSubject,
     pub actor: Option<DeviceId>,
     pub at: Timestamp,
+    /// The space has moved since. The server of that time left this out of the log, and a later one
+    /// added it from the journals and the messages, under its own key (§18.4).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recorded_after_move: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRecord {

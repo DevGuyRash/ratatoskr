@@ -548,6 +548,15 @@ async fn restored_rejoin_case<P, J>(
         .await;
     }
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    if replay_host_assertion {
+        // A new host party is a growth of declared destinations, so Bob's first message only shows
+        // him that (§4.3, the pre-send rule).
+        let shown = bob
+            .endpoint
+            .send_text(space, thread, "before the host was shown".into())
+            .await;
+        assert!(matches!(shown, Err(SdkError::AudienceChanged(at, _)) if at == space));
+    }
     let snapshot = bob.snapshot();
 
     // Bob keeps working after the snapshot: his state generation and his key store's

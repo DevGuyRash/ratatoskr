@@ -22,7 +22,7 @@ mod sdk;
 
 use deployment::Deployment;
 use rtk_env::failpoints::{self, Action};
-use rtk_env::{Clock, ManualClock, SystemClock};
+use rtk_env::{Clock, SystemClock};
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{
     ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject, PrincipalKind,
@@ -43,10 +43,15 @@ const CAROL: usize = 2;
 const DAVE: usize = 3;
 const AWAY: DurationMs = DurationMs::from_days(15);
 
-/// A clock on which [`AWAY`] can pass and the day is today then.
-fn earlier() -> Arc<ManualClock> {
-    let start = SystemClock.now().as_millis() - AWAY.as_millis();
-    Arc::new(ManualClock::new(Timestamp::from_millis(start)))
+/// A clock on which [`AWAY`] can pass and the day is today then. It runs, because whatever was under
+/// way when a connection ended goes again after a pause (§10.1).
+fn earlier() -> Arc<sdk::OffClock> {
+    running(AWAY)
+}
+/// A clock that runs as the system's does, `behind` it.
+fn running(behind: DurationMs) -> Arc<sdk::OffClock> {
+    let behind = i64::try_from(behind.as_millis()).unwrap();
+    Arc::new(sdk::OffClock::new(-behind))
 }
 
 /// While it lives, every broker holds still for a while at one place, or fails there.
@@ -250,7 +255,7 @@ impl Team {
         }
     }
     /// 15 days pass, more than anybody can be handed a Welcome for, and everybody starts again.
-    async fn long_after(&mut self, clock: &ManualClock) {
+    async fn long_after(&mut self, clock: &sdk::OffClock) {
         clock.advance(AWAY);
         for who in 0..self.members.len() {
             // The size of the log they name is made up. As large as the broker's own log of these
@@ -351,7 +356,7 @@ impl Team {
         self.narrow(who, next).await;
     }
     /// That hour is over, and another one.
-    async fn long_enough(&self, clock: &ManualClock) {
+    async fn long_enough(&self, clock: &sdk::OffClock) {
         clock.advance(DurationMs::from_mins(120));
         for member in &self.members {
             let feeds = self.world.pki.feeds(2);
@@ -669,8 +674,7 @@ async fn a_restart_at_any_step_costs_nobody_the_space() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn either_side_may_be_away_for_hours() {
     let _serial = FAILPOINTS.lock().await;
-    let start = SystemClock.now().as_millis() - DurationMs::from_days(1).as_millis();
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let clock = running(DurationMs::from_days(1));
     let team = Team::new_on(clock.clone(), 7351, 2).await;
     let refresh = async |position| {
         for member in &team.members {
@@ -712,8 +716,7 @@ async fn either_side_may_be_away_for_hours() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inviter_that_was_idle_admits_all_the_same() {
     let _serial = FAILPOINTS.lock().await;
-    let start = SystemClock.now().as_millis() - DurationMs::from_hours(1).as_millis();
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let clock = running(DurationMs::from_hours(1));
     let team = Team::new_on(clock.clone(), 7491, 2).await;
     clock.advance(DurationMs::from_mins(20));
     let alice = &team.members[ALICE].endpoint;
@@ -729,8 +732,7 @@ async fn an_inviter_that_was_idle_admits_all_the_same() {
 async fn an_expired_invitation_admits_nobody() {
     let _serial = FAILPOINTS.lock().await;
     let window = DurationMs::from_days(15);
-    let start = SystemClock.now().as_millis() - window.as_millis();
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let clock = running(window);
     let team = Team::new_on(clock.clone(), 7361, 2).await;
     team.answer(BOB, ConsentAction::Admission, ConsentDecision::Ask)
         .await;
@@ -838,9 +840,8 @@ async fn a_refused_welcome_leaves_the_other_holder_of_the_number() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_after_the_invitation_deadline_still_removes_the_device() {
     let _serial = FAILPOINTS.lock().await;
-    let window = DurationMs::from_secs(10);
-    let start = SystemClock.now().as_millis() - window.as_millis();
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let window = DurationMs::from_mins(1);
+    let clock = running(window);
     let team = Team::new_on(clock.clone(), 7771, 2).await;
     let alice = &team.members[ALICE].endpoint;
     let mut settings = alice.operational_defaults().await.unwrap();
@@ -1393,8 +1394,7 @@ async fn whoever_was_let_in_again_is_not_removed_for_an_earlier_refusal() {
 async fn whoever_joined_unnoticed_stays_when_a_later_invitation_is_withdrawn() {
     let _serial = FAILPOINTS.lock().await;
     let away = DurationMs::from_days(15);
-    let start = SystemClock.now().as_millis() - away.as_millis();
-    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let clock = running(away);
     let mut team = Team::new_on(clock.clone(), 7551, 2).await;
     team.invite(ALICE, BOB).await;
     team.pass(ALICE).await.unwrap();
@@ -3667,7 +3667,7 @@ async fn conversations_crossed_proposals_respect_new() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     let _serial = FAILPOINTS.lock().await;
-    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let clock = running(DurationMs::default());
     let mut team = Team::new_on(clock.clone(), 18031, 2).await;
     team.space = team.propose(ALICE, BOB, false).await;
     team.pass(ALICE).await.unwrap();
@@ -3706,7 +3706,11 @@ async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
     team.answer(third, ConsentAction::Admission, ConsentDecision::Ask)
         .await;
     team.consult_log().await;
-    team.pass(other).await.unwrap();
+    // The first pass ends the invitation that the laptop came by. From the next one on it is the
+    // other device's turn to ask for a minute.
+    for _ in 0..2 {
+        team.pass(other).await.unwrap();
+    }
     team.pass(third).await.unwrap();
     assert!(!team.is_asked(third).await);
     clock.advance(DurationMs::from_secs(61));

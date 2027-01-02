@@ -117,6 +117,38 @@ impl AuditStore {
         })?)
     }
 
+    /// How many entries of the authority journal and messages of `space` this log never went
+    /// through, where the journal and the messages end as given.
+    pub(crate) fn unread(
+        &self,
+        space: rtk_types::SpaceId,
+        authority: u64,
+        messages: rtk_types::Seq,
+    ) -> BrokerResult<u64> {
+        let left = |stream, end: u64| -> BrokerResult<u64> {
+            let next = self.collection_cursor(Scope::Space(space), stream)?;
+            Ok(end.saturating_add(1).saturating_sub(next))
+        };
+        Ok(left(Stream::Authority, authority)?.saturating_add(left(Stream::Messages, messages.0)?))
+    }
+
+    /// Whether `entry` is from before the last move of its space. An appointed server starts a new
+    /// generation. What a later burn proof says of a message is as old as that message.
+    fn before_move(&self, scope: Scope, entry: &SourceEvent) -> bool {
+        use rtk_retention::audit::{AuditKind as K, AuditSubject as S};
+        self.past.iter().any(|tenure| {
+            tenure.authority.is_some_and(|end| {
+                end.scope == scope
+                    && (entry.generation <= end.generation
+                        || matches!(
+                            (&entry.event.kind, &entry.event.subject),
+                            (K::Sent | K::RoleChanged | K::WakeDenied, S::Message(message))
+                                if message.seq <= tenure.through
+                        ))
+            })
+        })
+    }
+
     /// Startup verifies complete chains. During publication, append validates every new
     /// link; recheck retained anchors by indexed position instead of replaying history.
     pub(crate) fn verify_anchors(
@@ -222,7 +254,11 @@ impl AuditStore {
                     }
                 };
                 let generation = entry.generation.max(log.head().generation);
-                let record = log.prepare(entry.event.clone(), generation, key)
+                let event = AuditEvent {
+                    recorded_after_move: self.before_move(scope, entry),
+                    ..entry.event.clone()
+                };
+                let record = log.prepare(event, generation, key)
                     .map_err(|e| StoreError::Refused(e.outcome()))?;
                 log.apply(&record, &verifier).map_err(|e| StoreError::Refused(e.outcome()))?;
                 insert.execute(rusqlite::params![
@@ -418,6 +454,7 @@ fn observed(
                 subject,
                 actor: Some(row.actor),
                 at: row.at,
+                recorded_after_move: false,
             },
             generation: row.generation,
         })
@@ -487,6 +524,7 @@ fn role_change(
                 subject: rtk_retention::audit::AuditSubject::Message(target),
                 actor: Some(header.statement.sender_device),
                 at,
+                recorded_after_move: false,
             },
             generation,
         });
@@ -507,6 +545,7 @@ fn wake_denied(
             subject: rtk_retention::audit::AuditSubject::Message(target),
             actor: Some(sender),
             at,
+            recorded_after_move: false,
         },
         generation,
     })
@@ -642,6 +681,7 @@ where
                                     subject: S::Device(device),
                                     actor: None,
                                     at: recorded_at,
+                                    recorded_after_move: false,
                                 },
                                 generation: entry.generation(),
                             });
@@ -667,6 +707,7 @@ where
                             subject: S::Principal(status.principal),
                             actor: None,
                             at: status.issued_at,
+                            recorded_after_move: false,
                         },
                         generation: entry.generation(),
                     });
@@ -701,6 +742,7 @@ where
                                         proof.0.statement.signed_header.statement.sender_device,
                                     ),
                                     at: proof.1.statement.delivered_at,
+                                    recorded_after_move: false,
                                 },
                                 generation: entry.generation(),
                             });
@@ -842,6 +884,7 @@ where
                         subject,
                         actor: None,
                         at,
+                        recorded_after_move: false,
                     },
                     generation: entry.generation(),
                 });
@@ -892,6 +935,7 @@ where
                                 subject: S::Message(target),
                                 actor: Some(sender),
                                 at: message.accepted_at(),
+                                recorded_after_move: false,
                             },
                             generation: item.generation,
                         });

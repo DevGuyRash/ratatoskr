@@ -178,7 +178,8 @@ pub fn compare_views(
     left_device: &DeviceCertificate,
     right: &ComparisonArtifacts,
     right_device: &DeviceCertificate,
-    sequencer: &VerifyingKey,
+    // That of the server that signed the readmission of each side, if it names one.
+    sequencers: (&VerifyingKey, &VerifyingKey),
     policy: &WitnessPolicy,
     log_key: &TransparencyPublicKey,
     origin: &str,
@@ -196,7 +197,7 @@ pub fn compare_views(
     // A restored device may have lost its own signed history as well as the
     // sequencer's. Different admissions still contradict, but do not by
     // themselves prove that the member equivocated (§4.6, §7.7).
-    let same_admission = a.verify_readmission(sequencer)? == b.verify_readmission(sequencer)?;
+    let same_admission = a.verify_readmission(sequencers.0)? == b.verify_readmission(sequencers.1)?;
     for note in [&left.kt_checkpoint, &right.kt_checkpoint] {
         if note.head().origin != origin {
             return Err(KtError::SignatureInvalid);

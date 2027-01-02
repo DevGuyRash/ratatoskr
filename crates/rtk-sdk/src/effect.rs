@@ -3083,7 +3083,7 @@ pub(crate) fn record_reconciliation(ctx: &Ctx<'_>, space: SpaceId, body: &[u8]) 
         },
         signature,
     };
-    commit.verify(&crate::sequencer::key(ctx, space)?)?;
+    commit.verify(&crate::sequencer::served_key(ctx, space, &commit)?)?;
     apply_reconciliation(ctx, space, &record)
 }
 

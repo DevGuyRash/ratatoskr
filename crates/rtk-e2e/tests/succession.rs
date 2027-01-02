@@ -17,6 +17,7 @@ use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases, wire};
 use rtk_crypto::{KeyStore, SigningKey};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{BrokerId, CeremonyChannel, CeremonyDecision, Scope};
+use rtk_retention::audit::{AuditEvent, AuditKind, AuditSubject};
 use rtk_sdk::{BrokerClient, SdkError, SpaceKind};
 use rtk_store::{
     JournalApplier, JournalKind, JournalStore, PrimaryStore, SequencerLease, SqliteJournalStore,
@@ -1253,6 +1254,109 @@ async fn groups_move_one_by_one() {
     third.shutdown().await;
 }
 
+/// The audit log is written from the journals from time to time, so a server that was lost may not
+/// have come to a space yet. The move goes through, and the replacement adds what is lacking,
+/// marked as recorded late. A log that was changed still stops the move (§18.4).
+#[test]
+fn a_replacement_completes_the_audit_log_of_the_lost_server() {
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut a = Seat::new(&world.env, &world.pki, &first, 9341).await;
+        let owner = a.member.endpoint.clone();
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        let before = a.say(space, "before").await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+
+        let second = moves(&world, &a, space, SECOND).await;
+        a.connect(&world, space, second.local_addr()).await;
+        let after = a.say(space, "after").await;
+        let records = second.audit_records(Scope::Space(space), 1).await.unwrap();
+        let late = |seq| {
+            let sent = records.iter().find_map(|record| {
+                let record = record.verify(&second.verifying_key()).unwrap();
+                let event: AuditEvent = rtk_codec::from_slice(record.entry.body()).unwrap();
+                let named = matches!(event.subject, AuditSubject::Message(said) if said.seq == seq);
+                (event.kind == AuditKind::Sent && named).then_some(event)
+            });
+            sent.expect("both messages are in the log")
+                .recorded_after_move
+        };
+        assert!(late(before));
+        assert!(!late(after));
+        a.client.stop().await.unwrap();
+        second.shutdown().await;
+    });
+}
+
+#[test]
+fn a_damaged_audit_log_stops_the_move() {
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9342).await;
+        let owner = a.member.endpoint.clone();
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = owner
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        a.say(space, "in the log").await;
+        let scope = Scope::Space(space);
+        assert!(!first.audit_records(scope, 1).await.unwrap().is_empty());
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let vote = a.vote(&proposal).await;
+        let decision = Appointment {
+            changes: Default::default(),
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        let log = rusqlite::Connection::open(world.env.path("first").join("audit.db")).unwrap();
+        let scope = rtk_codec::to_vec(&scope).unwrap();
+        let taken: (i64, Vec<u8>, Vec<u8>) = log
+            .query_row(
+                "SELECT position,source,record FROM audit_records WHERE scope=?1 ORDER BY position DESC LIMIT 1",
+                [&scope],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        log.execute(
+            "DELETE FROM audit_records WHERE scope=?1 AND position=?2",
+            rusqlite::params![scope, taken.0],
+        )
+        .unwrap();
+        let refused = world.start(SECOND, Some(decision.clone())).await;
+        assert!(matches!(
+            refused.err().unwrap(),
+            rtk_broker::BrokerError::Failed("missing or damaged signed space audit history")
+        ));
+        log.execute(
+            "INSERT INTO audit_records(scope,position,source,record) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![scope, taken.0, taken.1, taken.2],
+        )
+        .unwrap();
+        drop(log);
+        let second = world.start(SECOND, Some(decision)).await.unwrap();
+        second.installed(space).await.unwrap();
+        second.shutdown().await;
+    });
+}
+
 /// The later server signed the log of these stores. A group that stayed at the first one waits until
 /// what the later one served has moved (§18.4).
 #[test]
@@ -1283,7 +1387,16 @@ fn a_group_waits_for_the_one_that_a_later_server_served() {
         let second = moves(&world, &moved, ours, SECOND).await;
         second.shutdown().await;
 
-        let early = world.propose(theirs, THIRD).await.unwrap_err();
+        let proposal = world.propose(theirs, THIRD).await.unwrap();
+        let vote = stayed.vote(&proposal).await;
+        let decision = Appointment {
+            changes: Default::default(),
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        let early = world.start(THIRD, Some(decision.clone())).await;
+        let early = early.err().unwrap();
         assert!(
             matches!(
                 early,
@@ -1292,7 +1405,14 @@ fn a_group_waits_for_the_one_that_a_later_server_served() {
             "{early:?}"
         );
         moves(&world, &moved, ours, THIRD).await.shutdown().await;
-        let third = moves(&world, &stayed, theirs, THIRD).await;
+        let third = world.start(THIRD, Some(decision.clone())).await.unwrap();
+        let installed = third.installed(theirs).await.unwrap();
+        stayed
+            .member
+            .endpoint
+            .adopt_succession(proposal, decision, installed)
+            .await
+            .unwrap();
         for (seat, space) in [(&mut moved, ours), (&mut stayed, theirs)] {
             seat.connect(&world, space, third.local_addr()).await;
             let seq = seat.say(space, "after").await;
@@ -1319,6 +1439,7 @@ async fn copy_follows(kind: Move) {
             .await
             .unwrap();
         endpoint.publish_space(&owner.client, space).await.unwrap();
+        sdk::introduce(&owner.member, &copier.member).await;
         joins(owner, &copier, space).await;
         name_successors_of(owner, space, &[SECOND, THIRD]).await;
         spaces.push(space);
@@ -2375,6 +2496,7 @@ async fn interrupted_removal(before_loss: bool) {
         let mut inspection = rtk_broker::succession::Offer {
             files: None,
             vouched: Vec::new(),
+            unaudited: 0,
             lost: None,
             checked_at: pki.now(),
             epoch: before.epoch + 1,
@@ -2407,13 +2529,6 @@ async fn interrupted_removal(before_loss: bool) {
     e.adopt_succession(proposal.clone(), decision.clone(), installed.clone())
         .await
         .unwrap();
-    let home = a.client;
-    let client = BrokerClient::start_successor(
-        e.clone(),
-        connector(&world.env, pki, second.local_addr()),
-        space,
-    );
-    client.connected(sdk::WAIT).await.unwrap();
     let (order, id) = if let Some(pending) = pending {
         pending
     } else {
@@ -2425,11 +2540,25 @@ async fn interrupted_removal(before_loss: bool) {
         (order, id)
     };
     assert_eq!(order.len(), 2);
+    let ordered: Vec<_> = order.iter().map(|(device, _)| *device).collect();
+    // A wrong connection must not prepare, consume or lock an order. The right one carries them out
+    // by itself as soon as it stands.
+    let before_retry = e.device_state().await.unwrap().statement;
+    e.finish_native_changes(&a.client).await.unwrap();
+    let after_retry = e.device_state().await.unwrap().statement;
+    assert_eq!(after_retry.generation, before_retry.generation);
+    assert!(e.removal_pending(space, ordered.clone()).await.unwrap());
     // The appointment ends the former history. Each removal now has its own
     // authority entry and ends enrollment tickets for exactly the stay it removed.
     let scope = Scope::Space(space);
     let installed_at = world.authority.head(scope).await.unwrap().position;
     assert_eq!(installed_at, proposal.authority.position + 1);
+    let client = BrokerClient::start_successor(
+        e.clone(),
+        connector(&world.env, pki, second.local_addr()),
+        space,
+    );
+    client.connected(sdk::WAIT).await.unwrap();
     let removed = e.commit_native_change(&client, id).await.unwrap();
     assert_eq!(
         world
@@ -2439,24 +2568,16 @@ async fn interrupted_removal(before_loss: bool) {
             .unwrap(),
         Some(rtk_codec::to_vec(&removed).unwrap())
     );
-    assert_eq!(e.space_info(space).await.unwrap().devices.len(), 2);
-    // A wrong connection must not prepare, consume or lock the next order.
-    let before_retry = e.device_state().await.unwrap().statement;
-    e.finish_native_changes(&home).await.unwrap();
-    let after_retry = e.device_state().await.unwrap().statement;
-    assert_eq!(after_retry.generation, before_retry.generation);
-    assert!(e.removal_pending(space, vec![order[1].0]).await.unwrap());
-    e.finish_native_changes(&client).await.unwrap();
+    sdk::eventually(&e, || async {
+        e.finish_native_changes(&client).await.unwrap();
+        !e.removal_pending(space, ordered.clone()).await.unwrap()
+    })
+    .await;
     let after = e.space_info(space).await.unwrap();
     assert_eq!(after.epoch, before.epoch + 2);
     assert_eq!(after.devices.len(), 1);
     assert!(after.devices.contains(&a.member.device));
     e.finish_native_changes(&client).await.unwrap();
-    assert!(
-        !e.removal_pending(space, order.iter().map(|(device, _)| *device).collect())
-            .await
-            .unwrap()
-    );
     assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
     assert_eq!(
         world.authority.head(scope).await.unwrap().position,
@@ -2582,6 +2703,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                unaudited: 0,
                 lost: None,
                 checked_at: world.pki.now(),
                 epoch: e.space_info(space).await.unwrap().epoch,
@@ -2990,6 +3112,7 @@ async fn long_tail(controls: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                unaudited: 0,
                 lost: None,
                 checked_at: world.pki.now(),
                 epoch: before.epoch + 1,
@@ -3043,6 +3166,7 @@ async fn long_tail(controls: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                unaudited: 0,
                 lost: None,
                 checked_at: world.pki.now(),
                 epoch: 1,
@@ -3315,7 +3439,7 @@ async fn one_sided_changes() {
         .await
         .unwrap();
     let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    a.sees(space, seq, &[]).await;
+    a.sees(space, seq, &["what both have"]).await;
     joins(&a, &c, space).await;
     a.client.stop().await.unwrap();
     c.client.stop().await.unwrap();
@@ -3329,6 +3453,7 @@ async fn one_sided_changes() {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                unaudited: 0,
                 lost: Some(Box::new(report.space)),
                 checked_at: world.pki.now(),
                 epoch: report.epoch,
@@ -4058,6 +4183,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
             rtk_broker::succession::Offer {
                 files: None,
                 vouched: Vec::new(),
+                unaudited: 0,
                 lost: None,
                 checked_at: world.pki.now(),
                 epoch: owner.space_info(space).await.unwrap().epoch,
@@ -4620,6 +4746,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let inspection = rtk_broker::succession::Offer {
         files: None,
         vouched: Vec::new(),
+        unaudited: 0,
         lost: None,
         epoch: 1,
         generations: Default::default(),
@@ -4703,6 +4830,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let report = rtk_broker::succession::Offer {
         files: None,
         vouched: Vec::new(),
+        unaudited: 0,
         lost: None,
         checked_at: at,
         epoch: 1,
@@ -5245,6 +5373,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         rtk_broker::succession::Offer {
             files: None,
             vouched: Vec::new(),
+            unaudited: 0,
             lost: None,
             checked_at: world.pki.now(),
             epoch: a.member.endpoint.space_info(space).await.unwrap().epoch,

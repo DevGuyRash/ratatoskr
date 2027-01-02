@@ -259,6 +259,7 @@ async fn goes_on() -> (World, Seat, Seat, SpaceId, Move, Server) {
     let offer = Offer {
         files: None,
         vouched: Vec::new(),
+        unaudited: 0,
         lost: None,
         checked_at: world.a_pki.now(),
         epoch: settled.epoch,

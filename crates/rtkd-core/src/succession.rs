@@ -140,10 +140,16 @@ pub async fn operator(
             let files = offer.statement.files.map(
                 |files| serde_json::json!({"withheld":files.withheld,"missing":files.missing}),
             );
+            let unaudited = (offer.statement.unaudited > 0).then(|| {
+                format!(
+                    "The audit log of the former server lacks {} journal entries and messages of this space. The move can go on. This server adds what they show under its own key and marks it as recorded after the move.",
+                    offer.statement.unaudited
+                )
+            });
             let bytes = rtk_codec::to_vec(&offer)
                 .map_err(|_| Error::malformed("The signed offer could not be encoded."))?;
             Ok(
-                serde_json::json!({"broker":broker,"space":space,"voters":offer.statement.proposal.selection.voters,"attempt":attempt,"agreed_destination":agreed_destination,"through":through,"checked_at":offer.statement.checked_at,"files":files,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the named votes for an intact move. For a fresh move the history reports name the voters."}),
+                serde_json::json!({"broker":broker,"space":space,"voters":offer.statement.proposal.selection.voters,"attempt":attempt,"agreed_destination":agreed_destination,"through":through,"checked_at":offer.statement.checked_at,"files":files,"unaudited":unaudited,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the named votes for an intact move. For a fresh move the history reports name the voters."}),
             )
         }
         (None, files) if !files.is_empty() && files.len() <= MAX_VOTES => {

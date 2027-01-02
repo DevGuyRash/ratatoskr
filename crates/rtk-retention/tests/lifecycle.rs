@@ -244,6 +244,7 @@ fn sequencer_endpoint_and_offline_quote_consumer_replay_the_same_burn() {
                 subject: AuditSubject::Message(target),
                 actor: None,
                 at: day(1),
+                recorded_after_move: false,
             },
             Generation(1),
             &f.broker,

@@ -103,12 +103,14 @@ fn save_page(
     if (d.space, d.link) != (space, link) {
         return Err(Outcome::TargetMismatch.into());
     }
-    let sequencer = crate::sequencer::key(ctx, space)?;
     let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
     for (offset, signed) in page.receipts.iter().enumerate() {
-        let receipt = signed.verify(&sequencer)?;
+        // The space's server shows them in its own session, also those that it signed with an
+        // earlier key and those of a server the space moved away from.
+        let signer = crate::sequencer::kept_key(ctx, space, signed)?;
+        let receipt = signed.verify(&signer)?;
         if receipt.kind() != ReceiptKind::LinkRedeemed
-            || receipt.issuer() != Issuer::Broker(rtk_proto::BrokerId::from_key(&sequencer))
+            || receipt.issuer() != Issuer::Broker(rtk_proto::BrokerId::from_key(&signer))
             || !matches!(receipt.subject(), ReceiptSubject::Link {link: id, ..} if *id == link)
         {
             return Err(Outcome::SignatureInvalid.into());

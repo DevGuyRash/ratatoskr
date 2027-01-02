@@ -2226,7 +2226,7 @@ fn evaluate_gate(
             level,
             me,
             join,
-            &crate::sequencer::key(ctx, message.space)?,
+            &crate::sequencer::served_key(ctx, message.space, join)?,
         ),
         None => GatesPassed::attest(&validated, level),
     };

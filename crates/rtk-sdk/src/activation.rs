@@ -250,7 +250,7 @@ pub(crate) fn arrived(
     let key = seq_key(annotation.space, annotation.seq);
     if ctx.tx.exists(UNREAD, &key)?
         && join.covers(
-            &crate::sequencer::key(ctx, annotation.space)?,
+            &crate::sequencer::served_key(ctx, annotation.space, join)?,
             ctx.principal()?,
             header,
             annotation,

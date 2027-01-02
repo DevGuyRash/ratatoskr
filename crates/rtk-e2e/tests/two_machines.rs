@@ -3200,6 +3200,7 @@ fn monitoring_audit_reads_the_requested_range_without_initializing_a_database() 
             subject: AuditSubject::Policy(Generation(u64::from(id))),
             actor: None,
             at: Timestamp::from_millis(10_000),
+            recorded_after_move: false,
         };
         audit
             .append(scope, [id; 32], event, Generation(1), &key)

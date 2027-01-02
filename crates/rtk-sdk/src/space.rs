@@ -7046,11 +7046,14 @@ pub(crate) fn record_commit(
                 summary.committer.device,
             )?;
             let device = crate::chain::slot_of(ctx.tx, space, &added.certificate)?;
-            if !readmitted.contains(&(added.certificate.principal, added.certificate.device))
-                && let Some(binding) =
+            if !readmitted.contains(&(added.certificate.principal, added.certificate.device)) {
+                // Whoever comes back after a removal is as new as anybody else.
+                record.acknowledged_devices.remove(&device);
+                if let Some(binding) =
                     crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
-            {
-                crate::let_in::bind(ctx.tx, space, device, binding)?;
+                {
+                    crate::let_in::bind(ctx.tx, space, device, binding)?;
+                }
             }
             crate::governance::arrived(
                 &mut record.policy,
@@ -7121,6 +7124,28 @@ pub(crate) fn record_commit(
         crate::removal::note(ctx, space, by, cause, admitted_at)?;
         record.state = SpaceState::Removed;
         crate::links::left(ctx, space)?;
+    }
+    // Everybody who came since the last confirmation is gone again, so the members have not grown
+    // since then (§4.3) and nobody is asked about them.
+    if !summary.removes.is_empty()
+        && record.state == SpaceState::Active
+        && record.membership_generation > record.acknowledged_generation
+    {
+        let now = shown_roster(ctx, space)?
+            .into_iter()
+            .map(|cert| crate::chain::slot(ctx.tx, space, cert.principal, cert.device))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if !now.is_empty() && now.is_subset(&record.acknowledged_devices) {
+            note!(
+                Change,
+                Step::Admission,
+                "the growth of the members that their human has heard of",
+                from = record.acknowledged_generation,
+                to = record.membership_generation,
+                space
+            );
+            record.acknowledged_generation = record.membership_generation;
+        }
     }
     record.cursor = record.cursor.max(seq);
     crate::space_management::commit_applied(

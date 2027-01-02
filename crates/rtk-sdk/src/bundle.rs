@@ -1516,12 +1516,16 @@ impl crate::BrokerClient {
             Relayed::Send(send) => self.request(send, limit).await?,
             Relayed::Commit(commit) => self.request(commit, limit).await?,
         };
-        let broker = &self
+        let (reference, receipt) = self
             .endpoint
-            .run(move |ctx| crate::sequencer::key(ctx, space))
+            .run(move |ctx| {
+                // A former server may have sequenced it, and nobody here learned of it.
+                let item = crate::sequencer::verify_item(ctx, &accepted.annotation)?;
+                let server = crate::sequencer::key(ctx, space)?;
+                let receipt = accepted.receipt.verify(&server)?;
+                Ok((item.message_ref(), receipt.clone()))
+            })
             .await?;
-        let reference = accepted.annotation.verify(broker)?.message_ref();
-        let receipt = accepted.receipt.verify(broker)?;
         if reference.space != space
             || reference.header_digest != digest
             || receipt.kind() != rtk_proto::ReceiptKind::AcceptedByBroker

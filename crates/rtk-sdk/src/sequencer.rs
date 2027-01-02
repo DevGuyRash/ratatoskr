@@ -100,13 +100,41 @@ pub(crate) fn key_of(ctx: &Ctx<'_>, annotation: &SignedAnnotation) -> Result<Ver
     crate::server_keys::of_annotation(ctx, sequenced_by(ctx, of.space, of.seq)?, annotation)
 }
 
-/// The key that `signed`, which this endpoint had checked and kept, was signed with.
+/// The key that `signed`, which this endpoint had checked and kept, was signed with: one of the
+/// server of `space` or of one that the space moved away from (§18.4).
 pub(crate) fn kept_key<T: rtk_proto::Statement>(
     ctx: &Ctx<'_>,
     space: SpaceId,
     signed: &rtk_proto::Signed<T>,
 ) -> Result<VerifyingKey> {
-    crate::server_keys::of_kept(ctx.tx, key(ctx, space)?, signed)
+    let servers = servers(ctx, space)?;
+    for server in &servers {
+        let signer = crate::server_keys::of_kept(ctx.tx, *server, signed)?;
+        if signed.verify(&signer).is_ok() {
+            return Ok(signer);
+        }
+    }
+    Ok(servers[0])
+}
+
+/// The key under which something that carries no position of its own counts, whoever shows it: that
+/// of the server of `space`, or of one that the space moved away from as it was at the move.
+pub(crate) fn served_key<T: rtk_proto::Statement>(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    signed: &rtk_proto::Signed<T>,
+) -> Result<VerifyingKey> {
+    let servers = servers(ctx, space)?;
+    let signer = servers.iter().find(|key| signed.verify(key).is_ok());
+    Ok(*signer.unwrap_or(&servers[0]))
+}
+
+/// The servers of `space`, the present one first and then back in time.
+fn servers(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<VerifyingKey>> {
+    let mut servers = vec![key(ctx, space)?];
+    let moves = crate::succession::moves(ctx.tx, space)?;
+    servers.extend(moves.iter().rev().map(|m| m.previous));
+    Ok(servers)
 }
 
 /// A key of the server that sequenced position `seq`.

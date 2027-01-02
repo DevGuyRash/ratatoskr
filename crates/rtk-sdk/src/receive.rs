@@ -1729,9 +1729,12 @@ fn burned_ahead(
     let Some((tombstone, annotation)) = notice.burn_proof.as_deref() else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
+    // The message can be older than the last move of the space, and its burn newer.
     let sequencer = crate::sequencer::key(ctx, space)?;
-    let (Ok(burned), Ok(annotated)) = (tombstone.verify(&sequencer), annotation.verify(&sequencer))
-    else {
+    let (Ok(burned), Ok(annotated)) = (
+        tombstone.verify(&sequencer),
+        crate::sequencer::verify_item(ctx, annotation),
+    ) else {
         return Ok(Some(Err(Outcome::SignatureInvalid)));
     };
     let named = burned.message_ref()?;
@@ -3367,6 +3370,7 @@ pub(crate) fn judge_withheld(
     }
     let record = space::load(ctx.tx, held.reference().space)?;
     let sender = held.sender_certificate.ok_or(Outcome::NotAdmitted)?;
+    let sequencer = crate::sequencer::key_of(ctx, &held.annotation)?;
     let deliver = Deliver {
         annotation: held.annotation,
         header: held.header,
@@ -3377,7 +3381,7 @@ pub(crate) fn judge_withheld(
     let mls = deliver.mls.clone();
     let opened = UnvalidatedMessage::from(deliver)
         .open(
-            &crate::sequencer::key(ctx, record.space)?,
+            &sequencer,
             &sender.device_key,
             &aad,
             plaintext,
@@ -3915,7 +3919,7 @@ pub(crate) fn open_copy(
         mls: Vec::new(),
     };
     let opened = UnvalidatedMessage::from(copy).open(
-        &crate::sequencer::key(ctx, statement.space)?,
+        &crate::sequencer::key_of(ctx, annotation)?,
         &sender.device_key,
         &header.aad()?,
         &plaintext,

@@ -101,6 +101,7 @@ fn audit_all_metadata_events_are_signed_chained_and_witness_checked() {
                     subject: AuditSubject::Message(report.annotation().statement.message_ref()),
                     actor: Some(device(1)),
                     at: time(i as u64),
+                    recorded_after_move: false,
                 },
                 Generation(1),
                 &f.broker,
@@ -491,6 +492,7 @@ fn secret_report_contains_handle_policy_and_only_opaque_custodian_ciphertext() {
                 subject: AuditSubject::Message(report.annotation().statement.message_ref()),
                 actor: Some(device(1)),
                 at: time(0),
+                recorded_after_move: false,
             },
             Generation(1),
             &f.broker,
@@ -556,6 +558,7 @@ fn identical_audit_events_at_different_positions_are_not_deduplicated() {
         subject: AuditSubject::Message(reference(1)),
         actor: Some(device(1)),
         at: time(1),
+        recorded_after_move: false,
     };
     let first = log
         .prepare(event.clone(), Generation(1), &f.broker)
@@ -584,6 +587,7 @@ fn retention_statement_tags_are_unique_including_all_core_classes() {
                 subject: AuditSubject::Space(space()),
                 actor: None,
                 at: time(0),
+                recorded_after_move: false,
             },
             Generation(1),
             &f.broker,
@@ -635,6 +639,7 @@ fn audit_preparation_refuses_a_record_from_a_retired_generation() {
         subject: AuditSubject::Space(space()),
         actor: None,
         at: time(0),
+        recorded_after_move: false,
     };
     let first = log
         .prepare(event.clone(), Generation(2), &f.broker)

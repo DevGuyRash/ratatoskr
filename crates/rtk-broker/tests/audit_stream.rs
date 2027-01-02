@@ -15,6 +15,7 @@ fn signed_audit_stream_restarts_without_repeating_or_rewriting_a_source_event() 
         subject: AuditSubject::Policy(Generation(2)),
         actor: None,
         at: Timestamp::from_millis(10_000),
+        recorded_after_move: false,
     };
     let audit = AuditStore::open(&path).unwrap();
     audit
@@ -62,6 +63,7 @@ fn audit_append_rejects_another_spaces_valid_signed_head() {
         subject: AuditSubject::Policy(Generation(2)),
         actor: None,
         at: Timestamp::from_millis(100),
+        recorded_after_move: false,
     };
     for (scope, source) in [(first, [1; 32]), (second, [2; 32])] {
         audit
@@ -92,6 +94,7 @@ fn audit_verification_requires_records_and_the_exact_witnessed_prefix() {
         subject: AuditSubject::Space(SpaceId::from_bytes([92; 16])),
         actor: None,
         at: Timestamp::from_millis(at),
+        recorded_after_move: false,
     };
     let path = dir.path().join("audit.db");
     let audit = AuditStore::open(&path).unwrap();

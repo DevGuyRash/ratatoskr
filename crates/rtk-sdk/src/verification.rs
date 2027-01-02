@@ -305,6 +305,14 @@ struct Compared {
 fn key(tx: &Tx<'_>, space: SpaceId, member: (PrincipalId, DeviceId)) -> Result<Vec<u8>> {
     crate::chain::member_key(tx, space, member.0, member.1)
 }
+/// The key of the server that let the signer of `checkpoint` in again, which the space may have moved
+/// away from since. The present one's where it names no readmission.
+fn readmitted_by(ctx: &Ctx<'_>, checkpoint: &Checkpoint) -> Result<rtk_crypto::VerifyingKey> {
+    match &checkpoint.readmission {
+        Some(proof) => crate::sequencer::key_of(ctx, proof),
+        None => crate::sequencer::key(ctx, checkpoint.space),
+    }
+}
 /// Compare the two sides of `pair`. The right one is a peer's, or a device's later claim. Its KT
 /// head and what is held against it are heads of the log of its own org.
 fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<VerificationState> {
@@ -321,7 +329,10 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &pair.left_device,
         &pair.right,
         &pair.right_device,
-        &crate::sequencer::key(ctx, pair.left.checkpoint.statement.space)?,
+        (
+            &readmitted_by(ctx, &pair.left.checkpoint.statement)?,
+            &readmitted_by(ctx, &pair.right.checkpoint.statement)?,
+        ),
         &trust.witnesses,
         &trust.log_key,
         &trust.origin,
@@ -818,7 +829,7 @@ pub(crate) fn observe(
     remote
         .checkpoint
         .statement
-        .verify_readmission(&crate::sequencer::key(ctx, space)?)?;
+        .verify_readmission(&readmitted_by(ctx, &remote.checkpoint.statement)?)?;
     let guest = crate::space::load(ctx.tx, space)?
         .policy
         .is_guest(certificate.principal);

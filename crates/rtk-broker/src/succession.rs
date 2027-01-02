@@ -213,6 +213,10 @@ pub struct Offer {
     /// (§18.4). Absent where nobody looked at the files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<crate::blob::FileRecovery>,
+    /// How many journal entries and messages the former server's audit log never went through. This
+    /// server adds what they show after the move, marked as recorded late (§18.4).
+    #[serde(default, skip_serializing_if = "rtk_proto::compat::is_zero")]
+    pub unaudited: u64,
     /// Where the former servers changed their keys: that the earlier keys had vouched for the
     /// positions that members' history reports name one by one. Somebody who came later never held
     /// those of the others, and the lost server can't be asked any more.
@@ -1673,7 +1677,15 @@ pub(crate) async fn inspect<
             checked_at.max(source.state.last_at.unwrap_or(checked_at)),
         )?;
     let past = tenures(journals, space).await?;
-    check_audit(journals, space, &source, &past, keys.verifying_key(), audit).await?;
+    let unaudited = check_audit(
+        journals,
+        &proposal,
+        &source,
+        &past,
+        keys.verifying_key(),
+        audit,
+    )
+    .await?;
     let origin = source.policy.succession.as_ref().ok_or_else(denied)?.origin;
     let current = former_keys.newest(past.current.unwrap_or(origin));
     let signers = fresh::Signers {
@@ -1748,6 +1760,7 @@ pub(crate) async fn inspect<
             proposal,
             files: Some(withheld),
             vouched,
+            unaudited,
             lost: None,
         },
         source.policy,
@@ -2275,7 +2288,16 @@ where
     check_devices(journals, &source).await?;
     let mut history = tenures(journals, space).await?;
     if !resuming {
-        check_audit(journals, space, &source, &history, key, audit).await?;
+        let unaudited = check_audit(journals, &proposal, &source, &history, key, audit).await?;
+        if unaudited > 0 {
+            note!(
+                Warn,
+                Step::Admission,
+                "the former server's audit log never reached the end of the space, this server adds what is lacking under its own key and marks it",
+                space,
+                count = unaudited
+            );
+        }
         let former = history
             .current
             .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
@@ -2296,7 +2318,7 @@ where
         if history.current != Some(key) {
             return Err(fenced());
         }
-        check_audit(journals, space, &source, &history, key, audit).await?;
+        check_audit(journals, &proposal, &source, &history, key, audit).await?;
     }
     let previous = SequencerLease::new(proposal.authority.generation, source.holder);
     let heads = (proposal.authority, proposal.evidence);
@@ -2636,14 +2658,18 @@ async fn tenures<P: JournalApplier, J>(
         .transpose()?
         .unwrap_or_default())
 }
+/// The former servers' audit log has to be whole as far as it goes. It is written from the journals
+/// and the messages from time to time, so a server that was lost may not have come to all of them.
+/// Returns how many it never went through. This server collects them once it serves. That the log
+/// reaches what its witnesses saw is checked with the other heads.
 async fn check_audit<P, J>(
     journals: &Journals<P, J>,
-    space: SpaceId,
+    proposal: &Proposal,
     source: &Source,
     history: &History,
     own: VerifyingKey,
     audit: &mut crate::audit::AuditStore,
-) -> BrokerResult<()>
+) -> BrokerResult<u64>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2663,21 +2689,25 @@ where
     }
     audit.past = terms.signed_until(&key).into();
     let log = audit.clone();
+    let (space, authority, through) = (proposal.space, proposal.authority.position, proposal.tip());
     journals
         .compute()
         .submit(move || {
             log.verify(&key, &[])?;
-            if !log
-                .heads()?
-                .iter()
-                .any(|h| h.scope == Scope::Space(space) && h.position > 0)
-            {
-                return Err(BrokerError::Failed("missing signed space audit history"));
-            }
-            Ok(())
+            log.unread(space, authority, through)
         })?
         .await?
-        .map_err(|_| BrokerError::Failed("missing or damaged signed space audit history"))
+        .map_err(|error| {
+            note!(
+                Refused,
+                Step::Storage,
+                "signed audit history of the moved space",
+                space,
+                outcome = rtk_types::HasOutcome::outcome(&error),
+                development_detail = rtk_env::log::causes(&error)
+            );
+            BrokerError::Failed("missing or damaged signed space audit history")
+        })
 }
 
 /// Authenticated WSS query by a voter. No caller supplies a key or a roster.
