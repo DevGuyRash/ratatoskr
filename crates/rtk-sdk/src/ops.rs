@@ -3230,7 +3230,8 @@ impl Endpoint {
     /// requires a human decision gets `ceremony-required` with the proposal a conforming
     /// ceremony client completes (§20.1); see [`approve_with_ceremony`](Self::approve_with_ceremony).
     /// Where this principal's controllers have to sign, `expiry` is put off by the time their
-    /// objection window may take. The answer goes to whoever the question was put to, or without one as
+    /// objection window may take. A yes to one change of authority holds for as long as its question
+    /// is open. The answer goes to whoever the question was put to, or without one as
     /// [`request_approval`](Self::request_approval) does.
     pub async fn approve(
         &self,
@@ -3244,7 +3245,13 @@ impl Endpoint {
             let controllers = !human
                 && decision == ApprovalDecision::Approve
                 && crate::approval::controller_required(ctx, &request)?;
-            let expiry = if controllers {
+            let expiry = if let ApprovalScope::Standing { expiry, .. } = &request.scope
+                && request.op == crate::bridge_approval::CHANGE_OP
+            {
+                // A yes counts for as long as the question is open, also when the run that asked
+                // has ended.
+                *expiry
+            } else if controllers {
                 expiry.saturating_add(crate::approval::settling_time(ctx)?)
             } else {
                 expiry

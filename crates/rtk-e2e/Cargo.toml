@@ -126,6 +126,11 @@ path = "tests/late_approval.rs"
 harness = false
 
 [[test]]
+name = "agents_confined"
+path = "tests/agents_confined.rs"
+harness = false
+
+[[test]]
 name = "secret_own_devices"
 path = "tests/secret_own_devices.rs"
 harness = false

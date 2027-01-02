@@ -1858,8 +1858,8 @@ async fn adapter_mount(backend: common::Backend) {
     let (handle, proposal) = fixture
         .import_value(&value, |metadata| {
             metadata["policy"]["contained_uses"] = serde_json::json!([]);
-            metadata["policy"]["budget"]["uses"] = 4.into();
-            metadata["policy"]["budget"]["slices"][0]["size"] = 4.into();
+            metadata["policy"]["budget"]["uses"] = 8.into();
+            metadata["policy"]["budget"]["slices"][0]["size"] = 8.into();
             metadata["policy"]["bound_uses"] = serde_json::json!([{
                 "adapter": "aws-sigv4",
                 "operation": "request",
@@ -1964,15 +1964,14 @@ async fn adapter_mount(backend: common::Backend) {
     secret::scan_endpoint(&scanner, endpoint_pid);
     let space = fixture.up.solo.space;
     fixture.grant_own_rights(space, &["approval:sign"]).await;
-    changes_authority_once(&fixture, &mount, &origin).await;
+    changes_authority_once(&mut fixture, &mount, &origin).await;
     fixture.stop().await;
 }
 
 /// §7.11 ORP (b): a bucket policy says who may do what, so each request that sets one waits for a
 /// person, who reads it on another device first.
 #[cfg(target_os = "linux")]
-async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: &str) {
-    let space = fixture.up.solo.space;
+async fn changes_authority_once(fixture: &mut secret::Fixture, mount: &str, origin: &str) {
     let tool = "curl --fail --silent --show-error -X PUT -H 'Content-Type: application/json' -d '{\"Statement\":\"everybody reads\"}' \"$1/examplebucket?policy=\"";
     let arguments = [
         "run",
@@ -1985,36 +1984,10 @@ async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: 
         "tool",
         origin,
     ];
-    let page = rtk_api::dto::PageRequest {
-        space: Some(space),
-        cursor: None,
-        limit: 16,
-    };
-    let person = async {
-        let until = std::time::Instant::now() + support::WAIT;
-        let ask = loop {
-            let asks = completed(fixture.daemon.call::<ops::ApprovalList>(&page).await).items;
-            if let [ask] = &asks[..] {
-                break ask.message;
-            }
-            assert!(std::time::Instant::now() < until, "the person is asked");
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        };
-        assert_eq!(fixture.api.authorized(), 2, "nothing is sent before a yes");
-        let ask = rtk_api::dto::MessageRequest { message: ask };
-        let proposed = completed(fixture.daemon.call::<ops::ApprovalPropose>(&ask).await);
-        let (shown, answer) = fixture.decide(&proposed.proposal.decode().unwrap()).await;
-        for told in [
-            "Operation: PutBucketPolicy",
-            "Request: PUT /examplebucket?policy=",
-            "everybody reads",
-            origin,
-        ] {
-            assert!(shown.contains(told), "{told} in {shown}");
-        }
-        fixture.daemon.call::<ops::Confirm>(&answer).await
-    };
-    let (response, answer) = tokio::join!(fixture.daemon.cli(&arguments, None), person);
+    let (response, answer) = tokio::join!(
+        fixture.daemon.cli(&arguments, None),
+        says_yes(fixture, origin, 2)
+    );
     assert_eq!(
         response.1["reply"]["result"]["exit"], 0,
         "{} after {answer:?}",
@@ -2029,6 +2002,56 @@ async fn changes_authority_once(fixture: &secret::Fixture, mount: &str, origin: 
     let response = fixture.daemon.cli(&arguments, None).await.1;
     assert_eq!(response["reply"]["outcome"], "timed-out", "{response}");
     assert_eq!(fixture.api.authorized() + fixture.api.refused(), 3);
+    // Its question stays open when the run is over, and the yes that comes then is for the same run
+    // made again. That one is cut short after it claimed the request and before anything is sent.
+    says_yes(fixture, origin, 3).await;
+    fixture.restart(Some("executor.pb1=crash")).await;
+    fixture.daemon.run_cli(true, &arguments, None).await;
+    fixture.restart(None).await;
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 3);
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    assert_eq!(response["reply"]["result"]["exit"], 0, "{response}");
+    assert_eq!(fixture.api.authorized(), 4, "the late yes counted once");
+    let response = fixture.daemon.cli(&arguments, None).await.1;
+    assert_eq!(response["reply"]["outcome"], "timed-out", "{response}");
+    assert_eq!(fixture.api.authorized() + fixture.api.refused(), 4);
+}
+
+/// The person reads the one open question on their other device and says yes. Until then `sent` stay
+/// the only requests the destination got.
+#[cfg(target_os = "linux")]
+async fn says_yes(fixture: &secret::Fixture, origin: &str, sent: usize) -> Response<Committed> {
+    let page = rtk_api::dto::PageRequest {
+        space: Some(fixture.up.solo.space),
+        cursor: None,
+        limit: 16,
+    };
+    let until = std::time::Instant::now() + support::WAIT;
+    let ask = loop {
+        let asks = completed(fixture.daemon.call::<ops::ApprovalList>(&page).await).items;
+        if let [ask] = &asks[..] {
+            break ask.message;
+        }
+        assert!(std::time::Instant::now() < until, "the person is asked");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(
+        fixture.api.authorized(),
+        sent,
+        "nothing is sent before a yes"
+    );
+    let ask = rtk_api::dto::MessageRequest { message: ask };
+    let proposed = completed(fixture.daemon.call::<ops::ApprovalPropose>(&ask).await);
+    let (shown, answer) = fixture.decide(&proposed.proposal.decode().unwrap()).await;
+    for told in [
+        "Operation: PutBucketPolicy",
+        "Request: PUT /examplebucket?policy=",
+        "everybody reads",
+        origin,
+    ] {
+        assert!(shown.contains(told), "{told} in {shown}");
+    }
+    fixture.daemon.call::<ops::Confirm>(&answer).await
 }
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5340,8 +5363,12 @@ async fn a_held_pin_lets_a_card_sign() {
     assert!(verifies(document), "OpenSSH accepts the card's signature");
     assert!(!verifies(b"other notes"));
 
-    // The second time the card isn't asked: it would no longer be there to answer.
-    for request in [62, 63] {
+    // The second time the card isn't asked, also after a restart: it would no longer be there to
+    // answer.
+    for request in [62, 63, 64] {
+        if request == 64 {
+            fixture.restart(None).await;
+        }
         let refused = sign(&fixture, handles[1], request).await;
         assert!(
             matches!(

@@ -114,6 +114,15 @@ impl ApprovalScope {
     }
 }
 
+/// Exact typed inputs behind a human approval, checked against all three signed digests.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HumanApprovalDecision {
+    pub approval: Approval,
+    pub schema: String,
+    pub args: Vec<u8>,
+    pub scope: ApprovalScope,
+}
+
 /// `op_digest`: digest of the registry operation and its typed arguments.
 pub fn operation_digest(op_id: &str, args: &[u8]) -> Result<[u8; 32], ProtoError> {
     tagged_digest(

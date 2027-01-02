@@ -139,7 +139,13 @@ impl crate::Custodian {
             let mut raw = [0; 64];
             // One login at a time: a card counts refusals, and none may be under way beside one.
             let mut refused = self.inner.refused_pins.lock().await;
-            if refused.contains(&version) {
+            let kept = self
+                .read(|state, _| {
+                    let record = state.handles.get(&version.0);
+                    Ok(record.is_some_and(|record| record.refused_pin == Some(version.1)))
+                })
+                .await?;
+            if kept || refused.contains(&version) {
                 return Err(Error::denied("the device refused this PIN: put a new one"));
             }
             let module = self.inner.designations.device(digest)?;
@@ -159,6 +165,13 @@ impl crate::Custodian {
             if let Err(error) = done {
                 if error.reason == crate::device::PIN_REFUSED {
                     refused.insert(version);
+                    self.transact(|txn, _| {
+                        if let Some(record) = txn.handle_mut(&version.0) {
+                            record.refused_pin = Some(version.1);
+                        }
+                        Ok(())
+                    })
+                    .await?;
                 }
                 return Err(error);
             }
