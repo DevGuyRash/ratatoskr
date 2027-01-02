@@ -428,7 +428,7 @@ impl Endpoint {
                         && rtk_kt::verify_role_binding(role, side.head.head().size, now).is_ok()
                 })
             },
-            self.inner.webauthn(),
+            Some(self.inner.webauthn()),
         )?)
     }
 }

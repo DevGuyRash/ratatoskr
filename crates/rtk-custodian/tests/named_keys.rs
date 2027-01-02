@@ -28,6 +28,9 @@ use zeroize::Zeroizing;
 
 const ORIGIN: &str = "log.test/kt";
 
+#[path = "../../rtkd-core/tests/support/passkey.rs"]
+mod passkey;
+
 fn key(class: KeyClass) -> SigningKey {
     SigningKey::generate(&mut OsRng, class)
 }
@@ -135,6 +138,28 @@ impl Org {
         controller: &SigningKey,
         now: Timestamp,
     ) {
+        let decide = devices
+            .iter()
+            .filter(|d| d.custodian.is_none())
+            .map(|d| rtk_kt::KtAttribute::DecidingDevice(d.id))
+            .chain(devices.iter().filter_map(|d| d.conformance.clone()))
+            .collect();
+        let controllers = vec![
+            KeyMaterial::Ed25519(controller.verifying_key()),
+            KeyMaterial::Ed25519(self.second.verifying_key()),
+        ];
+        self.publish_as(principal, devices, controllers, decide, now);
+    }
+
+    /// [`Self::publish`] with these controllers and attributes.
+    fn publish_as(
+        &mut self,
+        principal: PrincipalId,
+        devices: &[&Device],
+        controllers: Vec<KeyMaterial>,
+        attributes: Vec<rtk_kt::KtAttribute>,
+        now: Timestamp,
+    ) {
         let entry = KtEntry {
             principal,
             devices: devices
@@ -155,24 +180,8 @@ impl Org {
                 .map(|certificate| certificate.statement)
                 .collect(),
             credentials: vec![],
-            controller_set: Some(
-                ControllerSet::new(
-                    1,
-                    vec![
-                        KeyMaterial::Ed25519(controller.verifying_key()),
-                        KeyMaterial::Ed25519(self.second.verifying_key()),
-                    ],
-                    2,
-                    1,
-                )
-                .unwrap(),
-            ),
-            attributes: devices
-                .iter()
-                .filter(|d| d.custodian.is_none())
-                .map(|d| rtk_kt::KtAttribute::DecidingDevice(d.id))
-                .chain(devices.iter().filter_map(|d| d.conformance.clone()))
-                .collect(),
+            controller_set: Some(ControllerSet::new(1, controllers, 2, 1).unwrap()),
+            attributes,
         };
         self.log
             .append(LookupIdentifier::Principal(principal), entry, now)
@@ -2341,4 +2350,205 @@ async fn an_admitted_device_that_was_revoked_elsewhere_confirms_nothing() {
         activate(&policy, vec![revoked]).await,
         IngestAnswer::Refused(Outcome::PolicyInputStale)
     );
+}
+
+/// With one computer and a security key, the person activates an import by touching the key on the
+/// device of the custodian itself (§20.1, §25 B3): where the log says that no agent reaches them
+/// there, that the key is their controller now, and the key signed exactly this activation.
+#[tokio::test]
+async fn an_import_is_activated_by_a_security_key_where_no_agent_reaches_its_person() {
+    let env = Env::new();
+    let custodian = env.open().await;
+    custodian.stand_apart();
+    let creator = Creator::new(1);
+    let own = custodian.identity().custodian_key;
+    let laptop = Device::new(20, Some(own));
+    let passkey = passkey::Passkey::new();
+    let id = passkey.material().id().unwrap();
+    let mut org = Org::new();
+    let now = env.now();
+    let policy = own_policy(&creator, own, now);
+    let value = token();
+    let mut request = creator.request(&policy, IngestOrigin::Import, own, value.len(), now);
+    request.recipients[0].principal = creator.principal;
+    request.recipients[0].device = laptop.id;
+    let pending = custodian
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    assert!(
+        matches!(pending, IngestAnswer::PendingActivation { .. }),
+        "{pending:?}"
+    );
+    custodian.pin_keys(org.pins());
+
+    let role = rtk_kt::ExternalKeyRoleBinding {
+        key_fingerprint: id.0.to_vec(),
+        role: rtk_proto::BindingRole::Controller.kt_name().into(),
+        kt_position: 1,
+        valid_from: START,
+        expires_at: START.checked_add(DurationMs::from_days(90)),
+        revoked_at: None,
+        compromised_since: None,
+    };
+    let confirmed = creator
+        .confirm_with_grants(&laptop.key, &policy, &[], now)
+        .statement;
+    let mut confirmed = rtk_proto::CeremonyConfirmation {
+        class: CeremonyClass::SecretActivation,
+        proposal: rtk_custodian::ingest::proposal_id(&policy).unwrap(),
+        device: laptop.id,
+        ..confirmed
+    };
+    let touch = |confirmed: &rtk_proto::CeremonyConfirmation| {
+        let bytes = rtk_crypto::signed_bytes(
+            rtk_proto::sign::classes::CEREMONY_PRESENCE,
+            &confirmed.presence_statement(),
+        )
+        .unwrap();
+        confirmed
+            .presence_statement()
+            .confirmed_with(rtk_proto::Presence {
+                key: id,
+                signature: passkey.assert_for(
+                    rtk_identity::SECURITY_KEY_PARTY,
+                    rtk_identity::SECURITY_KEY_ORIGIN,
+                    &rtk_crypto::sha256(&bytes),
+                    passkey::PRESENT | passkey::VERIFIED,
+                ),
+            })
+    };
+    let good = touch(&confirmed);
+    confirmed.proposal = rtk_types::ProposalId::from_bytes([9; 16]);
+    let mut other = touch(&confirmed);
+    other.proposal = good.proposal;
+
+    // The same key also confirms a new secret for a different device. That creation
+    // must verify the key independently of the import path.
+    let target = X25519Secret::generate(&mut OsRng).public_key();
+    let desk = Device::new(21, Some(target));
+    let mut created = own_policy(&creator, target, now);
+    created.recipients[0].device = Some(desk.id);
+    let mut request = creator.request(&created, IngestOrigin::Generate, target, 0, now);
+    request.recipients[0].principal = creator.principal;
+    request.recipients[0].device = desk.id;
+    let mut decision = creator
+        .confirm_with_grants(&laptop.key, &created, &[], now)
+        .statement;
+    decision.class = CeremonyClass::SecretActivation;
+    decision.device = laptop.id;
+    decision.proposal = rtk_custodian::ingest::proposal_id(&created).unwrap();
+    let generation = touch(&decision);
+
+    let touchable = rtk_kt::KtAttribute::TouchDevice(laptop.id);
+    let holds = |role| rtk_kt::KtAttribute::ExternalKeyRole(role);
+    let revoked = rtk_kt::ExternalKeyRoleBinding {
+        revoked_at: Some(2),
+        ..role.clone()
+    };
+    let ended = rtk_kt::ExternalKeyRoleBinding {
+        expires_at: Some(now),
+        ..role.clone()
+    };
+    let separate = Outcome::SeparationRequired;
+    for (case, attributes, confirmed, expected) in [
+        (
+            "an agent reaches the person",
+            vec![holds(role.clone())],
+            &good,
+            Some(separate.clone()),
+        ),
+        (
+            "the key was revoked",
+            vec![touchable.clone(), holds(revoked)],
+            &good,
+            Some(separate.clone()),
+        ),
+        (
+            "the role ended",
+            vec![touchable.clone(), holds(ended)],
+            &good,
+            Some(separate.clone()),
+        ),
+        (
+            "no role was ever recorded",
+            vec![touchable.clone()],
+            &good,
+            Some(separate),
+        ),
+        (
+            "the key signed another decision",
+            vec![touchable.clone(), holds(role.clone())],
+            &other,
+            Some(Outcome::SignatureInvalid),
+        ),
+        (
+            "the person's own decision",
+            vec![touchable, holds(role)],
+            &good,
+            None,
+        ),
+    ] {
+        org.publish_as(
+            creator.principal,
+            &[&laptop, &desk],
+            vec![
+                passkey.material(),
+                KeyMaterial::Ed25519(org.second.verifying_key()),
+            ],
+            attributes,
+            now,
+        );
+        let approval = rtk_custodian::ingest::CreationApproval {
+            confirmation: Signed::sign(
+                if confirmed == &other {
+                    let mut wrong = generation.clone();
+                    wrong.channel = other.channel.clone();
+                    wrong
+                } else {
+                    generation.clone()
+                },
+                &laptop.key,
+            )
+            .unwrap(),
+            device_key: laptop.key.verifying_key(),
+            grants: vec![],
+            delivery: rtk_custodian::ingest::Delivery {
+                named: vec![
+                    org.names(creator.principal, &laptop, &[], now),
+                    org.names(creator.principal, &desk, &[], now),
+                ],
+                local: vec![],
+            },
+        };
+        let generated = custodian
+            .generate_confirmed(
+                &creator.context(),
+                request.clone(),
+                GenerateSpec::Token { bytes: 32 },
+                Some(&approval),
+            )
+            .await;
+        match &expected {
+            Some(outcome) => {
+                assert_eq!(generated, IngestAnswer::Refused(outcome.clone()), "{case}")
+            }
+            None => assert_eq!(sealed(generated).envelopes[0].custodian_key, target),
+        }
+        let answer = custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                &Signed::sign(confirmed.clone(), &laptop.key).unwrap(),
+                &laptop.key.verifying_key(),
+                &[],
+                &[org.names(creator.principal, &laptop, &[], now)],
+            )
+            .await;
+        match expected {
+            Some(outcome) => assert_eq!(answer, IngestAnswer::Refused(outcome), "{case}"),
+            None => {
+                sealed(answer);
+            }
+        }
+    }
 }

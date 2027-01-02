@@ -94,8 +94,9 @@ pub(crate) fn matrix(seed: u64) -> Result<Checks, Error> {
                                 confirmed_at: now,
                                 channel: match classes.cc.class {
                                     Cc::Cc1 => CeremonyChannel::SeparateDevice,
-                                    Cc::Cc2 => CeremonyChannel::HardwareAuthenticator,
-                                    Cc::Cc3 => CeremonyChannel::SharedShell,
+                                    // A touch is judged with the person's controllers, which
+                                    // this check of the platform's class does not have.
+                                    Cc::Cc2 | Cc::Cc3 => CeremonyChannel::SharedShell,
                                 },
                             },
                             &key,

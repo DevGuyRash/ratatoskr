@@ -2948,6 +2948,17 @@ async fn a_restored_executor_never_re_executes_an_effect_it_touched_before_the_r
 
 /// A team space of Alice (owner), Bob and Carol, connected, under a manual clock that starts
 /// behind real time.
+/// PRD §15.4: the pure attempt decides a recorded resolution as this endpoint did.
+fn resolution_replays(records: &[rtk_env::TraceRecord]) {
+    let mut records = records
+        .iter()
+        .filter(|record| record.machine == "runtime.reconcile");
+    let record = records.next().expect("the endpoint recorded the decision");
+    let input: rtk_delivery::trace::Input = rtk_codec::from_slice(&record.input).unwrap();
+    let decision = input.settled(record.at).unwrap().unwrap();
+    assert_eq!(decision, record.decision);
+}
+
 /// Reconcile as `member`, a person: where the evidence is incomplete, with the confirmation of a
 /// verified client on a separate device.
 async fn reconcile(
@@ -2958,12 +2969,19 @@ async fn reconcile(
     resolution: Resolution,
 ) -> rtk_sdk::Result<()> {
     let runner = EffectRunner::new(member.endpoint.clone());
+    let trace = Arc::new(rtk_env::MemorySink::new());
+    let traced = member.endpoint.trace_decisions(trace.clone());
     let proposal = match runner
         .reconcile(client, space, request, resolution, String::new())
         .await
     {
         Err(SdkError::CeremonyRequired(proposal)) => proposal,
-        other => return other,
+        other => {
+            if traced && other.is_ok() {
+                resolution_replays(&trace.take());
+            }
+            return other;
+        }
     };
     member
         .endpoint

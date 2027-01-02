@@ -54,8 +54,7 @@ uint32_t rtk_abi_version(void);
 /* Consumes a host-provisioned configuration once; configuration handle remains
  * owned by caller and must be freed. Returns client handle in value. The Rust
  * host uses rtk_ffi::prepare, prepare_existing, or rtk_endpoint_open (README.md).
- * No secret values
- * or key bytes are accepted through the C ABI.
+ * Only rtk_client_secret accepts a secret value, and no function returns one.
  */
 rtk_result rtk_client_create(rtk_handle configuration);
 

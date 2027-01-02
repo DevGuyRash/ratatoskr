@@ -48,6 +48,9 @@ pub const NAMED_DEVICE: StatementClass = StatementClass::new(
     KeyClass::IdentityAuthority,
 );
 
+/// A custodian's statement that no agent reaches the session of the person it works for.
+pub const AGENTS_APART: StatementClass =
+    StatementClass::new("ratatoskr.custodian.agents-apart", KeyClass::Device);
 /// A device's statement of its custodian and the conformance that earns its class.
 pub const DEVICE_CUSTODIAN: StatementClass =
     StatementClass::new("ratatoskr.identity.device-custodian", KeyClass::Device);
@@ -283,6 +286,39 @@ pub struct DeviceCustodian {
     pub earlier: Vec<rtk_crypto::X25519Public>,
     /// The conformance statement's digest.
     pub conformance: [u8; 32],
+    /// The custodian's word that no agent reaches the person's session there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apart: Option<Signed<AgentsApart>>,
+}
+
+/// What an installed custodian states of the installation it belongs to, from the receipt only an
+/// administrator can write: the service takes no agent's call from the account of the person who
+/// decides, so what that person is shown there is theirs (§12.9 CC-2, §25 B3). The custodian runs
+/// under an account of its own, which no agent can drive; the device, which agents may use, cannot
+/// say this of itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentsApart {
+    /// The custodian that states it, whose certificate names the device.
+    pub custodian: rtk_crypto::X25519Public,
+}
+
+impl Statement for AgentsApart {
+    fn statement_class(&self) -> StatementClass {
+        AGENTS_APART
+    }
+}
+
+impl DeviceCustodian {
+    /// Whether the custodian itself states that no agent reaches the person's session.
+    fn agents_apart(&self) -> bool {
+        let certificate = &self.certificate.statement;
+        self.apart.as_ref().is_some_and(|apart| {
+            certificate.custodian_class != rtk_types::CustodianClass::Sc3
+                && apart
+                    .verify(&self.statement_key)
+                    .is_ok_and(|said| said.custodian == certificate.custodian_key)
+        })
+    }
 }
 
 impl Statement for DeviceCustodian {
@@ -461,6 +497,8 @@ pub struct CustodyRecords {
     pub standings: BTreeMap<DeviceId, Vec<DeviceStanding>>,
     /// The devices that served no agent when they said so, on a machine where none was known.
     apart: BTreeMap<DeviceId, HostMark>,
+    /// The devices whose custodian has stated that no agent reaches the person's session there.
+    were_apart: std::collections::BTreeSet<DeviceId>,
     /// The org's latest statement.
     pub org: Option<OrgControllerCustody>,
     /// The custodian each device stated last.
@@ -533,6 +571,39 @@ impl CustodyRecords {
                 .is_some_and(|said| set.keys().iter().any(|key| said.holds(key)))
     }
 
+    /// Whether the custodian of `device` states that no agent there reaches the person's session.
+    pub fn agents_apart(&self, device: DeviceId) -> bool {
+        self.custodians
+            .get(&device)
+            .is_some_and(DeviceCustodian::agents_apart)
+    }
+
+    /// Take on the custodian that `device` states, in the order of the journal.
+    pub(crate) fn state_custodian(&mut self, device: DeviceId, stated: DeviceCustodian) {
+        if stated.agents_apart() {
+            self.were_apart.insert(device);
+        }
+        self.custodians.insert(device, stated);
+    }
+
+    /// Whether the custodian of `device` has ever stated that no agent there reaches the person's
+    /// session. For what was sequenced already: whoever reads it later, after the custodian took
+    /// that back, has to judge it as the others did.
+    pub fn were_agents_apart(&self, device: DeviceId) -> bool {
+        self.were_apart.contains(&device)
+    }
+
+    /// What a decision on `device` is worth that a person confirmed by touching a security key
+    /// ([`crate::verify_presence`]). The touch shows that somebody was there, not what they read
+    /// (§25 B3), so it is a separate confirmation only where no agent could have changed that.
+    pub fn touch_separation(&self, device: DeviceId) -> ControllerSeparation {
+        if self.agents_apart(device) {
+            ControllerSeparation::Cc2
+        } else {
+            ControllerSeparation::Cc3
+        }
+    }
+
     /// The standing in force for `device`.
     pub fn latest(&self, device: DeviceId) -> Option<&DeviceStanding> {
         self.standings.get(&device)?.last()
@@ -560,8 +631,12 @@ pub enum CustodyBasis {
     /// `device` states that it holds the key and serves no agent; the machines could not be
     /// compared.
     StatedByDevice { device: DeviceId },
-    /// The key's own kind needs a person at its authenticator for every signature.
+    /// The key's own kind needs a person at its authenticator for every signature, and no agent
+    /// reaches the session in which that person reads what they sign.
     Authenticator,
+    /// The key's own kind needs a person at its authenticator, but nothing shows that an agent could
+    /// not choose what that person is shown.
+    AuthenticatorInReach,
     /// The org's identity authority states who holds it.
     StatedByOrg(OrgHolder),
     /// It is this person's own device, which serves no agent.
@@ -583,9 +658,10 @@ impl CustodyBasis {
             | Self::StatedByOrg(_)
             | Self::OwnDevice => ControllerSeparation::Cc1,
             Self::Authenticator => ControllerSeparation::Cc2,
-            Self::AgentMachine { .. } | Self::SameMachine { .. } | Self::Unstated => {
-                ControllerSeparation::Cc3
-            }
+            Self::AgentMachine { .. }
+            | Self::SameMachine { .. }
+            | Self::AuthenticatorInReach
+            | Self::Unstated => ControllerSeparation::Cc3,
         }
     }
 
@@ -604,7 +680,11 @@ impl CustodyBasis {
                 "stated by device {device}, which says it holds the key and serves no agent; this machine could not be compared with it. {LINKED_BY}"
             ),
             Self::Authenticator => {
-                "a hardware authenticator, by the kind of the key: each signature needs a person at it"
+                "a hardware authenticator, by the kind of the key: each signature needs a person at it, and the installation's custodian states that no agent reaches their session"
+                    .into()
+            }
+            Self::AuthenticatorInReach => {
+                "a hardware authenticator, by the kind of the key: each signature needs a person at it, but an agent that reaches their session could change what they are shown"
                     .into()
             }
             Self::StatedByOrg(OrgHolder::ApprovalService) => {
@@ -741,14 +821,18 @@ fn basis(
         return CustodyBasis::StatedByOrg(*holder);
     }
     if needs_a_person(key) {
-        return CustodyBasis::Authenticator;
+        return if records.agents_apart(device) {
+            CustodyBasis::Authenticator
+        } else {
+            CustodyBasis::AuthenticatorInReach
+        };
     }
     CustodyBasis::Unstated
 }
 
 /// Whether the key's own kind needs a person's presence for every signature: a passkey, or an SSH
 /// key a FIDO authenticator holds. The kind is what the public key says of itself.
-fn needs_a_person(key: &KeyMaterial) -> bool {
+pub(crate) fn needs_a_person(key: &KeyMaterial) -> bool {
     match key {
         KeyMaterial::Passkey { .. } => true,
         KeyMaterial::Ssh(line) => {

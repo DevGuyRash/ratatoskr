@@ -743,6 +743,24 @@ impl Endpoint {
         .await
     }
 
+    /// Until when the controllers' statement `body` waits out its objection window, if it does.
+    pub async fn waits_for_objections(
+        &self,
+        body: ControllerStatementBody,
+    ) -> Result<Option<Timestamp>> {
+        self.run(move |ctx| {
+            let state = crate::identity_journal::settle(ctx)?;
+            Ok(state
+                .pending()
+                .filter(|record| *record.statement.statement.body.opened() == body)
+                .find_map(|record| match &record.state {
+                    rtk_identity::StatementState::Pending(change) => Some(change.window_ends),
+                    _ => None,
+                }))
+        })
+        .await
+    }
+
     /// Whether this principal's identity journal holds anything: a controller set is exposed
     /// only once a governance operation used it.
     pub async fn controller_activity(&self) -> Result<bool> {
@@ -2447,7 +2465,7 @@ fn signers(
             .kt_at
             .unwrap_or(Timestamp::from_millis(0)),
         ctx.bounds()?.kt_max_staleness(),
-        ctx.inner.webauthn(),
+        Some(ctx.inner.webauthn()),
     )?)
 }
 

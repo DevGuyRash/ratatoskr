@@ -1508,7 +1508,7 @@ async fn decided_removal(env: Env) {
         })
         .await;
     assert_eq!(refused(&reply), Outcome::SeparationRequired);
-    let expired = signed_until(&phone, &phone, yes, apart, now());
+    let expired = signed_until(&phone, &phone, yes, apart.clone(), now());
     let mut extended = expired.clone();
     if let RemovalGround::Confirmed { expiry, .. } = &mut extended {
         *expiry = now().saturating_add(rtk_types::DurationMs::from_mins(5));
@@ -1519,9 +1519,9 @@ async fn decided_removal(env: Env) {
         // The principal did not begin on it, so no administrator speaks through it.
         RemovalGround::Administrator,
         // Its own key under the phone's name, and the phone's word about something else.
-        confirmed(&further, &phone, yes, apart),
-        confirmed(&phone, &further, yes, apart),
-        confirmed(&phone, &phone, CeremonyDecision::Decline, apart),
+        confirmed(&further, &phone, yes, apart.clone()),
+        confirmed(&phone, &further, yes, apart.clone()),
+        confirmed(&phone, &phone, CeremonyDecision::Decline, apart.clone()),
         confirmed(&phone, &phone, yes, CeremonyChannel::SharedShell),
     ] {
         let reply = stolen

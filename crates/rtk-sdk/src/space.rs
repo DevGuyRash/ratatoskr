@@ -3739,66 +3739,15 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input =
-        crate::label_state::inputs(ctx, space, policy, group, roster, epoch, &declarations)?;
-    let generations = input
-        .roster
-        .iter()
-        .map(|m| {
-            (
-                (m.certificate.principal, m.certificate.device),
-                policy.generation,
-            )
-        })
-        .collect();
-    let inventory = rtk_labels::inventory::plaintext_inventory(
-        space,
-        &input.roster,
-        &declarations,
-        &generations,
-        ctx.now,
-    );
-    let facts = crate::runtime_facts::facts(
-        ctx,
-        space,
-        &declarations,
-        policy,
-        &group.history,
-        &input,
-        &inventory,
-    )?;
+    let assessed = crate::label_state::assess(ctx, space, policy, group, roster, epoch)?;
     Ok(crate::label_state::current_decision(
         ctx,
-        &input,
-        &facts,
+        &assessed.input,
+        &assessed.facts,
         &crate::label_state::history(ctx.tx, space)?,
         epoch,
     ))
 }
-pub(crate) fn label_inputs(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    policy: &SpacePolicy,
-    roster: &[DeviceCertificate],
-    epoch: u64,
-) -> Result<(
-    rtk_labels::LabelInputs,
-    Vec<rtk_labels::inventory::SequencedDeclaration>,
-)> {
-    let declarations = crate::egress::declarations(ctx, space)?;
-    let input = crate::label_state::inputs(
-        ctx,
-        space,
-        policy,
-        &load(ctx.tx, space)?.group,
-        roster,
-        epoch,
-        &declarations,
-    )?;
-    Ok((input, declarations))
-}
-
 pub(crate) fn invite(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
@@ -5241,9 +5190,8 @@ pub(crate) fn admission_lock(group: &GroupPolicy) -> AdmissionLock {
 /// came by, which is judged at `at`, the time the Add was sequenced.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_admission(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     (now, at): (Timestamp, Timestamp),
-    trust: &crate::endpoint::TrustAnchors,
     (record, current): (&SpaceRecord, ConfidentialityLabel),
     policy: &EndpointAdmissionPolicy,
     candidate: &DeviceCertificate,
@@ -5251,6 +5199,7 @@ pub(crate) fn check_admission(
     data: &AdmissionData,
     committer: &DeviceCertificate,
 ) -> Result<Option<rtk_links::ticket::TicketGrant>> {
+    let (tx, trust) = (ctx.tx, &ctx.inner.trust);
     // Whoever the evidence named stays out of the space its members went on in (§7.7).
     if record
         .policy
@@ -5461,7 +5410,7 @@ pub(crate) fn check_admission(
             data.approval
                 .as_ref()
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?
-                .verify(&request.committer_device_set, &context, at)?;
+                .verify_sequenced(ctx, &request.committer_device_set, &context, at)?;
         }
         // The rule answers requests only, so it is applied where there is one.
         if crate::auto_admit::permits(
@@ -5484,6 +5433,7 @@ pub(crate) fn check_admission(
     }
     if let Some(redemption) = &data.redemption {
         return crate::join_link::check(
+            ctx,
             &request.committer_device_set,
             &record.policy,
             redemption,
@@ -5837,9 +5787,8 @@ pub(crate) fn link_grant(
     crate::state_control::require_room(ctx, staged.record.space)?;
     let policy = admission_policy(&staged.record, &members, ctx.now);
     check_admission(
-        ctx.tx,
+        ctx,
         (ctx.now, ctx.now),
-        &ctx.inner.trust,
         (
             &crate::operational::admitting(ctx.tx, &staged.record)?,
             staged.current,
@@ -5933,13 +5882,11 @@ pub(crate) fn admit_device(
     let header = outbox::commit_header(ctx, &mut record)?;
     let keys = ctx.inner.keys();
     let signer = keys.mls();
-    let tx = ctx.tx;
     let now = ctx.now;
-    let inner = ctx.inner;
     let data_for_check = admission.clone();
     let record_for_check = crate::operational::admitting(ctx.tx, &record)?;
     let me_for_check = me.clone();
-    let messages = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+    let messages = crate::endpoint::with_space_mls_judged(ctx, space, |ctx, p, v| {
         let kp = KeyPackage::decode(&offer.key_package, p, v)?;
         let consent = rtk_mls::VerifiedJoinConsent::verify(
             offer.consent.clone(),
@@ -5964,9 +5911,8 @@ pub(crate) fn admit_device(
         let mut refusal = None;
         let check = |candidate: &DeviceCertificate| {
             check_admission(
-                tx,
+                ctx,
                 (now, now),
-                &inner.trust,
                 (&record_for_check, current),
                 &policy,
                 candidate,
@@ -6843,14 +6789,14 @@ pub(crate) fn commit_refused(ctx: &mut Ctx<'_>, entry: &outbox::OutboxEntry) -> 
 /// committer may do is judged at `at`, the commit's sequenced time, so a member that reads it
 /// late decides as the others did.
 pub(crate) fn process_commit(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     (now, at): (Timestamp, Timestamp),
-    trust: &crate::endpoint::TrustAnchors,
     (record, label): (&SpaceRecord, ConfidentialityLabel),
     policy_generation: Generation,
     roster: &[DeviceCertificate],
     summary: &CommitSummary,
 ) -> Result<Vec<Signed<JoinConsent>>> {
+    let tx = ctx.tx;
     crate::space_management::check_commit(tx, record, at, summary)?;
     let mut policy = admission_policy(record, roster, at);
     if crate::missed::any(tx, record.space)? {
@@ -6883,9 +6829,8 @@ pub(crate) fn process_commit(
             return Err(SdkError::Outcome(Outcome::NotAdmitted));
         }
         check_admission(
-            tx,
+            ctx,
             (now, at),
-            trust,
             (record, label),
             &policy,
             &added.certificate,

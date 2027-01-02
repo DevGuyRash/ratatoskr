@@ -103,8 +103,9 @@ impl Endpoint {
         proposal: ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<IdentityOutcome> {
-        // A shell decides only until there is a separate device, which another one can have linked.
-        if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
+        // A shared shell or a touch without separation decides only until there is a
+        // separate device. Another device can have linked one since we last looked.
+        if confirmation.statement.channel != rtk_proto::CeremonyChannel::SeparateDevice {
             self.sync_identity(client).await?;
         }
         let confirmed = self
@@ -136,7 +137,7 @@ impl Endpoint {
                         | IdentityDecision::Expel { .. }
                         | IdentityDecision::EndProbation { .. }
                 ) && confirmation.statement.channel
-                    == rtk_proto::CeremonyChannel::SharedShell
+                    != rtk_proto::CeremonyChannel::SeparateDevice
                     && !crate::declaration::has_separate_device(ctx, principal)?;
                 crate::ceremony::complete_own(
                     ctx,

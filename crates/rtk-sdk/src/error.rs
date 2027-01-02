@@ -57,6 +57,9 @@ pub enum SdkError {
         "Copy restrictions for this space exceed 16 KiB. You can still deny copies for the whole space."
     )]
     CopyRestrictionTooLarge,
+    /// None of the organization's signatures given with a declaration covers it now.
+    #[error("The organization's signature does not count: {}.", .0.shortfall().unwrap_or_default())]
+    OrgSignature(rtk_labels::inventory::OrgSignature),
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -366,6 +369,10 @@ impl HasOutcome for SdkError {
             | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
+            SdkError::OrgSignature(rtk_labels::inventory::OrgSignature::Expired) => {
+                Outcome::PolicyInputStale
+            }
+            SdkError::OrgSignature(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
             SdkError::Consent(why) => why.outcome(),
             SdkError::LookupLimited(_)
@@ -404,7 +411,7 @@ impl HasOutcome for SdkError {
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
             Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
-            Self::CopyRestrictionTooLarge => Some(self.to_string()),
+            Self::CopyRestrictionTooLarge | Self::OrgSignature(_) => Some(self.to_string()),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),
