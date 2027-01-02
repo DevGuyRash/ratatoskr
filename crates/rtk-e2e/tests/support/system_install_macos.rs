@@ -1033,10 +1033,17 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     let status = result(proof.endpoint(&["daemon", "status"]));
     for field in ["service_confinement", "custodian_confinement"] {
         let observed = status[field].as_str().unwrap();
-        let expected = if SANDBOXED { "App Sandbox. This process was refused" } else { "Not confined." };
+        let expected = if SANDBOXED {
+            "App Sandbox. This process was refused"
+        } else {
+            "Not confined."
+        };
         assert!(observed.starts_with(expected), "{field}: {observed}");
     }
-    for (label, name) in [(&custodian, "rtk-custodian-endpoint"), (&endpoint, "rtk-endpoint")] {
+    for (label, name) in [
+        (&custodian, "rtk-custodian-endpoint"),
+        (&endpoint, "rtk-endpoint"),
+    ] {
         let program = Service::Endpoint.directory().join(name);
         assert_eq!(program.exists(), SANDBOXED, "{}", program.display());
         // Whatever starts it, the process is the installed release itself.
@@ -1280,7 +1287,11 @@ fn steps(proof: &mut Proof, created: &mut Vec<Person>) {
     assert_eq!(fs::read(Service::Gateway.program()).unwrap(), new);
     for service in [Service::Endpoint, Service::Gateway] {
         for name in [service.user(), service.custody_account()] {
-            assert_eq!(service.directory().join(&name).exists(), SANDBOXED, "{name}");
+            assert_eq!(
+                service.directory().join(&name).exists(),
+                SANDBOXED,
+                "{name}"
+            );
         }
     }
     assert_eq!(proof.up(), principal);
