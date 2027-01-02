@@ -12,8 +12,81 @@ pub(super) struct Installed {
 
 #[derive(Default)]
 struct Observations {
-    seen: BTreeMap<PrincipalId, starter::Container>,
+    seen: BTreeMap<PrincipalId, Evidence>,
     outside: BTreeSet<PrincipalId>,
+}
+
+enum Evidence {
+    Container(starter::Container),
+    Keeper(starter::Reach),
+}
+impl Evidence {
+    fn current(&self) -> bool {
+        match self {
+            Self::Container(container) => container.current(),
+            Self::Keeper(reach) => reach.current(),
+        }
+    }
+}
+
+impl Agent {
+    pub(super) fn configured(mut self, obstacle: Option<String>) -> (Self, Option<String>) {
+        let Host::Session(reach) = &self.host else {
+            return (self, obstacle);
+        };
+        if !reach.installed() {
+            return (self, obstacle);
+        }
+        self.installation = Some(reach.clone());
+        let principal = self.runtime.principal();
+        let configured = reach.configure(principal, self.name.as_deref(), &mut self.config);
+        if obstacle.is_some() || configured.is_err() {
+            // No alternative delivery for a program the service cannot safely place.
+            self.config.file_drop = None;
+            note!(
+                Refused,
+                Step::Agent,
+                "the installed agent configuration is invalid",
+                principal
+            );
+            return (self, obstacle.or_else(|| configured.err()));
+        }
+        if matches!(configured, Ok(true)) {
+            self.host = Host::Here;
+            note!(
+                Change,
+                Step::Agent,
+                "the installation will start this agent confined",
+                from = false,
+                to = true,
+                principal
+            );
+        }
+        (self, None)
+    }
+
+    pub(super) async fn check_list(&self) -> std::result::Result<(), String> {
+        let Some(reach) = &self.installation else {
+            return Ok(());
+        };
+        if self.host.is_here() {
+            reach
+                .check_absent(self.runtime.principal(), self.name.clone())
+                .await?;
+            let workspace = self
+                .config
+                .workspace
+                .as_deref()
+                .ok_or("missing agent workspace")?;
+            crate::service::Service::Endpoint
+                .check_agent_workspace(workspace)
+                .map_err(|_| "the installed agent workspace is no longer private")?;
+        }
+        if !reach.current() {
+            return Err("agents-endpoint.toml changed or cannot be read; check it and restart the endpoint service".into());
+        }
+        Ok(())
+    }
 }
 
 impl Installed {
@@ -34,18 +107,24 @@ impl Installed {
                 Change,
                 Step::Agent,
                 "a new launch needs fresh confinement evidence",
+                from = true,
+                to = false,
                 principal
             );
         }
     }
 
     pub(super) fn observe(&self, agent: &Agent, process: &Process) {
-        let Process::Session {
-            container: Some(container),
-            ..
-        } = process
-        else {
-            return;
+        let evidence = match (process, &agent.installation) {
+            (
+                Process::Session {
+                    container: Some(container),
+                    ..
+                },
+                _,
+            ) => Evidence::Container(container.clone()),
+            (Process::Here(_), Some(reach)) => Evidence::Keeper(reach.clone()),
+            _ => return,
         };
         let principal = agent.runtime.principal();
         let mut state = self
@@ -53,11 +132,13 @@ impl Installed {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if !state.outside.contains(&principal) {
-            state.seen.insert(principal, container.clone());
+            state.seen.insert(principal, evidence);
             note!(
                 Change,
                 Step::Agent,
                 "the installed keeper observed confinement",
+                from = false,
+                to = true,
                 principal
             );
         }
@@ -76,6 +157,8 @@ impl Installed {
                 Change,
                 Step::Agent,
                 "a caller acted for this agent outside confinement",
+                from = false,
+                to = true,
                 principal
             );
         }
@@ -117,7 +200,7 @@ impl Installed {
             if !state
                 .seen
                 .get(&agent.principal())
-                .is_some_and(starter::Container::current)
+                .is_some_and(Evidence::current)
             {
                 return false;
             }

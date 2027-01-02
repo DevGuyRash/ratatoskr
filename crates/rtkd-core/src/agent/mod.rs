@@ -9,7 +9,7 @@
 //!
 //! The SDK decides what is due and what a run's end means for its wakes. The keeper process
 //! owns the agent. This module connects the two and settles what an earlier daemon left. On a
-//! system install the keeper runs in the operator's session, by way of the [`starter`].
+//! system install an administrator can name confined programs. Other agents use the [`starter`].
 pub(crate) mod briefing;
 mod file_drop;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -279,6 +279,9 @@ struct Agent {
     state_dir: PathBuf,
     config: AgentConfig,
     host: Host,
+    /// Retained for list checks even when the installation supplies its own keeper.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    installation: Option<starter::Reach>,
     /// What its user calls it; `None` is the installation's own agent.
     #[cfg_attr(
         not(any(
@@ -296,7 +299,13 @@ impl Agent {
     fn startable(&self, adapters: &Adapters) -> bool {
         match &self.host {
             Host::Here => {
-                let _ = adapters;
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                if self.installation.is_some() {
+                    adapters.update(self.runtime.principal(), |view| {
+                        view.wake_tier = WakeTier::D;
+                        view.unavailable = no_tier_c(&self.config);
+                    });
+                }
                 true
             }
             #[cfg(any(
@@ -321,13 +330,38 @@ impl Agent {
     }
     /// Wait until something can start the agent; `false` when the daemon stops first.
     async fn until_startable(&self, adapters: &Adapters, stop: &CancellationToken) -> bool {
-        while !self.startable(adapters) {
+        loop {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if self.installation.is_some()
+                && let Err(reason) = self.check_list().await
+            {
+                let principal = self.runtime.principal();
+                adapters.installed.forget(principal);
+                adapters.update(principal, |view| {
+                    if view.wake_tier != WakeTier::E {
+                        note!(
+                            Refused,
+                            Step::Agent,
+                            "the installed agent list or workspace is no longer usable",
+                            principal
+                        );
+                    }
+                    view.wake_tier = WakeTier::E;
+                    view.unavailable = Some(refusal(&self.config, reason));
+                });
+                tokio::select! {
+                    () = stop.cancelled() => return false,
+                    () = tokio::time::sleep(TICK) => continue,
+                }
+            }
+            if self.startable(adapters) {
+                return true;
+            }
             tokio::select! {
                 () = stop.cancelled() => return false,
                 () = self.host.connected() => {}
             }
         }
-        true
     }
 }
 
@@ -402,6 +436,8 @@ impl AgentWorker {
                 config,
                 host,
                 name,
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                installation: None,
             };
             let obstacle = if !agent.host.is_here() {
                 // This file can be written through the service's API, and by the service.
@@ -425,6 +461,8 @@ impl AgentWorker {
                     )
                 })
             };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let (agent, obstacle) = agent.configured(obstacle);
             worker.add(&context, agent, obstacle, &slots);
         }
         Ok(worker)
@@ -1197,6 +1235,16 @@ async fn launch_and_wait(
         return Err(domain(error));
     }
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Err(reason) = agent.check_list().await {
+        note!(
+            Refused,
+            Step::Agent,
+            "the installed agent lists do not permit this launch",
+            principal = agent.runtime.principal()
+        );
+        return Ok(Ended::fault(reason));
+    }
     let mut process = match ready.launch().await? {
         Ok(process) => process,
         Err(reason) => {
@@ -1224,6 +1272,18 @@ async fn launch_and_wait(
         if class.is_none()
             && let Some(real) = process.class()
         {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let real = if agent.installation.is_some()
+                && agent.host.is_here()
+                && real.enforcement == EnforcementClass::X2
+            {
+                RunClass {
+                    custodian: context.current_classes().await.custodian,
+                    ..real
+                }
+            } else {
+                real
+            };
             class = Some(real);
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             if real.enforcement == EnforcementClass::X2
@@ -1295,6 +1355,30 @@ async fn settings(
     let (Some(command), Some(workspace)) = (&config.command, &config.workspace) else {
         return Err(Error::malformed("agent command"));
     };
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if agent.installation.is_some() {
+        return Ok(RunSettings {
+            command: command.clone(),
+            workspace: workspace.clone(),
+            confined: true,
+            limit_ms: config.run_limit.as_millis(),
+            environment: Environment(vec![
+                ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+                (
+                    "RTK_API_SOCKET".into(),
+                    crate::service::Service::Endpoint
+                        .keeper_socket()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                (
+                    "RTK_API_TOKEN".into(),
+                    token.authorization_header().as_str().to_owned(),
+                ),
+            ]),
+            excluded_cores: excluded_cores(context).await?,
+        });
+    }
     Ok(RunSettings {
         command: command.clone(),
         workspace: workspace.clone(),

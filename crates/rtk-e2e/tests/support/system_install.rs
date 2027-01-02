@@ -19,7 +19,7 @@ pub use install_parts::select;
 mod installed_journey;
 #[path = "installed_waking.rs"]
 mod installed_waking;
-pub use installed_waking::starter;
+pub use installed_waking::{confined_agent, starter};
 #[path = "second_device.rs"]
 mod second_device;
 use crate::release_records::Desk;
