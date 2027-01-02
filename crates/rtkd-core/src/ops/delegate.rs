@@ -241,6 +241,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
                 || !input.refs.is_empty()
                 || !input.mentions.is_empty()
                 || !input.role_mentions.is_empty()
+                || !input.audience.is_empty()
                 || input.burn.is_some()
                 || input.retention.is_some()
                 || input.derivative_policy.is_some()

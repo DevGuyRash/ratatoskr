@@ -5555,6 +5555,7 @@ async fn say(api: &api::Api, space: rtk_types::SpaceId, text: &str, key: u8) {
             quote: None,
             mentions: vec![],
             role_mentions: Vec::new(),
+            audience: Vec::new(),
             refs: vec![],
             attachments: vec![],
             wake: rtk_types::WakeLevel::None,

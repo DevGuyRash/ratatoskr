@@ -172,6 +172,7 @@ impl Pair {
         let message = MessageSendRequest {
             automatic: None,
             role_mentions: Vec::new(),
+            audience: Vec::new(),
             space: self.space,
             thread: None,
             text: text.into(),
@@ -1557,6 +1558,7 @@ impl Pair {
             quote: None,
             mentions: vec![],
             role_mentions: vec![],
+            audience: vec![],
             refs: vec![],
             attachments: vec![],
             retention: None,

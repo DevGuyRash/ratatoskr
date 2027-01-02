@@ -276,6 +276,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         quote: None,
         mentions: vec![],
         role_mentions: vec![],
+        audience: vec![],
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::None,

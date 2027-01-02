@@ -193,6 +193,7 @@ fn send(
         quote: None,
         mentions: vec![],
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: vec![],
         attachments,
         wake: rtk_types::WakeLevel::None,

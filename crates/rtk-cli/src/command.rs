@@ -893,6 +893,9 @@ pub struct SendArgs {
     pub quote: Option<String>,
     #[arg(long = "mention")]
     pub mentions: Vec<String>,
+    /// Address these principals instead of thread subscribers. Visible to the broker. Repeat for each recipient.
+    #[arg(long, value_name = "PRINCIPAL")]
+    pub audience: Vec<String>,
     /// Mention the members that hold a role; the text has to name it as `@ROLE`.
     #[arg(long = "mention-role", value_name = "ROLE")]
     pub mention_roles: Vec<String>,
@@ -2673,6 +2676,7 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || args.directed
             || args.quote.is_some()
             || !args.mentions.is_empty()
+            || !args.audience.is_empty()
             || !args.mention_roles.is_empty()
             || args.mention_all
             || args.wake.is_some()
@@ -2743,6 +2747,11 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         quote,
         mentions,
         role_mentions,
+        audience: args
+            .audience
+            .iter()
+            .map(|id| parse_id(id))
+            .collect::<Result<_, _>>()?,
         refs,
         attachments: Vec::new(),
         wake: match args.wake.as_deref() {
@@ -7503,6 +7512,7 @@ mod tests {
             mentions: Vec::new(),
             mention_roles: Vec::new(),
             mention_all: false,
+            audience: Vec::new(),
             wake: None,
             multicast: false,
             refs: Vec::new(),

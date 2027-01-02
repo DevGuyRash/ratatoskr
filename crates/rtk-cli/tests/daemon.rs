@@ -218,6 +218,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 quote: None,
                 mentions: vec![],
                 role_mentions: Vec::new(),
+                audience: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -296,6 +297,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 quote: None,
                 mentions: vec![],
                 role_mentions: vec![],
+                audience: vec![],
                 refs: vec![located.locator],
                 attachments: vec![],
                 wake: rtk_types::WakeLevel::None,
@@ -431,6 +433,7 @@ async fn binary_backs_up_restores_and_reads_history() {
                 derivative_policy: None,
                 automatic: None,
                 role_mentions: Vec::new(),
+                audience: Vec::new(),
             })
             .await
             .reply,

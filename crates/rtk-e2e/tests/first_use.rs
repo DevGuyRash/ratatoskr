@@ -1074,10 +1074,21 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     machine.done(Some("bob"), &["thread", "unfollow", "--args", &leave]);
 
     // The person writes, the agent reads it, and is flagged or not.
-    let flagged = |said: &str| {
+    let flagged = |said: &str, address: bool| {
         let mention = json!({"target": {"principal": agent}, "start": 0, "end": 3}).to_string();
-        let send = ["send", "--space", space, "--text", said, "--mention"];
-        machine.done(None, &[&send[..], &[mention.as_str()]].concat());
+        let mut send = vec![
+            "send",
+            "--space",
+            space,
+            "--text",
+            said,
+            "--mention",
+            mention.as_str(),
+        ];
+        if address {
+            send.extend(["--audience", agent]);
+        }
+        machine.done(None, &send);
         let page = json!({"space": null, "cursor": null, "limit": 100});
         // A thread it does not follow is not in its inbox, so it looks for the message itself.
         let query = json!({"page": page, "query": said, "space": space}).to_string();
@@ -1090,7 +1101,7 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
         let messages = inbox["messages"].as_array().unwrap();
         messages.iter().any(|message| message["text"] == said)
     };
-    assert!(!flagged("bob, before"));
+    assert!(!flagged("bob, before", true));
 
     let pull =
         |allow: bool| json!({"space": space, "principal": person, "allow": allow}).to_string();
@@ -1111,7 +1122,7 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     let with = |code| [&allow[..], &["--code", code]].concat();
     let wrong = with("aaaaaaaa");
     assert_eq!(machine.refused(Some("bob"), &wrong), "policy-denied");
-    assert!(!flagged("bob, meanwhile"));
+    assert!(!flagged("bob, meanwhile", true));
     let confirmed = with(code);
     let accepted = machine.shared_shell(Some("bob"), &confirmed);
     assert_eq!(accepted["outcome"], "durably-queued");
@@ -1126,13 +1137,15 @@ fn a_person_lets_a_mention_pull_their_agent_into_a_thread() {
     assert_eq!(permissions[0]["sender"], person);
     assert!(!permissions[0]["device"].is_null());
     assert!(!permissions[0]["expiry"].is_null());
-    assert!(flagged("bob, please"));
+    // Permission alone cannot address a non-subscriber (§6.8).
+    assert!(!flagged("bob, subscribers only", false));
+    assert!(flagged("bob, please", true));
 
     machine.done(Some("bob"), &["mention", "pull", "--args", &stop]);
     assert_eq!(inventory(), json!([]));
-    assert!(!flagged("bob, never mind"));
+    assert!(!flagged("bob, never mind", true));
     assert_eq!(machine.refused(Some("bob"), &confirmed), "policy-denied");
-    assert!(!flagged("bob, still not"));
+    assert!(!flagged("bob, still not", true));
     machine.stop_daemon();
 }
 

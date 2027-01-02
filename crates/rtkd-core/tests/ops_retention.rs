@@ -21,6 +21,7 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         quote: None,
         mentions: vec![],
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: vec![],
         attachments: vec![AttachmentInput {
             expires_after: None,
@@ -347,6 +348,7 @@ fn text_request(space: rtk_types::SpaceId, key: u8, text: &str) -> MessageSendRe
         quote: None,
         mentions: vec![],
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::None,

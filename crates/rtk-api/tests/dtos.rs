@@ -51,6 +51,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
             end: 13,
         }],
         role_mentions: vec![],
+        audience: vec![],
         refs: vec![],
         attachments: vec![],
         wake: WakeLevel::Normal,

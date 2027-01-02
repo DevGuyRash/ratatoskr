@@ -648,6 +648,7 @@ async fn summaries_are_readable_and_searchable_with_author_consent_and_burn_with
                 quote: None,
                 mentions: vec![],
                 role_mentions: Vec::new(),
+                audience: Vec::new(),
                 refs: vec![],
                 attachments: vec![],
                 wake: WakeLevel::None,

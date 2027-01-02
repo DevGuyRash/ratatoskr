@@ -513,6 +513,10 @@ pub struct MessageSendRequest {
     /// needs `mention:all`. The endpoint records the membership epoch in force (PRD §6.8).
     #[serde(default)]
     pub role_mentions: Vec<RoleMention>,
+    /// Explicit delivery audience visible to the broker (§6.8). Empty uses thread subscribers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub audience: Vec<PrincipalId>,
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Locator. Signatures and authority are verified by the executor."

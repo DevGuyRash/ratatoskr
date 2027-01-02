@@ -898,6 +898,7 @@ async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
         quote: None,
         mentions: Vec::new(),
         role_mentions: Vec::new(),
+        audience: Vec::new(),
         refs: Vec::new(),
         attachments: Vec::new(),
         wake: WakeLevel::None,

@@ -53,6 +53,7 @@ impl Life {
         MessageSendRequest {
             automatic: None,
             role_mentions: Vec::new(),
+            audience: Vec::new(),
             space: self.space(),
             thread: None,
             text: text.into(),
