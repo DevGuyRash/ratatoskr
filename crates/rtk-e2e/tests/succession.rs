@@ -29,8 +29,29 @@ struct Seat {
     member: sdk::Member,
     client: BrokerClient,
 }
+
+/// Nothing that the programs of `seats` send by themselves is under way, and each of them has read
+/// all that there is.
+async fn at_rest(seats: &[&Seat], space: SpaceId) {
+    sdk::eventually(&seats[0].member.endpoint, || async {
+        let mut ends = std::collections::BTreeSet::new();
+        for seat in seats {
+            let endpoint = &seat.member.endpoint;
+            if endpoint.unsent(space).await.unwrap() > 0 {
+                return false;
+            }
+            seat.client.read_through(space, sdk::WAIT).await.unwrap();
+            ends.insert(endpoint.space_info(space).await.unwrap().cursor);
+        }
+        ends.len() == 1
+    })
+    .await;
+}
+
 /// `owner` admits `newcomer`, as the shipped daemons do it.
 async fn joins(owner: &Seat, newcomer: &Seat, space: SpaceId) {
+    // A change that is sequenced meanwhile outdates the admission, which the daemons make again then.
+    at_rest(&[owner], space).await;
     let (a, b) = (&owner.member.endpoint, &newcomer.member.endpoint);
     let invitation = a.invite(space, newcomer.member.principal).await.unwrap();
     let offer = match b.consider_invitation(invitation).await.unwrap() {
@@ -657,7 +678,11 @@ async fn probation_after_move() {
         })
         .await;
     }
-    owner.align_broker_rights(&a.client, space).await.unwrap();
+    // The program does the same by itself, and only one of the two comes first.
+    sdk::eventually(&owner, || async {
+        owner.align_broker_rights(&a.client, space).await.is_ok()
+    })
+    .await;
     let calls = async |from: &Seat, to: [&Seat; 2]| {
         let endpoint = &from.member.endpoint;
         let thread = endpoint.space_info(space).await.unwrap().main_thread;
@@ -951,7 +976,11 @@ fn a_custodian_takes_a_move_from_a_server_lost_right_after_its_key_change() {
 fn a_page_kept_after_a_key_change_leads_a_custodian_to_the_next_server() {
     use rtk_custodian::protocol::{GateAnswer, GateCall};
     run_journey(|| async {
-        let world = World::new().await;
+        let mut world = World::new().await;
+        // A server keeps this key when it changes the others, and only so its members go on with it.
+        world.pki.kt_trust.vrf = BrokerKeys::from_seed(&world.env.seed, "rtk.broker.kt")
+            .unwrap()
+            .transparency_vrf();
         let first = world.start(world.env.seed, None).await.unwrap();
         let mut a = Seat::new(&world.env, &world.pki, &first, 9271).await;
         let owner = a.member.endpoint.clone();
@@ -1220,7 +1249,23 @@ async fn groups_move_one_by_one() {
     a.sees(ours, seq, &["before", "at the second", "beside the others"])
         .await;
     b.say(theirs, "at the second").await;
-    // Being served by the same replacement opens nobody else's group.
+    // Being served by the same replacement opens nobody else's group. An honest program doesn't even
+    // ask, so this one is told that it takes part in that move.
+    b.client.stop().await.unwrap();
+    let records = "main.sdk_records(kind, key, value)";
+    let (of_a, of_b) = (&a.member.db, &b.member.db);
+    let db = rusqlite::Connection::open(of_b).unwrap();
+    db.execute("ATTACH ?1 AS other", [of_a.to_str().unwrap()])
+        .unwrap();
+    let taken = db.execute(
+        &format!(
+            "INSERT INTO {records} SELECT kind, key, value FROM other.sdk_records
+             WHERE kind = 'succession-moves' AND key = ?1"
+        ),
+        [ours.as_bytes()],
+    );
+    assert_eq!(taken.unwrap(), 1);
+    b.connect(&world, ours, second.local_addr()).await;
     let snooped = b
         .client
         .request::<_, wire::SpaceSearchResults>(
@@ -1235,6 +1280,12 @@ async fn groups_move_one_by_one() {
         )
         .await;
     assert_eq!(snooped.unwrap_err().outcome(), Outcome::NotAdmitted);
+    db.execute(
+        "DELETE FROM main.sdk_records WHERE kind = 'succession-moves' AND key = ?1",
+        [ours.as_bytes()],
+    )
+    .unwrap();
+    drop(db);
     for seat in [&a, &b] {
         seat.client.stop().await.unwrap();
     }
@@ -2227,6 +2278,8 @@ fn a_subscription_comparison_and_erasure_update_may_follow_the_anchor() {
     run_journey(|| long_tail(true));
 }
 
+/// §18.4 counts administrators at the fenced decision. Expiry on
+/// opposite sides of that lock must give opposite answers on restart.
 #[test]
 fn administrator_expires_before_transfer() {
     run_journey(|| temporary_administrator(true));
@@ -2435,6 +2488,7 @@ fn an_administrators_replacement_leaf_can_vote_once() {
         let tip = a.say(space, "retired").await;
         new.sees(space, tip, &["before replacement", "retired"])
             .await;
+        at_rest(&[&a, &new], space).await;
         new.client.stop().await.unwrap();
         a.client.stop().await.unwrap();
         first.shutdown().await;
@@ -2579,10 +2633,20 @@ async fn interrupted_removal(before_loss: bool) {
     assert!(after.devices.contains(&a.member.device));
     e.finish_native_changes(&client).await.unwrap();
     assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
-    assert_eq!(
-        world.authority.head(scope).await.unwrap().position,
-        installed_at + 2
-    );
+    // One entry for each removal. The program brings the policy in line with them by itself, before
+    // or after this.
+    let since = world.authority.read_from(scope, installed_at + 1, 16);
+    let since = since.await.unwrap();
+    let names = |entry: &rtk_proto::JournalEntry, kind: &str| {
+        let kind = rtk_codec::to_vec(kind).unwrap();
+        let mut parts = entry.body().windows(kind.len());
+        parts.any(|part| part == kind)
+    };
+    let removals = since.iter().filter(|entry| names(entry, "membership"));
+    let policies = since
+        .iter()
+        .filter(|entry| names(entry, "policy-generation"));
+    assert_eq!((removals.count(), policies.count()), (2, since.len() - 2));
     client.close().await;
     second.shutdown().await;
     if !before_loss {
@@ -3028,10 +3092,10 @@ async fn agree_to_roster(
 async fn long_tail(controls: bool) {
     let world = World::new().await;
     let broker = world.start(world.env.seed, None).await.unwrap();
-    let a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
+    let mut a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
     let mut b = Seat::new(&world.env, &world.pki, &broker, 9291).await;
     sdk::introduce(&a.member, &b.member).await;
-    let owner = &a.member.endpoint;
+    let owner = &a.member.endpoint.clone();
     let space = owner
         .create_space(
             world.pki.template(rtk_policy::SpaceTemplate::Direct),
@@ -3286,13 +3350,20 @@ async fn long_tail(controls: bool) {
                     assert_eq!(prepared, left);
                 }
             }
+            // Neither of a pair may invite anybody, so either of them can be the one who does it here.
+            let (host, guest) = if left.organizer == a.member.principal {
+                (owner.clone(), &mut b)
+            } else {
+                (b.member.endpoint.clone(), &mut a)
+            };
             // A consent waiting for a controller must not be renewed from
             // the archive alone. The absent person can return on day three
             // without changing the appointment or asking the others again.
             use rtk_proto::{
                 ConsentAction, ConsentDecision, ConsentRule, ConsentScope, ConsentSubject,
             };
-            b.member
+            guest
+                .member
                 .narrow_consent(
                     &world.pki,
                     vec![
@@ -3321,19 +3392,19 @@ async fn long_tail(controls: bool) {
                     ],
                 )
                 .await;
-            let letters = owner.fresh_invitations(left.destination).await.unwrap();
+            let letters = host.fresh_invitations(left.destination).await.unwrap();
             assert_eq!(letters.len(), 1);
-            assert_eq!(letters[0].0, b.member.principal);
+            assert_eq!(letters[0].0, guest.member.principal);
             let letter = &letters[0].1;
-            let first = b
+            let first = guest
                 .member
                 .endpoint
                 .consent_fresh(letter.clone())
                 .await
                 .unwrap();
             world.clock.set(3 * 24 * 60 * 60 * 1000);
-            b.reopens(&world.pki).await;
-            let returned = &b.member.endpoint;
+            guest.reopens(&world.pki).await;
+            let returned = &guest.member.endpoint;
             assert!(first.consent.statement.expiry < world.pki.now());
             assert_eq!(
                 returned
@@ -3365,8 +3436,6 @@ async fn long_tail(controls: bool) {
     broker.shutdown().await;
 }
 
-/// §18.4 counts administrators at the fenced decision. Expiry on
-/// opposite sides of that lock must give opposite answers on restart.
 #[test]
 fn changes_that_only_one_member_got_count_if_they_take_away() {
     run_journey(one_sided_changes);

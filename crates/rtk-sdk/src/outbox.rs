@@ -4426,6 +4426,15 @@ const ALTERED_HEADER: &str = "test-altered-header";
 const ALTERED_BODY: &str = "test-altered-body";
 #[cfg(feature = "test-support")]
 impl crate::Endpoint {
+    /// Test support: how many of its messages to `space` this endpoint has still to send.
+    pub async fn unsent(&self, space: SpaceId) -> Result<usize> {
+        self.run(move |ctx| {
+            let open = ctx.tx.scan::<()>(kind::OUTBOX_OPEN, space.as_bytes())?;
+            Ok(open.len())
+        })
+        .await
+    }
+
     /// Test support: queue `compose` under a header with this retention and burn class, as a modified
     /// client would.
     pub async fn send_under(
