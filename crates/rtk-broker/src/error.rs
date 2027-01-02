@@ -1,5 +1,6 @@
 //! The broker's one error type.
 
+use rtk_env::log::{Step, note};
 use rtk_types::{DurationMs, HasOutcome, Outcome};
 
 /// Why the broker refused or could not complete an operation.
@@ -102,7 +103,12 @@ impl From<rtk_store::StoreError> for BrokerError {
             return Self::IncompatiblePrimary;
         }
         if matches!(error, rtk_store::StoreError::E1Unavailable) {
-            tracing::warn!(%error, "refusing operation requiring E1");
+            note!(
+                Refused,
+                Step::Storage,
+                "operation needs a database that confirms each write on a second server (E1)",
+                outcome = error.outcome()
+            );
         }
         BrokerError::from_outcome(&error)
     }

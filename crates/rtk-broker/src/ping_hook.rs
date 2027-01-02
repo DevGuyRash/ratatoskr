@@ -541,7 +541,14 @@ where
                     if error.outcome() == Outcome::NotFound
                         || broker.member_hooks.not_admitted(kept, &error.outcome()) =>
                 {
-                    tracing::debug!(space = %kept, "ping registration no longer authorized");
+                    note!(
+                        Warn,
+                        Step::Delivery,
+                        "ping registration ends: no longer authorized",
+                        space = kept,
+                        registration = id,
+                        outcome = error.outcome()
+                    );
                     break;
                 }
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
@@ -553,7 +560,15 @@ where
                         outcome = Outcome::PolicyDenied
                     );
                 }
-                Err(error) => tracing::warn!(space = %kept, %error, "retrying ping round"),
+                Err(error) => note!(
+                    Warn,
+                    Step::Delivery,
+                    "ping round failed; tried again after the wait",
+                    space = kept,
+                    registration = id,
+                    wait,
+                    outcome = error.outcome()
+                ),
             }
             tokio::select! {
                 () = broker.cancel.cancelled() => break,
@@ -761,6 +776,14 @@ where
             .said
             .is_none()
     {
+        note!(
+            Info,
+            Step::Delivery,
+            "pending ping dropped: what it was about has burned",
+            space = kept,
+            registration = id,
+            through
+        );
         hook.cursor = through;
         hook.pending = None;
         hook.save(shared, place, Some(stored), false).await?;
@@ -772,6 +795,15 @@ where
             prior.possible_duplicates.saturating_add(1)
         });
     if now >= created.saturating_add(defaults::RETRY_HORIZON) {
+        note!(
+            Error,
+            Step::Delivery,
+            "ping abandoned: it was not delivered within the retry horizon",
+            space = kept,
+            registration = id,
+            created,
+            attempts = failures
+        );
         hook.dead_letter(id, &event, now, duplicates.saturating_sub(1), through);
         hook.save(shared, place, Some(stored), false).await?;
         return Ok(true);
@@ -839,7 +871,15 @@ where
         return Ok(true);
     };
     if delivered {
-        tracing::info!(registration = %id, possible_duplicates = duplicates, "webhook-delivered");
+        note!(
+            Info,
+            Step::Delivery,
+            "ping delivered",
+            space = kept,
+            registration = id,
+            through,
+            possible_duplicates = duplicates
+        );
         hook.delivered(&evidence, shared.broker_id(), shared.keys.signing())?;
     } else {
         pending.failures = pending.failures.saturating_add(1);
@@ -852,8 +892,30 @@ where
         )
         .map_err(|error| BrokerError::from_outcome(&error))?
         {
-            rtk_delivery::RetryDecision::RetryAt(at) => pending.due = at,
+            rtk_delivery::RetryDecision::RetryAt(at) => {
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "ping not delivered; sent again when due",
+                    space = kept,
+                    registration = id,
+                    through,
+                    attempt = pending.failures,
+                    status = status.as_ref().ok().copied().unwrap_or_default(),
+                    due = at
+                );
+                pending.due = at;
+            }
             _ => {
+                note!(
+                    Error,
+                    Step::Delivery,
+                    "ping abandoned: no attempts left",
+                    space = kept,
+                    registration = id,
+                    through,
+                    attempts = pending.failures
+                );
                 hook.dead_letter(id, &event, now, duplicates, through);
             }
         }

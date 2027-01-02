@@ -739,7 +739,14 @@ where
                     if e.outcome() == Outcome::NotFound
                         || broker.member_hooks.not_admitted(kept, &e.outcome()) =>
                 {
-                    tracing::debug!(space=%kept,"member transport no longer authorized");
+                    note!(
+                        Warn,
+                        Step::Delivery,
+                        "member transport ends: no longer authorized",
+                        space = kept,
+                        device,
+                        outcome = e.outcome()
+                    );
                     break;
                 }
                 // `visit` ends what was removed or revoked. A role can give the right back.
@@ -754,7 +761,15 @@ where
                     false
                 }
                 Err(e) => {
-                    tracing::warn!(space=%kept,%e,"retrying member transport");
+                    note!(
+                        Warn,
+                        Step::Delivery,
+                        "member transport failed; tried again after the wait",
+                        space = kept,
+                        device,
+                        wait = delay,
+                        outcome = e.outcome()
+                    );
                     false
                 }
             };

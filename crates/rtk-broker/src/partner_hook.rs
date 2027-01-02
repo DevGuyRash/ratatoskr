@@ -12,6 +12,7 @@ use crate::{
     ping_hook::Activity,
     wire::{self},
 };
+use rtk_env::log::{Step, note};
 use rtk_proto::{BrokerId, DedupKey, RegistrationKind, Scope};
 use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{
@@ -130,7 +131,14 @@ where
     shared.tracker.spawn(async move {
         for kept in scopes {
             if let Err(error) = keep_owner(&broker, kept, &caller).await {
-                tracing::warn!(%error, "the owner of webhooks at a partner was not renewed");
+                note!(
+                    Warn,
+                    Step::Delivery,
+                    "the owner of webhooks at a partner was not renewed",
+                    space = kept,
+                    device = caller.device,
+                    outcome = error.outcome()
+                );
             }
         }
     });

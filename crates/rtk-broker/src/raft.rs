@@ -321,7 +321,13 @@ async fn replace_members(raft: openraft::Raft<TypeConfig>, members: Members) {
         };
         // Without a majority the change waits in the log, and a later round finds what became of it.
         if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), changed).await {
-            tracing::warn!(%error, "the cluster's members did not change yet");
+            note!(
+                Warn,
+                Step::Broker,
+                "the cluster's members did not change yet; tried again next round",
+                goal = goal.len(),
+                development_detail = rtk_env::log::causes(&error)
+            );
         }
     }
 }
@@ -415,7 +421,12 @@ impl Coordinator {
         tracker.spawn(async move {
             cancelled.cancelled().await;
             if let Err(error) = shutdown.shutdown().await {
-                tracing::warn!(%error, "Raft coordinator shutdown failed");
+                note!(
+                    Warn,
+                    Step::Broker,
+                    "Raft coordinator shutdown failed",
+                    development_detail = rtk_env::log::causes(&error)
+                );
             }
         });
         if !members.explain(raft.metrics().borrow().membership_config.membership()) {
@@ -434,9 +445,24 @@ impl Coordinator {
                 Ok(false) => {
                     let voters: BTreeSet<NodeId> =
                         members.now.iter().copied().map(NodeId::from).collect();
-                    if raft.initialize(voters).await.is_err() {
+                    let count = voters.len();
+                    if let Err(error) = raft.initialize(voters).await {
+                        note!(
+                            Error,
+                            Step::Broker,
+                            "the cluster was not started by its first member",
+                            members = count,
+                            outcome = Outcome::TargetUnavailable,
+                            development_detail = rtk_env::log::causes(&error)
+                        );
                         return Err(BrokerError::refused(Outcome::TargetUnavailable));
                     }
+                    note!(
+                        Info,
+                        Step::Broker,
+                        "the cluster was started by its first member",
+                        members = count
+                    );
                 }
                 Ok(true) => {}
                 Err(error) => {
@@ -493,18 +519,29 @@ impl Coordinator {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let count = requests.len();
-        let _permit = self
-            .admission
-            .try_acquire()
-            .map_err(|_| BrokerError::refused(Outcome::Overloaded))?;
+        let _permit = self.admission.try_acquire().map_err(|_| {
+            note!(
+                Refused,
+                Step::Broker,
+                "too many lease writes at once",
+                requests = count,
+                outcome = Outcome::Overloaded
+            );
+            BrokerError::refused(Outcome::Overloaded)
+        })?;
         let deadline = Duration::from_millis(self.ttl.as_millis() / 3);
+        let started = tokio::time::Instant::now();
         tokio::time::timeout(deadline, async {
-            let leader = self
-                .raft
-                .metrics()
-                .borrow()
-                .current_leader
-                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            let leader = self.raft.metrics().borrow().current_leader.ok_or_else(|| {
+                note!(
+                    Refused,
+                    Step::Broker,
+                    "lease write has no cluster leader to go to",
+                    requests = count,
+                    outcome = Outcome::Fenced
+                );
+                BrokerError::refused(Outcome::Fenced)
+            })?;
             let result = if leader == self.id {
                 self.local_write(requests).await
             } else {
@@ -526,7 +563,18 @@ impl Coordinator {
             Ok(replies)
         })
         .await
-        .map_err(|_| BrokerError::refused(Outcome::Fenced))?
+        .map_err(|_| {
+            note!(
+                Wait,
+                Step::Broker,
+                "lease write not agreed in time",
+                limit = deadline,
+                elapsed = started.elapsed(),
+                requests = count,
+                outcome = Outcome::Fenced
+            );
+            BrokerError::refused(Outcome::Fenced)
+        })?
     }
 
     async fn local_write(&self, requests: Vec<LeaseRequest>) -> BatchReply {
@@ -562,8 +610,14 @@ impl Coordinator {
         match &rpc {
             Rpc::Append(request) if request.entries.iter().any(|entry| {
                 matches!(&entry.payload, openraft::EntryPayload::Membership(membership) if !self.members.explain(membership))
-            }) => return None,
-            Rpc::Snapshot(request) if !self.members.explain(request.meta.last_membership.membership()) => return None,
+            }) => {
+                note!(Refused, Step::Broker, "a cluster member sent a membership that differs from the configured one", entries = request.entries.len());
+                return None;
+            }
+            Rpc::Snapshot(request) if !self.members.explain(request.meta.last_membership.membership()) => {
+                note!(Refused, Step::Broker, "a cluster member sent a snapshot whose membership differs from the configured one", offset = request.offset);
+                return None;
+            }
             _ => {}
         }
         match rpc {
