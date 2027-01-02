@@ -1370,6 +1370,11 @@ pub struct CallView {
     pub forwarder_logging: Option<String>,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
+    /// This device's own entry among `participants`, while it takes part. It is not the device's number
+    /// where somebody else in the space had that number first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub own: Option<DeviceId>,
     /// Participants that muted themselves or were muted.
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub muted: Vec<DeviceId>,

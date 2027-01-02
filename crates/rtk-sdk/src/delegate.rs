@@ -605,7 +605,7 @@ pub(crate) fn before(ctx: &Ctx<'_>, compose: &Compose) -> Result<Option<OutboxId
         // broker sees one device and cannot tell them apart.
         if let Some(held) = crate::request::load(ctx.tx, compose.space, request)?
             && let Some(claim) = held.claim
-            && claim.device == ctx.inner.device
+            && claim.is_own(ctx)
             && (claim.generation >= generation || claim.expires() > ctx.now)
             && claimant(ctx, compose.space, request, claim.generation)? != Some(delegate.principal)
         {
@@ -810,7 +810,7 @@ pub(crate) fn keep_attribution(
             .capability_ref
             .as_ref()
             .is_none_or(|token| rtk_crypto::sha256(&token.0) != a.capability_digest)
-        || crate::facts::principal_of(ctx.tx, a.device)? != Some(a.gateway)
+        || crate::facts::signed_by(ctx.tx, a.device, signed)? != Some(a.gateway)
     {
         return Err(Outcome::PolicyDenied.into());
     }

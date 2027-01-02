@@ -3,7 +3,7 @@
 
 use rtk_broker::cut::{Cut, CutItem, Vouched};
 use rtk_broker::{BrokerKeys, KT_KEY_NAME, KeyLine, ServerKeyRotation};
-use rtk_types::{Generation, HeaderDigest, Seq, SpaceId, Timestamp};
+use rtk_types::{Generation, HasOutcome, HeaderDigest, Outcome, Seq, SpaceId, Timestamp};
 
 #[test]
 fn each_new_signer_retires_without_revealing_its_seed_or_changing_the_index() {
@@ -72,6 +72,28 @@ fn cut(keys: &BrokerKeys) -> Cut {
         keys.verifying_key(),
         (1..=3).map(|seq| Vouched::Item(item(seq))).collect(),
     )
+}
+
+/// Whoever takes the stores over reads the changes beside them, and older private keys can't
+/// bring the server back to a key it left.
+#[test]
+fn the_public_line_outlives_the_private_keys_and_refuses_older_ones() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (seed, line) = (dir.join("broker.seed"), dir.join("key-line.rce"));
+    let keys = BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
+    assert!(!line.exists());
+    let older = std::fs::read(&seed).unwrap();
+    keys.rotate(dir, None, None, &cut(&keys), Timestamp::from_millis(1000))
+        .unwrap();
+    let written = std::fs::read(&line).unwrap();
+    // A change that stopped before the file was written gets it at the next start.
+    std::fs::remove_file(&line).unwrap();
+    BrokerKeys::load_or_create(dir, KT_KEY_NAME).unwrap();
+    assert_eq!(std::fs::read(&line).unwrap(), written);
+    std::fs::write(&seed, older).unwrap();
+    let refused = BrokerKeys::load_or_create(dir, KT_KEY_NAME).err().unwrap();
+    assert_eq!(refused.outcome(), Outcome::Fenced);
 }
 
 /// The old key alone, the new key alone, or a step out of order moves nobody.

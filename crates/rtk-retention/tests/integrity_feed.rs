@@ -367,6 +367,7 @@ fn sender_chain_detects_dropped_middle_and_withheld_final_across_burns() {
     let checkpoint = Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(4),
         chain_heads: vec![chain.head()],
@@ -431,6 +432,7 @@ fn checkpoints_require_all_members_and_compaction_resumes_chain() {
     let checkpoint = Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -756,6 +758,7 @@ fn compaction_does_not_admit_a_signed_header_from_a_different_chain_branch() {
     let checkpoint = Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],
@@ -844,6 +847,7 @@ fn incomplete_verification_inputs_and_clock_skew_are_stale_not_contradicted() {
         Checkpoint {
             readmission: None,
             burns: None,
+            later_holders: Vec::new(),
             space: space(),
             position: Seq(1),
             chain_heads: vec![],
@@ -870,6 +874,7 @@ fn checkpoint_comparison_uses_the_covered_prefix_of_a_live_chain() {
     let checkpoint = Checkpoint {
         readmission: None,
         burns: None,
+        later_holders: Vec::new(),
         space: space(),
         position: Seq(1),
         chain_heads: vec![chain.head()],

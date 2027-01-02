@@ -173,7 +173,7 @@ impl Endpoint {
                             declaration = crate::posture::current(
                                 ctx.tx,
                                 &ctx.inner.trust,
-                                entry.certificate.statement.device,
+                                (principal, entry.certificate.statement.device),
                                 ctx.now,
                             )?
                             .map(|posture| posture.declaration);
@@ -574,8 +574,13 @@ fn evaluate_in(
     )?;
     let rules = record.policy.rules(me).unwrap_or_default().into_owned();
     let rights = record.policy.rights_at(me, ctx.now);
-    let member = crate::posture::current(ctx.tx, &ctx.inner.trust, ctx.inner.device, ctx.now)?
-        .map(|posture| posture.declaration);
+    let member = crate::posture::current(
+        ctx.tx,
+        &ctx.inner.trust,
+        (ctx.principal()?, ctx.inner.device),
+        ctx.now,
+    )?
+    .map(|posture| posture.declaration);
     if rules
         .member
         .as_ref()

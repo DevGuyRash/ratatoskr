@@ -82,7 +82,7 @@ pub struct RevokedSecret {
     /// Only the generations up to this one ended; none means the secret, for good.
     pub through: Option<Generation>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct FeedSnapshot {
     /// Present for a single-space custody observation with published grants.
     pub custody: Option<crate::custody::CustodyHead>,
@@ -203,6 +203,14 @@ pub struct HomeCheck {
     pub agreement: [u8; 32],
     pub device: DeviceId,
     pub at: Timestamp,
+    /// The signed changes of the home's keys, for an appointed server that knows it by an older
+    /// one (§18.4). They prove themselves, so it reads them before it can check this receipt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "serde_bytes")]
+    pub key_changes: Vec<u8>,
+    /// The lost server that was this device's home, where the operator who takes over from it signs
+    /// this, because no home answers any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<[u8; 32]>,
 }
 impl Statement for HomeCheck {
     fn statement_class(&self) -> StatementClass {

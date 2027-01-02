@@ -50,6 +50,8 @@ struct Distribution {
     public: AdmissionPublicKey,
     holders: [u8; 32],
     issuer: DeviceId,
+    /// By each holder's place in the space ([`crate::chain::slot`]), here and in `receivers`: two
+    /// people may have devices of one number.
     shares: BTreeMap<DeviceId, HpkeEnvelope>,
     /// The receiving keys it was sealed to, for a holder that came after they were published and
     /// has to make the next one.
@@ -95,8 +97,13 @@ pub struct EncryptedJoinRequest {
     pub device: DeviceId,
     pub envelope: HpkeEnvelope,
 }
-fn receiver_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes().as_slice()].concat()
+fn receiver_key(space: SpaceId, place: DeviceId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), place.as_bytes().as_slice()].concat()
+}
+/// Whether this device's receiving key was sequenced.
+fn own_receiver(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let place = crate::chain::own_slot(ctx, space)?;
+    ctx.tx.exists(RECEIVER, &receiver_key(space, place))
 }
 fn key_name(space: SpaceId) -> String {
     format!("rtk-sdk.admission-receiver.{space}")
@@ -106,13 +113,14 @@ fn holds(ctx: &Ctx<'_>, record: &crate::space::SpaceRecord, principal: Principal
         .iter()
         .any(|right| record.policy.holds_at(principal, right, ctx.now))
 }
+/// By place.
 fn holders(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, PrincipalId>> {
     let record = crate::space::load(ctx.tx, space)?;
-    Ok(crate::space::roster(ctx, space)?
+    crate::space::roster(ctx, space)?
         .into_iter()
         .filter(|m| holds(ctx, &record, m.principal))
-        .map(|m| (m.device, m.principal))
-        .collect())
+        .map(|m| Ok((crate::chain::slot_of(ctx.tx, space, &m)?, m.principal)))
+        .collect()
 }
 fn holder_digest(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<[u8; 32]> {
     Ok(rtk_proto::tagged_digest(
@@ -154,7 +162,7 @@ pub(crate) fn left(
     }
     Ok(())
 }
-/// The devices a new key goes to: the holders whose receiving key this device knows. The others
+/// The places a new key goes to: the holders whose receiving key this device knows. The others
 /// get theirs once they were online. `None` where that would leave out a holder that has the key,
 /// or may have it because it was here before this device, and that can still be waited for.
 fn recipients(
@@ -184,13 +192,13 @@ fn recipients(
         .is_some_and(|asked| ctx.now.saturating_since(asked) >= UNANSWERED);
     Ok(((complete || unanswered) && !known.is_empty()).then_some(known))
 }
-/// The devices that have the key this device last heard of, and whether it is one of them.
+/// The places that have the key this device last heard of, and whether it is one of them.
 pub(crate) fn readers(ctx: &Ctx<'_>, space: SpaceId) -> Result<(BTreeSet<DeviceId>, bool)> {
     let shared: Option<Signed<Distribution>> = ctx.tx.get(KEY, space.as_bytes())?;
     let have: BTreeSet<_> = shared
         .map(|shared| shared.statement.shares.into_keys().collect())
         .unwrap_or_default();
-    let mine = have.contains(&ctx.inner.device);
+    let mine = have.contains(&crate::chain::own_slot(ctx, space)?);
     Ok((have, mine))
 }
 /// Queue the undecided requests this device can read for `to`, which could not read them when they
@@ -278,7 +286,7 @@ pub(crate) fn receive_requests(
         crate::join::forget_unread(ctx, space, None)?;
     }
     for asked in handover.requests {
-        if asked.sealed.key.space != space || asked.sealed.device == ctx.inner.device {
+        if asked.sealed.key.space != space || asked.is_own(ctx)? {
             continue;
         }
         let stored = crate::join::open_and_store_join_request(ctx, asked);
@@ -314,7 +322,8 @@ pub(crate) fn apply(
         crate::facts::sent(ctx, sender, r.device, &receiver)?;
         // A receiver key is stable for the device's membership. A replacement must use a
         // new device identity; no stale control can change where a future secret is sealed.
-        let key = receiver_key(space, r.device);
+        let place = crate::chain::slot(ctx.tx, space, sender, r.device)?;
+        let key = receiver_key(space, place);
         if let Some(old) = ctx.tx.get::<Signed<AdmissionReceiver>>(RECEIVER, &key)? {
             old.verify(&crate::evidence::historical_signer(
                 ctx,
@@ -326,7 +335,9 @@ pub(crate) fn apply(
                 return Err(Outcome::PolicyDenied.into());
             }
         }
-        if r.device == ctx.inner.device && !ctx.tx.exists(ASKED, space.as_bytes())? {
+        if place == crate::chain::own_slot(ctx, space)?
+            && !ctx.tx.exists(ASKED, space.as_bytes())?
+        {
             ctx.tx.put(ASKED, space.as_bytes(), &ctx.now)?;
         }
         return ctx.tx.put(RECEIVER, &key, &receiver);
@@ -334,10 +345,12 @@ pub(crate) fn apply(
     let distribution: Signed<Distribution> = rtk_codec::from_slice(bytes)?;
     let d = &distribution.statement;
     crate::facts::sent(ctx, sender, d.issuer, &distribution)?;
+    let issuer = crate::chain::slot(ctx.tx, space, sender, d.issuer)?;
+    let own = crate::chain::own_slot(ctx, space)?;
     if d.public.space != space
         || d.holders != holder_digest(ctx, space)?
         || d.shares.len() > 64
-        || !d.shares.contains_key(&d.issuer)
+        || !d.shares.contains_key(&issuer)
         || !only_holders(ctx, space, d)?
     {
         return Err(Outcome::PolicyInputStale.into());
@@ -360,30 +373,28 @@ pub(crate) fn apply(
         return Err(Outcome::PolicyInputStale.into());
     }
     let owners = holders(ctx, space)?;
-    for (device, receiver) in &d.receivers {
-        let key = receiver_key(space, *device);
+    for (place, receiver) in &d.receivers {
+        let key = receiver_key(space, *place);
         let named = &receiver.statement;
-        if owners.get(device) != Some(&named.principal)
-            || (named.space, named.device) != (space, *device)
+        if owners.get(place) != Some(&named.principal)
+            || named.space != space
+            || crate::chain::slot(ctx.tx, space, named.principal, named.device)? != *place
             || ctx.tx.exists(RECEIVER, &key)?
         {
             continue;
         }
-        let checked = crate::facts::sent(ctx, named.principal, *device, receiver).map(drop);
+        let checked = crate::facts::sent(ctx, named.principal, named.device, receiver).map(drop);
         if crate::receive::verdict(checked)?.is_ok() {
             ctx.tx.put(RECEIVER, &key, receiver)?;
         }
     }
     let mut secret = None;
-    if let Some(envelope) = d.shares.get(&ctx.inner.device) {
+    if let Some(envelope) = d.shares.get(&own) {
         // A peer can address a share to any holder, including one that never published a
         // receiver. Only our recorded publication makes a missing private key a local fault.
         let receiver = match ctx.inner.keystore.agreement_key(&key_name(space))? {
             Some(receiver) => receiver,
-            None if ctx
-                .tx
-                .exists(RECEIVER, &receiver_key(space, ctx.inner.device))? =>
-            {
+            None if own_receiver(ctx, space)? => {
                 return Err(crate::store::missing("admission receiver key"));
             }
             None => return Err(Outcome::PolicyInputStale.into()),
@@ -414,7 +425,7 @@ pub(crate) fn apply(
     // those who had it does.
     let before = old.map(|old| old.statement.shares).unwrap_or_default();
     let first = before.keys().find(|device| d.shares.contains_key(device));
-    if !before.contains_key(&d.issuer) && first == Some(&ctx.inner.device) {
+    if !before.contains_key(&issuer) && first == Some(&own) {
         let mut to: BTreeSet<_> = d.shares.keys().copied().collect();
         to.retain(|device| !before.contains_key(device));
         let handed = hand_on(ctx, &record, &d.public, &to, false);
@@ -510,21 +521,23 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     let aad = rtk_codec::to_vec(&public)?;
     let mut shares = BTreeMap::new();
     let mut receivers = BTreeMap::new();
-    for device in &owners {
+    for place in &owners {
         let receiver: Signed<AdmissionReceiver> = ctx
             .tx
-            .get(RECEIVER, &receiver_key(space, *device))?
+            .get(RECEIVER, &receiver_key(space, *place))?
             .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         receiver
             .verify(
                 &crate::receive::verdict(crate::evidence::historical_signer(
-                    ctx, *device, &receiver,
+                    ctx,
+                    receiver.statement.device,
+                    &receiver,
                 ))?
                 .map_err(|_| crate::store::corrupt("admission receiver signer"))?,
             )
             .map_err(|_| crate::store::corrupt("admission receiver"))?;
         shares.insert(
-            *device,
+            *place,
             rtk_crypto::hpke_seal(
                 &receiver.statement.public,
                 b"ratatoskr.admission-key",
@@ -532,7 +545,7 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
                 seed.as_slice(),
             )?,
         );
-        receivers.insert(*device, receiver);
+        receivers.insert(*place, receiver);
     }
     let signed = Signed::sign(
         Distribution {
@@ -559,7 +572,7 @@ fn rotate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<OutboxId> {
     // itself, its requests are older, and nobody else may have them.
     let (before, mine) = had;
     let mut to = owners;
-    to.remove(&ctx.inner.device);
+    to.remove(&crate::chain::own_slot(ctx, space)?);
     if mine {
         to.retain(|device| !before.contains(device));
     }
@@ -666,10 +679,7 @@ fn step(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Step> {
     if !holder {
         return Ok(nothing);
     }
-    if !ctx
-        .tx
-        .exists(RECEIVER, &receiver_key(space, ctx.inner.device))?
-    {
+    if !own_receiver(ctx, space)? {
         return Ok(Step::Receiver);
     }
     let have: Option<BTreeSet<_>> = match current {

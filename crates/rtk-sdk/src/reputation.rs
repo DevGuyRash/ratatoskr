@@ -13,6 +13,8 @@ use rtk_types::{DeviceId, DurationMs, Kind, MessageRef, Outcome, PrincipalId, Sp
 use serde::{Deserialize, Serialize};
 
 const SIGNAL: &str = "reputation-signal";
+/// Who made a signal of somebody else's device, by the signal's key: a number alone can mean two.
+const OBSERVER: &str = "reputation-observer";
 const ANSWERED: &str = "reputation-answered";
 const RESPONSE: &str = "reputation-response";
 const RESPONSE_REF: &str = "reputation-response-ref";
@@ -122,6 +124,26 @@ fn key(signal: &ReputationSignal) -> Vec<u8> {
     key.extend_from_slice(signal.observer.as_bytes());
     key
 }
+/// Keep a signal that `by` made.
+fn put(ctx: &Ctx<'_>, signal: &ReputationSignal, by: PrincipalId) -> Result<()> {
+    ctx.tx.put(OBSERVER, &key(signal), &by)?;
+    ctx.tx.put(SIGNAL, &key(signal), signal)
+}
+fn forget(ctx: &Ctx<'_>, at: &[u8]) -> Result<()> {
+    ctx.tx.delete(SIGNAL, at)?;
+    ctx.tx.delete(OBSERVER, at)?;
+    ctx.tx.delete(ANSWERED, at)
+}
+/// Who made `signal`. One kept before its observer was says only whose number came first.
+fn made_by(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<Option<PrincipalId>> {
+    match ctx.tx.get(OBSERVER, &key(signal))? {
+        Some(by) => Ok(Some(by)),
+        None => crate::facts::principal_of(ctx.tx, signal.observer),
+    }
+}
+fn made_here(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<bool> {
+    Ok(signal.observer == ctx.inner.device && made_by(ctx, signal)? == Some(ctx.principal()?))
+}
 fn half_lives(signal: &ReputationSignal, now: Timestamp) -> Result<u64> {
     now.saturating_since(signal.observed_at)
         .as_millis()
@@ -176,10 +198,9 @@ pub(crate) fn observe(
         .scan::<ReputationSignal>(SIGNAL, subject.as_bytes())?
     {
         if faded(&old, ctx.now)? {
-            ctx.tx.delete(SIGNAL, &at)?;
-            ctx.tx.delete(ANSWERED, &at)?;
+            forget(ctx, &at)?;
             ctx.tx.delete(RESPONSE, &event_key(old.subject, old.id))?;
-        } else if old.observer == ctx.inner.device
+        } else if made_here(ctx, &old)?
             && ctx.now.saturating_since(old.observed_at) < DurationMs::from_days(1)
         {
             today += 1;
@@ -191,10 +212,8 @@ pub(crate) fn observe(
     // The subject sees it where it can be reached: in the space it happened in. A signal that
     // cannot be shown to it there is not kept either (§13.3).
     ctx.tx.raw().execute_batch("SAVEPOINT reputation_show")?;
-    let kept = ctx
-        .tx
-        .put(SIGNAL, &key(&signal), &signal)
-        .and_then(|()| show(ctx, signal));
+    let me = ctx.principal()?;
+    let kept = put(ctx, &signal, me).and_then(|()| show(ctx, signal));
     match verdict(kept) {
         Ok(Ok(())) => ctx.tx.raw().execute_batch("RELEASE reputation_show")?,
         Ok(Err(outcome)) => {
@@ -309,7 +328,11 @@ pub(crate) fn report_verified(
     source: MessageRef,
     sender: DeviceId,
 ) -> Result<()> {
-    match crate::facts::principal_of(ctx.tx, sender)? {
+    let author = match receive::message(ctx.tx, source.space, source.seq)? {
+        Some(held) if held.reference() == source => Some(held.sender),
+        _ => crate::facts::principal_of(ctx.tx, sender)?,
+    };
+    match author {
         Some(subject) => observe(ctx, subject, SignalKind::VerifiedReport, source),
         None => Ok(()),
     }
@@ -358,11 +381,11 @@ pub(crate) fn apply_signal(
             return Err(Outcome::TargetMismatch.into());
         }
     }
-    keep(ctx, signal)
+    keep(ctx, signal, sender)
 }
 
 /// Neither another copy nor another delivery path restarts the clock.
-fn keep(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
+fn keep(ctx: &Ctx<'_>, signal: &ReputationSignal, by: PrincipalId) -> Result<()> {
     if ctx.tx.exists(SIGNAL, &key(signal))? || faded(signal, ctx.now)? {
         return Ok(());
     }
@@ -372,9 +395,8 @@ fn keep(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
         .scan::<ReputationSignal>(SIGNAL, signal.subject.as_bytes())?
     {
         if faded(&old, ctx.now)? {
-            ctx.tx.delete(SIGNAL, &at)?;
-            ctx.tx.delete(ANSWERED, &at)?;
-        } else if old.observer == signal.observer {
+            forget(ctx, &at)?;
+        } else if old.observer == signal.observer && made_by(ctx, &old)? == Some(by) {
             shown += 1;
         }
     }
@@ -383,7 +405,7 @@ fn keep(ctx: &Ctx<'_>, signal: &ReputationSignal) -> Result<()> {
     }
     let mut signal = signal.clone();
     signal.observed_at = signal.observed_at.min(ctx.now);
-    ctx.tx.put(SIGNAL, &key(&signal), &signal)
+    put(ctx, &signal, by)
 }
 
 /// Keep the subject's answer to a signal this endpoint knows.
@@ -422,7 +444,7 @@ pub(crate) fn apply_response(
     save_answer(ctx, signal, &response, message)?;
     if sender != ctx.principal()? {
         for (_, observed) in signals {
-            if observed.observer == ctx.inner.device {
+            if made_here(ctx, &observed)? {
                 tell(ctx, &observed)?;
             }
         }
@@ -492,7 +514,7 @@ impl Endpoint {
                 {
                     continue;
                 }
-                let Some(observer) = crate::facts::principal_of(ctx.tx, signal.observer)? else {
+                let Some(observer) = made_by(ctx, &signal)? else {
                     continue;
                 };
                 if signal.subject != me {
@@ -532,7 +554,7 @@ impl Endpoint {
             for (_, signal) in ctx.tx.scan::<ReputationSignal>(SIGNAL, me.as_bytes())? {
                 if signal.evidence == evidence
                     && !faded(&signal, ctx.now)?
-                    && let Some(observer) = crate::facts::principal_of(ctx.tx, signal.observer)?
+                    && let Some(observer) = made_by(ctx, &signal)?
                 {
                     signals.entry(signal.id).or_default().insert(observer);
                 }
@@ -625,7 +647,7 @@ pub(crate) fn pass_on(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     if crate::blocks::is_shared(ctx, &record)? {
         for (_, signal) in ctx.tx.scan::<ReputationSignal>(SIGNAL, &[])? {
-            if signal.observer == ctx.inner.device && !faded(&signal, ctx.now)? {
+            if made_here(ctx, &signal)? && !faded(&signal, ctx.now)? {
                 share(ctx, &record, &signal, None)?;
             }
         }
@@ -824,7 +846,7 @@ pub(crate) fn receive_shared(
                 || !matches!(&h.audience, Audience::Principals(owners) if owners.contains(&signal.subject))))
         || (matches!(signal.kind, SignalKind::Bounce | SignalKind::Quarantine)
             && matches!(&h.audience, Audience::Principals(to) if !to.contains(&sender)))
-        || (!defect && crate::facts::principal_of(ctx.tx, h.sender_device)? != Some(signal.subject))
+        || (!defect && crate::facts::sender(ctx.tx, &header)? != Some(signal.subject))
         || receive::message(ctx.tx, evidence.space, evidence.seq)?
             .is_some_and(|held| held.reference() != evidence)
     {
@@ -834,7 +856,7 @@ pub(crate) fn receive_shared(
     if faded(&signal, ctx.now)? {
         return Ok(());
     }
-    keep(ctx, &signal)?;
+    keep(ctx, &signal, sender)?;
     if answered {
         ctx.tx.put(ANSWERED, &key(&signal), &())?;
     }

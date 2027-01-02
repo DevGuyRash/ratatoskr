@@ -333,9 +333,10 @@ impl KtLog {
     pub const CLUSTER_SCOPE: Scope = Scope::Org(OrgId::from_bytes(*b"ratatoskr.kt.v01"));
 }
 
-/// A standalone log keeps its original scope.
+/// A standalone log keeps its original scope. So does an appointed cluster's: the reserved one may
+/// hold the log of the cluster that it took the stores over from.
 pub(crate) fn scope(keys: &BrokerKeys) -> BrokerResult<Scope> {
-    if keys.cluster {
+    if keys.cluster && !keys.is_shared() {
         return Ok(KtLog::CLUSTER_SCOPE);
     }
     let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &keys.original_log())?;

@@ -13,7 +13,7 @@ mod secret;
 mod support;
 #[cfg(target_os = "linux")]
 use dropbox::post_to_box;
-use dropbox::{creator, deposit, holder_trusting, plain_box, search};
+use dropbox::{creator, deposit, plain_box, search};
 
 use rtk_api::{dto::*, ops};
 use rtk_links::{linkbox, urls::OpenUrl};
@@ -50,7 +50,7 @@ async fn bootstrap() -> (Daemon, UpResult) {
 
 /// A holder's network: only the broker's own pinned certificate is trusted.
 fn holder(state: &std::path::Path, origin: &str) -> Network {
-    holder_trusting(std::fs::read(state.join("broker/tls.der")).unwrap(), origin)
+    support::local_https(std::fs::read(state.join("broker/tls.der")).unwrap(), origin)
 }
 
 // Supply public trust anchors before the journey. Neither agent can call the daemon.
@@ -563,7 +563,7 @@ impl SecretBox {
         Self {
             url: url.to_owned(),
             link,
-            network: holder_trusting(fixture.env.ca.cert_der().to_vec(), origin.as_str()),
+            network: support::local_https(fixture.env.ca.cert_der().to_vec(), origin.as_str()),
             creator: device(fixture.importing),
             depositor: device(fixture.confirming),
         }

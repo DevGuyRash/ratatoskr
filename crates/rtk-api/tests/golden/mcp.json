@@ -1083,6 +1083,17 @@
             "out_of_band_verified": {
               "type": "boolean"
             },
+            "principal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Whose device it is. Only needed where two members' devices have the same number."
+            },
             "space": {
               "$ref": "#/$defs/SpaceId"
             }
@@ -1096,6 +1107,10 @@
         },
         "DeviceId": {
           "pattern": "^device:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
         "SpaceId": {
@@ -1112,6 +1127,17 @@
         },
         "out_of_band_verified": {
           "type": "boolean"
+        },
+        "principal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Whose device it is. Only needed where two members' devices have the same number."
         },
         "space": {
           "$ref": "#/$defs/SpaceId"
@@ -37190,6 +37216,103 @@
             },
             {
               "additionalProperties": false,
+              "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key. Give\n`through` if a member's device answered that the rules changed after a position.",
+              "properties": {
+                "server": {
+                  "type": "string"
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "rebuild",
+                  "type": "string"
+                },
+                "through": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Seq"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                }
+              },
+              "required": [
+                "step",
+                "space",
+                "server"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Say which later rule changes this device knows of. It also works after the others went on\nwithout their old server's stores, for somebody they did not wait for.",
+              "properties": {
+                "offer": {
+                  "type": "string"
+                },
+                "step": {
+                  "const": "missed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "offer"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Hand such a list to the members of the new space, or decide on one that waits there. What its\nown signed message proves counts at once. The rest is its sender's word and changes nothing\nuntil an administrator accepts it.",
+              "properties": {
+                "accept": {
+                  "default": null,
+                  "description": "True to accept what waits, false to decline it. Without it nothing is decided.",
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "changes": {
+                  "default": null,
+                  "description": "The text from `missed`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "position": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Seq"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Instead of the text, where the list stands in the new space."
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "take-missed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Sign the continuous history checked here for the chosen operator's inspection.",
               "properties": {
                 "offer": {
@@ -37448,6 +37571,14 @@
                 "step": {
                   "const": "opening",
                   "type": "string"
+                },
+                "work": {
+                  "default": null,
+                  "description": "Only if the lost server was the organizer's home too: the operator's `work` from\n`--agreements`, which checks this device.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -37484,6 +37615,14 @@
                 "step": {
                   "const": "admit",
                   "type": "string"
+                },
+                "work": {
+                  "default": null,
+                  "description": "Only if the lost server was the organizer's home too, and the check from `opening` is\nolder than five minutes: a new `work` from `--agreements`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -37766,6 +37905,103 @@
         },
         {
           "additionalProperties": false,
+          "description": "The server is lost with its stores: describe the space from this device's copy for the\noperator of one of the servers named before. `server` is that server's public key. Give\n`through` if a member's device answered that the rules changed after a position.",
+          "properties": {
+            "server": {
+              "type": "string"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "rebuild",
+              "type": "string"
+            },
+            "through": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "required": [
+            "step",
+            "space",
+            "server"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Say which later rule changes this device knows of. It also works after the others went on\nwithout their old server's stores, for somebody they did not wait for.",
+          "properties": {
+            "offer": {
+              "type": "string"
+            },
+            "step": {
+              "const": "missed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "offer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Hand such a list to the members of the new space, or decide on one that waits there. What its\nown signed message proves counts at once. The rest is its sender's word and changes nothing\nuntil an administrator accepts it.",
+          "properties": {
+            "accept": {
+              "default": null,
+              "description": "True to accept what waits, false to decline it. Without it nothing is decided.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "changes": {
+              "default": null,
+              "description": "The text from `missed`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "position": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Seq"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Instead of the text, where the list stands in the new space."
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "take-missed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sign the continuous history checked here for the chosen operator's inspection.",
           "properties": {
             "offer": {
@@ -38024,6 +38260,14 @@
             "step": {
               "const": "opening",
               "type": "string"
+            },
+            "work": {
+              "default": null,
+              "description": "Only if the lost server was the organizer's home too: the operator's `work` from\n`--agreements`, which checks this device.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -38060,6 +38304,14 @@
             "step": {
               "const": "admit",
               "type": "string"
+            },
+            "work": {
+              "default": null,
+              "description": "Only if the lost server was the organizer's home too, and the check from `opening` is\nolder than five minutes: a new `work` from `--agreements`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

@@ -356,6 +356,9 @@ struct Asked {
     invitation: InvitationDigest,
     device: DeviceId,
     key: X25519Public,
+    /// Whose device it is. Records from before this field have none.
+    #[serde(default)]
+    sender: Option<PrincipalId>,
 }
 /// Where an introduction this principal received stands here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -508,7 +511,7 @@ fn open(
         // Another device of this principal opens it, or nobody ever will.
         let mut other = false;
         for device in sealed.shares.keys() {
-            other |= facts::principal_of(ctx.tx, *device)? == Some(ctx.principal()?);
+            other |= facts::has_device(ctx.tx, ctx.principal()?, *device)?;
         }
         return Err(if other {
             Outcome::NotVisible
@@ -541,8 +544,16 @@ fn open(
 fn sent_key(space: SpaceId, recipient: PrincipalId) -> Vec<u8> {
     [space.as_bytes().as_slice(), recipient.as_bytes()].concat()
 }
-fn admitted_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), device.as_bytes()].concat()
+/// One device of one person: two people can have one device number.
+type PersonDevice = (PrincipalId, DeviceId);
+
+fn admitted_key(space: SpaceId, (person, device): PersonDevice) -> Vec<u8> {
+    [
+        space.as_bytes().as_slice(),
+        device.as_bytes(),
+        person.as_bytes(),
+    ]
+    .concat()
 }
 /// Signed removal requests awaiting publication, with a separate user-visible result
 /// that survives publication and removal until a new admission.
@@ -565,7 +576,7 @@ pub(crate) fn failures(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<Strin
         let peer = failure.principal;
         let next = if failure.direct {
             format!("Start a new conversation with `rtk dm {peer} --new`.")
-        } else if device == ctx.inner.device {
+        } else if key == admitted_key(space, (ctx.principal()?, ctx.inner.device)) {
             format!("Ask {peer} for a fresh invitation.")
         } else {
             format!("To invite again use `rtk invite {space} {peer}`.")
@@ -584,8 +595,11 @@ pub(crate) fn refuse_welcome(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<
     if is_member(ctx, space)? || invitation.invitee != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
-    let partner = crate::sequencer::named(ctx, invitation.sequencer)?;
-    let key = partner.map_or(ctx.inner.trust.broker, |p| p.key);
+    let key = match crate::succession::invited_to(ctx, invitation)? {
+        Some((key, _)) => key,
+        None => crate::sequencer::named(ctx, invitation.sequencer)?
+            .map_or(ctx.inner.trust.broker, |partner| partner.key),
+    };
     let commit = welcome.commit.verify(&key)?;
     let header = &welcome.commit_header.statement;
     let inviter = facts::load(ctx.tx, invitation.inviter)?.ok_or(Outcome::PolicyInputStale)?;
@@ -602,7 +616,7 @@ pub(crate) fn refuse_welcome(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<
     }
     let joined_at = commit.seq;
     let package = rtk_mls::Group::welcome_recipient(&welcome.welcome)?;
-    let key = admitted_key(space, device);
+    let key = admitted_key(space, (ctx.principal()?, device));
     let Some(pending) = ctx
         .tx
         .get::<space::PendingJoin>(crate::store::kind::JOIN, &package.0)?
@@ -650,8 +664,8 @@ pub(crate) fn refuse_welcome(ctx: &Ctx<'_>, welcome: &crate::Welcome) -> Result<
 }
 
 pub(crate) fn joined_here(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
-    ctx.tx
-        .delete(FAILED, &admitted_key(space, ctx.inner.device))
+    let own = (ctx.principal()?, ctx.inner.device);
+    ctx.tx.delete(FAILED, &admitted_key(space, own))
 }
 
 /// Record the position for every witnessed Add, including link and airlock admissions.
@@ -663,8 +677,8 @@ pub(crate) fn observed(
     member: &rtk_proto::DeviceCertificate,
     own: bool,
 ) -> Result<()> {
-    let device = member.device;
-    let key = admitted_key(space, device);
+    let who = (member.principal, member.device);
+    let key = admitted_key(space, who);
     ctx.tx.delete(FAILED, &key)?;
     if ctx
         .tx
@@ -679,7 +693,7 @@ pub(crate) fn observed(
         &Admitted {
             recipient: member.principal,
             at: Some(seq),
-            spoken: spoken(ctx, space, device)?,
+            spoken: spoken(ctx, space, who)?,
             until: at.saturating_add(rtk_broker::wire::WELCOME_KEPT),
             word: None,
             observer: !own,
@@ -695,24 +709,33 @@ pub(crate) fn receive_refusal(
 ) -> Result<()> {
     let value = &signed.statement;
     let device = value.device;
-    let key = admitted_key(space, device);
-    if value.space != space
-        || crate::acknowledgment::member_since(ctx.tx, space, device)? != Some(value.joined_at)
-    {
+    if value.space != space {
         return Ok(());
     }
+    // The key tells apart two people with this number. One who came in by another admission has
+    // nothing to do with this one.
+    let mut asked = None;
+    for member in space::roster(ctx, space)? {
+        let slot = crate::chain::slot_of(ctx.tx, space, &member)?;
+        if member.device == device
+            && crate::acknowledgment::member_since(ctx.tx, space, slot)? == Some(value.joined_at)
+        {
+            asked = Some(member);
+        }
+    }
+    let Some(member) = asked else {
+        return Ok(());
+    };
+    let who = (member.principal, device);
+    let key = admitted_key(space, who);
     let Some(admitted) = ctx.tx.get::<Admitted>(ADMITTED, &key)? else {
         return Ok(());
     };
-    if admitted.at != Some(value.joined_at) || joined(ctx, space, device, &admitted)? {
+    if admitted.at != Some(value.joined_at) || joined(ctx, space, who, &admitted)? {
         return Ok(());
     }
-    let member = space::roster(ctx, space)?
-        .into_iter()
-        .find(|m| m.device == device)
-        .ok_or(Outcome::NotAdmitted)?;
     signed.verify(&member.device_key)?;
-    note_word(ctx, space, device, Word::Refused)?;
+    note_word(ctx, space, who, Word::Refused)?;
     let record = space::load(ctx.tx, space)?;
     let direct = space::direct_peer(&record, ctx.principal()?).is_some();
     ctx.tx.put(
@@ -737,16 +760,18 @@ pub(crate) fn receive_refusal(
 pub(crate) fn join_notice(
     ctx: &Ctx<'_>,
     space: SpaceId,
-    device: DeviceId,
+    member: &rtk_proto::DeviceCertificate,
 ) -> Result<Option<String>> {
+    let who = (member.principal, member.device);
     let Some(held) = ctx
         .tx
-        .get::<Admitted>(ADMITTED, &admitted_key(space, device))?
+        .get::<Admitted>(ADMITTED, &admitted_key(space, who))?
     else {
         return Ok(None);
     };
-    if held.at != crate::acknowledgment::member_since(ctx.tx, space, device)?
-        || joined(ctx, space, device, &held)?
+    let slot = crate::chain::slot_of(ctx.tx, space, member)?;
+    if held.at != crate::acknowledgment::member_since(ctx.tx, space, slot)?
+        || joined(ctx, space, who, &held)?
     {
         return Ok(None);
     }
@@ -784,31 +809,32 @@ impl Endpoint {
     }
 }
 
-/// What an [`admitted_key`] names.
+/// The space and the device number that an [`admitted_key`] names. What is filed there names the person.
 fn admitted_place(key: &[u8]) -> Result<(SpaceId, DeviceId)> {
-    let (space, device) = key.split_at(key.len().min(16));
+    let part = |range: std::ops::Range<usize>| key.get(range).unwrap_or_default();
     Ok((
-        SpaceId::from_bytes(crate::store::exact(space, "admitted device key")?),
-        DeviceId::from_bytes(crate::store::exact(device, "admitted device key")?),
+        SpaceId::from_bytes(crate::store::exact(part(0..16), "admitted device key")?),
+        DeviceId::from_bytes(crate::store::exact(part(16..32), "admitted device key")?),
     ))
 }
 /// `sent` let `device` in with the commit at `at`. What it says from here on is about that.
 fn note_admission(ctx: &Ctx<'_>, sent: &Sent, device: DeviceId, at: Option<Seq>) -> Result<()> {
-    let key = admitted_key(sent.space, device);
+    let who = (sent.recipient, device);
+    let key = admitted_key(sent.space, who);
     let old = ctx.tx.get::<Admitted>(ADMITTED, &key)?;
     let admitted = Admitted {
         observer: false,
         recipient: sent.recipient,
         at,
-        spoken: spoken(ctx, sent.space, device)?,
+        spoken: spoken(ctx, sent.space, who)?,
         until: sent.until,
         word: old.filter(|a| a.at == at).and_then(|a| a.word),
     };
     ctx.tx.put(ADMITTED, &key, &admitted)
 }
-/// `device` said whether it joined `space` by the admission this device made.
-fn note_word(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, word: Word) -> Result<()> {
-    let key = admitted_key(space, device);
+/// `who` said whether it joined `space` by the admission this device made.
+fn note_word(ctx: &Ctx<'_>, space: SpaceId, who: PersonDevice, word: Word) -> Result<()> {
+    let key = admitted_key(space, who);
     if let Some(held) = ctx.tx.get::<Admitted>(ADMITTED, &key)?
         && held.word != Some(Word::Joined)
     {
@@ -817,11 +843,11 @@ fn note_word(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, word: Word) -> Res
     }
     Ok(())
 }
-/// `device` signed a receipt for the message at `seq`, which only a member can have had.
-pub(crate) fn heard(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<()> {
+/// `who` signed a receipt for the message at `seq`, which only a member can have had.
+pub(crate) fn heard(ctx: &Ctx<'_>, space: SpaceId, who: PersonDevice, seq: Seq) -> Result<()> {
     let Some(held) = ctx
         .tx
-        .get::<Admitted>(ADMITTED, &admitted_key(space, device))?
+        .get::<Admitted>(ADMITTED, &admitted_key(space, who))?
     else {
         return Ok(());
     };
@@ -830,11 +856,11 @@ pub(crate) fn heard(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -
         None => crate::acknowledgment::member_since(
             ctx.tx,
             space,
-            crate::chain::slot(ctx.tx, space, held.recipient, device)?,
+            crate::chain::slot(ctx.tx, space, who.0, who.1)?,
         )?,
     };
     match since {
-        Some(since) if since < seq => note_word(ctx, space, device, Word::Joined),
+        Some(since) if since < seq => note_word(ctx, space, who, Word::Joined),
         _ => Ok(()),
     }
 }
@@ -861,7 +887,7 @@ fn unjoined(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Vec<(DeviceId, Admitted
                 || roster
                     .iter()
                     .any(|of| of.device == device && of.principal == admitted.recipient))
-            || joined(ctx, space, device, &admitted)?
+            || joined(ctx, space, (admitted.recipient, device), &admitted)?
         {
             continue;
         }
@@ -883,7 +909,7 @@ pub(crate) fn bundled_welcomes(
             && let Some((seq, introduction, sealed)) =
                 ctx.tx.get::<(Seq, IntroductionId, ByteBuf)>(
                     SEALED_WELCOME,
-                    &admitted_key(space, invitee),
+                    &admitted_key(space, (admission.recipient, invitee)),
                 )?
             && admission.at == Some(seq)
             && seq > after
@@ -916,8 +942,11 @@ pub(crate) fn take_bundled_welcome(
     if asked.space != space {
         return Err(Outcome::TargetMismatch.into());
     }
-    let sender = facts::principal_of(ctx.tx, asked.device)?
-        .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+    let sender = match asked.sender {
+        Some(sender) => Some(sender),
+        None => facts::principal_of(ctx.tx, asked.device)?,
+    }
+    .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let (device, _, handoff) = open(ctx, id, sender, bytes, None)?;
     let JoinHandoff::Welcome(welcome) = handoff else {
         return Err(Outcome::Malformed.into());
@@ -948,9 +977,9 @@ fn let_in_again(admitted: &Admitted, since: Option<Seq>) -> bool {
 fn arrives(record: &space::SpaceRecord, admitted: &Admitted) -> bool {
     admitted.at.is_some_and(|at| at > record.cursor)
 }
-/// Whether something shows that `device` joined `space` since it was admitted.
-fn joined(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId, admitted: &Admitted) -> Result<bool> {
-    Ok(admitted.word == Some(Word::Joined) || spoken(ctx, space, device)? > admitted.spoken)
+/// Whether something shows that `who` joined `space` since it was admitted.
+fn joined(ctx: &Ctx<'_>, space: SpaceId, who: PersonDevice, admitted: &Admitted) -> Result<bool> {
+    Ok(admitted.word == Some(Word::Joined) || spoken(ctx, space, who)? > admitted.spoken)
 }
 /// Forget the admissions about which nothing is open any more: the device joined, or is out.
 fn settle_admissions(ctx: &mut Ctx<'_>) -> Result<()> {
@@ -969,7 +998,8 @@ fn settle_admissions(ctx: &mut Ctx<'_>) -> Result<()> {
                     space,
                     crate::chain::slot(ctx.tx, space, admitted.recipient, device)?,
                 )?;
-                left || let_in_again(&admitted, since) || joined(ctx, space, device, &admitted)?
+                left || let_in_again(&admitted, since)
+                    || joined(ctx, space, (admitted.recipient, device), &admitted)?
             }
         };
         // While its exchange still waits for its word, that is about this admission.
@@ -995,7 +1025,10 @@ fn kept_sent(ctx: &mut Ctx<'_>, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Sent)>> {
         // An admission by an earlier version, which did not write it down.
         if let Some(device) = earlier
             && !matches!(sent.phase, Phase::Commit { .. })
-            && !ctx.tx.exists(ADMITTED, &admitted_key(sent.space, device))?
+            && !ctx.tx.exists(
+                ADMITTED,
+                &admitted_key(sent.space, (sent.recipient, device)),
+            )?
         {
             note_admission(ctx, &sent, device, None)?;
         }
@@ -1108,7 +1141,9 @@ pub(crate) fn left_before_return(
 ) -> Result<()> {
     if let Some(sent) = ctx.tx.get::<Sent>(SENT, &sent_key(space, person))?
         && let Some(device) = sent.admitting_device()
-        && !roster.iter().any(|member| member.device == device)
+        && !roster
+            .iter()
+            .any(|member| (member.principal, member.device) == (person, device))
         && permission::is_open(ctx, space, person, &sent.invitation)?
     {
         put_sent(ctx, &sent.at(Phase::Close(Next::Again)))?;
@@ -1156,7 +1191,11 @@ fn has_member(ctx: &mut Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Resu
         return Ok(false);
     }
     let unjoined = unjoined(ctx, space)?;
-    let refused = |member: &DeviceId| unjoined.iter().any(|(of, _, no)| of == member && *no);
+    let refused = |member: &DeviceId| {
+        unjoined
+            .iter()
+            .any(|(of, held, no)| of == member && held.recipient == principal && *no)
+    };
     Ok(!members.iter().all(refused))
 }
 /// The devices of `principal` in `space`, where this device is a member.
@@ -1184,9 +1223,10 @@ fn may_enter(
     Ok(!solo || !crate::identity_journal::withholds_high_risk(ctx, principal, device)?)
 }
 
-/// How much `device` has sent in `space`, which only a device that joined can.
-fn spoken(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<u64> {
-    Ok(crate::chain::load(ctx.tx, space, device)?.map_or(0, |chain| chain.position))
+/// How much `who` has sent in `space`, which only a device that joined can.
+fn spoken(ctx: &Ctx<'_>, space: SpaceId, (person, device): PersonDevice) -> Result<u64> {
+    let slot = crate::chain::slot(ctx.tx, space, person, device)?;
+    Ok(crate::chain::load(ctx.tx, space, slot)?.map_or(0, |chain| chain.position))
 }
 
 /// Whether a step that failed may succeed later: the broker is away or busy, a fact this endpoint
@@ -1775,10 +1815,14 @@ impl Endpoint {
                     .map(|m| m.device)
                     .collect();
                 for &device in &linked {
-                    let key = admitted_key(space, device);
+                    let key = admitted_key(space, (me, device));
                     if ours.contains(&device)
                         || ctx.tx.exists(ASKED_DEVICE, &key)?
-                        || crate::removal::has_departed(ctx.tx, space, device)?
+                        || crate::removal::has_departed(
+                            ctx.tx,
+                            space,
+                            crate::chain::slot(ctx.tx, space, me, device)?,
+                        )?
                     {
                         ctx.tx.delete(LINK_WAIT, &key)?;
                         continue;
@@ -2364,7 +2408,7 @@ impl Endpoint {
                                     seal(ctx, id, recipient, &to, JoinHandoff::Welcome(welcome))?;
                                 ctx.tx.put(
                                     SEALED_WELCOME,
-                                    &admitted_key(space, device),
+                                    &admitted_key(space, (recipient, device)),
                                     &(seq, id, portable.as_ref().unwrap_or(&sealed)),
                                 )?;
                                 Ok(sealed)
@@ -2415,8 +2459,10 @@ impl Endpoint {
                     content => content?,
                 };
                 if content.joined {
-                    self.run_changed(move |ctx| note_word(ctx, space, device, Word::Joined))
-                        .await?;
+                    self.run_changed(move |ctx| {
+                        note_word(ctx, space, (recipient, device), Word::Joined)
+                    })
+                    .await?;
                     // It is in. Its other devices are asked next, where the space takes more.
                     return self.ask_again(others).await;
                 }
@@ -2443,7 +2489,7 @@ impl Endpoint {
                                 if refusal.statement != expected {
                                     return Ok(false);
                                 }
-                                note_word(ctx, space, device, Word::Refused)?;
+                                note_word(ctx, space, (recipient, device), Word::Refused)?;
                                 Ok(true)
                             }
                             // An earlier version did not sign it, and whoever carried it could have
@@ -2613,18 +2659,22 @@ impl Endpoint {
                 let mut refused = Vec::new();
                 for space in admitted_spaces(ctx)? {
                     let unjoined = unjoined(ctx, space)?.into_iter();
-                    refused.extend(unjoined.filter(|of| of.2).map(|of| (space, of.0)));
+                    refused.extend(
+                        unjoined
+                            .filter(|of| of.2)
+                            .map(|of| (space, (of.1.recipient, of.0))),
+                    );
                 }
                 Ok(refused)
             })
             .await?;
         let mut failure = None;
-        for (space, device) in refused {
-            match self.remove_one_refused(client, space, device).await {
+        for (space, who) in refused {
+            match self.remove_one_refused(client, space, who).await {
                 // This device may invite but not remove. Whoever may has to do it, and the sender
                 // is told so until then.
                 Err(error) if error.outcome() == Outcome::PolicyDenied => {
-                    tracing::debug!(%space, %device, "a device that refused to join stays in the space until an administrator removes it");
+                    tracing::debug!(%space, device = %who.1, "a device that refused to join stays in the space until an administrator removes it");
                 }
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -2639,17 +2689,18 @@ impl Endpoint {
         &self,
         client: &BrokerClient,
         space: SpaceId,
-        device: DeviceId,
+        (recipient, device): PersonDevice,
     ) -> Result<()> {
         let commit = self
             .run_changed(move |ctx| {
                 let refused = unjoined(ctx, space)?
                     .into_iter()
-                    .find(|(of, _, refused)| *of == device && *refused);
-                let Some((_, admitted, _)) = refused else {
+                    .any(|(of, held, refused)| {
+                        of == device && held.recipient == recipient && refused
+                    });
+                if !refused {
                     return Ok(None);
-                };
-                let recipient = admitted.recipient;
+                }
                 let commit = crate::space_management::queue_removal(ctx, space, recipient, device)?;
                 // An invitation that was made since stands: it is for after this removal.
                 let sent = ctx.tx.get::<Sent>(SENT, &sent_key(space, recipient))?;
@@ -2929,6 +2980,7 @@ fn decide(
         invitation: space::invitation_digest(&invitation)?,
         device,
         key,
+        sender: Some(sender),
     };
     // Either another member brought this device in meanwhile, and the sender ends this once it sees
     // that in the space, or this device has yet to learn that it was removed. Both settle later.

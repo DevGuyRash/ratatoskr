@@ -154,6 +154,35 @@ impl Followed {
 }
 
 impl Custodian {
+    /// The first of `moves` can leave from a key that this custodian had not heard of, because the
+    /// server changed it and was lost before anybody could show the change here. The proposal
+    /// carries the change then. With independent witnesses it isn't enough, because only their
+    /// word tells two changes of one key apart (see [`Custodian::follow_keys`]).
+    async fn follow_proposed(&self, space: SpaceId, moves: &[Moved]) -> Result<()> {
+        let Some(line) = moves
+            .first()
+            .and_then(|step| step.proposal.previous_changes())
+        else {
+            return Ok(());
+        };
+        let known = match self.followed(&space) {
+            Some(at) => at.key,
+            None => self.first_server(space).await?,
+        };
+        let steps = line.since(&known).map_err(|_| Outcome::SignatureInvalid)?;
+        if !steps.is_empty()
+            && self
+                .pins()
+                .is_some_and(|pins| !pins.witnesses.is_member_operated())
+        {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "the space's server changed its key, and no witness has confirmed that here",
+            ));
+        }
+        self.adopt_keys(steps).await
+    }
+
     /// The successor of `space`'s first server, once this custodian followed the space to it.
     pub(crate) fn followed(&self, space: &SpaceId) -> Option<Followed> {
         self.inner
@@ -164,7 +193,24 @@ impl Custodian {
             .cloned()
     }
 
-    /// Follow `space` through `moves`, the first of them away from this organization's server.
+    /// The server that `space` had before any move: the one that its secrets were given under, which
+    /// can be a partner's, and this organization's own otherwise.
+    async fn first_server(&self, space: SpaceId) -> Result<VerifyingKey> {
+        let named = self
+            .read(|state, _| {
+                let mut records = state.handles.values();
+                Ok(records.find_map(|record| record.sequencer.filter(|_| record.space == space)))
+            })
+            .await?;
+        match named {
+            Some(key) => Ok(self.newest_key(key)),
+            None => self
+                .feed_key()?
+                .ok_or_else(|| Outcome::PolicyInputStale.into()),
+        }
+    }
+
+    /// Follow `space` through `moves`, the first of them away from the server it began at.
     /// The space's secrets then wait for the successor's word, as they do after a start.
     pub(crate) async fn follow(&self, space: SpaceId, moves: Vec<Moved>) -> Result<GateAnswer> {
         // Skip a prefix already installed, even when its destination has since moved.
@@ -188,16 +234,26 @@ impl Custodian {
                 source = opened;
             }
         }
-        let home = self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+        self.follow_proposed(source, &moves[start..]).await?;
+        let first = self.first_server(source).await?;
         let held = self.followed(&source);
         let from = held.clone().unwrap_or(Followed {
-            key: home,
+            key: first,
             generation: Generation(0),
             former: Vec::new(),
         });
         // Check all ballots before changing even the first handle. A fresh
         // space starts a new log, while an intact move keeps the old intervals.
         let custodian = self.clone();
+        let mut appointed = Vec::new();
+        for line in moves[start..]
+            .iter()
+            .filter_map(|step| step.proposal.successor_changes())
+        {
+            let first = line.first().ok_or(Outcome::Malformed)?;
+            let steps = line.since(&first).map_err(|_| Outcome::SignatureInvalid)?;
+            appointed.push(steps.to_vec());
+        }
         let (retired, now) = self
             .compute(move || {
                 let mut current = source;
@@ -236,6 +292,11 @@ impl Custodian {
             .await??;
         if retired.is_empty() && now.former.is_empty() {
             return Ok(GateAnswer::Done);
+        }
+        // The votes counted, so the successors' own key changes count from now on. One that
+        // contradicts a change taken earlier is refused here, before any secret moves.
+        for steps in appointed {
+            self.adopt_keys(&steps).await?;
         }
         self.transact(|txn, durable| {
             let followed = &durable.state.meta.followed;

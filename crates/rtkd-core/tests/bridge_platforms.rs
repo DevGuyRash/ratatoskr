@@ -2980,6 +2980,38 @@ async fn remote_custodian() {
     others.close().await;
 }
 
+/// PRD §7.6, §7.11, §17.5. The server replaces its key. The custodian on another machine knows the
+/// server by the key before, and the bridge shows it the signed change with its next post.
+#[cfg(feature = "remote-custodian")]
+#[test]
+fn a_bridge_posts_through_the_remote_custodian_after_the_server_changed_its_key() {
+    world::on_large_stack(remote_custodian_and_a_new_server_key);
+}
+#[cfg(feature = "remote-custodian")]
+async fn remote_custodian_and_a_new_server_key() {
+    let _serial = SERIAL.lock().await;
+    let mut r = Running::start_held_elsewhere(&TELEGRAM).await;
+    let known = r.base.member.endpoint.secret_sequencer_key();
+    r.custody.custodian.pin_feed(known).unwrap();
+    r.bob_says("under the first key").await;
+    r.shows("under the first key").await;
+
+    let (old, line) = r.base.world.change_keys().await;
+    assert_eq!(old, known);
+    // The members' operators hand over the change, as their log names independent witnesses. Nobody
+    // visits the custodian.
+    for member in [&r.base.alice, &r.base.bob, &r.base.carol, &r.base.member] {
+        let endpoint = &member.endpoint;
+        endpoint
+            .take_server_changes(old, line.clone())
+            .await
+            .unwrap();
+    }
+    r.bob_says("under the second key").await;
+    r.shows("under the second key").await;
+    r.close().await;
+}
+
 #[test]
 fn a_telegram_group_is_bridged_both_ways_and_survives_what_telegram_does() {
     world::on_large_stack(telegram);

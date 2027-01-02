@@ -182,7 +182,7 @@ pub async fn group_with_retention(a: &Daemon, short: bool) -> rtk_types::SpaceId
     .space
 }
 
-pub use crate::support::{until, wait_for_audit};
+pub use crate::support::until;
 
 pub async fn join_group(owner: &Daemon, who: &Daemon, space: rtk_types::SpaceId) {
     use rtk_api::dto::{JoinDecisionRequest, JoinRequest, Reply, RequestRef};
@@ -522,6 +522,14 @@ pub async fn separate_home(env: &Env, state: &std::path::Path) {
     // took on the directory journal. Neither belongs to the successor.
     for file in ["broker.seed", "generation"] {
         fs::rename(state.join(file), dir.join(file)).unwrap();
+    }
+    // What a replaced key vouched for concerns the journals of both.
+    for entry in fs::read_dir(state).unwrap() {
+        let name = entry.unwrap().file_name();
+        let text = name.to_str().unwrap();
+        if text == "key-line.rce" || text.starts_with("key-cut-") {
+            fs::copy(state.join(&name), dir.join(&name)).unwrap();
+        }
     }
     let holder = rtk_broker::BrokerKeys::load_or_create(&dir, rtk_broker::KT_KEY_NAME)
         .unwrap()

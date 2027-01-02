@@ -291,14 +291,16 @@ fn open(ctx: &Ctx<'_>, space: SpaceId, sealed: &SealedLocal) -> Result<Capabilit
 fn own_issuer(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<CapabilityIssuer> {
     let space = record.space;
     let held = own(ctx, space)?;
-    let sequenced = record.policy.issuers.get(&ctx.inner.device);
+    let me = (ctx.principal()?, ctx.inner.device);
+    let sequenced = record.policy.issuer(me.0, me.1).map(|(_, signed)| signed);
     if let Some(held) = held {
         // A stay in the space that ended took the certificate with it, and somebody may have
         // certified the key as its own since: a certificate the members refused, or would refuse,
         // is given up for a new key.
         let root = held.certificate.statement.root;
         let taken = record.policy.issuers.values().any(|other| {
-            other.statement.device != ctx.inner.device && other.statement.root == root
+            (other.statement.principal, other.statement.device) != me
+                && other.statement.root == root
         });
         let certifying = certifying(ctx, space)?;
         let current = match sequenced {
@@ -380,8 +382,16 @@ fn certified_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 /// Where this device accepted the certificate of the key `device` issues under in `space`.
-pub(crate) fn certified_at(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<Seq>> {
-    tx.get(CERTIFIED, &certified_key(space, device))
+pub(crate) fn certified_at(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    policy: &crate::SpacePolicy,
+    (principal, device): (PrincipalId, DeviceId),
+) -> Result<Option<Seq>> {
+    match policy.issuer(principal, device) {
+        Some((place, _)) => tx.get(CERTIFIED, &certified_key(space, place)),
+        None => Ok(None),
+    }
 }
 /// This device was handed the certificates in `record` with the state at `commit`.
 pub(crate) fn handed(tx: &Tx<'_>, record: &SpaceRecord, commit: Seq) -> Result<()> {
@@ -408,8 +418,8 @@ pub(crate) fn receive(
         return Err(Outcome::PolicyDenied.into());
     }
     let mut record = crate::space::load(ctx.tx, space)?;
-    match record.policy.issuers.get(&device) {
-        Some(held) if *held == signed => return Ok(()),
+    match record.policy.issuer(principal, device) {
+        Some((_, held)) if *held == signed => return Ok(()),
         Some(_) => return Err(Outcome::CasConflict.into()),
         None => {}
     }
@@ -424,7 +434,13 @@ pub(crate) fn receive(
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    record.policy.issuers.insert(device, signed);
-    ctx.tx.put(CERTIFIED, &certified_key(space, device), &seq)?;
+    // Somebody else can have certified a key under this device number.
+    let place = if record.policy.issuers.contains_key(&device) {
+        rtk_proto::qualified_device(principal, device)
+    } else {
+        device
+    };
+    record.policy.issuers.insert(place, signed);
+    ctx.tx.put(CERTIFIED, &certified_key(space, place), &seq)?;
     crate::space::store(ctx.tx, &record)
 }

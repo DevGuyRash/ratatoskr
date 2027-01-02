@@ -428,10 +428,18 @@ fn newer_receipt_key(
     tx: &Tx<'_>,
     message: MessageRef,
     receipt: &Receipt,
+    issuer: Option<PrincipalId>,
 ) -> Result<Option<Vec<u8>>> {
     let mut key = seq_key(message.space, message.seq);
     match receipt.issuer() {
-        rtk_proto::Issuer::Device(device) => key.extend_from_slice(device.as_bytes()),
+        // Its place, because two people can have one number.
+        rtk_proto::Issuer::Device(device) => {
+            let place = match issuer {
+                Some(person) => crate::chain::slot(tx, message.space, person, device)?,
+                None => device,
+            };
+            key.extend_from_slice(place.as_bytes());
+        }
         rtk_proto::Issuer::Broker(broker) => key.extend_from_slice(broker.as_bytes()),
     }
     // A delayed validation must not overwrite its dispatch update, even at equal times.
@@ -480,11 +488,12 @@ pub(crate) fn wake_summary(tx: &Tx<'_>, message: MessageRef) -> Result<(Option<W
 }
 
 /// Keep a locally issued receipt for `explain`.
-pub(crate) fn keep_receipt(tx: &Tx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
+pub(crate) fn keep_receipt(ctx: &Ctx<'_>, receipt: &Signed<Receipt>) -> Result<()> {
     if let ReceiptSubject::Message(message) = receipt.statement.subject()
-        && let Some(key) = newer_receipt_key(tx, *message, &receipt.statement)?
+        && let own = Some(ctx.principal()?)
+        && let Some(key) = newer_receipt_key(ctx.tx, *message, &receipt.statement, own)?
     {
-        tx.put(RECEIPT_SEEN, &key, receipt)?;
+        ctx.tx.put(RECEIPT_SEEN, &key, receipt)?;
     }
     Ok(())
 }
@@ -510,11 +519,12 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
         {
             continue;
         }
-        let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement)? else {
-            continue;
-        };
         let device = match receipt.statement.issuer() {
             rtk_proto::Issuer::Broker(id) => {
+                let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement, None)?
+                else {
+                    continue;
+                };
                 let key = crate::sequencer::key(ctx, message.space)?;
                 if receipt.statement.kind() == ReceiptKind::Burned
                     && id == rtk_proto::BrokerId::from_key(&key)
@@ -530,14 +540,27 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(open) => open.insert(space::roster(ctx, message.space)?),
         };
-        let member = roster.iter().find(|member| member.device == device);
+        // Of two members with this number, the one whose key signed it. Somebody whose key changed
+        // since is found by the keys that are known of them.
+        let signer = match roster
+            .iter()
+            .find(|member| member.device == device && receipt.verify(&member.device_key).is_ok())
+        {
+            Some(member) => Some(member.principal),
+            None => crate::facts::signed_by(ctx.tx, device, &receipt)?,
+        };
+        let Some(signer) = signer else {
+            continue;
+        };
+        let member = roster
+            .iter()
+            .find(|member| member.device == device && member.principal == signer);
+        let Some(row) = newer_receipt_key(ctx.tx, *message, &receipt.statement, Some(signer))?
+        else {
+            continue;
+        };
         if let Some((named, granted, _)) = receipt.statement.wake_decision() {
-            let Some(target) = member
-                .map(|m| m.principal)
-                .or(crate::facts::principal_of(ctx.tx, device)?)
-            else {
-                continue;
-            };
+            let target = signer;
             if target != named
                 || !receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
                     granted <= held.header.statement.wake_requested
@@ -547,25 +570,22 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
                 continue;
             }
         }
-        if issued_by_member(ctx, *message, device, member, &receipt)? {
+        if issued_by_member(ctx, *message, (signer, device), member, &receipt)? {
             ctx.tx.put(RECEIPT_SEEN, &row, &receipt)?;
             if matches!(
                 receipt.statement.kind(),
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon
-            ) && let Some(principal) = member
-                .map(|m| m.principal)
-                .or(crate::facts::principal_of(ctx.tx, device)?)
-                && receive::message(ctx.tx, message.space, message.seq)?
-                    .is_some_and(|held| held.has_content())
+            ) && receive::message(ctx.tx, message.space, message.seq)?
+                .is_some_and(|held| held.has_content())
             {
                 crate::quorum::observe(
                     ctx,
                     message.space,
                     crate::QuorumTarget::Message(*message),
-                    principal,
+                    signer,
                 )?;
             }
-            crate::contact::heard(ctx, message.space, device, message.seq)?;
+            crate::contact::heard(ctx, message.space, (signer, device), message.seq)?;
         } else {
             tracing::warn!(target: "rtk_sdk", "dropped a receipt no member of its space signed");
         }
@@ -598,20 +618,14 @@ pub(crate) fn authorized_report(
 fn issued_by_member(
     ctx: &Ctx<'_>,
     message: MessageRef,
-    device: DeviceId,
+    (principal, device): (PrincipalId, DeviceId),
     member: Option<&rtk_proto::DeviceCertificate>,
     receipt: &Signed<Receipt>,
 ) -> Result<bool> {
-    if !crate::removal::member_at(ctx.tx, message.space, device, message.seq, member.is_some())? {
+    let place = crate::chain::slot(ctx.tx, message.space, principal, device)?;
+    if !crate::removal::member_at(ctx.tx, message.space, place, message.seq, member.is_some())? {
         return Ok(false);
     }
-    let principal = match member {
-        Some(member) => member.principal,
-        None => match crate::facts::principal_of(ctx.tx, device)? {
-            Some(principal) => principal,
-            None => return Ok(false),
-        },
-    };
     if !authorized_report(ctx, principal, receipt.statement.kind())? {
         return Ok(false);
     }
@@ -1148,9 +1162,9 @@ impl Endpoint {
                     op: held.op.clone(),
                     requester: held.requester,
                     deadline: held.deadline,
-                    claimed: held.claim.is_some_and(|claim| {
-                        claim.device == ctx.inner.device && claim.expires() > ctx.now
-                    }),
+                    claimed: held
+                        .claim
+                        .is_some_and(|claim| claim.is_own(ctx) && claim.expires() > ctx.now),
                 });
             }
             Ok(page)

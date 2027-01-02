@@ -591,6 +591,26 @@ pub(crate) struct ServerPage {
 }
 
 impl ServerPage {
+    /// The page under the last key of the former server. If it was lost right after it changed that
+    /// key, this device holds one under the key before, and the proposal shows the other.
+    fn signed_last(&self, proposal: &rtk_broker::succession::Proposal) -> Vec<u8> {
+        let read = |bytes: &[u8]| {
+            let key = proposal.previous_changes()?.last()?;
+            let page: Signed<rtk_proto::endpoint_feeds::FeedSnapshot> =
+                rtk_codec::from_slice(bytes).ok()?;
+            page.verify(&key).ok()?.custody.clone()
+        };
+        let same_grants = |head: rtk_proto::custody::CustodyHead| {
+            self.grants
+                .digest()
+                .is_ok_and(|grants| head.anchor.statement.grants == grants)
+        };
+        if read(&self.page).is_none() && read(&proposal.custody_page).is_some_and(same_grants) {
+            return proposal.custody_page.clone();
+        }
+        self.page.clone()
+    }
+
     pub(crate) fn shown(
         self,
         proposal: rtk_broker::succession::Proposal,
@@ -600,7 +620,7 @@ impl ServerPage {
         opening: Option<[u8; 32]>,
     ) -> rtk_custodian::follow::Moved {
         rtk_custodian::follow::Moved {
-            page: self.page,
+            page: self.signed_last(&proposal),
             grants: self.grants,
             proposal,
             policy,
@@ -707,10 +727,8 @@ impl crate::BrokerClient {
                 for (_, space) in ctx.tx.scan::<SpaceId>(WANTED, &[])? {
                     let served = match only {
                         Some(own) => own == space,
-                        None => {
-                            crate::succession::current(ctx.tx, space)?.is_none()
-                                && crate::sequencer::partner(ctx.tx, space)?.is_none()
-                        }
+                        // The home session also carries what a partner's server orders.
+                        None => crate::succession::session_key(ctx.tx, space)?.is_none(),
                     };
                     if served
                         && ctx.inner.read_to_end.contains(&space, None)
@@ -766,6 +784,24 @@ impl crate::BrokerClient {
 }
 
 impl Endpoint {
+    /// Whether the page kept for a move of `space` is one that `key` signed.
+    #[cfg(feature = "test-support")]
+    pub async fn page_signed_by(
+        &self,
+        space: SpaceId,
+        key: rtk_crypto::VerifyingKey,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            let Some(held) = server_page(ctx.tx, space)? else {
+                return Ok(false);
+            };
+            let page: Signed<rtk_proto::endpoint_feeds::FeedSnapshot> =
+                rtk_codec::from_slice(&held.page)?;
+            Ok(page.verify(&key).is_ok())
+        })
+        .await
+    }
+
     /// The journal's receipt for the attempt `request` names, with what opens its commitments and
     /// the approvals it consumed. `None` for a use that journals nothing.
     pub async fn attempt_proof(&self, request: &UseRequest) -> Result<Option<Box<AttemptProof>>> {

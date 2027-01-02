@@ -24,8 +24,9 @@ impl Custodian {
     pub(crate) fn newest_log(&self, key: &TransparencyPublicKey) -> TransparencyPublicKey {
         let steps = self.inner.server_keys.read().unwrap_or_else(lock_failed);
         let mut key = key.clone();
-        for step in steps.iter().map(ServerKeyRotation::verified) {
-            if step.previous_log == key {
+        for _ in 0..steps.len() {
+            let mut changes = steps.iter().map(ServerKeyRotation::verified);
+            if let Some(step) = changes.find(|step| step.previous_log == key) {
                 key = step.log.clone();
             }
         }
@@ -86,6 +87,10 @@ impl Custodian {
                 let mut all = durable.state.meta.server_keys.clone();
                 for step in &steps {
                     let change = step.verified();
+                    // A change back to a key that was left would make a circle of the line.
+                    if newest(&all, change.broker) == change.previous {
+                        return Err(Outcome::Fenced.into());
+                    }
                     match all
                         .iter()
                         .find(|held| held.verified().previous == change.previous)
@@ -138,15 +143,11 @@ impl Custodian {
 }
 
 fn newest(steps: &[ServerKeyRotation], key: VerifyingKey) -> VerifyingKey {
-    // They are kept in the order they were made.
-    steps
-        .iter()
-        .map(ServerKeyRotation::verified)
-        .fold(key, |key, change| {
-            if change.previous == key {
-                change.broker
-            } else {
-                key
-            }
-        })
+    let changes = || steps.iter().map(ServerKeyRotation::verified);
+    // Each key is left once. The count stops a line that leads back into itself.
+    changes().fold(key, |key, _| {
+        changes()
+            .find(|change| change.previous == key)
+            .map_or(key, |change| change.broker)
+    })
 }

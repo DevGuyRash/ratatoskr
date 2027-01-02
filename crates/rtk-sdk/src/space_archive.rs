@@ -556,7 +556,7 @@ fn open(
     let body = crate::store::stored_body(&bytes)?;
     Ok(Some(ArchivedMessage {
         message,
-        sender: crate::facts::principal_of(ctx.tx, header.sender_device)?
+        sender: crate::facts::sender(ctx.tx, &entry.header)?
             .ok_or_else(|| crate::store::missing("archived author"))?,
         on_behalf_of: crate::delegate::writer(ctx, header)?,
         thread: header.thread,
@@ -613,7 +613,7 @@ pub(crate) fn versions(
     each_entry(ctx, archive, Some(from), |ctx, _, entry| {
         let header = &entry.header.statement;
         if header.kind == Kind::Text
-            && crate::facts::principal_of(ctx.tx, header.sender_device)? == Some(author)
+            && crate::facts::sender(ctx.tx, &entry.header)? == Some(author)
             && let Some(edit) = open(ctx, record, archive, &epoch, &entry)?
             && let Payload::Text(rtk_proto::TextPayload {
                 supersedes: Some(target),
@@ -934,7 +934,7 @@ fn build_page(
             }
             messages += 1;
             size += body.len();
-            if let Some(author) = crate::facts::principal_of(ctx.tx, sender)?
+            if let Some(author) = crate::facts::sender(ctx.tx, &entry.header)?
                 && let std::collections::btree_map::Entry::Vacant(slot) = authors.entry(author)
                 && let Some(mut facts) = crate::facts::load(ctx.tx, author)?
             {
@@ -988,7 +988,7 @@ fn control<T: Serialize>(
     crate::outbox::queue(ctx, compose).map(|_| ())
 }
 
-/// The custodian devices that still have to answer this one: those that were there, and again one
+/// The custodian devices, by place, that still have to answer this one: those that were there, and again one
 /// that answered while it waited for another that has left since without answering here.
 fn unanswered(
     ctx: &mut Ctx<'_>,
@@ -998,12 +998,14 @@ fn unanswered(
     let Some(mut fetch) = ctx.tx.get::<Fetch>(FETCH, record.space.as_bytes())? else {
         return Ok(Vec::new()); // It was here from the start.
     };
-    let me = ctx.inner.device;
-    let mut there: Vec<(DeviceId, PrincipalId)> = space::roster(ctx, record.space)?
-        .into_iter()
-        .filter(|member| member.device != me && custodians.contains(&member.principal))
-        .map(|member| (member.device, member.principal))
-        .collect();
+    let me = crate::chain::own_slot(ctx, record.space)?;
+    let roster = space::roster(ctx, record.space)?;
+    let mut there: Vec<(DeviceId, PrincipalId)> =
+        crate::chain::placed(ctx.tx, record.space, &roster)?
+            .into_iter()
+            .filter(|member| member.device != me && custodians.contains(&member.principal))
+            .map(|member| (member.device, member.principal))
+            .collect();
     there.sort_unstable();
     if fetch.declared != custodians && record.state == SpaceState::Active {
         fetch.declared = custodians.to_vec();
@@ -1112,13 +1114,13 @@ pub(crate) fn receive_request(
 ) -> Result<()> {
     let ask: ArchiveRequest = rtk_codec::from_slice(bytes)?;
     let me = ctx.principal()?;
-    if ask.custodian != ctx.inner.device
+    if ask.custodian != crate::chain::own_slot(ctx, record.space)?
         || !policy(record).is_some_and(|(custodians, _)| custodians.contains(&me))
     {
         return Ok(());
     }
     // One open request per device: a repeated one replaces it.
-    let key = [record.space.as_bytes().as_slice(), device.as_bytes()].concat();
+    let key = crate::chain::member_key(ctx.tx, record.space, principal, device)?;
     ctx.tx.put(
         ASKED,
         &key,
@@ -1139,6 +1141,10 @@ pub(crate) fn receive_page(
     bytes: &[u8],
 ) -> Result<()> {
     let space = record.space;
+    let sender = (
+        crate::chain::slot(ctx.tx, space, sender.1, sender.0)?,
+        sender.1,
+    );
     let control: PageControl = rtk_codec::from_slice(bytes)?;
     let (Some(mut fetch), Some((_, retention))) = (
         ctx.tx.get::<Fetch>(FETCH, space.as_bytes())?,
@@ -1198,8 +1204,13 @@ pub(crate) fn receive_page(
             }
             continue;
         };
-        let named = message.header.statement.sender_device == item.sender
-            && message.annotation.statement.seq == item.seq;
+        let device = message.header.statement.sender_device;
+        let author = crate::facts::sender(ctx.tx, &message.header)?;
+        let named = message.annotation.statement.seq == item.seq
+            && match author {
+                Some(author) => crate::chain::slot(ctx.tx, space, author, device)? == item.sender,
+                None => device == item.sender,
+            };
         match verdict(if named {
             import(ctx, record, retention, &epoch, message)
         } else {
@@ -1226,6 +1237,7 @@ pub(crate) fn receive_page(
             // Asked again, it no longer waits for whoever had left by then, whatever it says: so
             // each departure costs each custodian one more answer at most.
             let here = space::roster(ctx, space)?;
+            let here = crate::chain::placed(ctx.tx, space, &here)?;
             let before = fetch.answered.remove(&sender.0).unwrap_or_default();
             let mut waited = page.waiting;
             waited.retain(|device| {

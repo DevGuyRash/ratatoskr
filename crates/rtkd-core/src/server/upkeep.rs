@@ -708,6 +708,11 @@ pub async fn rotate_keys(layout: &Layout, resume: bool) -> Result<PathBuf> {
         }
         let config = std::fs::read_to_string(layout.broker().join("broker.toml"))?;
         let config = rtk_broker::BrokerConfig::parse(&config).map_err(domain)?;
+        if config.state.successor.is_some() {
+            return Err(Error::denied(
+                "members appointed this server. Replace its keys with rtkd server rotate-node-keys and its broker.toml",
+            ));
+        }
         let pins = [connection.clone(), operator.clone()];
         let change = rtk_broker::change_keys(&config, None, lock.broker()?, move |rotation| {
             for mut proposed in pins {
@@ -763,18 +768,20 @@ pub async fn rotate_node(config: &Path, cluster: Option<&Path>, resume: bool) ->
     let text = std::fs::read_to_string(config)?;
     let config = rtk_broker::BrokerConfig::parse(&text).map_err(domain)?;
     let state = &config.state.dir;
+    // An appointed server keeps its keys apart from those of the server it goes on from.
+    let directory = config.signing_directory();
     let held = rtk_broker::place::hold(state)?
         .ok_or_else(|| Error::denied("stop every node of the cluster before replacing its keys"))?;
     let step = if resume {
-        rtk_broker::BrokerKeys::load_or_create(state, rtk_broker::KT_KEY_NAME)
+        rtk_broker::BrokerKeys::load_or_create(&directory, rtk_broker::KT_KEY_NAME)
             .and_then(|keys| keys.latest_rotation())
     } else {
         rtk_broker::change_keys(&config, cluster, &held, |_| Ok(())).await
     }
     .map_err(domain)?;
     let name = "server-keys.rce";
-    crate::connection::replace(state, name, &rtk_codec::to_vec(&step).map_err(domain)?)?;
-    Ok(state.join(name))
+    crate::connection::replace(&directory, name, &rtk_codec::to_vec(&step).map_err(domain)?)?;
+    Ok(directory.join(name))
 }
 
 /// Bring the installed pins and the endpoint to the same key. A command moved the pins while the

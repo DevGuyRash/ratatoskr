@@ -153,10 +153,11 @@ fn validate(ctx: &mut Ctx<'_>, plan: &ArchivePlan) -> Result<()> {
         return Err(Outcome::PolicyDenied.into());
     }
     crate::identity_journal::require_high_risk(ctx)?;
+    let own = (ctx.principal()?, ctx.inner.device);
     if !plan
         .custodians
         .iter()
-        .any(|c| c.statement.device == ctx.inner.device)
+        .any(|c| (c.statement.principal, c.statement.device) == own)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -310,7 +311,9 @@ impl Endpoint {
             let record = crate::space::load(ctx.tx, checked.space)?;
             let hosts = crate::label_state::host_parties(ctx, checked.space, &record.policy)?;
             Ok(crate::space::roster(ctx, checked.space)?.iter().any(|device| {
-                checked.custodians.iter().any(|c| c.statement.device == device.device)
+                checked.custodians.iter().any(|c| {
+                    (c.statement.principal, c.statement.device) == (device.principal, device.device)
+                })
                     && matches!(&device.key_custody, rtk_types::KeyCustody::OperatedBy(party) if hosts.contains(party))
             }))
         })
@@ -333,7 +336,7 @@ impl Endpoint {
             if package.entries.len() > 64 || package.shares.len() > 64 {
                 return Err(Outcome::Overloaded.into());
             }
-            let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
+            let issuer = crate::facts::signed_by(ctx.tx, package.issuer, &signed)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
             let record = crate::space::load(ctx.tx, package.plan.space)?;
             if !record.policy.holds_at(issuer, "declassify", ctx.now) {
@@ -346,11 +349,12 @@ impl Endpoint {
                 issuer,
                 package.issuer,
             )?)?;
+            let own = (ctx.principal()?, ctx.inner.device);
             let consent = package
                 .plan
                 .custodians
                 .iter()
-                .find(|c| c.statement.device == ctx.inner.device)
+                .find(|c| (c.statement.principal, c.statement.device) == own)
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             consent.verify(&ctx.inner.keys().verifying_key())?;
             if consent.statement.epoch != package.epoch

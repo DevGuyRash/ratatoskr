@@ -650,6 +650,24 @@ impl BrokerClient {
     /// that is away is asked again with the next call, and one that is slow goes on there with the
     /// space after the last.
     pub async fn follow_partners(&self) -> Result<()> {
+        let awaited = self
+            .endpoint
+            .run(|ctx| crate::succession::awaited(ctx))
+            .await?;
+        for space in awaited {
+            let moved = tokio::time::timeout(PARTNER_LIMIT, self.follow_move(space)).await;
+            if let Err(error) = moved.unwrap_or(Err(Outcome::TimedOut.into())) {
+                // The replacement may not be serving yet, or the own operator has yet to add it as a
+                // peer. The other spaces go on.
+                rtk_env::log::note!(
+                    Warn,
+                    rtk_env::log::Step::Session,
+                    "a partner's conversation has another server now, and it did not confirm that yet. If this stays, ask your server's operator to add the replacement beside the lost server",
+                    space,
+                    outcome = error.outcome()
+                );
+            }
+        }
         let partners = self
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
@@ -668,12 +686,112 @@ impl BrokerClient {
         Ok(())
     }
 
+    /// Take the appointment of the server that a partner's `space` moved to (§18.4), once that server
+    /// installed it. The home broker passes the questions on. It cannot answer them: the votes and
+    /// the receipt are checked here.
+    async fn follow_move(&self, space: SpaceId) -> Result<()> {
+        let Some(proposal) = crate::succession::pending(&self.endpoint, space).await? else {
+            return Ok(());
+        };
+        let successor = proposal.successor;
+        let org = self
+            .endpoint
+            .run(move |ctx| {
+                Ok(crate::sequencer::partner(ctx.tx, space)?
+                    .ok_or(Outcome::Fenced)?
+                    .org)
+            })
+            .await?;
+        // It may have replaced the key that this device voted for.
+        self.follow_appointed_keys(space, org, successor).await?;
+        let (key, nonce, challenge) = self
+            .endpoint
+            .run(move |ctx| {
+                let state = crate::recovery_evidence::one_space(ctx, space)?;
+                let nonce = ctx.random();
+                Ok((
+                    crate::server_keys::newest(ctx.tx, successor)?,
+                    nonce,
+                    crate::StartupChallenge {
+                        nonce,
+                        local: Signed::sign(state, ctx.inner.keys().signing())?,
+                    },
+                ))
+            })
+            .await?;
+        let evidence = self
+            .domain_request(signature_binding()?, "endpoint.startup".into(), challenge)
+            .await?;
+        crate::succession::compare(
+            &self.endpoint,
+            space,
+            key,
+            nonce,
+            rtk_codec::from_slice(&evidence.body)?,
+        )
+        .await?;
+        let installed = self
+            .ask_about(rtk_broker::succession::INSTALLED, space)
+            .await?;
+        let (decision, installed) = rtk_codec::from_slice(&installed)?;
+        self.endpoint
+            .adopt_succession(proposal, decision, installed)
+            .await
+    }
+
+    /// Follow the key changes of the server that members appointed to a partner's `space`, from the
+    /// key they voted for.
+    async fn follow_appointed_keys(
+        &self,
+        space: SpaceId,
+        org: rtk_types::OrgId,
+        appointed: rtk_crypto::VerifyingKey,
+    ) -> Result<()> {
+        let news = self.ask_about(rtk_broker::succession::KEYS, space).await?;
+        if news.is_empty() {
+            return Ok(());
+        }
+        self.endpoint
+            .follow_partner_keys(org, Some(appointed), news)
+            .await
+    }
+
+    /// Ask the server that orders `space` one of the questions that name only a space.
+    async fn ask_about(&self, op: &str, space: SpaceId) -> Result<Vec<u8>> {
+        let frame = Frame {
+            cap: signature_binding()?,
+            op: op.into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&space)?,
+        };
+        let reply = self.domain(frame).await?;
+        if reply.op != op {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(reply.body)
+    }
+
     async fn follow(&self, partner: crate::sequencer::Partner) -> Result<()> {
         let began = tokio::time::Instant::now();
         // The two answers every space there waits for come first, however many there are.
-        tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
+        let heard = tokio::time::timeout(PARTNER_LIMIT, self.listen_to(partner))
             .await
-            .unwrap_or(Err(Outcome::TimedOut.into()))?;
+            .unwrap_or(Err(Outcome::TimedOut.into()));
+        if let Err(error) = heard {
+            let appointed = self
+                .endpoint
+                .run(move |ctx| crate::sequencer::appointed_to(ctx.tx, &partner))
+                .await?;
+            // One that signs with another key than the members voted for has to show the change. The
+            // next round then asks the same questions again.
+            if error.outcome() == Outcome::SignatureInvalid
+                && let Some(space) = appointed
+            {
+                self.follow_appointed_keys(space, partner.org, partner.key)
+                    .await?;
+            }
+            return Err(error);
+        }
         rtk_env::failpoints::rendezvous("partner.feeds_read").await;
         let mut failure = None;
         let round = self
@@ -684,7 +802,27 @@ impl BrokerClient {
         for space in round {
             let done = async {
                 self.synchronize_burns_in(vec![space]).await?;
-                self.endpoint.return_to_partner(self, space).await
+                // Only its deletions go on where the space was opened anew.
+                if self
+                    .endpoint
+                    .run(move |ctx| crate::succession::retired(ctx.tx, space))
+                    .await?
+                {
+                    return Ok(());
+                }
+                self.endpoint.return_to_partner(self, space).await?;
+                // Asked again each time, because a file can go missing later too.
+                if self
+                    .endpoint
+                    .run(move |ctx| Ok(crate::succession::current(ctx.tx, space)?.is_some()))
+                    .await?
+                {
+                    let lost = self.ask_about(rtk_broker::succession::FILES, space).await?;
+                    self.endpoint
+                        .note_lost_files(space, rtk_codec::from_slice(&lost)?)
+                        .await?;
+                }
+                Ok(())
             };
             let done = tokio::time::timeout(PARTNER_SPACE_LIMIT, done).await;
             if let Err(error) = done.unwrap_or(Err(Outcome::TimedOut.into())) {
@@ -733,13 +871,10 @@ impl BrokerClient {
     async fn compare_with(&self, partner: crate::sequencer::Partner) -> Result<()> {
         let challenge = self.endpoint.partner_challenge(partner).await?;
         let nonce = challenge.nonce;
-        let capability = caps::SIGNATURE_BINDING
-            .parse()
-            .map_err(|_| SdkError::Invalid("capability"))?;
-        let frame = self
-            .domain_request(capability, "endpoint.startup".into(), challenge)
+        let evidence = self
+            .domain_request(signature_binding()?, "endpoint.startup".into(), challenge)
             .await?;
-        let evidence = rtk_codec::from_slice(&frame.body)?;
+        let evidence = rtk_codec::from_slice(&evidence.body)?;
         self.endpoint
             .compare_with_partner(partner, nonce, evidence)
             .await
@@ -1648,6 +1783,12 @@ async fn recv_within<T: FrameTransport>(transport: &mut T, deadline: Duration) -
     Ok(frame)
 }
 
+fn signature_binding() -> Result<rtk_types::CapabilityId> {
+    caps::SIGNATURE_BINDING
+        .parse()
+        .map_err(|_| SdkError::Invalid("capability"))
+}
+
 /// A device-signed request to a domain of the broker. The session numbers it.
 pub(crate) fn domain_frame<T>(
     ctx: &mut crate::endpoint::Ctx<'_>,
@@ -1789,18 +1930,16 @@ async fn handshake<T: FrameTransport>(
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let key_changes = challenge.statement.key_changes.clone();
-    // The home server replaced the key this endpoint pins. Only the signed changes it shows lead
+    // The server replaced the key this endpoint knows it by. Only the signed changes it shows lead
     // to the new one; without them the check below refuses it as before.
-    let broker_key = if broker_key == endpoint.inner.trust.broker
-        && !challenge.statement.key_changes.is_empty()
-        && challenge.verify(&broker_key).is_err()
-    {
-        endpoint
-            .follow_server_keys(&challenge.statement.key_changes)
-            .await?
-    } else {
-        broker_key
-    };
+    let broker_key =
+        if !challenge.statement.key_changes.is_empty() && challenge.verify(&broker_key).is_err() {
+            endpoint
+                .follow_server_keys(broker_key, &challenge.statement.key_changes)
+                .await?
+        } else {
+            broker_key
+        };
     let (statement, transcript) = endpoint
         .pool
         .submit(move || -> Result<_> {
@@ -2306,7 +2445,12 @@ async fn run_session<T: FrameTransport>(
             .await?;
         }
         if let Some(proposal) = pending {
-            if proposal.successor != broker_key {
+            // It may have replaced the key that this device voted for.
+            let successor = proposal.successor;
+            let present = endpoint
+                .run(move |ctx| crate::server_keys::newest(ctx.tx, successor))
+                .await?;
+            if present != broker_key {
                 return Err(Outcome::Fenced.into());
             }
             let query = Frame {
@@ -2738,9 +2882,7 @@ async fn resume<T: FrameTransport>(
                     through = record.cursor
                 );
                 // The successor cannot produce a historical signature anew.
-                if route.space.is_some()
-                    && let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last()
-                {
+                if let Some(last) = crate::succession::moves(ctx.tx, record.space)?.last() {
                     after = after.max(last.installed.statement.0.anchor.seq);
                 }
                 let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();

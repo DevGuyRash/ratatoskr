@@ -86,9 +86,12 @@ pub(crate) fn facts(
             .rules(member.certificate.principal)
             .is_some_and(|rules| !rules.revoked && !rules.contained_secret_uses.is_empty());
         facts.s2_recipient_unsupported |= member.custodian_class == rtk_types::CustodianClass::Sc3;
-        if let Some(posture) =
-            crate::posture::current(ctx.tx, &ctx.inner.trust, member.certificate.device, ctx.now)?
-        {
+        if let Some(posture) = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (member.certificate.principal, member.certificate.device),
+            ctx.now,
+        )? {
             facts.controller_unseparated |=
                 posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3;
         }

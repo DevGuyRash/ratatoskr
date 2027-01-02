@@ -377,6 +377,8 @@ where
                         })
                         .map(|prior| (prior.through, prior.key)),
                 );
+                // Also where that server replaced its key. The entry below decides, not the key.
+                let sequencer = shared.journals.former.signer(sequencer, &q.annotation);
                 if sequencer != current {
                     let row = shared
                         .journals

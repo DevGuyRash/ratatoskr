@@ -1589,7 +1589,12 @@ pub(crate) fn ended_for(
     space: SpaceId,
     member: &DeviceCertificate,
 ) -> Result<bool> {
-    let let_in = crate::let_in::of(ctx.tx, space, member.device, ctx.now)?;
+    let let_in = crate::let_in::of(
+        ctx.tx,
+        space,
+        crate::chain::slot_of(ctx.tx, space, member)?,
+        ctx.now,
+    )?;
     let Some((registration, mut over)) =
         let_in.and_then(|let_in| Some((let_in.attachment?, let_in.over)))
     else {
@@ -1772,7 +1777,11 @@ fn judge_in_space(
     let mut asked = None;
     for carried in &standing.approvals {
         // An approver that is not in the group any more does not count, nor one that is no human.
-        let Ok(signer) = Author::of(roster, carried.device) else {
+        let Ok(signer) = Author::of(
+            roster,
+            carried.approval.statement.approver_principal,
+            carried.device,
+        ) else {
             continue;
         };
         let Some(devices) =
@@ -2099,7 +2108,7 @@ fn carry(
                 Some(evidence) => crate::posture::signed(
                     ctx.tx,
                     &ctx.inner.trust,
-                    evidence.confirmation.statement.device,
+                    (approval.principal, evidence.confirmation.statement.device),
                     ctx.now,
                 )?,
                 None => None,

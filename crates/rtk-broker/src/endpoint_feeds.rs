@@ -338,10 +338,12 @@ where
             });
         Some(Signed::sign(
             crate::succession::fresh::HomeCheck {
+                lost: None,
                 directory,
                 agreement: query.nonce,
                 device: caller.device,
                 at,
+                key_changes: crate::KeyNews::of(shared)?,
             },
             shared.keys.signing(),
         )?)

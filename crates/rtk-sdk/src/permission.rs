@@ -206,7 +206,7 @@ pub(crate) fn take(
     });
     let inside = space::roster(ctx, space)?
         .iter()
-        .any(|member| member.device == candidate.device);
+        .any(|member| (member.principal, member.device) == (candidate.principal, candidate.device));
     if !answers || inside {
         return Err(Outcome::NotAdmitted.into());
     }
@@ -510,7 +510,11 @@ pub(crate) fn follow_roster(
 ) -> Result<()> {
     let gone: BTreeSet<_> = removes
         .iter()
-        .filter(|removed| roster.iter().all(|member| member.device != removed.device))
+        .filter(|removed| {
+            roster.iter().all(|member| {
+                (member.principal, member.device) != (removed.principal, removed.device)
+            })
+        })
         .map(|removed| removed.principal)
         .collect();
     for person in gone {
@@ -520,7 +524,10 @@ pub(crate) fn follow_roster(
             .iter()
             .filter(|removed| removed.principal == person)
             .all(|removed| leaving.remove(&removed.device));
-        let remaining = left && roster.iter().any(|member| leaving.contains(&member.device));
+        let remaining = left
+            && roster
+                .iter()
+                .any(|member| member.principal == person && leaving.contains(&member.device));
         let held = ctx
             .tx
             .scan::<Permission>(PERMISSION, &of_person(space, person))?;

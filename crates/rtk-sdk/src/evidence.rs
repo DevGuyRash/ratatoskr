@@ -445,7 +445,7 @@ pub(crate) fn historical_signer<T: rtk_proto::Statement>(
     device: rtk_types::DeviceId,
     signed: &Signed<T>,
 ) -> Result<rtk_crypto::VerifyingKey> {
-    let principal = crate::facts::principal_of(ctx.tx, device)?
+    let principal = crate::facts::signed_by(ctx.tx, device, signed)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let facts =
         crate::facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;

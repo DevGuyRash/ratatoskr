@@ -254,9 +254,10 @@ fn elsewhere(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option
 /// Tell the other devices that may decide requests into `space` what this one decided.
 fn announce(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId, approved: bool) -> Result<()> {
     let record = space::load(ctx.tx, space)?;
+    let own = (ctx.principal()?, ctx.inner.device);
     let others: BTreeSet<_> = space::roster(ctx, space)?
         .into_iter()
-        .filter(|member| member.device != ctx.inner.device)
+        .filter(|member| (member.principal, member.device) != own)
         .map(|member| member.principal)
         .filter(|principal| may_decide(ctx, &record, *principal))
         .collect();
@@ -351,16 +352,20 @@ pub(crate) fn running(ctx: &Ctx<'_>, request: RequestId) -> Result<bool> {
     let flow = ctx.tx.get::<Flow>(FLOW, request.as_bytes())?;
     Ok(flow.is_some_and(|flow| flow.progress.status == JoinStatus::Pending))
 }
-/// `device` came into `space`, by whatever way and whoever let it in: what it still asks for
+/// `member` came into `space`, by whatever way and whoever let it in: what it still asks for
 /// there needs no decision any more.
-pub(crate) fn came_in(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<()> {
-    crate::join::forget_unread_of(ctx, space, device)?;
+pub(crate) fn came_in(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    member: &rtk_proto::DeviceCertificate,
+) -> Result<()> {
+    crate::join::forget_unread_of(ctx, space, member)?;
     let asked = ctx.tx.scan::<crate::join::PendingJoinRequest>(
         crate::store::kind::JOIN_REQUEST,
         space.as_bytes(),
     )?;
     for (_, asked) in asked {
-        if asked.device == device
+        if (asked.requester, asked.device) == (member.principal, member.device)
             && matches!(
                 decision(ctx, space, asked.request)?,
                 Decision::None | Decision::Elsewhere(..)

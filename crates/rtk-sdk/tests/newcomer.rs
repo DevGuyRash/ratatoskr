@@ -12352,6 +12352,94 @@ async fn a_controller_reopens_one_thread_for_existing_and_later_members() {
     t.close(vec![c]).await;
 }
 
+/// Who joins after a move between servers was not there when somebody brought an unknown
+/// restriction. A member tells of it, and the newcomer's decision counts for everybody (§18.4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn somebody_who_joined_after_a_move_decides_on_what_waits() {
+    let mut team = team(7710).await;
+    let (space, bob) = (team.space, team.bob.principal);
+    let alice = &team.alice.endpoint;
+    alice
+        .hold_late_removal(space, bob, team.alice.principal)
+        .await
+        .unwrap();
+    assert!(
+        alice.tell_late().await.unwrap().is_empty(),
+        "nobody is new yet"
+    );
+
+    let carol = Member::enroll(&team.pki, 7712, PrincipalKind::Human).await;
+    introduce(&team.alice, &carol).await;
+    introduce(&team.bob, &carol).await;
+    team.admit(&carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), team.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    let waits = async || carol.endpoint.waiting_changes(space).await.unwrap();
+    assert!(waits().await.is_empty());
+    assert_eq!(team.alice.endpoint.tell_late().await.unwrap(), [space]);
+    team.a.flush();
+    eventually(&carol.endpoint, || async { !waits().await.is_empty() }).await;
+    let list = waits().await.remove(0);
+    assert_eq!(list.changes, [format!("{bob} was removed")]);
+    assert_eq!(
+        (list.by, list.told),
+        (team.alice.principal, Some(team.alice.principal))
+    );
+    assert!(!list.proven && !list.may_decide);
+    let position = list.message.seq;
+    let refused = carol.endpoint.decide_late(space, position, true).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::PolicyDenied);
+    // Everybody new has heard it now.
+    team.caught_up(&[&team.alice, &carol]).await;
+    assert!(team.alice.endpoint.tell_late().await.unwrap().is_empty());
+
+    let rights = ["space:admin"];
+    let deputy = write("deputy", 0, &rights, &[carol.principal]);
+    team.role(RoleMutation::Create, deputy, &[&team.alice, &carol])
+        .await;
+    assert!(waits().await[0].may_decide);
+    let id = carol
+        .endpoint
+        .decide_late(space, position, true)
+        .await
+        .unwrap();
+    c.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&carol.endpoint, || async {
+        carol.endpoint.late_due().await.unwrap() == [space]
+    })
+    .await;
+    // The one who was there at the move follows the decision, and leaves it to Carol first.
+    team.caught_up(&[&team.alice]).await;
+    assert!(
+        team.alice
+            .endpoint
+            .waiting_changes(space)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(team.alice.endpoint.late_due().await.unwrap().is_empty());
+    let step = carol.endpoint.take_late(space).await.unwrap().queued;
+    let Some((_, rtk_sdk::LateStep::Commit(commit))) = step else {
+        panic!("the removal is a commit");
+    };
+    carol
+        .endpoint
+        .commit_native_change(&c, commit)
+        .await
+        .unwrap();
+    for member in [&team.alice, &carol] {
+        eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            !info.members.contains(&bob)
+        })
+        .await;
+    }
+    let left = carol.endpoint.take_late(space).await.unwrap();
+    assert!(left.queued.is_none() && left.refused.is_empty());
+    team.away().await;
+}
+
 /// §13.1. Availability from previous participants can outnumber the
 /// present roster. Inspect the signed controls delivered to the newcomer,
 /// before the public directory filters out people who have left.

@@ -119,8 +119,13 @@ fn verify(
         )
     })?;
     if let Some((op, args)) = starts {
-        let member = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
-            .map(|posture| posture.declaration);
+        let member = crate::posture::current(
+            ctx.tx,
+            &ctx.inner.trust,
+            (sender.principal, sender.device),
+            ctx.now,
+        )?
+        .map(|posture| posture.declaration);
         let started = OperationRequest {
             space: Some(space),
             thread: Some(held.header.statement.thread),

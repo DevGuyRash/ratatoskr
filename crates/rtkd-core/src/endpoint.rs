@@ -1858,6 +1858,35 @@ impl EndpointRuntime {
                 "The organizer needs current home authority. Ask the operator to restore the original home service and supply succession-home.rce, then repeat this step with the same agreements.",
             )
         };
+        let refused = |e: rtk_sdk::SdkError| match e {
+            rtk_sdk::SdkError::RecoveryStep { outcome, reason } => Error::refused(outcome, reason),
+            e if matches!(
+                e.outcome(),
+                Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid
+            ) =>
+            {
+                Error::refused(
+                    e.outcome(),
+                    "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals.",
+                )
+            }
+            _ => missing(),
+        };
+        if self
+            .endpoint
+            .opens_beside_home(destination)
+            .await
+            .map_err(domain)?
+        {
+            // Only the partner's server was lost.
+            let directory = self.kt_source().await.ok_or_else(missing)?;
+            return self
+                .sequencer()
+                .await?
+                .check_opening_home(destination, &directory, candidate)
+                .await
+                .map_err(refused);
+        }
         let original = load_remote_provision(&self.route_dir)?.ok_or_else(missing)?;
         let bytes =
             std::fs::read(self.route_dir.join("succession-home.rce")).map_err(|_| missing())?;
@@ -1887,12 +1916,7 @@ impl EndpointRuntime {
         }
         .await;
         let _ = client.stop().await;
-        check.map_err(|e| match e {
-            rtk_sdk::SdkError::RecoveryStep { outcome, reason } => Error::refused(outcome, reason),
-            e if matches!(e.outcome(), Outcome::PolicyDenied | Outcome::NotAdmitted | Outcome::SignatureInvalid) => Error::refused(e.outcome(),
-                "Home could not confirm the organizer's authority. Ask the operator to verify the original directory, device and revocation journals."),
-            _ => missing(),
-        })
+        check.map_err(refused)
     }
 
     async fn successor_route(&self, space: rtk_types::SpaceId) -> Result<RemoteRoute> {
@@ -1921,12 +1945,9 @@ impl EndpointRuntime {
         &self,
         space: rtk_types::SpaceId,
     ) -> Result<Arc<rtk_sdk::BrokerClient>> {
-        let dest = self
-            .endpoint
-            .retired_destination(space)
-            .await
-            .map_err(domain)?;
-        self.sequencer_for(dest.unwrap_or(space)).await
+        // The group that took over may have moved on in the same way since.
+        let holder = self.endpoint.archive_holder(space).await.map_err(domain)?;
+        self.sequencer_for(holder.unwrap_or(space)).await
     }
 
     /// The transport for this conversation. A scoped session cannot answer

@@ -52,7 +52,9 @@ pub(super) async fn check_secret_destinations(
         let runtime = context.endpoint()?;
         let inventory = runtime.endpoint().space_inventories(space).await.map_err(domain)?;
         let declared = inventory.declarations.iter()
-            .filter(|(_, d)| d.statement.device == runtime.device())
+            .filter(|(_, d)| {
+                (d.statement.member, d.statement.device) == (runtime.principal(), runtime.device())
+            })
             .flat_map(|(_, d)| &d.statement.destinations)
             .filter(|d| d.kind == DestinationKind::SecretUseDestination)
             .map(|d| d.name.as_str())
@@ -393,7 +395,7 @@ pub(super) async fn dispatch(
                 ));
             }
             let outbox = endpoint
-                .reattest_admission(input.space, input.device)
+                .reattest_admission(input.space, input.device, input.principal)
                 .await
                 .map_err(domain)?;
             let seq = runtime

@@ -343,9 +343,10 @@ impl Reportability {
             return Err(crate::error::prohibited(&crate::error::PC_05));
         }
         let signed = disclosure.ok_or(Error::Refused(Outcome::JournalUnavailable))?;
-        let actor = devices
-            .get(&signed.statement.actor)
-            .ok_or(Error::Unverifiable("disclosure actor missing"))?;
+        let actor = crate::integrity::holder(devices, signed.statement.actor, |key| {
+            signed.verify(key).is_ok()
+        })
+        .ok_or(Error::Unverifiable("disclosure actor missing"))?;
         let intent = signed.verify(&actor.key)?;
         if actor.principal != self.principal {
             return Err(Error::Refused(Outcome::PolicyDenied));

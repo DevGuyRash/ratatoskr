@@ -295,7 +295,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .unwrap()
         .try_into()
         .unwrap();
-    let (witnessing, _witnesses) = journals::witnesses(&env, &seed, &heads).await;
+    let (witnessing, _witnesses) =
+        journals::witnesses(&env, "small.example/journals", &seed, &heads).await;
     std::fs::write(
         independent.path().join("witnessing.json"),
         serde_json::to_vec(&witnessing).unwrap(),

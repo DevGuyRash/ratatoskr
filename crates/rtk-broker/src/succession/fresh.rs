@@ -25,11 +25,39 @@ pub struct Admission {
 pub struct Signers {
     pub current: VerifyingKey,
     pub previous: Vec<(Seq, VerifyingKey)>,
+    /// What this participant knows of the keys that these servers replaced. It says who may have
+    /// signed a position and is not part of what the participants agree on.
+    #[serde(skip)]
+    pub replaced: crate::cut::Replaced,
 }
 
 impl Signers {
     fn key(&self, seq: Seq) -> VerifyingKey {
         rtk_retention::integrity::annotation_key(seq, self.current, self.previous.iter().copied())
+    }
+
+    fn verify<'a>(
+        &self,
+        annotation: &'a SignedAnnotation,
+    ) -> BrokerResult<&'a rtk_proto::DeliveryAnnotation> {
+        self.replaced
+            .verify(&self.key(annotation.statement.seq), annotation)
+    }
+
+    /// Whether the first of these servers is the one that `key` once named.
+    fn began_with(&self, key: VerifyingKey) -> bool {
+        let first = self
+            .previous
+            .first()
+            .map_or(self.current, |(_, first)| *first);
+        self.replaced
+            .changes
+            .iter()
+            .fold(key, |key, change| match change.previous == key {
+                true => change.broker,
+                false => key,
+            })
+            == first
     }
 }
 
@@ -53,6 +81,38 @@ impl Statement for History {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.history/1", KeyClass::Device)
     }
+}
+
+/// What one member's device knows of rule changes, after a loss. Only members read `changes`. The
+/// operator gets none of it, because the names of roles and the rules stay sealed (§11.3). The
+/// agreed rules commit to all of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaterChanges {
+    pub device: DeviceId,
+    pub inspection: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub changes: Vec<u8>,
+    /// The sequenced messages that made some of them, opened, as in a report to a moderator. Only
+    /// somebody who comes after the agreement brings them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proofs: Vec<serde_bytes::ByteBuf>,
+}
+
+impl Statement for LaterChanges {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.later/1", KeyClass::Device)
+    }
+}
+
+/// One change after the agreed position, as the members are shown it before they agree.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaterChange {
+    pub position: Seq,
+    /// It takes something away, so it stays in force. Any other one has to be made again.
+    pub applied: bool,
+    pub text: String,
+    /// Whose devices know of it.
+    pub known_to: BTreeSet<PrincipalId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,10 +146,25 @@ pub struct Plan {
     pub checkpoint: [u8; 32],
     pub end: Seq,
     pub fork: Option<Seq>,
+    /// The former server left no stores. Whether its own record of removals could still be read, so
+    /// that everybody agrees to what is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost: Option<bool>,
+    /// What changed after the agreed position, for a space that goes on without its stores. Only
+    /// members know it, and [`Plan::rules`] commits to it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<LaterChange>,
+    /// Who was in the space and did not say which later changes they know of. Nobody waits for
+    /// them. Members only, like `later`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unheard: BTreeSet<PrincipalId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ballot {
+    /// What the members' devices know of later changes. Never handed to the operator.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub later: Vec<Signed<LaterChanges>>,
     pub organizer: PrincipalId,
     pub members: BTreeSet<PrincipalId>,
     pub report: Signed<History>,
@@ -120,11 +195,7 @@ impl Proposal {
             return Err(denied());
         }
         if BrokerId::from_key(&signers.current) != self.previous
-            || signers
-                .previous
-                .first()
-                .map_or(signers.current, |(_, key)| *key)
-                != rule.origin
+            || !signers.began_with(rule.origin)
             || signers
                 .previous
                 .iter()
@@ -205,7 +276,7 @@ impl Proposal {
                 return Err(fenced());
             }
             for annotation in &history.records {
-                let at = annotation.verify(&signers.key(annotation.statement.seq))?;
+                let at = signers.verify(annotation)?;
                 if at.space != self.space
                     || at.seq != expected
                     || at.seq.0 == 0
@@ -235,8 +306,8 @@ impl Proposal {
             through = through.min(last);
             end = end.max(last);
             if let Some((first, second)) = &history.conflict {
-                let a = first.verify(&signers.key(first.statement.seq))?;
-                let b = second.verify(&signers.key(second.statement.seq))?;
+                let a = signers.verify(first)?;
+                let b = signers.verify(second)?;
                 if a.space != self.space
                     || b.space != self.space
                     || a.seq.0 == 0
@@ -287,7 +358,11 @@ impl Proposal {
         if through < start || different.is_some_and(|seq| seq <= through) {
             return Err(fenced());
         }
-        if fork.is_none() && through == end && through == inspected.anchor.seq {
+        if self.rebuilt.is_none()
+            && fork.is_none()
+            && through == end
+            && through == inspected.anchor.seq
+        {
             // Nothing was lost. Use the ordinary same-space appointment.
             return Err(crate::BrokerError::refused(Outcome::CasConflict));
         }
@@ -423,6 +498,9 @@ impl Comparison {
             checkpoint,
             end: self.end,
             fork: self.fork,
+            lost: None,
+            later: Vec::new(),
+            unheard: BTreeSet::new(),
         })
     }
 }
@@ -445,9 +523,11 @@ impl Certificate {
         let offer = self
             .offer
             .verify(&self.offer.statement.proposal.successor)?;
-        offer
+        let mut plan = offer
             .proposal
-            .verify_fresh(policy, devices, signers, &self.ballots)
+            .verify_fresh(policy, devices, signers, &self.ballots)?;
+        plan.lost = offer.losses();
+        Ok(plan)
     }
 }
 
@@ -475,6 +555,13 @@ pub struct Work {
     /// A request split across pages occupies consecutive pages on its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<(u64, u64)>,
+    /// The lost server left no journal. An attempt missing here was not ruled out by anybody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unrecorded: bool,
+    /// The check of the organizer's device by the operator who takes over, for an organizer whose
+    /// home was the lost server too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<Signed<HomeCheck>>,
     pub appointment: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub attempts: Vec<OriginalAttempt>,
@@ -521,6 +608,8 @@ impl Work {
             .map(|(i, (attempts, part))| Work {
                 page: Some((i as u64 + 1, count)),
                 part,
+                unrecorded: self.unrecorded,
+                home: self.home.clone(),
                 head: self.head,
                 appointment: self.appointment,
                 attempts,
@@ -572,7 +661,7 @@ impl WorkProgress {
         if part != total {
             return Ok(false);
         }
-        if !required.iter().all(|id| self.seen.contains(id)) {
+        if !work.unrecorded && !required.iter().all(|id| self.seen.contains(id)) {
             return Err(fenced());
         }
         Ok(true)
@@ -699,6 +788,8 @@ pub(crate) async fn original_work(
         return Err(fenced());
     }
     Ok(Work {
+        unrecorded: false,
+        home: None,
         page: None,
         part: None,
         appointment: plan.statement.anchor.hash,
@@ -717,6 +808,10 @@ pub struct RecoveryAgreement {
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub expires: Timestamp,
+    /// After a loss of the stores: the deletions that this device can prove, each signed by the lost
+    /// server, for members whom it had not told yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletions: Vec<Signed<rtk_proto::Tombstone>>,
 }
 impl Statement for RecoveryAgreement {
     fn statement_class(&self) -> StatementClass {
@@ -732,7 +827,11 @@ pub struct Assembly {
 
 impl Plan {
     pub fn agreement_id(&self) -> BrokerResult<[u8; 32]> {
-        Ok(tagged_digest("ratatoskr.succession.participants/1", self)?)
+        // The operator checks agreements without ever seeing the changes, to which `rules` commits.
+        let mut plan = self.clone();
+        plan.later.clear();
+        plan.unheard.clear();
+        Ok(tagged_digest("ratatoskr.succession.participants/1", &plan)?)
     }
 
     pub fn verify_agreements(
@@ -747,19 +846,53 @@ impl Plan {
         let expected = self.agreement_id()?;
         let mut seen = BTreeSet::new();
         for signed in agreements {
-            let (principal, key) = devices.get(&signed.statement.device).ok_or_else(denied)?;
-            let claim = signed.verify(key)?;
+            let claim = &signed.statement;
+            let key = super::bound(devices, claim.principal, claim.device).ok_or_else(denied)?;
+            signed.verify(key)?;
             if claim.plan != expected
-                || claim.principal != *principal
-                || !self.members.contains(principal)
+                || !self.members.contains(&claim.principal)
                 || claim.expires <= now
-                || !seen.insert(*principal)
+                || !seen.insert(claim.principal)
             {
                 return Err(denied());
             }
         }
         Ok(())
     }
+
+    /// The agreed devices as the new group starts with them. Its organizer comes first and has the
+    /// plain device number. Nobody knows yet who comes first of two others that share one.
+    pub(crate) fn participants(
+        &self,
+        devices: &Devices,
+        agreements: &[Signed<RecoveryAgreement>],
+    ) -> BrokerResult<Devices> {
+        let people: Vec<_> = agreements
+            .iter()
+            .map(|signed| (signed.statement.principal, signed.statement.device))
+            .collect();
+        starting(devices, self.organizer, &people).ok_or_else(denied)
+    }
+}
+
+fn starting(
+    devices: &Devices,
+    organizer: PrincipalId,
+    people: &[(PrincipalId, DeviceId)],
+) -> Option<Devices> {
+    people
+        .iter()
+        .map(|&(person, device)| {
+            let key = super::bound(devices, person, device)?;
+            let shared = people.iter().any(|&(p, d)| d == device && p != person);
+            let place = if shared && person != organizer {
+                crate::wire::qualified_device(person, device)
+            } else {
+                device
+            };
+            Some((place, (person, *key)))
+        })
+        .collect()
 }
 
 /// A checked roster held by the proposed operator. It confers no lease.
@@ -896,5 +1029,45 @@ pub struct Settlement {
 impl Statement for Settlement {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.settlement/1", KeyClass::Device)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_second_holder_of_a_device_number_can_open_the_new_group() {
+        let number = DeviceId::from_bytes([7; 16]);
+        let key = |seed| {
+            let mut rng = rtk_crypto::SeededRng::from_seed([seed; 32]);
+            rtk_crypto::SigningKey::generate(&mut rng, KeyClass::Device).verifying_key()
+        };
+        let [first, second, third] = [1, 2, 3].map(|n| PrincipalId::from_bytes([n; 16]));
+        let old = |person| crate::wire::qualified_device(person, number);
+        // In the old group the first person had the plain number.
+        let held = Devices::from([
+            (number, (first, key(1))),
+            (old(second), (second, key(2))),
+            (old(third), (third, key(3))),
+        ]);
+        let people = [first, second, third].map(|person| (person, number));
+        let new = starting(&held, second, &people).unwrap();
+        // In the new one the organizer has it, and nobody is found under anybody else's key.
+        assert_eq!(new.get(&number), Some(&(second, key(2))));
+        assert_eq!(new.len(), 3);
+        for (person, seed) in [(first, 1), (second, 2), (third, 3)] {
+            assert_eq!(
+                crate::succession::bound(&new, person, number),
+                Some(&key(seed))
+            );
+        }
+        let stranger = PrincipalId::from_bytes([4; 16]);
+        assert!(starting(&held, second, &[(stranger, number)]).is_none());
+        // Without a shared number nothing is stored differently than before.
+        let other = DeviceId::from_bytes([8; 16]);
+        let plain = Devices::from([(number, (first, key(1))), (other, (second, key(2)))]);
+        let same = starting(&plain, first, &[(first, number), (second, other)]);
+        assert_eq!(same, Some(plain));
     }
 }

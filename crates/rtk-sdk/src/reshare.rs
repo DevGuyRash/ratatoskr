@@ -300,8 +300,8 @@ pub(crate) fn unknown_author(
         return Ok(None);
     };
     let device = original.header.statement.sender_device;
-    if crate::facts::principal_of(ctx.tx, device)?.is_some()
-        || crate::facts::load(ctx.tx, original.author)?.is_none()
+    if crate::facts::load(ctx.tx, original.author)?.is_none()
+        || crate::facts::has_device(ctx.tx, original.author, device)?
     {
         return Ok(None);
     }
@@ -379,21 +379,17 @@ fn follows(
     Ok(())
 }
 
-/// Whether this endpoint knows the author's device and the header is that device's. A device it
-/// knows as somebody else's, a signature that fails, or a device it does not know for an author
-/// whose devices it knows, refuses the copy.
+/// Whether this endpoint knows the author's device and the header is that device's. A signature of
+/// somebody else's device, one that fails, or a device it does not know for an author whose devices
+/// it knows, refuses the copy. That it knows the number as somebody else's is no proof: two people's
+/// devices can have one number.
 fn author(tx: &Tx<'_>, original: &Reshared) -> Result<bool> {
     let device = original.header.statement.sender_device;
-    match crate::facts::principal_of(tx, device)? {
-        None if crate::facts::load(tx, original.author)?.is_some() => {
-            Err(Outcome::SignatureInvalid.into())
-        }
-        None => Ok(false),
-        Some(known) if known != original.author => Err(Outcome::SignatureInvalid.into()),
-        Some(_) => match crate::facts::historical_key(tx, device, &original.header)? {
-            Some(_) => Ok(true),
-            None => Err(Outcome::SignatureInvalid.into()),
-        },
+    let signer = crate::facts::signer(tx, device, |key| original.header.verify(key).is_ok())?;
+    match signer {
+        Some(signer) if signer == original.author => Ok(true),
+        None if crate::facts::load(tx, original.author)?.is_none() => Ok(false),
+        _ => Err(Outcome::SignatureInvalid.into()),
     }
 }
 

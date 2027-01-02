@@ -3065,7 +3065,7 @@ fn host_reads(
     let mut operated = members
         .iter()
         .filter_map(|m| match &m.key_custody {
-            rtk_types::KeyCustody::OperatedBy(party) => Some((m.device, party)),
+            rtk_types::KeyCustody::OperatedBy(party) => Some((m.principal, m.device, party)),
             _ => None,
         })
         .peekable();
@@ -3079,13 +3079,14 @@ fn host_reads(
         &dest.policy,
     )?);
     let declared = crate::egress::declarations(ctx, dest.space)?;
-    Ok(operated.any(|(device, party)| {
+    Ok(operated.any(|(principal, device, party)| {
         hosts.contains(party)
             || declared
                 .iter()
-                .find(|d| d.declaration().device == device)
+                .map(rtk_labels::inventory::SequencedDeclaration::declaration)
+                .find(|d| (d.member, d.device) == (principal, device))
                 .is_none_or(|d| {
-                    let destinations = &d.declaration().destinations;
+                    let destinations = &d.destinations;
                     destinations.is_empty()
                         || destinations
                             .iter()
