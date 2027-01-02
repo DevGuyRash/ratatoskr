@@ -12351,3 +12351,67 @@ async fn a_controller_reopens_one_thread_for_existing_and_later_members() {
     assert_eq!(quotes(&t, &later, opened).await, denied);
     t.close(vec![c]).await;
 }
+
+/// §13.1. Availability from previous participants can outnumber the
+/// present roster. Inspect the signed controls delivered to the newcomer,
+/// before the public directory filters out people who have left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn availability_beyond_one_control_reaches_the_newcomer() {
+    use rtk_crypto::KeyStore;
+    const NAME: &str = "rtk-sdk.availability";
+    let t = team(31_000).await;
+    let mut declarations = Vec::new();
+    for seed in 31_010..31_267 {
+        let signer = Member::enroll(&t.pki, seed, PrincipalKind::Human).await;
+        t.alice
+            .endpoint
+            .record_principal(signer.facts.clone())
+            .await
+            .unwrap();
+        let key = signer
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let declaration = rtk_sdk::MemberAvailability {
+            space: t.space,
+            device: signer.device,
+            principal: signer.principal,
+            declared: rtk_sdk::Availability {
+                version: 1,
+                dormant_capable: true,
+                accepts_introductions: Some(true),
+                quiet_hours: None,
+                declared_at: t.pki.now(),
+            },
+        };
+        declarations.push(Signed::sign(declaration, &key).unwrap());
+    }
+    for part in declarations.chunks(128) {
+        let id = t
+            .send_raw(&t.alice, NAME, rtk_codec::to_vec(&part).unwrap())
+            .await;
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+    }
+    let (guest, client) = carol_of(&t, 31_268).await;
+    let start = t.admit(&guest).await;
+    let pages = async || {
+        guest
+            .endpoint
+            .control_records(t.space, NAME.into(), start, 3)
+            .await
+            .unwrap()
+    };
+    eventually(&guest.endpoint, || async { pages().await.len() >= 2 }).await;
+    let mut received = Vec::new();
+    for page in pages().await {
+        let entries: Vec<Signed<rtk_sdk::MemberAvailability>> =
+            rtk_codec::from_slice(&page.body).unwrap();
+        assert!(entries.len() <= 256);
+        received.extend(entries);
+    }
+    declarations.sort_by_key(|d| d.statement.principal);
+    received.sort_by_key(|d| d.statement.principal);
+    assert_eq!(received, declarations);
+    t.close(vec![client]).await;
+}
