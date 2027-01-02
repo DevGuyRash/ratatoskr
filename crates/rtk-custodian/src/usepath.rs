@@ -1587,7 +1587,8 @@ impl Custodian {
                     cell_id,
                     cell.fence,
                     record.lineage,
-                    output_provenance(admitted.class(), admitted.charged()),
+                    // A sealed answer in place of this one costs the cell no more.
+                    output_provenance(admitted.class(), &record, admitted.charged(), &[]),
                     &ledgers,
                     &sources,
                 )?;

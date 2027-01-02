@@ -3745,11 +3745,8 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 if record.resolution != rtk_proto::Resolution::ConfirmedNotDone
                     || record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
                 {
-                    tx.put(
-                        state_key(ENDED, record.effect_id.as_bytes()),
-                        Vec::new(),
-                    )
-                    .await?;
+                    tx.put(state_key(ENDED, record.effect_id.as_bytes()), Vec::new())
+                        .await?;
                 }
                 tx.put(
                     reconciliation_key(record),

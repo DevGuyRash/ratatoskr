@@ -723,13 +723,12 @@ impl Custodian {
                             let mut state = old.state.clone();
                             // One that skips a generation cannot be told from this side: its
                             // creator's endpoint had each addition signed.
-                            let follows = if old.bundle.policy.generation.next()
-                                == Some(policy.generation)
-                            {
-                                policy.budget.follows(&old.bundle.policy.budget)
-                            } else {
-                                Ok(())
-                            };
+                            let follows =
+                                if old.bundle.policy.generation.next() == Some(policy.generation) {
+                                    policy.budget.follows(&old.bundle.policy.budget)
+                                } else {
+                                    Ok(())
+                                };
                             let rotated = match follows {
                                 Ok(()) => state.rotate_policy(&policy, now),
                                 Err(e) => Err(state.refuse_rotation(&policy, e)),

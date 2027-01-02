@@ -871,8 +871,8 @@ impl Standing for SecretTopUpAsk {
     }
 }
 
-pub use rtk_custodian::change::SecretChangeAsk;
 pub(crate) use rtk_custodian::change::CHANGE_OP;
+pub use rtk_custodian::change::SecretChangeAsk;
 
 /// Everything of the tool's own is shown escaped, so none of it can pass for this text.
 fn render_change(ask: &SecretChangeAsk, space: SpaceId) -> String {
@@ -944,7 +944,9 @@ impl SecretApproval {
             return Ok(Self::Asked);
         };
         let by = standing.approvers().into_iter().next();
-        Ok(Self::Approved(by.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?))
+        Ok(Self::Approved(
+            by.ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
+        ))
     }
 }
 

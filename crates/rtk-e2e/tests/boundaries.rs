@@ -1858,8 +1858,8 @@ async fn adapter_mount(backend: common::Backend) {
     let (handle, proposal) = fixture
         .import_value(&value, |metadata| {
             metadata["policy"]["contained_uses"] = serde_json::json!([]);
-            metadata["policy"]["budget"]["uses"] = 4.into();
-            metadata["policy"]["budget"]["slices"][0]["size"] = 4.into();
+            metadata["policy"]["budget"]["uses"] = 8.into();
+            metadata["policy"]["budget"]["slices"][0]["size"] = 8.into();
             metadata["policy"]["bound_uses"] = serde_json::json!([{
                 "adapter": "aws-sigv4",
                 "operation": "request",

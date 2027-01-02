@@ -7,6 +7,7 @@ use rtk_custodian::{
     Custodian,
     protocol::{GateAnswer, GateCall, GrantFacts, UseAnswer, UseCall},
 };
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_proto::{ExtKey, ExternalClass, Signed, UseEffect, UseResult};
 use rtk_secrets::policy::{
     ControllerGrant, ControllerGrantKind, Parameter, ParameterRule, UseClause, UsePolicy,
@@ -266,9 +267,21 @@ async fn aws_resigns_only_modeled_requests_and_keeps_components_out_of_ipc() {
     assert_eq!(rtk_custodian::adapter::aws::change(&request).unwrap(), None);
     // What sends the bucket's data to somebody else counts too, and no other setting does.
     for (method, path, operation) in [
-        ("PUT", "/examplebucket?replication", Some("PutBucketReplication")),
-        ("DELETE", "/examplebucket?replication", Some("DeleteBucketReplication")),
-        ("PUT", "/examplebucket?notification", Some("PutBucketNotificationConfiguration")),
+        (
+            "PUT",
+            "/examplebucket?replication",
+            Some("PutBucketReplication"),
+        ),
+        (
+            "DELETE",
+            "/examplebucket?replication",
+            Some("DeleteBucketReplication"),
+        ),
+        (
+            "PUT",
+            "/examplebucket?notification",
+            Some("PutBucketNotificationConfiguration"),
+        ),
         ("PUT", "/examplebucket?logging", Some("PutBucketLogging")),
         ("PUT", "/examplebucket?versioning", None),
         ("GET", "/examplebucket?replication", None),
