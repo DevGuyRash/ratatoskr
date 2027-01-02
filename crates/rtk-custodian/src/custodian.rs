@@ -17,6 +17,7 @@ use crate::state::State;
 use crate::store::{Store, StoreConfig};
 use rtk_crypto::{ComputePool, KeyStore, Rng};
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_secrets::custody::Custody;
 use rtk_types::{Outcome, Timestamp};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -174,7 +175,12 @@ impl Custodian {
         }
         let custodian = Self::open_with(config, Some(restored), None).await?;
         let held = custodian.restore_held(restored).await?;
-        tracing::info!(held, "custodian restored from a custody backup");
+        note!(
+            Info,
+            Step::Custodian,
+            "custodian restored from a custody backup",
+            held
+        );
         Ok(custodian)
     }
 
@@ -312,7 +318,7 @@ impl Custodian {
                     next_recipient: Default::default(),
                     rng: Mutex::new(rng),
                 });
-                tracing::info!("custodian created");
+                note!(Info, Step::Custodian, "custodian created with new keys");
                 return Ok(Self { inner });
             }
             None => return Err(Error::malformed("custodian store has state but no keys")),
@@ -421,7 +427,11 @@ impl Custodian {
             // activated or minted against it again (§7.11, the fingerprint register), since this
             // build recovers no authoritative history. A later restore of any earlier state is
             // detected again. An ordinary restart changes none of this.
-            tracing::warn!("custodian restored from an earlier state: discarding its slices");
+            note!(
+                Warn,
+                Step::Custodian,
+                "custodian restored from an earlier state: discarding its slices"
+            );
             let now = custodian.now();
             let keys = custodian.inner.keys.clone();
             custodian
@@ -498,7 +508,12 @@ impl Custodian {
             Ok(())
         })
         .await?;
-        tracing::warn!("the endpoint was restored from an earlier state: discarded its slices");
+        note!(
+            Warn,
+            Step::Custodian,
+            "the endpoint was restored from an earlier state: discarded its slices",
+            at
+        );
         Ok(())
     }
 
@@ -865,6 +880,12 @@ impl Custodian {
                 durable.uncertain = true;
             }
             if error.reason == crate::store::HEAD_MOVED && !self.inner.keys.shared_deployment() {
+                note!(
+                    Error,
+                    Step::Custodian,
+                    "the anchored head moved under this custodian: halting",
+                    outcome = Outcome::Fenced
+                );
                 durable.halted = Some(Outcome::Fenced);
                 return Err(Outcome::Fenced.into());
             }
@@ -882,7 +903,13 @@ impl Custodian {
     /// leaves the key store behind the database, which is never mistaken for a restoration.
     pub(crate) fn advance_key_store(&self, counter: u64) {
         if let Err(e) = advance_counter(self.inner.key_store.as_ref(), counter) {
-            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&e), "custodian key store counter not advanced");
+            note!(
+                Error,
+                Step::Custodian,
+                "custodian key store counter not advanced; it stays behind the database",
+                counter,
+                outcome = rtk_types::HasOutcome::outcome(&e)
+            );
         }
     }
 

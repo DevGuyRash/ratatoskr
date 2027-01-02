@@ -10,6 +10,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, KeyUsagePurpose};
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_proto::UseResult;
 use rtk_secrets::policy::{ContainedForm, Destination, UseForm};
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
@@ -188,7 +189,13 @@ impl Session {
             })
             .await;
         if let Err(failure) = recorded {
-            tracing::warn!(outcome = %failure.outcome, "could not record mounted use refusal");
+            note!(
+                Error,
+                Step::Custodian,
+                "a refused mounted use is missing from the ledger",
+                handle = self.handle,
+                outcome = failure.outcome
+            );
         }
         error
     }

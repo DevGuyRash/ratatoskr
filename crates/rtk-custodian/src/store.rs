@@ -4,6 +4,7 @@
 //! on its sequence and fencing token (§7.11 custodian fencing: "delivery/commit proceeds only if
 //! head token equals presented token").
 use crate::error::{Error, Result};
+use rtk_env::log::{Step, note};
 use rtk_secrets::epoch::AnchoredHead;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
@@ -88,7 +89,12 @@ pub(crate) enum Store {
 
 fn store_error(reason: &'static str) -> impl Fn(rusqlite::Error) -> Error {
     move |e| {
-        tracing::warn!(error = %e, "custodian store");
+        note!(
+            Error,
+            Step::Storage,
+            "custodian store operation failed",
+            code = e.sqlite_error().map_or(0, |e| e.extended_code.get())
+        );
         Error::new(Outcome::Failed, reason)
     }
 }

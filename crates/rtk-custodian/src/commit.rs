@@ -12,6 +12,7 @@ use crate::keys::CustodianKeys;
 use crate::state::*;
 use crate::store::{HeadRecord, Write};
 use rtk_crypto::{AeadNonce, Rng};
+use rtk_env::log::{Step, note};
 use rtk_proto::Signed;
 use rtk_secrets::epoch::{AnchorGuard, Authorization, QuorumEvidence, VerifierSet, VerifierState};
 use rtk_secrets::passport::PassportBook;
@@ -829,7 +830,13 @@ impl Durable {
             ..head.anchored.clone()
         };
         let halted = anchor.verify_restore(&stored).err().map(|e| {
-            tracing::error!("custodian records do not match the anchored head; halting");
+            note!(
+                Error,
+                Step::Custodian,
+                "custodian records do not match the anchored head; halting",
+                records = digests.len(),
+                outcome = e.outcome
+            );
             e.outcome
         });
         Ok(Self {
@@ -1109,7 +1116,12 @@ impl Durable {
                 self.uncertain = true;
             }
             if e.outcome == Outcome::Fenced {
-                tracing::warn!("custodian fenced off: another custodian holds the anchored head");
+                note!(
+                    Error,
+                    Step::Custodian,
+                    "custodian fenced off: another custodian holds the anchored head; halting",
+                    outcome = Outcome::Fenced
+                );
                 self.halted = Some(Outcome::Fenced);
             }
             return Err(e);

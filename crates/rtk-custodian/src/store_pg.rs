@@ -4,6 +4,7 @@
 //! fenced off by a takeover writes nothing. Loads read one REPEATABLE READ snapshot.
 use crate::error::{Error, Result};
 use crate::store::{HeadRecord, Loaded, Write};
+use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -42,7 +43,14 @@ const MIGRATION_LOCK: i64 = 0x7274_6b63_7573_7401;
 
 pub(crate) fn pg(reason: &'static str) -> impl Fn(tokio_postgres::Error) -> Error {
     move |e| {
-        tracing::warn!(code = ?e.code().map(|c| c.code()), "custodian store");
+        note!(
+            Error,
+            Step::Storage,
+            "custodian store operation failed",
+            closed = e.is_closed(),
+            refused_by_server = e.code().is_some(),
+            conflict = e.code().is_some_and(|code| code.code().starts_with("40"))
+        );
         Error::failed(reason)
     }
 }

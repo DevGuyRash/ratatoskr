@@ -21,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::state::{CellAttestationRecord, CellKind, CellRecord, OpenRelease};
 use crate::value::SecretValue;
 use rtk_crypto::VerifyingKey;
+use rtk_env::log::{Step, note};
 use rtk_secrets::ledger::Charge;
 use rtk_secrets::machine::AdmittedUse;
 use rtk_secrets::release::{Admission, Channel, ChargeSource};
@@ -164,7 +165,11 @@ impl CellBackend {
         match crate::hypervisor::Hypervisor::detect(init, programs, digest) {
             Ok(hypervisor) => Self::Hypervisor(Arc::new(hypervisor)),
             Err(reason) => {
-                tracing::info!(reason, "T-CELL unavailable; veiled uses are refused");
+                note!(
+                    Info,
+                    Step::CellPrepare,
+                    "T-CELL unavailable; veiled uses are refused"
+                );
                 Self::Unconstructed(reason.to_owned())
             }
         }
@@ -191,21 +196,31 @@ impl CellBackend {
         core: &VeiledCore,
         deadline: Instant,
     ) -> Option<(ReadyCell, CorePermit)> {
+        let before_delivery =
+            |action: fn()| rtk_env::log::Context::cell_preparation().enter(action);
         let start = async {
             let permit = Arc::new(core.exclusive.clone().lock_owned().await);
             if Instant::now() >= deadline {
-                return Err("the core was busy until the startup deadline");
+                before_delivery(|| {
+                    note!(
+                        Warn,
+                        Step::CellPrepare,
+                        "the veiled core was busy until the startup deadline"
+                    )
+                });
+                return None;
             }
-            self.boot(digest, &permit).await.map(|cell| (cell, permit))
+            Some(self.boot(digest, &permit).await.map(|cell| (cell, permit)))
         };
         match tokio::time::timeout_at(deadline, start).await {
-            Ok(Ok(started)) => Some(started),
-            Ok(Err(reason)) => {
-                tracing::warn!(reason, "veiled cell unavailable");
+            Ok(Some(Ok(started))) => Some(started),
+            Ok(None) => None,
+            Ok(Some(Err(_))) => {
+                before_delivery(|| note!(Warn, Step::CellPrepare, "veiled cell unavailable"));
                 None
             }
             Err(_) => {
-                tracing::warn!("veiled cell startup timed out");
+                before_delivery(|| note!(Warn, Step::CellPrepare, "veiled cell startup timed out"));
                 None
             }
         }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::adapter::slack_sockets;
+use rtk_env::log::{Step, note};
 use rtk_net::{HttpRequest, Limits, SendProgress, WebSocket, WebSocketMessage};
 use serde_json::{Value, json};
 
@@ -238,7 +239,7 @@ impl Answers {
     /// before, or its three seconds are over.
     async fn send(self, destination: rtk_net::Destination, body: Vec<u8>) {
         let answer = async {
-            for _ in 0..2 {
+            for attempt in 1..=2_u32 {
                 let mut request = HttpRequest::new(
                     http::Method::POST,
                     destination.clone(),
@@ -258,18 +259,51 @@ impl Answers {
                         if response.status.is_server_error()
                             || response.status == http::StatusCode::TOO_MANY_REQUESTS =>
                     {
+                        note!(
+                            Warn,
+                            Step::Bridge,
+                            "Discord took no answer to an interaction now",
+                            attempt,
+                            status = response.status.as_u16()
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     }
                     Ok(response) => {
-                        tracing::debug!(status = %response.status, "interaction answer refused");
+                        note!(
+                            Refused,
+                            Step::Bridge,
+                            "Discord refused the answer to an interaction",
+                            attempt,
+                            status = response.status.as_u16()
+                        );
                         return;
                     }
-                    Err(_) => {}
+                    Err(error) => {
+                        note!(
+                            Warn,
+                            Step::Bridge,
+                            "the answer to a Discord interaction did not go out",
+                            attempt,
+                            outcome = rtk_types::HasOutcome::outcome(&error)
+                        );
+                    }
                 }
             }
-            tracing::warn!("a Discord interaction was not answered");
+            note!(
+                Error,
+                Step::Bridge,
+                "a Discord interaction was not answered; its sender sees it as failed"
+            );
         };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), answer).await;
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+        if tokio::time::timeout(LIMIT, answer).await.is_err() {
+            note!(
+                Error,
+                Step::Bridge,
+                "a Discord interaction was not answered in time",
+                limit = LIMIT
+            );
+        }
     }
 }
 const NO_EVENT: &[u8] = br#"{"event":null,"acknowledge":null,"cursor":null}"#;
