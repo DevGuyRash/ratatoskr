@@ -506,6 +506,8 @@ The daemon creates, lists, revokes and explains handles (L0), snapshots and past
 
 ## The release and its evidence
 
+- **Evidence for each ceremony client (§20.1, §21.4).** Each client maintainer needs a usability evaluation of that client's wording and confirmation steps, an independent review and the release signers' evidence for the exact build and configuration. A result for the CLI cannot qualify another client. See [separate ceremony frontends](RELEASING.md#separate-ceremony-frontends).
+- **Tier 1 release runs (§21.4).** Release operators must supply the six native runners and signed release channels listed in [the release workflow](../.github/workflows/release.yml). Collect the runtime suite, the two-agent first-use exchange and the class reports on each. Report only the classes supported by that platform and installation.
 - **Dependency ownership and review (§22.2, §22.4).** The [inventory](DEPENDENCIES.md#how-the-facts-were-gathered) gives the resolved graph and source measurements. The release maintainer needs current publishing permissions from the registries and update histories from upstream projects to confirm who can publish and how quickly fixes land. A repository URL or author list alone leaves these unknown.
 - **Passkey verifier (§22.6).** The owner must decide on the [substitution](DEPENDENCIES.md#passkey-auth) after independent review and interoperability runs with real authenticators. Published vectors alone cannot supply that evidence.
 
