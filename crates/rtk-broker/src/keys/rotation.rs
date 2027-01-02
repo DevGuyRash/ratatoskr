@@ -871,6 +871,14 @@ impl Former {
         })
     }
 
+    /// The change that retired `key` at one of these servers.
+    pub(crate) fn change_from(&self, key: &VerifyingKey) -> Option<KeyChange> {
+        let mut steps = self.lines.iter().flatten();
+        steps
+            .find(|step| step.rotation.verified().previous == *key)
+            .map(|step| step.rotation.verified().clone())
+    }
+
     /// The paths of what replaced keys had vouched for at `positions` of `space`.
     pub(crate) fn proofs(
         &self,

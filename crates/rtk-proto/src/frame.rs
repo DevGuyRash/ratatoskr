@@ -174,6 +174,10 @@ pub struct ParentProof {
     pub annotation: SignedAnnotation,
     /// The parent's header.
     pub header: SignedHeader,
+    /// If a key that the sequencer replaced since signed the annotation: the paths that show that
+    /// the key had vouched for this position before it was retired. The brokers define the form.
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub vouched: Vec<u8>,
 }
 
 /// Submit a message (§5): the sender-signed header and the MLS message. The device's monotonic

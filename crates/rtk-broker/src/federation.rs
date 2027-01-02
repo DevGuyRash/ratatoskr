@@ -131,6 +131,8 @@ const IN_FLIGHT: usize = 256;
 /// What else a link runs at once, for the agreement of an own cluster. The asker holds back everything
 /// else at [`IN_FLIGHT`], so nothing takes this room.
 const AGREEMENT: usize = 64;
+/// Devices that one message from a partner can wake.
+const WOKEN: usize = 256;
 /// Questions, of those [`IN_FLIGHT`], other than where a space is that this broker has open at one peer.
 /// They may take as long as [`ANSWER_WAIT`]. The rest is for the question where a space is: without its
 /// answer nobody hears that a space does not exist.
@@ -403,6 +405,12 @@ pub enum PeerMessage {
         device: DeviceAddress,
         /// The device's session at its home broker.
         session: SessionId,
+    },
+    /// The sender sequenced something for these devices, which the receiver homes and which have no
+    /// session there. Content-free, like the ping it leads to (§5, §11.4).
+    Wake {
+        /// The devices.
+        devices: Vec<DeviceAddress>,
     },
     /// An authority event about a principal the sender homes (revocations, priority lane).
     Authority {
@@ -1076,6 +1084,17 @@ impl Federation {
         self.peers.keys().filter_map(|peer| self.peer_key(*peer))
     }
 
+    /// The change that retired `key`, if a pinned peer once signed with it.
+    pub(crate) fn change_from(&self, key: &VerifyingKey) -> Option<crate::keys::KeyChange> {
+        let of_a_peer = self
+            .peers
+            .keys()
+            .any(|peer| self.peer_line(*peer).contains(key));
+        of_a_peer
+            .then(|| self.followed.with(|known| known.change_from(key)))
+            .flatten()
+    }
+
     /// Every key `peer` was known by here, the one in use now last. For what the peer shows or
     /// kept from before its change, on its own authenticated link.
     pub(crate) fn peer_line(&self, peer: BrokerId) -> Vec<VerifyingKey> {
@@ -1253,6 +1272,19 @@ impl Federation {
     fn notify(&self, peer: BrokerId, message: PeerMessage) {
         if let Some(link) = self.link(peer) {
             let _ = link.normal.try_send(message);
+        }
+    }
+
+    /// Tell the server that homes `org` that something waits for `devices`. Best effort: each finds
+    /// it when it connects next (§16).
+    pub(crate) fn wake(&self, org: OrgId, devices: Vec<DeviceAddress>) {
+        for peer in self.homes(org) {
+            self.notify(
+                peer,
+                PeerMessage::Wake {
+                    devices: devices.clone(),
+                },
+            );
         }
     }
 
@@ -3572,6 +3604,22 @@ where
                 }
                 (None, None) => {}
             }
+        }
+        PeerMessage::Wake { devices } => {
+            let now = shared.now();
+            // One principal's devices. Only those that registered here are known here, and a false
+            // wake costs such a device one fetch.
+            let registered = devices
+                .into_iter()
+                .take(WOKEN)
+                .filter(|device| crate::push::ping(shared, *device, now))
+                .count();
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Broker,
+                "a partner's server has something for devices that are registered here",
+                registered
+            );
         }
         PeerMessage::Ended { device, session } => {
             // Cancel lookups before draining relays. Registration checks this token under

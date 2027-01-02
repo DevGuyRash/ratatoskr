@@ -22,6 +22,9 @@ use crate::{Endpoint, Result, SdkError};
 const CHANGES: &str = "server-key-change";
 /// A position that a retired key had vouched for, as its change says.
 const VOUCHED: &str = "server-key-vouched";
+/// What the server showed for a position it was asked about, to hand on to another server. Empty
+/// where no replaced key had vouched for it.
+const PATHS: &str = "server-key-vouched-path";
 /// What the home server last showed of its key changes, for the custodians this endpoint feeds.
 const NEWS: &str = "server-key-news";
 /// A position to ask the server about, because a retired key signed what was shown for it.
@@ -331,6 +334,35 @@ pub(crate) fn of_kept<T: Statement>(
         .unwrap_or(present))
 }
 
+/// What proves to a server that holds no copy of `annotation`'s space that the annotation counts,
+/// if its sequencer replaced the key that signed it. `None` until the sequencer has been asked.
+pub(crate) fn shown_to_others(
+    ctx: &Ctx<'_>,
+    annotation: &SignedAnnotation,
+) -> Result<Option<Vec<u8>>> {
+    let signer = crate::sequencer::key_of(ctx, annotation)?;
+    if newest(ctx.tx, signer)? == signer {
+        return Ok(Some(Vec::new()));
+    }
+    let of = &annotation.statement;
+    if let Some(paths) = ctx
+        .tx
+        .get::<Vec<CutProof>>(PATHS, &seq_key(of.space, of.seq))?
+    {
+        return Ok(Some(rtk_codec::to_vec(&paths)?));
+    }
+    ask(ctx, of.space, of.seq)?;
+    rtk_env::log::note!(
+        Info,
+        rtk_env::log::Step::Session,
+        "asking what a replaced key had vouched for, to show it to another server",
+        space = of.space,
+        seq = of.seq
+    );
+    ctx.inner.changes.send_modify(|n| *n = n.wrapping_add(1));
+    Ok(None)
+}
+
 /// The next session asks about this position ([`crate::BrokerClient::confirm_asked`]).
 pub(crate) fn ask(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     if ctx.tx.scan::<(SpaceId, Seq)>(ASKED, &[])?.len() < rtk_broker::cut::PATHS {
@@ -538,6 +570,15 @@ impl Endpoint {
                 }
                 ctx.tx
                     .put(VOUCHED, &vouched_key(&proof.retired, space, item.seq), item)?;
+                let key = seq_key(space, item.seq);
+                let mut paths = ctx
+                    .tx
+                    .get::<Vec<CutProof>>(PATHS, &key)?
+                    .unwrap_or_default();
+                if !paths.contains(proof) {
+                    paths.push(proof.clone());
+                    ctx.tx.put(PATHS, &key, &paths)?;
+                }
             }
             Ok(())
         })
@@ -586,8 +627,16 @@ impl crate::BrokerClient {
         }
         for (space, positions) in spaces {
             // The server that goes on with the space answers, also for the ones before it.
+            // For the record of a space that goes on as a group that is the group's server.
+            let holder = self
+                .endpoint
+                .run(move |ctx| {
+                    let archive = crate::succession::archive(ctx.tx, space)?;
+                    Ok(archive.map_or(space, |(holder, ..)| holder))
+                })
+                .await?;
             if match only {
-                Some(only) => only != space,
+                Some(only) => only != holder,
                 None => self.endpoint.uses_space_session(space).await?,
             } {
                 continue;
@@ -601,7 +650,12 @@ impl crate::BrokerClient {
             self.endpoint
                 .run_changed(move |ctx| {
                     for seq in &answered {
-                        ctx.tx.delete(ASKED, &seq_key(space, *seq))?;
+                        let key = seq_key(space, *seq);
+                        ctx.tx.delete(ASKED, &key)?;
+                        // Nothing to show is an answer too, and nobody asks again.
+                        if !ctx.tx.exists(PATHS, &key)? {
+                            ctx.tx.put(PATHS, &key, &Vec::<CutProof>::new())?;
+                        }
                     }
                     Ok(())
                 })

@@ -76,6 +76,11 @@ impl Known {
             .find(|step| step.verified().previous == *key)
     }
 
+    /// The change that retired `key`.
+    pub(crate) fn change_from(&self, key: &VerifyingKey) -> Option<crate::keys::KeyChange> {
+        self.server_from(key).map(|step| step.verified().clone())
+    }
+
     /// Every key that the server of `key` was known by, the oldest first.
     pub(crate) fn line(&self, key: VerifyingKey) -> Vec<VerifyingKey> {
         let mut keys = vec![self.newest(key)];

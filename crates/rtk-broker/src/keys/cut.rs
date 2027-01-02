@@ -96,6 +96,22 @@ impl CutProof {
     }
 }
 
+/// Whether one of `proofs` shows that a key which `changes` finds retired signed `annotation` and
+/// had vouched for exactly that before.
+pub(crate) fn vouches(
+    proofs: &[CutProof],
+    annotation: &SignedAnnotation,
+    changes: impl Fn(&VerifyingKey) -> Option<KeyChange>,
+) -> bool {
+    proofs.iter().take(PATHS).any(|proof| {
+        annotation.verify(&proof.retired).is_ok()
+            && changes(&proof.retired).is_some_and(|change| {
+                matches!(proof.verify(&change), Ok(Vouched::Item(item))
+                    if *item == CutItem::of(&annotation.statement))
+            })
+    })
+}
+
 /// Which positions of a space a member wants shown.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CutQuery {
@@ -257,7 +273,7 @@ impl Cut {
     }
 
     /// The paths of `positions` in `space` to the root that each change signs.
-    pub(super) fn prove(
+    pub fn prove(
         cuts: impl IntoIterator<Item = (KeyChange, Self)>,
         space: SpaceId,
         positions: &[Seq],

@@ -5382,32 +5382,35 @@ where
             if *level == WakeLevel::None {
                 continue;
             }
+            let mut away = Vec::new();
             for id in self.roster.devices_of(*principal) {
                 let device = (*principal, id);
-                if self.shared.hub.is_online(device) {
-                    continue;
+                if !crate::push::ping(&self.shared, device, now)
+                    && !self.shared.hub.is_online(device)
+                {
+                    away.push(device);
                 }
-                let Some(platform) = self.shared.push_registrations.platform(device) else {
-                    continue;
-                };
-                if !self.shared.limiter.allow(
-                    "push-ping",
-                    &[(
-                        crate::limits::Subject::Device(device),
-                        self.shared.rates.pings,
-                    )],
-                    now,
-                ) {
-                    continue;
-                }
-                self.shared.push_queue.offer(crate::push::PushPing {
-                    device,
-                    platform,
-                    broker: self.shared.broker_id(),
-                    at: now,
-                });
+            }
+            // A partner's device registers at its home server, which alone can ping it.
+            if !away.is_empty()
+                && let Some(federation) = &self.shared.federation
+                && let Some(org) = self.partner_org(*principal)
+            {
+                federation.wake(org, away);
             }
         }
+    }
+
+    /// The org whose server vouched for `principal` when a device of it was admitted here.
+    fn partner_org(&self, principal: PrincipalId) -> Option<rtk_types::OrgId> {
+        self.roster.members.values().find_map(|entry| {
+            let Some(crate::wire::JournalAdmission::Admitted(receipt)) = &entry.journal_admission
+            else {
+                return None;
+            };
+            let permission = &receipt.statement.validation.statement.permission;
+            (entry.principal == principal).then_some(permission.statement.org)
+        })
     }
 
     /// Validate permission before the admission is completed, by what the principal's home answered if

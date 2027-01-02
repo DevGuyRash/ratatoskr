@@ -32,6 +32,7 @@ use rtk_types::{EffectClass, Generation, OrgId, Outcome, RegistrationId, Seq, Sp
 
 on_both! {
     peered_brokers_carry_a_cross_org_space_both_ways => cross_org_space;
+    a_partners_sleeping_device_is_pinged_by_its_home => partner_ping;
     handles_resolve_through_the_hosting_peers_kt_by_exact_match => handle_resolution;
     an_ambiguous_handle_route_is_not_an_unknown_name => ambiguous_handle;
     journal_reads_charge_the_home_that_signed_the_admission => journal_share;
@@ -7215,6 +7216,74 @@ async fn relay_routes(env: Env) {
     b.stop().await;
 }
 
+/// A wake in a space that another organization's server orders reaches a phone without a session
+/// (§5, §11.4): its own home, where it registered, sends the ping, which names itself only.
+async fn partner_ping(env: Env) {
+    let push = std::sync::Arc::new(rtk_broker::RecordingPush::new());
+    let ca = PeerCa::new();
+    let b_org = Org::new(false);
+    let a_site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b_site = Site::other(&env, &ca, "b.peers.test", b_org.id, "b.example").await;
+    let options = || Start {
+        limits: rtk_broker::config::Limits {
+            wake_window_ms: 1,
+            ..rtk_broker::config::Limits::default()
+        },
+        ..Pair::options(&env, &b_org)
+    };
+    let a = a_site
+        .start(&env, vec![b_site.as_peer(&ca)], options())
+        .await;
+    let sends = Start {
+        push: Some(push.clone()),
+        ..options()
+    };
+    let b = b_site.start(&env, vec![a_site.as_peer(&ca)], sends).await;
+    wait_peered(&a, b_site.id()).await;
+    wait_peered(&b, a_site.id()).await;
+    let (alice_id, bob_id) = (env.org.identity(), b_org.identity());
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let register = rtk_broker::wire::PushRegister {
+        platform: rtk_broker::wire::PushPlatform::Apns,
+        token: b"device-token".to_vec(),
+    };
+    let _: rtk_broker::wire::Accepted = open_or_refusal(&bob.call(&register).await).unwrap();
+    // The home vouches for the device, so the sequencer knows whose it is.
+    upgrade_journal(&mut bob, &bob_id, space, a.id).await;
+    let wake = |level| Spec::text().wake(level, [bob_id.principal]);
+    let says = async |client: &mut Client, spec: &Spec, body: &[u8]| {
+        let sent = message(&client.id, space, current_epoch(space), spec, body);
+        client.call(&sent).await
+    };
+    let urgent = rtk_types::WakeLevel::Normal;
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &wake(urgent), b"online").await).unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert!(push.pings().is_empty(), "a live session needs no ping");
+
+    bob.close().await;
+    tokio::time::sleep(QUIET).await;
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &Spec::text(), b"quiet").await).unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert!(push.pings().is_empty(), "nothing that wakes nobody");
+    let _: SendAccepted =
+        open_or_refusal(&says(&mut alice, &wake(urgent), b"asleep").await).unwrap();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while push.pings().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let pings = push.pings();
+    assert_eq!(pings.len(), 1);
+    assert_eq!(pings[0].device, (bob_id.principal, bob_id.device));
+    assert_eq!(pings[0].broker, b.id, "the server that the device asks");
+    alice.close().await;
+    a.stop().await;
+    b.stop().await;
+}
+
 /// A child request whose parent another broker sequenced (AUTH-6.4-ANCESTRY): Bob's child, sent
 /// at B in his own space, names Alice's root request sequenced at A; B accepts it with the
 /// parent's annotation signed by A and the parent's header, and refuses it without that proof,
@@ -7243,6 +7312,7 @@ async fn cross_broker_ancestry(env: Env) {
         message(&bob_id, bob_space, 0, &spec, b"child")
     };
     let proof = ParentProof {
+        vouched: Vec::new(),
         annotation: accepted.annotation.clone(),
         header: parent_header.clone(),
     };
@@ -7253,6 +7323,7 @@ async fn cross_broker_ancestry(env: Env) {
         "without the parent's receipt"
     );
     let forged = ParentProof {
+        vouched: Vec::new(),
         annotation: Signed::sign(
             accepted.annotation.statement.clone(),
             &SigningKey::generate(&mut OsRng, KeyClass::Broker),
@@ -7261,6 +7332,7 @@ async fn cross_broker_ancestry(env: Env) {
         header: parent_header.clone(),
     };
     let mismatched = ParentProof {
+        vouched: Vec::new(),
         annotation: other_accepted.annotation.clone(),
         header: parent_header.clone(),
     };

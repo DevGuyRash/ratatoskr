@@ -5454,7 +5454,7 @@ pub fn archive_request(frame: &Frame, source: SpaceId) -> bool {
         (frame.cap.as_str(), frame.op.as_str()),
         (
             caps::SIGNATURE_BINDING,
-            "burn.sync" | crate::read_claim::READ_CLAIM
+            "burn.sync" | crate::read_claim::READ_CLAIM | crate::cut::VOUCHED
         ) | (AUTHORITY_CAP, wire::ops::BURN)
             | (
                 rtk_types::capabilities::FILE_USE,
@@ -5855,7 +5855,8 @@ where
 
 /// Check a child request's proof of its parent sequenced by another broker (§6.4: across
 /// brokers, ancestry is checked against a signed receipt): the parent's sequencer annotation,
-/// signed by this broker or a pinned peer, names the digest of the parent's header, which names
+/// signed by this broker or a pinned peer, or with a key one of them replaced and that had vouched
+/// for it, or held here in the journal of a server this one followed (§18.4), names the digest of the parent's header, which names
 /// the parent request this child declares. The parent's ancestry digest and hop count come from
 /// that header.
 async fn verify_parent<P, J>(
@@ -5876,8 +5877,28 @@ where
     }
     let parent = proof.header.statement.clone();
     let declared = child.parent_request;
+    let of = &proof.annotation.statement;
+    // A server lost since signed with a key that nobody here pins. Its journal is here.
+    let held = match shared
+        .journals
+        .primary
+        .read_space_from(of.space, of.seq, 1)
+        .await
+    {
+        Ok(items) => items.iter().any(|item| {
+            item.seq == of.seq
+                && matches!(wire::LogRecord::decode(&item.ciphertext),
+                    Ok(wire::LogRecord::Message(message))
+                        if message.header.digest().is_ok_and(|digest| digest == of.header_digest))
+        }),
+        Err(rtk_store::StoreError::Refused(_)) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let checking = shared.clone();
     run_compute(shared, move || {
-        let signed = keys.iter().any(|key| proof.annotation.verify(key).is_ok());
+        let signed = held
+            || keys.iter().any(|key| proof.annotation.verify(key).is_ok())
+            || replaced_key_vouched(&checking, &proof)?;
         let annotation = &proof.annotation.statement;
         if !signed
             || annotation.header_digest != proof.header.digest()?
@@ -5895,6 +5916,26 @@ where
         digest: parent.ancestry_digest,
         hop_count: parent.hop_count,
     })
+}
+
+/// Whether a key that this broker or a pinned peer replaced signed `proof`'s annotation before that.
+fn replaced_key_vouched<P, J>(
+    shared: &Shared<P, J>,
+    proof: &wire::ParentProof,
+) -> BrokerResult<bool> {
+    if proof.vouched.is_empty() {
+        return Ok(false);
+    }
+    let paths: Vec<crate::cut::CutProof> = wire::decode(&proof.vouched)?;
+    Ok(crate::cut::vouches(&paths, &proof.annotation, |key| {
+        shared
+            .keys
+            .retired()
+            .find(|change| change.previous == *key)
+            .cloned()
+            .or_else(|| shared.journals.former.change_from(key))
+            .or_else(|| shared.federation.as_ref()?.change_from(key))
+    }))
 }
 
 /// The sender of a relayed send or commit in `space` (§5.1), authenticated as its session would be: a current
