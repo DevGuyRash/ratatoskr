@@ -160,6 +160,9 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         .map_err(|e| SdkError::from(rtk_types::HasOutcome::outcome(&e)))?;
     policy.policy.floor.check()?;
     policy.policy.leave_window()?;
+    if policy.policy.swarm_budget.is_some_and(|claims| claims != 1) {
+        return Err(SdkError::BudgetAmount);
+    }
     crate::auto_admit::check_shape(policy)?;
     if let Some(plan) = &policy.succession {
         plan.validate(&space::admission_lock(group))
