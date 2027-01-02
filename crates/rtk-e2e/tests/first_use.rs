@@ -418,9 +418,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         let device = &reply["detail"]["device"];
         device["declared"].is_object().then(|| device.clone())
     });
-    assert_eq!(device["declared"]["enforcement"], "X1");
-    let scope = text(&device, "enforcement_scope");
-    assert!(scope.contains("mediated paths only") && scope.contains("hook"));
+    // A CLI without an adapter is tier E (§17.1). The local API gate
+    // does not mediate this agent's other tools.
+    assert_eq!(device["declared"]["wake_tier"], "E");
+    assert_eq!(device["declared"]["enforcement"], "X0");
+    assert!(device["enforcement_scope"].is_null());
     let paths = device["declared"]["unmediated_paths"].as_array().unwrap();
     for path in ["network", "filesystem", "process execution", "credentials"] {
         assert!(paths.contains(&json!(format!("{path} outside the gate"))));
