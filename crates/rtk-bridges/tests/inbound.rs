@@ -233,13 +233,22 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
     let mut s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
     let registration = s.adopted().await;
     let first=s.slack_delivery("file",serde_json::json!({"user":"human","channel":"channel","ts":"first","text":"keep this","files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]})).await;
+    let also_slow = s.slack_delivery("file-two",serde_json::json!({
+        "user":"human","channel":"channel","ts":"also","text":"also keep",
+        "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/also"}]
+    })).await;
     let second = s
         .slack_event("after", "human", "channel", "second", "after")
         .await;
     let elsewhere = s
         .slack_event("elsewhere", "human", "another", "third", "other")
         .await;
-    let source = Script::new(vec![event(first), event(second), event(elsewhere)]);
+    let source = Script::new(vec![
+        event(first),
+        event(also_slow),
+        event(second),
+        event(elsewhere),
+    ]);
     let report = s
         .bridge
         .inbound_pass(&registration, &source, &Unavailable, &*s.m)
@@ -248,7 +257,7 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
     assert_eq!(report.deferred, Some(Outcome::TargetUnavailable));
     assert_eq!(report.accepted, 0);
     assert_eq!(report.dropped, [Outcome::TargetMismatch]);
-    assert_eq!(*source.committed.lock().unwrap(), [0, 1, 2]);
+    assert_eq!(*source.committed.lock().unwrap(), [0, 1, 2, 3]);
     s.base.restart_bridge();
     s.pass_time(&clock, rtk_types::DurationMs::from_mins(6))
         .await;
@@ -257,13 +266,19 @@ async fn a_stalled_download_preserves_order_then_delivers_the_text() {
         .inbound_pass(&registration, &source, &Unavailable, &*s.m)
         .await
         .unwrap();
-    assert_eq!(report.accepted, 2);
-    let messages = s.bridged_messages_count(2).await;
+    assert_eq!(report.accepted, 3);
+    let messages = s.bridged_messages_count(3).await;
     assert!(
         messages[0]["text"]
             .as_str()
             .unwrap()
             .starts_with("keep this\n[File missing")
     );
-    assert_eq!(messages[1]["text"], "after");
+    assert!(
+        messages[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("also keep\n[File missing")
+    );
+    assert_eq!(messages[2]["text"], "after");
 }

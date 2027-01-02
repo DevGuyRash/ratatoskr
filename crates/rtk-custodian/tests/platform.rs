@@ -2036,6 +2036,50 @@ async fn a_tier_l_upload_checks_the_replies_it_discards() {
     assert_eq!(fake.seen().len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn telegram_preserves_a_retryable_metadata_status() {
+    let value = "2347";
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(429, vec![], vec![])).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("bridge-platform"));
+    let custodian = Custodian::open(config).await.unwrap();
+    let profile = Profile {
+        platform: "telegram".into(),
+        account: "account".into(),
+        gateway: fake.origin.clone(),
+        gateway_pin: fake.pin,
+    };
+    let download = |file_id: &str| Request::TelegramFile {
+        file_id: file_id.into(),
+    };
+    let (creator, cell, policy) = install(
+        &custodian,
+        &env,
+        &profile,
+        fake.destination(),
+        &download("clean"),
+        value.as_bytes(),
+    )
+    .await;
+    let use_once = |file_id: &str| {
+        custodian.use_secret(call(
+            &creator,
+            &cell,
+            &policy,
+            &profile,
+            &download(file_id),
+            UseEffect::Internal,
+            &env,
+        ))
+    };
+    let limited = use_once("clean").await;
+    assert_eq!(Output::decode(&done(&limited)).unwrap().0, 429);
+    assert_eq!(fake.seen().len(), 1);
+}
+
 /// R7-B1, a multi-step download: a Telegram file read asks `getFile` for the file's path, keeps
 /// only that path from the reply, then downloads the file. With the value only in a field of the
 /// `getFile` reply that the adapter discards, the use still returns the handle as a whole,

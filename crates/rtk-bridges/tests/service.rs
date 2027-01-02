@@ -1365,3 +1365,109 @@ async fn a_burn_after_the_bridge_left_only_withdraws_the_matching_post() {
     let body: serde_json::Value = serde_json::from_slice(&seen[2].body).unwrap();
     assert_eq!(body["ts"], "post-1");
 }
+
+async fn end_original(s: &Scenario, original: &Registration) {
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let ended = s
+        .alice
+        .endpoint
+        .announce_detached(s.space, s.id)
+        .await
+        .unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.member.endpoint, || async {
+        s.member
+            .endpoint
+            .bridge_attachments(s.space)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.attachment.registration != s.id)
+    })
+    .await;
+    s.bridge.sync(original).await.unwrap();
+    assert!(!original.is_live(s.world.pki.now()).await);
+}
+
+#[test]
+fn a_link_survives_a_gap_between_attachments() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let original = s.adopted().await;
+        world::link_bob(&s).await;
+        end_original(&s, &original).await;
+        let link = s
+            .bridge
+            .identities()
+            .linked(&world::account())
+            .await
+            .unwrap();
+        assert_eq!(link.map(|link| link.principal), Some(s.bob.principal));
+    });
+}
+
+#[test]
+fn parked_events_follow_the_successor_when_the_original_ends_first() {
+    world::on_large_stack(|| async {
+        struct Down;
+        impl rtk_bridges::ingest::AttachmentSource for Down {
+            async fn fetch(
+                &self,
+                _: &rtk_bridges::ingest::IncomingFile,
+            ) -> rtk_bridges::Result<zeroize::Zeroizing<Vec<u8>>> {
+                Err(Outcome::TargetUnavailable.into())
+            }
+        }
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let original = s.adopted().await;
+        let file=s.slack_delivery("file",serde_json::json!({
+            "user":"human","channel":"channel","ts":"first","text":"before",
+            "files":[{"name":"slow","mimetype":"text/plain","url":"https://files.example.test/slow"}]
+        })).await;
+        let text = s
+            .slack_event("after", "human", "channel", "second", "after")
+            .await;
+        let source = Connection(Arc::default());
+        source.0.events.lock().unwrap().extend([file, text]);
+        let report = s
+            .bridge
+            .inbound_pass(&original, &source, &Down, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(report.deferred, Some(Outcome::TargetUnavailable));
+        let second = another(&s, 40).await;
+        assert!(drive(&s, &second).await.unwrap());
+        attach::publish(&s.alice.endpoint, &s.a, &second)
+            .await
+            .unwrap();
+        let next = second.config().id;
+        until(&s.member.endpoint, || async {
+            s.bridge
+                .adopt()
+                .await
+                .unwrap()
+                .contains(&Adoption::Adopted(next))
+                .then_some(())
+        })
+        .await;
+        end_original(&s, &original).await;
+        let replacement = s.bridge.registration(next).await.unwrap();
+        let report = s
+            .bridge
+            .inbound_pass(&replacement, &source, &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(report.accepted, 2, "{report:?}");
+        assert_eq!(s.bridged_messages_count(2).await[1]["text"], "after");
+        let replay = s
+            .bridge
+            .inbound_pass(&replacement, &source, &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        assert_eq!(replay.accepted, 0);
+    });
+}

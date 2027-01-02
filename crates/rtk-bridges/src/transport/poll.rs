@@ -642,7 +642,7 @@ mod tests {
         let reply = json!({"late":ids, "senders":{"new":"other"}});
         known.missing_keys(&reply, now).unwrap();
         assert_eq!(known.late.len(), 129);
-        assert!(known.late.iter().any(|id| id == "new"));
+        assert!(known.late.iter().take(2).any(|id| id == "new"));
         let held = json!({"late":known.late});
         known
             .missing_keys(

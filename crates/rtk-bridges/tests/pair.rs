@@ -1120,64 +1120,7 @@ async fn linked_electorate() {
     let _serial = SERIAL.lock().await;
     let clock = world::OffsetClock::default();
     let s = Scenario::with_clock(std::sync::Arc::new(clock.clone())).await;
-    let registration = s.adopted().await;
-    world::link_bob(&s).await;
-    let started = s
-        .bridge
-        .start_talking(
-            &registration,
-            account_of("U-bob"),
-            s.alice.principal,
-            s.world.pki.template(SpaceTemplate::Team),
-            true,
-        )
-        .await
-        .unwrap();
-    let pair = started.space.unwrap();
-    let bridge = s.member.principal;
-    assert_eq!(
-        reopened(&s)
-            .pair_voters(&s.member.endpoint, pair)
-            .await
-            .unwrap_err()
-            .outcome(),
-        Outcome::NotAdmitted
-    );
-    let (id, _, invitation) = until(&s.alice.endpoint, || async {
-        principal::pair_invitations(&s.alice.endpoint, s.space, bridge)
-            .await
-            .unwrap()
-            .into_iter()
-            .find(|(_, space, _)| *space == pair)
-    })
-    .await;
-    let answer = principal::answer_pair(&s.alice.endpoint, &s.a, s.space, id, invitation)
-        .await
-        .unwrap();
-    assert!(matches!(answer, PairAnswer::Offered(_)));
-    until(&s.member.endpoint, || async {
-        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
-        (report.handled > 0 && report.waiting.is_empty()).then_some(())
-    })
-    .await;
-    until(&s.alice.endpoint, || async {
-        let joined = principal::accept_pair_welcomes(&s.alice.endpoint, s.space, bridge)
-            .await
-            .unwrap();
-        joined.contains(&pair).then_some(())
-    })
-    .await;
-    confirm_join(&s, &s.alice, pair).await;
-    let members = s.member.endpoint.space_info(pair).await.unwrap().members;
-    assert_eq!(members, [bridge, s.alice.principal].into());
-    assert_eq!(
-        reopened(&s)
-            .pair_voters(&s.member.endpoint, pair)
-            .await
-            .unwrap(),
-        [s.alice.principal, s.bob.principal].into()
-    );
-    assert!(!s.bob.endpoint.spaces().await.unwrap().contains(&pair));
+    let (pair, id) = linked_pair(&s).await;
     let ended = principal::unlink(
         &s.bob.endpoint,
         &s.b,
@@ -1452,4 +1395,148 @@ async fn confirm_join(s: &Scenario, member: &sdk::Member, pair: rtk_types::Space
         s.store.pair_voters(&s.member.endpoint, pair).await.ok()
     })
     .await;
+}
+
+async fn linked_pair(s: &Scenario) -> (rtk_types::SpaceId, rtk_types::RegistrationId) {
+    let registration = s.adopted().await;
+    world::link_bob(s).await;
+    let started = s
+        .bridge
+        .start_talking(
+            &registration,
+            account_of("U-bob"),
+            s.alice.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            true,
+        )
+        .await
+        .unwrap();
+    let pair = started.space.unwrap();
+    let bridge = s.member.principal;
+    assert_eq!(
+        reopened(s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    let (id, _, invitation) = until(&s.alice.endpoint, || async {
+        principal::pair_invitations(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, space, _)| *space == pair)
+    })
+    .await;
+    let answer = principal::answer_pair(&s.alice.endpoint, &s.a, s.space, id, invitation)
+        .await
+        .unwrap();
+    assert!(matches!(answer, PairAnswer::Offered(_)));
+    until(&s.member.endpoint, || async {
+        let report = s.bridge.serve_dialogue(&registration).await.unwrap();
+        (report.handled > 0 && report.waiting.is_empty()).then_some(())
+    })
+    .await;
+    until(&s.alice.endpoint, || async {
+        let joined = principal::accept_pair_welcomes(&s.alice.endpoint, s.space, bridge)
+            .await
+            .unwrap();
+        joined.contains(&pair).then_some(())
+    })
+    .await;
+    confirm_join(s, &s.alice, pair).await;
+    let members = s.member.endpoint.space_info(pair).await.unwrap().members;
+    assert_eq!(members, [bridge, s.alice.principal].into());
+    assert_eq!(
+        reopened(s)
+            .pair_voters(&s.member.endpoint, pair)
+            .await
+            .unwrap(),
+        [s.alice.principal, s.bob.principal].into()
+    );
+    assert!(!s.bob.endpoint.spaces().await.unwrap().contains(&pair));
+    (pair, id)
+}
+
+#[test]
+fn linked_pair_attributes_messages_and_proposes_to_the_linked_person() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let (pair, id) = linked_pair(&s).await;
+        let held = s.bridge.registration(id).await.unwrap();
+        let text = s
+            .slack_event("pair-text", "U-bob", "U-bob", "ts-pair", "hello")
+            .await;
+        s.bridge
+            .ingest_event(&held, Inbound::Event(text), &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        let content: serde_json::Value = until(&s.alice.endpoint, || async {
+            for row in s.alice.endpoint.history(pair).await.unwrap() {
+                if row.kind == rtk_types::Kind::External
+                    && let Ok(view) = s.alice.endpoint.bridge_message(row.message).await
+                    && let rtk_proto::Payload::External(external) = view.payload
+                {
+                    return Some(serde_json::from_slice(&external.content).unwrap());
+                }
+            }
+            None
+        })
+        .await;
+        assert_eq!(
+            content["trust"]["Linked"]["principal"],
+            s.bob.principal.to_string()
+        );
+        let command = s
+            .slack_command_in("U-bob", "/deploy", "prod", "U-bob")
+            .await;
+        s.bridge
+            .ingest_event(&held, Inbound::Event(command), &NoFiles, &*s.m)
+            .await
+            .unwrap();
+        until(&s.member.endpoint, || async {
+            dialogue::read_all(&s.member.endpoint, pair, rtk_types::Seq(0))
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|(_, item)| match item {
+                    Some(Dialogue::OperationProposal {
+                        proposal,
+                        approvers,
+                        ..
+                    }) => {
+                        assert_eq!(proposal.principal, s.bob.principal);
+                        assert!(approvers.is_empty());
+                        Some(())
+                    }
+                    _ => None,
+                })
+        })
+        .await;
+    });
+}
+
+#[test]
+fn dialogue_serves_a_pair_from_before_pair_origin() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let s = Scenario::new().await;
+        let (pair, id) = linked_pair(&s).await;
+        let db =
+            rtk_store::EndpointStore::open(s._dir.path().join("bridge-role/bridge.db")).unwrap();
+        let key = rtk_codec::to_vec(&("rtk-bridges", "pair-origin", pair)).unwrap();
+        db.with_txn(|tx| {
+            assert_eq!(
+                tx.execute("DELETE FROM endpoint_kv WHERE key=?1", [key])
+                    .unwrap(),
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+        let held = s.bridge.registration(id).await.unwrap();
+        s.bridge.serve_dialogue(&held).await.unwrap();
+    });
 }
