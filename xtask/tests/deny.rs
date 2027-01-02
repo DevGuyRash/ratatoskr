@@ -118,6 +118,7 @@ fn a_new_dependant_or_affected_version_of_the_reviewed_curve_crates_fails() {
         ("crypto-bigint", "0.6.1"),
         ("crypto-bigint", "0.7.0-rc.10"),
         ("crypto-bigint", "0.7.5"),
+        ("curve25519-dalek", "4.1.3"),
         ("curve25519-dalek", "4.2.0"),
         ("curve25519-dalek", "5.0.0-rc.1"),
         ("curve25519-dalek", "5.0.0"),
@@ -126,7 +127,7 @@ fn a_new_dependant_or_affected_version_of_the_reviewed_curve_crates_fails() {
     }
     for (name, version) in [
         ("crypto-bigint", "0.7.10"),
-        ("curve25519-dalek", "4.1.3"),
+        ("curve25519-dalek", "4.1.4"),
         ("curve25519-dalek", "5.1.0"),
     ] {
         assert!(!banned(name, version), "{name} {version} passes");

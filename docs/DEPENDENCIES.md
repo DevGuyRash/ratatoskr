@@ -342,7 +342,7 @@ The pinned provider forces duplicate crate versions that cannot converge within 
 
 ## Advisory review: RUSTSEC-2026-0387 and RUSTSEC-2026-0620
 
-The remaining affected paths were reviewed on 2026-12-23. The OpenPGP upgrade removes its dependency on the affected integer implementation. Both advisories still apply to other locked packages.
+The remaining affected paths were reviewed on 2026-12-23. The OpenPGP upgrade removes its dependency on the affected integer implementation. Only the integer advisory still applies.
 
 ### Findings on RUSTSEC-2026-0387 (`crypto-bigint` before 0.7.6)
 
@@ -359,17 +359,9 @@ The NIST curves and secp256k1 (`p256`, `p384`, `k256` 0.13) have field multiplic
 
 **What would make this false:** a new dependant of these crates; an MLS or HPKE suite other than X25519; passkey registration or attestation with a key of ours; a feature `p256`, `p384` or `p521` on `ssh-key` 0.6; another OPAQUE group. `cargo deny check bans` fails when a crate starts to depend on any package on these paths, up to the crates of ours that choose the algorithm, and on another affected version, pre-releases included (`[bans].deny` in `deny.toml`, checked by `xtask/tests/deny.rs`). It does not see a new call inside a crate that is already listed. The other conditions, and new calls, are for review.
 
-### Findings on RUSTSEC-2026-0620 (`curve25519-dalek` 1.1.0 to 5.0.0)
+### RUSTSEC-2026-0620
 
-The AVX-512 backend gives wrong results for scalar multiplication of attacker-chosen points on x86-64. The lockfile has 4.1.3, which is affected, and 5.1.0, which is patched. 4.1.3 compiles that backend only under `cfg(nightly)`, which its build script sets when `$RUSTC` is a nightly. The pinned 1.98.1 is stable, so the backend is not compiled and cannot be chosen at run time; this is the advisory's own workaround.
-
-`rtk-crypto`'s build script enforces it. Every program links that crate, and it refuses to build with a nightly compiler, with `--cfg nightly`, or with a `curve25519_dalek_backend` that names AVX-512. `xtask/tests/toolchain.rs` checks each refusal, and `[bans].deny` refuses 4.2.0 to 5.0.0. Of those, 4.2.0 to 5.0.0-rc.1 need a nightly and a flag for the backend; 5.0.0 can select it on a stable compiler, by a flag or by the target features.
-
-**What would make this false:** a program that does not link `rtk-crypto`, or a build that skips its build script.
-
-### When to look again
-
-At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them this section, the bans and the build-script check. Before that: whenever one of the conditions above changes, when either advisory is amended, and before the first release.
+Both lines of `curve25519-dalek` now include the [upstream fix](https://rustsec.org/advisories/RUSTSEC-2026-0620.html) for incorrect AVX-512 results. The updates from 4.1.3 to 4.1.4 and 5.1.0 to 5.1.1 retain BSD-3-Clause. The compiler workaround and advisory exception are gone. The bans and their regression test guard against reintroducing affected releases.
 
 ## Async runtime, HTTP, WebSocket, TLS
 
