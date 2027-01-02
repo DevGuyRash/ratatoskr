@@ -839,6 +839,45 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
     shutdown(world).await;
 }
 
+/// PC-60: a link would show such a message as often as somebody opens it. One that only ends at a
+/// time is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_message_whose_views_are_counted() {
+    use rtk_types::BurnTrigger::{AfterDuration, AfterNReads, ViewOnce};
+    let world = world().await;
+    let (space, _) = space_with_message(&world, "beside a counted one").await;
+    let endpoint = &world.alice.endpoint;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let day = DurationMs::from_days(1);
+    for (trigger, refused) in [
+        (AfterDuration { after: day }, false),
+        (ViewOnce, true),
+        (AfterNReads { n: 2 }, true),
+    ] {
+        let text = rtk_proto::TextPayload {
+            text: "counted or not".into(),
+            supersedes: None,
+        };
+        let mut compose = rtk_sdk::Compose::new(space, thread, rtk_proto::Payload::Text(text));
+        compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+        compose.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([trigger]),
+            hide_until_floor: false,
+        });
+        let sent = endpoint.send(compose).await.unwrap();
+        world.client.wait_accepted(sent, WAIT).await.unwrap();
+        let message = endpoint.sent_ref(sent).await.unwrap();
+        let input = view(space, vec![message], LinkLevel::L1, &world);
+        let prepared = endpoint.prepare_link(input, world.origin(), None).await;
+        assert_eq!(
+            prepared.err().map(|error| error.outcome()),
+            refused.then_some(Outcome::PolicyDenied),
+            "{trigger:?}"
+        );
+    }
+    shutdown(world).await;
+}
+
 /// A control names no ceiling although the space's ends it, so no snapshot holds one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_takes_no_control() {

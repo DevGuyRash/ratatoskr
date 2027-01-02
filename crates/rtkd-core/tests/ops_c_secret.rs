@@ -1862,6 +1862,95 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
     daemon.stop().await;
 }
 
+/// PRD §23.3: the combinations that a secret's policy itself can ask for (PC-43, 44, 47, 76). Each
+/// request is the ordinary import with one change, and none leaves a secret or a proposal.
+#[tokio::test]
+async fn a_prohibited_secret_policy_is_refused_before_anything_is_stored() {
+    use serde_json::json;
+    let state = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(state.path()).await;
+    let up = up(&daemon).await;
+    let ordinary = serde_json::to_value(import_metadata(&up)).unwrap();
+    let raw = |adapter: &str, operation: &str| {
+        json!([{
+            "adapter": adapter, "operation": operation, "charged": false, "parameters": {},
+            "destination": {"kind": "origin", "origin": "https://short.example"},
+            "rate": {"uses": 10, "per": 60_000}
+        }])
+    };
+    let outside = Outcome::SecretUseDenied {
+        reason: Some(SecretUseDeniedReason::OutsideAdapter),
+    };
+    let internal = Outcome::ProhibitedCombination {
+        rule: "PC-76".parse().unwrap(),
+    };
+    let origin = "/policy/contained_uses/0/destination/origin";
+    let mut cases = vec![
+        ("PC-43", "/policy/expiry", json!(0), Outcome::PolicyDenied),
+        (
+            "PC-47",
+            "/policy/budget",
+            json!({"mode": "partitioned", "uses": 5, "slices": []}),
+            Outcome::PolicyDenied,
+        ),
+        (
+            "PC-47",
+            "/policy/budget",
+            json!({"mode": "partitioned", "uses": 5, "slices": [{"recipient": up.principal, "size": 6}]}),
+            Outcome::PolicyDenied,
+        ),
+    ];
+    for operation in ["sign", "mac", "decrypt"] {
+        let uses = raw("raw", operation);
+        cases.push(("PC-44", "/policy/bound_uses", uses, outside.clone()));
+    }
+    for address in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "169.254.169.254",
+        "[::1]",
+        "[fe80::1]",
+    ] {
+        let address = json!(format!("https://{address}"));
+        cases.push(("PC-76", origin, address, internal.clone()));
+    }
+    for (rule, at, value, expected) in cases {
+        let mut metadata = ordinary.clone();
+        *metadata.pointer_mut(at).unwrap() = value.clone();
+        let request = SecretPutRequest {
+            mint: None,
+            source: Default::default(),
+            metadata: serde_json::from_value(metadata).unwrap(),
+            generate: None,
+            exchange: None,
+            rotates: None,
+        };
+        let answer = daemon
+            .client
+            .call::<ops::SecretPut>(&request, DEADLINE)
+            .await;
+        assert_eq!(reported(answer), expected, "{rule} {value}");
+    }
+    let page = PageRequest {
+        space: Some(up.solo.space),
+        cursor: None,
+        limit: 32,
+    };
+    let Reply::Completed { result } = daemon
+        .client
+        .call::<ops::SecretList>(&page, DEADLINE)
+        .await
+        .unwrap()
+        .reply
+    else {
+        panic!("the secrets of the space are listed");
+    };
+    assert!(result.items.is_empty());
+    // The same import without a change is taken.
+    upload(&daemon, import_metadata(&up)).await;
+    daemon.stop().await;
+}
+
 /// §7.11 `require_charged`: every mediated answer is declared with its whole alphabet, and an
 /// answer too large for the budget is refused before anything is imported.
 #[tokio::test]

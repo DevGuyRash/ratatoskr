@@ -1389,10 +1389,10 @@ pub(crate) fn device_cycles(
 ) -> Result<rtk_wake::WakeCycleDetector> {
     let mut cycles: rtk_wake::WakeCycleDetector =
         ctx.tx.get(CYCLES, space.as_bytes())?.unwrap_or_default();
-    let released = cycles.release_quiet_peers(ctx.now, me);
+    let released = cycles.release_quiet(ctx.now);
     if !released.is_empty() && ctx.preview.is_none() {
         ctx.tx.put(CYCLES, space.as_bytes(), &cycles)?;
-        for peer in released {
+        for peer in released.into_iter().filter(|peer| *peer != me) {
             tracing::info!(%space, %me, %peer, "device wake loop quarantine ended after quiet");
         }
     }

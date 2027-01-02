@@ -47,6 +47,7 @@ on_both! {
     a_right_taken_away_or_a_cancellation_authorizes_no_attempt => curtailed_claims;
     same_lease_actors_share_the_last_wake_token => shared_wake_budget;
     wake_grants_never_exceed_the_request_and_are_signed_apart => wakes;
+    a_wake_loop_stops_only_its_participants_and_only_until_it_is_quiet => wake_loop;
     an_interrupt_needs_its_own_right => interrupts;
     recipients_consent_filters_bound_wakes_and_dispatch => consent_filters;
     expired_consent_filters_leave_dispatch_to_endpoints => expired_consent;
@@ -1284,6 +1285,63 @@ async fn wakes(env: Env) {
     for client in [owner, member, reader] {
         client.close().await;
     }
+    broker.stop().await;
+}
+
+/// Loop protection (§11.5): two members who keep waking each other are stopped, nobody else is, and
+/// both may wake again once neither has tried the other for the detection window. An attempt
+/// inside the window, also one made after a restart, keeps the loop stopped.
+async fn wake_loop(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = Start {
+        clock: Some(clock.clone()),
+        ..Start::default()
+    };
+    let broker = env.start(start.clone()).await;
+    let [owner_id, member_id, third_id, fourth_id] = [(); 4].map(|()| env.org.identity());
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &member_id).await;
+    let mut third = Client::connect(broker.addr, &env.ca, &third_id).await;
+    let mut fourth = Client::connect(broker.addr, &env.ca, &fourth_id).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member, &mut third, &mut fourth]).await;
+    let wake = async |from: &mut Client, to: PrincipalId| {
+        // Past the window in which wakes join.
+        clock.advance(DurationMs::from_secs(3));
+        let spec = Spec::text().wake(WakeLevel::Normal, [to]);
+        let accepted: SendAccepted =
+            open_or_refusal(&send(from, space, &spec, b"your turn").await).unwrap();
+        (
+            accepted.annotation.statement.wake_granted,
+            accepted.wake.as_ref().map(ToString::to_string),
+        )
+    };
+    let granted = (WakeLevel::Normal, None);
+    let stopped = (
+        WakeLevel::None,
+        Some("wake-downgraded: rate-limit".to_owned()),
+    );
+
+    for _ in 0..rtk_types::defaults::MAX_AUTO_REPLY_DEPTH {
+        assert_eq!(wake(&mut owner, member_id.principal).await, granted);
+        assert_eq!(wake(&mut member, owner_id.principal).await, granted);
+    }
+    assert_eq!(wake(&mut owner, member_id.principal).await, stopped);
+    assert_eq!(wake(&mut member, owner_id.principal).await, stopped);
+    assert_eq!(wake(&mut third, fourth_id.principal).await, granted);
+
+    for client in [owner, member, third, fourth] {
+        client.close().await;
+    }
+    broker.stop().await;
+    let broker = env.start(start).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    for _ in 0..2 {
+        clock.advance(DurationMs::from_secs(90));
+        assert_eq!(wake(&mut owner, member_id.principal).await, stopped);
+    }
+    clock.advance(DurationMs::from_secs(120));
+    assert_eq!(wake(&mut owner, member_id.principal).await, granted);
+    owner.close().await;
     broker.stop().await;
 }
 

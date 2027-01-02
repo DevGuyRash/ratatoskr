@@ -80,6 +80,16 @@ fn proven() -> EvidenceManifest {
         );
     }
     for group in manifest.groups {
+        if group.id == "NG-21" {
+            for cell in rtk_labels::evidence::results::platform_cases() {
+                add(
+                    ResultTarget::Group(group.id.clone()),
+                    &format!("combination/NG-21/seed/17/simulated/{cell}"),
+                    EvidenceKind::Rehearsal,
+                );
+            }
+            continue;
+        }
         add(
             ResultTarget::Group(group.id),
             "group",
@@ -109,6 +119,13 @@ fn a_claim_needs_all_seven_parts() {
             "crates/rtk-links/src/lib.rs",
             "crates/rtk-links/src/absent.rs",
         ),
+        (1, "bounds = []", "bounds = [\"airlock-window\"]"),
+        (
+            1,
+            "capability = \"locator\"",
+            "capability = \"secret.s2.bound\"",
+        ),
+        (3, "enforced-conditional", "verified"),
         (2, "refusals = [\"not-found\"]", "refusals = []"),
         (
             4,
@@ -181,6 +198,11 @@ fn unrelated_proof_does_not_complete_a_claim() {
         1,
         2,
         3,
+        manifest
+            .results
+            .iter()
+            .position(|r| r.run().case.ends_with("Windows/AArch64/User/SC-3/X2/CC-1"))
+            .unwrap(),
         manifest
             .results
             .iter()

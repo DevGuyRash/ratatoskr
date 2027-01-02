@@ -424,3 +424,23 @@ fn notify_add_discloses_each_sealed_content_opt_in_before_contacting_the_daemon(
         );
     }
 }
+
+/// PC-48: other programs of the machine can read a command's arguments. Nothing is asked of the
+/// daemon, and the answer does not repeat what was typed.
+#[test]
+fn a_secret_value_is_not_taken_as_an_argument() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    for value in ["public-marker", "--value=public-marker"] {
+        let output = Command::new(&binary)
+            .args(["--json", "secret", "put", value])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{value}");
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(answer["operation"], "secret.put");
+        assert_eq!(answer["reply"]["outcome"], "malformed");
+        for stream in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains("public-marker"));
+        }
+    }
+}

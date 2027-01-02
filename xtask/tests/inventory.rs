@@ -234,7 +234,7 @@ fn a_dependency_of_a_dependency_is_assessed_like_a_direct_one() {
     let registry = "registry+https://example.org/index";
     let package = |name: &str, uses: serde_json::Value| {
         serde_json::json!({
-            "name": name, "version": "1.0.0", "source": registry, "license": "MIT",
+            "id": name, "name": name, "version": "1.0.0", "source": registry, "license": "MIT",
             "repository": "https://example.org/deep", "authors": ["A"],
             "manifest_path": root.join(name).join("Cargo.toml"),
             "targets": [{"kind": ["custom-build"], "src_path": root.join("deep/build.rs")}],
@@ -244,20 +244,37 @@ fn a_dependency_of_a_dependency_is_assessed_like_a_direct_one() {
     let mut ours = package("ours", serde_json::json!([{"name": "direct"}]));
     ours["source"] = serde_json::Value::Null;
     ours["targets"] = serde_json::json!([]);
+    let mut other = package("deep", serde_json::json!([]));
+    other["id"] = "other".into();
+    other["version"] = "2.0.0".into();
     let metadata = serde_json::from_value(serde_json::json!({"packages": [
-        ours,
+        ours, other,
         package("direct", serde_json::json!([{"name": "deep", "kind": "build"}])),
         package("tested", serde_json::json!([{"name": "deep", "kind": "dev"}])),
         package("deep", serde_json::json!([{"name": "cc", "kind": "build"}])),
-    ]}))
+    ], "resolve":{"nodes":[
+        {"id":"ours","deps":[{"pkg":"direct","dep_kinds":[{"kind":null}]}],"features":[]},
+        {"id":"direct","deps":[{"pkg":"deep","dep_kinds":[{"kind":"build"}]}],"features":[]},
+        {"id":"tested","deps":[{"pkg":"other","dep_kinds":[{"kind":"dev"}]}],"features":[]},
+        {"id":"deep","deps":[],"features":["parser"]},
+        {"id":"other","deps":[],"features":["format"]}
+    ]}}))
     .unwrap();
     let assessed = inventory::generate(root, &metadata, &[], "rustc 1.98.1 (fixture)", pg())
         .unwrap()
         .dependencies;
     let names: Vec<_> = assessed.iter().map(|a| a.component.as_str()).collect();
-    assert_eq!(names, ["deep@1.0.0", "direct@1.0.0", "tested@1.0.0"]);
+    assert_eq!(
+        names,
+        ["deep@1.0.0", "deep@2.0.0", "direct@1.0.0", "tested@1.0.0"]
+    );
     let deep = &assessed[0];
-    assert_eq!(deep.needed_by, ["direct"]);
+    assert_eq!(deep.needed_by, ["direct@1.0.0"]);
+    assert_eq!(deep.rust_lines, 3);
+    assert!(deep.features.contains("parser"));
+    assert!(assessed[1].needed_by.is_empty());
+    assert!(assessed[1].features.contains("format"));
+    assert!(!assessed[1].features.contains("parser"));
     assert_eq!(deep.unsafe_sites, 2);
     assert!(deep.native && deep.build_script && !deep.proc_macro);
 }

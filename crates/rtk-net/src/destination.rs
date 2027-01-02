@@ -248,6 +248,13 @@ impl Destination {
     pub fn host(&self) -> &str {
         &self.host
     }
+    /// Whether it is given by an address, and one that no stranger may name (§17.3). What a name
+    /// stands for is known only when it is resolved, before each connection.
+    pub fn is_internal_address(&self) -> bool {
+        self.host
+            .parse()
+            .is_ok_and(|address| !is_public_address(address))
+    }
     /// Whether whoever holds the domain of one name can have a certificate for the other: both are, or
     /// are below, the same domain that somebody can register. Below the few public suffixes of two
     /// labels that are known here a name counts with its third. Under any other, as with a hosting

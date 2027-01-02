@@ -711,6 +711,12 @@ async fn disallowed_link() {
     assert_eq!(level, Outcome::PolicyDenied);
     let gateway = refusal(alice, |input| input.level = LinkLevel::L3).await;
     assert_ne!(gateway, Outcome::DurablyQueued);
+    // Nobody joins a host-confidential space unseen (PC-61).
+    let unseen = refusal(alice, |input| {
+        input.join.as_mut().unwrap().approve_on_redeem = false;
+    })
+    .await;
+    assert_eq!(unseen, Outcome::PolicyDenied);
     // A single use is a single use, and somebody has to be let in somewhere.
     let twice = refusal(alice, |input| input.join.as_mut().unwrap().uses = 2).await;
     assert_eq!(twice, Outcome::Malformed);

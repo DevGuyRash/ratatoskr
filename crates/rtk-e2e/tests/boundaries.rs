@@ -6465,6 +6465,46 @@ async fn an_opted_in_custody_backup_restores_a_lost_custodian_without_partitione
     custody_backup_restores_a_lost_custodian(common::Backend::Postgres).await;
 }
 
+/// PC-45 (§7.11): a contained use hands an agent the means to read the value, which its creator has to
+/// acknowledge. The same import with the acknowledgment waits for its activation.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_gets_no_contained_use_without_its_creators_acknowledgment() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let (_, agent) = fixture.daemon.cli(&["--agent", "worker", "up"], None).await;
+    let agent = &agent["reply"]["result"];
+    for (acknowledgments, expected) in [
+        (serde_json::json!([]), "policy-denied"),
+        (
+            serde_json::json!(["acknowledged: reveal-equivalent"]),
+            "imported, pending-activation",
+        ),
+    ] {
+        let metadata = fixture.metadata(canary.value().len(), |metadata| {
+            metadata["space"] = agent["solo"]["space"].clone();
+            metadata["recipients"] = serde_json::json!([agent["principal"]]);
+            metadata["policy"]["budget"] = serde_json::json!({"mode": "none"});
+            metadata["policy"]["acknowledgments"] = acknowledgments.clone();
+        });
+        let metadata = metadata.to_string();
+        let words = [
+            "--agent",
+            "worker",
+            "secret",
+            "put",
+            "--metadata",
+            &metadata,
+        ];
+        let (_, response) = fixture.daemon.cli(&words, Some(canary.value())).await;
+        assert_eq!(
+            response["reply"]["outcome"], expected,
+            "{acknowledgments}: {response}"
+        );
+    }
+    fixture.stop().await;
+}
+
 /// §6.15, §12.6: a `swarm` takes S2 secrets for X2 members only, and an agent whose tools run beside
 /// its shell declares X1: its secret is refused before it is stored. A creator may set the minimum
 /// aside. The contained use then still waits until the member's authority names it.

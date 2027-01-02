@@ -60,11 +60,12 @@ async fn evidence_uses_running_bytes_and_never_trusts_the_artifacts_own_signer()
     assert_eq!(missing.configuration, expected.configuration);
     assert!(missing.signature.is_none());
     assert_eq!(missing.capabilities.len(), expected.capabilities.len());
+    assert!(missing.capabilities.values().all(|entry| {
+        entry.records(rtk_types::EvidenceStatus::Unimplemented) && !entry.meets_requirement()
+    }));
     assert!(
-        missing
-            .capabilities
-            .values()
-            .all(|entry| entry.statuses.is_empty() && !entry.meets_requirement())
+        missing.capabilities[&"controller.set".parse().unwrap()]
+            .records(rtk_types::EvidenceStatus::Unreviewed)
     );
     let signed = write(directory.path(), expected.clone(), &signer);
     assert_eq!(store.evidence(directory.path()).await.unwrap(), signed);
@@ -198,7 +199,16 @@ async fn one_of_two_signers_alone_is_not_believed() {
     let mut both = alone.clone();
     both.cosign(signed(&second)).unwrap();
     publish(&both);
-    assert_eq!(store.evidence(directory.path()).await.unwrap(), both);
+    let returned = store.evidence(directory.path()).await.unwrap();
+    assert_eq!(returned, both);
+    returned
+        .verify_threshold(
+            &[first.verifying_key(), second.verifying_key()],
+            2,
+            &both.build_hash,
+            &both.configuration,
+        )
+        .unwrap();
     // A signature under another manifest cannot be joined.
     let mut other = signed(&second);
     other.build_hash = [7; 32];

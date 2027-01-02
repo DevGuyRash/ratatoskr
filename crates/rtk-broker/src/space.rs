@@ -43,7 +43,8 @@ use rtk_types::{
     OpClass, Outcome, PrincipalId, RequestId, Seq, SpaceId, Timestamp, WakeLevel,
 };
 use rtk_wake::{
-    WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest, grant_wake,
+    CycleDecision, WakeBudgetLedger, WakeCoalescer, WakeCycleDetector, WakeGrantInput, WakeRequest,
+    grant_wake,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -5444,6 +5445,15 @@ where
             }
             .min(ceiling);
             let quiet = self.shared.quiet_hours_ceiling(txn, *target, now).await?;
+            for principal in pending.cycles.attempt(now, caller.principal, *target) {
+                rtk_env::log::note!(
+                    Info,
+                    rtk_env::log::Step::Policy,
+                    "wake loop quarantine ended after quiet",
+                    space = header.space,
+                    principal
+                );
+            }
             let grant = grant_wake(WakeGrantInput {
                 now,
                 sender: caller.principal,
@@ -5482,7 +5492,17 @@ where
             }
             if grant.granted != WakeLevel::None {
                 grants.insert(*target, grant.granted);
-                let _ = pending.cycles.record_edge(now, caller.principal, *target);
+                if let Ok(CycleDecision::Quarantine(participants)) =
+                    pending.cycles.record_edge(now, caller.principal, *target)
+                {
+                    rtk_env::log::note!(
+                        Warn,
+                        rtk_env::log::Step::Policy,
+                        "wake loop, its participants wake nobody here until it is quiet",
+                        space = header.space,
+                        participants = participants.len()
+                    );
+                }
             }
             if let Some(reduced) = grant.outcome() {
                 reduce(grant.coalesced_level.unwrap_or(grant.granted), reduced);

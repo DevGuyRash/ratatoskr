@@ -539,3 +539,29 @@ fn pc10_zero_retention_floor_is_not_a_conflict() {
             .all(|violation| violation.id.as_str() != "PC-10")
     );
 }
+
+#[test]
+fn controller_separation_is_independent_of_secret_custody() {
+    for (cc3, sc3) in [(true, false), (false, true), (true, true)] {
+        let facts = ConfigFacts {
+            controller_unseparated: cc3,
+            s2_recipient_unsupported: sc3,
+            s2_delivery: true,
+            ..neutral()
+        };
+        let report = validate(&facts);
+        assert_eq!(
+            report.prohibited.iter().any(|v| v.id.as_str() == "PC-41"),
+            sc3
+        );
+        let reason = &report
+            .reductions
+            .iter()
+            .find(|r| r.id.as_str() == "LR-19")
+            .unwrap()
+            .description;
+        assert_eq!(reason.contains("CC-3"), cc3);
+        assert_eq!(reason.contains("SC-3"), sc3);
+        assert_eq!(reason.contains("S2"), sc3);
+    }
+}

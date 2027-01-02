@@ -805,6 +805,79 @@ where
                 .is_none()
         );
     }
+    // PC-24 (§6.7 rule 8): the words are the target's own, and the reply would keep them for an hour
+    // although the target ends after ten minutes. The sender's own endpoint inherits the class, so
+    // only a device that does not can send this.
+    let mut short = Compose::new(
+        space,
+        info.main_thread,
+        Payload::Text(TextPayload {
+            text: "gone in ten minutes".into(),
+            supersedes: None,
+        }),
+    );
+    short.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterDuration {
+            after: DurationMs::from_mins(10),
+        }]),
+        hide_until_floor: false,
+    });
+    let short = alice.endpoint.send(short).await.unwrap();
+    a.wait_accepted(short, WAIT).await.unwrap();
+    let short = alice.endpoint.sent_ref(short).await.unwrap();
+    for (key, burn_class, refused) in [
+        (47, HeaderBurnClass::default(), true),
+        (
+            48,
+            HeaderBurnClass {
+                triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                    after: DurationMs::from_mins(10),
+                }]),
+                hide_until_floor: false,
+            },
+            false,
+        ),
+    ] {
+        let request_id = RequestId::from_bytes([key; 16]);
+        let header = PublicHeader {
+            request_id,
+            ancestry_digest: AncestryDigest::root(&space, &request_id),
+            idempotency_key: IdempotencyKey([key; 16]),
+            burn_class,
+            ..header_template.clone()
+        };
+        let mut body = SealedBody::new(
+            Payload::Text(TextPayload {
+                text: "a quoting reply".into(),
+                supersedes: None,
+            }),
+            raw.franking(),
+        );
+        body.reply_to = Some(short);
+        let excerpt = rtk_proto::Excerpt::Text("ten minutes".into());
+        body.quote = Some(rtk_proto::Quote {
+            excerpt_digest: rtk_sdk::excerpt_digest(&excerpt).unwrap(),
+            excerpt,
+        });
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reply = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.refusal(reply).await.unwrap().is_some()
+                    || member.endpoint.inbox_entry(reply).await.unwrap().is_some()
+            })
+            .await;
+            let refusal = member.endpoint.refusal(reply).await.unwrap();
+            assert_eq!(
+                refusal.map(|refusal| refusal.outcome),
+                refused.then_some(Outcome::QuoteWeakensClass)
+            );
+            let shown = member.endpoint.inbox_entry(reply).await.unwrap();
+            assert_eq!(shown.is_none(), refused);
+        }
+    }
     // A reference to another message than the one at that position, or to one that comes later:
     // the reply arrives, flagged, and its excerpt is not shown although the held message holds
     // those words (§6.7 rule 7).
