@@ -717,7 +717,7 @@ Slack takes two tokens and refuses each where the other belongs, so its bridge h
 | `slack` | The bot token | `chat:write`, `files:write`, `files:read`, and `channels:history`, `groups:history` and `im:history` for the events | `send`, `upload`, `download` | `https://files.slack.com` |
 | `slack-socket` | The app-level token | `connections:write` | `receive` | `wss://*.slack.com`, with `gateway_pin` `public` |
 
-Turn on Socket Mode and subscribe the bot to `message.channels`, `message.groups` and `message.im`. Without `slack-socket` the bridge posts and hears nothing. Without `slack` it does neither, because an attachment posts with that credential. The service's log names the entry that is missing.
+Turn on Socket Mode and subscribe the bot to `message.channels`, `message.groups` and `message.im`. The bridge ignores the separate `app_mention` notification for the same post. Without `slack-socket` the bridge posts and hears nothing. Without `slack` it does neither, because an attachment posts with that credential. The service's log names the entry that is missing.
 
 Slack names the host of the socket anew each time and publishes no list. `wss://*.slack.com` therefore stands for any one host directly below `slack.com`, and the activation you confirm says so. Only this use may have it, and the token does not go to that host, but what that host sends counts as coming from Slack. Everywhere else the address is exact.
 

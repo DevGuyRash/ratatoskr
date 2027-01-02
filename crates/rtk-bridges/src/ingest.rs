@@ -587,7 +587,7 @@ impl Verifier {
                     }
                     _ => {}
                 }
-                if json.pointer("/event/bot_id").is_some()
+                if redundant_mention(&json) || json.pointer("/event/bot_id").is_some()
                     || json.pointer("/event/subtype").and_then(|v| v.as_str())
                         == Some("bot_message")
                 {
@@ -1007,6 +1007,12 @@ impl Ingest {
             .map_err(mapped)
     }
 }
+// The configured message.* subscriptions carry the post itself. app_mention
+// describes the same post under a separate delivery ID.
+fn redundant_mention(json: &serde_json::Value) -> bool {
+    json.pointer("/event/type").and_then(|t| t.as_str()) == Some("app_mention")
+}
+
 fn slack_json(body: &[u8]) -> Result<serde_json::Value> {
     if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
         if json.get("bridge_command").is_some() {
@@ -1411,7 +1417,7 @@ pub(crate) fn connection_event(
             {
                 return Err(Outcome::SignatureInvalid.into());
             }
-            if json.pointer("/event/bot_id").is_some()
+            if redundant_mention(&json) || json.pointer("/event/bot_id").is_some()
                 || json.pointer("/event/subtype").and_then(|v| v.as_str()) == Some("bot_message")
             {
                 return Err(Outcome::PolicyDenied.into());
