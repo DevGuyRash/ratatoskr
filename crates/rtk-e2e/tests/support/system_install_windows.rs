@@ -558,6 +558,43 @@ fn nothing_is_there() {
     }
 }
 
+/// Everything this machine has on the services when the proof failed.
+fn say_what_the_services_said(since: std::time::Duration) {
+    // Their own diagnostics are closed to an administrator too, but not to the right to make backups.
+    let copy = tempfile::tempdir().unwrap();
+    let _ = run(Command::new(system("robocopy.exe"))
+        .args([data().join("services").as_path(), copy.path()])
+        .args([
+            "/E", "/B", "/COPY:DT", "/XJ", "/R:0", "/W:0", "/NFL", "/NDL", "/NP",
+        ]));
+    for service in all_services() {
+        let (_, state, _) = run(Command::new(system("sc.exe")).args(["queryex", &service]));
+        println!("---- {service}\n{state}");
+        let directory = data().join("services").join(&service);
+        for log in ["service.log", "service.log.old"] {
+            let log = directory.join(log);
+            println!(
+                "{}:\n{}",
+                log.display(),
+                fs::read_to_string(&log).unwrap_or_else(|error| error.to_string())
+            );
+        }
+        for directory in [&directory, &directory.join("state")] {
+            let (_, list, _) = run(Command::new(system("icacls.exe")).arg(directory));
+            println!("{list}");
+        }
+        let copy = copy.path().join(&service);
+        crate::service_diagnostics::print(&copy);
+        crate::service_diagnostics::print(&copy.join("state"));
+    }
+    println!("pipes: {:#?}", pipes());
+    let events = format!(
+        "Get-WinEvent -ErrorAction SilentlyContinue -FilterHashtable @{{LogName='System','Application'; Level=1,2,3; StartTime=(Get-Date).AddSeconds(-{})}} | Where-Object Message -Match 'rtk' | Select-Object -First 40 | Format-List TimeCreated, ProviderName, Id, Message",
+        since.as_secs() + 5
+    );
+    println!("{}", run(powershell().args(["-Command", &events])).1);
+}
+
 fn check_people() {
     let users = must(powershell().args([
         "-Command",
@@ -638,18 +675,7 @@ fn prove() {
     }))
     .is_ok();
     if !passed {
-        for service in all_services() {
-            let (_, state, _) = run(Command::new(system("sc.exe")).args(["queryex", &service]));
-            println!("---- {service}\n{state}");
-            for log in ["service.log", "service.log.old"] {
-                let log = data().join("services").join(&service).join(log);
-                println!(
-                    "{}:\n{}",
-                    log.display(),
-                    fs::read_to_string(&log).unwrap_or_else(|error| error.to_string())
-                );
-            }
-        }
+        say_what_the_services_said(proof.started.elapsed());
         if installed().exists() {
             let _ = run(Command::new(installed()).args(["install", "--system", "--uninstall"]));
         }

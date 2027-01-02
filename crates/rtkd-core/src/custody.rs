@@ -978,6 +978,9 @@ enum Command {
         /// The secrets that may go in, as the daemon found them to stand.
         standing: rtk_custodian::backup::Standing,
     },
+    /// Whose feed of revocations to read, from an endpoint that runs its own broker: nobody else
+    /// could say. What an administrator pinned stays.
+    OwnBroker(rtk_crypto::VerifyingKey),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustodianInfo {
@@ -1802,15 +1805,28 @@ impl CustodianPeer {
             let key = rtk_crypto::sha256(call.passport.statement.handle.as_bytes());
             return decode(&role.platform_call(key, encode(&request)?).await?);
         }
-        match decode(
-            &self
-                .command(encode(&Command::Gate(Box::new(request)))?)
-                .await?,
-        )? {
+        let reads_feed = matches!(&request, GateCall::Feed { .. });
+        let command = encode(&Command::Gate(Box::new(request)))?;
+        let ask = async || match decode(&self.command(command.clone()).await?)? {
             Answer::Gate(answer) => Ok(*answer),
             Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian gate")),
             _ => Err(Error::malformed("custodian gate reply")),
+        };
+        let answer = ask().await?;
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
+        if let Self::Service(peer) = self
+            && reads_feed
+            && matches!(&answer, GateAnswer::Refused(Outcome::PolicyInputStale))
+            && peer.name_own_broker().await?
+        {
+            return ask().await;
         }
+        Ok(answer)
     }
     /// Bind an ingest connection to an already authenticated creating principal. This is a
     /// gate-only method; the HTTP layer must resolve the principal from its own enrollment.
@@ -2557,6 +2573,23 @@ impl Calls {
                     return Ok(Answer::Refused(Outcome::PolicyInputStale));
                 };
                 match provisioned {
+                    Ok(()) => Answer::Description(Box::new((*self.info()).clone())),
+                    Err(error) => Answer::Refused(error.outcome),
+                }
+            }
+            Ok(Command::OwnBroker(key)) => {
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "macos",
+                    target_os = "freebsd",
+                    windows
+                ))]
+                if let Some(installed) = &self.installed
+                    && installed.names_broker()?
+                {
+                    return Ok(Answer::Refused(Outcome::PolicyDenied));
+                }
+                match self.custodian.pin_feed(key) {
                     Ok(()) => Answer::Description(Box::new((*self.info()).clone())),
                     Err(error) => Answer::Refused(error.outcome),
                 }

@@ -38,6 +38,9 @@ mod release_records;
 #[cfg(windows)]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[cfg(windows)]
+#[path = "support/service_diagnostics.rs"]
+mod service_diagnostics;
 
 #[cfg(windows)]
 fn main() {

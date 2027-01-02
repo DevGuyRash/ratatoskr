@@ -579,7 +579,8 @@ impl AgentWorker {
 
 /// Whether what confinement keeps away would come back in through the workspace (§17.5).
 pub(crate) fn overlaps(workspace: &Path, private: &Path) -> bool {
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let real =
+        |path: &Path| rtk_crypto::private_fs::canonical(path).unwrap_or_else(|_| path.to_owned());
     let (workspace, private) = (real(workspace), real(private));
     private.starts_with(&workspace) || workspace.starts_with(&private)
 }

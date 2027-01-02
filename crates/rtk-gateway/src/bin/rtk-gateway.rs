@@ -59,9 +59,12 @@ async fn run() {
             "{}",
             serde_json::json!({"outcome":error.outcome(),"reason":error.reason})
         );
-        rtk_sdk::services::env::log::failure(
+        rtk_sdk::services::env::log::note!(
+            Error,
             rtk_sdk::services::env::log::Step::Gateway,
-            &error.outcome(),
+            "gateway command failed",
+            outcome = error.outcome(),
+            development_detail = error.reason.to_string()
         );
         rtk_sdk::services::env::log::exit(false);
         std::process::exit(i32::from(api::outcomes::exit_code(&error.outcome())));

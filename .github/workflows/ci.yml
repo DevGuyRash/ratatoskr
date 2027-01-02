@@ -712,7 +712,7 @@
         {
           "name": "Check interrupted HTTP uses in a separate custodian process",
           "if": "${{ !cancelled() }}",
-          "run": "cargo test --locked -p rtk-custodian --features adapter-reference --test http_use an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call -- --exact"
+          "run": "cargo test --locked -p rtk-custodian --features adapter-reference,test-support --test http_use an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call -- --exact"
         },
         {
           "name": "Keep the proof",
@@ -774,7 +774,7 @@
         },
         {
           "name": "Try the pipes and the protected key",
-          "run": "cargo test --locked -p rtk-ipc -p rtk-crypto --lib --test local --test keystore"
+          "run": "cargo test --locked -p rtk-ipc -p rtk-crypto --lib --test local --test container --test keystore"
         },
         {
           "name": "Install the services, attack them, upgrade and remove them",

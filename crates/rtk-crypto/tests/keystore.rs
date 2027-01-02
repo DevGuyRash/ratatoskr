@@ -573,6 +573,23 @@ fn unsupported_private_files_refuse_before_creating_or_altering_any_files() {
     }
 }
 
+/// A service's log is the first thing below its state directory, which is private from then on too.
+#[cfg(windows)]
+#[test]
+fn a_private_directory_makes_the_missing_ones_above_it_private_and_refuses_one_that_others_reach() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("service").join("state");
+    rtk_crypto::private_fs::directory(state.join("logs")).unwrap();
+    rtk_crypto::private_fs::directory(&state).unwrap();
+    rtk_crypto::private_fs::directory(temp.path().join("service")).unwrap();
+
+    let inherited = temp.path().join("inherited");
+    fs::create_dir(&inherited).unwrap();
+    let error = rtk_crypto::private_fs::directory(&inherited).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("inherited"), "{error}");
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_owner_only_directory_keeps_encrypted_keys_bound_to_the_machine() {

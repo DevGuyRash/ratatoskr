@@ -250,6 +250,24 @@ fn require_local_disk(path: &Path) -> Result<(), IpcError> {
     Ok(())
 }
 
+/// The one name of `directory`. A client may not look into the directory of another account's
+/// service, which its server could: then what may be looked at is resolved and the rest stands as
+/// it was named. Who serves the pipe is checked on the pipe itself ([`peer_credentials`]).
+fn resolved(directory: &Path) -> io::Result<PathBuf> {
+    match canonical(directory) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            match (directory.parent(), directory.file_name()) {
+                (Some(parent), Some(leaf)) => Ok(resolved(parent)?.join(leaf)),
+                _ => Ok(match directory.to_str() {
+                    Some(root) if !root.starts_with(r"\\") => format!(r"\\?\{root}").into(),
+                    _ => directory.into(),
+                }),
+            }
+        }
+        result => result,
+    }
+}
+
 /// The part of a pipe's name that its path decides.
 fn name(path: &Path, create_parent: bool) -> Result<String, IpcError> {
     if path.as_os_str().is_empty() || path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -264,7 +282,7 @@ fn name(path: &Path, create_parent: bool) -> Result<String, IpcError> {
     if create_parent {
         std::fs::create_dir_all(parent)?;
     }
-    let path = canonical(parent)?.join(leaf);
+    let path = resolved(parent)?.join(leaf);
     require_local_disk(&path)?;
     let mut hash = Sha256::new();
     for unit in path.as_os_str().encode_wide() {

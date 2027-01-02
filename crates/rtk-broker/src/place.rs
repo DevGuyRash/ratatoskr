@@ -19,6 +19,7 @@
 //! with it, wherever it runs; an image or a snapshot of a disk or a file system that was put back into
 //! the same machine; and files written back over the existing ones. Where the journals are kept
 //! elsewhere and went on since, `tenure` finds these out.
+use rtk_crypto::private_fs::canonical;
 use rtk_env::log::{Step, note};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -145,7 +146,7 @@ pub fn standing(directory: &Path) -> io::Result<Standing> {
         Ok(Claim::Copy) => Standing::Copy(Copied::Declared),
         Ok(Claim::Moved(moved)) => Standing::Moved(moved),
         Ok(Claim::Here(claimed)) => {
-            let here = Place::of(&file, &directory.canonicalize()?)?;
+            let here = Place::of(&file, &canonical(directory)?)?;
             if claimed == here {
                 Standing::Here
             } else if claimed.machine != here.machine {
@@ -287,7 +288,7 @@ pub(crate) fn same_directory(one: &Path, other: &Path) -> io::Result<bool> {
     }
     #[cfg(not(unix))]
     {
-        Ok(one.canonicalize()? == other.canonicalize()?)
+        Ok(canonical(one)? == canonical(other)?)
     }
 }
 
@@ -369,7 +370,7 @@ fn check_owner(
 impl Personal {
     /// Called only after the durable restore declaration, while both locks are held.
     pub(crate) fn remember(&self, directory: &Path) -> crate::BrokerResult<()> {
-        let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
+        let directory = canonical(directory).map_err(|e| at(directory, e))?;
         let bytes = serde_json::to_vec(&directory).map_err(|e| at(&directory, e))?;
         for path in [directory.join("progress-owner"), self.records.join("owner")] {
             crate::witnessing::persist(&path, &bytes)
@@ -394,7 +395,7 @@ pub(crate) fn personal(
     restored: bool,
     progress_dir: Option<&Path>,
 ) -> crate::BrokerResult<Personal> {
-    let directory = directory.canonicalize().map_err(|e| at(directory, e))?;
+    let directory = canonical(directory).map_err(|e| at(directory, e))?;
     let installation = if directory.ends_with("broker") {
         directory.parent().unwrap_or(&directory)
     } else {

@@ -259,7 +259,7 @@ impl OperatorFile {
             _ => return Ok(()),
         };
         let directory = directory(path);
-        let directory = directory.canonicalize().unwrap_or(directory.into());
+        let directory = rtk_crypto::private_fs::canonical(directory).unwrap_or(directory.into());
         if crate::service::Service::of_state(&directory)
             .is_some_and(|service| service.configured(kind, "rce").exists())
         {

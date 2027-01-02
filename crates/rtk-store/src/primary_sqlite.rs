@@ -64,7 +64,7 @@ impl SqlitePrimaryStore {
 
     fn from_database(path: Option<&Path>, database: Database) -> StoreResult<Self> {
         let path = path
-            .map(std::fs::canonicalize)
+            .map(rtk_crypto::private_fs::canonical)
             .transpose()
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Self {

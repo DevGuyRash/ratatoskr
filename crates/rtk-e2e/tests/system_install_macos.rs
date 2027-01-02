@@ -35,6 +35,9 @@ mod release_records;
 #[cfg(target_os = "macos")]
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[cfg(target_os = "macos")]
+#[path = "support/service_diagnostics.rs"]
+mod service_diagnostics;
 
 #[cfg(target_os = "macos")]
 fn main() {

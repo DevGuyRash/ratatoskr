@@ -3117,7 +3117,7 @@ async fn run(
     };
     let startup = log::Span::begin(Step::Attach, None);
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
-    let state_dir = state_dir.canonicalize()?;
+    let state_dir = rtk_crypto::private_fs::canonical(state_dir)?;
     // Before anything of it reaches the network.
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
     #[cfg(feature = "broker")]

@@ -226,6 +226,10 @@ pub enum IpcError {
     /// A secure socket directory or socket path failed validation.
     #[error("insecure socket path")]
     InsecureSocketPath,
+    /// A private directory could not be made, or others than this account may use it.
+    #[cfg(windows)]
+    #[error("insecure directory: {0}")]
+    InsecureDirectory(#[source] std::io::Error),
     /// The expected Host value was not a loopback address.
     #[error("invalid loopback Host")]
     InvalidLoopbackHost,
@@ -252,6 +256,8 @@ impl HasOutcome for IpcError {
             | IpcError::OriginRejected
             | IpcError::AuthorizationRejected
             | IpcError::InsecureSocketPath => Outcome::PolicyDenied,
+            #[cfg(windows)]
+            IpcError::InsecureDirectory(_) => Outcome::PolicyDenied,
             // Authentication has not completed, so no operation can have started.
             IpcError::PeerRequired | IpcError::HandshakeTimedOut => Outcome::TargetUnavailable,
             IpcError::CapabilityAbsent => Outcome::CapabilityAbsent,
@@ -1182,7 +1188,7 @@ mod parser_tests {
 pub fn ensure_secure_socket_dir(path: impl AsRef<Path>) -> Result<(), IpcError> {
     rtk_crypto::private_fs::directory(path).map_err(|e| {
         if e.kind() == ErrorKind::PermissionDenied {
-            IpcError::InsecureSocketPath
+            IpcError::InsecureDirectory(e)
         } else {
             IpcError::Io(e)
         }

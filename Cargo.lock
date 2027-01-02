@@ -6836,6 +6836,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "widestring",
+ "win-custody",
  "windows-permissions",
  "windows-sys 0.61.2",
  "zeroize",

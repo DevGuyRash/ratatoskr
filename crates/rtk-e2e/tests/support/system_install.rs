@@ -2306,9 +2306,10 @@ fn with_a_security_key(options: &[String]) {
     let put = |uses: &dyn Fn(&mut Value)| {
         let put = put_with("endpoint", &up, &up["solo"]["space"], &value, uses);
         refused(&put, "imported, pending-activation");
-        put["reply"]["proposal_id"].as_str().unwrap().to_owned()
+        put
     };
-    let bound = put(&|policy| {
+    let proposal = |put: &Value| put["reply"]["proposal_id"].as_str().unwrap().to_owned();
+    let asked = put(&|policy| {
         policy["bound_uses"] = json!([{
             "adapter": "webhook-verify",
             "operation": "verify",
@@ -2323,12 +2324,35 @@ fn with_a_security_key(options: &[String]) {
             "rate": {"uses": 1000, "per": 60_000},
         }]);
     });
+    let bound = proposal(&asked);
     let confirm = ["confirm", bound.as_str(), "--security-key"];
     refused(&with_key(OPERATOR, &confirm), "separation-required");
     let before = key.touches();
     let activated = with_key(PERSON, &confirm);
     assert_eq!(activated["reply"]["status"], "completed", "{activated}");
     assert_eq!(key.touches(), before + 1);
+    // Nobody but this endpoint could tell the custodian whose feed of revocations to read: it runs
+    // its own broker, and no administrator named another.
+    let (_, policy) = activation("endpoint", &asked);
+    let judged = eventually("the secret's use beside the endpoint's own broker", || {
+        let reply = secret_use(
+            &up["solo"]["space"],
+            &policy.handle,
+            "bound:webhook-verify:verify",
+            json!({
+                "parameters": {
+                    "msg_id": "event-1",
+                    "timestamp": rtk_env::SystemClock.now().as_millis() / 1000,
+                    "signature": format!("v1,{}", data_encoding::BASE64.encode(&[7; 32])),
+                },
+                "content_base64": data_encoding::BASE64.encode(b"{}"),
+            }),
+        );
+        (reply["reply"]["status"] == "completed")
+            .then(|| reply["reply"]["result"].clone())
+            .ok_or_else(|| reply.to_string())
+    });
+    assert_eq!(judged["output"]["valid"], false, "{judged}");
     let through = put(&|policy| {
         policy["acknowledgments"] = json!(["acknowledged: reveal-equivalent"]);
         policy["contained_uses"] = json!([{
@@ -2337,6 +2361,7 @@ fn with_a_security_key(options: &[String]) {
             "rate": {"uses": 100, "per": 60_000},
         }]);
     });
+    let through = proposal(&through);
     let confirm = ["confirm", through.as_str(), "--security-key"];
     refused(&with_key(OPERATOR, &confirm), "separation-required");
     let before = key.touches();
@@ -2845,15 +2870,8 @@ fn create_with(
 ) -> SecretHandleId {
     create_in(service, up, &up["solo"]["space"], value, uses)
 }
-fn create_in(
-    service: &str,
-    up: &Value,
-    space: &Value,
-    value: &str,
-    uses: impl FnOnce(&mut Value),
-) -> SecretHandleId {
-    let put = put_with(service, up, space, value, uses);
-    refused(&put, "imported, pending-activation");
+/// The proposal by which `service` asks for `put`'s activation, and the policy it asks for.
+fn activation(service: &str, put: &Value) -> (Value, rtk_secrets::policy::UsePolicy) {
     let proposal = result(rtk(
         OPERATOR,
         &[
@@ -2870,6 +2888,18 @@ fn create_in(
         serde_json::from_value(proposal["proposal"].clone()).unwrap();
     let (policy, _) =
         rtkd_core::ops::secret::activation_decision(&shown.decode().unwrap().decision).unwrap();
+    (proposal, policy)
+}
+fn create_in(
+    service: &str,
+    up: &Value,
+    space: &Value,
+    value: &str,
+    uses: impl FnOnce(&mut Value),
+) -> SecretHandleId {
+    let put = put_with(service, up, space, value, uses);
+    refused(&put, "imported, pending-activation");
+    let (proposal, policy) = activation(service, &put);
     // The human reads the decision on their other device and types back the code it shows.
     let (rendered, confirmation) = phone(Service::parse(service).unwrap()).confirm(
         &program("rtkd"),

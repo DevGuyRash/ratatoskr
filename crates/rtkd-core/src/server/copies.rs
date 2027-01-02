@@ -7,6 +7,7 @@
 use super::{Layout, upkeep::WITNESSED};
 use crate::{Error, Result, ops::domain};
 use rtk_broker::place::{self, Copied, Held, Move};
+use rtk_crypto::private_fs::canonical;
 use rtk_env::log::{Step, note};
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
@@ -104,8 +105,8 @@ impl Layout {
     pub fn require_own_broker(&self) -> Result<()> {
         let config =
             rtk_broker::BrokerConfig::load(&self.broker_configuration()).map_err(domain)?;
-        let named = config.state.dir.canonicalize().ok();
-        if named == Some(self.broker().canonicalize()?) {
+        let named = canonical(&config.state.dir).ok();
+        if named == Some(canonical(self.broker())?) {
             return Ok(());
         }
         Err(Error::refused(
@@ -129,7 +130,7 @@ pub fn require_original(state: &Path) -> Result<bool> {
     if place::standing(state)? == place::Standing::Unclaimed {
         return Ok(false);
     }
-    let state = state.canonicalize()?;
+    let state = canonical(state)?;
     let layout = Layout::new(state.parent().unwrap_or(&state))?;
     let refused = |context| Err(Error::refused(Outcome::PolicyDenied, context));
     match layout.standing()? {

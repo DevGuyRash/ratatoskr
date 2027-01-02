@@ -180,12 +180,22 @@ async fn handle(root: &Path, mut pipe: ipc::LocalStream) -> Result<()> {
 
 pub async fn run(root: &Path) -> Result<()> {
     if !private_fs::in_container() || account(root)? != ipc::current_user_id() {
-        return Err(Outcome::PolicyDenied.into());
+        return Err(Error::new(
+            Outcome::PolicyDenied,
+            "the installed gateway runs only in its service's own container and account",
+        ));
     }
-    private_fs::check_directory(root).map_err(denied)?;
-    let listener = ipc::PeerListener::bind(root.join(PIPE), ipc::ADMINISTRATORS)
+    let refused = |error: String| Error::new(Outcome::PolicyDenied, error);
+    private_fs::check_directory(root).map_err(|error| refused(error.to_string()))?;
+    let pipe = root.join(PIPE);
+    let listener = ipc::PeerListener::bind(&pipe, ipc::ADMINISTRATORS)
         .await
-        .map_err(denied)?;
+        .map_err(|error| {
+            refused(format!(
+                "listening for the administrators at {}: {error}",
+                pipe.display()
+            ))
+        })?;
     let active = root.join("active");
     let serve = async {
         loop {

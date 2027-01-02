@@ -58,6 +58,11 @@ impl Administered {
         crate::service::Installation::load().is_ok_and(|installation| installation.agents_apart())
     }
 
+    /// Whether an administrator pinned the broker whose feed of revocations counts.
+    pub fn names_broker(&self) -> Result<bool> {
+        Ok(crate::service::feed_broker(self.service)?.is_some())
+    }
+
     fn read(&self) -> Result<Option<Pin>> {
         match std::fs::read(self.service.custodian_state().join("backup-signer.rce")) {
             Ok(bytes) => decode(&bytes).map(Some),

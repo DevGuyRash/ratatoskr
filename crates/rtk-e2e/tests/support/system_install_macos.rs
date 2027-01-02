@@ -831,6 +831,50 @@ fn nothing_is_there() {
     }
 }
 
+/// Everything this machine has on the services when the proof failed: what launchd and the services
+/// themselves say, and what macOS says of a program that it ended before it could say anything.
+fn say_what_the_services_said(since: Duration) {
+    for service in [Service::Endpoint, Service::Gateway] {
+        for (label, state) in [
+            (service.custodian_launchd_label(), service.custodian_state()),
+            (service.launchd_label(), service.state()),
+        ] {
+            println!("---- {label}\n{}", launchd(&label).1);
+            let log = fs::read_to_string(format!("/var/log/ratatoskr/{label}.log"));
+            println!("{}", log.unwrap_or_else(|error| error.to_string()));
+            crate::service_diagnostics::print(&state);
+        }
+    }
+    let system = run(Command::new("/usr/bin/log").args([
+        "show",
+        "--style",
+        "compact",
+        "--last",
+        &format!("{}m", since.as_secs() / 60 + 1),
+        "--predicate",
+        "(eventMessage CONTAINS 'rtk-' OR eventMessage CONTAINS 'org.ratatoskr') AND (process == 'kernel' OR process == 'launchd' OR process == 'secinitd' OR process == 'sandboxd' OR process == 'amfid' OR process BEGINSWITH 'containermanagerd')",
+    ]))
+    .1;
+    let lines: Vec<&str> = system.lines().collect();
+    println!(
+        "---- the system's log\n{}",
+        lines[lines.len().saturating_sub(200)..].join("\n")
+    );
+    let mut crashes = Vec::new();
+    files("/Library/Logs/DiagnosticReports".as_ref(), &mut crashes);
+    for crash in crashes.iter().filter(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        name.starts_with("rtk")
+    }) {
+        let text = fs::read_to_string(crash).unwrap_or_default();
+        println!(
+            "---- {}\n{}",
+            crash.display(),
+            text.chars().take(6000).collect::<String>()
+        );
+    }
+}
+
 type Person = (&'static str, &'static str);
 const PEOPLE: [Person; 2] = [(OPERATOR, "2001"), (OTHER, "2002")];
 
@@ -890,22 +934,13 @@ fn prove(directory: &Path) {
     };
     proof.write(false);
     let mut created = Vec::new();
+    let started = proof.started;
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         steps(&mut proof, &mut created)
     }))
     .is_ok();
     if !passed {
-        for label in [
-            Service::Endpoint.custodian_launchd_label(),
-            Service::Endpoint.launchd_label(),
-        ] {
-            let log = fs::read_to_string(format!("/var/log/ratatoskr/{label}.log"));
-            println!(
-                "---- {label}\n{}\n{}",
-                launchd(&label).1,
-                log.unwrap_or_else(|error| error.to_string())
-            );
-        }
+        say_what_the_services_said(started.elapsed());
         if let Some(own) = rtkd_core::service::own_installer() {
             let _ = run(Command::new(own).args(["install", "--system", "--uninstall"]));
         }

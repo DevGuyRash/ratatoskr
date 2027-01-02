@@ -470,10 +470,7 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
         windows
     ))]
     if Service::of_state(state).is_some() || {
-        #[cfg(windows)]
         let path = rtk_crypto::private_fs::canonical(state)?;
-        #[cfg(not(windows))]
-        let path = state.canonicalize()?;
         Service::of_state(&path).is_some()
     } {
         return configuration(Service::Endpoint, "release-history")?

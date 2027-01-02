@@ -754,7 +754,7 @@ impl Delegates {
     /// What the sandbox keeps away must not come back in through the workspace.
     fn check_workspace(&self, workspace: &Path) -> Result<()> {
         for kept in self.private_directories() {
-            let kept = kept.canonicalize()?;
+            let kept = rtk_crypto::private_fs::canonical(kept)?;
             if kept.starts_with(workspace) || workspace.starts_with(&kept) {
                 return Err(Error::denied("the workspace holds the daemon's own state"));
             }

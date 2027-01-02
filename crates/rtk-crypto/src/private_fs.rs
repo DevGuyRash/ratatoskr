@@ -132,6 +132,12 @@ fn create_new(path: &Path, mut options: OpenOptions) -> io::Result<File> {
     }
 }
 
+/// The one name of what is at `path`.
+#[cfg(not(windows))]
+pub fn canonical(path: impl AsRef<Path>) -> io::Result<std::path::PathBuf> {
+    path.as_ref().canonicalize()
+}
+
 #[cfg(windows)]
 pub use windows::{
     CONTAINERS, canonical, check_directory, check_file, check_parent, directory, in_container,
@@ -159,6 +165,13 @@ mod windows {
 
     fn deny() -> io::Error {
         io::ErrorKind::PermissionDenied.into()
+    }
+    fn refuse(reason: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::PermissionDenied, reason)
+    }
+    /// Say what failed and where. Whoever reads a service's log cannot look into its directories.
+    fn at(step: &str, path: &Path, error: &io::Error) -> io::Error {
+        io::Error::new(error.kind(), format!("{step} {}: {error}", path.display()))
     }
 
     /// Whether this process runs in an AppContainer, by its own token. One that cannot tell is not
@@ -291,7 +304,7 @@ mod windows {
                 !metadata.is_file()
             }
         {
-            return Err(deny());
+            return Err(refuse("it is a link or of another kind"));
         }
         let user = current_process_sid()?;
         let policy = GetSecurityInfo(
@@ -305,11 +318,15 @@ mod windows {
         if in_container() {
             allowed.push(CONTAINERS.parse()?);
         }
-        if policy.owner() != Some(&*user) || list.len() as usize != allowed.len() {
-            return Err(deny());
+        if policy.owner() != Some(&*user) {
+            return Err(refuse("it belongs to another account"));
+        }
+        let open = || refuse("its permissions are not this account's alone");
+        if list.len() as usize != allowed.len() {
+            return Err(open());
         }
         for (place, sid) in (0..).zip(&allowed) {
-            let ace = list.get_ace(place).ok_or_else(deny)?;
+            let ace = list.get_ace(place).ok_or_else(open)?;
             if ace.ace_type() != AceType::ACCESS_ALLOWED_ACE_TYPE
                 || ace.sid() != Some(&**sid)
                 || directory
@@ -320,7 +337,7 @@ mod windows {
                             .flags()
                             .intersects(AceFlags::InheritOnly | AceFlags::NoPropagateInherit))
             {
-                return Err(deny());
+                return Err(open());
             }
         }
         Ok(())
@@ -337,20 +354,43 @@ mod windows {
             .open(path)
     }
 
-    /// Provision only a newly created directory. An existing directory must
-    /// already be private. Never rewrite another application's permissions.
+    /// Provision only a newly created directory, and those above it that were missing: one made
+    /// with the permissions of its parent would itself be refused here later. An existing
+    /// directory must already be private. Never rewrite another application's permissions.
     pub fn directory(path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if make(path)? {
+            Ok(())
+        } else {
+            check_directory(path)
         }
-        match std::fs::create_dir(path) {
-            Ok(()) => restrict_empty_directory(path),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                inspect(&dir_handle(path, 0)?, true)
+    }
+
+    /// Whether `path` was made now. One that was there already is not looked at.
+    fn make(path: &Path) -> io::Result<bool> {
+        let create = || match std::fs::create_dir(path) {
+            Ok(()) => restrict_empty_directory(path)
+                .map(|()| true)
+                .map_err(|error| at("closing the new directory", path, &error)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        };
+        match (create(), path.parent()) {
+            (Err(error), Some(parent))
+                if error.kind() == io::ErrorKind::NotFound && !parent.as_os_str().is_empty() =>
+            {
+                make(parent)?;
+                create()
             }
-            Err(e) => Err(e),
+            (made, _) => made,
         }
+        .map_err(|error| {
+            if error.get_ref().is_some() {
+                error
+            } else {
+                at("making the directory", path, &error)
+            }
+        })
     }
 
     /// Set the ACL on a newly allocated, empty directory owned by this user.
@@ -408,7 +448,9 @@ mod windows {
 
     /// Inspect an existing directory without creating or repairing it.
     pub fn check_directory(path: &Path) -> io::Result<()> {
-        inspect(&dir_handle(path, 0)?, true)
+        dir_handle(path, 0)
+            .and_then(|directory| inspect(&directory, true))
+            .map_err(|error| at("checking the private directory", path, &error))
     }
 
     /// Verify the directory that will supply a new file's inherited ACL.
@@ -417,7 +459,7 @@ mod windows {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        inspect(&dir_handle(parent, 0)?, true)
+        check_directory(parent)
     }
 
     /// Validate the object just opened, independently of its file name.

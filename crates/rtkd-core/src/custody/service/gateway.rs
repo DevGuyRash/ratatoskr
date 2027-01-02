@@ -66,6 +66,8 @@ pub async fn gateway_service(stop: impl Future<Output = ()>) -> Result<()> {
     let mut child = command
         .env_remove("CREDENTIALS_DIRECTORY")
         .env_remove("NOTIFY_SOCKET")
+        // Beside this process's own, where an administrator looks for both.
+        .envs(rtk_env::log::child_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)

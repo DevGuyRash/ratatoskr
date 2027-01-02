@@ -41,5 +41,8 @@ proptest.workspace = true
 rand_chacha.workspace = true
 tempfile.workspace = true
 
+[target.'cfg(windows)'.dev-dependencies]
+win-custody.workspace = true
+
 [lints]
 workspace = true

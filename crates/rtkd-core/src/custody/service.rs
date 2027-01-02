@@ -492,6 +492,28 @@ impl ServicePeer {
         .await
     }
 
+    /// Tell the custodian the key of the broker that this service runs itself, if it does and no
+    /// administrator pinned another. The broker's key lies in this account's own files, so this
+    /// word is worth what a feed signed with it is. The custodian forgets it when it restarts.
+    pub(super) async fn name_own_broker(&self) -> Result<bool> {
+        let state = self.service.state();
+        if crate::service::feed_broker(self.service)?.is_some()
+            || crate::endpoint::load_remote_provision(&state)?.is_some()
+        {
+            return Ok(false);
+        }
+        let (key, _) = rtk_sdk::local_broker::existing_identity(&state.join("broker"))
+            .map_err(super::domain)?;
+        match decode(&self.call(&encode(&Command::OwnBroker(key))?).await?)? {
+            Answer::Description(_) => Ok(true),
+            Answer::Refused(outcome) => Err(Error::refused(
+                outcome,
+                "the custodian did not take the key of this service's own broker",
+            )),
+            _ => Err(Error::malformed("custodian broker reply")),
+        }
+    }
+
     /// The statement digest both verified and published, if they are one.
     fn established(&self) -> Option<[u8; 32]> {
         let accepted = *lock(&self.accepted);

@@ -453,8 +453,7 @@ pub(crate) async fn hold(directory: &std::path::Path) -> BrokerResult<place::Hel
 }
 
 fn claim(directory: &std::path::Path) -> BrokerResult<()> {
-    directory
-        .canonicalize()
+    rtk_crypto::private_fs::canonical(directory)
         .and_then(|path| place::claim(directory, &path))
         .map_err(unusable)
 }
@@ -1060,8 +1059,7 @@ async fn launch_stores(
 fn successor_settings(config: &BrokerConfig, job: &Job) -> BrokerResult<()> {
     let dir = &config.state.dir;
     if let Some(witnessing) = own_witnessing(config)?
-        && dir
-            .canonicalize()
+        && rtk_crypto::private_fs::canonical(dir)
             .is_ok_and(|state| witnessing.retained_heads.starts_with(state))
     {
         return Err(BrokerError::Config(

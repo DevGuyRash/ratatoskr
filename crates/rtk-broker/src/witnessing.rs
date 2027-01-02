@@ -370,16 +370,14 @@ impl Publisher {
         keys: &crate::BrokerKeys,
     ) -> BrokerResult<Self> {
         config.policy.validate()?;
-        let state = state
-            .canonicalize()
+        let state = rtk_crypto::private_fs::canonical(state)
             .map_err(|e| BrokerError::Config(e.to_string()))?;
         let parent = config
             .retained_heads
             .parent()
             .ok_or_else(|| BrokerError::refused(Outcome::Malformed))?;
         std::fs::create_dir_all(parent).map_err(|e| BrokerError::Config(e.to_string()))?;
-        let parent = parent
-            .canonicalize()
+        let parent = rtk_crypto::private_fs::canonical(parent)
             .map_err(|e| BrokerError::Config(e.to_string()))?;
         if !config.retained_heads.is_absolute() || parent.starts_with(&state) {
             return Err(BrokerError::Config(
