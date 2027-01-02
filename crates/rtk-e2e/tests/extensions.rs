@@ -1170,7 +1170,7 @@ async fn an_endpoint_extension_runs_in_a_separate_confined_process_that_dies_wit
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_declared_log_destinations_are_published_and_always_sanitized() {
-    fn logger(namespace: &str, declared: bool, text: &str) -> ExtensionPackage {
+    fn logger(namespace: &str, declared: bool, text: &[u8]) -> ExtensionPackage {
         let mut definition = manifest(
             Side::Endpoint,
             [Capability::Log],
@@ -1181,6 +1181,7 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
             definition.log_destinations = ["tracing".to_owned()].into();
         }
         let length = text.len();
+        let text = escaped(text);
         package(
             definition,
             &format!(
@@ -1196,8 +1197,8 @@ async fn only_declared_log_destinations_are_published_and_always_sanitized() {
     }
     let e = endpoint(
         vec![
-            logger("test.loud", true, r"loud\07\1b[31mred"),
-            logger("test.quiet", false, "quiet-secret"),
+            logger("test.loud", true, b"loud\x07\x1b[31mred"),
+            logger("test.quiet", false, b"quiet-secret"),
         ],
         unhurried(),
     )
