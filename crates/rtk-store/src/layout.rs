@@ -34,6 +34,21 @@ impl Schema {
         }
     }
 
+    /// The marker must have exactly one row and a positive version.
+    pub fn invalid_marker(self) -> StoreError {
+        note!(
+            Refused,
+            Step::Storage,
+            "invalid store layout marker",
+            journal = matches!(self, Self::Journal)
+        );
+        match self {
+            Self::Journal => StoreError::IncompatibleJournal,
+            Self::Primary => StoreError::IncompatiblePrimary,
+            Self::Endpoint => StoreError::Invalid("invalid endpoint layout marker".into()),
+        }
+    }
+
     pub fn validate(self, version: i64, current: i32) -> StoreResult<i32> {
         if version > i64::from(current) {
             note!(
@@ -53,7 +68,7 @@ impl Schema {
             ));
         }
         if version < 1 {
-            return Err(StoreError::IncompatiblePrimary);
+            return Err(self.invalid_marker());
         }
         Ok(version as i32)
     }
@@ -157,7 +172,7 @@ pub(crate) fn sqlite_version(
         )
         .map_err(error)?;
     schema
-        .validate(version.ok_or(StoreError::IncompatiblePrimary)?, current)
+        .validate(version.ok_or_else(|| schema.invalid_marker())?, current)
         .map(Some)
 }
 
@@ -186,7 +201,7 @@ pub(crate) fn sqlite_steps(
             .map_err(error)?
             != 1
         {
-            return Err(StoreError::IncompatiblePrimary);
+            return Err(schema.invalid_marker());
         }
         migration.step(to);
     }

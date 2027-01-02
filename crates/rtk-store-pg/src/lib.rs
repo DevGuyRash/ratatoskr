@@ -37,6 +37,22 @@ impl TransactionClient {
         Ok(guard)
     }
 
+    async fn begin_schema(client: Pooled) -> StoreResult<Self> {
+        // Building indexes can take longer than the fallback for live writes.
+        // Restore the administrator's timeout before BEGIN, even on a reused
+        // connection. The next checkout applies the live fallback again.
+        client
+            .batch_execute("RESET transaction_timeout")
+            .await
+            .map_err(pg_error)?;
+        let client = Self::begin(client).await?;
+        client
+            .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
+            .await
+            .map_err(pg_error)?;
+        Ok(client)
+    }
+
     fn finish<T>(self, slot: &mut Option<Self>, result: StoreResult<T>) -> StoreResult<T> {
         if result.is_ok() {
             *slot = Some(self);
@@ -247,7 +263,7 @@ async fn version(client: &Pooled, schema: Schema, current: i32) -> StoreResult<O
     let version = row
         .try_get::<_, Option<i64>>(0)
         .map_err(pg_error)?
-        .ok_or(StoreError::IncompatiblePrimary)?;
+        .ok_or_else(|| schema.invalid_marker())?;
     schema.validate(version, current).map(Some)
 }
 
@@ -281,7 +297,7 @@ async fn migrate_steps(
             .map_err(pg_error)?
             != 1
         {
-            return Err(StoreError::IncompatiblePrimary);
+            return Err(schema.invalid_marker());
         }
         migration.step(to);
     }
@@ -421,11 +437,7 @@ impl PostgresPrimaryStore {
     }
 
     async fn migrate(client: Pooled) -> StoreResult<Durability> {
-        let client = TransactionClient::begin(client).await?;
-        client
-            .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
-            .await
-            .map_err(pg_error)?;
+        let client = TransactionClient::begin_schema(client).await?;
         // Check again under the schema lock before making any changes.
         let version = version(&client, Schema::Primary, rtk_store::PRIMARY_LAYOUT).await?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
@@ -1070,7 +1082,7 @@ impl PostgresJournalStore {
             qualification,
         };
         drop(client);
-        store.migrate().await?;
+        store.migrate().await.map_err(journal_failure)?;
         Ok(store)
     }
     /// The journal of a server that is gone, for reading alone. Nothing is created in it, and it
@@ -1083,24 +1095,19 @@ impl PostgresJournalStore {
     }
 
     pub async fn check_layout(pool: &Pool) -> StoreResult<()> {
-        let client = checked_client(pool).await?;
-        version(&client, Schema::Journal, rtk_store::JOURNAL_LAYOUT).await?;
+        let client = checked_client(pool).await.map_err(journal_failure)?;
+        version(&client, Schema::Journal, rtk_store::JOURNAL_LAYOUT)
+            .await
+            .map_err(journal_failure)?;
         Ok(())
     }
 
     async fn migrate(&self) -> StoreResult<()> {
-        let client =
-            TransactionClient::begin(checked_client(&self.pool).await.map_err(journal_failure)?)
-                .await
-                .map_err(journal_failure)?;
-        client
-            .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
-            .await
-            .map_err(journal_error)?;
+        let client = TransactionClient::begin_schema(checked_client(&self.pool).await?).await?;
         let version = version(&client, Schema::Journal, rtk_store::JOURNAL_LAYOUT).await?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(pg_error)?;
         let migration = migrate_steps(&client, Schema::Journal, version, JOURNAL_STEPS).await?;
-        client.commit().await.map_err(journal_failure)?;
+        client.commit().await?;
         migration.committed();
         Ok(())
     }
@@ -2344,7 +2351,15 @@ fn journal_error(error: tokio_postgres::Error) -> StoreError {
 }
 fn journal_failure(error: StoreError) -> StoreError {
     match error {
-        StoreError::Backend(_) => StoreError::Unavailable,
+        StoreError::Backend(_) => {
+            rtk_env::note!(
+                Error,
+                rtk_env::log::Step::Journal,
+                "PostgreSQL journal unavailable",
+                outcome = rtk_types::Outcome::JournalUnavailable
+            );
+            StoreError::Unavailable
+        }
         other => other,
     }
 }

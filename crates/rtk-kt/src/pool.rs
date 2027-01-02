@@ -1,7 +1,7 @@
 //! Curated witness admission from signed declarations and actual release-head history (A2/A3).
 
 use crate::{
-    CheckpointNote, Cosignature, IndependenceStatement, KtError, OperatorRole, ReleaseSignature,
+    CheckpointNote, IndependenceStatement, KtError, OperatorRole, ReleaseSignature,
     ReleaseSignerSet, SignedOperatorStatement, TransparencyPublicKey, WitnessPolicy, WitnessRecord,
     count_independent, verify_consistency,
 };
@@ -104,19 +104,15 @@ impl CuratedPoolMember {
             .release_history
             .iter()
             .map(|note| {
-                note.signatures()
-                    .iter()
-                    .filter(|sig| {
-                        sig.name == self.witness.name
-                            && sig.key_id == self.witness.public_key.key_id_with_type(4)
-                    })
-                    .filter_map(|sig| Cosignature::from_note_signature(sig).ok())
-                    .filter(|sig| sig.verify(note.text(), &self.witness.public_key))
-                    .map(|sig| Timestamp::from_millis(sig.timestamp.saturating_mul(1000)))
+                Ok(self
+                    .witness
+                    .verified_cosignatures(note)?
+                    .into_iter()
+                    .map(|(_, sig)| Timestamp::from_millis(sig.timestamp.saturating_mul(1000)))
                     .filter(|time| *time <= now)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>())
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, KtError>>()?;
         if !times[0].iter().any(|first| {
             times[1].iter().any(|last| {
                 last.checked_since(*first)

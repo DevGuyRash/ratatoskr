@@ -995,7 +995,21 @@ fn complete_independence_facts_exclude_hosts_authorities_and_custodians() {
         .unwrap();
     assert_eq!(
         original.count_independent(&forged, now, DurationMs::from_hours(1)),
-        2
+        0
+    );
+    assert_eq!(
+        evaluate_freshness(
+            &forged,
+            None,
+            &[],
+            &original,
+            now,
+            DurationMs::from_hours(1),
+            "ind.test/kt",
+            &log_key.public_key()
+        )
+        .unwrap_err(),
+        KtError::SignatureInvalid
     );
 }
 
@@ -1091,4 +1105,44 @@ fn checkpoint_preserves_foreign_lines_and_enforces_c2sp_framing() {
         CheckpointNote::from_note([note.as_bytes(), foreign.repeat(100).as_bytes()].concat())
             .is_err()
     );
+}
+
+#[test]
+fn every_line_for_the_pinned_log_key_must_verify_in_either_order() {
+    let signer = log_key(28);
+    let key = signer.public_key();
+    let note = CheckpointNote::sign(LogHead::empty("test/kt").unwrap(), &signer).unwrap();
+    let good = note.signatures()[0].clone();
+    let mut bad = good.clone();
+    bad.payload[0] ^= 1;
+    let mixed = note.with_signature(bad.clone()).unwrap();
+    let mut lines = std::str::from_utf8(mixed.as_bytes()).unwrap().lines().rev();
+    let last = lines.next().unwrap();
+    let first = lines.next().unwrap();
+    let reversed = CheckpointNote::from_note(
+        [note.text(), format!("\n{last}\n{first}\n").as_bytes()].concat(),
+    )
+    .unwrap();
+    for invalid in [mixed, reversed] {
+        assert_eq!(
+            invalid.verify_log_signature(&key),
+            Err(KtError::SignatureInvalid)
+        );
+        assert_eq!(invalid.log_only(&key), Err(KtError::SignatureInvalid));
+    }
+    note.with_signature(good)
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
+    bad.key_id ^= 1;
+    note.with_signature(bad.clone())
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
+    bad.key_id ^= 1;
+    bad.name.push('x');
+    note.with_signature(bad)
+        .unwrap()
+        .verify_log_signature(&key)
+        .unwrap();
 }

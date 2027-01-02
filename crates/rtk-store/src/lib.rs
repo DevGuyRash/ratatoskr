@@ -107,6 +107,10 @@ pub enum StoreError {
         "This server comes from an incompatible development build. Set it up anew with an empty primary database and a new state directory."
     )]
     IncompatiblePrimary,
+    #[error(
+        "This journal has an invalid layout marker. It needs exactly one positive version. Check the journal database and its backup before retrying. Do not edit the marker by hand."
+    )]
+    IncompatibleJournal,
     /// The lease generation or holder is no longer current.
     #[error("fenced")]
     Fenced,
@@ -173,9 +177,10 @@ impl HasOutcome for StoreError {
             Self::Refused(outcome) => outcome.clone(),
             Self::Burned => Outcome::BurnedBeforeDelivery,
             Self::Compute(error) => error.outcome(),
-            Self::IncompatiblePrimary | Self::E1Unavailable | Self::Newer(_) => {
-                Outcome::CapabilityAbsent
-            }
+            Self::IncompatiblePrimary
+            | Self::IncompatibleJournal
+            | Self::E1Unavailable
+            | Self::Newer(_) => Outcome::CapabilityAbsent,
             Self::DedupTooOld => Outcome::PolicyInputStale,
             Self::EvidenceGap => Outcome::OutcomeUnknown {
                 reason: Some(rtk_types::UnknownReason::EvidenceGap),
@@ -197,7 +202,9 @@ impl HasOutcome for StoreError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            Self::IncompatiblePrimary | Self::Newer(_) => Some(self.to_string()),
+            Self::IncompatiblePrimary | Self::IncompatibleJournal | Self::Newer(_) => {
+                Some(self.to_string())
+            }
             Self::Medium { fault, sent: false } => Some(format!("{fault} Nothing was changed.")),
             Self::Medium { fault, sent: true } => Some(format!(
                 "{fault} The last change may have been kept. Look before you repeat it, and repeat it with the same idempotency key."

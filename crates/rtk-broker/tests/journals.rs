@@ -620,6 +620,26 @@ async fn older_layout(env: Env) {
     let mut replacement =
         rtk_broker::BrokerConfig::load(&write_config(&env, &destination, "")).unwrap();
     replacement.state.successor = std::num::NonZeroU32::new(1);
+    for change in [
+        "UPDATE rtk_journal_layout SET version=0",
+        "DELETE FROM rtk_journal_layout",
+        "INSERT INTO rtk_journal_layout VALUES(1),(2)",
+    ] {
+        env.execute(Db::Authority, change, &[]).await;
+        let error = rtk_broker::launch(&config, false).await.err().unwrap();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        let message = error.explanation().unwrap();
+        assert!(message.contains("journal") && message.contains("exactly one positive version"));
+        assert!(!message.contains("primary"));
+    }
+    env.execute(Db::Authority, "DELETE FROM rtk_journal_layout", &[])
+        .await;
+    env.execute(
+        Db::Authority,
+        "INSERT INTO rtk_journal_layout VALUES(2)",
+        &[],
+    )
+    .await;
     env.execute(Db::Primary, "UPDATE rtk_primary_layout SET version=99", &[])
         .await;
     let error = rtk_broker::launch(&config, false).await.err().unwrap();
