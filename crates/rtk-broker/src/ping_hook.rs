@@ -369,7 +369,6 @@ where
                 .await
                 .map_err(mapped)?;
             registration.bind_ping(caller.device, now).map_err(mapped)?;
-            partner_hook::declare(shared, place, id, Kind::Ping, caller).await?;
             let mut hook = Hook {
                 registration,
                 owner: caller.clone(),
@@ -384,10 +383,15 @@ where
                 wake_granted,
             };
             hook.challenge(shared, now)?;
-            hook.cursor = match place.is_abroad() {
-                true => live(shared, place, &hook, Ask::Tail).await?.seq,
-                false => tail(shared, space, Seq(0)).await?,
-            };
+            hook.cursor = partner_hook::ping_cursor(shared, place, caller).await?;
+            partner_hook::declare(shared, place, id, Kind::Ping, caller).await?;
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Delivery,
+                "starting ping registration at the checked space tail",
+                space,
+                seq = hook.cursor
+            );
             hook.save(shared, place, None, true).await?;
             activate(shared, kept, id);
             return hook.revealed(shared);
