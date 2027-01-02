@@ -268,7 +268,14 @@ fn deny(
     receipts: Vec<Signed<Receipt>>,
 ) -> Result<DeliveryReport> {
     let message = annotation.statement.message_ref();
-    tracing::info!(target: "rtk_sdk", outcome = %outcome, step, "refused a delivered message before injection");
+    rtk_env::log::note!(
+        Refused,
+        rtk_env::log::Step::Delivery,
+        "refused a delivered message before injection",
+        message,
+        validation_step = step,
+        outcome
+    );
     ctx.tx.put(
         kind::MESSAGE,
         &seq_key(message.space, message.seq),
