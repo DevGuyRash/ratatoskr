@@ -2024,7 +2024,7 @@ async fn says_yes(
     fixture: &secret::Fixture,
     origin: &str,
     sent: usize,
-) -> rtk_api::Response<Committed> {
+) -> Response<Committed> {
     let page = rtk_api::dto::PageRequest {
         space: Some(fixture.up.solo.space),
         cursor: None,

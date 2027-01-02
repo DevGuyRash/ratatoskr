@@ -16,7 +16,7 @@
 
 use rtk_identity::DeviceSet;
 use rtk_proto::{
-    Approval, ApprovalScope, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
+    ApprovalScope, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
     CeremonyDecision, Proposal, Signed,
 };
 use rtk_types::{
