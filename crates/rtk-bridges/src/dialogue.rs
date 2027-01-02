@@ -1331,19 +1331,25 @@ impl BridgeStore {
             .map_err(mapped)?
             .certificate
             .statement;
-        if let Some(current) = &link
-            && endpoint
-                .identity_ended(current.principal)
-                .await
-                .map_err(mapped)?
-        {
-            return Err(Outcome::NotAdmitted.into());
-        }
         let counterpart = origin.invitation.statement.invitee;
+        let rtk_sdk::SpaceKind::BridgedPair {
+            linked_principal: original,
+            ..
+        } = &origin.invitation.statement.policy.kind
+        else {
+            return Err(Outcome::HeaderMismatch.into());
+        };
+        let attachment = Registration::open(self.clone(), origin.attachment).await?;
+        let current = crate::identity::Identities::new(self.clone())
+            .at(endpoint)
+            .in_space(attachment.config().space)
+            .linked(&origin.account)
+            .await?;
         let represented = match (origin.link, link, proof) {
-            (None, None, None) => None,
+            _ if current.is_none() => None,
             (Some(id), Some(link), Some((proposal, signature)))
-                if proposal.id == id
+                if current.as_ref() == Some(&link)
+                    && proposal.id == id
                     && proposal.class == rtk_proto::CeremonyClass::PlatformAccountLink
                     && link.account == origin.account
                     && proposal.decision
@@ -1384,7 +1390,8 @@ impl BridgeStore {
             || origin.invitation.statement.policy.kind
                 != origin
                     .account
-                    .pair_kind(&certificate, represented, counterpart)?
+                    .pair_kind(&certificate, *original, counterpart)?
+            || represented.is_some() && represented != *original
         {
             return Err(Outcome::HeaderMismatch.into());
         }
@@ -1393,7 +1400,6 @@ impl BridgeStore {
             .await
             .map_err(mapped)?;
         let pair = Registration::open(self.clone(), origin.pair).await?;
-        let attachment = Registration::open(self.clone(), origin.attachment).await?;
         let config = pair.config();
         if !pair.is_pair().await?
             || attachment.is_pair().await?
@@ -1574,7 +1580,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let rtk_sdk::SpaceKind::BridgedPair {
             platform_user,
             counterpart,
-            linked_principal: None,
+            linked_principal,
             ..
         } = info.kind
         else {
@@ -1596,20 +1602,42 @@ impl<T: PlatformTransport> Bridge<T> {
         {
             return Err(Outcome::TargetMismatch.into());
         }
-        let Some(link) = self.identities().linked(&account).await? else {
-            return Ok(());
+        let origin: PairOrigin = self
+            .store
+            .get(key("pair-origin", &config.space)?)
+            .await?
+            .ok_or(Error(Outcome::DependencyMissing))?;
+        let via = self.registration(origin.attachment).await?;
+        let linked = self
+            .identities()
+            .in_space(via.config().space)
+            .linked(&account)
+            .await?
+            .map(|link| link.principal)
+            .filter(|id| *id != counterpart);
+        let told = key("pair-link-state", &config.id)?;
+        let last = match self.store.get::<Option<PrincipalId>>(told.clone()).await? {
+            Some(last) => last,
+            None => self
+                .store
+                .get::<PrincipalId>(key("pair-linked", &config.id)?)
+                .await?
+                .or(linked_principal),
         };
-        let told = key("pair-linked", &config.id)?;
-        if self.store.get::<PrincipalId>(told.clone()).await? == Some(link.principal) {
+        if last == linked {
             return Ok(());
         }
         let id = self
             .endpoint
-            .announce_pair_link(config.space, link.principal)
+            .update_pair_link(config.space, linked)
             .await
             .map_err(mapped)?;
-        self.client.wait_accepted(id, WAIT).await.map_err(mapped)?;
-        self.store.put(told, link.principal).await
+        self.client_for(config.space)
+            .await?
+            .wait_accepted(id, WAIT)
+            .await
+            .map_err(mapped)?;
+        self.store.put(told, linked).await
     }
 
     /// The bridged pair between `account` and `counterpart`, once one was made.
