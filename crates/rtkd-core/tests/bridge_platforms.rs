@@ -2801,7 +2801,17 @@ async fn start_talking() {
     ];
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
-    let carols_worker = BridgeWorker::start(carols.context.clone());
+    // Carol is served as a named local agent. No separate bridge worker runs for her.
+    r.alice
+        .context
+        .agents
+        .adopt(
+            carols.context.endpoint().unwrap(),
+            carols.context.state_dir.clone(),
+        )
+        .await;
+    let carols_worker =
+        rtkd_core::agent_services::AgentServices::start(r.alice.context.clone(), r.custody.gate());
     let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r

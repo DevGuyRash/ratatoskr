@@ -3441,6 +3441,25 @@ async fn replaced_key() {
     r.close().await;
 }
 
+/// Hold one verification past the provider's deadline, before invoking the custodian.
+struct StalledVerification {
+    gate: rtk_bridges::transport::SocketGate,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+}
+impl rtk_bridges::transport::Gate for StalledVerification {
+    async fn call(
+        &self,
+        call: rtk_custodian::protocol::GateCall,
+    ) -> rtk_bridges::Result<rtk_custodian::protocol::GateAnswer> {
+        if matches!(call, rtk_custodian::protocol::GateCall::Use(_))
+            && !self.entered.swap(true, Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
+        self.gate.call(call).await
+    }
+}
+
 #[test]
 fn a_provider_posts_signed_events_into_the_space_through_the_members_own_listener() {
     world::on_large_stack(ingest);
@@ -3551,6 +3570,24 @@ async fn ingest() {
         std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
     })
     .await;
+    // A single installation listener routes this registration to its local agent.
+    r.stop_worker().await;
+    let config = std::fs::read_to_string(r.alice.context.state_dir.join("daemon.toml")).unwrap();
+    let host = Daemon::configured(&r.base, &r.base.bob, r.base.b.clone(), &config).await;
+    host.context
+        .agents
+        .adopt(
+            r.alice.context.endpoint().unwrap(),
+            r.alice.context.state_dir.clone(),
+        )
+        .await;
+    let services =
+        rtkd_core::agent_services::AgentServices::start(host.context.clone(), r.custody.gate());
+    let listener = WebhookWorker::start(host.context.clone(), r.custody.gate());
+    awaited("the shared listener", || async {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .await;
     let response = first.response(&ca, &url).await;
     assert_eq!(response.status().as_u16(), 200);
     assert_eq!(
@@ -3636,6 +3673,14 @@ async fn ingest() {
         && body.contains("SourceKeyHolder")
         && body.contains("untrusted")));
 
+    listener.shutdown().await;
+    services.shutdown().await;
+    host.close().await;
+    r.start_worker();
+    awaited("the member's own listener again", || async {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .await;
     // The provider changes its key. Both are accepted while old events may still be retried.
     let replaced = ProviderFake::start(&ca, Provider::Telnyx).await;
     let next: [u8; 32] = data_encoding::BASE64
@@ -3727,6 +3772,33 @@ async fn ingest() {
     let listed = serde_json::to_string(&listed).unwrap();
     assert!(listed.contains(&view.registration.to_string()));
     assert!(!listed.contains(address), "{listed}");
+    r.stop_worker().await;
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    *r.worker.lock().unwrap() = Some(WebhookWorker::start(
+        r.alice.context.clone(),
+        StalledVerification {
+            gate: r.custody.gate(),
+            entered: entered.clone(),
+        },
+    ));
+    awaited("the listener with a stalled verifier", || async {
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_ok()
+    })
+    .await;
+    let began = tokio::time::Instant::now();
+    let retry = tokio::time::timeout(Duration::from_secs(8), comment.response(&ca, &github_url))
+        .await
+        .unwrap();
+    assert!(entered.load(Ordering::SeqCst));
+    assert!(began.elapsed() >= Duration::from_secs(3));
+    assert_eq!(retry.status().as_u16(), 503);
+    assert_eq!(retry.headers()["retry-after"], "30");
+    assert!(
+        !external()
+            .await
+            .iter()
+            .any(|body| body.contains("please look"))
+    );
     assert_eq!(comment.deliver(&ca, &github_url).await, 200);
     let mut forged = comment.clone();
     forged.body.push(b' ');
@@ -3981,7 +4053,13 @@ async fn ingest() {
     .await;
     // One that waits is still judged by the right its registrant holds when it could be sealed.
     away(21, "waiting when the right went").await;
+    // Preserve exactly the queued notices a crash would leave. A graceful shutdown
+    // would otherwise publish them immediately, before the next worker can recover them.
+    let queue = r.alice.context.state_dir.join("secret-rejected");
+    let saved = queue.with_extension("interrupted");
+    std::fs::rename(&queue, &saved).unwrap();
     r.stop_worker().await;
+    std::fs::rename(&saved, &queue).unwrap();
     r.broker.is(OPEN);
     assert!(r.keeps("waiting when the right went"));
     let directory = r.alice.context.state_dir.join("webhooks");
@@ -4004,7 +4082,28 @@ async fn ingest() {
             held.remove(&ingest);
         })
         .await;
+    let rejected = || async {
+        r.base
+            .alice
+            .endpoint
+            .control_records(
+                r.base.space,
+                "rtk.secret.uses-rejected/1".into(),
+                rtk_types::Seq(0),
+                100,
+            )
+            .await
+            .unwrap()
+    };
+    let before = rejected().await.len();
+    assert!(before > 0);
+    r.base.pass_time(&r.clock, DurationMs::from_mins(11)).await;
     r.start_worker();
+    awaited(
+        "queued signature refusals to reach their space after restart",
+        || async { rejected().await.len() > before },
+    )
+    .await;
     awaited("the waiting event to be decided", || async {
         !r.keeps("waiting when the right went")
     })
