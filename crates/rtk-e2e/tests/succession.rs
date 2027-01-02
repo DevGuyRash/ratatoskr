@@ -3793,8 +3793,14 @@ async fn late_entry(removed: bool) {
     for seat in [&a, &b, &c] {
         seat.sees(space, agreed, &["what all have"]).await;
     }
-    a.client.stop().await.unwrap();
     b.client.stop().await.unwrap();
+    // The organizer read further than the position that those who go on agree to.
+    let seq = a.say(space, "what two have").await;
+    for seat in [&a, &c] {
+        seat.sees(space, seq, &["what all have", "what two have"])
+            .await;
+    }
+    a.client.stop().await.unwrap();
 
     // Only the third person gets what they changed before the server and its stores are gone.
     let third = &c.member.endpoint;
@@ -3809,7 +3815,8 @@ async fn late_entry(removed: bool) {
         .await
         .unwrap();
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    c.sees(space, seq, &["what all have"]).await;
+    c.sees(space, seq, &["what all have", "what two have"])
+        .await;
     let before = third.space_info(space).await.unwrap();
     let short = rtk_types::RetentionClass::new(
         rtk_types::DurationMs::from_millis(0),
@@ -3827,7 +3834,8 @@ async fn late_entry(removed: bool) {
         .await
         .unwrap();
     let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-    c.sees(space, seq, &["what all have"]).await;
+    c.sees(space, seq, &["what all have", "what two have"])
+        .await;
     if removed {
         // The server answers the change of rules with its own new ones.
         sdk::eventually(third, || async {
@@ -3839,7 +3847,8 @@ async fn late_entry(removed: bool) {
             .await
             .unwrap();
         let seq = c.client.wait_accepted(id, sdk::WAIT).await.unwrap();
-        c.sees(space, seq, &["what all have"]).await;
+        c.sees(space, seq, &["what all have", "what two have"])
+            .await;
     }
     c.client.stop().await.unwrap();
     broker.shutdown().await;

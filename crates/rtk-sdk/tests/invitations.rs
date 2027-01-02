@@ -2025,6 +2025,40 @@ async fn an_invitation_made_while_somebody_leaves_counts_whoever_takes_them_out(
     team.close().await;
 }
 
+/// Alice publishes the server's rules again before the log showed her the change before. She follows
+/// each of them, and goes on reading and writing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_published_one_after_the_other_are_all_followed() {
+    let _serial = FAILPOINTS.lock().await;
+    let team = Team::new(7493, 2).await;
+    team.invite(ALICE, BOB).await;
+    team.until("Bob's join", async || team.is_in(BOB).await)
+        .await;
+    let (alice, bob) = (&team.members[ALICE], &team.members[BOB]);
+    let client = &team.clients[ALICE];
+    let mut last = None;
+    for _ in 0..6 {
+        let rights = ["read", "send", "invite"].map(|right| rtk_policy::Right::new(right).unwrap());
+        let given = alice
+            .endpoint
+            .extend_authority(client, team.space, bob.principal, rights.into())
+            .await;
+        last = Some(given.unwrap());
+    }
+    let accepted = client
+        .wait_accepted(last.unwrap(), sdk::WAIT)
+        .await
+        .unwrap();
+    for member in [alice, bob] {
+        sdk::eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(team.space).await.unwrap();
+            info.cursor >= accepted
+        })
+        .await;
+    }
+    team.close().await;
+}
+
 /// Alice and Bob both invited Carol. Alice, who administers the space, withdraws hers, and with it
 /// ends Bob's: Carol is in by neither, and Bob reads who ended it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
