@@ -43,6 +43,10 @@ exceptions = [
     { allow = ["MPL-2.0"], crate = "imbl-sized-chunks@0.2.0" },
     { allow = ["MPL-2.0"], crate = "readlock@0.1.11" },
 
+    # §22.1 case decision of the owner: used unmodified and on FreeBSD only, where a process enters
+    # capability mode through it. See docs/DEPENDENCIES.md#capsicum.
+    { allow = ["MPL-2.0"], crate = "capsicum@0.4.5" },
+
     { allow = ["MPL-2.0"], crate = "hpke-rs" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-crypto" },
     { allow = ["MPL-2.0"], crate = "hpke-rs-rust-crypto" },
