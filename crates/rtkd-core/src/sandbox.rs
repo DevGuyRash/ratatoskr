@@ -6,7 +6,7 @@
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use rtk_env::log::{Step, note};
 #[cfg(target_os = "linux")]
 use rtk_types::HasOutcome;
