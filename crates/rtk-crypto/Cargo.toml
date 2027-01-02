@@ -26,6 +26,7 @@ hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 argon2.workspace = true
+age = { workspace = true, optional = true }
 zeroize.workspace = true
 subtle.workspace = true
 rand_core.workspace = true

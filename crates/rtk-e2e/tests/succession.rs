@@ -2233,7 +2233,8 @@ async fn interrupted_posts() {
     let outside = &stranger.member.endpoint;
     outside.open_drop_box(&url, None, &network).await.unwrap();
     stranger.client.stop().await.unwrap();
-    let receiver: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
+    let receiver: rtk_crypto::ClassicAgeRecipient =
+        descriptor.receiver.age_recipient.parse().unwrap();
     let bodies = [b"landed before".as_slice(), b"accepted before", b"new post"]
         .map(|bytes| age::encrypt(&receiver, bytes).unwrap());
     failpoints::set("dropbox.before_landing", Action::Error);

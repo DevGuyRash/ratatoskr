@@ -103,7 +103,7 @@ rand_core = { version = "0.6", default-features = false, features = ["getrandom"
 rand_core_10 = { package = "rand_core", version = "0.10", default-features = false }
 rand_chacha = { version = "0.3", default-features = false }
 biscuit-auth = { version = "7.0.0", default-features = false }
-age = { version = "0.13", default-features = false }
+age = { version = "0.13", default-features = false, features = ["legacy"] }
 bech32 = { version = "0.12", default-features = false, features = ["alloc"] }
 pgp = { version = "0.23.1", default-features = false }
 ssh-key = { version = "0.7.1", default-features = false, features = ["alloc", "ecdsa", "ed25519", "encryption"] }

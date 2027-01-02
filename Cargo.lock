@@ -6304,6 +6304,7 @@ name = "rtk-crypto"
 version = "0.1.0"
 dependencies = [
  "aead-stream",
+ "age",
  "argon2",
  "aws-lc-rs",
  "chacha20poly1305",

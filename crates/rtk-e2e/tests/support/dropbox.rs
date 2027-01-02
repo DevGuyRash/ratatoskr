@@ -35,7 +35,8 @@ pub async fn deposit(
     content: &[u8],
 ) -> Result<u16, Outcome> {
     post_to_box(network, certificate, url, link, |descriptor| {
-        let key: age::x25519::Recipient = descriptor.receiver.age_recipient.parse().unwrap();
+        let key: rtk_crypto::ClassicAgeRecipient =
+            descriptor.receiver.age_recipient.parse().unwrap();
         age::encrypt(&key, content).unwrap()
     })
     .await

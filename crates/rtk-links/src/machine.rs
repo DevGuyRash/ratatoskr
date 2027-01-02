@@ -467,7 +467,7 @@ pub fn resolve(
     if let Some(receiver) = &spec.receiver {
         receiver
             .age_recipient
-            .parse::<age::x25519::Recipient>()
+            .parse::<rtk_crypto::ClassicAgeRecipient>()
             .map_err(|_| Error::malformed())?;
     }
     if spec.approve_on_redeem && !ticket {

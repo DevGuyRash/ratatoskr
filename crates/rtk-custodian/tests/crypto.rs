@@ -1145,7 +1145,7 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     };
 
     // age (X25519 recipients only).
-    let identity = age::x25519::Identity::generate();
+    let identity = rtk_crypto::classic_age_identity();
     let age_policy = decryption_policy("age-decrypt");
     use age::secrecy::ExposeSecret;
     let secret = identity.to_string();
@@ -1172,7 +1172,7 @@ async fn decryption_adapters_return_plaintext_and_collapse_every_failure() {
     let mut mauled = ciphertext.clone();
     let last = mauled.len() - 1;
     mauled[last] ^= 1;
-    let foreign = age_encrypt(&age::x25519::Identity::generate().to_public(), message);
+    let foreign = age_encrypt(&rtk_crypto::classic_age_identity().to_public(), message);
     let passphrase = {
         use std::io::Write;
         let encryptor = age::Encryptor::with_user_passphrase(age::secrecy::SecretString::from(
@@ -2674,7 +2674,7 @@ async fn deposited_imports_survive_restart_and_share_each_verifier_epoch() {
     let service = open(&env).await;
     let key = service.identity().custodian_key;
     let box_id = random32();
-    let target: age::x25519::Recipient = service
+    let target: rtk_crypto::ClassicAgeRecipient = service
         .drop_box_recipient(&box_id)
         .unwrap()
         .parse()

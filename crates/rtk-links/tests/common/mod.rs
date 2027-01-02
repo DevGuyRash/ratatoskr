@@ -229,7 +229,7 @@ pub fn source(n: u64) -> SnapshotSource {
     }
 }
 pub fn cipher() -> Vec<u8> {
-    let identity = age::x25519::Identity::generate();
+    let identity = rtk_crypto::classic_age_identity();
     age::encrypt(&identity.to_public(), b"ciphertext fixture").unwrap()
 }
 pub fn row(n: u8, level: LinkLevel, mode: RetrievalMode) -> (NewLink, Option<GatewayCredential>) {

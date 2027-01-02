@@ -177,3 +177,20 @@ pub fn verify_oidc_rs256(key: &[u8], input: &[u8], signature: &[u8]) -> Result<(
         .verify_signature(key, input, signature)
         .map_err(|_| CryptoError::VerificationFailed)
 }
+
+/// Classic age recipients are the interoperable X25519 keys used by link
+/// fragments (§13.4), deposit descriptors and webhook sinks (§17.3).
+#[cfg(feature = "age")]
+#[expect(
+    deprecated,
+    reason = "the published classic age recipient format is required for interoperability"
+)]
+pub type ClassicAgeRecipient = age::x25519::Recipient;
+
+/// Generate the identity for that same classic format. A PQ identity uses a
+/// different fragment grammar and cannot be substituted for a 32-byte key.
+#[cfg(feature = "age")]
+#[expect(deprecated, reason = "the link format carries an X25519 identity")]
+pub fn classic_age_identity() -> age::x25519::Identity {
+    age::x25519::Identity::generate()
+}

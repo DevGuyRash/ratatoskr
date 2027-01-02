@@ -113,11 +113,11 @@ pub struct GroupSnapshot {
 /// ```compile_fail
 /// fn serialize_key(key: &rtk_mls::ExporterSecret) { let _ = rtk_codec::to_vec(key); }
 /// ```
-pub struct ExporterSecret(Zeroizing<Vec<u8>>);
+pub struct ExporterSecret(openmls::group::ExportedSecret<openmls::group::GroupExport>);
 impl ExporterSecret {
     /// Borrow only for the named consumer's key construction (locator AEAD or SFrame).
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        self.0.as_slice()
     }
 }
 
@@ -1142,7 +1142,7 @@ impl Group {
         let context = rtk_codec::to_vec(&(self.space, group.epoch().as_u64(), context))?;
         group
             .export_secret(p.crypto(), purpose.label(), &context, 32)
-            .map(|bytes| ExporterSecret(Zeroizing::new(bytes)))
+            .map(ExporterSecret)
             .map_err(|_| Error::Protocol("export secret"))
     }
     pub fn epoch_authenticator<K: MlsKv>(&self, p: &Provider<'_, K>) -> Result<Vec<u8>, Error> {

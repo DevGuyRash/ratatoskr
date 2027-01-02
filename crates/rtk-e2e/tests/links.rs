@@ -571,7 +571,7 @@ impl SecretBox {
 
     async fn post(&self, fixture: &secret::Fixture, value: &[u8]) -> Result<u16, Outcome> {
         let seal = |descriptor: &rtk_links::dropbox::OpenedDropBox| {
-            let recipient: age::x25519::Recipient =
+            let recipient: rtk_crypto::ClassicAgeRecipient =
                 descriptor.receiver.age_recipient.parse().unwrap();
             let deposit = rtk_links::dropbox::Deposit {
                 link: self.link,

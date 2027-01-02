@@ -75,7 +75,7 @@ pub async fn make_box<J>(
 where
     J: JournalStore,
 {
-    let key = age::x25519::Identity::generate().to_public();
+    let key = rtk_crypto::classic_age_identity().to_public();
     let spec = CreateSpec {
         verb: LinkVerb::Post,
         mode: None,

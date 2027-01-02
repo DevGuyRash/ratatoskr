@@ -140,7 +140,9 @@ impl BrokerConfig {
             None | Some(1) => {}
             Some(0) => return Err(BrokerError::Config("invalid configuration format".into())),
             Some(_) => {
-                return Err(rtk_store::StoreError::Newer("This broker configuration".into()).into());
+                return Err(
+                    rtk_store::StoreError::Newer("This broker configuration".into()).into(),
+                );
             }
         }
         self.limits.validate()?;

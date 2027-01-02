@@ -100,7 +100,7 @@ impl Migration {
             Step::Storage,
             "staged store layout",
             from = to - 1,
-            to,
+            to = to,
             elapsed = self.started.elapsed()
         );
     }
