@@ -439,6 +439,10 @@ struct Socket {
 
 impl Socket {
     async fn start(endpoint: Endpoint, broker: Arc<BrokerClient>, pki: &Pki) -> Self {
+        Self::open(endpoint, Some(broker), pki).await
+    }
+
+    async fn open(endpoint: Endpoint, broker: Option<Arc<BrokerClient>>, pki: &Pki) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("api.sock");
         let tokens = rtk_ipc::TokenRegistry::new();
@@ -450,7 +454,7 @@ impl Socket {
                 pki.release.clone(),
                 pki.root.verifying_key(),
                 directory.path().to_owned(),
-                Some(broker),
+                broker,
             )
             .await
             .unwrap(),
@@ -518,10 +522,175 @@ impl Socket {
             .unwrap()
     }
 
+    // A routine read must still return machine-readable output when it warns its caller.
+    async fn warnings(&self) -> String {
+        let rtk = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-cli", "rtk"))
+            .await
+            .unwrap();
+        let output = tokio::process::Command::new(rtk)
+            .current_dir(self._directory.path())
+            .env("RTK_API_SOCKET", self._directory.path().join("api.sock"))
+            .env("RTK_API_TOKEN", self.authorization.as_str())
+            .args(["--json", "space", "list"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["reply"]["status"], "completed");
+        String::from_utf8(output.stderr).unwrap()
+    }
+
     async fn close(self) {
         self.cancel.cancel();
         self.task.await.unwrap().unwrap();
     }
+}
+
+/// §19, §20. A restored server can have either journal restriction, then recover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_warns_of_the_latest_signed_restore_restriction() {
+    use rtk_broker::{JournalReport, JournalSeen, ServingMode};
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let clock = Arc::new(ManualClock::new(SystemClock.now()));
+    let pki = Pki::new(clock.clone());
+    let member = Member::enroll(&pki, 6571, PrincipalKind::Human).await;
+    let socket = Socket::open(member.endpoint.clone(), None, &pki).await;
+    let seen = JournalSeen {
+        store: rtk_store::Qualification::LocalOnly,
+        reachable: true,
+    };
+    for (mode, expected) in [
+        (ServingMode::FailClosed, Some("takes no message")),
+        (ServingMode::EvidenceGap, Some("Messages still pass")),
+        (ServingMode::Serving, None),
+    ] {
+        clock.advance(DurationMs::from_secs(1));
+        let report = JournalReport {
+            authority: seen,
+            evidence: seen,
+            mode,
+            dedup_retention: None,
+            at: pki.now(),
+        };
+        member
+            .endpoint
+            .record_journal_report(rtk_proto::Signed::sign(report, &pki.broker).unwrap())
+            .await
+            .unwrap();
+        let told = socket.warnings().await;
+        for text in ["takes no message", "Messages still pass"] {
+            assert_eq!(told.contains(text), expected == Some(text), "{told}");
+        }
+        assert_eq!(
+            told.contains("restored from a backup"),
+            expected.is_some(),
+            "{told}"
+        );
+    }
+    socket.close().await;
+}
+
+/// §4.6. The broker signs a smaller count than it previously confirmed to this device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_warns_when_the_servers_device_checkpoint_goes_back() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 6572, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    endpoint
+        .send_text(space, thread, "advance the device counter".into())
+        .await
+        .unwrap();
+    let socket = Socket::open(endpoint.clone(), None, &pki).await;
+    let generation = endpoint.device_state().await.unwrap().statement.generation;
+    assert!(generation > 0);
+    for count in [generation, generation - 1, generation] {
+        let challenge = endpoint.startup_challenge().await.unwrap();
+        let evidence = rtk_sdk::StartupEvidence {
+            device: member.device,
+            nonce: challenge.nonce,
+            generation: count,
+            at: pki.now(),
+            epochs: challenge
+                .local
+                .statement
+                .epochs
+                .into_iter()
+                .map(|(space, epoch)| rtk_sdk::EpochObservation {
+                    space,
+                    epoch,
+                    queued_handshakes: 0,
+                })
+                .collect(),
+        };
+        endpoint
+            .synchronize_startup(
+                rtk_proto::Signed::sign(evidence, &pki.broker).unwrap(),
+                vec![],
+            )
+            .await
+            .unwrap();
+        let told = socket.warnings().await;
+        assert_eq!(
+            told.contains("record of this device is older"),
+            count < generation,
+            "{told}"
+        );
+        assert_eq!(
+            told.contains("rtk space recovery"),
+            count < generation,
+            "{told}"
+        );
+    }
+    socket.close().await;
+}
+
+/// §7.6, §20. The same log has signed two different roots at the admission size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_log_fork_calls_for_comparing_roots_outside_the_server() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 6573, PrincipalKind::Human).await;
+    let proof = &member.facts.kt[0];
+    let mut other = proof.lookup.entry.clone();
+    other
+        .attributes
+        .push(rtk_kt::KtAttribute::TouchDevice(member.device));
+    let conflicting = common::kt::Log::new().record_entry(other, pki.now());
+    assert_eq!(
+        proof.checkpoint.head().size,
+        conflicting.checkpoint.head().size
+    );
+    assert_ne!(
+        proof.checkpoint.head().root,
+        conflicting.checkpoint.head().root
+    );
+    let watched = member
+        .endpoint
+        .monitor_transparency(conflicting.checkpoint, vec![], conflicting.lookup, vec![])
+        .await
+        .unwrap();
+    assert_eq!(watched.state, rtk_sdk::MonitorState::Contradicted);
+    let socket = Socket::open(member.endpoint.clone(), None, &pki).await;
+    let status = completed(socket.call::<ops::DaemonStatus>(&Empty {}).await);
+    let id = watched.forks[0].id().unwrap();
+    let alert = status
+        .identity_alerts
+        .iter()
+        .find(|item| item.alert == id)
+        .unwrap();
+    assert_eq!(alert.principal, member.principal);
+    assert!(alert.remedy.contains("outside this server"));
+    assert!(alert.remedy.contains("compare the roots"));
+    assert!(alert.remedy.contains("nobody new is admitted"));
+    assert!(!alert.remedy.contains("accept-alerts"));
+    assert!(socket.warnings().await.contains(&alert.remedy));
+    socket.close().await;
 }
 
 struct Team {
