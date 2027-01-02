@@ -3,11 +3,11 @@
 //! git's own object format, and the PRD's admission and crash/retry rules.
 mod common;
 use common::*;
+use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_custodian::{
     Custodian,
     protocol::{GateAnswer, GateCall, GrantFacts, UseAnswer, UseCall},
 };
-use rtk_crypto::{KeyClass, OsRng, SigningKey};
 use rtk_proto::{ExtKey, ExternalClass, Signed, UseEffect, UseResult};
 use rtk_secrets::policy::{
     ControllerGrant, ControllerGrantKind, Parameter, ParameterRule, UseClause, UsePolicy,

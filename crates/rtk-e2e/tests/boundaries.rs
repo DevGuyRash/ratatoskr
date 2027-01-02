@@ -2020,11 +2020,7 @@ async fn changes_authority_once(fixture: &mut secret::Fixture, mount: &str, orig
 /// The person reads the one open question on their other device and says yes. Until then `sent` stay
 /// the only requests the destination got.
 #[cfg(target_os = "linux")]
-async fn says_yes(
-    fixture: &secret::Fixture,
-    origin: &str,
-    sent: usize,
-) -> Response<Committed> {
+async fn says_yes(fixture: &secret::Fixture, origin: &str, sent: usize) -> Response<Committed> {
     let page = rtk_api::dto::PageRequest {
         space: Some(fixture.up.solo.space),
         cursor: None,

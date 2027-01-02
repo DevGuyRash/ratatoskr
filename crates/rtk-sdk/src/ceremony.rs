@@ -16,8 +16,8 @@
 
 use rtk_identity::DeviceSet;
 use rtk_proto::{
-    ApprovalScope, CeremonyChannel, CeremonyClass, CeremonyConfirmation,
-    CeremonyDecision, Proposal, Signed,
+    ApprovalScope, CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision,
+    Proposal, Signed,
 };
 use rtk_types::{
     ClientClass, ControllerSeparation, DeviceId, Generation, KeyCustody, Outcome, PrincipalId,
