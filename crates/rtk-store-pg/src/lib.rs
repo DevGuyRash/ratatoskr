@@ -220,6 +220,74 @@ impl std::fmt::Debug for PostgresPrimaryStore {
     }
 }
 
+use rtk_store::layout::{JOURNAL_STEPS, Migration, PRIMARY_STEPS, Schema};
+
+async fn version(client: &Pooled, schema: Schema, current: i32) -> StoreResult<Option<i32>> {
+    let table = schema.marker();
+    let tables = client
+        .query_one(
+            "SELECT to_regclass($1::text) IS NOT NULL, to_regclass('space_log') IS NOT NULL",
+            &[&table],
+        )
+        .await
+        .map_err(pg_error)?;
+    if !tables.get::<_, bool>(0) {
+        if matches!(schema, Schema::Primary) && tables.get::<_, bool>(1) {
+            return Err(StoreError::IncompatiblePrimary);
+        }
+        return Ok(None);
+    }
+    let row = client
+        .query_one(
+            &format!("SELECT CASE WHEN count(*)=1 THEN min(version)::bigint END FROM {table}"),
+            &[],
+        )
+        .await
+        .map_err(pg_error)?;
+    let version = row
+        .try_get::<_, Option<i64>>(0)
+        .map_err(pg_error)?
+        .ok_or(StoreError::IncompatiblePrimary)?;
+    schema.validate(version, current).map(Some)
+}
+
+async fn migrate_steps(
+    client: &Pooled,
+    schema: Schema,
+    version: Option<i32>,
+    steps: &[&str],
+) -> StoreResult<Migration> {
+    let table = schema.marker();
+    if version.is_none() {
+        client
+            .batch_execute(&format!(
+                "CREATE TABLE {table}(version INTEGER NOT NULL); INSERT INTO {table} VALUES (1);"
+            ))
+            .await
+            .map_err(pg_error)?;
+    }
+    let migration = schema.start(version.unwrap_or(1), 1 + steps.len() as i32);
+    for to in migration.steps() {
+        client
+            .batch_execute(steps[(to - 2) as usize])
+            .await
+            .map_err(pg_error)?;
+        if client
+            .execute(
+                &format!("UPDATE {table} SET version=$1 WHERE version=$2"),
+                &[&to, &(to - 1)],
+            )
+            .await
+            .map_err(pg_error)?
+            != 1
+        {
+            return Err(StoreError::IncompatiblePrimary);
+        }
+        migration.step(to);
+    }
+    Ok(migration)
+}
+
 impl PostgresPrimaryStore {
     /// Uses a pool assembled with the deployment's TLS connector by rtk-broker/rtk-net.
     /// Startup observes server version, synchronous settings and cluster identity.
@@ -348,32 +416,8 @@ impl PostgresPrimaryStore {
     /// Check compatibility before a launcher changes its state directory.
     pub async fn check_layout(pool: &Pool) -> StoreResult<()> {
         let client = checked_client(pool).await?;
-        Self::has_layout(&client).await?;
+        version(&client, Schema::Primary, rtk_store::PRIMARY_LAYOUT).await?;
         Ok(())
-    }
-
-    async fn has_layout(client: &Pooled) -> StoreResult<bool> {
-        let tables = client.query_one(
-            "SELECT to_regclass('rtk_primary_layout') IS NOT NULL, to_regclass('space_log') IS NOT NULL", &[]
-        ).await.map_err(pg_error)?;
-        if tables.get::<_, bool>(0) {
-            let row = client
-                .query_one(
-                    "SELECT count(*)=1 AND min(version)=$1 FROM rtk_primary_layout",
-                    &[&rtk_store::PRIMARY_LAYOUT],
-                )
-                .await
-                .map_err(pg_error)?;
-            if !row.get::<_, bool>(0) {
-                return Err(StoreError::IncompatiblePrimary);
-            }
-        } else {
-            if tables.get::<_, bool>(1) {
-                return Err(StoreError::IncompatiblePrimary);
-            }
-            return Ok(false);
-        }
-        Ok(true)
     }
 
     async fn migrate(client: Pooled) -> StoreResult<Durability> {
@@ -383,19 +427,7 @@ impl PostgresPrimaryStore {
             .await
             .map_err(pg_error)?;
         // Check again under the schema lock before making any changes.
-        if !Self::has_layout(&client).await? {
-            client
-                .batch_execute("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
-                .await
-                .map_err(pg_error)?;
-            client
-                .execute(
-                    "INSERT INTO rtk_primary_layout VALUES ($1)",
-                    &[&rtk_store::PRIMARY_LAYOUT],
-                )
-                .await
-                .map_err(pg_error)?;
-        }
+        let version = version(&client, Schema::Primary, rtk_store::PRIMARY_LAYOUT).await?;
         client.batch_execute("SET default_transaction_isolation = 'read committed';
             CREATE TABLE IF NOT EXISTS restore_gate(id INTEGER PRIMARY KEY CHECK(id=1),refusal TEXT CHECK(refusal IN ('journal-unavailable','outcome-unknown: evidence-gap')));
             ALTER TABLE restore_gate ADD COLUMN IF NOT EXISTS local_only BOOLEAN NOT NULL DEFAULT false;
@@ -426,8 +458,10 @@ impl PostgresPrimaryStore {
                 CREATE OR REPLACE TRIGGER {name}_immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON {name} FOR EACH STATEMENT EXECUTE FUNCTION reject_label_mutation();
             ")).await.map_err(pg_error)?;
         }
+        let migration = migrate_steps(&client, Schema::Primary, version, PRIMARY_STEPS).await?;
         let durability = observe_primary(&client).await?;
         client.commit().await?;
+        migration.committed();
         Ok(durability)
     }
 
@@ -1034,6 +1068,12 @@ impl PostgresJournalStore {
         store.migrate().await?;
         Ok(store)
     }
+    pub async fn check_layout(pool: &Pool) -> StoreResult<()> {
+        let client = checked_client(pool).await?;
+        version(&client, Schema::Journal, rtk_store::JOURNAL_LAYOUT).await?;
+        Ok(())
+    }
+
     async fn migrate(&self) -> StoreResult<()> {
         let client =
             TransactionClient::begin(checked_client(&self.pool).await.map_err(journal_failure)?)
@@ -1043,8 +1083,12 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key)); CREATE TABLE IF NOT EXISTS journal_beside(scope BYTEA NOT NULL,dedup_key BYTEA NOT NULL,digest BYTEA NOT NULL,body BYTEA NOT NULL,PRIMARY KEY(scope,dedup_key,digest));").await.map_err(journal_error)?;
-        client.commit().await.map_err(journal_failure)
+        let version = version(&client, Schema::Journal, rtk_store::JOURNAL_LAYOUT).await?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        let migration = migrate_steps(&client, Schema::Journal, version, JOURNAL_STEPS).await?;
+        client.commit().await.map_err(journal_failure)?;
+        migration.committed();
+        Ok(())
     }
     async fn client(&self) -> StoreResult<Pooled> {
         let client = checked_client(&self.pool).await.map_err(journal_failure)?;

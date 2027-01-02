@@ -1,5 +1,6 @@
 //! SQLite primary: fenced transactions on the shard writer; concurrent WAL cursor reads.
 
+use crate::layout::{Schema, sqlite_steps, sqlite_version};
 use crate::sqlite::{Database, Session, error as sqlite_error};
 use crate::{
     ApplyTxn, EntryHash, JournalApplier, JournalHead, JournalKind, PrimaryStore, SeqClaim,
@@ -43,7 +44,7 @@ impl SqlitePrimaryStore {
         let mut db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(sqlite_error)?;
         let tx = db.transaction().map_err(sqlite_error)?;
-        has_layout(&tx)?;
+        sqlite_version(&tx, Schema::Primary, crate::PRIMARY_LAYOUT)?;
         Ok(())
     }
     pub fn in_memory() -> StoreResult<Self> {
@@ -1286,44 +1287,12 @@ fn applied(db: &Connection, kind: JournalKind, scope: Scope) -> StoreResult<Jour
     .unwrap_or_else(|| Ok(JournalHead::genesis(scope)))
 }
 
-fn has_layout(db: &Connection) -> StoreResult<bool> {
-    if db
-        .table_exists(None, "rtk_primary_layout")
-        .map_err(sqlite_error)?
-    {
-        let current: bool = db
-            .query_row(
-                "SELECT count(*)=1 AND min(version)=?1 FROM rtk_primary_layout",
-                [crate::PRIMARY_LAYOUT],
-                |row| row.get(0),
-            )
-            .map_err(sqlite_error)?;
-        return current
-            .then_some(true)
-            .ok_or(StoreError::IncompatiblePrimary);
-    }
-    if db.table_exists(None, "space_log").map_err(sqlite_error)? {
-        return Err(StoreError::IncompatiblePrimary);
-    }
-    Ok(false)
-}
-
 fn migrate(connection: &Connection) -> StoreResult<()> {
     let transaction =
         rusqlite::Transaction::new_unchecked(connection, rusqlite::TransactionBehavior::Immediate)
             .map_err(sqlite_error)?;
     let connection = &transaction;
-    if !has_layout(connection)? {
-        connection
-            .execute_batch("CREATE TABLE rtk_primary_layout(version INTEGER NOT NULL)")
-            .map_err(sqlite_error)?;
-        connection
-            .execute(
-                "INSERT INTO rtk_primary_layout VALUES (?1)",
-                [crate::PRIMARY_LAYOUT],
-            )
-            .map_err(sqlite_error)?;
-    }
+    let version = sqlite_version(connection, Schema::Primary, crate::PRIMARY_LAYOUT)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS shard_layout(id INTEGER PRIMARY KEY CHECK(id=1),fingerprint BLOB NOT NULL);
          CREATE TABLE IF NOT EXISTS space_moves(space_id BLOB PRIMARY KEY,source TEXT NOT NULL,target TEXT NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('incoming','retired','active')));
@@ -1367,7 +1336,15 @@ fn migrate(connection: &Connection) -> StoreResult<()> {
             .map_err(sqlite_error)?;
     }
     crate::label_records::initialize_sqlite(connection)?;
-    transaction.commit().map_err(sqlite_error)
+    let migration = sqlite_steps(
+        connection,
+        Schema::Primary,
+        version,
+        crate::layout::PRIMARY_STEPS,
+    )?;
+    transaction.commit().map_err(sqlite_error)?;
+    migration.committed();
+    Ok(())
 }
 
 fn space_scope(scope: Scope) -> StoreResult<SpaceId> {

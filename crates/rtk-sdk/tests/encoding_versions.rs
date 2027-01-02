@@ -651,3 +651,74 @@ async fn an_endpoint_with_untracked_extension_inputs_needs_a_migration() {
         Outcome::CapabilityAbsent
     );
 }
+
+#[tokio::test]
+async fn endpoint_upgrades_old_records_atomically_and_rejects_a_newer_layout() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 10964, PrincipalKind::Human).await;
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    let set_version = |version: u32| {
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='singleton' AND key=?2",
+            rusqlite::params![
+                rtk_codec::to_vec(&version).unwrap(),
+                b"sdk-record-version".as_slice()
+            ],
+        )
+        .unwrap();
+    };
+    let version = || {
+        let bytes: Vec<u8> = db
+            .query_row(
+                "SELECT value FROM sdk_records WHERE kind='singleton' AND key=?1",
+                [b"sdk-record-version".as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        rtk_codec::from_slice::<u32>(&bytes).unwrap()
+    };
+    let indexed = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='request_origins')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    set_version(1);
+    db.execute_batch("DROP INDEX request_origins;
+        INSERT INTO sdk_records VALUES('fixture',x'00',x'010203',x'0405');
+        CREATE TRIGGER interrupt BEFORE UPDATE ON sdk_records WHEN old.kind='singleton' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    let open = || {
+        rtk_sdk::Endpoint::open(
+            rtk_store::EndpointStore::open(&member.db).unwrap(),
+            pki.config(member.keystore.clone(), 10965),
+        )
+    };
+    rtk_sdk::Endpoint::check_layout(&member.db).unwrap();
+    assert!(open().await.is_err());
+    assert_eq!(version(), 1);
+    assert!(!indexed());
+    db.execute_batch("DROP TRIGGER interrupt").unwrap();
+    drop(open().await.unwrap());
+    assert_eq!(version(), 2);
+    assert!(indexed());
+    set_version(3);
+    assert!(
+        rtk_sdk::Endpoint::check_layout(&member.db)
+            .unwrap_err()
+            .to_string()
+            .contains("newer version")
+    );
+    let error = open().await.err().unwrap();
+    assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+    assert_eq!(version(), 3);
+    assert!(
+        db.query_row(
+            "SELECT value=x'010203' AND secret=x'0405' FROM sdk_records WHERE kind='fixture'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+}
