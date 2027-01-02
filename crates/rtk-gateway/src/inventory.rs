@@ -174,6 +174,18 @@ impl Gateway {
             return Err(Outcome::UnsupportedForReachClass.into());
         }
         let mut queued = self.declarations.lock().await;
+        let check = rtk_sdk::services::policy::CapabilityToken::from_bytes(token.to_bytes())
+            .map_err(|e| Error::from(e.outcome()))?;
+        if let Err(error) = self.auth.registration(delegate.clone(), check, false).await {
+            use rtk_sdk::services::env::log::{Step, note};
+            note!(
+                Refused,
+                Step::Gateway,
+                "delegate cannot be announced",
+                outcome = error.outcome
+            );
+            return Err(error);
+        }
         let mut registrations = self.auth.registrations().await?;
         registrations.push(delegate.clone());
         let host = self.endpoint.broker_operating_parties().await?;
@@ -272,7 +284,7 @@ impl Gateway {
         let joined = self.spaces().await?;
         let served: BTreeSet<_> = self
             .auth
-            .registrations()
+            .registered(false)
             .await?
             .into_iter()
             .map(|delegate| delegate.space)

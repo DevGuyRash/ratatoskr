@@ -95,6 +95,16 @@ struct Record {
 /// Set once a delegate that may claim requests was let in.
 const REQUESTS_OFFERED: &[u8] = b"requests/offered";
 impl Record {
+    fn listed(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        now: Timestamp,
+    ) -> std::result::Result<bool, StoreError> {
+        Ok(match &self.registration.assistant {
+            Some(assistant) => classification(tx, assistant)?.permits_delegate(now),
+            None => true,
+        })
+    }
     fn expired(&self, now: Timestamp) -> bool {
         self.credential_expiry <= now
             || self
@@ -128,9 +138,7 @@ fn active_record(
     if record.revoked || record.expired(now) {
         return Err(StoreError::Refused(Outcome::PolicyDenied));
     }
-    if let Some(assistant) = &record.registration.assistant
-        && !classification(tx, assistant)?.permits_delegate(now)
-    {
+    if !record.listed(tx, now)? {
         return Err(StoreError::Refused(Outcome::UnsupportedForReachClass));
     }
     Ok(record)
@@ -430,6 +438,19 @@ impl AuthStore {
         registration: DelegateRegistration,
         token: CapabilityToken,
     ) -> Result<()> {
+        self.registration(registration, token, true).await?;
+        self.offer_requests().await
+    }
+
+    /// Run the same admission rules before announcing and after the broker wait. Only the
+    /// second pass grants access. Revocation remains available throughout that wait.
+    pub(crate) async fn registration(
+        &self,
+        registration: DelegateRegistration,
+        token: CapabilityToken,
+        commit: bool,
+    ) -> Result<()> {
+        let _transition = self.transitions.lock().await;
         if registration.threads.is_empty()
             || registration.threads.len() > 64
             || registration.services.len() > 32
@@ -534,6 +555,11 @@ impl AuthStore {
             .submit(move || {
                 private.with_txn(|tx| {
                     sweep_records(tx, now)?;
+                    if credential_expiry <= now
+                        || registration.expires.is_some_and(|end| end <= now)
+                    {
+                        return Err(StoreError::Refused(Outcome::PolicyDenied));
+                    }
                     if let Some(assistant) = &registration.assistant
                         && !classification(tx, assistant)?.permits_delegate(now)
                     {
@@ -565,6 +591,9 @@ impl AuthStore {
                     if count >= 4096 {
                         return Err(StoreError::Refused(Outcome::Overloaded));
                     }
+                    if !commit {
+                        return Ok(());
+                    }
                     put(
                         tx,
                         &key,
@@ -580,7 +609,7 @@ impl AuthStore {
                 })
             })?
             .await??;
-        self.offer_requests().await
+        Ok(())
     }
 
     /// Take in requests for work only while a delegate here may claim them.
@@ -614,12 +643,7 @@ impl AuthStore {
                         live |= record.claims.unwrap_or(true)
                             && !record.revoked
                             && !record.expired(now)
-                            && match &record.registration.assistant {
-                                Some(assistant) => {
-                                    classification(tx, assistant)?.permits_delegate(now)
-                                }
-                                None => true,
-                            };
+                            && record.listed(tx, now)?;
                     }
                     // The records of those who could are deleted after they end.
                     let before = get::<bool>(tx, REQUESTS_OFFERED)?.is_some();
@@ -1075,6 +1099,11 @@ impl AuthStore {
     }
 
     pub async fn registrations(&self) -> Result<Vec<DelegateRegistration>> {
+        self.registered(true).await
+    }
+
+    /// Orphan cleanup must retire even a temporarily unlisted assistant.
+    pub(crate) async fn registered(&self, listed_only: bool) -> Result<Vec<DelegateRegistration>> {
         let private = self.private.clone();
         let now = self.endpoint.now();
         Ok(self
@@ -1096,7 +1125,7 @@ impl AuthStore {
                     let mut result = Vec::new();
                     for bytes in rows {
                         let record = decode_record(&bytes.map_err(store_error)?)?;
-                        if !record.revoked {
+                        if !record.revoked && (!listed_only || record.listed(tx, now)?) {
                             result.push(record.registration);
                         }
                     }

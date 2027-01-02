@@ -133,7 +133,9 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     classification
         .record(
             ReachClass::R1,
-            clock.now(),
+            Timestamp::from_millis(
+                clock.now().as_millis() - DurationMs::from_days(30).as_millis() + 5000,
+            ),
             [1; 32],
             "synthetic envelope".into(),
             "synthetic complete suite result".into(),
@@ -188,6 +190,12 @@ async fn demotion_requires_a_new_verified_pass_and_a_new_credential() {
     )
     .await
     .unwrap();
+    assert_eq!(auth.registrations().await.unwrap(), [registration.clone()]);
+    let passed = clock.now();
+    clock.set(passed.saturating_add(DurationMs::from_secs(5)));
+    // A lapsed listing cannot advertise a still-live credential.
+    assert!(auth.registrations().await.unwrap().is_empty());
+    clock.set(passed);
     let old_header = format!("Bearer {}", data_encoding::BASE64URL_NOPAD.encode(&token.0));
     clock.advance(DurationMs::from_secs(1));
     assert!(

@@ -2311,6 +2311,30 @@ async fn scenario(mut env: Env) {
         serde_json::from_slice::<serde_json::Value>(&read.body).unwrap()["outcome"],
         "policy-denied"
     );
+    // Wait for the withdrawal. A restart with the old configuration must not ask
+    // members to accept that delegate again, even briefly.
+    sdk::eventually(&sender.endpoint, || async {
+        sender
+            .endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|inventory| {
+                !inventory
+                    .declaration
+                    .statement
+                    .destinations
+                    .iter()
+                    .any(|d| d.name.contains(&delegate.to_string()))
+            })
+    })
+    .await;
+    let growth = sender.endpoint.egress_growth(space).await.unwrap();
+    stop(child).await;
+    let child = start(&path("config.json")).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(sender.endpoint.egress_growth(space).await.unwrap(), growth);
     stop(child).await;
     #[cfg(feature = "acme")]
     tls_renewal::exercise(&config, &path("config.json")).await;
